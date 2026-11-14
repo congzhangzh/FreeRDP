@@ -3199,6 +3199,121 @@ out:
 	return ret;
 }
 
+/* The client's input while a frame is encoded. The client thread read the connection only between
+ * encodes, and an AV2 frame of a large screen takes 0.4 to 1.4 s: every key and mouse event waited
+ * for it, a key's release came that much after its press, and the desktop repeated the key. While
+ * the client thread encodes, this thread reads the connection in its place; the two hand it over
+ * with the events below, so only one of them reads at a time. Everything else (the channels, the
+ * acknowledgements, a resize) stays on the client thread, between encodes as before. */
+typedef struct
+{
+	rdpShadowClient* client;
+	HANDLE thread;
+	HANDLE go;   /* the client thread hands the connection over */
+	HANDLE stop; /* and asks for it back */
+	HANDLE idle; /* this thread let go of it */
+	BOOL quit;
+	BOOL failed; /* the connection is gone: the client thread ends the client */
+} SHADOW_INPUT_THREAD;
+
+static DWORD WINAPI shadow_client_input_thread(LPVOID arg)
+{
+	SHADOW_INPUT_THREAD* input = (SHADOW_INPUT_THREAD*)arg;
+	WINPR_ASSERT(input);
+	WINPR_ASSERT(input->client);
+	freerdp_peer* peer = input->client->context.peer;
+	WINPR_ASSERT(peer);
+
+	while (WaitForSingleObject(input->go, INFINITE) == WAIT_OBJECT_0)
+	{
+		(void)ResetEvent(input->go);
+		if (input->quit)
+			break;
+
+		while (!input->failed)
+		{
+			HANDLE events[MAXIMUM_WAIT_OBJECTS] = WINPR_C_ARRAY_INIT;
+			DWORD nCount = 0;
+			events[nCount++] = input->stop;
+			const DWORD tmp =
+			    peer->GetEventHandles(peer, &events[nCount], ARRAYSIZE(events) - nCount);
+			if (tmp == 0)
+			{
+				WLog_ERR(TAG, "Failed to get FreeRDP transport event handles");
+				input->failed = TRUE;
+				break;
+			}
+			nCount += tmp;
+
+			if (WaitForMultipleObjects(nCount, events, FALSE, INFINITE) == WAIT_FAILED)
+			{
+				input->failed = TRUE;
+				break;
+			}
+			if (WaitForSingleObject(input->stop, 0) == WAIT_OBJECT_0)
+				break;
+
+			WINPR_ASSERT(peer->CheckFileDescriptor);
+			if (!peer->CheckFileDescriptor(peer))
+			{
+				WLog_ERR(TAG, "Failed to check FreeRDP file descriptor");
+				input->failed = TRUE;
+			}
+		}
+
+		/* after a failure too: the connection is the client thread's again only after this */
+		(void)WaitForSingleObject(input->stop, INFINITE);
+		(void)ResetEvent(input->stop);
+		(void)SetEvent(input->idle);
+	}
+
+	ExitThread(0);
+	return 0;
+}
+
+static void shadow_client_input_thread_stop(SHADOW_INPUT_THREAD* input)
+{
+	WINPR_ASSERT(input);
+
+	if (input->thread)
+	{
+		input->quit = TRUE;
+		(void)SetEvent(input->go);
+		(void)WaitForSingleObject(input->thread, INFINITE);
+		(void)CloseHandle(input->thread);
+		input->thread = nullptr;
+	}
+	if (input->go)
+		(void)CloseHandle(input->go);
+	if (input->stop)
+		(void)CloseHandle(input->stop);
+	if (input->idle)
+		(void)CloseHandle(input->idle);
+	input->go = input->stop = input->idle = nullptr;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_input_thread_start(SHADOW_INPUT_THREAD* input, rdpShadowClient* client)
+{
+	WINPR_ASSERT(input);
+	WINPR_ASSERT(client);
+
+	input->client = client;
+	/* manual reset: WinPR has no auto-reset events, the threads reset them themselves */
+	input->go = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	input->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	input->idle = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (input->go && input->stop && input->idle)
+		input->thread = CreateThread(nullptr, 0, shadow_client_input_thread, input, 0, nullptr);
+	if (!input->thread)
+	{
+		WLog_ERR(TAG, "Failed to start the input thread");
+		shadow_client_input_thread_stop(input);
+		return FALSE;
+	}
+	return TRUE;
+}
+
 /**
  * Function description
  *
@@ -3424,6 +3539,8 @@ out:
 	region16_uninit(&invalidRegion);
 	return ret;
 }
+
+/* shadow_client_send_surface_update, with the client's input read while it encodes */
 
 /* A size change can go through the graphics pipeline once its surface exists */
 WINPR_ATTR_NODISCARD
@@ -4036,6 +4153,24 @@ static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS*
 }
 
 WINPR_ATTR_NODISCARD
+static BOOL shadow_client_send_surface_update_reading_input(rdpShadowClient* client,
+                                                            SHADOW_INPUT_THREAD* input,
+                                                            SHADOW_GFX_STATUS* pStatus)
+{
+	WINPR_ASSERT(input);
+
+	(void)ResetEvent(input->idle);
+	(void)SetEvent(input->go);
+	const BOOL rc = shadow_client_send_frame(client, pStatus);
+	(void)SetEvent(input->stop);
+	(void)WaitForSingleObject(input->idle, INFINITE);
+
+	if (input->failed)
+		return FALSE;
+	return rc;
+}
+
+WINPR_ATTR_NODISCARD
 static DWORD WINAPI shadow_client_thread(LPVOID arg)
 {
 	rdpShadowClient* client = (rdpShadowClient*)arg;
@@ -4056,6 +4191,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	wMessageQueue* MsgQueue = nullptr;
 	/* This should only be visited in client thread */
 	SHADOW_GFX_STATUS gfxstatus = WINPR_C_ARRAY_INIT;
+	SHADOW_INPUT_THREAD inputThread = WINPR_C_ARRAY_INIT;
 	BOOL dispTried = FALSE;
 #if defined(WITH_SHADOW_CAMERA)
 	BOOL cameraTried = FALSE;
@@ -4119,6 +4255,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		WLog_ERR(TAG, "Failed to start the sound thread");
 		goto fail;
 	}
+
+	if (!shadow_client_input_thread_start(&inputThread, client))
+		goto fail;
 
 	while (1)
 	{
@@ -4241,7 +4380,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 							WLog_ERR(TAG, "Failed to resize the graphics pipeline");
 							break;
 						}
-						if (!shadow_client_send_frame(client, &gfxstatus))
+						if (!shadow_client_send_surface_update_reading_input(client, &inputThread,
+						                                                     &gfxstatus))
 						{
 							WLog_ERR(TAG, "Failed to send surface update");
 							break;
@@ -4266,7 +4406,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 						WLog_ERR(TAG, "Failed to reset the graphics pipeline for the new layout");
 						break;
 					}
-					if (!shadow_client_send_frame(client, &gfxstatus))
+					if (!shadow_client_send_surface_update_reading_input(client, &inputThread,
+					                                                     &gfxstatus))
 					{
 						WLog_ERR(TAG, "Failed to send surface update");
 						break;
@@ -4290,7 +4431,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				else
 				{
 					/* Send frame */
-					if (!shadow_client_send_frame(client, &gfxstatus))
+					if (!shadow_client_send_surface_update_reading_input(client, &inputThread,
+					                                                     &gfxstatus))
 					{
 						WLog_ERR(TAG, "Failed to send surface update");
 						break;
@@ -4446,7 +4588,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		if (client->encoder->gfxHeld && client->activated && !client->suppressOutput &&
 		    !shadow_client_gfx_must_wait(client, &gfxstatus))
 		{
-			if (!shadow_client_send_frame(client, &gfxstatus))
+			if (!shadow_client_send_surface_update_reading_input(client, &inputThread, &gfxstatus))
 			{
 				WLog_ERR(TAG, "Failed to send surface update");
 				goto fail;
@@ -4532,6 +4674,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	}
 
 fail:
+
+	/* idle here: it reads the connection only while this thread encodes */
+	shadow_client_input_thread_stop(&inputThread);
 
 	/* The sound thread uses the channels: stop it first */
 	shadow_client_sound_thread_stop(client);
