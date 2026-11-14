@@ -2643,14 +2643,15 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 }
 
 /* One frame over the outputs (one GFX surface per monitor): a surface command for each output the
- * damage touches, encoded by the output's own codecs from its part of the shared surface, all
- * under one frame id between one StartFrame and one EndFrame */
+ * damage touches, encoded by the output's own codecs from its part of the picture (the client's
+ * copy of the shared surface), all under one frame id between one StartFrame and one EndFrame */
 WINPR_ATTR_NODISCARD
-static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const rdpShadowSurface* surface,
+static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const BYTE* pSrcData,
+                                           UINT32 nSrcStep, UINT32 SrcFormat,
                                            const REGION16* invalidRegion, BOOL fullframegfx)
 {
 	WINPR_ASSERT(client);
-	WINPR_ASSERT(surface);
+	WINPR_ASSERT(pSrcData);
 	WINPR_ASSERT(invalidRegion);
 	rdpShadowEncoder* encoder = client->encoder;
 	WINPR_ASSERT(encoder);
@@ -2697,12 +2698,12 @@ static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const rdpSha
 			                          .top = extents->top - y,
 			                          .right = extents->right - x,
 			                          .bottom = extents->bottom - y };
-		const BYTE* data = &surface->data[1ull * y * surface->scanline + 4ull * x];
+		const BYTE* data = &pSrcData[1ull * y * nSrcStep + 4ull * x];
 
 		encoder->roundSurfaceId = output->surfaceId;
 		encoder->roundCodec = output->encoder;
 		rc = shadow_client_encode_surface_gfx(
-		    client, data, surface->scanline, surface->format, fullframegfx ? 0 : damage.left,
+		    client, data, nSrcStep, SrcFormat, fullframegfx ? 0 : damage.left,
 		    fullframegfx ? 0 : damage.top, fullframegfx ? width : (damage.right - damage.left),
 		    fullframegfx ? height : (damage.bottom - damage.top), width, height, &damage);
 	}
@@ -3206,17 +3207,29 @@ out:
  * for it, a key's release came that much after its press, and the desktop repeated the key. While
  * the client thread encodes, this thread reads the connection in its place; the two hand it over
  * with the events below, so only one of them reads at a time. Everything else (the channels, the
- * acknowledgements, a resize) stays on the client thread, between encodes as before. */
+ * acknowledgements, a resize) stays on the client thread, between encodes as before.
+ *
+ * It also takes the subsystem's update rounds meanwhile: their damage waits in the client's region
+ * for the next encode, and the subsystem is not held until this encode is done. */
 typedef struct
 {
 	rdpShadowClient* client;
 	HANDLE thread;
-	HANDLE go;   /* the client thread hands the connection over */
-	HANDLE stop; /* and asks for it back */
-	HANDLE idle; /* this thread let go of it */
+	HANDLE go;        /* the client thread hands the connection over */
+	HANDLE stop;      /* and asks for it back */
+	HANDLE idle;      /* this thread let go of it */
+	void* subscriber; /* the client's update subscriber, once it has one */
 	BOOL quit;
-	BOOL failed; /* the connection is gone: the client thread ends the client */
+	BOOL failed;           /* the connection is gone: the client thread ends the client */
+	BOOL updatePending;    /* a round came during the encode: the next frame is due */
+	UINT32 rounds;         /* the rounds it took during the encode (the client's gfx stats) */
+	UINT64 captureStartNs; /* the last one's capture times (rdpShadowSubsystem), read for the */
+	UINT64 captureNs;      /* client thread while the subsystem waited for that round */
 } SHADOW_INPUT_THREAD;
+
+WINPR_ATTR_NODISCARD
+static inline BOOL shadow_client_no_surface_update(rdpShadowClient* client,
+                                                   SHADOW_GFX_STATUS* pStatus);
 
 static DWORD WINAPI shadow_client_input_thread(LPVOID arg)
 {
@@ -3237,6 +3250,10 @@ static DWORD WINAPI shadow_client_input_thread(LPVOID arg)
 			HANDLE events[MAXIMUM_WAIT_OBJECTS] = WINPR_C_ARRAY_INIT;
 			DWORD nCount = 0;
 			events[nCount++] = input->stop;
+			HANDLE update =
+			    input->subscriber ? shadow_multiclient_getevent(input->subscriber) : nullptr;
+			if (update)
+				events[nCount++] = update;
 			const DWORD tmp =
 			    peer->GetEventHandles(peer, &events[nCount], ARRAYSIZE(events) - nCount);
 			if (tmp == 0)
@@ -3254,6 +3271,24 @@ static DWORD WINAPI shadow_client_input_thread(LPVOID arg)
 			}
 			if (WaitForSingleObject(input->stop, 0) == WAIT_OBJECT_0)
 				break;
+
+			/* a newer picture: the next encode takes it, and the damage of each round before */
+			if (update && (WaitForSingleObject(update, 0) == WAIT_OBJECT_0))
+			{
+				if (!shadow_client_no_surface_update(input->client, nullptr))
+				{
+					input->failed = TRUE;
+					break;
+				}
+				/* the subsystem waits until this share is taken: its capture times stay put */
+				const rdpShadowSubsystem* subsystem =
+				    input->client->server ? input->client->server->subsystem : nullptr;
+				input->captureStartNs = subsystem ? subsystem->captureStartNs : 0;
+				input->captureNs = subsystem ? subsystem->captureNs : 0;
+				input->rounds++;
+				(void)shadow_multiclient_consume(input->subscriber);
+				input->updatePending = TRUE;
+			}
 
 			WINPR_ASSERT(peer->CheckFileDescriptor);
 			if (!peer->CheckFileDescriptor(peer))
@@ -3316,130 +3351,108 @@ static BOOL shadow_client_input_thread_start(SHADOW_INPUT_THREAD* input, rdpShad
 	return TRUE;
 }
 
-/**
- * Function description
- *
- * @return TRUE on success (or nothing need to be updated)
- */
+/* the connection goes to the input thread for an encode */
+static void shadow_client_input_begin(SHADOW_INPUT_THREAD* input)
+{
+	WINPR_ASSERT(input);
+	(void)ResetEvent(input->idle);
+	(void)SetEvent(input->go);
+}
+
+/* and comes back; FALSE when the input thread found it gone */
 WINPR_ATTR_NODISCARD
-static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GFX_STATUS* pStatus)
+static BOOL shadow_client_input_end(SHADOW_INPUT_THREAD* input)
+{
+	WINPR_ASSERT(input);
+	(void)SetEvent(input->stop);
+	(void)WaitForSingleObject(input->idle, INFINITE);
+	return !input->failed;
+}
+
+/* The picture a client encodes, copied out of the surface: the encoder reads the copy, so the
+ * surface lock is held only for the copy and the subsystem goes on capturing during the encode. It
+ * keeps the whole picture; each frame copies the rectangles that changed since the one before. */
+typedef struct
+{
+	const rdpShadowSurface* surface; /* nullptr: the next frame copies the whole surface */
+	BYTE* data;
+	size_t size;
+	UINT32 width;
+	UINT32 height;
+	UINT32 scanline;
+	UINT32 format;
+} SHADOW_FRAME_COPY;
+
+static void shadow_client_frame_copy_free(SHADOW_FRAME_COPY* copy)
+{
+	WINPR_ASSERT(copy);
+	winpr_aligned_free(copy->data);
+	*copy = (SHADOW_FRAME_COPY){ 0 };
+}
+
+/* under surface->lock: the region's pixels into the copy, or all of them for a new surface */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_frame_copy_take(SHADOW_FRAME_COPY* copy, const rdpShadowSurface* surface,
+                                          const REGION16* region)
+{
+	WINPR_ASSERT(copy);
+	WINPR_ASSERT(surface);
+	WINPR_ASSERT(region);
+
+	const size_t size = 1ull * surface->scanline * surface->height;
+	if ((copy->surface != surface) || (copy->width != surface->width) ||
+	    (copy->height != surface->height) || (copy->scanline != surface->scanline) ||
+	    (copy->format != surface->format))
+	{
+		if (size > copy->size)
+		{
+			BYTE* data = (BYTE*)winpr_aligned_malloc(size, 32);
+			if (!data)
+				return FALSE;
+			winpr_aligned_free(copy->data);
+			copy->data = data;
+			copy->size = size;
+		}
+		CopyMemory(copy->data, surface->data, size);
+		copy->surface = surface;
+		copy->width = surface->width;
+		copy->height = surface->height;
+		copy->scanline = surface->scanline;
+		copy->format = surface->format;
+		return TRUE;
+	}
+
+	const size_t bpp = FreeRDPGetBytesPerPixel(surface->format);
+	UINT32 numRects = 0;
+	const RECTANGLE_16* rects = region16_rects(region, &numRects);
+	for (UINT32 i = 0; i < numRects; i++)
+	{
+		const RECTANGLE_16* r = &rects[i];
+		const size_t offset = 1ull * r->top * surface->scanline + bpp * r->left;
+		const size_t length = bpp * (r->right - r->left);
+		for (UINT32 y = r->top; y < r->bottom; y++)
+		{
+			const size_t at = offset + 1ull * (y - r->top) * surface->scanline;
+			CopyMemory(&copy->data[at], &surface->data[at], length);
+		}
+	}
+	return TRUE;
+}
+
+/* One frame from the client's copy of the surface, nothing locked. invalidRegion is in the
+ * surface's coordinates (the outputs take their parts of it); nXSrc .. nHeight are its extents,
+ * moved by the sub rect as pSrcData is. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_send_copy(rdpShadowClient* client, SHADOW_GFX_STATUS* pStatus,
+                                    const SHADOW_FRAME_COPY* copy, const REGION16* invalidRegion,
+                                    BYTE* pSrcData, UINT32 nSrcStep, UINT32 SrcFormat, INT64 nXSrc,
+                                    INT64 nYSrc, INT64 nWidth, INT64 nHeight)
 {
 	BOOL ret = TRUE;
-	INT64 nXSrc = 0;
-	INT64 nYSrc = 0;
-	INT64 nWidth = 0;
-	INT64 nHeight = 0;
-	rdpContext* context = (rdpContext*)client;
-	rdpSettings* settings = nullptr;
-	rdpShadowServer* server = nullptr;
-	rdpShadowSurface* surface = nullptr;
-	REGION16 invalidRegion;
-	RECTANGLE_16 surfaceRect;
-	const RECTANGLE_16* extents = nullptr;
-	BYTE* pSrcData = nullptr;
-	UINT32 nSrcStep = 0;
-	UINT32 SrcFormat = 0;
-	UINT32 numRects = 0;
-	const RECTANGLE_16* rects = nullptr;
-
-	if (!context || !pStatus)
-		return FALSE;
-
-	settings = context->settings;
-	server = client->server;
-
-	if (!settings || !server)
-		return FALSE;
-
-	surface = client->inLobby ? server->lobby : server->surface;
-
-	if (!surface)
-		return FALSE;
-
-#if defined(WITH_RDPEUDP_SERVER)
-	/* Link saturated. Accumulate dirty regions for a later frame to avoid queuing stale images. */
-	FreeRDP_UdpSendState sendState = WINPR_C_ARRAY_INIT;
-	sendState.size = sizeof(sendState);
-	if (freerdp_peer_get_udp_send_state(context->peer, &sendState) && sendState.writeBlocked)
-	{
-		BOOL kept = TRUE;
-		EnterCriticalSection(&surface->lock);
-		EnterCriticalSection(&(client->lock));
-		rects = region16_rects(&(surface->invalidRegion), &numRects);
-		for (UINT32 index = 0; kept && (index < numRects); index++)
-			kept = region16_union_rect(&(client->invalidRegion), &(client->invalidRegion),
-			                           &rects[index]);
-		LeaveCriticalSection(&(client->lock));
-		LeaveCriticalSection(&surface->lock);
-		return kept;
-	}
-#endif
-
-	{
-		EnterCriticalSection(&(client->lock));
-		region16_init(&invalidRegion);
-
-		const BOOL res = region16_copy(&invalidRegion, &(client->invalidRegion));
-		region16_clear(&(client->invalidRegion));
-		LeaveCriticalSection(&(client->lock));
-		if (!res)
-			goto out;
-	}
-
-	EnterCriticalSection(&surface->lock);
-	rects = region16_rects(&(surface->invalidRegion), &numRects);
-
-	for (UINT32 index = 0; index < numRects; index++)
-	{
-		if (!region16_union_rect(&invalidRegion, &invalidRegion, &rects[index]))
-			goto out;
-	}
-
-	surfaceRect.left = 0;
-	surfaceRect.top = 0;
-	WINPR_ASSERT(surface->width <= UINT16_MAX);
-	WINPR_ASSERT(surface->height <= UINT16_MAX);
-	surfaceRect.right = (UINT16)surface->width;
-	surfaceRect.bottom = (UINT16)surface->height;
-	if (!region16_intersect_rect(&invalidRegion, &invalidRegion, &surfaceRect))
-		goto out;
-
-	if (server->shareSubRect)
-	{
-		if (!region16_intersect_rect(&invalidRegion, &invalidRegion, &(server->subRect)))
-			goto out;
-	}
-
-	if (region16_is_empty(&invalidRegion))
-	{
-		/* No image region need to be updated. Success */
-		goto out;
-	}
-
-	extents = region16_extents(&invalidRegion);
-	nXSrc = extents->left;
-	nYSrc = extents->top;
-	nWidth = extents->right - extents->left;
-	nHeight = extents->bottom - extents->top;
-	pSrcData = surface->data;
-	nSrcStep = surface->scanline;
-	SrcFormat = surface->format;
-
-	/* Move to new pSrcData / nXSrc / nYSrc according to sub rect */
-	if (server->shareSubRect)
-	{
-		INT32 subX = 0;
-		INT32 subY = 0;
-		subX = server->subRect.left;
-		subY = server->subRect.top;
-		nXSrc -= subX;
-		nYSrc -= subY;
-		WINPR_ASSERT(nXSrc >= 0);
-		WINPR_ASSERT(nXSrc <= UINT16_MAX);
-		WINPR_ASSERT(nYSrc >= 0);
-		WINPR_ASSERT(nYSrc <= UINT16_MAX);
-		pSrcData = &pSrcData[((UINT16)subY * nSrcStep) + ((UINT16)subX * 4U)];
-	}
+	rdpSettings* settings = client->context.settings;
+	WINPR_ASSERT(settings);
+	WINPR_ASSERT(copy);
+	WINPR_ASSERT(invalidRegion);
 
 	// WLog_INFO(TAG, "shadow_client_send_surface_update: x: %" PRId64 " y: %" PRId64 " width: %"
 	// PRId64 " height: %" PRId64 " right: %" PRId64 " bottom: %" PRId64, 	nXSrc, nYSrc, nWidth,
@@ -3480,20 +3493,18 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			if (!pStatus->gfxSurfaceCreated)
 			{
 				/* Only init surface when we have h264 supported */
-				if (!(ret = shadow_client_rdpgfx_reset_graphic(client)))
-					goto out;
+				if (!shadow_client_rdpgfx_reset_graphic(client))
+					return FALSE;
 
-				if (!(ret = shadow_client_rdpgfx_new_surface(client)))
-					goto out;
+				if (!shadow_client_rdpgfx_new_surface(client))
+					return FALSE;
 
 				pStatus->gfxSurfaceCreated = TRUE;
 			}
 
 			if (client->encoder && (client->encoder->outputCount > 1))
-			{
-				ret = shadow_client_send_outputs_gfx(client, surface, &invalidRegion, fullframegfx);
-				goto out;
-			}
+				return shadow_client_send_outputs_gfx(client, copy->data, copy->scanline,
+				                                      copy->format, invalidRegion, fullframegfx);
 
 			WINPR_ASSERT(nWidth >= 0);
 			WINPR_ASSERT(nWidth <= UINT16_MAX);
@@ -3502,7 +3513,7 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			ret = shadow_client_send_surface_gfx(
 			    client, pSrcData, nSrcStep, SrcFormat, fullframegfx ? 0 : (UINT16)nXSrc,
 			    fullframegfx ? 0 : (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight,
-			    (UINT16)surface->width, (UINT16)surface->height, &damage);
+			    (UINT16)copy->width, (UINT16)copy->height, &damage);
 		}
 		else
 		{
@@ -3536,13 +3547,171 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 		                                       (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight);
 	}
 
-out:
-	LeaveCriticalSection(&surface->lock);
-	region16_uninit(&invalidRegion);
 	return ret;
 }
 
-/* shadow_client_send_surface_update, with the client's input read while it encodes */
+/**
+ * Function description
+ * Sends the surface as it is now: its changed rectangles go into the client's copy under the
+ * surface lock, the update round in *round (if any) is taken, then the copy is encoded while the
+ * input thread reads the connection.
+ *
+ * @return TRUE on success (or nothing need to be updated)
+ */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GFX_STATUS* pStatus,
+                                              SHADOW_FRAME_COPY* copy, SHADOW_INPUT_THREAD* input,
+                                              void** round)
+{
+	BOOL ret = TRUE;
+	BOOL locked = FALSE;
+	INT64 nXSrc = 0;
+	INT64 nYSrc = 0;
+	INT64 nWidth = 0;
+	INT64 nHeight = 0;
+	rdpContext* context = (rdpContext*)client;
+	rdpSettings* settings = nullptr;
+	rdpShadowServer* server = nullptr;
+	rdpShadowSurface* surface = nullptr;
+	REGION16 invalidRegion;
+	RECTANGLE_16 surfaceRect;
+	const RECTANGLE_16* extents = nullptr;
+	BYTE* pSrcData = nullptr;
+	UINT32 nSrcStep = 0;
+	UINT32 SrcFormat = 0;
+	UINT32 numRects = 0;
+	const RECTANGLE_16* rects = nullptr;
+
+	if (!context || !pStatus || !copy || !input)
+		return FALSE;
+
+	settings = context->settings;
+	server = client->server;
+
+	if (!settings || !server)
+		return FALSE;
+
+	surface = client->inLobby ? server->lobby : server->surface;
+
+	if (!surface)
+		return FALSE;
+
+#if defined(WITH_RDPEUDP_SERVER)
+	/* Link saturated. Accumulate dirty regions for a later frame to avoid queuing stale images.
+	 * Nothing is copied: the damage waits in the client's region, the round goes back with the
+	 * caller. */
+	FreeRDP_UdpSendState sendState = WINPR_C_ARRAY_INIT;
+	sendState.size = sizeof(sendState);
+	if (freerdp_peer_get_udp_send_state(context->peer, &sendState) && sendState.writeBlocked)
+	{
+		BOOL kept = TRUE;
+		EnterCriticalSection(&surface->lock);
+		EnterCriticalSection(&(client->lock));
+		rects = region16_rects(&(surface->invalidRegion), &numRects);
+		for (UINT32 index = 0; kept && (index < numRects); index++)
+			kept = region16_union_rect(&(client->invalidRegion), &(client->invalidRegion),
+			                           &rects[index]);
+		LeaveCriticalSection(&(client->lock));
+		LeaveCriticalSection(&surface->lock);
+		return kept;
+	}
+#endif
+
+	{
+		EnterCriticalSection(&(client->lock));
+		region16_init(&invalidRegion);
+
+		const BOOL res = region16_copy(&invalidRegion, &(client->invalidRegion));
+		region16_clear(&(client->invalidRegion));
+		LeaveCriticalSection(&(client->lock));
+		if (!res)
+			goto out;
+	}
+
+	EnterCriticalSection(&surface->lock);
+	locked = TRUE;
+	rects = region16_rects(&(surface->invalidRegion), &numRects);
+
+	for (UINT32 index = 0; index < numRects; index++)
+	{
+		if (!region16_union_rect(&invalidRegion, &invalidRegion, &rects[index]))
+			goto out;
+	}
+
+	surfaceRect.left = 0;
+	surfaceRect.top = 0;
+	WINPR_ASSERT(surface->width <= UINT16_MAX);
+	WINPR_ASSERT(surface->height <= UINT16_MAX);
+	surfaceRect.right = (UINT16)surface->width;
+	surfaceRect.bottom = (UINT16)surface->height;
+	if (!region16_intersect_rect(&invalidRegion, &invalidRegion, &surfaceRect))
+		goto out;
+
+	if (server->shareSubRect)
+	{
+		if (!region16_intersect_rect(&invalidRegion, &invalidRegion, &(server->subRect)))
+			goto out;
+	}
+
+	if (region16_is_empty(&invalidRegion))
+	{
+		/* No image region need to be updated. Success */
+		goto out;
+	}
+
+	if (!shadow_client_frame_copy_take(copy, surface, &invalidRegion))
+	{
+		ret = FALSE;
+		goto out;
+	}
+
+	extents = region16_extents(&invalidRegion);
+	nXSrc = extents->left;
+	nYSrc = extents->top;
+	nWidth = extents->right - extents->left;
+	nHeight = extents->bottom - extents->top;
+	pSrcData = copy->data;
+	nSrcStep = copy->scanline;
+	SrcFormat = copy->format;
+
+	/* Move to new pSrcData / nXSrc / nYSrc according to sub rect */
+	if (server->shareSubRect)
+	{
+		INT32 subX = 0;
+		INT32 subY = 0;
+		subX = server->subRect.left;
+		subY = server->subRect.top;
+		nXSrc -= subX;
+		nYSrc -= subY;
+		WINPR_ASSERT(nXSrc >= 0);
+		WINPR_ASSERT(nXSrc <= UINT16_MAX);
+		WINPR_ASSERT(nYSrc >= 0);
+		WINPR_ASSERT(nYSrc <= UINT16_MAX);
+		pSrcData = &pSrcData[((UINT16)subY * nSrcStep) + ((UINT16)subX * 4U)];
+	}
+
+	LeaveCriticalSection(&surface->lock);
+	locked = FALSE;
+
+	/* the round is taken: from here the subsystem may change the surface again */
+	if (round && *round)
+	{
+		(void)shadow_multiclient_consume(*round);
+		*round = nullptr;
+	}
+
+	shadow_client_input_begin(input);
+	ret = shadow_client_send_copy(client, pStatus, copy, &invalidRegion, pSrcData, nSrcStep,
+	                              SrcFormat, nXSrc, nYSrc, nWidth, nHeight);
+	if (!shadow_client_input_end(input))
+		ret = FALSE;
+
+out:
+	if (locked)
+		LeaveCriticalSection(&surface->lock);
+	region16_uninit(&invalidRegion);
+	return ret;
+}
 
 /* A size change can go through the graphics pipeline once its surface exists */
 WINPR_ATTR_NODISCARD
@@ -4185,16 +4354,20 @@ static void shadow_client_gfx_stats(rdpShadowClient* client)
 	encoder->statsLogged = now;
 }
 
-/* sends this round's frame; a frame that goes out after held rounds carries their damage */
+/* sends this round's frame; a frame that goes out after held rounds carries their damage. The
+ * frame is the client's copy of the surface, encoded while the input thread reads the connection
+ * (shadow_client_send_surface_update); *round, if any, is taken right after the copy. */
 WINPR_ATTR_NODISCARD
-static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS* status)
+static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS* status,
+                                     SHADOW_FRAME_COPY* copy, SHADOW_INPUT_THREAD* input,
+                                     void** round)
 {
 	WINPR_ASSERT(client);
 	rdpShadowEncoder* encoder = client->encoder;
 	WINPR_ASSERT(encoder);
 
 	const UINT64 sent = encoder->gfxStats.sent;
-	if (!shadow_client_send_surface_update(client, status))
+	if (!shadow_client_send_surface_update(client, status, copy, input, round))
 		return FALSE;
 	/* at DEBUG under its own tag: when each frame went out, so a test can tell whether the input
 	 * was read while it was encoded (the keys' own lines are shadow.input's) */
@@ -4226,24 +4399,6 @@ static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS*
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL shadow_client_send_surface_update_reading_input(rdpShadowClient* client,
-                                                            SHADOW_INPUT_THREAD* input,
-                                                            SHADOW_GFX_STATUS* pStatus)
-{
-	WINPR_ASSERT(input);
-
-	(void)ResetEvent(input->idle);
-	(void)SetEvent(input->go);
-	const BOOL rc = shadow_client_send_frame(client, pStatus);
-	(void)SetEvent(input->stop);
-	(void)WaitForSingleObject(input->idle, INFINITE);
-
-	if (input->failed)
-		return FALSE;
-	return rc;
-}
-
-WINPR_ATTR_NODISCARD
 static DWORD WINAPI shadow_client_thread(LPVOID arg)
 {
 	rdpShadowClient* client = (rdpShadowClient*)arg;
@@ -4265,6 +4420,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	/* This should only be visited in client thread */
 	SHADOW_GFX_STATUS gfxstatus = WINPR_C_ARRAY_INIT;
 	SHADOW_INPUT_THREAD inputThread = WINPR_C_ARRAY_INIT;
+	SHADOW_FRAME_COPY frameCopy = WINPR_C_ARRAY_INIT;
 	BOOL dispTried = FALSE;
 #if defined(WITH_SHADOW_CAMERA)
 	BOOL cameraTried = FALSE;
@@ -4351,6 +4507,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 			UpdateEvent = shadow_multiclient_getevent(UpdateSubscriber);
 			WINPR_ASSERT(UpdateEvent);
+			/* idle: it reads only while this thread encodes */
+			inputThread.subscriber = UpdateSubscriber;
 
 			/* The full screen refresh requested by shadow_client_activate may
 			 * already have been published without us, request it again */
@@ -4383,7 +4541,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			events[nCount++] = gfxevent;
 #endif
 
-		/* a frame that waits for an acknowledgement also goes out after a stall */
+		/* a frame that waits for an acknowledgement also goes out after a stall; one that came
+		 * during the last encode goes now */
 		DWORD timeout = MIN(client->encoder->gfxHeld ? 100 : INFINITE,
 		                    shadow_client_autodetect_timeout(client));
 		/* With a UDP tunnel on offer the channel manager is checked every second: it moves
@@ -4399,6 +4558,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			timeout = MIN(timeout,
 			              shadow_gfx_stats_wait_ms(server->statsIpc != nullptr, server->statsPeriod,
 			                                       client->encoder->statsLogged, GetTickCount64()));
+		if (inputThread.updatePending)
+			timeout = 0;
 		status = WaitForMultipleObjects(nCount, events, FALSE, timeout);
 
 		if (status == WAIT_FAILED)
@@ -4418,18 +4579,32 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				goto fail;
 		}
 
-		if (UpdateEvent && (WaitForSingleObject(UpdateEvent, 0) == WAIT_OBJECT_0))
+		/* A round published now, or one the input thread took during the last encode: the
+		 * subsystem has changed the surface since, and the next frame shows it as it is now. */
+		void* round = (UpdateEvent && (WaitForSingleObject(UpdateEvent, 0) == WAIT_OBJECT_0))
+		                  ? UpdateSubscriber
+		                  : nullptr;
+		if (round || inputThread.updatePending)
 		{
+			/* the rounds the input thread took meanwhile, and the last one's capture times */
+			const UINT32 takenRounds = inputThread.rounds;
+			const UINT64 takenStartNs = inputThread.captureStartNs;
+			const UINT64 takenNs = inputThread.captureNs;
+			inputThread.updatePending = FALSE;
+			inputThread.rounds = 0;
+
 			/* The UpdateEvent means to start sending current frame. It is
 			 * triggered from subsystem implementation and it should ensure
 			 * that the screen and primary surface meta data (width, height,
 			 * scanline, invalid region, etc) is not changed until it is reset
 			 * (at shadow_multiclient_consume). As best practice, subsystem
 			 * implementation should invoke shadow_subsystem_frame_update which
-			 * triggers the event and then wait for completion */
+			 * triggers the event and then wait for completion. The frame is
+			 * copied before, so the round is consumed before the encode. */
 			if (client->activated && !client->suppressOutput)
 			{
-				client->encoder->gfxStats.captured++;
+				client->encoder->gfxStats.captured += takenRounds + (round ? 1 : 0);
+				if (round)
 				{
 					/* the subsystem waits until this client has taken the frame: its capture
 					 * times stay put while we read them */
@@ -4438,6 +4613,14 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 					client->encoder->roundStartNs = subsystem ? subsystem->captureStartNs : 0;
 					if (client->encoder->roundStartNs != 0)
 						shadow_gfx_stats_capture(&client->encoder->gfxStats, subsystem->captureNs);
+				}
+				else
+				{
+					/* only rounds the input thread took: the frame is the last one's, as the
+					 * input thread read its times */
+					client->encoder->roundStartNs = takenStartNs;
+					if (takenStartNs != 0)
+						shadow_gfx_stats_capture(&client->encoder->gfxStats, takenNs);
 				}
 
 				/* Send screen update or resize to this client */
@@ -4453,8 +4636,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 							WLog_ERR(TAG, "Failed to resize the graphics pipeline");
 							break;
 						}
-						if (!shadow_client_send_surface_update_reading_input(client, &inputThread,
-						                                                     &gfxstatus))
+						if (!shadow_client_send_frame(client, &gfxstatus, &frameCopy, &inputThread,
+						                              &round))
 						{
 							WLog_ERR(TAG, "Failed to send surface update");
 							break;
@@ -4479,8 +4662,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 						WLog_ERR(TAG, "Failed to reset the graphics pipeline for the new layout");
 						break;
 					}
-					if (!shadow_client_send_surface_update_reading_input(client, &inputThread,
-					                                                     &gfxstatus))
+					if (!shadow_client_send_frame(client, &gfxstatus, &frameCopy, &inputThread,
+					                              &round))
 					{
 						WLog_ERR(TAG, "Failed to send surface update");
 						break;
@@ -4507,8 +4690,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				else
 				{
 					/* Send frame */
-					if (!shadow_client_send_surface_update_reading_input(client, &inputThread,
-					                                                     &gfxstatus))
+					if (!shadow_client_send_frame(client, &gfxstatus, &frameCopy, &inputThread,
+					                              &round))
 					{
 						WLog_ERR(TAG, "Failed to send surface update");
 						break;
@@ -4525,11 +4708,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				}
 			}
 
-			/*
-			 * The return value of shadow_multiclient_consume is whether or not
-			 * the subscriber really consumes the event. It's not cared currently.
-			 */
-			(void)shadow_multiclient_consume(UpdateSubscriber);
+			/* the round, unless the frame took it already */
+			if (round)
+				(void)shadow_multiclient_consume(round);
 		}
 
 		WINPR_ASSERT(peer->CheckFileDescriptor);
@@ -4664,7 +4845,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		if (client->encoder->gfxHeld && client->activated && !client->suppressOutput &&
 		    !shadow_client_gfx_must_wait(client, &gfxstatus))
 		{
-			if (!shadow_client_send_surface_update_reading_input(client, &inputThread, &gfxstatus))
+			if (!shadow_client_send_frame(client, &gfxstatus, &frameCopy, &inputThread, nullptr))
 			{
 				WLog_ERR(TAG, "Failed to send surface update");
 				goto fail;
@@ -4758,6 +4939,7 @@ fail:
 
 	/* idle here: it reads the connection only while this thread encodes */
 	shadow_client_input_thread_stop(&inputThread);
+	shadow_client_frame_copy_free(&frameCopy);
 
 	/* The sound thread uses the channels: stop it first */
 	shadow_client_sound_thread_stop(client);
