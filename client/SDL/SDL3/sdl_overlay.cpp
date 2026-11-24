@@ -346,12 +346,9 @@ void SdlOverlay::clientRows(const char* rendererName, const std::string& hidpi)
 {
 	_client.clear();
 	_hidpi = hidpi;
-	std::string freerdp = freerdp_get_version_string();
-	const char* revision = freerdp_get_build_revision();
-	/* a build from outside a git tree says "n/a" */
-	if (revision && (strlen(revision) > 0) && (strcmp(revision, "n/a") != 0))
-		freerdp += std::string(" (") + revision + ")";
-	_client.emplace_back(sdl::overlay::Row{ "FreeRDP", freerdp });
+	_client.emplace_back(
+	    sdl::overlay::Row{ "FreeRDP", sdl::overlay::versionText(freerdp_get_version_string(),
+	                                                            freerdp_get_build_revision()) });
 	_client.emplace_back(
 	    sdl::overlay::Row{ "Build", sdl::overlay::buildSummary(freerdp_get_build_config()) });
 	_client.emplace_back(sdl::overlay::Row{ "SDL", version(SDL_GetVersion()) + ", SDL_ttf " +
