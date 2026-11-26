@@ -2522,6 +2522,7 @@ static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const rdpSha
 
 	encoder->gfxFrameOut = FALSE;
 	const UINT64 start = winpr_GetTickCount64NS();
+	const UINT32 frameIdBefore = encoder->frameId;
 	encoder->roundOpen = TRUE;
 	encoder->roundStarted = FALSE;
 
@@ -2572,6 +2573,9 @@ static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const rdpSha
 		else
 			encoder->gfxFrameOut = TRUE;
 	}
+	/* the same rule as one surface (shadow_client_send_surface_gfx): a round that sent no frame
+	 * gives its id back, whichever codecs found nothing to send */
+	shadow_encoder_unused_frame_id(encoder, frameIdBefore, encoder->gfxFrameOut);
 	encoder->roundOpen = FALSE;
 	encoder->roundCodec = nullptr;
 
