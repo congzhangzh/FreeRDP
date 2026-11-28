@@ -227,6 +227,17 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   add_test(NAME TestSDLMonitorRefresh COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLMonitorRefresh)
   set_property(TARGET TestSDLMonitorRefresh PROPERTY FOLDER "FreeRDP/Client/Test")
 
+  # the real SDL, its event queue only: what a display probe leaves in it
+  add_executable(TestSDLProbeEvents test/TestSDLProbeEvents.cpp)
+  if(NOT WITH_SDL_LINK_SHARED)
+    target_link_libraries(TestSDLProbeEvents PRIVATE SDL3::SDL3-static)
+  else()
+    target_link_libraries(TestSDLProbeEvents PRIVATE SDL3::SDL3)
+  endif()
+  set_target_properties(TestSDLProbeEvents PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLProbeEvents COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLProbeEvents)
+  set_property(TARGET TestSDLProbeEvents PROPERTY FOLDER "FreeRDP/Client/Test")
+
   add_executable(TestSDLServerLayout test/TestSDLServerLayout.cpp)
   target_link_libraries(TestSDLServerLayout PRIVATE freerdp)
   set_target_properties(TestSDLServerLayout PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
