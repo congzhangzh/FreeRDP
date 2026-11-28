@@ -7,6 +7,7 @@ set(${MODULE_PREFIX}_DRIVER ${MODULE_NAME}.c)
 
 set(${MODULE_PREFIX}_TESTS TestRingBuffer.c TestPodArrays.c TestEncodedTypes.c TestSmartcardPack.c
                            TestSmartcardOperations.c TestSignalEarlyTerm.c
+                           TestSignalCleanupHandlers.c
 )
 
 set(FUZZERS TestFuzzSmartcardOperations.c)
