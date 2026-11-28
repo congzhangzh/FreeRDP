@@ -704,10 +704,14 @@ static BOOL shadow_client_capabilities(freerdp_peer* peer)
 	return ret;
 }
 
+/* The client is active at its new size: the channel data held during the reactivation may go
+ * (shadow_client_drain_channels) */
 static void shadow_reset_desktop_resize(rdpShadowClient* client)
 {
 	WINPR_ASSERT(client);
+	EnterCriticalSection(&client->vcmLock);
 	client->resizeRequested = FALSE;
+	LeaveCriticalSection(&client->vcmLock);
 }
 
 WINPR_ATTR_NODISCARD
@@ -753,13 +757,20 @@ static BOOL shadow_send_desktop_resize(rdpShadowClient* client)
 		return FALSE;
 	if (!freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, resizeHeight))
 		return FALSE;
+	/* From the Deactivate All to the next activation the client takes nothing but the I/O
+	 * channel (a FreeRDP client drops the connection on "unexpected MCS channel id"): the channel
+	 * data waits until then. Set under the drain's lock, before the Deactivate All goes out, so
+	 * that no drain (the sound thread's included) can follow it. */
+	EnterCriticalSection(&client->vcmLock);
+	client->resizeRequested = TRUE;
+	client->resizeWidth = resizeWidth;
+	client->resizeHeight = resizeHeight;
+	LeaveCriticalSection(&client->vcmLock);
+
 	rc = update->DesktopResize(update->context);
 	WLog_INFO(TAG, "Client %s resize requested (%" PRIu32 "x%" PRIu32 "@%" PRIu32 ")",
 	          peer->hostname, resizeWidth, resizeHeight,
 	          freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth));
-	client->resizeRequested = TRUE;
-	client->resizeWidth = resizeWidth;
-	client->resizeHeight = resizeHeight;
 
 	return rc;
 }
@@ -3534,14 +3545,16 @@ static int shadow_client_subsystem_process_message(rdpShadowClient* client, wMes
 
 /* Puts the queued channel data on the wire. The client thread and the sound thread both do it,
  * one at a time, so that the chunks of a channel keep their order. Only the client thread opens
- * channels (autoOpen). */
+ * channels (autoOpen). While a resize reactivation is in flight the data stays queued: it goes
+ * once the client is active again (shadow_send_desktop_resize). */
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_drain_channels(rdpShadowClient* client, BOOL autoOpen)
 {
 	WINPR_ASSERT(client);
 
 	EnterCriticalSection(&client->vcmLock);
-	const BOOL rc = WTSVirtualChannelManagerCheckFileDescriptorEx(client->vcm, autoOpen);
+	const BOOL rc = client->resizeRequested ||
+	                WTSVirtualChannelManagerCheckFileDescriptorEx(client->vcm, autoOpen);
 	LeaveCriticalSection(&client->vcmLock);
 	return rc;
 }
@@ -3894,7 +3907,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 			nCount += tmp;
 		}
-		events[nCount++] = ChannelEvent;
+		/* channel data held during a reactivation: its event would wake this loop for nothing */
+		if (!client->resizeRequested)
+			events[nCount++] = ChannelEvent;
 		events[nCount++] = MessageQueue_Event(MsgQueue);
 
 #if defined(CHANNEL_RDPGFX_SERVER)
