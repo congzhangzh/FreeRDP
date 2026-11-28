@@ -313,10 +313,15 @@ static BOOL check_gfx_codecs(const rdpSettings* settings, BOOL av1, BOOL av2)
 	WINPR_UNUSED(av2);
 #endif
 	/* a codec picked: the clients' default order and its HEVC are not used */
-	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder) != 0)
+	const UINT32 picked = (av1 && !av2) ? RDPGFX_CODEC_ORDER_AV1
+	                      : (av2 && !av1)
+	                          ? RDPGFX_CODEC_ORDER_AV2
+	                          : freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder);
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder) != picked)
 	{
-		TEST_FAILURE("Expected no GfxCodecOrder with a codec picked, got 0x%08" PRIx32 "!\n",
-		             freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder));
+		TEST_FAILURE("Expected GfxCodecOrder 0x%08" PRIx32 " (the codec picked), got 0x%08" PRIx32
+		             "!\n",
+		             picked, freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder));
 		result = FALSE;
 	}
 #if defined(WITH_GFX_AZURE)
@@ -382,23 +387,68 @@ static void setup_settings_default_order(rdpSettings* settings)
 }
 
 #if defined(WITH_GFX_AZURE)
-/* /gfx:HEVC:i444 names a codec: no default order, HEVC 4:4:4 as asked */
-static BOOL check_settings_gfx_hevc_i444(rdpSettings* settings)
+/* /gfx:HEVC... is a pick like the others: only the codecs named, in their order */
+static BOOL check_gfx_hevc(const rdpSettings* settings, BOOL hevc444, UINT32 order, BOOL av1,
+                           BOOL h264)
 {
 	BOOL result = TRUE;
-	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder) != 0)
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder) != order)
 	{
-		TEST_FAILURE("Expected no default GfxCodecOrder with /gfx:HEVC named!\n");
+		TEST_FAILURE("Expected GfxCodecOrder 0x%08" PRIx32 ", got 0x%08" PRIx32 "!\n", order,
+		             freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder));
 		result = FALSE;
 	}
 	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC) ||
-	    !freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444))
+	    (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444) != hevc444))
 	{
-		TEST_FAILURE("Expected HEVC 4:4:4 as asked by /gfx:HEVC:i444!\n");
+		TEST_FAILURE("Expected HEVC on, HEVC444 %d!\n", hevc444);
+		result = FALSE;
+	}
+#if defined(WITH_GFX_AV1)
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV1) != av1)
+	{
+		TEST_FAILURE("Expected GfxCodecAV1 = %d!\n", av1);
+		result = FALSE;
+	}
+#else
+	WINPR_UNUSED(av1);
+#endif
+#if defined(WITH_GFX_AV2)
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV2))
+	{
+		TEST_FAILURE("Expected GfxCodecAV2 = FALSE, not named!\n");
+		result = FALSE;
+	}
+#endif
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxH264) != h264)
+	{
+		TEST_FAILURE("Expected GfxH264 = %d!\n", h264);
 		result = FALSE;
 	}
 	return result;
 }
+
+static BOOL check_settings_gfx_hevc_i444(rdpSettings* settings)
+{
+	return check_gfx_hevc(settings, TRUE, RDPGFX_CODEC_ORDER_HEVC, FALSE, FALSE);
+}
+
+/* HEVC alone: the others not offered (like /gfx:AV1) */
+static BOOL check_settings_gfx_hevc_i420(rdpSettings* settings)
+{
+	return check_gfx_hevc(settings, FALSE, RDPGFX_CODEC_ORDER_HEVC, FALSE, FALSE);
+}
+
+#if defined(WITH_GFX_AV1) && defined(WITH_GFX_H264)
+/* freerdp-tk's HEVC entry: HEVC, then AV1, then H.264 4:2:0 */
+static BOOL check_settings_gfx_hevc_av1_avc420(rdpSettings* settings)
+{
+	return check_gfx_hevc(settings, FALSE,
+	                      RDPGFX_CODEC_ORDER_HEVC | (RDPGFX_CODEC_ORDER_AV1 << 4) |
+	                          (RDPGFX_CODEC_ORDER_AVC420 << 8),
+	                      TRUE, TRUE);
+}
+#endif
 #endif
 
 /* the default: no codec picked, both AV codecs offered, in the clients' own order */
@@ -669,7 +719,7 @@ typedef struct
 } test;
 
 // NOLINTBEGIN(bugprone-suspicious-missing-comma)
-/* /gfx-codec-order:progressive,RFX: the order kept, those two offered, nothing else */
+/* /gfx:progressive,RFX: in that order, those two offered, nothing else */
 static BOOL check_settings_gfx_codec_order(rdpSettings* settings)
 {
 	BOOL result = TRUE;
@@ -700,7 +750,7 @@ static BOOL check_settings_gfx_codec_order(rdpSettings* settings)
 	{
 		if (freerdp_settings_get_bool(settings, off[x]))
 		{
-			TEST_FAILURE("Expected %s = FALSE, the order does not name it!\n",
+			TEST_FAILURE("Expected %s = FALSE, /gfx: does not name it!\n",
 			             freerdp_settings_get_name_for_key(off[x]));
 			result = FALSE;
 		}
@@ -709,7 +759,7 @@ static BOOL check_settings_gfx_codec_order(rdpSettings* settings)
 }
 
 #if defined(WITH_GFX_AV1) && defined(WITH_GFX_AV2)
-/* /gfx-codec-order:AV1,AV2: AV1 first, both offered */
+/* /gfx:AV1,AV2: AV1 first, both offered */
 static BOOL check_settings_gfx_codec_order_av(rdpSettings* settings)
 {
 	BOOL result = TRUE;
@@ -758,12 +808,12 @@ static BOOL check_settings_codec_first_hardware(rdpSettings* settings)
 }
 #endif
 
-/* no order given: none */
+/* a refused /gfx: list: no order */
 static BOOL check_settings_no_codec_order(rdpSettings* settings)
 {
 	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder) != 0)
 	{
-		TEST_FAILURE("Expected no GfxCodecOrder without /gfx-codec-order!\n");
+		TEST_FAILURE("Expected no GfxCodecOrder after a refused /gfx: list!\n");
 		return FALSE;
 	}
 	return TRUE;
@@ -966,20 +1016,19 @@ static const test tests[] = {
 #endif
 	{ 0,
 	  check_settings_gfx_codec_order,
-	  { "testfreerdp", "/gfx-codec-order:progressive,RFX", "/v:test.freerdp.com", nullptr },
+	  { "testfreerdp", "/gfx:progressive,RFX", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 	{ 0,
 	  check_settings_gfx_codec_order,
-	  { "testfreerdp", "/network:auto", "/gfx-codec-order:PROGRESSIVE,rfx", "/v:test.freerdp.com",
-	    nullptr },
+	  { "testfreerdp", "/network:auto", "/gfx:PROGRESSIVE,rfx", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
 	  check_settings_no_codec_order,
-	  { "testfreerdp", "/gfx-codec-order:RFX,RFX", "/v:test.freerdp.com", nullptr },
+	  { "testfreerdp", "/gfx:RFX,RFX", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
-	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	{ COMMAND_LINE_ERROR,
 	  check_settings_no_codec_order,
-	  { "testfreerdp", "/gfx-codec-order:nocodec", "/v:test.freerdp.com", nullptr },
+	  { "testfreerdp", "/gfx:nocodec", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 	{ 0,
 	  check_settings_gfx_default_order,
@@ -1018,7 +1067,7 @@ static const test tests[] = {
 #if defined(WITH_GFX_AV1) && defined(WITH_GFX_AV2)
 	{ 0,
 	  check_settings_gfx_codec_order_av,
-	  { "testfreerdp", "/gfx-codec-order:AV1,AV2", "/v:test.freerdp.com", nullptr },
+	  { "testfreerdp", "/gfx:AV1,AV2", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #endif
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
@@ -1084,6 +1133,16 @@ static const test tests[] = {
 	  check_settings_gfx_hevc_i444,
 	  { "testfreerdp", "/gfx:HEVC:i444", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_hevc_i420,
+	  { "testfreerdp", "/gfx:HEVC:i420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#if defined(WITH_GFX_AV1) && defined(WITH_GFX_H264)
+	{ 0,
+	  check_settings_gfx_hevc_av1_avc420,
+	  { "testfreerdp", "/gfx:HEVC:i420,AV1,AVC420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
 #endif
 #if defined(WITH_GFX_AV1) && defined(WITH_GFX_AV2)
 	{ 0,

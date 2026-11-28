@@ -30,9 +30,9 @@ extern "C"
 #endif
 
 	/** The client's own order of its capability sets: a client lists them from the least to the
-	 *  most preferred (FreeRDP's /gfx-codec-order puts the codec it wants last; a client without
-	 *  an order lists them ascending, 8.0 ... 10.7, 11.x, FRDP_1, FRDP_2, which is the server's
-	 *  own order). The versions are the client's sets from its last to its first, those of
+	 *  most preferred (a FreeRDP client's /gfx: list puts the codec it names first last; a client
+	 * without an order lists them ascending, 8.0 ... 10.7, 11.x, FRDP_1, FRDP_2, which is the
+	 * server's own order). The versions are the client's sets from its last to its first, those of
 	 *  supported (the server's versions, which the build and the server's switches allow), each
 	 *  once. A set whose own codec the server does not send this client (FRDP_2: AV2, FRDP_1:
 	 *  AV1, 11.x: HEVC) goes after all the others: a client that asks HEVC first and AV1 next

@@ -2209,104 +2209,32 @@ static BOOL parseSizeValue(const char* input, unsigned long* v1, unsigned long* 
 	return TRUE;
 }
 
+/* the next codec of a /gfx: list in FreeRDP_GfxCodecOrder's 4-bit slots; a codec named twice
+ * or too many codecs: FALSE */
 WINPR_ATTR_NODISCARD
-/* /gfx-codec-order: the codecs named are offered, in that order (FreeRDP_GfxCodecOrder), the
- * others are not, as with a /gfx pick */
-WINPR_ATTR_NODISCARD
-static int parse_gfx_codec_order(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
+static BOOL gfx_order_add(UINT32* order, size_t* slots, RDPGFX_CODEC_ORDER code)
 {
-	WINPR_ASSERT(settings);
-	WINPR_ASSERT(arg);
-
-	static const struct
+	WINPR_ASSERT(order);
+	WINPR_ASSERT(slots);
+	for (size_t x = 0; x < *slots; x++)
 	{
-		const char* name;
-		RDPGFX_CODEC_ORDER code;
-	} codecs[] = {
-#if defined(WITH_GFX_AV2)
-		{ "AV2", RDPGFX_CODEC_ORDER_AV2 },
-#endif
-#if defined(WITH_GFX_AV1)
-		{ "AV1", RDPGFX_CODEC_ORDER_AV1 },
-#endif
-#if defined(WITH_GFX_AZURE)
-		{ "HEVC", RDPGFX_CODEC_ORDER_HEVC },
-#endif
-#if defined(WITH_GFX_H264)
-		{ "AVC444", RDPGFX_CODEC_ORDER_AVC444 }, { "AVC420", RDPGFX_CODEC_ORDER_AVC420 },
-#endif
-		{ "RFX", RDPGFX_CODEC_ORDER_RFX },       { "progressive", RDPGFX_CODEC_ORDER_PROGRESSIVE },
-	};
-
-	if (!arg->Value)
-		return COMMAND_LINE_ERROR_MISSING_VALUE;
-
-	int rc = CHANNEL_RC_OK;
-	size_t count = 0;
-	char** list = CommandLineParseCommaSeparatedValues(arg->Value, &count);
-	if (!list || (count == 0) || (count > RDPGFX_CODEC_ORDER_MAX_SLOTS))
-		rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
-
-	UINT32 order = 0;
-	BOOL named[RDPGFX_CODEC_ORDER_MAX_SLOTS] = WINPR_C_ARRAY_INIT;
-	for (size_t x = 0; (rc == CHANNEL_RC_OK) && (x < count); x++)
-	{
-		size_t found = ARRAYSIZE(codecs);
-		for (size_t y = 0; y < ARRAYSIZE(codecs); y++)
+		if (((*order >> (4 * x)) & 0x0f) == (UINT32)code)
 		{
-			if (_stricmp(list[x], codecs[y].name) == 0)
-				found = y;
-		}
-		if (found == ARRAYSIZE(codecs))
-		{
-			WLog_ERR(TAG, "/gfx-codec-order: no codec '%s' in this build", list[x]);
-			rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
-		}
-		else if (named[codecs[found].code])
-		{
-			WLog_ERR(TAG, "/gfx-codec-order: '%s' twice", list[x]);
-			rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
-		}
-		else
-		{
-			named[codecs[found].code] = TRUE;
-			order |= (UINT32)codecs[found].code << (4 * x);
+			WLog_ERR(TAG, "/gfx: a codec is named twice");
+			return FALSE;
 		}
 	}
-	CommandLineParserFree(list);
-	if (rc != CHANNEL_RC_OK)
-		return rc;
-
-	if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecOrder, order) ||
-	    !freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, TRUE) ||
-#if defined(WITH_GFX_AV2)
-	    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, named[RDPGFX_CODEC_ORDER_AV2]) ||
-#endif
-#if defined(WITH_GFX_AV1)
-	    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV1, named[RDPGFX_CODEC_ORDER_AV1]) ||
-#endif
-#if defined(WITH_GFX_AZURE)
-	    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC,
-	                               named[RDPGFX_CODEC_ORDER_HEVC]) ||
-	    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
-	                               named[RDPGFX_CODEC_ORDER_HEVC]) ||
-#endif
-	    !freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, named[RDPGFX_CODEC_ORDER_AVC444]) ||
-	    !freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444v2,
-	                               named[RDPGFX_CODEC_ORDER_AVC444]) ||
-	    !freerdp_settings_set_bool(settings, FreeRDP_GfxH264, named[RDPGFX_CODEC_ORDER_AVC420]) ||
-	    !freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec,
-	                               named[RDPGFX_CODEC_ORDER_RFX]) ||
-	    !freerdp_settings_set_bool(settings, FreeRDP_GfxProgressive,
-	                               named[RDPGFX_CODEC_ORDER_PROGRESSIVE]))
-		return COMMAND_LINE_ERROR;
-	return CHANNEL_RC_OK;
+	if (*slots >= RDPGFX_CODEC_ORDER_MAX_SLOTS)
+		return FALSE;
+	*order |= ((UINT32)code) << (4 * (*slots));
+	(*slots)++;
+	return TRUE;
 }
 
+WINPR_ATTR_NODISCARD
 static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT_A* args)
 {
-	/* /gfx-codec-order after /gfx: what it offers wins */
-	const char* arguments[] = { "network", "gfx", "rfx", "bpp", "gfx-codec-order" };
+	const char* arguments[] = { "network", "gfx", "rfx", "bpp" };
 	WINPR_ASSERT(settings);
 	WINPR_ASSERT(args);
 
@@ -2367,15 +2295,6 @@ static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT
 				if (rc != 0)
 					return fail_at(p, rc);
 				garg = TRUE;
-			}
-			break;
-			case 4:
-			{
-				const int rc = parse_gfx_codec_order(settings, p);
-				if (rc != 0)
-					return fail_at(p, rc);
-				garg = TRUE;
-				codecNamed = TRUE;
 			}
 			break;
 			default:
@@ -2699,8 +2618,12 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 #if defined(WITH_GFX_AZURE)
 			BOOL GfxHEVC = FALSE;
 #endif
-			/* A codec named and on is picked: then the codecs not picked are offered no more. */
+			/* A codec named and on is picked: then the codecs not picked are offered no more.
+			 * The codecs picked are preferred in the order they are named (FreeRDP_GfxCodecOrder).
+			 */
 			BOOL codecSelected = FALSE;
+			UINT32 order = 0;
+			size_t slots = 0;
 
 			for (size_t x = 0; x < count; x++)
 			{
@@ -2713,6 +2636,8 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					else
 						GfxAVC444 = bval != PARSE_OFF;
+					if (GfxAVC444 && !gfx_order_add(&order, &slots, RDPGFX_CODEC_ORDER_AVC444))
+						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					codecSelected = TRUE;
 				}
 				else if (option_starts_with("AVC420", val))
@@ -2722,6 +2647,8 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					else
 						GfxH264 = bval != PARSE_OFF;
+					if (GfxH264 && !gfx_order_add(&order, &slots, RDPGFX_CODEC_ORDER_AVC420))
+						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					codecSelected = TRUE;
 				}
 				else if (option_starts_with("AVC-mixed", val))
@@ -2742,6 +2669,8 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					else
 						RemoteFxCodec = bval != PARSE_OFF;
+					if (RemoteFxCodec && !gfx_order_add(&order, &slots, RDPGFX_CODEC_ORDER_RFX))
+						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					codecSelected = TRUE;
 				}
 				else if (option_starts_with("progressive", val))
@@ -2751,6 +2680,9 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					else
 						GfxProgressive = bval != PARSE_OFF;
+					if (GfxProgressive &&
+					    !gfx_order_add(&order, &slots, RDPGFX_CODEC_ORDER_PROGRESSIVE))
+						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					codecSelected = TRUE;
 				}
 				else if (option_starts_with("mask:", val))
@@ -2828,7 +2760,11 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						/* AV1:off alone turns AV1 off and leaves the others as they are */
 						GfxAV1 = enabled;
 						if (enabled)
+						{
 							codecSelected = TRUE;
+							if (!gfx_order_add(&order, &slots, RDPGFX_CODEC_ORDER_AV1))
+								rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+						}
 						if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV1, enabled))
 							rc = COMMAND_LINE_ERROR;
 						else if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV1Profile,
@@ -2866,7 +2802,11 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						/* AV2:off alone turns AV2 off and leaves the others as they are */
 						GfxAV2 = enabled;
 						if (enabled)
+						{
 							codecSelected = TRUE;
+							if (!gfx_order_add(&order, &slots, RDPGFX_CODEC_ORDER_AV2))
+								rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+						}
 						if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, enabled))
 							rc = COMMAND_LINE_ERROR;
 						else if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV2Profile,
@@ -2909,6 +2849,13 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444, GfxHEVC))
 							rc = COMMAND_LINE_ERROR;
 					}
+					/* HEVC named and on is a pick too: the codecs not named are not offered */
+					if (GfxHEVC && (rc == CHANNEL_RC_OK))
+					{
+						codecSelected = TRUE;
+						if (!gfx_order_add(&order, &slots, RDPGFX_CODEC_ORDER_HEVC))
+							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+					}
 				}
 #endif
 				else
@@ -2937,21 +2884,17 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, GfxAV2))
 					rc = COMMAND_LINE_ERROR;
 #endif
-				/* nor HEVC, nor an order set before (the clients' default from an .rdp file) */
+				/* nor HEVC; the order is the one named (it replaces the clients' default an .rdp
+				 * file set) */
 #if defined(WITH_GFX_AZURE)
 				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, GfxHEVC))
 					rc = COMMAND_LINE_ERROR;
 #endif
-				if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecOrder, 0))
+				if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecOrder, order))
 					rc = COMMAND_LINE_ERROR;
 			}
 			if (codecNamed)
-			{
 				*codecNamed = codecSelected;
-#if defined(WITH_GFX_AZURE)
-				*codecNamed |= GfxHEVC;
-#endif
-			}
 		}
 		CommandLineParserFree(ptr);
 		if (rc != CHANNEL_RC_OK)
@@ -5915,10 +5858,6 @@ static int parse_command_line(rdpSettings* settings, const COMMAND_LINE_ARGUMENT
 				return fail_at(arg, COMMAND_LINE_ERROR_UNEXPECTED_VALUE);
 		}
 		CommandLineSwitchCase(arg, "gfx")
-		{
-			/* applied before the other options: see prepare_default_settings */
-		}
-		CommandLineSwitchCase(arg, "gfx-codec-order")
 		{
 			/* applied before the other options: see prepare_default_settings */
 		}
