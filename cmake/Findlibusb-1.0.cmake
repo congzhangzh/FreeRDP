@@ -46,14 +46,37 @@ if(LIBUSB_1_LIBRARIES AND LIBUSB_1_INCLUDE_DIRS)
   # in cache already
   set(LIBUSB_FOUND TRUE)
 else(LIBUSB_1_LIBRARIES AND LIBUSB_1_INCLUDE_DIRS)
-  find_path(LIBUSB_1_INCLUDE_DIR NAMES libusb.h PATHS /usr/include /usr/local/include /sw/include
+  # libusb's own pkg-config file, when there is one, says where it is and, for a static
+  # libusb-1.0.a, what it needs linked after it (Libs.private: on macOS libobjc and the IOKit,
+  # CoreFoundation and Security frameworks, on Linux libudev when built with udev)
+  find_package(PkgConfig QUIET)
+  if(PKG_CONFIG_FOUND)
+    pkg_check_modules(PC_LIBUSB_1 QUIET libusb-1.0)
+  endif()
+
+  find_path(LIBUSB_1_INCLUDE_DIR NAMES libusb.h HINTS ${PC_LIBUSB_1_INCLUDE_DIRS} PATHS /usr/include /usr/local/include
+                                                                                        /sw/include
             PATH_SUFFIXES libusb-1.0
   )
 
-  find_library(LIBUSB_1_LIBRARY NAMES libusb-1.0 usb-1.0 usb PATHS /usr/lib /usr/local/lib /sw/lib)
+  find_library(
+    LIBUSB_1_LIBRARY NAMES libusb-1.0 usb-1.0 usb HINTS ${PC_LIBUSB_1_LIBRARY_DIRS} PATHS /usr/lib /usr/local/lib
+                                                                                          /sw/lib
+  )
 
   set(LIBUSB_1_INCLUDE_DIRS ${LIBUSB_1_INCLUDE_DIR})
   set(LIBUSB_1_LIBRARIES ${LIBUSB_1_LIBRARY})
+
+  if(PC_LIBUSB_1_FOUND AND LIBUSB_1_LIBRARY MATCHES "\\.a$")
+    # -l<name> of the private libraries (libusb itself is LIBUSB_1_LIBRARY), then the rest of
+    # the flags as they are (-Wl,-framework,IOKit, -pthread)
+    foreach(lib IN LISTS PC_LIBUSB_1_STATIC_LIBRARIES)
+      if(NOT lib STREQUAL "usb-1.0")
+        list(APPEND LIBUSB_1_LIBRARIES ${lib})
+      endif()
+    endforeach()
+    list(APPEND LIBUSB_1_LIBRARIES ${PC_LIBUSB_1_STATIC_LDFLAGS_OTHER})
+  endif()
 
   if(LIBUSB_1_INCLUDE_DIRS AND LIBUSB_1_LIBRARIES)
     set(LIBUSB_1_FOUND TRUE)
