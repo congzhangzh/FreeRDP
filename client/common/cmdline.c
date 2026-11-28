@@ -77,6 +77,7 @@
 
 #include <openssl/tls1.h>
 #include "cmdline.h"
+#include "gfx_default_order.h"
 
 #include <freerdp/log.h>
 #define TAG CLIENT_TAG("common.cmdline")
@@ -137,7 +138,8 @@ WINPR_ATTR_NODISCARD
 static int parse_network_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg);
 
 WINPR_ATTR_NODISCARD
-static int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg);
+static int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
+                             BOOL* codecNamed);
 
 WINPR_ATTR_NODISCARD
 static const char* option_starts_with(const char* what, const char* val);
@@ -2321,6 +2323,7 @@ static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT
 	 */
 	BOOL narg = FALSE;
 	BOOL garg = FALSE;
+	BOOL codecNamed = FALSE; /* a GFX codec named on the command line */
 	for (size_t x = 0; x < ARRAYSIZE(arguments); x++)
 	{
 		const char* arg = arguments[x];
@@ -2342,10 +2345,12 @@ static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT
 			break;
 			case 1:
 			{
-				int rc = parse_gfx_options(settings, p);
+				BOOL named = FALSE;
+				int rc = parse_gfx_options(settings, p, &named);
 				if (rc != 0)
 					return fail_at(p, rc);
 				garg = TRUE;
+				codecNamed |= named;
 			}
 			break;
 			case 2:
@@ -2353,6 +2358,7 @@ static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT
 				if (!freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, enable))
 					return fail_at(p, COMMAND_LINE_ERROR);
 				garg = TRUE;
+				codecNamed = TRUE;
 			}
 			break;
 			case 3:
@@ -2369,6 +2375,7 @@ static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT
 				if (rc != 0)
 					return fail_at(p, rc);
 				garg = TRUE;
+				codecNamed = TRUE;
 			}
 			break;
 			default:
@@ -2381,6 +2388,11 @@ static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT
 		if (!freerdp_set_connection_type(settings, CONNECTION_TYPE_AUTODETECT))
 			return -1;
 	}
+
+	/* no codec named (a bare /gfx names none): the clients' own order, HEVC, AV1, AV2, ...
+	 * (WITH_GFX_CLIENT_ORDER_DEFAULT) */
+	if (!codecNamed && !freerdp_client_gfx_set_default_order(settings))
+		return -1;
 
 	if (!garg)
 	{
@@ -2656,7 +2668,7 @@ static int parse_tls_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_
 	return 0;
 }
 
-int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
+int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg, BOOL* codecNamed)
 {
 	WINPR_ASSERT(settings);
 	WINPR_ASSERT(arg);
@@ -2683,6 +2695,9 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 #endif
 #if defined(WITH_GFX_AV2)
 			BOOL GfxAV2 = FALSE;
+#endif
+#if defined(WITH_GFX_AZURE)
+			BOOL GfxHEVC = FALSE;
 #endif
 			/* A codec named and on is picked: then the codecs not picked are offered no more. */
 			BOOL codecSelected = FALSE;
@@ -2868,6 +2883,7 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 					{
 						if (_stricmp("hevc:i420", val) == 0)
 						{
+							GfxHEVC = TRUE;
 							if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, TRUE))
 								rc = COMMAND_LINE_ERROR;
 							else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
@@ -2876,6 +2892,7 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 						}
 						else if (_stricmp("hevc:i444", val) == 0)
 						{
+							GfxHEVC = TRUE;
 							if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, TRUE))
 								rc = COMMAND_LINE_ERROR;
 							else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
@@ -2885,12 +2902,13 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 						else
 							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					}
-					else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC,
-					                                    bval != PARSE_OFF))
-						rc = COMMAND_LINE_ERROR;
-					else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
-					                                    bval != PARSE_OFF))
-						rc = COMMAND_LINE_ERROR;
+					else
+					{
+						GfxHEVC = bval != PARSE_OFF;
+						if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, GfxHEVC) ||
+						    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444, GfxHEVC))
+							rc = COMMAND_LINE_ERROR;
+					}
 				}
 #endif
 				else
@@ -2918,6 +2936,20 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 #if defined(WITH_GFX_AV2)
 				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, GfxAV2))
 					rc = COMMAND_LINE_ERROR;
+#endif
+				/* nor HEVC, nor an order set before (the clients' default from an .rdp file) */
+#if defined(WITH_GFX_AZURE)
+				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, GfxHEVC))
+					rc = COMMAND_LINE_ERROR;
+#endif
+				if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecOrder, 0))
+					rc = COMMAND_LINE_ERROR;
+			}
+			if (codecNamed)
+			{
+				*codecNamed = codecSelected;
+#if defined(WITH_GFX_AZURE)
+				*codecNamed |= GfxHEVC;
 #endif
 			}
 		}
@@ -5038,7 +5070,7 @@ static int parse_deprecated_command_line(rdpSettings* settings, const COMMAND_LI
 	CommandLineSwitchCase(arg, "gfx-h264")
 	{
 		WLog_WARN(TAG, "/gfx-h264 is deprecated, use /gfx:avc420 instead");
-		int rc = parse_gfx_options(settings, arg);
+		int rc = parse_gfx_options(settings, arg, nullptr);
 		if (rc != 0)
 			return fail_at(arg, rc);
 	}

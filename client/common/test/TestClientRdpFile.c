@@ -429,6 +429,36 @@ static bool test_data(const char* json, const void* data, size_t len, bool unche
 	    !freerdp_settings_set_bool(expect, FreeRDP_GfxAVC444v2, FALSE))
 		goto fail;
 #endif
+	/* and with WITH_GFX_CLIENT_ORDER_DEFAULT the clients' own order: HEVC (4:2:0), AV1, AV2,
+	 * AVC444, AVC420, RFX, progressive, of the codecs of the build (the checked load applies the
+	 * connection type, the unchecked one does not) */
+#if defined(WITH_GFX_CLIENT_ORDER_DEFAULT)
+	if (!unchecked)
+	{
+		const UINT32 codes[] = {
+#if defined(WITH_GFX_AZURE)
+			3,
+#endif
+#if defined(WITH_GFX_AV1)
+			2,
+#endif
+#if defined(WITH_GFX_AV2)
+			1,
+#endif
+			4, 5, 6, 7
+		};
+		UINT32 order = 0;
+		for (size_t x = 0; x < ARRAYSIZE(codes); x++)
+			order |= codes[x] << (4 * x);
+		if (!freerdp_settings_set_uint32(expect, FreeRDP_GfxCodecOrder, order))
+			goto fail;
+#if defined(WITH_GFX_AZURE)
+		if (!freerdp_settings_set_bool(expect, FreeRDP_GfxCodecHEVC, TRUE) ||
+		    !freerdp_settings_set_bool(expect, FreeRDP_GfxCodecHEVC444, FALSE))
+			goto fail;
+#endif
+	}
+#endif
 	WLog_Print(log, WLOG_INFO, "Test case '%s'", json);
 	if (freerdp_settings_print_diff(log, WLOG_ERROR, expect, settings))
 		goto fail;

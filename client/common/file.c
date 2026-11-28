@@ -54,6 +54,8 @@
 #include <winpr/crt.h>
 #include <winpr/path.h>
 #include <freerdp/log.h>
+
+#include "gfx_default_order.h"
 #define TAG CLIENT_TAG("common")
 
 /*#define DEBUG_CLIENT_FILE	1*/
@@ -2803,6 +2805,9 @@ static BOOL freerdp_set_connection_type_from_file(const rdpFile* file, rdpSettin
 #endif
 			if (!freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, TRUE) ||
 			    !freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, TRUE))
+				return FALSE;
+			/* the clients' own GFX order, as on a command line that names no codec */
+			if (!freerdp_client_gfx_set_default_order(settings))
 				return FALSE;
 			break;
 		default:

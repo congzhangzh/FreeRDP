@@ -40,3 +40,12 @@ foreach(test ${${MODULE_PREFIX}_TESTS})
 endforeach()
 
 set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "FreeRDP/Client/Test")
+
+# the parse path never asks whether a decoder exists (no-decoder-probe.cmake says why)
+set(CLIENT_PARSE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../cmdline.c" "${CMAKE_CURRENT_SOURCE_DIR}/../file.c"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/../gfx_default_order.c"
+)
+add_test(NAME TestClientParseNoDecoderProbe
+         COMMAND ${CMAKE_COMMAND} "-DSOURCES=${CLIENT_PARSE_SOURCES}" -P
+                 "${CMAKE_CURRENT_SOURCE_DIR}/no-decoder-probe.cmake"
+)

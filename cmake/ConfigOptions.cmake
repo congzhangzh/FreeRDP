@@ -144,6 +144,10 @@ option(WITH_GFX_H264_DEFAULT
        "Clients offer H.264 (AVC420, AVC444) when no codec is asked for (/gfx, /network:auto, an .rdp file's autodetect)"
        ON
 )
+option(WITH_GFX_CLIENT_ORDER_DEFAULT
+       "Clients that name no GFX codec prefer HEVC (4:2:0, where they decode it), then AV1, then AV2, then the others"
+       ON
+)
 include(ConfigOptionsVideoToolbox)
 include(DetectIntrinsicSupport)
 cmake_dependent_option(WITH_H264_WEBCODECS "Decode H.264 with the browser's WebCodecs API" ON "EMSCRIPTEN" OFF)
