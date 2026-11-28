@@ -22,6 +22,8 @@ set(MODULE_NAME "freerdp-shadow")
 set(SRCS
     shadow_client.c
     shadow_client.h
+    shadow_caps_order.c
+    shadow_caps_order.h
     shadow_autodetect.c
     shadow_autodetect.h
     shadow_lobby.c

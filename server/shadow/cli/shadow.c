@@ -145,11 +145,17 @@ int main(int argc, char** argv)
 		  "The configuration file: FREERDP_SHADOW_* settings as KEY=VALUE lines, under the "
 		  "environment's and the command line's (default: shadow/shadow.conf in the FreeRDP "
 		  "config directory, if there is one)" },
+		{ "gfx-client-order", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
+		  "Confirm the GFX capability set the client prefers (the last it lists) of those the "
+		  "server can serve; one whose codec the server does not send comes after the others. "
+		  "On by default; -gfx-client-order: the server's own order (/gfx-codec-order)" },
 		{ "gfx-codec-order", COMMAND_LINE_VALUE_REQUIRED, "<codec>[,<codec>...]", nullptr, nullptr,
 		  -1, nullptr,
 		  "The order the GFX codecs are tried in, of av2, av1, hevc, avc444, avc420, rfx, "
 		  "progressive, planar: the ones given first, the others after them in this order. It "
-		  "only ranks: the /gfx-<codec> switches and the client decide which can be used" },
+		  "only ranks: the /gfx-<codec> switches and the client decide which can be used. With "
+		  "/gfx-client-order (the default) the client picks the capability set and this order "
+		  "ranks the codecs that set allows" },
 		{ "gfx-progressive", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 		  "Allow GFX progressive codec" },
 		{ "gfx-rfx", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
