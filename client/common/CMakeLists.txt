@@ -29,6 +29,8 @@ set(SRCS
     cmdline.c
     cmdline.h
     file.c
+    gfx_default_order.c
+    gfx_default_order.h
     client_cliprdr_file.c
     geometry.c
     monitor.c
