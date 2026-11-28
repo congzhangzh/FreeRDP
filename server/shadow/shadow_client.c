@@ -41,6 +41,7 @@
 #include "shadow_rfx_dirty.h"
 #include "shadow_autodetect.h"
 #include "shadow_stats_ipc.h"
+#include "shadow_caps_order.h"
 #if defined(WITH_GFX_AZURE)
 #include "shadow_gfx_caps.h"
 #endif
@@ -1462,7 +1463,7 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 
 	UINT32 capsVersions[16] = WINPR_C_ARRAY_INIT;
 	WINPR_ASSERT(client->server);
-	const size_t capsCount =
+	size_t capsCount =
 	    shadow_client_caps_order(client->server, capsVersions, ARRAYSIZE(capsVersions));
 
 	const BOOL h264 = freerdp_codec_supported(&client->context, FREERDP_CODEC_AVC420, TRUE) ||
@@ -1522,6 +1523,20 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 			return ERROR_INTERNAL_ERROR;
 	}
 #endif
+
+	/* the client's own order of the versions the server supports (shadow_caps_order.h), once
+	 * the server knows which codecs it sends this client */
+	if (client->server->GfxFollowClientCapsOrder)
+	{
+		UINT32 ordered[ARRAYSIZE(capsVersions)] = WINPR_C_ARRAY_INIT;
+		capsCount = shadow_caps_client_order(
+		    capsAdvertise->capsSets, capsAdvertise->capsSetCount, capsVersions, capsCount,
+		    freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV2),
+		    freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV1),
+		    freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC), ordered,
+		    ARRAYSIZE(ordered));
+		memcpy(capsVersions, ordered, sizeof(ordered));
+	}
 
 	for (size_t x = 0; x < capsCount; x++)
 	{

@@ -917,6 +917,10 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 		{
 			/* read before the other options: shadow_server_load_config() */
 		}
+		CommandLineSwitchCase(arg, "gfx-client-order")
+		{
+			server->GfxFollowClientCapsOrder = (arg->Value != nullptr);
+		}
 		CommandLineSwitchCase(arg, "gfx-codec-order")
 		{
 			if (!shadow_server_parse_codec_order(server, arg->Value))
@@ -1916,6 +1920,10 @@ static void shadow_server_env_defaults(rdpShadowServer* server)
 	/* /gfx-stats-period: write the counters of each client every so many seconds; 0 (the default):
 	 * only when their logger is at DEBUG or TRACE */
 	server->statsPeriod = shadow_server_env_u32("FREERDP_SHADOW_GFX_STATS_PERIOD", 0, 0, 3600);
+
+	/* /gfx-client-order: the client's order of its GFX capability sets, on unless 0 */
+	server->GfxFollowClientCapsOrder =
+	    shadow_server_env_u32("FREERDP_SHADOW_GFX_CLIENT_ORDER", 1, 0, 1) != 0;
 
 	/* /framerate's value, for a server started with no command line of its own (a session
 	 * manager's); a wrong one is logged and the rates stay each their own */

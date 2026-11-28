@@ -365,6 +365,12 @@ extern "C"
 		/** /monitors: one monitor, all of them, or the subsystem's default
 		 *  @since version 3.34.0 */
 		SHADOW_MONITORS_CHOICE monitorsChoice;
+		/** TRUE (the default; /gfx-client-order, FREERDP_SHADOW_GFX_CLIENT_ORDER): of a client's
+		 *  GFX capability sets the server confirms the one the client prefers (its last) that
+		 *  the server can serve, a set whose codec the server does not send this client coming
+		 *  after the others; FALSE: the server's order (GfxCodecOrder)
+		 *  @since version 3.34.0 */
+		BOOL GfxFollowClientCapsOrder;
 	};
 
 	struct rdp_shadow_surface
