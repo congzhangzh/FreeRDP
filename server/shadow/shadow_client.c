@@ -813,13 +813,13 @@ static BOOL shadow_socket_should_retry(void)
  * may hold them back), then our side is half-closed (FIN after the data), then whatever the client
  * still sends is read and dropped until it closes, at most SHADOW_REFUSED_LINGER_MS. The usual
  * teardown follows. Runs on the client's own thread (PostConnect). */
-static void shadow_client_linger_refused(freerdp_peer* peer)
+static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd)
 {
 	WINPR_ASSERT(peer);
 	const UINT64 start = GetTickCount64();
 	const UINT64 deadline = start + SHADOW_REFUSED_LINGER_MS;
 	WLog_INFO(TAG, "refused client: lingering up to %d ms for it to read why (socket %d)",
-	          SHADOW_REFUSED_LINGER_MS, peer->sockfd);
+	          SHADOW_REFUSED_LINGER_MS, socketfd);
 
 	while (peer->IsWriteBlocked && peer->IsWriteBlocked(peer))
 	{
@@ -832,15 +832,17 @@ static void shadow_client_linger_refused(freerdp_peer* peer)
 		Sleep(10);
 	}
 
-	if (peer->sockfd < 0)
+	/* not peer->sockfd: the transport took the socket over and set that to -1
+	 * (freerdp_peer_context_new); shadow_client_accepted kept it */
+	if (socketfd < 0)
 	{
 		WLog_INFO(TAG, "refused client: no socket to linger on");
 		return;
 	}
 #if defined(_WIN32)
-	const SOCKET sock = (SOCKET)peer->sockfd;
+	const SOCKET sock = (SOCKET)socketfd;
 #else
-	const int sock = peer->sockfd; /* WinPR's SOCKET is wider than a POSIX descriptor */
+	const int sock = socketfd; /* WinPR's SOCKET is wider than a POSIX descriptor */
 #endif
 	if (shutdown(sock, SD_SEND) != 0)
 	{
@@ -979,7 +981,7 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 			if (!peer->Close(peer))
 				WLog_WARN(TAG, "failed to send the disconnect sequence to the client");
 			else
-				shadow_client_linger_refused(peer);
+				shadow_client_linger_refused(peer, client->sockfd);
 			return FALSE;
 		}
 	}
@@ -4456,12 +4458,14 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	char peerName[64] = WINPR_C_ARRAY_INIT;
 	if (!shadow_stats_ipc_peer_name(peer->sockfd, peerName, sizeof(peerName)))
 		peerName[0] = '\0';
+	const int sockfd = peer->sockfd;
 
 	if (!freerdp_peer_context_new_ex(peer, server->settings))
 		return FALSE;
 
 	client = (rdpShadowClient*)peer->context;
 	WINPR_ASSERT(client);
+	client->sockfd = sockfd;
 	if (client->encoder)
 		(void)_snprintf(client->encoder->peer, sizeof(client->encoder->peer), "%s", peerName);
 
