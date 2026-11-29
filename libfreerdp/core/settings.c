@@ -940,6 +940,17 @@ char* freerdp_settings_get_config_path(void)
 	return freerdp_GetConfigFilePath(FALSE, "");
 }
 
+/* Clients built with -DWITH_RDPEUDP_DEFAULT=OFF switch to UDP only with /multitransport:udp.
+ * Builds without UDP keep TRUE: they decline the switch anyway (rdpemt_is_supported). */
+static BOOL settings_multitransport_udp_default(void)
+{
+#if defined(WITH_RDPEUDP) && !defined(WITH_RDPEUDP_DEFAULT)
+	return FALSE;
+#else
+	return TRUE;
+#endif
+}
+
 rdpSettings* freerdp_settings_new(DWORD flags)
 {
 	const BOOL server = ((flags & FREERDP_SETTINGS_SERVER_MODE) != 0);
@@ -1180,11 +1191,13 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	                                 TRANSPORT_TYPE_UDP_FECR))
 		goto out_fail;
 	/* REDIRECTION_VERSION6 needs multitransport advertised. A client uses UDP only when
-	 * SupportMultitransportUdp is set (/multitransport:udp) and otherwise declines the server's
-	 * Initiate Multitransport Requests, as a client built without UDP does. */
+	 * SupportMultitransportUdp is set and otherwise declines the server's Initiate Multitransport
+	 * Requests, as a client built without UDP does. It is set by default, unless the client was
+	 * built with -DWITH_RDPEUDP_DEFAULT=OFF: then only /multitransport:udp sets it. */
 	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, TRUE))
 		goto out_fail;
-	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, TRUE))
+	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp,
+	                               settings_multitransport_udp_default()))
 		goto out_fail;
 
 	if (!settings_init_computer_name(settings))

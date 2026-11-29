@@ -153,6 +153,11 @@ include(DetectIntrinsicSupport)
 cmake_dependent_option(WITH_H264_WEBCODECS "Decode H.264 with the browser's WebCodecs API" ON "EMSCRIPTEN" OFF)
 option(WITH_RDPEUDP "[experimental] Client UDP multitransport (MS-RDPEUDP, MS-RDPEUDP2, MS-RDPEMT), needs OpenSSL" OFF)
 cmake_dependent_option(WITH_RDPEUDP_SERVER "[experimental] Server UDP multitransport" ON "WITH_RDPEUDP" OFF)
+cmake_dependent_option(
+  WITH_RDPEUDP_DEFAULT
+  "Clients switch to UDP when the server offers it and no /multitransport is given (OFF: only with /multitransport:udp)"
+  ON "WITH_RDPEUDP" OFF
+)
 option(WITH_FFMPEG "Enable FFMPEG for audio/video encoding/decoding" ON)
 cmake_dependent_option(WITH_DSP_FFMPEG "Use FFMPEG for audio encoding/decoding" ON "WITH_FFMPEG" OFF)
 cmake_dependent_option(WITH_VIDEO_FFMPEG "Use FFMPEG for video encoding/decoding" ON "WITH_FFMPEG" OFF)
