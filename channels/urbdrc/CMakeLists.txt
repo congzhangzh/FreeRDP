@@ -29,3 +29,8 @@ if(WITH_CLIENT_CHANNELS)
 
   add_channel_client(${MODULE_PREFIX} ${CHANNEL_NAME})
 endif()
+
+# the server role: a client's devices, for a host to plug them in (libusb is not needed)
+if(WITH_SERVER_CHANNELS)
+  add_channel_server(${MODULE_PREFIX} ${CHANNEL_NAME})
+endif()
