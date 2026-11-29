@@ -238,6 +238,11 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   add_test(NAME TestSDLProbeEvents COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLProbeEvents)
   set_property(TARGET TestSDLProbeEvents PROPERTY FOLDER "FreeRDP/Client/Test")
 
+  add_executable(TestSDLRefusedLogin test/TestSDLRefusedLogin.cpp)
+  set_target_properties(TestSDLRefusedLogin PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLRefusedLogin COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLRefusedLogin)
+  set_property(TARGET TestSDLRefusedLogin PROPERTY FOLDER "FreeRDP/Client/Test")
+
   add_executable(TestSDLServerLayout test/TestSDLServerLayout.cpp)
   target_link_libraries(TestSDLServerLayout PRIVATE freerdp)
   set_target_properties(TestSDLServerLayout PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
