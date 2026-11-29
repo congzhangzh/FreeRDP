@@ -543,8 +543,10 @@ static BOOL channel_read(urbdrc_server* srv, urbdrc_channel* ch)
 		wStream* s = srv->buffer;
 		Stream_ResetPosition(s);
 
+		/* an empty queue is FALSE with ERROR_NO_DATA: nothing more, not a closed channel */
+		SetLastError(ERROR_SUCCESS);
 		if (!WTSVirtualChannelRead(ch->handle, 0, nullptr, 0, &length))
-			return FALSE;
+			return (GetLastError() == ERROR_NO_DATA) && (channel_ready(ch) > 0);
 		if (length == 0)
 			return TRUE;
 		if (!Stream_EnsureCapacity(s, length))
