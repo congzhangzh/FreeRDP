@@ -97,7 +97,22 @@ if(WITH_SHADOW_CAMERA)
   list(APPEND SRCS ${SHADOW_CAMERA_SRCS})
 endif()
 
+# a client's USB devices plugged into this host (MS-RDPEUSB): server/shadow/usb, Linux's vhci-hcd.
+# Off by default here too; at run time FREERDP_SHADOW_USB and its list of devices turn it on
+option(WITH_SHADOW_USB "Plug a client's USB devices into the host (Linux: vhci-hcd)" OFF)
+if(WITH_SHADOW_USB)
+  if(NOT CHANNEL_URBDRC_SERVER)
+    message(FATAL_ERROR "WITH_SHADOW_USB needs CHANNEL_URBDRC_SERVER")
+  endif()
+  add_subdirectory(usb)
+  list(APPEND SRCS ${SHADOW_USB_SRCS})
+endif()
+
 addtargetwithresourcefile(${MODULE_NAME} "FALSE" "${FREERDP_VERSION}" SRCS)
+
+if(WITH_SHADOW_USB)
+  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_USB)
+endif()
 
 if(WITH_SHADOW_CAMERA)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_CAMERA)
