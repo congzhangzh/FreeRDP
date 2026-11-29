@@ -87,6 +87,9 @@
 #include <freerdp/server/rdpecam.h>
 #endif
 
+#if defined(CHANNEL_URBDRC_SERVER)
+#include <freerdp/server/urbdrc.h>
+#endif
 #if defined(CHANNEL_LOCATION_SERVER)
 #include <freerdp/server/location.h>
 #endif /* CHANNEL_LOCATION_SERVER */
@@ -148,6 +151,9 @@ void freerdp_channels_dummy(void)
 #if defined(CHANNEL_RDPECAM_SERVER)
 	CamDevEnumServerContext* camera_enumerator = nullptr;
 	CameraDeviceServerContext* camera_device = nullptr;
+#endif
+#if defined(CHANNEL_URBDRC_SERVER)
+	UrbdrcServerContext* urbdrc = nullptr;
 #endif
 #if defined(CHANNEL_LOCATION_SERVER)
 	LocationServerContext* location = nullptr;
@@ -219,6 +225,11 @@ void freerdp_channels_dummy(void)
 	cam_dev_enum_server_context_free(camera_enumerator);
 	camera_device = camera_device_server_context_new(nullptr);
 	camera_device_server_context_free(camera_device);
+#endif
+
+#if defined(CHANNEL_URBDRC_SERVER)
+	urbdrc = urbdrc_server_context_new(nullptr);
+	urbdrc_server_context_free(urbdrc);
 #endif
 
 #if defined(CHANNEL_LOCATION_SERVER)
