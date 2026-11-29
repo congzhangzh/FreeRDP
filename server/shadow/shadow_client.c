@@ -40,7 +40,7 @@
 #include <winpr/winsock.h>
 #if !defined(_WIN32)
 #include <errno.h>
-#include <sys/select.h>
+#include <poll.h>
 #endif
 
 #include "shadow.h"
@@ -784,6 +784,15 @@ static BOOL shadow_send_desktop_resize(rdpShadowClient* client)
 /* how long a refused client may take to read why, at most */
 #define SHADOW_REFUSED_LINGER_MS 3000
 
+static int shadow_socket_error(void)
+{
+#if defined(_WIN32)
+	return WSAGetLastError();
+#else
+	return errno;
+#endif
+}
+
 static BOOL shadow_socket_should_retry(void)
 {
 #if defined(_WIN32)
@@ -807,7 +816,10 @@ static BOOL shadow_socket_should_retry(void)
 static void shadow_client_linger_refused(freerdp_peer* peer)
 {
 	WINPR_ASSERT(peer);
-	const UINT64 deadline = GetTickCount64() + SHADOW_REFUSED_LINGER_MS;
+	const UINT64 start = GetTickCount64();
+	const UINT64 deadline = start + SHADOW_REFUSED_LINGER_MS;
+	WLog_INFO(TAG, "refused client: lingering up to %d ms for it to read why (socket %d)",
+	          SHADOW_REFUSED_LINGER_MS, peer->sockfd);
 
 	while (peer->IsWriteBlocked && peer->IsWriteBlocked(peer))
 	{
@@ -821,14 +833,21 @@ static void shadow_client_linger_refused(freerdp_peer* peer)
 	}
 
 	if (peer->sockfd < 0)
+	{
+		WLog_INFO(TAG, "refused client: no socket to linger on");
 		return;
+	}
 #if defined(_WIN32)
 	const SOCKET sock = (SOCKET)peer->sockfd;
 #else
 	const int sock = peer->sockfd; /* WinPR's SOCKET is wider than a POSIX descriptor */
 #endif
 	if (shutdown(sock, SD_SEND) != 0)
-		return; /* the client already went */
+	{
+		WLog_INFO(TAG, "refused client: shutdown failed (error %d): it already went",
+		          shadow_socket_error());
+		return;
+	}
 
 	size_t dropped = 0;
 	for (;;)
@@ -836,20 +855,26 @@ static void shadow_client_linger_refused(freerdp_peer* peer)
 		const UINT64 now = GetTickCount64();
 		if (now >= deadline)
 		{
-			WLog_DBG(TAG, "refused client: still connected after %d ms (%" PRIuz " bytes dropped)",
-			         SHADOW_REFUSED_LINGER_MS, dropped);
+			WLog_INFO(TAG, "refused client: still connected after %d ms (%" PRIuz " bytes dropped)",
+			          SHADOW_REFUSED_LINGER_MS, dropped);
 			break;
 		}
 		const UINT64 left = deadline - now;
-		fd_set readable;
-		FD_ZERO(&readable);
-		FD_SET(sock, &readable);
-		struct timeval tv = { 0, (left > 100) ? 100000 : (long)(left * 1000) };
-		const int ready = select((int)sock + 1, &readable, nullptr, nullptr, &tv);
+		const int wait = (left > 100) ? 100 : (int)left;
+		/* poll, not select: a descriptor at or above FD_SETSIZE is fine */
+#if defined(_WIN32)
+		WSAPOLLFD readable = { sock, POLLRDNORM, 0 };
+		const int ready = WSAPoll(&readable, 1, wait);
+#else
+		struct pollfd readable = { sock, POLLIN, 0 };
+		const int ready = poll(&readable, 1, wait);
+#endif
 		if (ready < 0)
 		{
 			if (shadow_socket_should_retry())
 				continue;
+			WLog_INFO(TAG, "refused client: poll failed (error %d) after %" PRIu64 " ms",
+			          shadow_socket_error(), GetTickCount64() - start);
 			break;
 		}
 		if (ready == 0)
@@ -858,16 +883,17 @@ static void shadow_client_linger_refused(freerdp_peer* peer)
 		const int got = (int)recv(sock, buffer, sizeof(buffer), 0);
 		if (got == 0)
 		{
-			WLog_DBG(TAG,
-			         "refused client: it closed after reading the reason (%" PRIuz
-			         " bytes dropped)",
-			         dropped);
+			WLog_INFO(TAG,
+			          "refused client: it closed after %" PRIu64 " ms (%" PRIuz " bytes dropped)",
+			          GetTickCount64() - start, dropped);
 			break;
 		}
 		if (got < 0)
 		{
 			if (shadow_socket_should_retry())
 				continue;
+			WLog_INFO(TAG, "refused client: recv failed (error %d) after %" PRIu64 " ms",
+			          shadow_socket_error(), GetTickCount64() - start);
 			break;
 		}
 		dropped += (size_t)got;
