@@ -638,6 +638,47 @@ static BOOL check_settings_gfx_avc444_asked(rdpSettings* settings)
 	return result;
 }
 
+#if defined(WITH_RDPEUDP)
+static BOOL check_multitransport_udp(rdpSettings* settings, BOOL expected)
+{
+	BOOL result = TRUE;
+	if (!freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransport))
+	{
+		TEST_FAILURE("Expected SupportMultitransport = TRUE, but it is FALSE!\n");
+		result = FALSE;
+	}
+	if (freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransportUdp) != expected)
+	{
+		TEST_FAILURE("Expected SupportMultitransportUdp = %s, but it is %s!\n",
+		             expected ? "TRUE" : "FALSE", expected ? "FALSE" : "TRUE");
+		result = FALSE;
+	}
+	return result;
+}
+
+/* no /multitransport: UDP only when built with WITH_RDPEUDP_DEFAULT */
+static BOOL check_settings_multitransport_default(rdpSettings* settings)
+{
+#if defined(WITH_RDPEUDP_DEFAULT)
+	return check_multitransport_udp(settings, TRUE);
+#else
+	return check_multitransport_udp(settings, FALSE);
+#endif
+}
+
+/* /multitransport:udp and :udp-preferred allow the switch, with or without WITH_RDPEUDP_DEFAULT */
+static BOOL check_settings_multitransport_udp(rdpSettings* settings)
+{
+	return check_multitransport_udp(settings, TRUE);
+}
+
+/* /multitransport:tcp-only declines the switch, with or without WITH_RDPEUDP_DEFAULT */
+static BOOL check_settings_multitransport_tcp_only(rdpSettings* settings)
+{
+	return check_multitransport_udp(settings, FALSE);
+}
+#endif
+
 static BOOL check_settings_modem_with_fonts(rdpSettings* settings)
 {
 	BOOL result = TRUE;
@@ -979,6 +1020,24 @@ static const test tests[] = {
 	  check_settings_multimon_enabled,
 	  { "testfreerdp", "+multimon", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
+#if defined(WITH_RDPEUDP)
+	{ 0,
+	  check_settings_multitransport_default,
+	  { "testfreerdp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_multitransport_udp,
+	  { "testfreerdp", "/multitransport:udp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_multitransport_udp,
+	  { "testfreerdp", "/multitransport:udp-preferred", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_multitransport_tcp_only,
+	  { "testfreerdp", "/multitransport:tcp-only", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
 #if defined(WITH_GFX_H264)
 	{ 0,
 	  check_settings_gfx_without_h264,

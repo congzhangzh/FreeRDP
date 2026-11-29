@@ -390,7 +390,12 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	{ "multitransport", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
 	  "[tcp-only|udp|udp-preferred]", BoolValueTrue, nullptr, -1, nullptr,
 	  "Support multitransport protocol. With tcp-only just enable the capability but deny an "
+#if defined(WITH_RDPEUDP_DEFAULT)
 	  "actual switch UDP transport. udp (the default) enables the switch to UDP transport, "
+#else
+	  "actual switch UDP transport (the default in this build). udp enables the switch to UDP "
+	  "transport, "
+#endif
 	  "udp-preferred also tunnels the static channels over it" },
 #else
 	{ "multitransport", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
