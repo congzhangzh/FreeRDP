@@ -37,6 +37,12 @@
 #include <freerdp/server/udp.h>
 #endif
 
+#include <winpr/winsock.h>
+#if !defined(_WIN32)
+#include <errno.h>
+#include <sys/select.h>
+#endif
+
 #include "shadow.h"
 #include "shadow_rfx_dirty.h"
 #include "shadow_autodetect.h"
@@ -775,6 +781,99 @@ static BOOL shadow_send_desktop_resize(rdpShadowClient* client)
 	return rc;
 }
 
+/* how long a refused client may take to read why, at most */
+#define SHADOW_REFUSED_LINGER_MS 3000
+
+static BOOL shadow_socket_should_retry(void)
+{
+#if defined(_WIN32)
+	const int error = WSAGetLastError();
+	return (error == WSAEWOULDBLOCK) || (error == WSAEINTR);
+#else
+	return (errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR);
+#endif
+}
+
+/* A refused client must read the reason before the socket goes: peer->Close queued Deactivate
+ * All, the Set Error Info PDU and the Disconnect Provider Ultimatum. Closing a socket whose input
+ * was not read sends RST, not FIN, and the client's next write then fails (connection reset): a
+ * refusal before PAM (another account than the session's) comes while the client still sends its
+ * post-connect PDUs, and the client took the failed write for a dropped connection before it read
+ * the reason (CONNECT_TRANSPORT_FAILED, not the refusal). So:
+ * everything queued is flushed to the socket (TLS records included: the buffered BIO under them
+ * may hold them back), then our side is half-closed (FIN after the data), then whatever the client
+ * still sends is read and dropped until it closes, at most SHADOW_REFUSED_LINGER_MS. The usual
+ * teardown follows. Runs on the client's own thread (PostConnect). */
+static void shadow_client_linger_refused(freerdp_peer* peer)
+{
+	WINPR_ASSERT(peer);
+	const UINT64 deadline = GetTickCount64() + SHADOW_REFUSED_LINGER_MS;
+
+	while (peer->IsWriteBlocked && peer->IsWriteBlocked(peer))
+	{
+		if (!peer->DrainOutputBuffer || (peer->DrainOutputBuffer(peer) < 0) ||
+		    (GetTickCount64() >= deadline))
+		{
+			WLog_WARN(TAG, "refused client: the reason could not be flushed to it");
+			return;
+		}
+		Sleep(10);
+	}
+
+	if (peer->sockfd < 0)
+		return;
+#if defined(_WIN32)
+	const SOCKET sock = (SOCKET)peer->sockfd;
+#else
+	const int sock = peer->sockfd; /* WinPR's SOCKET is wider than a POSIX descriptor */
+#endif
+	if (shutdown(sock, SD_SEND) != 0)
+		return; /* the client already went */
+
+	size_t dropped = 0;
+	for (;;)
+	{
+		const UINT64 now = GetTickCount64();
+		if (now >= deadline)
+		{
+			WLog_DBG(TAG, "refused client: still connected after %d ms (%" PRIuz " bytes dropped)",
+			         SHADOW_REFUSED_LINGER_MS, dropped);
+			break;
+		}
+		const UINT64 left = deadline - now;
+		fd_set readable;
+		FD_ZERO(&readable);
+		FD_SET(sock, &readable);
+		struct timeval tv = { 0, (left > 100) ? 100000 : (long)(left * 1000) };
+		const int ready = select((int)sock + 1, &readable, nullptr, nullptr, &tv);
+		if (ready < 0)
+		{
+			if (shadow_socket_should_retry())
+				continue;
+			break;
+		}
+		if (ready == 0)
+			continue;
+		char buffer[4096];
+		const int got = (int)recv(sock, buffer, sizeof(buffer), 0);
+		if (got == 0)
+		{
+			WLog_DBG(TAG,
+			         "refused client: it closed after reading the reason (%" PRIuz
+			         " bytes dropped)",
+			         dropped);
+			break;
+		}
+		if (got < 0)
+		{
+			if (shadow_socket_should_retry())
+				continue;
+			break;
+		}
+		dropped += (size_t)got;
+	}
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_post_connect(freerdp_peer* peer)
 {
@@ -853,6 +952,8 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 			WINPR_ASSERT(peer->Close);
 			if (!peer->Close(peer))
 				WLog_WARN(TAG, "failed to send the disconnect sequence to the client");
+			else
+				shadow_client_linger_refused(peer);
 			return FALSE;
 		}
 	}
