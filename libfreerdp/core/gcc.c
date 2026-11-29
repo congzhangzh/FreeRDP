@@ -582,6 +582,7 @@ BOOL gcc_read_client_data_blocks(wStream* s, rdpMcs* mcs, UINT16 length)
 	WINPR_ASSERT(mcs);
 
 	BOOL gotMultitransport = FALSE;
+	BOOL gotMonitor = FALSE;
 
 	while (length > 0)
 	{
@@ -634,6 +635,7 @@ BOOL gcc_read_client_data_blocks(wStream* s, rdpMcs* mcs, UINT16 length)
 			case CS_MONITOR:
 				if (!gcc_read_client_monitor_data(sub, mcs))
 					return FALSE;
+				gotMonitor = TRUE;
 
 				break;
 
@@ -644,6 +646,18 @@ BOOL gcc_read_client_data_blocks(wStream* s, rdpMcs* mcs, UINT16 length)
 				break;
 
 			case CS_MONITOR_EX:
+				/* [MS-RDPBCGR] 2.2.1.3.9 extends the Client Monitor Data, with the same
+				 * monitorCount. A FreeRDP client with /multimon and one monitor sent it alone
+				 * until "[core,gcc] no Client Monitor Extended Data without the Client Monitor
+				 * Data": it then extends no monitor, so it is skipped and the connection goes
+				 * on as without it, instead of failing for every such client in use. */
+				if (!gotMonitor)
+				{
+					WLog_Print(mcs->log, WLOG_WARN,
+					           "TS_UD_CS_MONITOR_EX without TS_UD_CS_MONITOR: ignored");
+					Stream_Seek(sub, Stream_GetRemainingLength(sub));
+					break;
+				}
 				if (!gcc_read_client_monitor_extended_data(sub, mcs))
 					return FALSE;
 
