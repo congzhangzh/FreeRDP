@@ -54,6 +54,9 @@
 #if defined(WITH_SHADOW_CAMERA)
 #include "camera/shadow_camera.h"
 #endif
+#if defined(WITH_SHADOW_USB)
+#include "usb/shadow_usb.h"
+#endif
 
 #define TAG CLIENT_TAG("shadow")
 
@@ -4029,6 +4032,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 #if defined(WITH_SHADOW_CAMERA)
 	BOOL cameraTried = FALSE;
 #endif
+#if defined(WITH_SHADOW_USB)
+	BOOL usbTried = FALSE;
+#endif
 	rdpUpdate* update = nullptr;
 
 	WINPR_ASSERT(client);
@@ -4328,6 +4334,14 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 					{
 						cameraTried = TRUE;
 						shadow_camera_client_open(client);
+					}
+#endif
+#if defined(WITH_SHADOW_USB)
+					/* once: the USB thread opens the control channel and waits for devices */
+					if (!usbTried)
+					{
+						usbTried = TRUE;
+						shadow_usb_client_open(client);
 					}
 #endif
 
