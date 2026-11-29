@@ -218,6 +218,10 @@ extern "C"
 		 *  @since version 3.34.0 */
 		BYTE keysDown[128];
 		DispServerContext* disp; /** @since version 3.34.0 */
+		/** the peer's socket, kept from before the transport took it over (the peer's own
+		 *  sockfd is -1 then): a refused client's connection is closed gracefully with it
+		 *  @since version 3.34.0 */
+		int sockfd;
 	};
 
 	/** Whether a subsystem can share all monitors (rdpShadowSubsystem::allMonitors): its capture
