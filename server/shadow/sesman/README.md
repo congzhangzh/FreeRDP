@@ -68,7 +68,24 @@ a terminal still starts it, and it then asks like any other program.
 freerdp-shadow-sesman [--port 3389] [--bind <address>] [--shadow <freerdp-shadow-cli>]
            [--headless-group <group>] [--headless-size 1920x1080]
            [-- <shadow server options>]
+freerdp-shadow-sesman --socket <path> [--socket-group <group>] [the same other options]
 ```
+
+`--socket <path>` listens on a Unix socket in place of a TCP port (not with `--bind` or
+`--port`). Then the file permissions decide who may connect, not whoever can reach a port:
+root and the members of `--socket-group` (mode 0660; without it, the session manager's own
+group, root for the service). A client comes in over SSH, which opens the socket as the user
+who logs in:
+
+```
+ssh -L 13388:/run/freerdp-sesman/sesman.socket user@host
+sdl-freerdp /v:127.0.0.1:13388 /u:user
+```
+
+The directory must exist, and only root may write to it (e.g. the service's
+`RuntimeDirectory=`). At start, a socket left by a session manager that is gone is removed. A
+socket that something still answers on, or a path that is not a socket, is left alone, and the
+session manager exits. A clean stop (SIGTERM, SIGINT, SIGHUP) removes the socket.
 
 `freerdp-shadow-sesman.service` (installed with the server component) runs it as a system service.
 

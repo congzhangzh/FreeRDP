@@ -20,9 +20,9 @@
  * How it works:
  *
  *   client --TCP 3389--> freerdp-shadow-sesman (root) --unix socket--> freerdp-shadow-cli
- *                                                           (the user, in the user's
- *                                                            systemd manager, sharing
- *                                                            the user's GNOME Shell)
+ *   (or --socket <path>:                                    (the user, in the user's
+ *    ssh -L to a Unix                                        systemd manager, sharing
+ *    socket, mode 0660)                                      the user's GNOME Shell)
  *
  * The client's first packet, the X.224 Connection Request, names the user in
  * its cookie ("Cookie: mstshash=<user>"). The session manager reads that packet and
@@ -84,6 +84,8 @@ typedef struct
 {
 	const char* bind;
 	const char* port;
+	const char* socketPath;  /* --socket: a Unix socket in place of --bind/--port */
+	const char* socketGroup; /* who may connect to it (mode 0660) */
 	const char* shadow;
 	const char* headlessGroup; /* users of this group get a headless GNOME */
 	const char* headlessSize;
@@ -842,16 +844,125 @@ static int listen_on(const char* address, const char* port)
 	return fd;
 }
 
+/* --socket: who may connect is decided by the socket's file permissions (root and the group,
+ * mode 0660), not by whoever can reach a TCP port; a client still comes in over SSH
+ * (ssh -L 13388:<path> user@host: ssh opens the socket as that user). The directory must
+ * exist and only root may write to it (the service's RuntimeDirectory=: what is checked here
+ * is then what is removed). A socket left by a sesman that is gone (nothing
+ * accepts on it) is removed; one that answers, or a path that is no socket, is left alone. */
+static int listen_unix(const char* path, const char* group)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	if (strlen(path) >= sizeof(addr.sun_path))
+	{
+		logmsg("--socket %s: longer than %zu bytes", path, sizeof(addr.sun_path) - 1);
+		return -1;
+	}
+	memcpy(addr.sun_path, path, strlen(path) + 1);
+
+	gid_t gid = (gid_t)-1;
+	if (group)
+	{
+		struct group gr;
+		struct group* found = NULL;
+		char buf[4096];
+		if ((getgrnam_r(group, &gr, buf, sizeof(buf), &found) != 0) || !found)
+		{
+			logmsg("--socket-group %s: no such group", group);
+			return -1;
+		}
+		gid = gr.gr_gid;
+	}
+
+	const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+	{
+		logmsg("socket: %s", strerror(errno));
+		return -1;
+	}
+
+	struct stat st;
+	if (lstat(path, &st) == 0)
+	{
+		if (!S_ISSOCK(st.st_mode))
+		{
+			logmsg("--socket %s: exists and is not a socket: left alone", path);
+			close(fd);
+			return -1;
+		}
+		const int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		const int answered =
+		    (probe >= 0) ? connect(probe, (const struct sockaddr*)&addr, sizeof(addr)) : -1;
+		const int err = errno;
+		if (probe >= 0)
+			close(probe);
+		if (answered == 0)
+		{
+			logmsg("--socket %s: another server answers on it", path);
+			close(fd);
+			return -1;
+		}
+		if ((probe < 0) || (err != ECONNREFUSED))
+		{
+			logmsg("--socket %s: cannot tell whether a server answers: %s", path, strerror(err));
+			close(fd);
+			return -1;
+		}
+		if (unlink(path) < 0)
+		{
+			logmsg("--socket %s: cannot remove the old socket: %s", path, strerror(errno));
+			close(fd);
+			return -1;
+		}
+		logmsg("--socket %s: removed the socket of a server that is gone", path);
+	}
+
+	/* never wider than 0660, not even between bind() and chown() */
+	const mode_t old = umask(0117);
+	const int rc = bind(fd, (const struct sockaddr*)&addr, sizeof(addr));
+	umask(old);
+	if (rc < 0)
+	{
+		logmsg("cannot listen on %s: %s", path, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	if ((chown(path, (uid_t)-1, gid) < 0) || (chmod(path, 0660) < 0) || (listen(fd, 64) < 0))
+	{
+		logmsg("cannot listen on %s: %s", path, strerror(errno));
+		(void)unlink(path);
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* a clean stop removes the socket: only the listening process, never a connection's child */
+static const char* g_socketPath = NULL;
+static pid_t g_listenerPid = 0;
+
+static void on_stop(int sig)
+{
+	if (g_socketPath && (getpid() == g_listenerPid))
+		(void)unlink(g_socketPath);
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
 static void usage(const char* self)
 {
-	fprintf(stderr,
-	        "usage: %s [options] [-- <shadow server options>]\n"
-	        "  --port <port>            listen here (3389)\n"
-	        "  --bind <address>         listen on this address only\n"
-	        "  --shadow <path>          the shadow server (" SESMAN_SHADOW ")\n"
-	        "  --headless-group <group> its users get a headless GNOME when they have none\n"
-	        "  --headless-size <WxH>    that GNOME's monitor (1920x1080)\n",
-	        self);
+	fprintf(
+	    stderr,
+	    "usage: %s [options] [-- <shadow server options>]\n"
+	    "  --port <port>            listen here (3389)\n"
+	    "  --bind <address>         listen on this address only\n"
+	    "  --socket <path>          listen on this Unix socket instead (mode 0660; not with\n"
+	    "                           --bind or --port)\n"
+	    "  --socket-group <group>   who may connect (without: its own group, root as a service)\n"
+	    "  --shadow <path>          the shadow server (" SESMAN_SHADOW ")\n"
+	    "  --headless-group <group> its users get a headless GNOME when they have none\n"
+	    "  --headless-size <WxH>    that GNOME's monitor (1920x1080)\n",
+	    self);
 }
 
 int main(int argc, char** argv)
@@ -859,20 +970,31 @@ int main(int argc, char** argv)
 	Config cfg = { .port = "3389", .shadow = SESMAN_SHADOW, .headlessSize = "1920x1080" };
 	static const struct option options[] = { { "port", required_argument, NULL, 'p' },
 		                                     { "bind", required_argument, NULL, 'b' },
+		                                     { "socket", required_argument, NULL, 'u' },
+		                                     { "socket-group", required_argument, NULL, 'G' },
 		                                     { "shadow", required_argument, NULL, 's' },
 		                                     { "headless-group", required_argument, NULL, 'g' },
 		                                     { "headless-size", required_argument, NULL, 'z' },
 		                                     { "help", no_argument, NULL, 'h' },
 		                                     { NULL, 0, NULL, 0 } };
+	bool tcpAsked = false;
 	for (int c; (c = getopt_long(argc, argv, "p:b:s:g:z:h", options, NULL)) != -1;)
 	{
 		switch (c)
 		{
 			case 'p':
 				cfg.port = optarg;
+				tcpAsked = true;
 				break;
 			case 'b':
 				cfg.bind = optarg;
+				tcpAsked = true;
+				break;
+			case 'u':
+				cfg.socketPath = optarg;
+				break;
+			case 'G':
+				cfg.socketGroup = optarg;
 				break;
 			case 's':
 				cfg.shadow = optarg;
@@ -899,17 +1021,50 @@ int main(int argc, char** argv)
 		logmsg("bad --headless-size '%s'", cfg.headlessSize);
 		return 2;
 	}
+	if (cfg.socketPath && tcpAsked)
+	{
+		logmsg("--socket and --bind/--port exclude each other: give one of them");
+		return 2;
+	}
+	if (cfg.socketGroup && !cfg.socketPath)
+	{
+		logmsg("--socket-group needs --socket");
+		return 2;
+	}
+	if (cfg.socketPath && (cfg.socketPath[0] != '/'))
+	{
+		logmsg("--socket %s: give an absolute path", cfg.socketPath);
+		return 2;
+	}
 	if (geteuid() != 0)
 		logmsg("not root: only the own user's session can be reached");
 
-	const int listener = listen_on(cfg.bind, cfg.port);
+	const int listener = cfg.socketPath ? listen_unix(cfg.socketPath, cfg.socketGroup)
+	                                    : listen_on(cfg.bind, cfg.port);
 	if (listener < 0)
 		return 1;
 	signal(SIGCHLD, SIG_IGN); /* children are reaped by the kernel */
 	signal(SIGPIPE, SIG_IGN);
-	logmsg("listening on %s:%s%s%s", cfg.bind ? cfg.bind : "*", cfg.port,
-	       cfg.headlessGroup ? ", headless GNOME for group " : "",
-	       cfg.headlessGroup ? cfg.headlessGroup : "");
+	if (cfg.socketPath)
+	{
+		g_socketPath = cfg.socketPath;
+		g_listenerPid = getpid();
+		signal(SIGTERM, on_stop);
+		signal(SIGINT, on_stop);
+		signal(SIGHUP, on_stop);
+		/* the group it got: --socket-group, or the process's own */
+		struct stat st = { 0 };
+		const struct group* gr = (stat(cfg.socketPath, &st) == 0) ? getgrgid(st.st_gid) : NULL;
+		char gid[32];
+		snprintf(gid, sizeof(gid), "%u", (unsigned)st.st_gid);
+		logmsg("listening on %s (group %s, mode 0660)%s%s", cfg.socketPath, gr ? gr->gr_name : gid,
+		       cfg.headlessGroup ? ", headless GNOME for group " : "",
+		       cfg.headlessGroup ? cfg.headlessGroup : "");
+	}
+	else
+		logmsg("listening on %s:%s%s%s", cfg.bind ? cfg.bind : "*", cfg.port,
+		       cfg.headlessGroup ? ", headless GNOME for group " : "",
+		       cfg.headlessGroup ? cfg.headlessGroup : "");
 
 	for (;;)
 	{
@@ -924,12 +1079,26 @@ int main(int argc, char** argv)
 			continue;
 		}
 
-		char host[NI_MAXHOST] = "?";
-		char serv[NI_MAXSERV] = "?";
-		(void)getnameinfo((struct sockaddr*)&addr, alen, host, sizeof(host), serv, sizeof(serv),
-		                  NI_NUMERICHOST | NI_NUMERICSERV);
 		char peer[NI_MAXHOST + NI_MAXSERV + 2];
-		snprintf(peer, sizeof(peer), "%s:%s", host, serv);
+		if (cfg.socketPath)
+		{
+			/* a Unix socket's peer has no address: name the process (often ssh) */
+			struct ucred cred = { 0 };
+			socklen_t clen = sizeof(cred);
+			if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0)
+				snprintf(peer, sizeof(peer), "unix uid %u pid %d", (unsigned)cred.uid,
+				         (int)cred.pid);
+			else
+				snprintf(peer, sizeof(peer), "unix");
+		}
+		else
+		{
+			char host[NI_MAXHOST] = "?";
+			char serv[NI_MAXSERV] = "?";
+			(void)getnameinfo((struct sockaddr*)&addr, alen, host, sizeof(host), serv, sizeof(serv),
+			                  NI_NUMERICHOST | NI_NUMERICSERV);
+			snprintf(peer, sizeof(peer), "%s:%s", host, serv);
+		}
 
 		const pid_t pid = fork();
 		if (pid == 0)
