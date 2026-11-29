@@ -2345,7 +2345,11 @@ BOOL gcc_write_client_monitor_extended_data(wStream* s, const rdpMcs* mcs)
 	WINPR_ASSERT(s);
 	WINPR_ASSERT(settings);
 
-	if (settings->HasMonitorAttributes)
+	/* [MS-RDPBCGR] 2.2.1.3.9: its monitorCount MUST match the one of the Client Monitor Data,
+	 * which gcc_write_client_monitor_data sends only for more than one monitor. Sent alone, a
+	 * server reads 1 against 0: FreeRDP's (gcc_read_client_monitor_extended_data) refuses the
+	 * connection. One monitor's scale goes in the core data (DesktopScaleFactor). */
+	if (settings->HasMonitorAttributes && (settings->MonitorCount > 1))
 	{
 		const size_t length = (20 * settings->MonitorCount) + 16;
 		WINPR_ASSERT(length <= UINT16_MAX);
