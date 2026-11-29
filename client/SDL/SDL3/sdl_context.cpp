@@ -32,6 +32,7 @@
 #include "sdl_pointer.hpp"
 #include "sdl_touch.hpp"
 #include "sdl_prefs.hpp"
+#include "sdl_refused_login.hpp"
 
 #include <sdl_common_utils.hpp>
 #include <scoped_guard.hpp>
@@ -1020,6 +1021,11 @@ BOOL SdlContext::endPaint(rdpContext* context)
 	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
 }
 
+static_assert(sdl::refused_login::SESSION_CODE == sdl::error::USER_PRIVILEGES,
+              "the refused login's exit codes are sdl::error's");
+static_assert(sdl::refused_login::CONNECT_CODE == sdl::error::INSUFFICIENT_PRIVILEGES,
+              "the refused login's exit codes are sdl::error's");
+
 void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 {
 	rdpSettings* settings = context()->settings;
@@ -1066,7 +1072,12 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 			default:
 			{
 				showError = true;
-				getDialog().showError(error_msg);
+				/* a refused login (ERRINFO 0x9) says what to check, the code line below it */
+				if (sdl::refused_login::matches(exit_code))
+					WLog_Print(getWLog(), WLOG_ERROR, "%s (%s [%" PRId32 "])",
+					           sdl::refused_login::TEXT, sdl::error::exitCodeToTag(exit_code),
+					           exit_code);
+				getDialog().showError(sdl::refused_login::message(exit_code, error_msg));
 			}
 			break;
 		}
