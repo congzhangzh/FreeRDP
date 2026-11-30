@@ -34,6 +34,11 @@ extern int KWinShadowSubsystemEntry(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
 extern const char* KWinShadowSubsystemName(void);
 #endif
 
+#if defined(WITH_SHADOW_WLROOTS)
+extern int WlrootsShadowSubsystemEntry(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
+extern const char* WlrootsShadowSubsystemName(void);
+#endif
+
 #if defined(WITH_SHADOW_MUTTER)
 extern int MutterShadowSubsystemEntry(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
 extern const char* MutterShadowSubsystemName(void);
@@ -47,12 +52,16 @@ extern const char* ShadowSubsystemName(void);
 
 /* In the order they are probed (shadow_subsystem_select: the first whose EnumMonitors finds a
  * monitor). KWin first: its probe asks the session's compositor for KWin's screencast and fake
- * input, an answer at once, while Mutter's waits up to 10 s for its D-Bus name. Then Mutter:
- * inside a GNOME session on Wayland, X11 would only see Xwayland, and outside GNOME Mutter finds
- * nothing. */
+ * input, an answer at once, while Mutter's waits up to 10 s for its D-Bus name. Then wlroots: its
+ * probe asks for ext_image_copy_capture_manager_v1 and an output (sway, labwc), at once too. Then
+ * Mutter: inside a GNOME session on Wayland, X11 would only see Xwayland, and outside GNOME Mutter
+ * finds nothing. */
 static const RDP_SHADOW_SUBSYSTEM g_Subsystems[] = {
 #if defined(WITH_SHADOW_KWIN)
 	{ KWinShadowSubsystemName, KWinShadowSubsystemEntry },
+#endif
+#if defined(WITH_SHADOW_WLROOTS)
+	{ WlrootsShadowSubsystemName, WlrootsShadowSubsystemEntry },
 #endif
 #if defined(WITH_SHADOW_MUTTER)
 	{ MutterShadowSubsystemName, MutterShadowSubsystemEntry },
