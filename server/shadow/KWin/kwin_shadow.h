@@ -31,6 +31,17 @@
 
 typedef struct kwin_shadow_subsystem kwinShadowSubsystem;
 
+#define KWIN_SHADOW_MAX_MODES 64
+#define KWIN_SHADOW_MAX_DEVICES 16
+
+/* a mode of the output shared, as KWin announces it */
+typedef struct
+{
+	struct kde_output_device_mode_v2* mode;
+	UINT32 width;
+	UINT32 height;
+} kwinMode;
+
 struct kwin_shadow_subsystem
 {
 	rdpShadowSubsystem common;
@@ -50,6 +61,23 @@ struct kwin_shadow_subsystem
 	UINT64 pointerInput;      /* when a client last moved the pointer, under inputLock */
 	UINT32 screencastOffered; /* versions KWin offers, 0 for none: for the log */
 	UINT32 fakeInputOffered;
+	/* the output's size (kde_output_device_v2, kde_output_management_v2): subsystem thread only */
+	struct kde_output_device_registry_v2* deviceRegistry;
+	struct kde_output_management_v2* management;
+	struct kde_output_device_v2* devices[KWIN_SHADOW_MAX_DEVICES]; /* all KWin announced */
+	UINT32 deviceCount;
+	struct kde_output_device_v2* device;   /* the output shared: the first one enabled */
+	BOOL deviceEnabled;                    /* of the device being described */
+	kwinMode modes[KWIN_SHADOW_MAX_MODES]; /* the shared output's */
+	UINT32 modeCount;
+	struct kde_output_device_mode_v2* currentMode;
+	struct kde_mode_list_v2* modeList; /* the custom modes sent, kept until applied */
+	UINT32 wantWidth;                  /* a custom mode asked for, not announced yet; 0: none */
+	UINT32 wantHeight;
+	UINT32 deviceRegistryOffered;
+	UINT32 managementOffered;
+	/* the newest client decides the size (as Mutter's), only ever compared */
+	void* volatile sizeClient;
 	UINT32 nodeId; /* the stream's PipeWire node */
 	BOOL haveNode;
 	BOOL streamFailed;
