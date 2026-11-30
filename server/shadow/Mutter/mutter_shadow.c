@@ -3464,6 +3464,7 @@ static void mutter_shadow_process_message(mutterShadowSubsystem* mutter, wMessag
 
 		case MUTTER_MSG_LAYOUT:
 			mutter_apply_layout(mutter, (const MUTTER_LAYOUT*)message->context);
+			(void)InterlockedIncrement(&mutter->layoutsTaken);
 			break;
 
 		case MUTTER_MSG_UNLOCK:
@@ -4029,20 +4030,32 @@ static void mutter_virtual_follow_client(mutterShadowSubsystem* mutter, rdpShado
 	const BOOL same = (layout->count == 1) && (mutter->outputCount == 1) &&
 	                  (width == mutter->width) && (height == mutter->height);
 	const UINT32 posted = layout->count; /* the subsystem thread owns the layout */
+	const LONG taken = InterlockedCompareExchange(&mutter->layoutsTaken, 0, 0);
 	if (same || !mutter_layout_request(mutter, layout))
 	{
 		free(layout);
 		return;
 	}
 
+	/* The client's first Reset Graphics lists the server's monitors (it goes with the first
+	 * frame, after this): wait for this layout, the desktop's size and, for several monitors,
+	 * each one with a picture, so it does not list the desktop as one monitor first. The size
+	 * alone is there a moment before the monitors, or at once on a reconnect. */
+	const rdpShadowServer* server = mutter->common.server;
+	const BOOL one = server && (server->monitorsChoice == SHADOW_MONITORS_CHOICE_ONE);
+	const UINT32 monitors = ((posted > 1) && !one) ? posted : 1;
 	/* new virtual monitors take longer than a new size */
 	const UINT64 end = GetTickCount64() + ((posted > 1) ? 3 * MUTTER_VIRTUAL_SIZE_WAIT_MS
 	                                                    : MUTTER_VIRTUAL_SIZE_WAIT_MS);
-	while ((GetTickCount64() < end) && ((mutter->width != width) || (mutter->height != height)))
+	while ((GetTickCount64() < end) &&
+	       ((InterlockedCompareExchange(&mutter->layoutsTaken, 0, 0) == taken) ||
+	        (mutter->width != width) || (mutter->height != height) ||
+	        (mutter->common.numMonitors != monitors)))
 		Sleep(10);
 	WLog_INFO(TAG,
-	          "the virtual monitor for a %" PRIu32 "x%" PRIu32 " client is %" PRIu32 "x%" PRIu32,
-	          width, height, mutter->width, mutter->height);
+	          "the virtual monitor for a %" PRIu32 "x%" PRIu32 " client is %" PRIu32 "x%" PRIu32
+	          ", %" PRIu32 " monitor(s)",
+	          width, height, mutter->width, mutter->height, mutter->common.numMonitors);
 }
 
 /* The newest connection decides (see mutter_shadow_client_resize); the client's monitors go to
