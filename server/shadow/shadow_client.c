@@ -1596,10 +1596,13 @@ static UINT wrapRdpgfxSurfaceFrameCommand(rdpShadowEncoder* encoder, RdpgfxServe
 	WINPR_ASSERT(startFrame);
 	WINPR_ASSERT(endFrame);
 
+	/* the StartFrame and the EndFrame of one frame carry the same id: the client acknowledges
+	 * the EndFrame's */
 	RDPGFX_START_FRAME_PDU start = *startFrame;
+	RDPGFX_END_FRAME_PDU end = *endFrame;
 	start.frameId = shadow_encoder_create_frame_id(encoder);
-	return IFCALLRESULT(CHANNEL_RC_OK, context->SurfaceFrameCommand, context, cmd, &start,
-	                    endFrame);
+	end.frameId = start.frameId;
+	return IFCALLRESULT(CHANNEL_RC_OK, context->SurfaceFrameCommand, context, cmd, &start, &end);
 }
 
 #if defined(WITH_GFX_AZURE)
@@ -1870,11 +1873,9 @@ static BOOL shadow_client_send_rfx(rdpShadowClient* client, const BYTE* pSrcData
 			/* Every tile of this frame is byte-identical to the last encoded
 			 * content: skip the whole frame (no surface command: StartFrame/
 			 * EndFrame are sent paired with SurfaceFrameCommand, so no
-			 * dangling frame semantics). Give the frame id back to the
-			 * encoder: skipped frames are never acknowledged by the client,
-			 * not returning it would permanently inflate the in-flight depth
-			 * and stall the preferred_fps backpressure. */
-			encoder->frameId--;
+			 * dangling frame semantics). The frame id is taken only when a
+			 * frame is sent (wrapRdpgfxSurfaceFrameCommand): there is none
+			 * to give back. */
 			Stream_Free(s, TRUE);
 			free(rects);
 			return TRUE;
