@@ -182,6 +182,7 @@ struct wlroots_shadow_subsystem
 	UINT32 backScanline;
 	REGION16 backPending;
 
+	struct wayland_clipboard* clipboard; /* ../Wayland/wayland_clipboard.c: nullptr without one */
 	ShadowPipewireAudio* audio;
 	volatile LONG clients;
 };

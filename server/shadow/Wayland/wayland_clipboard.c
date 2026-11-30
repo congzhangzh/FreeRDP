@@ -16,9 +16,9 @@
  * limitations under the License.
  */
 
-/* The KWin subsystem's clipboard: the session's side of the shadow server's clipboard core
- * (shadow_cliprdr.c), through ext_data_control_v1. From the author's wlup module (clip.c), with
- * every mime type, not text only, as the Mutter subsystem's clipboard.
+/* The clipboard of the KWin and wlroots subsystems: the session's side of the shadow server's
+ * clipboard core (shadow_cliprdr.c), through ext_data_control_v1. From the author's wlup module
+ * (clip.c), with every mime type, not text only, as the Mutter subsystem's clipboard.
  *
  *   session to clients: the data device announces each new selection as an offer, with its mime
  *   types (shadow_clipboard_session_changed); a client that pastes gets one of them read through
@@ -46,41 +46,41 @@
 
 #include <freerdp/log.h>
 
-#include "kwin_clipboard.h"
+#include "wayland_clipboard.h"
 
-#define TAG SERVER_TAG("shadow.kwin")
+#define TAG SERVER_TAG("shadow.wayland")
 
-#if defined(KWIN_HAVE_DATA_CONTROL)
+#if defined(WAYLAND_HAVE_DATA_CONTROL)
 
 #include "ext-data-control-v1-client-protocol.h"
 
 /* our own source offers it too: a selection that has it is ours, whatever order the compositor
  * sends the new selection and our old source's cancel in */
-#define KWIN_CLIP_OWN_MIME "application/x-freerdp-shadow-clipboard"
+#define WAYLAND_CLIP_OWN_MIME "application/x-freerdp-shadow-clipboard"
 
 /* the mime types an offer may have: more are left out */
-#define KWIN_CLIP_MAX_MIMES 64
+#define WAYLAND_CLIP_MAX_MIMES 64
 /* pastes of the session waiting for a client's answer */
-#define KWIN_CLIP_MAX_SENDS 32
+#define WAYLAND_CLIP_MAX_SENDS 32
 
 /* the clipboard thread's jobs */
-#define KWIN_CLIP_JOB_READ 1
-#define KWIN_CLIP_JOB_WRITE 2
+#define WAYLAND_CLIP_JOB_READ 1
+#define WAYLAND_CLIP_JOB_WRITE 2
 
 /* an offer of the compositor, and the mime types it announced */
 typedef struct
 {
 	struct ext_data_control_offer_v1* offer;
-	char* mimes[KWIN_CLIP_MAX_MIMES];
+	char* mimes[WAYLAND_CLIP_MAX_MIMES];
 	size_t count;
-} kwinClipOffer;
+} waylandClipOffer;
 
 /* a paste of the session: the pipe its program waits on, for request id */
 typedef struct
 {
 	UINT32 request;
 	int fd;
-} kwinClipSend;
+} waylandClipSend;
 
 /* a job of the clipboard thread: read fd to its end, or write data to it */
 typedef struct
@@ -88,24 +88,26 @@ typedef struct
 	int fd;
 	BYTE* data;
 	size_t size;
-} kwinClipJob;
+} waylandClipJob;
 
-struct kwin_clipboard
+struct wayland_clipboard
 {
-	kwinShadowSubsystem* kwin;
+	rdpShadowSubsystem* subsystem;
+	struct wl_display* display;
+	char compositor[32]; /* for the log: "KWin" */
 	struct ext_data_control_manager_v1* manager;
 	struct wl_seat* seat;
 	struct ext_data_control_device_v1* device;
-	kwinClipOffer* selection;                  /* the session's, nullptr: empty or ours */
+	waylandClipOffer* selection;               /* the session's, nullptr: empty or ours */
 	struct ext_data_control_source_v1* source; /* ours: a client's data is the selection */
 	CRITICAL_SECTION lock;                     /* sends: the subsystem and the client threads */
-	kwinClipSend sends[KWIN_CLIP_MAX_SENDS];
+	waylandClipSend sends[WAYLAND_CLIP_MAX_SENDS];
 	UINT32 nextRequest;
 	wMessageQueue* jobs;
 	HANDLE thread;
 };
 
-static void kwin_clip_offer_free(kwinClipOffer* offer)
+static void wayland_clip_offer_free(waylandClipOffer* offer)
 {
 	if (!offer)
 		return;
@@ -116,7 +118,7 @@ static void kwin_clip_offer_free(kwinClipOffer* offer)
 	free(offer);
 }
 
-static void kwin_clip_job_free(kwinClipJob* job)
+static void wayland_clip_job_free(waylandClipJob* job)
 {
 	if (!job)
 		return;
@@ -126,10 +128,10 @@ static void kwin_clip_job_free(kwinClipJob* job)
 	free(job);
 }
 
-static void kwin_clip_job_message_free(wMessage* message)
+static void wayland_clip_job_message_free(wMessage* message)
 {
 	if (message)
-		kwin_clip_job_free((kwinClipJob*)message->context);
+		wayland_clip_job_free((waylandClipJob*)message->context);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -137,7 +139,7 @@ static void kwin_clip_job_message_free(wMessage* message)
 /* ------------------------------------------------------------------------ */
 
 /* reads fd to its end: the session's data for the client that pastes */
-static void kwin_clip_read_all(kwinClipboard* clip, int fd)
+static void wayland_clip_read_all(waylandClipboard* clip, int fd)
 {
 	WINPR_ASSERT(clip);
 	BYTE* data = nullptr;
@@ -176,14 +178,14 @@ static void kwin_clip_read_all(kwinClipboard* clip, int fd)
 			break;
 		}
 	}
-	rdpShadowServer* server = clip->kwin->common.server;
+	rdpShadowServer* server = clip->subsystem->server;
 	if (server && !shadow_clipboard_session_data(server, ok ? data : nullptr, ok ? size : 0))
 		WLog_DBG(TAG, "no client waited for the session's clipboard data");
 	free(data);
 }
 
 /* writes all of data to fd: a client's data for the program that pastes */
-static void kwin_clip_write_all(int fd, const BYTE* data, size_t size)
+static void wayland_clip_write_all(int fd, const BYTE* data, size_t size)
 {
 	size_t done = 0;
 	while (done < size)
@@ -202,9 +204,9 @@ static void kwin_clip_write_all(int fd, const BYTE* data, size_t size)
 	}
 }
 
-static DWORD WINAPI kwin_clip_thread(LPVOID arg)
+static DWORD WINAPI wayland_clip_thread(LPVOID arg)
 {
-	kwinClipboard* clip = (kwinClipboard*)arg;
+	waylandClipboard* clip = (waylandClipboard*)arg;
 	WINPR_ASSERT(clip);
 
 	while (MessageQueue_Wait(clip->jobs))
@@ -214,11 +216,11 @@ static DWORD WINAPI kwin_clip_thread(LPVOID arg)
 			continue;
 		if (message.id == WMQ_QUIT)
 			break;
-		kwinClipJob* job = (kwinClipJob*)message.context;
-		if (job && (message.id == KWIN_CLIP_JOB_READ))
-			kwin_clip_read_all(clip, job->fd);
-		else if (job && (message.id == KWIN_CLIP_JOB_WRITE))
-			kwin_clip_write_all(job->fd, job->data, job->size);
+		waylandClipJob* job = (waylandClipJob*)message.context;
+		if (job && (message.id == WAYLAND_CLIP_JOB_READ))
+			wayland_clip_read_all(clip, job->fd);
+		else if (job && (message.id == WAYLAND_CLIP_JOB_WRITE))
+			wayland_clip_write_all(job->fd, job->data, job->size);
 		if (message.Free)
 			message.Free(&message);
 	}
@@ -227,17 +229,17 @@ static DWORD WINAPI kwin_clip_thread(LPVOID arg)
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL kwin_clip_post_job(kwinClipboard* clip, UINT32 id, kwinClipJob* job)
+static BOOL wayland_clip_post_job(waylandClipboard* clip, UINT32 id, waylandClipJob* job)
 {
 	WINPR_ASSERT(clip);
 	WINPR_ASSERT(job);
 	wMessage message = WINPR_C_ARRAY_INIT;
 	message.id = id;
 	message.context = job;
-	message.Free = kwin_clip_job_message_free;
+	message.Free = wayland_clip_job_message_free;
 	if (clip->jobs && MessageQueue_Dispatch(clip->jobs, &message))
 		return TRUE;
-	kwin_clip_job_free(job);
+	wayland_clip_job_free(job);
 	return FALSE;
 }
 
@@ -245,10 +247,11 @@ static BOOL kwin_clip_post_job(kwinClipboard* clip, UINT32 id, kwinClipJob* job)
 /* the compositor's side (subsystem thread)                                  */
 /* ------------------------------------------------------------------------ */
 
-static void kwin_clip_offer_mime(void* data, WINPR_ATTR_UNUSED struct ext_data_control_offer_v1* o,
-                                 const char* mimeType)
+static void wayland_clip_offer_mime(void* data,
+                                    WINPR_ATTR_UNUSED struct ext_data_control_offer_v1* o,
+                                    const char* mimeType)
 {
-	kwinClipOffer* offer = (kwinClipOffer*)data;
+	waylandClipOffer* offer = (waylandClipOffer*)data;
 	WINPR_ASSERT(offer);
 	if (!mimeType || (offer->count >= ARRAYSIZE(offer->mimes)))
 		return;
@@ -257,47 +260,48 @@ static void kwin_clip_offer_mime(void* data, WINPR_ATTR_UNUSED struct ext_data_c
 		offer->count++;
 }
 
-static const struct ext_data_control_offer_v1_listener kwin_clip_offer_listener = {
-	.offer = kwin_clip_offer_mime,
+static const struct ext_data_control_offer_v1_listener wayland_clip_offer_listener = {
+	.offer = wayland_clip_offer_mime,
 };
 
-static void kwin_clip_device_data_offer(void* data,
-                                        WINPR_ATTR_UNUSED struct ext_data_control_device_v1* d,
-                                        struct ext_data_control_offer_v1* o)
+static void wayland_clip_device_data_offer(void* data,
+                                           WINPR_ATTR_UNUSED struct ext_data_control_device_v1* d,
+                                           struct ext_data_control_offer_v1* o)
 {
 	WINPR_UNUSED(data);
-	kwinClipOffer* offer = calloc(1, sizeof(kwinClipOffer));
+	waylandClipOffer* offer = calloc(1, sizeof(waylandClipOffer));
 	if (!offer)
 	{
 		ext_data_control_offer_v1_destroy(o);
 		return;
 	}
 	offer->offer = o;
-	(void)ext_data_control_offer_v1_add_listener(o, &kwin_clip_offer_listener, offer);
+	(void)ext_data_control_offer_v1_add_listener(o, &wayland_clip_offer_listener, offer);
 }
 
-static void kwin_clip_device_selection(void* data,
-                                       WINPR_ATTR_UNUSED struct ext_data_control_device_v1* d,
-                                       struct ext_data_control_offer_v1* o)
+static void wayland_clip_device_selection(void* data,
+                                          WINPR_ATTR_UNUSED struct ext_data_control_device_v1* d,
+                                          struct ext_data_control_offer_v1* o)
 {
-	kwinClipboard* clip = (kwinClipboard*)data;
+	waylandClipboard* clip = (waylandClipboard*)data;
 	WINPR_ASSERT(clip);
 
-	kwin_clip_offer_free(clip->selection);
+	wayland_clip_offer_free(clip->selection);
 	clip->selection = nullptr;
-	kwinClipOffer* offer = o ? (kwinClipOffer*)ext_data_control_offer_v1_get_user_data(o) : nullptr;
-	rdpShadowServer* server = clip->kwin->common.server;
+	waylandClipOffer* offer =
+	    o ? (waylandClipOffer*)ext_data_control_offer_v1_get_user_data(o) : nullptr;
+	rdpShadowServer* server = clip->subsystem->server;
 	BOOL own = FALSE;
 	for (size_t i = 0; offer && (i < offer->count); i++)
-		own |= (strcmp(offer->mimes[i], KWIN_CLIP_OWN_MIME) == 0);
+		own |= (strcmp(offer->mimes[i], WAYLAND_CLIP_OWN_MIME) == 0);
 	if (own)
 	{
 		/* our own source: the clients' data, which the core has; never read back */
-		kwin_clip_offer_free(offer);
+		wayland_clip_offer_free(offer);
 		return;
 	}
 	clip->selection = offer;
-	const char* mimes[KWIN_CLIP_MAX_MIMES] = WINPR_C_ARRAY_INIT;
+	const char* mimes[WAYLAND_CLIP_MAX_MIMES] = WINPR_C_ARRAY_INIT;
 	size_t count = 0;
 	for (size_t i = 0; offer && (i < offer->count); i++)
 		mimes[count++] = offer->mimes[i];
@@ -306,42 +310,42 @@ static void kwin_clip_device_selection(void* data,
 		WLog_WARN(TAG, "the clients were not told of the session's clipboard");
 }
 
-static void kwin_clip_device_finished(void* data, struct ext_data_control_device_v1* d)
+static void wayland_clip_device_finished(void* data, struct ext_data_control_device_v1* d)
 {
-	kwinClipboard* clip = (kwinClipboard*)data;
+	waylandClipboard* clip = (waylandClipboard*)data;
 	WINPR_ASSERT(clip);
-	WLog_WARN(TAG, "KWin ended the clipboard's data device: no clipboard");
+	WLog_WARN(TAG, "%s ended the clipboard's data device: no clipboard", clip->compositor);
 	ext_data_control_device_v1_destroy(d);
 	clip->device = nullptr;
 }
 
 static void
-kwin_clip_device_primary_selection(WINPR_ATTR_UNUSED void* data,
-                                   WINPR_ATTR_UNUSED struct ext_data_control_device_v1* d,
-                                   struct ext_data_control_offer_v1* o)
+wayland_clip_device_primary_selection(WINPR_ATTR_UNUSED void* data,
+                                      WINPR_ATTR_UNUSED struct ext_data_control_device_v1* d,
+                                      struct ext_data_control_offer_v1* o)
 {
 	/* the primary selection (middle click) is not RDP's */
 	if (o)
-		kwin_clip_offer_free((kwinClipOffer*)ext_data_control_offer_v1_get_user_data(o));
+		wayland_clip_offer_free((waylandClipOffer*)ext_data_control_offer_v1_get_user_data(o));
 }
 
-static const struct ext_data_control_device_v1_listener kwin_clip_device_listener = {
-	.data_offer = kwin_clip_device_data_offer,
-	.selection = kwin_clip_device_selection,
-	.finished = kwin_clip_device_finished,
-	.primary_selection = kwin_clip_device_primary_selection,
+static const struct ext_data_control_device_v1_listener wayland_clip_device_listener = {
+	.data_offer = wayland_clip_device_data_offer,
+	.selection = wayland_clip_device_selection,
+	.finished = wayland_clip_device_finished,
+	.primary_selection = wayland_clip_device_primary_selection,
 };
 
 /* a program of the session pastes a client's data: asked of the client, written to fd by
- * kwin_clip_provide */
-static void kwin_clip_source_send(void* data,
-                                  WINPR_ATTR_UNUSED struct ext_data_control_source_v1* source,
-                                  const char* mimeType, int32_t fd)
+ * wayland_clipboard_provide */
+static void wayland_clip_source_send(void* data,
+                                     WINPR_ATTR_UNUSED struct ext_data_control_source_v1* source,
+                                     const char* mimeType, int32_t fd)
 {
-	kwinClipboard* clip = (kwinClipboard*)data;
+	waylandClipboard* clip = (waylandClipboard*)data;
 	WINPR_ASSERT(clip);
 
-	if (mimeType && (strcmp(mimeType, KWIN_CLIP_OWN_MIME) == 0))
+	if (mimeType && (strcmp(mimeType, WAYLAND_CLIP_OWN_MIME) == 0))
 	{
 		close(fd); /* only a marker: nothing in it */
 		return;
@@ -354,12 +358,12 @@ static void kwin_clip_source_send(void* data,
 		if (clip->sends[i].fd >= 0)
 			continue;
 		request = ++clip->nextRequest;
-		clip->sends[i] = (kwinClipSend){ .request = request, .fd = fd };
+		clip->sends[i] = (waylandClipSend){ .request = request, .fd = fd };
 		stored = TRUE;
 		break;
 	}
 	LeaveCriticalSection(&clip->lock);
-	rdpShadowServer* server = clip->kwin->common.server;
+	rdpShadowServer* server = clip->subsystem->server;
 	if (!stored || !server || !shadow_clipboard_session_request(server, request, mimeType))
 	{
 		WLog_DBG(TAG, "a paste of %s in the session was not asked of the client",
@@ -375,23 +379,23 @@ static void kwin_clip_source_send(void* data,
 	}
 }
 
-static void kwin_clip_source_cancelled(void* data, struct ext_data_control_source_v1* source)
+static void wayland_clip_source_cancelled(void* data, struct ext_data_control_source_v1* source)
 {
-	kwinClipboard* clip = (kwinClipboard*)data;
+	waylandClipboard* clip = (waylandClipboard*)data;
 	WINPR_ASSERT(clip);
 	if (clip->source == source)
 		clip->source = nullptr;
 	ext_data_control_source_v1_destroy(source);
 }
 
-static const struct ext_data_control_source_v1_listener kwin_clip_source_listener = {
-	.send = kwin_clip_source_send,
-	.cancelled = kwin_clip_source_cancelled,
+static const struct ext_data_control_source_v1_listener wayland_clip_source_listener = {
+	.send = wayland_clip_source_send,
+	.cancelled = wayland_clip_source_cancelled,
 };
 
 /* subsystem thread: a client copied: its mime types become the session's selection; none: the
  * selection it offered goes */
-static void kwin_clip_set_offer(kwinClipboard* clip, char** mimes)
+static void wayland_clip_set_offer(waylandClipboard* clip, char** mimes)
 {
 	WINPR_ASSERT(clip);
 	if (!clip->device)
@@ -404,11 +408,11 @@ static void kwin_clip_set_offer(kwinClipboard* clip, char** mimes)
 		clip->source = ext_data_control_manager_v1_create_data_source(clip->manager);
 	if (clip->source)
 	{
-		(void)ext_data_control_source_v1_add_listener(clip->source, &kwin_clip_source_listener,
+		(void)ext_data_control_source_v1_add_listener(clip->source, &wayland_clip_source_listener,
 		                                              clip);
 		for (size_t i = 0; mimes[i]; i++)
 			ext_data_control_source_v1_offer(clip->source, mimes[i]);
-		ext_data_control_source_v1_offer(clip->source, KWIN_CLIP_OWN_MIME);
+		ext_data_control_source_v1_offer(clip->source, WAYLAND_CLIP_OWN_MIME);
 	}
 	/* none: the selection the client offered goes */
 	ext_data_control_device_v1_set_selection(clip->device, clip->source);
@@ -417,10 +421,10 @@ static void kwin_clip_set_offer(kwinClipboard* clip, char** mimes)
 }
 
 /* subsystem thread: a client pastes: the session's selection read through a pipe */
-static void kwin_clip_start_read(kwinClipboard* clip, const char* mime)
+static void wayland_clip_start_read(waylandClipboard* clip, const char* mime)
 {
 	WINPR_ASSERT(clip);
-	rdpShadowServer* server = clip->kwin->common.server;
+	rdpShadowServer* server = clip->subsystem->server;
 	int fds[2] = { -1, -1 };
 	if (!clip->selection || !mime || (pipe(fds) != 0))
 	{
@@ -433,8 +437,8 @@ static void kwin_clip_start_read(kwinClipboard* clip, const char* mime)
 	(void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
 	ext_data_control_offer_v1_receive(clip->selection->offer, mime, fds[1]);
 	close(fds[1]);
-	(void)wl_display_flush(clip->kwin->display);
-	kwinClipJob* job = calloc(1, sizeof(kwinClipJob));
+	(void)wl_display_flush(clip->display);
+	waylandClipJob* job = calloc(1, sizeof(waylandClipJob));
 	if (!job)
 	{
 		close(fds[0]);
@@ -443,7 +447,7 @@ static void kwin_clip_start_read(kwinClipboard* clip, const char* mime)
 		return;
 	}
 	job->fd = fds[0];
-	if (!kwin_clip_post_job(clip, KWIN_CLIP_JOB_READ, job) && server &&
+	if (!wayland_clip_post_job(clip, WAYLAND_CLIP_JOB_READ, job) && server &&
 	    !shadow_clipboard_session_data(server, nullptr, 0))
 		WLog_DBG(TAG, "no client waited for the session's clipboard data");
 }
@@ -452,7 +456,7 @@ static void kwin_clip_start_read(kwinClipboard* clip, const char* mime)
 /* the clipboard core's hooks (any thread: the work goes to the threads)     */
 /* ------------------------------------------------------------------------ */
 
-static void kwin_clip_mimes_message_free(wMessage* message)
+static void wayland_clip_mimes_message_free(wMessage* message)
 {
 	if (!message)
 		return;
@@ -462,16 +466,17 @@ static void kwin_clip_mimes_message_free(wMessage* message)
 	free(mimes);
 }
 
-static void kwin_clip_read_message_free(wMessage* message)
+static void wayland_clip_read_message_free(wMessage* message)
 {
 	if (message)
 		free(message->context);
 }
 
-WINPR_ATTR_NODISCARD
-static BOOL kwin_clip_offer(rdpShadowSubsystem* subsystem, const char* const* mimeTypes,
-                            size_t count)
+BOOL wayland_clipboard_offer(waylandClipboard* clip, const char* const* mimeTypes, size_t count)
 {
+	if (!clip)
+		return FALSE;
+	rdpShadowSubsystem* subsystem = clip->subsystem;
 	WINPR_ASSERT(subsystem);
 	char** mimes = calloc(count + 1, sizeof(char*));
 	if (!mimes)
@@ -482,44 +487,42 @@ static BOOL kwin_clip_offer(rdpShadowSubsystem* subsystem, const char* const* mi
 		if (!mimes[i])
 		{
 			wMessage gone = { .context = mimes };
-			kwin_clip_mimes_message_free(&gone);
+			wayland_clip_mimes_message_free(&gone);
 			return FALSE;
 		}
 	}
 	wMessage message = WINPR_C_ARRAY_INIT;
-	message.id = KWIN_MSG_CLIP_OFFER;
+	message.id = WAYLAND_CLIPBOARD_MSG_OFFER;
 	message.context = mimes;
-	message.Free = kwin_clip_mimes_message_free;
+	message.Free = wayland_clip_mimes_message_free;
 	if (MessageQueue_Dispatch(subsystem->MsgPipe->In, &message))
 		return TRUE;
-	kwin_clip_mimes_message_free(&message);
+	wayland_clip_mimes_message_free(&message);
 	return FALSE;
 }
 
-WINPR_ATTR_NODISCARD
-static BOOL kwin_clip_read(rdpShadowSubsystem* subsystem, const char* mimeType)
+BOOL wayland_clipboard_read(waylandClipboard* clip, const char* mimeType)
 {
+	if (!clip)
+		return FALSE;
+	rdpShadowSubsystem* subsystem = clip->subsystem;
 	WINPR_ASSERT(subsystem);
 	char* mime = _strdup(mimeType ? mimeType : "");
 	if (!mime)
 		return FALSE;
 	wMessage message = WINPR_C_ARRAY_INIT;
-	message.id = KWIN_MSG_CLIP_READ;
+	message.id = WAYLAND_CLIPBOARD_MSG_READ;
 	message.context = mime;
-	message.Free = kwin_clip_read_message_free;
+	message.Free = wayland_clip_read_message_free;
 	if (MessageQueue_Dispatch(subsystem->MsgPipe->In, &message))
 		return TRUE;
 	free(mime);
 	return FALSE;
 }
 
-WINPR_ATTR_NODISCARD
-static BOOL kwin_clip_provide(rdpShadowSubsystem* subsystem, UINT32 request, const BYTE* data,
-                              size_t size)
+BOOL wayland_clipboard_provide(waylandClipboard* clip, UINT32 request, const BYTE* data,
+                               size_t size)
 {
-	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
-	WINPR_ASSERT(kwin);
-	kwinClipboard* clip = kwin->clipboard;
 	if (!clip)
 		return FALSE;
 
@@ -538,7 +541,7 @@ static BOOL kwin_clip_provide(rdpShadowSubsystem* subsystem, UINT32 request, con
 	if (fd < 0)
 		return FALSE;
 
-	kwinClipJob* job = calloc(1, sizeof(kwinClipJob));
+	waylandClipJob* job = calloc(1, sizeof(waylandClipJob));
 	if (!job)
 	{
 		close(fd);
@@ -550,46 +553,55 @@ static BOOL kwin_clip_provide(rdpShadowSubsystem* subsystem, UINT32 request, con
 		job->data = malloc(size);
 		if (!job->data)
 		{
-			kwin_clip_job_free(job);
+			wayland_clip_job_free(job);
 			return FALSE;
 		}
 		memcpy(job->data, data, size);
 		job->size = size;
 	}
 	/* nothing to write (a failure): closing the pipe ends the paste */
-	return kwin_clip_post_job(clip, KWIN_CLIP_JOB_WRITE, job);
+	return wayland_clip_post_job(clip, WAYLAND_CLIP_JOB_WRITE, job);
 }
 
 /* ------------------------------------------------------------------------ */
-/* kwin_shadow.c's side                                                      */
+/* the subsystem's side                                                      */
 /* ------------------------------------------------------------------------ */
 
-BOOL kwin_clipboard_global(kwinShadowSubsystem* kwin, struct wl_registry* registry, uint32_t name,
-                           const char* interface, uint32_t version)
+waylandClipboard* wayland_clipboard_new(rdpShadowSubsystem* subsystem, struct wl_display* display,
+                                        const char* compositor)
 {
-	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(subsystem);
+	WINPR_ASSERT(display);
+
+	waylandClipboard* clip = calloc(1, sizeof(waylandClipboard));
+	if (!clip)
+		return nullptr;
+	if (!InitializeCriticalSectionAndSpinCount(&clip->lock, 4000))
+	{
+		free(clip);
+		return nullptr;
+	}
+	for (size_t i = 0; i < ARRAYSIZE(clip->sends); i++)
+		clip->sends[i].fd = -1;
+	clip->subsystem = subsystem;
+	clip->display = display;
+	(void)_snprintf(clip->compositor, sizeof(clip->compositor), "%s",
+	                compositor ? compositor : "the compositor");
+	return clip;
+}
+
+BOOL wayland_clipboard_global(waylandClipboard* clip, struct wl_registry* registry, uint32_t name,
+                              const char* interface, uint32_t version)
+{
 	WINPR_ASSERT(interface);
 
 	const BOOL manager = strcmp(interface, ext_data_control_manager_v1_interface.name) == 0;
 	const BOOL seat = strcmp(interface, wl_seat_interface.name) == 0;
 	if (!manager && !seat)
 		return FALSE;
-	if (!kwin->clipboard)
-	{
-		kwinClipboard* clip = calloc(1, sizeof(kwinClipboard));
-		if (!clip)
-			return TRUE;
-		if (!InitializeCriticalSectionAndSpinCount(&clip->lock, 4000))
-		{
-			free(clip);
-			return TRUE;
-		}
-		for (size_t i = 0; i < ARRAYSIZE(clip->sends); i++)
-			clip->sends[i].fd = -1;
-		clip->kwin = kwin;
-		kwin->clipboard = clip;
-	}
-	kwinClipboard* clip = kwin->clipboard;
+	/* no clipboard (no memory for it): the globals are the subsystem's */
+	if (!clip)
+		return FALSE;
 	if (manager && !clip->manager)
 		clip->manager = wl_registry_bind(registry, name, &ext_data_control_manager_v1_interface,
 		                                 MIN(version, 1u));
@@ -598,10 +610,8 @@ BOOL kwin_clipboard_global(kwinShadowSubsystem* kwin, struct wl_registry* regist
 	return TRUE;
 }
 
-BOOL kwin_clipboard_start(kwinShadowSubsystem* kwin)
+BOOL wayland_clipboard_start(waylandClipboard* clip)
 {
-	WINPR_ASSERT(kwin);
-	kwinClipboard* clip = kwin->clipboard;
 	if (!clip || !clip->manager || !clip->seat)
 	{
 		WLog_INFO(TAG, "no ext_data_control_manager_v1 for this server: no clipboard");
@@ -609,36 +619,27 @@ BOOL kwin_clipboard_start(kwinShadowSubsystem* kwin)
 	}
 	clip->device = ext_data_control_manager_v1_get_data_device(clip->manager, clip->seat);
 	if (!clip->device || (ext_data_control_device_v1_add_listener(
-	                          clip->device, &kwin_clip_device_listener, clip) != 0))
+	                          clip->device, &wayland_clip_device_listener, clip) != 0))
 	{
 		WLog_WARN(TAG, "no data device: no clipboard");
 		return FALSE;
 	}
-	kwin->common.ClipboardOffer = kwin_clip_offer;
-	kwin->common.ClipboardRead = kwin_clip_read;
-	kwin->common.ClipboardProvide = kwin_clip_provide;
-	/* the pipes are written on a thread of their own: they can wait for a client's files */
-	kwin->common.ClipboardFiles = TRUE;
 	return TRUE;
 }
 
-BOOL kwin_clipboard_thread_start(kwinShadowSubsystem* kwin)
+BOOL wayland_clipboard_thread_start(waylandClipboard* clip)
 {
-	WINPR_ASSERT(kwin);
-	kwinClipboard* clip = kwin->clipboard;
 	if (!clip || !clip->device)
 		return TRUE;
 	clip->jobs = MessageQueue_New(nullptr);
 	if (!clip->jobs)
 		return FALSE;
-	clip->thread = CreateThread(nullptr, 0, kwin_clip_thread, clip, 0, nullptr);
+	clip->thread = CreateThread(nullptr, 0, wayland_clip_thread, clip, 0, nullptr);
 	return clip->thread != nullptr;
 }
 
-void kwin_clipboard_thread_stop(kwinShadowSubsystem* kwin)
+void wayland_clipboard_thread_stop(waylandClipboard* clip)
 {
-	WINPR_ASSERT(kwin);
-	kwinClipboard* clip = kwin->clipboard;
 	if (!clip)
 		return;
 	if (clip->thread)
@@ -653,34 +654,30 @@ void kwin_clipboard_thread_stop(kwinShadowSubsystem* kwin)
 	clip->jobs = nullptr;
 }
 
-BOOL kwin_clipboard_message(kwinShadowSubsystem* kwin, const wMessage* message)
+BOOL wayland_clipboard_message(waylandClipboard* clip, const wMessage* message)
 {
-	WINPR_ASSERT(kwin);
 	WINPR_ASSERT(message);
-	kwinClipboard* clip = kwin->clipboard;
-	if (message->id == KWIN_MSG_CLIP_OFFER)
+	if (message->id == WAYLAND_CLIPBOARD_MSG_OFFER)
 	{
 		if (clip)
-			kwin_clip_set_offer(clip, (char**)message->context);
+			wayland_clip_set_offer(clip, (char**)message->context);
 		return TRUE;
 	}
-	if (message->id == KWIN_MSG_CLIP_READ)
+	if (message->id == WAYLAND_CLIPBOARD_MSG_READ)
 	{
 		if (clip)
-			kwin_clip_start_read(clip, (const char*)message->context);
+			wayland_clip_start_read(clip, (const char*)message->context);
 		return TRUE;
 	}
 	return FALSE;
 }
 
-void kwin_clipboard_free(kwinShadowSubsystem* kwin)
+void wayland_clipboard_free(waylandClipboard* clip)
 {
-	WINPR_ASSERT(kwin);
-	kwinClipboard* clip = kwin->clipboard;
 	if (!clip)
 		return;
-	kwin_clipboard_thread_stop(kwin);
-	kwin_clip_offer_free(clip->selection);
+	wayland_clipboard_thread_stop(clip);
+	wayland_clip_offer_free(clip->selection);
 	if (clip->source)
 		ext_data_control_source_v1_destroy(clip->source);
 	if (clip->device)
@@ -696,42 +693,69 @@ void kwin_clipboard_free(kwinShadowSubsystem* kwin)
 	}
 	DeleteCriticalSection(&clip->lock);
 	free(clip);
-	kwin->clipboard = nullptr;
 }
 
 #else /* no ext-data-control-v1.xml at build time: no clipboard */
 
-BOOL kwin_clipboard_global(WINPR_ATTR_UNUSED kwinShadowSubsystem* kwin,
-                           WINPR_ATTR_UNUSED struct wl_registry* registry,
-                           WINPR_ATTR_UNUSED uint32_t name, WINPR_ATTR_UNUSED const char* interface,
-                           WINPR_ATTR_UNUSED uint32_t version)
+waylandClipboard* wayland_clipboard_new(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
+                                        WINPR_ATTR_UNUSED struct wl_display* display,
+                                        WINPR_ATTR_UNUSED const char* compositor)
+{
+	return nullptr;
+}
+
+BOOL wayland_clipboard_global(WINPR_ATTR_UNUSED waylandClipboard* clip,
+                              WINPR_ATTR_UNUSED struct wl_registry* registry,
+                              WINPR_ATTR_UNUSED uint32_t name,
+                              WINPR_ATTR_UNUSED const char* interface,
+                              WINPR_ATTR_UNUSED uint32_t version)
 {
 	return FALSE;
 }
 
-BOOL kwin_clipboard_start(WINPR_ATTR_UNUSED kwinShadowSubsystem* kwin)
+BOOL wayland_clipboard_start(WINPR_ATTR_UNUSED waylandClipboard* clip)
 {
 	WLog_INFO(TAG, "built without ext-data-control-v1: no clipboard");
 	return FALSE;
 }
 
-BOOL kwin_clipboard_thread_start(WINPR_ATTR_UNUSED kwinShadowSubsystem* kwin)
+BOOL wayland_clipboard_thread_start(WINPR_ATTR_UNUSED waylandClipboard* clip)
 {
 	return TRUE;
 }
 
-void kwin_clipboard_thread_stop(WINPR_ATTR_UNUSED kwinShadowSubsystem* kwin)
+void wayland_clipboard_thread_stop(WINPR_ATTR_UNUSED waylandClipboard* clip)
 {
 }
 
-BOOL kwin_clipboard_message(WINPR_ATTR_UNUSED kwinShadowSubsystem* kwin,
-                            WINPR_ATTR_UNUSED const wMessage* message)
+BOOL wayland_clipboard_message(WINPR_ATTR_UNUSED waylandClipboard* clip,
+                               WINPR_ATTR_UNUSED const wMessage* message)
 {
 	return FALSE;
 }
 
-void kwin_clipboard_free(WINPR_ATTR_UNUSED kwinShadowSubsystem* kwin)
+void wayland_clipboard_free(WINPR_ATTR_UNUSED waylandClipboard* clip)
 {
+}
+
+BOOL wayland_clipboard_offer(WINPR_ATTR_UNUSED waylandClipboard* clip,
+                             WINPR_ATTR_UNUSED const char* const* mimeTypes,
+                             WINPR_ATTR_UNUSED size_t count)
+{
+	return FALSE;
+}
+
+BOOL wayland_clipboard_read(WINPR_ATTR_UNUSED waylandClipboard* clip,
+                            WINPR_ATTR_UNUSED const char* mimeType)
+{
+	return FALSE;
+}
+
+BOOL wayland_clipboard_provide(WINPR_ATTR_UNUSED waylandClipboard* clip,
+                               WINPR_ATTR_UNUSED UINT32 request, WINPR_ATTR_UNUSED const BYTE* data,
+                               WINPR_ATTR_UNUSED size_t size)
+{
+	return FALSE;
 }
 
 #endif
