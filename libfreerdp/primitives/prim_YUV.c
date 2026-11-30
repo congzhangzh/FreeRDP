@@ -1382,9 +1382,12 @@ static inline pstatus_t general_RGBToYUV420_BGRX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y4] = RGB2Y(R, G, B);
 			}
 
-			Ba >>= 2;
-			Ga >>= 2;
-			Ra >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = ((x < max_x) ? 2 : 1) * 2;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1422,9 +1425,12 @@ static inline pstatus_t general_RGBToYUV420_BGRX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y2] = RGB2Y(R, G, B);
 			}
 
-			Ba >>= 2;
-			Ga >>= 2;
-			Ra >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = ((x < max_x) ? 2 : 1) * 1;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1504,9 +1510,12 @@ static inline pstatus_t general_RGBToYUV420_RGBX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y4] = RGB2Y(R, G, B);
 			}
 
-			Ba >>= 2;
-			Ga >>= 2;
-			Ra >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = ((x < max_x) ? 2 : 1) * 2;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1544,9 +1553,12 @@ static inline pstatus_t general_RGBToYUV420_RGBX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y2] = RGB2Y(R, G, B);
 			}
 
-			Ba >>= 2;
-			Ga >>= 2;
-			Ra >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = ((x < max_x) ? 2 : 1) * 1;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1628,9 +1640,12 @@ static inline pstatus_t general_RGBToYUV420_ANY(const BYTE* WINPR_RESTRICT pSrc,
 				ydst[y4] = RGB2Y(R, G, B);
 			}
 
-			Ra >>= 2;
-			Ga >>= 2;
-			Ba >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = ((x < max_x) ? 2 : 1) * 2;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1669,9 +1684,12 @@ static inline pstatus_t general_RGBToYUV420_ANY(const BYTE* WINPR_RESTRICT pSrc,
 				ydst[y2] = RGB2Y(R, G, B);
 			}
 
-			Ra >>= 2;
-			Ga >>= 2;
-			Ba >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = ((x < max_x) ? 2 : 1) * 1;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
