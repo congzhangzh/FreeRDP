@@ -57,10 +57,10 @@ __kernel void yuv420_to_rgba_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = clamp_uc((y256 + (403 * Vdim)) >> 8, 0, 255);               /* R */
 	destPtr[1] = clamp_uc((y256 - (48 * Udim) - (120 * Vdim)) >> 8, 0, 255); /* G */
 	destPtr[2] = clamp_uc((y256 + (475 * Udim)) >> 8, 0, 255);               /* B */
@@ -83,10 +83,10 @@ __kernel void yuv420_to_abgr_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	/* A */
 	destPtr[1] = clamp_uc((y256 + (475 * U)) >> 8, 0, 255);            /* B */
 	destPtr[2] = clamp_uc((y256 - (48 * U) - (120 * V)) >> 8, 0, 255); /* G */
@@ -111,10 +111,10 @@ __kernel void yuv444_to_abgr_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	/* A */
 	destPtr[1] = clamp_uc((y256 + (475 * D)) >> 8, 0, 255);            /* B */
 	destPtr[2] = clamp_uc((y256 - (48 * D) - (120 * E)) >> 8, 0, 255); /* G */
@@ -139,10 +139,10 @@ __kernel void yuv444_to_rgba_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = clamp_uc((y256 + (403 * E)) >> 8, 0, 255);            /* R */
 	destPtr[1] = clamp_uc((y256 - (48 * D) - (120 * E)) >> 8, 0, 255); /* G */
 	destPtr[2] = clamp_uc((y256 + (475 * D)) >> 8, 0, 255);            /* B */
@@ -165,10 +165,10 @@ __kernel void yuv420_to_rgbx_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = clamp_uc((y256 + (403 * Vdim)) >> 8, 0, 255);               /* R */
 	destPtr[1] = clamp_uc((y256 - (48 * Udim) - (120 * Vdim)) >> 8, 0, 255); /* G */
 	destPtr[2] = clamp_uc((y256 + (475 * Udim)) >> 8, 0, 255);               /* B */
@@ -191,10 +191,10 @@ __kernel void yuv420_to_xbgr_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = 0xff;                                                 /* A */
 	destPtr[1] = clamp_uc((y256 + (475 * U)) >> 8, 0, 255);            /* B */
 	destPtr[2] = clamp_uc((y256 - (48 * U) - (120 * V)) >> 8, 0, 255); /* G */
@@ -219,10 +219,10 @@ __kernel void yuv444_to_xbgr_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = 0xff;                                                 /* A */
 	destPtr[1] = clamp_uc((y256 + (475 * U)) >> 8, 0, 255);            /* B */
 	destPtr[2] = clamp_uc((y256 - (48 * D) - (120 * E)) >> 8, 0, 255); /* G */
@@ -247,10 +247,10 @@ __kernel void yuv444_to_rgbx_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = clamp_uc((y256 + (403 * E)) >> 8, 0, 255);            /* R */
 	destPtr[1] = clamp_uc((y256 - (48 * D) - (120 * E)) >> 8, 0, 255); /* G */
 	destPtr[2] = clamp_uc((y256 + (475 * D)) >> 8, 0, 255);            /* B */
@@ -273,10 +273,10 @@ __kernel void yuv420_to_argb_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	/* A */
 	destPtr[1] = clamp_uc((y256 + (403 * Vdim)) >> 8, 0, 255);               /* R */
 	destPtr[2] = clamp_uc((y256 - (48 * Udim) - (120 * Vdim)) >> 8, 0, 255); /* G */
@@ -299,10 +299,10 @@ __kernel void yuv420_to_bgra_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = clamp_uc((y256 + (475 * U)) >> 8, 0, 255);            /* B */
 	destPtr[1] = clamp_uc((y256 - (48 * U) - (120 * V)) >> 8, 0, 255); /* G */
 	destPtr[2] = clamp_uc((y256 + (403 * V)) >> 8, 0, 255);            /* R */
@@ -327,10 +327,10 @@ __kernel void yuv444_to_bgra_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = clamp_uc((y256 + (475 * D)) >> 8, 0, 255);            /* B */
 	destPtr[1] = clamp_uc((y256 - (48 * D) - (120 * E)) >> 8, 0, 255); /* G */
 	destPtr[2] = clamp_uc((y256 + (403 * E)) >> 8, 0, 255);            /* R */
@@ -355,10 +355,10 @@ __kernel void yuv444_to_argb_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[3] = clamp_uc((y256 + (475 * D)) >> 8, 0, 255);            /* B */
 	destPtr[2] = clamp_uc((y256 - (48 * D) - (120 * E)) >> 8, 0, 255); /* G */
 	destPtr[1] = clamp_uc((y256 + (403 * E)) >> 8, 0, 255);            /* R */
@@ -381,10 +381,10 @@ __kernel void yuv420_to_xrgb_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = 0xff;                                                       /* A */
 	destPtr[1] = clamp_uc((y256 + (403 * Vdim)) >> 8, 0, 255);               /* R */
 	destPtr[2] = clamp_uc((y256 - (48 * Udim) - (120 * Vdim)) >> 8, 0, 255); /* G */
@@ -407,10 +407,10 @@ __kernel void yuv420_to_bgrx_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = clamp_uc((y256 + (475 * U)) >> 8, 0, 255);            /* B */
 	destPtr[1] = clamp_uc((y256 - (48 * U) - (120 * V)) >> 8, 0, 255); /* G */
 	destPtr[2] = clamp_uc((y256 + (403 * V)) >> 8, 0, 255);            /* R */
@@ -435,10 +435,10 @@ __kernel void yuv444_to_bgrx_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[0] = clamp_uc((y256 + (475 * D)) >> 8, 0, 255);            /* B */
 	destPtr[1] = clamp_uc((y256 - (48 * D) - (120 * E)) >> 8, 0, 255); /* G */
 	destPtr[2] = clamp_uc((y256 + (403 * E)) >> 8, 0, 255);            /* R */
@@ -463,10 +463,10 @@ __kernel void yuv444_to_xrgb_1b(__global const uchar* bufY, unsigned strideY,
 
 	/**
 	 * | R |   ( | 256     0    403 | |    Y    | )
-	 * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
+	 * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
 	 * | B |   ( | 256   475      0 | | V - 128 | )
 	 */
-	int y256 = 256 * Y;
+	int y256 = 256 * Y + 128; /* rounded, as YUV2R/G/B: + 128 before >> 8 */
 	destPtr[3] = clamp_uc((y256 + (475 * D)) >> 8, 0, 255);            /* B */
 	destPtr[2] = clamp_uc((y256 - (48 * D) - (120 * E)) >> 8, 0, 255); /* G */
 	destPtr[1] = clamp_uc((y256 + (403 * E)) >> 8, 0, 255);            /* R */

@@ -987,9 +987,11 @@ static inline void BGRX_fillYUV(size_t offset, const BYTE* WINPR_RESTRICT pRGB[2
 	}
 
 	/* Apply chroma filter */
-	const INT32 avgU = (pU[0][offset] + pU[0][offset + 1] + pU[1][offset] + pU[1][offset + 1]) / 4;
+	const INT32 avgU =
+	    (pU[0][offset] + pU[0][offset + 1] + pU[1][offset] + pU[1][offset + 1] + 2) / 4;
 	pU[0][offset] = CONDITIONAL_CLIP(avgU, pU[0][offset]);
-	const INT32 avgV = (pV[0][offset] + pV[0][offset + 1] + pV[1][offset] + pV[1][offset + 1]) / 4;
+	const INT32 avgV =
+	    (pV[0][offset] + pV[0][offset + 1] + pV[1][offset] + pV[1][offset + 1] + 2) / 4;
 	pV[0][offset] = CONDITIONAL_CLIP(avgV, pV[0][offset]);
 }
 
@@ -1382,12 +1384,12 @@ static inline pstatus_t general_RGBToYUV420_BGRX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y4] = RGB2Y(R, G, B);
 			}
 
-			/* the average of the pixels the block has: one column at an odd right edge, one row
-			 * at an odd bottom edge */
+			/* the average of the pixels the block has (one column at an odd right edge, one row
+			 * at an odd bottom edge), rounded */
 			const INT32 n = ((x < max_x) ? 2 : 1) * 2;
-			Ra /= n;
-			Ga /= n;
-			Ba /= n;
+			Ra = (Ra + n / 2) / n;
+			Ga = (Ga + n / 2) / n;
+			Ba = (Ba + n / 2) / n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1425,12 +1427,12 @@ static inline pstatus_t general_RGBToYUV420_BGRX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y2] = RGB2Y(R, G, B);
 			}
 
-			/* the average of the pixels the block has: one column at an odd right edge, one row
-			 * at an odd bottom edge */
+			/* the average of the pixels the block has (one column at an odd right edge, one row
+			 * at an odd bottom edge), rounded */
 			const INT32 n = ((x < max_x) ? 2 : 1) * 1;
-			Ra /= n;
-			Ga /= n;
-			Ba /= n;
+			Ra = (Ra + n / 2) / n;
+			Ga = (Ga + n / 2) / n;
+			Ba = (Ba + n / 2) / n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1510,12 +1512,12 @@ static inline pstatus_t general_RGBToYUV420_RGBX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y4] = RGB2Y(R, G, B);
 			}
 
-			/* the average of the pixels the block has: one column at an odd right edge, one row
-			 * at an odd bottom edge */
+			/* the average of the pixels the block has (one column at an odd right edge, one row
+			 * at an odd bottom edge), rounded */
 			const INT32 n = ((x < max_x) ? 2 : 1) * 2;
-			Ra /= n;
-			Ga /= n;
-			Ba /= n;
+			Ra = (Ra + n / 2) / n;
+			Ga = (Ga + n / 2) / n;
+			Ba = (Ba + n / 2) / n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1553,12 +1555,12 @@ static inline pstatus_t general_RGBToYUV420_RGBX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y2] = RGB2Y(R, G, B);
 			}
 
-			/* the average of the pixels the block has: one column at an odd right edge, one row
-			 * at an odd bottom edge */
+			/* the average of the pixels the block has (one column at an odd right edge, one row
+			 * at an odd bottom edge), rounded */
 			const INT32 n = ((x < max_x) ? 2 : 1) * 1;
-			Ra /= n;
-			Ga /= n;
-			Ba /= n;
+			Ra = (Ra + n / 2) / n;
+			Ga = (Ga + n / 2) / n;
+			Ba = (Ba + n / 2) / n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1640,12 +1642,12 @@ static inline pstatus_t general_RGBToYUV420_ANY(const BYTE* WINPR_RESTRICT pSrc,
 				ydst[y4] = RGB2Y(R, G, B);
 			}
 
-			/* the average of the pixels the block has: one column at an odd right edge, one row
-			 * at an odd bottom edge */
+			/* the average of the pixels the block has (one column at an odd right edge, one row
+			 * at an odd bottom edge), rounded */
 			const INT32 n = ((x < max_x) ? 2 : 1) * 2;
-			Ra /= n;
-			Ga /= n;
-			Ba /= n;
+			Ra = (Ra + n / 2) / n;
+			Ga = (Ga + n / 2) / n;
+			Ba = (Ba + n / 2) / n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1684,12 +1686,12 @@ static inline pstatus_t general_RGBToYUV420_ANY(const BYTE* WINPR_RESTRICT pSrc,
 				ydst[y2] = RGB2Y(R, G, B);
 			}
 
-			/* the average of the pixels the block has: one column at an odd right edge, one row
-			 * at an odd bottom edge */
+			/* the average of the pixels the block has (one column at an odd right edge, one row
+			 * at an odd bottom edge), rounded */
 			const INT32 n = ((x < max_x) ? 2 : 1) * 1;
-			Ra /= n;
-			Ga /= n;
-			Ba /= n;
+			Ra = (Ra + n / 2) / n;
+			Ga = (Ga + n / 2) / n;
+			Ba = (Ba + n / 2) / n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1803,8 +1805,10 @@ static inline void int_general_RGBToAVC444YUV_BGRX_DOUBLE_ROW(
 		/* 2x 2y pixel in luma UV plane use averaging
 		 */
 		{
-			const BYTE Uavg = WINPR_ASSERTING_INT_CAST(BYTE, ((UINT16)U1e + U2e + U1o + U2o) / 4);
-			const BYTE Vavg = WINPR_ASSERTING_INT_CAST(BYTE, ((UINT16)V1e + V2e + V1o + V2o) / 4);
+			const BYTE Uavg =
+			    WINPR_ASSERTING_INT_CAST(BYTE, ((UINT16)U1e + U2e + U1o + U2o + 2) / 4);
+			const BYTE Vavg =
+			    WINPR_ASSERTING_INT_CAST(BYTE, ((UINT16)V1e + V2e + V1o + V2o + 2) / 4);
 			*b2++ = Uavg;
 			*b3++ = Vavg;
 		}
@@ -1965,8 +1969,10 @@ static inline void general_RGBToAVC444YUV_RGBX_DOUBLE_ROW(
 		/* 2x 2y pixel in luma UV plane use averaging
 		 */
 		{
-			const BYTE Uavg = WINPR_ASSERTING_INT_CAST(BYTE, ((UINT16)U1e + U2e + U1o + U2o) / 4);
-			const BYTE Vavg = WINPR_ASSERTING_INT_CAST(BYTE, ((UINT16)V1e + V2e + V1o + V2o) / 4);
+			const BYTE Uavg =
+			    WINPR_ASSERTING_INT_CAST(BYTE, ((UINT16)U1e + U2e + U1o + U2o + 2) / 4);
+			const BYTE Vavg =
+			    WINPR_ASSERTING_INT_CAST(BYTE, ((UINT16)V1e + V2e + V1o + V2o + 2) / 4);
 			*b2++ = Uavg;
 			*b3++ = Vavg;
 		}
@@ -2126,9 +2132,9 @@ static inline void general_RGBToAVC444YUV_ANY_DOUBLE_ROW(
 		 */
 		{
 			const BYTE Uavg = WINPR_ASSERTING_INT_CAST(
-			    BYTE, ((UINT16)U1e + (UINT16)U2e + (UINT16)U1o + (UINT16)U2o) / 4);
+			    BYTE, ((UINT16)U1e + (UINT16)U2e + (UINT16)U1o + (UINT16)U2o + 2) / 4);
 			const BYTE Vavg = WINPR_ASSERTING_INT_CAST(
-			    BYTE, ((UINT16)V1e + (UINT16)V2e + (UINT16)V1o + (UINT16)V2o) / 4);
+			    BYTE, ((UINT16)V1e + (UINT16)V2e + (UINT16)V1o + (UINT16)V2o + 2) / 4);
 			*b2++ = Uavg;
 			*b3++ = Vavg;
 		}
@@ -2394,8 +2400,8 @@ static inline void general_RGBToAVC444YUVv2_ANY_DOUBLE_ROW(
 			*yLumaDstOdd++ = Yd;
 
 		/* 2x 2y [b2,b3] */
-		*uLumaDst++ = (Ua + Ub + Uc + Ud) / 4;
-		*vLumaDst++ = (Va + Vb + Vc + Vd) / 4;
+		*uLumaDst++ = (Ua + Ub + Uc + Ud + 2) / 4;
+		*vLumaDst++ = (Va + Vb + Vc + Vd + 2) / 4;
 
 		/* 2x+1, y [b4,b5] even */
 		if (x < width - 1)
@@ -2630,8 +2636,8 @@ static inline void int_general_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 			*yLumaDstOdd++ = Yd;
 
 		/* 2x 2y [b2,b3] */
-		*uLumaDst++ = (Ua + Ub + Uc + Ud) / 4;
-		*vLumaDst++ = (Va + Vb + Vc + Vd) / 4;
+		*uLumaDst++ = (Ua + Ub + Uc + Ud + 2) / 4;
+		*vLumaDst++ = (Va + Vb + Vc + Vd + 2) / 4;
 
 		/* 2x+1, y [b4,b5] even */
 		if (x < width - 1)

@@ -54,24 +54,29 @@ static inline void avx2_I444_YUV(__m256i r, __m256i g, __m256i b, __m256i* WINPR
                                  __m256i* WINPR_RESTRICT u, __m256i* WINPR_RESTRICT v)
 {
 	const __m256i c128 = _mm256_set1_epi16(128);
+	const __m256i c64 = _mm256_set1_epi16(64);
 
-	/* (54 R + 183 G + 18 B) >> 8: at most 65025, exact as unsigned 16 bit */
+	/* (54 R + 183 G + 19 B + 128) >> 8: at most 65408, exact as unsigned 16 bit */
 	__m256i t = _mm256_add_epi16(_mm256_mullo_epi16(r, _mm256_set1_epi16(54)),
 	                             _mm256_mullo_epi16(g, _mm256_set1_epi16(183)));
-	t = _mm256_add_epi16(t, _mm256_mullo_epi16(b, _mm256_set1_epi16(18)));
-	*y = _mm256_srli_epi16(t, 8);
+	t = _mm256_add_epi16(t, _mm256_mullo_epi16(b, _mm256_set1_epi16(19)));
+	*y = _mm256_srli_epi16(_mm256_add_epi16(t, c128), 8);
 
-	/* ((128 B - (29 R + 99 G)) >> 8) + 128: both terms are at most 32640 */
+	/* ((128 B - (29 R + 99 G) + 128) >> 8) + 128: both terms are at most 32640, so + 128 could
+	 * overflow; ((t >> 1) + 64) >> 7 is the same value (t + 129 is never a multiple of 256 when
+	 * t is odd). 256 (pure blue) is clipped by the saturating pack. */
 	t = _mm256_add_epi16(_mm256_mullo_epi16(r, _mm256_set1_epi16(29)),
 	                     _mm256_mullo_epi16(g, _mm256_set1_epi16(99)));
 	t = _mm256_sub_epi16(_mm256_slli_epi16(b, 7), t);
-	*u = _mm256_add_epi16(_mm256_srai_epi16(t, 8), c128);
+	*u = _mm256_add_epi16(_mm256_srai_epi16(_mm256_add_epi16(_mm256_srai_epi16(t, 1), c64), 7),
+	                      c128);
 
-	/* ((128 R - (116 G + 12 B)) >> 8) + 128 */
+	/* ((128 R - (116 G + 12 B) + 128) >> 8) + 128, as U */
 	t = _mm256_add_epi16(_mm256_mullo_epi16(g, _mm256_set1_epi16(116)),
 	                     _mm256_mullo_epi16(b, _mm256_set1_epi16(12)));
 	t = _mm256_sub_epi16(_mm256_slli_epi16(r, 7), t);
-	*v = _mm256_add_epi16(_mm256_srai_epi16(t, 8), c128);
+	*v = _mm256_add_epi16(_mm256_srai_epi16(_mm256_add_epi16(_mm256_srai_epi16(t, 1), c64), 7),
+	                      c128);
 }
 
 /* sixteen pixels from two loads of eight. vpshufb works within 128 bit halves, so

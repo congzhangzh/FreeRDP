@@ -37,16 +37,16 @@ static primitives_t* generic = nullptr;
 
 static inline uint8x8_t neon_YUV2R_single(uint16x8_t C, int16x8_t D, int16x8_t E)
 {
-	/* R = (256 * Y + 403 * (V - 128)) >> 8 */
+	/* R = (256 * Y + 403 * (V - 128) + 128) >> 8: vrshrq rounds */
 	const int32x4_t Ch = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(C)));
 	const int32x4_t e403h = vmull_n_s16(vget_high_s16(E), 403);
 	const int32x4_t cehm = vaddq_s32(Ch, e403h);
-	const int32x4_t ceh = vshrq_n_s32(cehm, 8);
+	const int32x4_t ceh = vrshrq_n_s32(cehm, 8);
 
 	const int32x4_t Cl = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(C)));
 	const int32x4_t e403l = vmull_n_s16(vget_low_s16(E), 403);
 	const int32x4_t celm = vaddq_s32(Cl, e403l);
-	const int32x4_t cel = vshrq_n_s32(celm, 8);
+	const int32x4_t cel = vrshrq_n_s32(celm, 8);
 	const int16x8_t ce = vcombine_s16(vqmovn_s32(cel), vqmovn_s32(ceh));
 	return vqmovun_s16(ce);
 }
@@ -60,19 +60,19 @@ static inline uint8x8x2_t neon_YUV2R(uint16x8x2_t C, int16x8x2_t D, int16x8x2_t 
 
 static inline uint8x8_t neon_YUV2G_single(uint16x8_t C, int16x8_t D, int16x8_t E)
 {
-	/* G = (256L * Y -  48 * (U - 128) - 120 * (V - 128)) >> 8 */
+	/* G = (256L * Y -  48 * (U - 128) - 120 * (V - 128) + 128) >> 8 */
 	const int16x8_t d48 = vmulq_n_s16(D, 48);
 	const int16x8_t e120 = vmulq_n_s16(E, 120);
 	const int32x4_t deh = vaddl_s16(vget_high_s16(d48), vget_high_s16(e120));
 	const int32x4_t Ch = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(C)));
 	const int32x4_t cdeh32m = vsubq_s32(Ch, deh);
-	const int32x4_t cdeh32 = vshrq_n_s32(cdeh32m, 8);
+	const int32x4_t cdeh32 = vrshrq_n_s32(cdeh32m, 8);
 	const int16x4_t cdeh = vqmovn_s32(cdeh32);
 
 	const int32x4_t del = vaddl_s16(vget_low_s16(d48), vget_low_s16(e120));
 	const int32x4_t Cl = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(C)));
 	const int32x4_t cdel32m = vsubq_s32(Cl, del);
-	const int32x4_t cdel32 = vshrq_n_s32(cdel32m, 8);
+	const int32x4_t cdel32 = vrshrq_n_s32(cdel32m, 8);
 	const int16x4_t cdel = vqmovn_s32(cdel32);
 	const int16x8_t cde = vcombine_s16(cdel, cdeh);
 	return vqmovun_s16(cde);
@@ -87,16 +87,16 @@ static inline uint8x8x2_t neon_YUV2G(uint16x8x2_t C, int16x8x2_t D, int16x8x2_t 
 
 static inline uint8x8_t neon_YUV2B_single(uint16x8_t C, int16x8_t D, int16x8_t E)
 {
-	/* B = (256L * Y + 475 * (U - 128)) >> 8*/
+	/* B = (256L * Y + 475 * (U - 128) + 128) >> 8 */
 	const int32x4_t Ch = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(C)));
 	const int32x4_t d475h = vmull_n_s16(vget_high_s16(D), 475);
 	const int32x4_t cdhm = vaddq_s32(Ch, d475h);
-	const int32x4_t cdh = vshrq_n_s32(cdhm, 8);
+	const int32x4_t cdh = vrshrq_n_s32(cdhm, 8);
 
 	const int32x4_t Cl = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(C)));
 	const int32x4_t d475l = vmull_n_s16(vget_low_s16(D), 475);
 	const int32x4_t cdlm = vaddq_s32(Cl, d475l);
-	const int32x4_t cdl = vshrq_n_s32(cdlm, 8);
+	const int32x4_t cdl = vrshrq_n_s32(cdlm, 8);
 	const int16x8_t cd = vcombine_s16(vqmovn_s32(cdl), vqmovn_s32(cdh));
 	return vqmovun_s16(cd);
 }
@@ -599,16 +599,17 @@ static pstatus_t neon_I444ToRGB_8u(const BYTE* WINPR_RESTRICT pSrc[3], const UIN
 
 /* RGBToYUV420_8u_P3AC4R: Y for every pixel, U and V from the average R, G and B of
  * each 2x2 block, with the exact integer math of the generic routine (RGB2Y,
- * RGB2U, RGB2V; the average is the sum of four >> 2), so the result matches it
+ * RGB2U, RGB2V; the average is (the sum of four + 2) >> 2), so the result matches it
  * byte for byte. 16 bit lanes are wide enough for every intermediate value. */
 
-/* the low byte of 16 bit lanes: (54 R + 183 G + 18 B) >> 8, at most 65025 */
+/* the low byte of 16 bit lanes: (54 R + 183 G + 19 B + 128) >> 8 (vrshrn rounds), at most 65280
+ * before the rounding */
 static inline uint8x8_t neon_YUV420_Y8(uint16x8_t r, uint16x8_t g, uint16x8_t b)
 {
 	uint16x8_t t = vmulq_n_u16(r, 54);
 	t = vmlaq_n_u16(t, g, 183);
-	t = vmlaq_n_u16(t, b, 18);
-	return vshrn_n_u16(t, 8);
+	t = vmlaq_n_u16(t, b, 19);
+	return vrshrn_n_u16(t, 8);
 }
 
 static inline uint8x16_t neon_YUV420_Y(uint8x16_t r, uint8x16_t g, uint8x16_t b)
@@ -621,8 +622,8 @@ static inline uint8x16_t neon_YUV420_Y(uint8x16_t r, uint8x16_t g, uint8x16_t b)
 }
 
 /* U and V of eight 2x2 blocks given as their average R, G and B in 16 bit lanes:
- * ((128 B - (29 R + 99 G)) >> 8) + 128 and ((128 R - (116 G + 12 B)) >> 8) + 128,
- * both terms at most 32640 */
+ * ((128 B - (29 R + 99 G) + 128) >> 8) + 128 and ((128 R - (116 G + 12 B) + 128) >> 8) + 128
+ * (vrshrq rounds; 256 saturates to 255 as the generic CLIP), both terms at most 32640 */
 static inline void neon_YUV420_UV(uint16x8_t r, uint16x8_t g, uint16x8_t b,
                                   uint8x8_t* WINPR_RESTRICT u, uint8x8_t* WINPR_RESTRICT v)
 {
@@ -633,11 +634,11 @@ static inline void neon_YUV420_UV(uint16x8_t r, uint16x8_t g, uint16x8_t b,
 
 	int16x8_t s = vmlaq_n_s16(vmulq_n_s16(rs, 29), gs, 99);
 	s = vsubq_s16(vshlq_n_s16(bs, 7), s);
-	*u = vqmovun_s16(vaddq_s16(vshrq_n_s16(s, 8), c128));
+	*u = vqmovun_s16(vaddq_s16(vrshrq_n_s16(s, 8), c128));
 
 	s = vmlaq_n_s16(vmulq_n_s16(gs, 116), bs, 12);
 	s = vsubq_s16(vshlq_n_s16(rs, 7), s);
-	*v = vqmovun_s16(vaddq_s16(vshrq_n_s16(s, 8), c128));
+	*v = vqmovun_s16(vaddq_s16(vrshrq_n_s16(s, 8), c128));
 }
 
 /* one of the four byte planes of vld4q_u8, picked with constant indices: indexing
@@ -694,9 +695,9 @@ static inline pstatus_t neon_RGBToYUV420_32bpp(const BYTE* WINPR_RESTRICT pSrc, 
 			vst1q_u8(&y1[x], neon_YUV420_Y(r1, g1, b1));
 
 			/* the sum of each 2x2 block: pairs in a row, then the two rows */
-			const uint16x8_t r = vshrq_n_u16(vpadalq_u8(vpaddlq_u8(r0), r1), 2);
-			const uint16x8_t g = vshrq_n_u16(vpadalq_u8(vpaddlq_u8(g0), g1), 2);
-			const uint16x8_t b = vshrq_n_u16(vpadalq_u8(vpaddlq_u8(b0), b1), 2);
+			const uint16x8_t r = vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(r0), r1), 2);
+			const uint16x8_t g = vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(g0), g1), 2);
+			const uint16x8_t b = vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(b0), b1), 2);
 			uint8x8_t u = vdup_n_u8(0);
 			uint8x8_t v = vdup_n_u8(0);
 			neon_YUV420_UV(r, g, b, &u, &v);
@@ -780,10 +781,10 @@ static inline void neon_AVC444_row16(const BYTE* WINPR_RESTRICT src, uint8x16_t*
 	*v = vcombine_u8(vl, vh);
 }
 
-/* (a + b + c + d) / 4 of each 2x2 block of two rows of samples */
+/* (a + b + c + d + 2) / 4 of each 2x2 block of two rows of samples, as the generic routines */
 static inline uint8x8_t neon_AVC444_avg(uint8x16_t even, uint8x16_t odd)
 {
-	return vmovn_u16(vshrq_n_u16(vpadalq_u8(vpaddlq_u8(even), odd), 2));
+	return vmovn_u16(vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(even), odd), 2));
 }
 
 /* the samples of the even or of the odd columns */
@@ -1291,25 +1292,26 @@ static inline void neon_I444_YUV(uint16x8_t r, uint16x8_t g, uint16x8_t b,
 {
 	const int16x8_t c128 = vdupq_n_s16(128);
 
-	/* (54 R + 183 G + 18 B) >> 8: at most 65025, exact as unsigned 16 bit */
+	/* (54 R + 183 G + 19 B + 128) >> 8 (vrshrn rounds): at most 65280, exact as unsigned 16 bit */
 	uint16x8_t t = vmulq_n_u16(r, 54);
 	t = vmlaq_n_u16(t, g, 183);
-	t = vmlaq_n_u16(t, b, 18);
-	*y = vshrn_n_u16(t, 8);
+	t = vmlaq_n_u16(t, b, 19);
+	*y = vrshrn_n_u16(t, 8);
 
 	const int16x8_t rs = vreinterpretq_s16_u16(r);
 	const int16x8_t gs = vreinterpretq_s16_u16(g);
 	const int16x8_t bs = vreinterpretq_s16_u16(b);
 
-	/* ((128 B - (29 R + 99 G)) >> 8) + 128: both terms are at most 32640 */
+	/* ((128 B - (29 R + 99 G) + 128) >> 8) + 128 (vrshrq rounds, 256 saturates to 255): both terms
+	 * are at most 32640 */
 	int16x8_t s = vmlaq_n_s16(vmulq_n_s16(rs, 29), gs, 99);
 	s = vsubq_s16(vshlq_n_s16(bs, 7), s);
-	*u = vqmovun_s16(vaddq_s16(vshrq_n_s16(s, 8), c128));
+	*u = vqmovun_s16(vaddq_s16(vrshrq_n_s16(s, 8), c128));
 
-	/* ((128 R - (116 G + 12 B)) >> 8) + 128 */
+	/* ((128 R - (116 G + 12 B) + 128) >> 8) + 128 */
 	s = vmlaq_n_s16(vmulq_n_s16(gs, 116), bs, 12);
 	s = vsubq_s16(vshlq_n_s16(rs, 7), s);
-	*v = vqmovun_s16(vaddq_s16(vshrq_n_s16(s, 8), c128));
+	*v = vqmovun_s16(vaddq_s16(vrshrq_n_s16(s, 8), c128));
 }
 
 /* one of the four byte planes of vld4q_u8, picked with constant indices: indexing

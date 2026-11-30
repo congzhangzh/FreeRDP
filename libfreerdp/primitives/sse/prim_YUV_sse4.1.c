@@ -66,6 +66,7 @@ static inline __m128i* sse41_YUV444Pixel(__m128i* WINPR_RESTRICT dst, __m128i Yr
 		/* Load Y values and expand to 32 bit */
 		{
 			C = _mm_shuffle_epi8(Yraw, mapY[pos]); /* Reorder and multiply by 256 */
+			C = _mm_add_epi32(C, _mm_set1_epi32(128)); /* rounded, as YUV2R/G/B */
 		}
 		/* Load U values and expand to 32 bit */
 		{
@@ -261,8 +262,10 @@ static inline __m128i sse41_yuv2x_single(const __m128i Y, __m128i U, __m128i V, 
 		Yhi = esumhi;
 	}
 
-	const __m128i rYlo = _mm_srai_epi32(Ylo, 8);
-	const __m128i rYhi = _mm_srai_epi32(Yhi, 8);
+	/* rounded, as YUV2R/G/B */
+	const __m128i round = _mm_set1_epi32(128);
+	const __m128i rYlo = _mm_srai_epi32(_mm_add_epi32(Ylo, round), 8);
+	const __m128i rYhi = _mm_srai_epi32(_mm_add_epi32(Yhi, round), 8);
 	const __m128i rY = _mm_packs_epi32(rYlo, rYhi);
 	return rY;
 }
@@ -614,20 +617,22 @@ static pstatus_t sse41_I444ToRGB_8u(const BYTE* WINPR_RESTRICT pSrc[], const UIN
  * U = ( (-29 * R - 99 * G + 128 * B) >> 8 ) + 128;
  * V = ( ( 128 * R - 116 * G -  12 * B) >> 8 ) + 128;
  *
- * Due to signed 8bit range being [-128,127] the U and V constants of 128 are
- * rounded to 127
+ * _mm_maddubs_epi16 takes signed 8 bit factors ([-128, 127]), so Y and the chroma are
+ * computed with half the factors and a shift of 7: Y (27, 92, 9), U (-15, -49, 64) and
+ * V (64, -58, -6) are BT.709 times 128 rounded so that each row keeps its sum (128 for Y: white
+ * stays 255; 0 for U and V: grey stays 128). Every shift is rounded (+ 64 first). The generic
+ * routines (RGB2Y/U/V) use factors times 256; this is within one level of them.
  */
 
 #define BGRX_Y_FACTORS _mm_set_epi8(0, 27, 92, 9, 0, 27, 92, 9, 0, 27, 92, 9, 0, 27, 92, 9)
 #define BGRX_U_FACTORS \
-	_mm_set_epi8(0, -29, -99, 127, 0, -29, -99, 127, 0, -29, -99, 127, 0, -29, -99, 127)
-#define BGRX_V_FACTORS \
-	_mm_set_epi8(0, 127, -116, -12, 0, 127, -116, -12, 0, 127, -116, -12, 0, 127, -116, -12)
+	_mm_set_epi8(0, -15, -49, 64, 0, -15, -49, 64, 0, -15, -49, 64, 0, -15, -49, 64)
+#define BGRX_V_FACTORS _mm_set_epi8(0, 64, -58, -6, 0, 64, -58, -6, 0, 64, -58, -6, 0, 64, -58, -6)
 #define CONST128_FACTORS _mm_set1_epi8(-128)
 
 #define Y_SHIFT 7
-#define U_SHIFT 8
-#define V_SHIFT 8
+#define U_SHIFT 7
+#define V_SHIFT 7
 
 /*
 TODO:
@@ -681,7 +686,7 @@ static inline void sse41_RGBToYUV420_BGRX_Y(const BYTE* WINPR_RESTRICT src, BYTE
 			__m128i x1 = LOAD_SI128(argb++); // 2nd 4 pixels
 			x1 = _mm_maddubs_epi16(x1, y_factors);
 			x0 = _mm_hadds_epi16(x0, x1);
-			x0 = _mm_srli_epi16(x0, Y_SHIFT);
+			x0 = _mm_srli_epi16(_mm_add_epi16(x0, _mm_set1_epi16(1 << (Y_SHIFT - 1))), Y_SHIFT);
 		}
 
 		__m128i x2 = LOAD_SI128(argb++); // 3rd 4 pixels
@@ -691,7 +696,7 @@ static inline void sse41_RGBToYUV420_BGRX_Y(const BYTE* WINPR_RESTRICT src, BYTE
 			__m128i x3 = LOAD_SI128(argb++); // 4th 4 pixels
 			x3 = _mm_maddubs_epi16(x3, y_factors);
 			x2 = _mm_hadds_epi16(x2, x3);
-			x2 = _mm_srli_epi16(x2, Y_SHIFT);
+			x2 = _mm_srli_epi16(_mm_add_epi16(x2, _mm_set1_epi16(1 << (Y_SHIFT - 1))), Y_SHIFT);
 		}
 
 		x0 = _mm_packus_epi16(x0, x2);
@@ -763,8 +768,8 @@ static inline void sse41_RGBToYUV420_BGRX_UV(const BYTE* WINPR_RESTRICT src1,
 		x0 = _mm_hadd_epi16(x2, x3);
 		x1 = _mm_hadd_epi16(x4, x5);
 		/* shift the results */
-		x0 = _mm_srai_epi16(x0, U_SHIFT);
-		x1 = _mm_srai_epi16(x1, V_SHIFT);
+		x0 = _mm_srai_epi16(_mm_add_epi16(x0, _mm_set1_epi16(1 << (U_SHIFT - 1))), U_SHIFT);
+		x1 = _mm_srai_epi16(_mm_add_epi16(x1, _mm_set1_epi16(1 << (V_SHIFT - 1))), V_SHIFT);
 		/* pack the 16 words into bytes */
 		x0 = _mm_packs_epi16(x0, x1);
 		/* add 128 */
@@ -784,12 +789,12 @@ static inline void sse41_RGBToYUV420_BGRX_UV(const BYTE* WINPR_RESTRICT src1,
 		sse41_BGRX_TO_YUV(&src2[4ULL * x], nullptr, &u[2], &v[2]);
 		sse41_BGRX_TO_YUV(&src2[4ULL * (1ULL + x)], nullptr, &u[3], &v[3]);
 		const INT16 u4 = WINPR_ASSERTING_INT_CAST(INT16, (INT16)u[0] + u[1] + u[2] + u[3]);
-		const INT16 uu = WINPR_ASSERTING_INT_CAST(INT16, u4 / 4);
+		const INT16 uu = WINPR_ASSERTING_INT_CAST(INT16, (u4 + 2) / 4);
 		const BYTE u8 = CLIP(uu);
 		dst1[x / 2] = u8;
 
 		const INT16 v4 = WINPR_ASSERTING_INT_CAST(INT16, (INT16)v[0] + v[1] + v[2] + v[3]);
-		const INT16 vu = WINPR_ASSERTING_INT_CAST(INT16, v4 / 4);
+		const INT16 vu = WINPR_ASSERTING_INT_CAST(INT16, (v4 + 2) / 4);
 		const BYTE v8 = CLIP(vu);
 		dst2[x / 2] = v8;
 	}
@@ -897,19 +902,27 @@ static inline void sse41_RGBToAVC444YUV_BGRX_DOUBLE_ROW(
 		const __m128i xo4 = LOAD_SI128(argbOdd++);  // 4th 4 pixels
 		{
 			/* Y: multiplications with subtotals and horizontal sums */
-			const __m128i ye1 = _mm_srli_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, y_factors),
-			                                                  _mm_maddubs_epi16(xe2, y_factors)),
-			                                   Y_SHIFT);
-			const __m128i ye2 = _mm_srli_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, y_factors),
-			                                                  _mm_maddubs_epi16(xe4, y_factors)),
-			                                   Y_SHIFT);
+			const __m128i ye1 =
+			    _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, y_factors),
+			                                                _mm_maddubs_epi16(xe2, y_factors)),
+			                                 _mm_set1_epi16(1 << (Y_SHIFT - 1))),
+			                   Y_SHIFT);
+			const __m128i ye2 =
+			    _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, y_factors),
+			                                                _mm_maddubs_epi16(xe4, y_factors)),
+			                                 _mm_set1_epi16(1 << (Y_SHIFT - 1))),
+			                   Y_SHIFT);
 			const __m128i ye = _mm_packus_epi16(ye1, ye2);
-			const __m128i yo1 = _mm_srli_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, y_factors),
-			                                                  _mm_maddubs_epi16(xo2, y_factors)),
-			                                   Y_SHIFT);
-			const __m128i yo2 = _mm_srli_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, y_factors),
-			                                                  _mm_maddubs_epi16(xo4, y_factors)),
-			                                   Y_SHIFT);
+			const __m128i yo1 =
+			    _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, y_factors),
+			                                                _mm_maddubs_epi16(xo2, y_factors)),
+			                                 _mm_set1_epi16(1 << (Y_SHIFT - 1))),
+			                   Y_SHIFT);
+			const __m128i yo2 =
+			    _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, y_factors),
+			                                                _mm_maddubs_epi16(xo4, y_factors)),
+			                                 _mm_set1_epi16(1 << (Y_SHIFT - 1))),
+			                   Y_SHIFT);
 			const __m128i yo = _mm_packus_epi16(yo1, yo2);
 			/* store y [b1] */
 			STORE_SI128(b1Even, ye);
@@ -932,12 +945,14 @@ static inline void sse41_RGBToAVC444YUV_BGRX_DOUBLE_ROW(
 			__m128i uo = WINPR_C_ARRAY_INIT;
 			{
 				const __m128i ue1 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, u_factors),
-				                                  _mm_maddubs_epi16(xe2, u_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, u_factors),
+				                                                _mm_maddubs_epi16(xe2, u_factors)),
+				                                 _mm_set1_epi16(1 << (U_SHIFT - 1))),
 				                   U_SHIFT);
 				const __m128i ue2 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, u_factors),
-				                                  _mm_maddubs_epi16(xe4, u_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, u_factors),
+				                                                _mm_maddubs_epi16(xe4, u_factors)),
+				                                 _mm_set1_epi16(1 << (U_SHIFT - 1))),
 				                   U_SHIFT);
 				ue = _mm_sub_epi8(_mm_packs_epi16(ue1, ue2), vector128);
 			}
@@ -945,12 +960,14 @@ static inline void sse41_RGBToAVC444YUV_BGRX_DOUBLE_ROW(
 			if (b1Odd)
 			{
 				const __m128i uo1 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, u_factors),
-				                                  _mm_maddubs_epi16(xo2, u_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, u_factors),
+				                                                _mm_maddubs_epi16(xo2, u_factors)),
+				                                 _mm_set1_epi16(1 << (U_SHIFT - 1))),
 				                   U_SHIFT);
 				const __m128i uo2 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, u_factors),
-				                                  _mm_maddubs_epi16(xo4, u_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, u_factors),
+				                                                _mm_maddubs_epi16(xo4, u_factors)),
+				                                 _mm_set1_epi16(1 << (U_SHIFT - 1))),
 				                   U_SHIFT);
 				uo = _mm_sub_epi8(_mm_packs_epi16(uo1, uo2), vector128);
 			}
@@ -1010,12 +1027,14 @@ static inline void sse41_RGBToAVC444YUV_BGRX_DOUBLE_ROW(
 			__m128i vo = WINPR_C_ARRAY_INIT;
 			{
 				const __m128i ve1 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, v_factors),
-				                                  _mm_maddubs_epi16(xe2, v_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, v_factors),
+				                                                _mm_maddubs_epi16(xe2, v_factors)),
+				                                 _mm_set1_epi16(1 << (V_SHIFT - 1))),
 				                   V_SHIFT);
 				const __m128i ve2 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, v_factors),
-				                                  _mm_maddubs_epi16(xe4, v_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, v_factors),
+				                                                _mm_maddubs_epi16(xe4, v_factors)),
+				                                 _mm_set1_epi16(1 << (V_SHIFT - 1))),
 				                   V_SHIFT);
 				ve = _mm_sub_epi8(_mm_packs_epi16(ve1, ve2), vector128);
 			}
@@ -1023,12 +1042,14 @@ static inline void sse41_RGBToAVC444YUV_BGRX_DOUBLE_ROW(
 			if (b1Odd)
 			{
 				const __m128i vo1 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, v_factors),
-				                                  _mm_maddubs_epi16(xo2, v_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, v_factors),
+				                                                _mm_maddubs_epi16(xo2, v_factors)),
+				                                 _mm_set1_epi16(1 << (V_SHIFT - 1))),
 				                   V_SHIFT);
 				const __m128i vo2 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, v_factors),
-				                                  _mm_maddubs_epi16(xo4, v_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, v_factors),
+				                                                _mm_maddubs_epi16(xo4, v_factors)),
+				                                 _mm_set1_epi16(1 << (V_SHIFT - 1))),
 				                   V_SHIFT);
 				vo = _mm_sub_epi8(_mm_packs_epi16(vo1, vo2), vector128);
 			}
@@ -1188,12 +1209,16 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 		{
 			/* Y: multiplications with subtotals and horizontal sums */
 			const __m128i y_factors = BGRX_Y_FACTORS;
-			const __m128i ye1 = _mm_srli_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, y_factors),
-			                                                  _mm_maddubs_epi16(xe2, y_factors)),
-			                                   Y_SHIFT);
-			const __m128i ye2 = _mm_srli_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, y_factors),
-			                                                  _mm_maddubs_epi16(xe4, y_factors)),
-			                                   Y_SHIFT);
+			const __m128i ye1 =
+			    _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, y_factors),
+			                                                _mm_maddubs_epi16(xe2, y_factors)),
+			                                 _mm_set1_epi16(1 << (Y_SHIFT - 1))),
+			                   Y_SHIFT);
+			const __m128i ye2 =
+			    _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, y_factors),
+			                                                _mm_maddubs_epi16(xe4, y_factors)),
+			                                 _mm_set1_epi16(1 << (Y_SHIFT - 1))),
+			                   Y_SHIFT);
 			const __m128i ye = _mm_packus_epi16(ye1, ye2);
 			/* store y [b1] */
 			STORE_SI128(yLumaDstEven, ye);
@@ -1203,12 +1228,16 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 		if (yLumaDstOdd)
 		{
 			const __m128i y_factors = BGRX_Y_FACTORS;
-			const __m128i yo1 = _mm_srli_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, y_factors),
-			                                                  _mm_maddubs_epi16(xo2, y_factors)),
-			                                   Y_SHIFT);
-			const __m128i yo2 = _mm_srli_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, y_factors),
-			                                                  _mm_maddubs_epi16(xo4, y_factors)),
-			                                   Y_SHIFT);
+			const __m128i yo1 =
+			    _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, y_factors),
+			                                                _mm_maddubs_epi16(xo2, y_factors)),
+			                                 _mm_set1_epi16(1 << (Y_SHIFT - 1))),
+			                   Y_SHIFT);
+			const __m128i yo2 =
+			    _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, y_factors),
+			                                                _mm_maddubs_epi16(xo4, y_factors)),
+			                                 _mm_set1_epi16(1 << (Y_SHIFT - 1))),
+			                   Y_SHIFT);
 			const __m128i yo = _mm_packus_epi16(yo1, yo2);
 			STORE_SI128(yLumaDstOdd, yo);
 			yLumaDstOdd += 16;
@@ -1228,12 +1257,14 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 			{
 				const __m128i u_factors = BGRX_U_FACTORS;
 				const __m128i ue1 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, u_factors),
-				                                  _mm_maddubs_epi16(xe2, u_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, u_factors),
+				                                                _mm_maddubs_epi16(xe2, u_factors)),
+				                                 _mm_set1_epi16(1 << (U_SHIFT - 1))),
 				                   U_SHIFT);
 				const __m128i ue2 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, u_factors),
-				                                  _mm_maddubs_epi16(xe4, u_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, u_factors),
+				                                                _mm_maddubs_epi16(xe4, u_factors)),
+				                                 _mm_set1_epi16(1 << (U_SHIFT - 1))),
 				                   U_SHIFT);
 				const __m128i ueavg = _mm_hadd_epi16(ue1, ue2);
 				ue = _mm_sub_epi8(_mm_packs_epi16(ue1, ue2), vector128);
@@ -1242,12 +1273,14 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 			{
 				const __m128i u_factors = BGRX_U_FACTORS;
 				const __m128i uo1 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, u_factors),
-				                                  _mm_maddubs_epi16(xo2, u_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, u_factors),
+				                                                _mm_maddubs_epi16(xo2, u_factors)),
+				                                 _mm_set1_epi16(1 << (U_SHIFT - 1))),
 				                   U_SHIFT);
 				const __m128i uo2 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, u_factors),
-				                                  _mm_maddubs_epi16(xo4, u_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, u_factors),
+				                                                _mm_maddubs_epi16(xo4, u_factors)),
+				                                 _mm_set1_epi16(1 << (U_SHIFT - 1))),
 				                   U_SHIFT);
 				const __m128i uoavg = _mm_hadd_epi16(uo1, uo2);
 				uo = _mm_sub_epi8(_mm_packs_epi16(uo1, uo2), vector128);
@@ -1320,12 +1353,14 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 			{
 				const __m128i v_factors = BGRX_V_FACTORS;
 				const __m128i ve1 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, v_factors),
-				                                  _mm_maddubs_epi16(xe2, v_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe1, v_factors),
+				                                                _mm_maddubs_epi16(xe2, v_factors)),
+				                                 _mm_set1_epi16(1 << (V_SHIFT - 1))),
 				                   V_SHIFT);
 				const __m128i ve2 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, v_factors),
-				                                  _mm_maddubs_epi16(xe4, v_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xe3, v_factors),
+				                                                _mm_maddubs_epi16(xe4, v_factors)),
+				                                 _mm_set1_epi16(1 << (V_SHIFT - 1))),
 				                   V_SHIFT);
 				const __m128i veavg = _mm_hadd_epi16(ve1, ve2);
 				ve = _mm_sub_epi8(_mm_packs_epi16(ve1, ve2), vector128);
@@ -1334,12 +1369,14 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 			{
 				const __m128i v_factors = BGRX_V_FACTORS;
 				const __m128i vo1 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, v_factors),
-				                                  _mm_maddubs_epi16(xo2, v_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo1, v_factors),
+				                                                _mm_maddubs_epi16(xo2, v_factors)),
+				                                 _mm_set1_epi16(1 << (V_SHIFT - 1))),
 				                   V_SHIFT);
 				const __m128i vo2 =
-				    _mm_srai_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, v_factors),
-				                                  _mm_maddubs_epi16(xo4, v_factors)),
+				    _mm_srai_epi16(_mm_add_epi16(_mm_hadd_epi16(_mm_maddubs_epi16(xo3, v_factors),
+				                                                _mm_maddubs_epi16(xo4, v_factors)),
+				                                 _mm_set1_epi16(1 << (V_SHIFT - 1))),
 				                   V_SHIFT);
 				const __m128i voavg = _mm_hadd_epi16(vo1, vo2);
 				vo = _mm_sub_epi8(_mm_packs_epi16(vo1, vo2), vector128);
@@ -1835,24 +1872,27 @@ static inline void sse41_I444_YUV(__m128i r, __m128i g, __m128i b, __m128i* WINP
                                   __m128i* WINPR_RESTRICT u, __m128i* WINPR_RESTRICT v)
 {
 	const __m128i c128 = _mm_set1_epi16(128);
+	const __m128i c64 = _mm_set1_epi16(64);
 
-	/* (54 R + 183 G + 18 B) >> 8: at most 65025, exact as unsigned 16 bit */
+	/* (54 R + 183 G + 19 B + 128) >> 8: at most 65408, exact as unsigned 16 bit */
 	__m128i t = _mm_add_epi16(_mm_mullo_epi16(r, _mm_set1_epi16(54)),
 	                          _mm_mullo_epi16(g, _mm_set1_epi16(183)));
-	t = _mm_add_epi16(t, _mm_mullo_epi16(b, _mm_set1_epi16(18)));
-	*y = _mm_srli_epi16(t, 8);
+	t = _mm_add_epi16(t, _mm_mullo_epi16(b, _mm_set1_epi16(19)));
+	*y = _mm_srli_epi16(_mm_add_epi16(t, c128), 8);
 
-	/* ((128 B - (29 R + 99 G)) >> 8) + 128: both terms are at most 32640 */
+	/* ((128 B - (29 R + 99 G) + 128) >> 8) + 128: both terms are at most 32640, so + 128 could
+	 * overflow; ((t >> 1) + 64) >> 7 is the same value (t + 129 is never a multiple of 256 when
+	 * t is odd). 256 (pure blue) is clipped by the saturating pack. */
 	t = _mm_add_epi16(_mm_mullo_epi16(r, _mm_set1_epi16(29)),
 	                  _mm_mullo_epi16(g, _mm_set1_epi16(99)));
 	t = _mm_sub_epi16(_mm_slli_epi16(b, 7), t);
-	*u = _mm_add_epi16(_mm_srai_epi16(t, 8), c128);
+	*u = _mm_add_epi16(_mm_srai_epi16(_mm_add_epi16(_mm_srai_epi16(t, 1), c64), 7), c128);
 
-	/* ((128 R - (116 G + 12 B)) >> 8) + 128 */
+	/* ((128 R - (116 G + 12 B) + 128) >> 8) + 128, as U */
 	t = _mm_add_epi16(_mm_mullo_epi16(g, _mm_set1_epi16(116)),
 	                  _mm_mullo_epi16(b, _mm_set1_epi16(12)));
 	t = _mm_sub_epi16(_mm_slli_epi16(r, 7), t);
-	*v = _mm_add_epi16(_mm_srai_epi16(t, 8), c128);
+	*v = _mm_add_epi16(_mm_srai_epi16(_mm_add_epi16(_mm_srai_epi16(t, 1), c64), 7), c128);
 }
 
 /* eight pixels from two loads of four: lo picks a channel of the first four

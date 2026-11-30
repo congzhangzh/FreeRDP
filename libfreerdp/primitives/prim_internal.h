@@ -226,9 +226,11 @@ static inline BYTE CONDITIONAL_CLIP(INT32 in, BYTE original)
 }
 
 /**
- * | R |   ( | 256     0    403 | |    Y    | )
- * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
- * | B |   ( | 256   475      0 | | V - 128 | )
+ * | R |   ( | 256     0    403 | |    Y    | )         |
+ * | G | = ( | 256   -48   -120 | | U - 128 | ) + 128 ) >> 8
+ * | B |   ( | 256   475      0 | | V - 128 | )         |
+ *
+ * BT.709 full range in 8 bit fixed point, rounded: + 128 before the shift.
  */
 static inline INT32 C(INT32 Y)
 {
@@ -248,7 +250,7 @@ static inline INT32 E(INT32 V)
 WINPR_ATTR_NODISCARD
 static inline BYTE YUV2R(INT32 Y, INT32 U, INT32 V)
 {
-	const INT32 r = (256 * C(Y) + 0 * D(U) + 403 * E(V));
+	const INT32 r = (256 * C(Y) + 0 * D(U) + 403 * E(V) + 128);
 	const INT32 r8 = r >> 8;
 	return CLIP(r8);
 }
@@ -256,7 +258,7 @@ static inline BYTE YUV2R(INT32 Y, INT32 U, INT32 V)
 WINPR_ATTR_NODISCARD
 static inline BYTE YUV2G(INT32 Y, INT32 U, INT32 V)
 {
-	const INT32 g = (256 * C(Y) - 48 * D(U) - 120 * E(V));
+	const INT32 g = (256 * C(Y) - 48 * D(U) - 120 * E(V) + 128);
 	const INT32 g8 = g >> 8;
 	return CLIP(g8);
 }
@@ -264,35 +266,39 @@ static inline BYTE YUV2G(INT32 Y, INT32 U, INT32 V)
 WINPR_ATTR_NODISCARD
 static inline BYTE YUV2B(INT32 Y, INT32 U, INT32 V)
 {
-	const INT32 b = (256 * C(Y) + 475 * D(U) + 0 * E(V));
+	const INT32 b = (256 * C(Y) + 475 * D(U) + 0 * E(V) + 128);
 	const INT32 b8 = b >> 8;
 	return CLIP(b8);
 }
 
 /**
- * | Y |    ( |  54   183     18 | | R | )        |  0  |
- * | U | =  ( | -29   -99    128 | | G | ) >> 8 + | 128 |
- * | V |    ( | 128  -116    -12 | | B | )        | 128 |
+ * | Y |    ( ( |  54   183     19 | | R | )       )        |  0  |
+ * | U | =  ( ( | -29   -99    128 | | G | ) + 128 ) >> 8 + | 128 |
+ * | V |    ( ( | 128  -116    -12 | | B | )       )        | 128 |
+ *
+ * BT.709 full range (Kr 0.2126, Kb 0.0722) times 256, rounded so that each row keeps its sum
+ * (luma 256: white stays 255; chroma 0: grey stays 128), and the result rounded: + 128 before
+ * the shift. Pure blue and red reach 256 in U and V: clipped.
  */
 WINPR_ATTR_NODISCARD
 static inline BYTE RGB2Y(INT32 R, INT32 G, INT32 B)
 {
-	const INT32 val = ((54 * R + 183 * G + 18 * B) >> 8);
+	const INT32 val = ((54 * R + 183 * G + 19 * B + 128) >> 8);
 	return WINPR_ASSERTING_INT_CAST(BYTE, val);
 }
 
 WINPR_ATTR_NODISCARD
 static inline BYTE RGB2U(INT32 R, INT32 G, INT32 B)
 {
-	const INT32 val = (((-29 * R - 99 * G + 128 * B) >> 8) + 128);
-	return WINPR_ASSERTING_INT_CAST(BYTE, val);
+	const INT32 val = (((-29 * R - 99 * G + 128 * B + 128) >> 8) + 128);
+	return CLIP(val);
 }
 
 WINPR_ATTR_NODISCARD
 static inline BYTE RGB2V(INT32 R, INT32 G, INT32 B)
 {
-	const INT32 val = (((128 * R - 116 * G - 12 * B) >> 8) + 128);
-	return WINPR_ASSERTING_INT_CAST(BYTE, val);
+	const INT32 val = (((128 * R - 116 * G - 12 * B + 128) >> 8) + 128);
+	return CLIP(val);
 }
 
 static inline BYTE* writeYUVPixel(BYTE* dst, UINT32 DstFormat, INT32 y, INT32 u, INT32 v,
