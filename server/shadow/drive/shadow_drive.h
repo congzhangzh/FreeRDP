@@ -42,9 +42,10 @@ extern "C"
 	 * "freerdp-shadow:<pid>": at its first client a server unmounts the ones whose server is
 	 * gone.
 	 *
-	 * This step is the wiring: the channel, the drives' names and their lifetime. Serving the
-	 * files (the FUSE operations) comes next; until then a drive is named and logged only, and
-	 * nothing appears in the home.
+	 * Each drive is a FUSE 3 low-level file system of its own (shadow_drive_fuse.c): the
+	 * listing of a folder gives its files' attributes (kept 2 s), reads and writes go to the
+	 * client in requests of up to 1 MiB with 64-bit offsets, a request with no answer within
+	 * 60 s fails with EIO, and there is no trash on a client drive.
 	 */
 
 	/** The client's drives, from its channels' post connect */
