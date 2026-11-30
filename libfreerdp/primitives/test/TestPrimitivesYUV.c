@@ -1498,6 +1498,259 @@ fail:
 	return rc;
 }
 
+/* The H.273 BT.709 full range reference of RGBToI420P16_8u / RGBToI444P16_8u, in double: the
+ * average colour of n pixels to Y, Cb and Cr (Y of a single pixel). */
+static void rgb16_ref(UINT32 bitDepth, double r, double g, double b, double out[3])
+{
+	const double max = (double)((1u << bitDepth) - 1u);
+	const double half = (double)(1u << (bitDepth - 1u));
+	const double kr = 0.2126;
+	const double kb = 0.0722;
+	const double kg = 1.0 - kr - kb;
+	const double y = kr * r + kg * g + kb * b;
+	out[0] = y * max / 255.0;
+	out[1] = (b - y) / (2.0 * (1.0 - kb)) * max / 255.0 + half;
+	out[2] = (r - y) / (2.0 * (1.0 - kr)) * max / 255.0 + half;
+}
+
+static BOOL rgb16_close(double ref, UINT16 value, UINT32 bitDepth)
+{
+	const double max = (double)((1u << bitDepth) - 1u);
+	if (ref < 0.0)
+		ref = 0.0;
+	if (ref > max)
+		ref = max;
+	const INT32 rounded = (INT32)(ref + 0.5);
+	if (value == rounded)
+		return TRUE;
+	const double frac = ref - (double)(INT32)ref;
+	return (frac > 0.499) && (frac < 0.501) && ((value == (INT32)ref) || (value == (INT32)ref + 1));
+}
+
+/* An odd sized random picture to 4:2:0 and 4:4:4 at 8, 10 and 12 bits against the reference:
+ * luma per pixel, chroma per pixel or per 2x2 block (fewer at the right and bottom edges). */
+static BOOL check_rgb16_picture(primitives_t* prims, UINT32 format, UINT32 bitDepth, BOOL i444)
+{
+	BOOL rc = FALSE;
+	const UINT32 width = 37;
+	const UINT32 height = 21;
+	const UINT32 shift = i444 ? 0 : 1;
+	const UINT32 cw = (width + shift) >> shift;
+	const UINT32 ch = (height + shift) >> shift;
+	const size_t bpp = FreeRDPGetBytesPerPixel(format);
+	const UINT32 srcStep = (UINT32)(width * bpp + 8);
+	const UINT32 dstStep[3] = { (width + 2) * 2u, (cw + 3) * 2u, (cw + 3) * 2u };
+	fn_RGBToYUV16_8u_t fn = i444 ? prims->RGBToI444P16_8u : prims->RGBToI420P16_8u;
+	BYTE* src = calloc(height, srcStep);
+	BYTE* planes[3] = { calloc(height, dstStep[0]), calloc(ch, dstStep[1]),
+		                calloc(ch, dstStep[2]) };
+	if (!fn || !src || !planes[0] || !planes[1] || !planes[2])
+		goto fail;
+
+	{
+		UINT32 seed = 0x2468ace1u;
+		for (size_t y = 0; y < height; y++)
+		{
+			for (size_t x = 0; x < width; x++)
+			{
+				seed = seed * 1664525u + 1013904223u;
+				const UINT32 c = FreeRDPGetColor(format, (BYTE)(seed >> 8), (BYTE)(seed >> 16),
+				                                 (BYTE)(seed >> 24), 0xFF);
+				if (!FreeRDPWriteColor(&src[y * srcStep + x * bpp], format, c))
+					goto fail;
+			}
+		}
+	}
+
+	{
+		const prim_size_t roi = { width, height };
+		if (fn(src, format, srcStep, planes, dstStep, bitDepth, &roi) != PRIMITIVES_SUCCESS)
+			goto fail;
+	}
+
+	for (size_t y = 0; y < height; y++)
+	{
+		const UINT16* pY = (const UINT16*)&planes[0][y * dstStep[0]];
+		for (size_t x = 0; x < width; x++)
+		{
+			BYTE r = 0;
+			BYTE g = 0;
+			BYTE b = 0;
+			FreeRDPSplitColor(FreeRDPReadColor(&src[y * srcStep + x * bpp], format), format, &r, &g,
+			                  &b, nullptr, nullptr);
+			double ref[3] = WINPR_C_ARRAY_INIT;
+			rgb16_ref(bitDepth, r, g, b, ref);
+			if (!rgb16_close(ref[0], pY[x], bitDepth))
+			{
+				(void)fprintf(stderr, "[%s] Y %" PRIuz ",%" PRIuz ": %" PRIu16 ", want %.3f\n",
+				              __func__, x, y, pY[x], ref[0]);
+				goto fail;
+			}
+		}
+	}
+	for (size_t cy = 0; cy < ch; cy++)
+	{
+		const UINT16* pU = (const UINT16*)&planes[1][cy * dstStep[1]];
+		const UINT16* pV = (const UINT16*)&planes[2][cy * dstStep[2]];
+		for (size_t cx = 0; cx < cw; cx++)
+		{
+			double sum[3] = WINPR_C_ARRAY_INIT;
+			double n = 0.0;
+			for (size_t y = cy << shift; (y < ((cy + 1) << shift)) && (y < height); y++)
+			{
+				for (size_t x = cx << shift; (x < ((cx + 1) << shift)) && (x < width); x++)
+				{
+					BYTE r = 0;
+					BYTE g = 0;
+					BYTE b = 0;
+					FreeRDPSplitColor(FreeRDPReadColor(&src[y * srcStep + x * bpp], format), format,
+					                  &r, &g, &b, nullptr, nullptr);
+					sum[0] += r;
+					sum[1] += g;
+					sum[2] += b;
+					n += 1.0;
+				}
+			}
+			double ref[3] = WINPR_C_ARRAY_INIT;
+			rgb16_ref(bitDepth, sum[0] / n, sum[1] / n, sum[2] / n, ref);
+			if (!rgb16_close(ref[1], pU[cx], bitDepth) || !rgb16_close(ref[2], pV[cx], bitDepth))
+			{
+				(void)fprintf(stderr,
+				              "[%s] chroma %" PRIuz ",%" PRIuz ": %" PRIu16 " %" PRIu16
+				              ", want %.3f %.3f\n",
+				              __func__, cx, cy, pU[cx], pV[cx], ref[1], ref[2]);
+				goto fail;
+			}
+		}
+	}
+	rc = TRUE;
+fail:
+	printf("%s [%s %" PRIu32 "-bit %s] finished with %s\n", __func__,
+	       FreeRDPGetColorFormatName(format), bitDepth, i444 ? "4:4:4" : "4:2:0",
+	       rc ? "SUCCESS" : "FAILURE");
+	free(src);
+	for (size_t p = 0; p < 3; p++)
+		free(planes[p]);
+	return rc;
+}
+
+/* Every one of the 2^24 colours goes through 10-bit 4:4:4 and back unchanged (the largest
+ * error of a 10-bit sample is far below half an 8-bit step), which 8-bit 4:4:4 cannot do: the
+ * colours it changes are counted to show it. In slices of 4096 colours. */
+static BOOL check_rgb16_all_colours(primitives_t* prims)
+{
+	BOOL rc = FALSE;
+	const UINT32 format = PIXEL_FORMAT_BGRX32;
+	const UINT32 width = 4096;
+	const UINT32 rgbMask = FreeRDPGetColor(format, 255, 255, 255, 0);
+	/* pixels in memory, written and read with FreeRDPWriteColor / FreeRDPReadColor (a colour
+	 * value is not the memory order of its pixel) */
+	BYTE* rgb = calloc(width, 4);
+	BYTE* back = calloc(width, 4);
+	BYTE* planes[3] = { calloc(width, 2), calloc(width, 2), calloc(width, 2) };
+	BYTE* planes8[3] = { calloc(width, 1), calloc(width, 1), calloc(width, 1) };
+	size_t changed8 = 0;
+	if (!rgb || !back || !planes[0] || !planes[1] || !planes[2] || !planes8[0] || !planes8[1] ||
+	    !planes8[2] || !prims->RGBToI444_8u || !prims->I444ToRGB_8u)
+		goto fail;
+
+	for (UINT32 slice = 0; slice < (1u << 24) / width; slice++)
+	{
+		for (UINT32 x = 0; x < width; x++)
+		{
+			const UINT32 c = slice * width + x;
+			if (!FreeRDPWriteColor(
+			        &rgb[4ull * x], format,
+			        FreeRDPGetColor(format, (BYTE)(c >> 16), (BYTE)(c >> 8), (BYTE)c, 0xFF)))
+				goto fail;
+		}
+		const prim_size_t roi = { width, 1 };
+		const UINT32 step16[3] = { width * 2, width * 2, width * 2 };
+		const RECTANGLE_16 rect = { 0, 0, (UINT16)width, 1 };
+		const BYTE* c16[3] = { planes[0], planes[1], planes[2] };
+		if ((prims->RGBToI444P16_8u(rgb, format, width * 4, planes, step16, 10, &roi) !=
+		     PRIMITIVES_SUCCESS) ||
+		    (prims->I444P16ToRGB_8u(c16, step16, 10, back, width * 4, format, &rect) !=
+		     PRIMITIVES_SUCCESS))
+			goto fail;
+		for (UINT32 x = 0; x < width; x++)
+		{
+			const UINT32 in = FreeRDPReadColor(&rgb[4ull * x], format) & rgbMask;
+			const UINT32 out = FreeRDPReadColor(&back[4ull * x], format) & rgbMask;
+			if (in != out)
+			{
+				(void)fprintf(stderr, "[%s] colour 0x%08" PRIx32 " came back as 0x%08" PRIx32 "\n",
+				              __func__, in, out);
+				goto fail;
+			}
+		}
+
+		const UINT32 step8[3] = { width, width, width };
+		const BYTE* c8[3] = { planes8[0], planes8[1], planes8[2] };
+		if ((prims->RGBToI444_8u(rgb, format, width * 4, planes8, step8, &roi) !=
+		     PRIMITIVES_SUCCESS) ||
+		    (prims->I444ToRGB_8u(c8, step8, back, width * 4, format, &roi) != PRIMITIVES_SUCCESS))
+			goto fail;
+		for (UINT32 x = 0; x < width; x++)
+		{
+			if ((FreeRDPReadColor(&rgb[4ull * x], format) & rgbMask) !=
+			    (FreeRDPReadColor(&back[4ull * x], format) & rgbMask))
+				changed8++;
+		}
+	}
+	rc = TRUE;
+fail:
+	printf("%s: 10-bit 4:4:4 keeps all 16777216 colours: %s; 8-bit 4:4:4 changes %" PRIuz "\n",
+	       __func__, rc ? "yes" : "NO", changed8);
+	free(rgb);
+	free(back);
+	for (size_t p = 0; p < 3; p++)
+	{
+		free(planes[p]);
+		free(planes8[p]);
+	}
+	return rc;
+}
+
+/* RGBToI420P16_8u and RGBToI444P16_8u */
+static BOOL compare_rgb_to_yuv16(DWORD type)
+{
+	primitives_t* prims = primitives_get_by_type(type);
+	if (!prims)
+	{
+		printf("primitives type %" PRIu32 " not supported, skipping\n", type);
+		return TRUE;
+	}
+	if (!prims->RGBToI420P16_8u || !prims->RGBToI444P16_8u)
+		return FALSE;
+
+	{
+		const UINT32 pixel = 0;
+		BYTE out[3][2] = WINPR_C_ARRAY_INIT;
+		BYTE* dst[3] = { out[0], out[1], out[2] };
+		const UINT32 step[3] = { 2, 2, 2 };
+		const prim_size_t roi = { 1, 1 };
+		if ((prims->RGBToI444P16_8u((const BYTE*)&pixel, PIXEL_FORMAT_BGRX32, 4, dst, step, 7,
+		                            &roi) == PRIMITIVES_SUCCESS) ||
+		    (prims->RGBToI444P16_8u((const BYTE*)&pixel, PIXEL_FORMAT_BGRX32, 4, dst, step, 17,
+		                            &roi) == PRIMITIVES_SUCCESS))
+			return FALSE;
+	}
+
+	const UINT32 formats[] = { PIXEL_FORMAT_BGRX32, PIXEL_FORMAT_RGBX32, PIXEL_FORMAT_BGR24 };
+	const UINT32 depths[] = { 8, 10, 12 };
+	for (size_t f = 0; f < ARRAYSIZE(formats); f++)
+	{
+		for (size_t d = 0; d < ARRAYSIZE(depths); d++)
+		{
+			if (!check_rgb16_picture(prims, formats[f], depths[d], TRUE) ||
+			    !check_rgb16_picture(prims, formats[f], depths[d], FALSE))
+				return FALSE;
+		}
+	}
+	return check_rgb16_all_colours(prims);
+}
+
 /* I420P16ToRGB_8u and I444P16ToRGB_8u: 10-bit (and 8- and 12-bit) samples straight to RGB. */
 static BOOL compare_yuv16_to_rgb(DWORD type)
 {
@@ -2316,6 +2569,9 @@ int TestPrimitivesYUV(int argc, char* argv[])
 			goto end;
 
 		if (!compare_yuv16_to_rgb(type))
+			goto end;
+
+		if (!compare_rgb_to_yuv16(type))
 			goto end;
 
 		if (!compare_rgb_to_yuv444(roi, type))

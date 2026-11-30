@@ -680,6 +680,145 @@ static pstatus_t general_I444P16ToRGB_8u(const BYTE* WINPR_RESTRICT pSrc[3],
 	return general_YUV16ToRGB_8u(pSrc, srcStep, bitDepth, pDst, dstStep, DstFormat, rect, 0);
 }
 
+/* RGB to n-bit YUV: BT.709 full range (H.273), the factor (2^n - 1) / 255 in the coefficients,
+ * YUV16_SHIFT fraction bits, one rounding per sample */
+typedef struct
+{
+	INT64 yr, yg, yb;
+	INT64 ur, ug, ub;
+	INT64 vr, vg, vb;
+	INT64 half;
+	INT64 max;
+} rgb16_coeffs;
+
+WINPR_ATTR_NODISCARD
+static BOOL rgb16_coeffs_init(UINT32 bitDepth, rgb16_coeffs* WINPR_RESTRICT c)
+{
+	WINPR_ASSERT(c);
+	if ((bitDepth < 8) || (bitDepth > 16))
+		return FALSE;
+
+	const double kr = 0.2126;
+	const double kb = 0.0722;
+	const double kg = 1.0 - kr - kb;
+	const double max = (double)((1u << bitDepth) - 1u);
+	const double s = max / 255.0 * (double)(1LL << YUV16_SHIFT);
+	const double cb = 2.0 * (1.0 - kb);
+	const double cr = 2.0 * (1.0 - kr);
+	/* signed: round half away from zero by hand, no libm */
+	const double k[9] = { kr * s,  kg * s,  kb * s,       -kr / cb * s, -kg / cb * s,
+		                  0.5 * s, 0.5 * s, -kg / cr * s, -kb / cr * s };
+	INT64 r[9] = WINPR_C_ARRAY_INIT;
+	for (size_t x = 0; x < 9; x++)
+		r[x] = (k[x] < 0.0) ? -(INT64)(-k[x] + 0.5) : (INT64)(k[x] + 0.5);
+	c->yr = r[0];
+	c->yg = r[1];
+	c->yb = r[2];
+	c->ur = r[3];
+	c->ug = r[4];
+	c->ub = r[5];
+	c->vr = r[6];
+	c->vg = r[7];
+	c->vb = r[8];
+	c->half = 1LL << (bitDepth - 1u);
+	c->max = (1LL << bitDepth) - 1;
+	return TRUE;
+}
+
+/* sum of n pixels' weighted colours (each weight with YUV16_SHIFT fraction bits) to one sample:
+ * the average, offset, rounded once and clipped */
+static inline UINT16 rgb16_sample(INT64 weighted, INT64 n, INT64 offset, INT64 max)
+{
+	const INT64 one = n << YUV16_SHIFT;
+	INT64 total = weighted + offset * one + one / 2;
+	if (total < 0)
+		total = 0;
+	const INT64 v = total / one;
+	return (UINT16)((v > max) ? max : v);
+}
+
+static inline void rgb16_read(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat, size_t bpp,
+                              UINT32 srcStep, size_t x, size_t y, INT64* WINPR_RESTRICT rgb)
+{
+	BYTE r = 0;
+	BYTE g = 0;
+	BYTE b = 0;
+	FreeRDPSplitColor(FreeRDPReadColor(&pSrc[y * srcStep + x * bpp], SrcFormat), SrcFormat, &r, &g,
+	                  &b, nullptr, nullptr);
+	rgb[0] = r;
+	rgb[1] = g;
+	rgb[2] = b;
+}
+
+static pstatus_t general_RGBToYUV16_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat,
+                                       UINT32 srcStep, BYTE* WINPR_RESTRICT pDst[3],
+                                       const UINT32 dstStep[3], UINT32 bitDepth,
+                                       const prim_size_t* WINPR_RESTRICT roi, UINT32 chromaShift)
+{
+	rgb16_coeffs c = WINPR_C_ARRAY_INIT;
+	if (!pSrc || !pDst || !dstStep || !roi || !rgb16_coeffs_init(bitDepth, &c))
+		return -1;
+	const size_t bpp = FreeRDPGetBytesPerPixel(SrcFormat);
+	if (bpp == 0)
+		return -1;
+
+	for (size_t y = 0; y < roi->height; y++)
+	{
+		UINT16* WINPR_RESTRICT pY = (UINT16*)(pDst[0] + y * dstStep[0]);
+		for (size_t x = 0; x < roi->width; x++)
+		{
+			INT64 p[3] = WINPR_C_ARRAY_INIT;
+			rgb16_read(pSrc, SrcFormat, bpp, srcStep, x, y, p);
+			pY[x] = rgb16_sample(c.yr * p[0] + c.yg * p[1] + c.yb * p[2], 1, 0, c.max);
+		}
+	}
+
+	const size_t step = 1ull << chromaShift;
+	for (size_t y = 0; y < roi->height; y += step)
+	{
+		UINT16* WINPR_RESTRICT pU = (UINT16*)(pDst[1] + (y >> chromaShift) * dstStep[1]);
+		UINT16* WINPR_RESTRICT pV = (UINT16*)(pDst[2] + (y >> chromaShift) * dstStep[2]);
+		for (size_t x = 0; x < roi->width; x += step)
+		{
+			INT64 sum[3] = WINPR_C_ARRAY_INIT;
+			INT64 n = 0;
+			for (size_t dy = 0; (dy < step) && (y + dy < roi->height); dy++)
+			{
+				for (size_t dx = 0; (dx < step) && (x + dx < roi->width); dx++)
+				{
+					INT64 p[3] = WINPR_C_ARRAY_INIT;
+					rgb16_read(pSrc, SrcFormat, bpp, srcStep, x + dx, y + dy, p);
+					sum[0] += p[0];
+					sum[1] += p[1];
+					sum[2] += p[2];
+					n++;
+				}
+			}
+			pU[x >> chromaShift] =
+			    rgb16_sample(c.ur * sum[0] + c.ug * sum[1] + c.ub * sum[2], n, c.half, c.max);
+			pV[x >> chromaShift] =
+			    rgb16_sample(c.vr * sum[0] + c.vg * sum[1] + c.vb * sum[2], n, c.half, c.max);
+		}
+	}
+	return PRIMITIVES_SUCCESS;
+}
+
+static pstatus_t general_RGBToI420P16_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat,
+                                         UINT32 srcStep, BYTE* WINPR_RESTRICT pDst[3],
+                                         const UINT32 dstStep[3], UINT32 bitDepth,
+                                         const prim_size_t* WINPR_RESTRICT roi)
+{
+	return general_RGBToYUV16_8u(pSrc, SrcFormat, srcStep, pDst, dstStep, bitDepth, roi, 1);
+}
+
+static pstatus_t general_RGBToI444P16_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat,
+                                         UINT32 srcStep, BYTE* WINPR_RESTRICT pDst[3],
+                                         const UINT32 dstStep[3], UINT32 bitDepth,
+                                         const prim_size_t* WINPR_RESTRICT roi)
+{
+	return general_RGBToYUV16_8u(pSrc, SrcFormat, srcStep, pDst, dstStep, bitDepth, roi, 0);
+}
+
 /**
  * Convert a plain YUV444 picture, as produced by AV1 decoders, to RGB.
  *
@@ -2602,6 +2741,8 @@ void primitives_init_YUV(primitives_t* WINPR_RESTRICT prims)
 	prims->I444ToRGB_8u = general_I444ToRGB_8u;
 	prims->I420P16ToRGB_8u = general_I420P16ToRGB_8u;
 	prims->I444P16ToRGB_8u = general_I444P16ToRGB_8u;
+	prims->RGBToI420P16_8u = general_RGBToI420P16_8u;
+	prims->RGBToI444P16_8u = general_RGBToI444P16_8u;
 	prims->YUV420CombineToYUV444 = general_YUV420CombineToYUV444;
 	prims->YUV444SplitToYUV420 = general_YUV444SplitToYUV420;
 	prims->RGBToAVC444YUV = general_RGBToAVC444YUV;
