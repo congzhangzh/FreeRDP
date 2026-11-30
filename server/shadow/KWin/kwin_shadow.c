@@ -89,6 +89,10 @@
 #define KWIN_DEVICE_REGISTRY_VERSION 21u
 #define KWIN_MANAGEMENT_VERSION 18u
 
+/* how far a custom mode's size may be off the one asked for (KWin's CVT timings, width in steps
+ * of 8) */
+#define KWIN_MODE_SLACK 8u
+
 /* the refresh rate of a custom mode, mHz */
 #define KWIN_CUSTOM_REFRESH 60000
 
@@ -782,6 +786,47 @@ static kwinMode* kwin_find_mode(kwinShadowSubsystem* kwin, UINT32 width, UINT32 
 	return nullptr;
 }
 
+/* The mode KWin made for a custom size: KWin computes its timings (CVT), whose sizes may come
+ * a few pixels off the one asked for (a width in steps of 8): the nearest one within
+ * KWIN_MODE_SLACK pixels each way, other than the current mode */
+WINPR_ATTR_NODISCARD
+static kwinMode* kwin_find_custom_mode(kwinShadowSubsystem* kwin, UINT32 width, UINT32 height)
+{
+	WINPR_ASSERT(kwin);
+	kwinMode* best = nullptr;
+	UINT32 bestDistance = UINT32_MAX;
+	for (UINT32 i = 0; i < kwin->modeCount; i++)
+	{
+		kwinMode* mode = &kwin->modes[i];
+		if ((mode->mode == kwin->currentMode) || (mode->width == 0) || (mode->height == 0))
+			continue;
+		const UINT32 dx = (mode->width > width) ? mode->width - width : width - mode->width;
+		const UINT32 dy = (mode->height > height) ? mode->height - height : height - mode->height;
+		if ((dx > KWIN_MODE_SLACK) || (dy > KWIN_MODE_SLACK) || (dx + dy >= bestDistance))
+			continue;
+		best = mode;
+		bestDistance = dx + dy;
+	}
+	return best;
+}
+
+/* the output's modes, for the log */
+static void kwin_mode_text(const kwinShadowSubsystem* kwin, char* text, size_t size)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(text);
+	if (size > 0)
+		text[0] = '\0';
+	for (UINT32 i = 0; i < kwin->modeCount; i++)
+	{
+		char one[32] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(one, sizeof(one), "%s%" PRIu32 "x%" PRIu32 "%s", (i > 0) ? " " : "",
+		                kwin->modes[i].width, kwin->modes[i].height,
+		                (kwin->modes[i].mode == kwin->currentMode) ? "*" : "");
+		(void)winpr_str_append(one, text, size, nullptr);
+	}
+}
+
 static void kwin_mode_size(void* data, struct kde_output_device_mode_v2* mode, int32_t width,
                            int32_t height)
 {
@@ -841,10 +886,13 @@ static const struct kde_output_device_mode_v2_listener kwin_mode_listener = {
 	.flags = kwin_mode_flags,
 };
 
-static void kwin_config_applied(WINPR_ATTR_UNUSED void* data,
-                                struct kde_output_configuration_v2* config)
+static void kwin_config_applied(void* data, struct kde_output_configuration_v2* config)
 {
-	WLog_INFO(TAG, "KWin applied the output configuration");
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	char sizes[512] = WINPR_C_ARRAY_INIT;
+	kwin_mode_text(kwin, sizes, sizeof(sizes));
+	WLog_INFO(TAG, "KWin applied the output configuration (its modes: %s)", sizes);
 	kde_output_configuration_v2_destroy(config);
 }
 
@@ -930,14 +978,8 @@ static void kwin_request_output_size(kwinShadowSubsystem* kwin, UINT32 width, UI
 	kde_mode_list_v2_set_refresh_rate(kwin->modeList, KWIN_CUSTOM_REFRESH);
 	kde_mode_list_v2_add_mode(kwin->modeList);
 
-	char sizes[256] = WINPR_C_ARRAY_INIT;
-	for (UINT32 i = 0; i < kwin->modeCount; i++)
-	{
-		char one[24] = WINPR_C_ARRAY_INIT;
-		(void)_snprintf(one, sizeof(one), "%s%" PRIu32 "x%" PRIu32, (i > 0) ? " " : "",
-		                kwin->modes[i].width, kwin->modes[i].height);
-		(void)winpr_str_append(one, sizes, sizeof(sizes), nullptr);
-	}
+	char sizes[512] = WINPR_C_ARRAY_INIT;
+	kwin_mode_text(kwin, sizes, sizeof(sizes));
 	WLog_INFO(TAG, "a %" PRIu32 "x%" PRIu32 " mode for KWin's output (it has: %s)", width, height,
 	          sizes);
 	struct kde_output_configuration_v2* config =
@@ -1262,7 +1304,15 @@ static void kwin_device_done(void* data, struct kde_output_device_v2* device)
 	/* a custom mode asked for has come: the output takes it */
 	const kwinMode* mode = kwin_find_mode(kwin, kwin->wantWidth, kwin->wantHeight);
 	if (!mode)
+		mode = kwin_find_custom_mode(kwin, kwin->wantWidth, kwin->wantHeight);
+	if (!mode)
+	{
+		char sizes[512] = WINPR_C_ARRAY_INIT;
+		kwin_mode_text(kwin, sizes, sizeof(sizes));
+		WLog_INFO(TAG, "waiting for a %" PRIu32 "x%" PRIu32 " mode (KWin's output has: %s)",
+		          kwin->wantWidth, kwin->wantHeight, sizes);
 		return;
+	}
 	kwin->wantWidth = 0;
 	kwin->wantHeight = 0;
 	if (kwin->modeList)
