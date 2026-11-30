@@ -29,3 +29,9 @@ add_channel_client_library(${MODULE_PREFIX} ${MODULE_NAME} ${CHANNEL_NAME} TRUE 
 
 # libusb subsystem
 add_channel_client_subsystem(${MODULE_PREFIX} ${CHANNEL_NAME} "libusb" "")
+
+# usbip subsystem (/usb:sys:usbip): devices a local USB/IP server exports (usbipd-win), no libusb
+option(WITH_URBDRC_USBIP "urbdrc client: the usbip backend, devices of a local USB/IP server" ON)
+if(WITH_URBDRC_USBIP)
+  add_channel_client_subsystem(${MODULE_PREFIX} ${CHANNEL_NAME} "usbip" "")
+endif()
