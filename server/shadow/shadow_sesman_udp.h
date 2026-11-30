@@ -1,0 +1,45 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * RDP's UDP through the session manager: the shadow server's side
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef FREERDP_SERVER_SHADOW_SESMAN_UDP_SHADOW_H
+#define FREERDP_SERVER_SHADOW_SESMAN_UDP_SHADOW_H
+
+#include <freerdp/config.h>
+#include <freerdp/server/shadow.h>
+#include <freerdp/server/udp.h>
+
+/* Built only with WITH_SHADOW_SESMAN_UDP: the session manager, FreeRDP's UDP server side and a
+ * static build, since the relay API is libfreerdp's own (libfreerdp/core/udplistener.h). The
+ * protocol is in sesman/sesman_udp.h. */
+
+/** A connection the shadow server accepted on its /ipc-socket: reads the session manager's
+ *  preamble when it starts with one (*ctl, the connection's control socket), else leaves it
+ *  as it is (*ctl -1).
+ *  @return FALSE when the preamble is broken: the connection must be dropped */
+WINPR_ATTR_NODISCARD
+BOOL shadow_sesman_udp_accept(int sockfd, int* ctl);
+
+/** Sets the peer's UDP hooks: with a control socket, the tunnel's datagrams come through the
+ *  session manager (an OfferTunnel hook); without one, writeUnblocked alone, as before.
+ *  client->sesmanUdpCtl must be set. */
+WINPR_ATTR_NODISCARD
+BOOL shadow_sesman_udp_hooks(freerdp_peer* peer, rdpShadowClient* client,
+                             psPeerUdpWriteUnblocked writeUnblocked);
+
+#endif /* FREERDP_SERVER_SHADOW_SESMAN_UDP_SHADOW_H */

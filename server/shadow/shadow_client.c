@@ -36,6 +36,10 @@
 #if defined(WITH_RDPEUDP_SERVER)
 #include <freerdp/server/udp.h>
 #endif
+#if defined(WITH_SHADOW_SESMAN_UDP)
+#include <unistd.h>
+#include "shadow_sesman_udp.h"
+#endif
 
 #include <winpr/winsock.h>
 #if !defined(_WIN32)
@@ -419,6 +423,11 @@ static void shadow_client_context_free(freerdp_peer* peer, rdpContext* context)
 	}
 #endif
 	shadow_encoder_free(client->encoder);
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	if (client->sesmanUdpCtl >= 0)
+		(void)close(client->sesmanUdpCtl); /* the session manager drops its relay */
+#endif
+	client->sesmanUdpCtl = -1;
 
 	/* Clear queued messages and free resource */
 	MessageQueue_Free(client->MsgQueue);
@@ -446,6 +455,8 @@ static BOOL shadow_client_context_new(freerdp_peer* peer, rdpContext* context)
 	const wObject cb = { nullptr, nullptr, nullptr, shadow_client_free_queued_message, nullptr };
 
 	WINPR_ASSERT(client);
+	/* before anything can fail: the context is zeroed, and 0 would name a descriptor */
+	client->sesmanUdpCtl = -1;
 	WINPR_ASSERT(peer);
 	WINPR_ASSERT(peer->context);
 
@@ -4543,17 +4554,36 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	if (!shadow_stats_ipc_peer_name(peer->sockfd, peerName, sizeof(peerName)))
 		peerName[0] = '\0';
 	const int sockfd = peer->sockfd;
+	int sesmanUdpCtl = -1;
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	/* through the session manager: its preamble first, with the control socket for UDP */
+	if (server->ipcSocket && !shadow_sesman_udp_accept(sockfd, &sesmanUdpCtl))
+		return FALSE;
+#endif
 
 	if (!freerdp_peer_context_new_ex(peer, server->settings))
+	{
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		if (sesmanUdpCtl >= 0)
+			(void)close(sesmanUdpCtl);
+#endif
 		return FALSE;
+	}
 
 	client = (rdpShadowClient*)peer->context;
 	WINPR_ASSERT(client);
 	client->sockfd = sockfd;
+	client->sesmanUdpCtl = sesmanUdpCtl;
 	if (client->encoder)
 		(void)_snprintf(client->encoder->peer, sizeof(client->encoder->peer), "%s", peerName);
 
-#if defined(WITH_RDPEUDP_SERVER)
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	if (!shadow_sesman_udp_hooks(peer, client, shadow_client_udp_write_unblocked))
+	{
+		freerdp_peer_context_free(peer);
+		return FALSE;
+	}
+#elif defined(WITH_RDPEUDP_SERVER)
 	FreeRDP_UdpPeerCallbacks callbacks = WINPR_C_ARRAY_INIT;
 	callbacks.size = sizeof(callbacks);
 	callbacks.WriteUnblocked = shadow_client_udp_write_unblocked;

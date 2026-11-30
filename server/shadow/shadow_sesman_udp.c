@@ -1,0 +1,105 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * RDP's UDP through the session manager: the shadow server's side
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <freerdp/config.h>
+
+#include <unistd.h>
+
+#include <winpr/assert.h>
+#include <freerdp/log.h>
+
+#include "../../libfreerdp/core/udplistener.h"
+#include "sesman/sesman_udp.h"
+#include "shadow_sesman_udp.h"
+
+#define TAG SERVER_TAG("shadow.udp")
+
+/* The session manager writes the preamble right after it connects, before the client's
+ * Connection Request it already holds; a session manager without UDP sends that request at
+ * once. So the wait is short and ends at the first byte either way. */
+#define PREAMBLE_WAIT_MS 2000
+
+BOOL shadow_sesman_udp_accept(int sockfd, int* ctl)
+{
+	WINPR_ASSERT(ctl);
+	const int rc = sesman_udp_read_preamble(sockfd, PREAMBLE_WAIT_MS, ctl);
+	if (rc < 0)
+	{
+		WLog_WARN(TAG, "a broken session manager preamble: connection dropped");
+		return FALSE;
+	}
+	if (rc == 1)
+		WLog_DBG(TAG, "the session manager relays this connection's UDP");
+	return TRUE;
+}
+
+/* Upstream's relay design (libfreerdp/core/udplistener.h): one end of a datagram socket pair
+ * to the flow, the other end with the cookie hash to the process that owns the port. The
+ * session manager claims the hash for this connection before the client can send its SYN,
+ * since the tunnel is offered to the client only after this returns. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_sesman_udp_offer(void* custom, rdpUdpFlow* flow, const BYTE cookieHash[32])
+{
+	rdpShadowClient* client = custom;
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(flow);
+	if (client->sesmanUdpCtl < 0)
+		return FALSE;
+
+	int pair[2] = { -1, -1 };
+	if (!freerdp_udp_socket_pair(pair))
+	{
+		WLog_WARN(TAG, "no socket pair for the UDP relay: the session stays on TCP");
+		return FALSE;
+	}
+	if (!freerdp_udp_flow_set_socket(flow, pair[0]))
+	{
+		(void)close(pair[0]);
+		(void)close(pair[1]);
+		return FALSE;
+	}
+	/* the flow owns pair[0] now, and the peer frees the flow if this fails */
+	const bool relayed =
+	    sesman_udp_offer(client->sesmanUdpCtl, cookieHash, pair[1], SESMAN_UDP_ANSWER_MS);
+	(void)close(pair[1]);
+	if (!relayed)
+	{
+		WLog_INFO(TAG, "the session manager did not take the UDP relay: the session stays on TCP");
+		return FALSE;
+	}
+	WLog_INFO(TAG, "UDP relayed by the session manager");
+	return TRUE;
+}
+
+BOOL shadow_sesman_udp_hooks(freerdp_peer* peer, rdpShadowClient* client,
+                             psPeerUdpWriteUnblocked writeUnblocked)
+{
+	WINPR_ASSERT(peer);
+	WINPR_ASSERT(client);
+	if (client->sesmanUdpCtl < 0)
+	{
+		FreeRDP_UdpPeerCallbacks callbacks = WINPR_C_ARRAY_INIT;
+		callbacks.size = sizeof(callbacks);
+		callbacks.WriteUnblocked = writeUnblocked;
+		return freerdp_peer_set_udp_callbacks(peer, &callbacks, client);
+	}
+	const rdpUdpPeerHooks hooks = { .WriteUnblocked = writeUnblocked,
+		                            .OfferTunnel = shadow_sesman_udp_offer };
+	return freerdp_peer_set_udp_hooks(peer, &hooks, client);
+}

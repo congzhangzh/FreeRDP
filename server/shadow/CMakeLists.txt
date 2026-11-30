@@ -77,6 +77,16 @@ if(WITH_GFX_AZURE)
   list(APPEND SRCS shadow_gfx_caps.c shadow_gfx_caps.h)
 endif()
 
+# RDP's UDP through the session manager (sesman/sesman_udp.h): the session manager owns the UDP
+# port and relays each tunnel to the user's shadow server with libfreerdp's relay API
+# (libfreerdp/core/udplistener.h), which is FREERDP_LOCAL: only a static build links it
+if(WITH_SHADOW_SESMAN AND WITH_RDPEUDP_SERVER AND NOT BUILD_SHARED_LIBS)
+  set(WITH_SHADOW_SESMAN_UDP ON)
+  list(APPEND SRCS shadow_sesman_udp.c shadow_sesman_udp.h sesman/sesman_udp.c sesman/sesman_udp.h)
+else()
+  set(WITH_SHADOW_SESMAN_UDP OFF)
+endif()
+
 if(WITH_RDTK)
   if(NOT FREERDP_UNIFIED_BUILD)
     find_package(rdtk 0 REQUIRED)
@@ -145,6 +155,9 @@ if(WITH_SHADOW_CAMERA)
   target_link_libraries(${MODULE_NAME} PRIVATE ${SHADOW_CAMERA_LIBS})
 endif()
 
+if(WITH_SHADOW_SESMAN_UDP)
+  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_SESMAN_UDP)
+endif()
 if(WITH_RDTK)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_RDTK)
   list(APPEND LIBS rdtk)

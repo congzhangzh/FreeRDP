@@ -222,6 +222,10 @@ extern "C"
 		 *  sockfd is -1 then): a refused client's connection is closed gracefully with it
 		 *  @since version 3.34.0 */
 		int sockfd;
+		/** the session manager's control socket for this connection's UDP relay, -1 without
+		 *  one (server/shadow/sesman/sesman_udp.h)
+		 *  @since version 3.34.0 */
+		int sesmanUdpCtl;
 	};
 
 	/** Whether a subsystem can share all monitors (rdpShadowSubsystem::allMonitors): its capture
