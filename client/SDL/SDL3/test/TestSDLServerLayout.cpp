@@ -386,12 +386,107 @@ static bool checkInputFromWindow()
 	return true;
 }
 
+/* Every display mode against the monitor list a server sends it, release-20261130.2's decision
+ * (follow whenever UseMultimon) and today's (mayFollow: /multimon, not /span). The server's
+ * lists are the Mutter shadow's of release-20261130.1 (TestShadowMonitorList) unless named.
+ * Boss Cong's rule: both modes work, nothing lost. */
+static bool checkModesMatrix()
+{
+	struct Case
+	{
+		const char* name;
+		bool useMultimon; /* what the client's settings say: /span turns it on too */
+		bool span;
+		std::vector<Rect> sent;
+		std::vector<Display> screens;
+		Layout server;
+		bool followBefore;
+		bool followAfter;
+		const char* reasonAfter;
+	};
+	const std::vector<Rect> sentMixed = { { 0, 0, 2560, 1600 }, { 2560, 0, 2560, 1440 } };
+	const std::vector<Display> mixedScreens = { { 7, { 0, 0, 2560, 1600 }, true },
+		                                        { 8, { 2560, 0, 2560, 1440 }, false } };
+	const std::vector<Rect> sentRight = { { 0, 0, 2560, 1440 }, { -2560, 0, 2560, 1600 } };
+	const std::vector<Display> rightScreens = { { 7, { 0, 0, 2560, 1440 }, true },
+		                                        { 8, { -2560, 0, 2560, 1600 }, false } };
+	const std::vector<Rect> sentOne = { { 0, 0, 1920, 1080 } };
+	const std::vector<Display> oneScreen = { { 7, { 0, 0, 1920, 1080 }, true } };
+	const std::vector<Rect> sentPicked = { { 1920, 0, 1920, 1080 } };
+	const std::vector<Display> pickedScreen = { { 8, { 1920, 0, 1920, 1080 }, false } };
+	const auto whole = [](uint32_t w, uint32_t h)
+	{
+		return layoutOf(
+		    w, h,
+		    { { 0, 0, static_cast<INT32>(w) - 1, static_cast<INT32>(h) - 1, MONITOR_PRIMARY } });
+	};
+
+	const std::vector<Case> cases = {
+		/* one screen, a window or full screen: never follows */
+		{ "one screen, a window or /f", false, false, sentOne, oneScreen, whole(1920, 1080), false,
+		  false, "no /multimon" },
+		/* one screen with /multimon: the server lists it back */
+		{ "one screen, /multimon", true, false, sentOne, oneScreen, whole(1920, 1080), false, false,
+		  "same as sent" },
+		/* one monitor picked of two (rdp-kit-client: /multimon /monitors:<id>) */
+		{ "/multimon /monitors:<id>, one picked", true, false, sentPicked, pickedScreen,
+		  whole(1920, 1080), false, false, "same as sent" },
+		/* two separate, mixed sizes, as the owner's: the server lists both back */
+		{ "/multimon two, mixed sizes", true, false, sentMixed, mixedScreens,
+		  layoutOf(5120, 1600,
+		           { { 0, 0, 2559, 1599, MONITOR_PRIMARY }, { 2560, 0, 5119, 1439, 0 } }),
+		  false, false, "same as sent" },
+		/* two separate, the primary on the right */
+		{ "/multimon two, the primary on the right", true, false, sentRight, rightScreens,
+		  layoutOf(5120, 1600,
+		           { { 0, 0, 2559, 1439, MONITOR_PRIMARY }, { -2560, 0, -1, 1599, 0 } }),
+		  false, false, "same as sent" },
+		/* two separate against a server that lists a monitor of its own (the Windows host's
+		 * physical one, or the Mutter shadow before 1945ffccf): followed, as designed */
+		{ "/multimon two, the server lists one of its own", true, false, sentMixed, mixedScreens,
+		  whole(5120, 1600), true, true, "the server's 1 monitors" },
+		/* /span over two: one desktop asked for, listed as one: no follow (the fix) */
+		{ "/span over two, mixed sizes", true, true, sentMixed, mixedScreens, whole(5120, 1600),
+		  true, false, "no /multimon" },
+		{ "/span over two, the primary on the right", true, true, sentRight, rightScreens,
+		  whole(5120, 1600), true, false, "no /multimon" },
+		/* /span against a server that lists two of its own (a Windows host): no follow either,
+		 * the client asked for one desktop */
+		{ "/span over two, the server lists two", true, true, sentMixed, mixedScreens,
+		  layoutOf(3840, 1080,
+		           { { 0, 0, 1919, 1079, MONITOR_PRIMARY }, { 1920, 0, 3839, 1079, 0 } }),
+		  true, false, "no /multimon" },
+	};
+
+	bool ok = true;
+	(void)printf("%-48s | %-14s | %s\n", "case", "before (.2)", "after");
+	for (const auto& c : cases)
+	{
+		const auto before = sdl_server_layout::plan(c.useMultimon, c.server, c.sent, c.screens);
+		const auto after = sdl_server_layout::plan(
+		    sdl_server_layout::mayFollow(c.useMultimon, c.span), c.server, c.sent, c.screens);
+		const bool good = (before.follow == c.followBefore) && (after.follow == c.followAfter) &&
+		                  (after.reason == c.reasonAfter);
+		(void)printf("%-48s | %-14s | %s (%s)%s\n", c.name, before.follow ? "follow" : "no follow",
+		             after.follow ? "follow" : "no follow", after.reason.c_str(),
+		             good ? "" : "  <-- FAIL");
+		ok = ok && good;
+	}
+	CHECK(ok);
+	/* the flag itself */
+	CHECK(sdl_server_layout::mayFollow(true, false));
+	CHECK(!sdl_server_layout::mayFollow(true, true));
+	CHECK(!sdl_server_layout::mayFollow(false, false));
+	CHECK(!sdl_server_layout::mayFollow(false, true));
+	return true;
+}
+
 int main()
 {
 	for (auto* check :
 	     { checkCopy, checkNewestWins, checkEndReplaces, checkThreads, checkEchoIsSame,
 	       checkOtherIsNotSame, checkShadowTwoMonitors, checkOrderByPlace, checkOneToOne,
-	       checkKeepToday, checkDrawInWindow, checkInputFromWindow })
+	       checkKeepToday, checkDrawInWindow, checkInputFromWindow, checkModesMatrix })
 	{
 		if (!check())
 			return -1;

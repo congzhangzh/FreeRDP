@@ -722,10 +722,15 @@ void SdlContext::applyServerLayout()
 		displays.push_back(
 		    { entry.second.displayId(), { m.x, m.y, m.width, m.height }, m.is_primary != 0 });
 	}
-	const bool multimon = freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon);
+	/* /multimon only, not /span (sdl_server_layout::mayFollow) */
+	const bool span = freerdp_settings_get_bool(context()->settings, FreeRDP_SpanMonitors);
+	const bool multimon = sdl_server_layout::mayFollow(
+	    freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon), span);
 	const auto plan = sdl_server_layout::plan(multimon, _serverLayout, _sentLayout, displays);
 
 	/* one line per decision while a server list is there (tools and tests grep it) */
+	if (span && _serverLayout)
+		WLog_Print(getWLog(), WLOG_INFO, "server layout: no follow (/span)");
 	if (multimon && _serverLayout)
 		WLog_Print(getWLog(), plan.warn ? WLOG_WARN : WLOG_INFO, "server layout: %s (%s)",
 		           plan.follow ? "follow" : "no follow", plan.reason.c_str());
