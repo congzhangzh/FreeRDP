@@ -144,6 +144,7 @@ struct kwin_shadow_subsystem
 	UINT32 cursorXHot;
 	UINT32 cursorYHot;
 
+	struct kwin_clipboard* clipboard; /* kwin_clipboard.c: nullptr without one */
 	ShadowPipewireAudio* audio;
 	volatile LONG clients;
 };
