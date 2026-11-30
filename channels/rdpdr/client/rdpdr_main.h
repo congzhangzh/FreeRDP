@@ -103,7 +103,8 @@ typedef struct
 	HANDLE hotplugThread;
 #ifdef _WIN32
 	HWND hotplug_wnd;
-	HINSTANCE hotplug_class;
+	ATOM hotplug_class;         /* RegisterClassExW's atom, 0 when none */
+	HINSTANCE hotplug_instance; /* the instance the class is registered with */
 #endif
 #ifndef _WIN32
 	HANDLE stopEvent;

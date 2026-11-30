@@ -476,6 +476,7 @@ static UINT drive_hotplug_thread_initialize(WINPR_ATTR_UNUSED rdpdrPlugin* rdpdr
 		return CHANNEL_RC_BAD_INIT_HANDLE;
 	}
 	rdpdr->hotplug_class = rc;
+	rdpdr->hotplug_instance = wnd_cls.hInstance;
 
 	/* create window */
 	HWND hwnd = CreateWindowExW(0, hotplug_class_name, nullptr, 0, 0, 0, 0, 0, nullptr, nullptr,
@@ -503,9 +504,11 @@ static UINT drive_hotplug_thread_terminate(rdpdrPlugin* rdpdr)
 
 	if (rdpdr->hotplug_class)
 	{
-		if (!UnregisterClassW(hotplug_class_name, rdpdr->hotplug_class))
+		/* a class is named by its name and the instance it was registered with, not its atom */
+		if (!UnregisterClassW(hotplug_class_name, rdpdr->hotplug_instance))
 			WLog_Print(rdpdr->log, WLOG_ERROR, "UnregisterClassW failed with %" PRIu32 "",
 			           GetLastError());
+		rdpdr->hotplug_class = 0;
 	}
 
 	return error;
