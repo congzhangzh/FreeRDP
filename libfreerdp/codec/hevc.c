@@ -30,6 +30,14 @@ struct S_FREERDP_HEVC_CONTEXT
 	BOOL Compressor;
 	wLog* log;
 	H264_CONTEXT* context;
+
+	/* 10 bit encoding: the picture as 16 bit samples, kept from one frame to the next so that
+	 * only the region that changed is converted again */
+	BYTE* planes16[3];
+	size_t size16[3];
+	UINT32 width16;
+	UINT32 height16;
+	BOOL i444_16;
 };
 
 WINPR_ATTR_NODISCARD
@@ -49,6 +57,8 @@ static H264_CONTEXT_OPTION hevc2h264option(FREERDP_HEVC_CONTEXT_OPTION option)
 			return H264_CONTEXT_OPTION_HW_ACCEL;
 		case FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH:
 			return H264_CONTEXT_OPTION_HEVC_BIT_DEPTH;
+		case FREERDP_HEVC_CONTEXT_OPTION_QP:
+			return H264_CONTEXT_OPTION_QP;
 		default:
 			return 0;
 	}
@@ -59,16 +69,23 @@ BOOL freerdp_hevc_context_set_option(FREERDP_HEVC_CONTEXT* hevc, FREERDP_HEVC_CO
 	WINPR_ASSERT(hevc);
 	if (option == FREERDP_HEVC_CONTEXT_OPTION_RATECONTROL)
 	{
-		/* The H.264 context encodes HEVC and knows VBR and CQP only. Its values are not ours:
-		 * FREERDP_HEVC_CBR has the value of H264_RATECONTROL_CQP. */
-		if (value != FREERDP_HEVC_VBR)
+		/* The H.264 context encodes HEVC and knows VBR and CQP only, with values that are not
+		 * ours (FREERDP_HEVC_CBR has the value of H264_RATECONTROL_CQP): VBR, and constant
+		 * quality as CQP with FREERDP_HEVC_CONTEXT_OPTION_QP. */
+		switch (value)
 		{
-			WLog_Print(hevc->log, WLOG_WARN,
-			           "HEVC rate control is only supported in FREERDP_HEVC_VBR mode");
-			return FALSE;
+			case FREERDP_HEVC_VBR:
+				return h264_context_set_option(hevc->context, H264_CONTEXT_OPTION_RATECONTROL,
+				                               H264_RATECONTROL_VBR);
+			case FREERDP_HEVC_Q:
+				return h264_context_set_option(hevc->context, H264_CONTEXT_OPTION_RATECONTROL,
+				                               H264_RATECONTROL_CQP);
+			default:
+				WLog_Print(hevc->log, WLOG_WARN,
+				           "HEVC rate control is FREERDP_HEVC_VBR or FREERDP_HEVC_Q, not %" PRIu32,
+				           value);
+				return FALSE;
 		}
-		return h264_context_set_option(hevc->context, H264_CONTEXT_OPTION_RATECONTROL,
-		                               H264_RATECONTROL_VBR);
 	}
 	return h264_context_set_option(hevc->context, hevc2h264option(option), value);
 }
@@ -77,7 +94,125 @@ UINT32 freerdp_hevc_context_get_option(FREERDP_HEVC_CONTEXT* hevc,
                                        FREERDP_HEVC_CONTEXT_OPTION option)
 {
 	WINPR_ASSERT(hevc);
+	if (option == FREERDP_HEVC_CONTEXT_OPTION_RATECONTROL)
+		return (h264_context_get_option(hevc->context, H264_CONTEXT_OPTION_RATECONTROL) ==
+		        H264_RATECONTROL_CQP)
+		           ? FREERDP_HEVC_Q
+		           : FREERDP_HEVC_VBR;
 	return h264_context_get_option(hevc->context, hevc2h264option(option));
+}
+
+/* The region to convert again: the one that changed, widened to even rows and columns for 4:2:0
+ * (two rows and columns share a chroma sample), or the whole picture when the size, the chroma
+ * format or the planes are new. */
+WINPR_ATTR_NODISCARD
+static RECTANGLE_16 hevc_region16(const FREERDP_HEVC_CONTEXT* hevc, BOOL i444, UINT32 width,
+                                  UINT32 height, const RECTANGLE_16* regionRect, BOOL whole)
+{
+	const RECTANGLE_16 full = { 0, 0, (UINT16)width, (UINT16)height };
+	if (whole || !regionRect || (hevc->width16 != width) || (hevc->height16 != height) ||
+	    (hevc->i444_16 != i444))
+		return full;
+
+	RECTANGLE_16 r = *regionRect;
+	r.right = MIN(r.right, full.right);
+	r.bottom = MIN(r.bottom, full.bottom);
+	r.left = MIN(r.left, r.right);
+	r.top = MIN(r.top, r.bottom);
+	if (!i444)
+	{
+		r.left &= (UINT16)~1u;
+		r.top &= (UINT16)~1u;
+		r.right = (UINT16)MIN(full.right, (r.right + 1u) & ~1u);
+		r.bottom = (UINT16)MIN(full.bottom, (r.bottom + 1u) & ~1u);
+	}
+	return r;
+}
+
+/* 10 bits: the samples straight from RGB, rounded once (RGBToI420P16_8u, RGBToI444P16_8u), then
+ * the subsystem gets 16 bit words. The whole picture is encoded every time; the metablock names
+ * the region the caller asked for. */
+WINPR_ATTR_NODISCARD
+static INT32 hevc_compress16(FREERDP_HEVC_CONTEXT* hevc, const BYTE* pSrcData, DWORD SrcFormat,
+                             UINT32 nSrcStep, UINT32 nSrcWidth, UINT32 nSrcHeight,
+                             const RECTANGLE_16* regionRect, BYTE** ppDstData, UINT32* pDstSize,
+                             RDPGFX_H264_METABLOCK* meta)
+{
+	WINPR_ASSERT(hevc);
+	H264_CONTEXT* h264 = hevc->context;
+	WINPR_ASSERT(h264);
+
+	if (!meta || (nSrcWidth == 0) || (nSrcHeight == 0) || (nSrcWidth > UINT16_MAX) ||
+	    (nSrcHeight > UINT16_MAX))
+		return -1;
+	const primitives_t* p = primitives_get();
+	if (!p)
+		return -1;
+
+	const BOOL i444 = h264->hevc444;
+	const UINT32 cw = i444 ? nSrcWidth : (nSrcWidth + 1) / 2;
+	const UINT32 ch = i444 ? nSrcHeight : (nSrcHeight + 1) / 2;
+	const UINT32 stride[3] = { nSrcWidth * 2, cw * 2, cw * 2 };
+	const size_t need[3] = { 1ull * stride[0] * nSrcHeight, 1ull * stride[1] * ch,
+		                     1ull * stride[2] * ch };
+	BOOL whole = !h264->firstLumaFrameDone;
+	for (size_t x = 0; x < 3; x++)
+	{
+		if (hevc->size16[x] >= need[x])
+			continue;
+		BYTE* plane = realloc(hevc->planes16[x], need[x]);
+		if (!plane)
+			return -1;
+		hevc->planes16[x] = plane;
+		hevc->size16[x] = need[x];
+		whole = TRUE;
+	}
+
+	const RECTANGLE_16 r = hevc_region16(hevc, i444, nSrcWidth, nSrcHeight, regionRect, whole);
+	if ((r.right > r.left) && (r.bottom > r.top))
+	{
+		const size_t shift = i444 ? 0 : 1;
+		const size_t bpp = FreeRDPGetBytesPerPixel(SrcFormat);
+		BYTE* dst[3] = WINPR_C_ARRAY_INIT;
+		for (size_t x = 0; x < 3; x++)
+		{
+			const size_t s = (x == 0) ? 0 : shift;
+			dst[x] = &hevc->planes16[x][(1ull * r.top >> s) * stride[x] + (1ull * r.left >> s) * 2];
+		}
+		const prim_size_t roi = { (UINT32)(r.right - r.left), (UINT32)(r.bottom - r.top) };
+		const fn_RGBToYUV16_8u_t convert = i444 ? p->RGBToI444P16_8u : p->RGBToI420P16_8u;
+		if (!convert ||
+		    (convert(&pSrcData[1ull * r.top * nSrcStep + 1ull * r.left * bpp], SrcFormat, nSrcStep,
+		             dst, stride, h264->hevcBitDepth, &roi) != PRIMITIVES_SUCCESS))
+			return -1;
+	}
+	hevc->width16 = nSrcWidth;
+	hevc->height16 = nSrcHeight;
+	hevc->i444_16 = i444;
+
+	const RECTANGLE_16 full = { 0, 0, (UINT16)nSrcWidth, (UINT16)nSrcHeight };
+	RECTANGLE_16* rect = malloc(sizeof(RECTANGLE_16));
+	if (!rect)
+		return -1;
+	*rect = regionRect ? *regionRect : full;
+	if (!allocate_h264_metablock(h264->QP, rect, meta, 1))
+	{
+		free_h264_metablock(meta);
+		return -1;
+	}
+
+	const BYTE* planes[3] = { hevc->planes16[0], hevc->planes16[1], hevc->planes16[2] };
+	BYTE* coded = nullptr;
+	UINT32 codedSize = 0;
+	if (h264->subsystem->Compress(h264, planes, stride, &coded, &codedSize) < 0)
+	{
+		free_h264_metablock(meta);
+		return -1;
+	}
+	h264->firstLumaFrameDone = TRUE;
+	*ppDstData = coded;
+	*pDstSize = codedSize;
+	return 1;
 }
 
 INT32 freerdp_hevc_compress(FREERDP_HEVC_CONTEXT* hevc, const BYTE* pSrcData, DWORD SrcFormat,
@@ -99,6 +234,10 @@ INT32 freerdp_hevc_compress(FREERDP_HEVC_CONTEXT* hevc, const BYTE* pSrcData, DW
 
 	if (!h264->subsystem->Compress)
 		return -1;
+
+	if (h264->hevcBitDepth > 8)
+		return hevc_compress16(hevc, pSrcData, SrcFormat, nSrcStep, nSrcWidth, nSrcHeight,
+		                       regionRect, ppDstData, pDstSize, meta);
 
 	/* 4:2:0: the encoder takes half resolution chroma planes, the AVC420 conversion makes them */
 	if (!h264->hevc444)
@@ -177,6 +316,8 @@ void freerdp_hevc_context_free(FREERDP_HEVC_CONTEXT* hevc)
 		return;
 
 	h264_context_free(hevc->context);
+	for (size_t x = 0; x < 3; x++)
+		free(hevc->planes16[x]);
 	free(hevc);
 }
 

@@ -1381,6 +1381,10 @@ static const char* bool_to_string(BOOL val)
 static BOOL libavcodec_init(H264_CONTEXT* h264)
 {
 	WINPR_ASSERT(h264);
+
+	/* the encoder takes 8 bit planes only */
+	if (h264->Compressor && (h264->hevcBitDepth > 8))
+		return FALSE;
 	H264_CONTEXT_LIBAVCODEC* sys =
 	    (H264_CONTEXT_LIBAVCODEC*)calloc(1, sizeof(H264_CONTEXT_LIBAVCODEC));
 

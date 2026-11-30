@@ -1362,10 +1362,10 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 		{
 			if (h264->hevcBitDepth == value)
 				return TRUE;
-			if (!h264->hevc || h264->Compressor || ((value != 8) && (value != 10)))
+			if (!h264->hevc || ((value != 8) && (value != 10)))
 			{
 				WLog_Print(h264->log, WLOG_WARN,
-				           "HEVC bit depth %" PRIu32 ": 8 or 10, for an HEVC decoder only", value);
+				           "HEVC bit depth %" PRIu32 ": 8 or 10, for HEVC only", value);
 				return FALSE;
 			}
 			if (h264->subsystem)
@@ -1373,8 +1373,9 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 			h264->hevcBitDepth = value;
 			if (h264_context_init(h264))
 				return TRUE;
-			WLog_Print(h264->log, WLOG_WARN, "no H264 subsystem decodes %" PRIu32 "-bit HEVC %s",
-			           value, h264->hevc444 ? "4:4:4" : "4:2:0");
+			WLog_Print(h264->log, WLOG_WARN, "no H264 subsystem %s %" PRIu32 "-bit HEVC %s",
+			           h264->Compressor ? "encodes" : "decodes", value,
+			           h264->hevc444 ? "4:4:4" : "4:2:0");
 			return FALSE;
 		}
 		default:
