@@ -28,6 +28,7 @@
 #include <freerdp/utils/helpers.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 
 #include "h264.h"
@@ -705,6 +706,9 @@ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
 	if (sys->hwctx)
 	{
 		AVFrame* target = sys->videoFrame;
+		const AVPixFmtDescriptor* sw = av_pix_fmt_desc_get(sys->codecDecoderContext->sw_pix_fmt);
+		if (sw && (sw->comp[0].depth > 8))
+			sys->videoFrame->format = h264->hevc444 ? AV_PIX_FMT_YUV444P10 : AV_PIX_FMT_YUV420P10;
 		if (sys->hwFrameSupportsNativeFormat < 0)
 		{
 			const int res = hw_supports_target_format(sys->codecDecoderContext->hw_frames_ctx,
@@ -780,7 +784,9 @@ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
 		WINPR_ASSERT(sys->videoFrame);
 
 		/* HEVC 4:4:4 from RDP servers is YCbCr, but its VUI may say RGB (matrix 0): libavcodec
-		 * then reports GBRP. The planes are in coding order (Y, Cb, Cr) either way. */
+		 * then reports GBRP. The planes are in coding order (Y, Cb, Cr) either way.
+		 * 10-bit (HEVC Main 10, RExt 4:4:4 10) comes as 16-bit words. */
+		h264->bitDepth = 8;
 		switch (sys->videoFrame->format)
 		{
 			case AV_PIX_FMT_YUV444P:
@@ -792,10 +798,19 @@ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
 			case AV_PIX_FMT_YUVJ420P:
 				h264->yuv444 = FALSE;
 				break;
+			case AV_PIX_FMT_YUV420P10:
+				h264->yuv444 = FALSE;
+				h264->bitDepth = 10;
+				break;
+			case AV_PIX_FMT_YUV444P10:
+			case AV_PIX_FMT_GBRP10:
+				h264->yuv444 = TRUE;
+				h264->bitDepth = 10;
+				break;
 			default:
-				/* The bitstream selects the format. Only 8 bit planar 4:2:0 and 4:4:4 can be
-				 * converted, anything else (e.g. monochrome, which has no chroma planes) must
-				 * not be passed on. */
+				/* The bitstream selects the format. Only planar 4:2:0 and 4:4:4 of 8 and 10 bits
+				 * can be converted, anything else (e.g. monochrome, which has no chroma planes)
+				 * must not be passed on. */
 				WLog_Print(h264->log, WLOG_ERROR, "Unsupported decoder pixel format %d",
 				           sys->videoFrame->format);
 				goto fail;

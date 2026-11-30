@@ -210,6 +210,42 @@ static BOOL yuv444_planes_decode(H264_CONTEXT* h264, DWORD DstFormat, BYTE* pDst
 	return TRUE;
 }
 
+/* A picture with more than 8 bits per sample (HEVC Main 10, RExt 4:4:4 10): the samples go
+ * straight to RGB, rounded once, no 8-bit YUV in between. */
+WINPR_ATTR_NODISCARD
+static BOOL yuv16_planes_decode(H264_CONTEXT* h264, DWORD DstFormat, BYTE* pDstData,
+                                UINT32 nDstStep, const RECTANGLE_16* regionRects,
+                                UINT32 numRegionRects)
+{
+	WINPR_ASSERT(h264);
+
+	primitives_t* prims = primitives_get();
+	if (!prims)
+		return FALSE;
+	fn_YUV16ToRGB_8u_t convert = h264->yuv444 ? prims->I444P16ToRGB_8u : prims->I420P16ToRGB_8u;
+	if (!convert)
+		return FALSE;
+
+	const BYTE* pSrc[3] = { h264->pYUVData[0], h264->pYUVData[1], h264->pYUVData[2] };
+	for (UINT32 x = 0; x < numRegionRects; x++)
+	{
+		const RECTANGLE_16* rect = &regionRects[x];
+		if ((rect->right > h264->YUVWidth) || (rect->bottom > h264->YUVHeight))
+		{
+			WLog_Print(h264->log, WLOG_ERROR,
+			           "region %" PRIu16 ",%" PRIu16 "-%" PRIu16 ",%" PRIu16
+			           " is outside the %" PRIu32 "x%" PRIu32 " picture",
+			           rect->left, rect->top, rect->right, rect->bottom, h264->YUVWidth,
+			           h264->YUVHeight);
+			return FALSE;
+		}
+		if (convert(pSrc, h264->iStride, h264->bitDepth, pDstData, nDstStep, DstFormat, rect) !=
+		    PRIMITIVES_SUCCESS)
+			return FALSE;
+	}
+	return TRUE;
+}
+
 /* The first slice decides, what comes before it (SPS, PPS, SEI) is short, so this costs little.
  * A recovery point SEI makes a random access point as well, but no key frame.
  * H.265 has a 2 byte NAL header with the type in bits 1-6: IRAP pictures (16-23) are the key
@@ -303,7 +339,11 @@ static void h264_last_decode_picture(H264_CONTEXT* h264)
 	const char* codec = "H.264";
 	if (h264->hevc)
 		codec = h264->hevc444 ? "HEVC 4:4:4" : "HEVC";
-	WLog_Print(h264->log, WLOG_INFO, "%s decoder: %s (%s)", codec,
+	/* "HEVC 4:4:4 10-bit decoder: libavcodec (software)" */
+	char depth[16] = WINPR_C_ARRAY_INIT;
+	if (h264->bitDepth > 8)
+		(void)_snprintf(depth, sizeof(depth), " %" PRIu32 "-bit", h264->bitDepth);
+	WLog_Print(h264->log, WLOG_INFO, "%s%s decoder: %s (%s)", codec, depth,
 	           h264->lastDecode.backend ? h264->lastDecode.backend : "unknown", hardware);
 }
 
@@ -336,6 +376,14 @@ INT32 h26X_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize, 
 
 	if (status < 0)
 		return status;
+
+	if (h264->bitDepth > 8)
+	{
+		if (!yuv16_planes_decode(h264, DstFormat, pDstData, nDstStep, regionRects, numRegionRects))
+			return -1002;
+		h264_last_decode_picture(h264);
+		return 1;
+	}
 
 	if (h264->yuv444)
 	{
@@ -1082,6 +1130,7 @@ static BOOL h264_context_init(H264_CONTEXT* h264)
 
 	h264->subsystem = nullptr;
 	h264->yuv444 = FALSE;
+	h264->bitDepth = 8;
 	h264->decoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
 	h264->decoderNamed = FALSE;
 	if (!InitOnceExecuteOnce(&subsystems_once, h264_register_subsystems, nullptr, nullptr))

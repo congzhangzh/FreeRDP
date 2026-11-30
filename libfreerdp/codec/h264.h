@@ -93,6 +93,8 @@ extern "C"
 		BOOL hevc444; /**< the HEVC stream is 4:4:4, needs a subsystem with SupportsHEVC444 */
 		BOOL yuv444;  /**< set by the subsystem: pYUVData holds a full resolution 4:4:4 picture
 		               *   (Y, Cb, Cr) instead of 4:2:0 */
+		UINT32 bitDepth; /**< set by the subsystem: bits per sample in pYUVData; above 8 every
+		                  *   sample is a native-endian 16-bit word (FFmpeg's yuv4xxp10) */
 		FREERDP_DECODE_HARDWARE decoderHardware; /* set by the subsystem that says */
 		FREERDP_DECODE_RESULT lastDecode;
 		BOOL decoderNamed; /**< the log has named the decoder since it was selected */
