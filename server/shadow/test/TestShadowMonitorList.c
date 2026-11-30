@@ -1,7 +1,8 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * The monitors a client's Reset Graphics lists: from the virtual monitors made for its
- * monitors (Mutter, shadow_layout_output_monitors) to the PDU (shadow_layout_gfx_monitors)
+ * monitors (Mutter, shadow_layout_output_monitors) to the PDU (shadow_layout_gfx_monitors), and
+ * which virtual monitor each of a new layout's monitors keeps (shadow_layout_match_slots)
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -67,6 +68,140 @@ static void expect_list(const char* what, const SHADOW_LAYOUT_OUTPUT* outputs, U
 	(void)printf("\n");
 	if (!same)
 		failures++;
+}
+
+static SHADOW_LAYOUT_SLOT slot(INT32 x, INT32 y, UINT32 width, UINT32 height)
+{
+	const SHADOW_LAYOUT_SLOT s = { .x = x, .y = y, .width = width, .height = height, .used = TRUE };
+	return s;
+}
+
+/* which output each of the client's new monitors takes; UINT32_MAX in want: the match fails */
+static void expect_match(const char* what, const SHADOW_LAYOUT_SLOT* slots, UINT32 nslots,
+                         UINT32 oldPrimary, const SHADOW_LAYOUT_SLOT* monitors, UINT32 count,
+                         UINT32 primary, const UINT32* want)
+{
+	UINT32 got[16] = WINPR_C_ARRAY_INIT;
+	const BOOL ok =
+	    shadow_layout_match_slots(slots, nslots, oldPrimary, monitors, count, primary, got);
+	const BOOL wantFail = (want[0] == UINT32_MAX);
+	BOOL same = wantFail ? !ok : ok;
+	for (UINT32 i = 0; same && ok && (i < count); i++)
+		same = (got[i] == want[i]);
+	(void)printf("%s  %-52s ->", same ? "PASS" : "FAIL", what);
+	if (!ok)
+		(void)printf(" no match");
+	for (UINT32 i = 0; ok && (i < count); i++)
+		(void)printf(" %" PRIu32 "->output %" PRIu32, i, got[i]);
+	(void)printf("\n");
+	if (!same)
+		failures++;
+}
+
+/* a client's new layout: the outputs that stay keep theirs */
+static void test_match(void)
+{
+	SHADOW_LAYOUT_SLOT free16[16] = WINPR_C_ARRAY_INIT;
+
+	/* the same two again (a layout PDU that changed nothing) */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(0, 0, 2560, 1600), slot(2560, 0, 2560, 1440) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 2560, 1600), slot(2560, 0, 2560, 1440) };
+		const UINT32 want[] = { 0, 1 };
+		expect_match("the same two again", slots, 16, 0, m, 2, 0, want);
+	}
+	/* three: L 1920x1080, P 1920x1080 in the middle, R 1280x1024; output 0 the primary, 1 left,
+	 * 2 right. R unplugged: P and L keep theirs (output 2 stopped) */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(1920, 0, 1920, 1080), slot(0, 0, 1920, 1080),
+			                             slot(3840, 0, 1280, 1024) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(1920, 0, 1920, 1080), slot(0, 0, 1920, 1080) };
+		const UINT32 want[] = { 0, 1 };
+		expect_match("three, the right one unplugged", slots, 16, 0, m, 2, 0, want);
+	}
+	/* the left one unplugged: the desktop's origin moves (P at 0 now), R keeps output 2 */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(1920, 0, 1920, 1080), slot(0, 0, 1920, 1080),
+			                             slot(3840, 0, 1280, 1024) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 1920, 1080), slot(1920, 0, 1280, 1024) };
+		const UINT32 want[] = { 0, 2 };
+		expect_match("three, the left one unplugged", slots, 16, 0, m, 2, 0, want);
+	}
+	/* the primary unplugged (output 0): the other keeps output 1, now the primary */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(0, 0, 2560, 1600), slot(2560, 0, 2560, 1440) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 2560, 1440) };
+		const UINT32 want[] = { 1 };
+		expect_match("two, the primary unplugged", slots, 16, 0, m, 1, 0, want);
+	}
+	/* plugged in again: a new virtual monitor in the first free output */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(0, 0, 2560, 1600) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 2560, 1600), slot(2560, 0, 2560, 1440) };
+		const UINT32 want[] = { 0, 1 };
+		expect_match("one, a second plugged in", slots, 16, 0, m, 2, 0, want);
+	}
+	/* a hole: output 0 was stopped, output 1 holds the one left; a new one takes output 0 */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(0, 0, 2560, 1600), slot(0, 0, 2560, 1440) };
+		slots[0].used = FALSE;
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 2560, 1440), slot(2560, 0, 1920, 1080) };
+		const UINT32 want[] = { 1, 0 };
+		expect_match("output 0 stopped before, a new one takes it", slots, 16, 1, m, 2, 0, want);
+	}
+	/* another primary, the same monitors: each keeps its output (only the flag moves) */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(0, 0, 2560, 1600), slot(2560, 0, 2560, 1440) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 2560, 1600), slot(2560, 0, 2560, 1440) };
+		const UINT32 want[] = { 0, 1 };
+		expect_match("the primary moved to the right one", slots, 16, 0, m, 2, 1, want);
+	}
+	/* two of one size, the primary moves to the right one: each keeps its output (from the
+	 * primary, the right one would take the left one's) */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(0, 0, 1920, 1080), slot(1920, 0, 1920, 1080) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 1920, 1080), slot(1920, 0, 1920, 1080) };
+		const UINT32 want[] = { 0, 1 };
+		expect_match("two of one size, the primary moved", slots, 16, 0, m, 2, 1, want);
+	}
+	/* the primary listed second by the client */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(2560, 0, 2560, 1440), slot(0, 0, 2560, 1600) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 2560, 1600), slot(2560, 0, 2560, 1440) };
+		const UINT32 want[] = { 1, 0 };
+		expect_match("the primary listed second", slots, 16, 0, m, 2, 1, want);
+	}
+	/* one monitor changed its mode: it keeps its output (resized), the other is untouched */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(0, 0, 2560, 1600), slot(2560, 0, 2560, 1440) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 2560, 1600), slot(2560, 0, 1920, 1080) };
+		const UINT32 want[] = { 0, 1 };
+		expect_match("the right one changed its mode", slots, 16, 0, m, 2, 0, want);
+	}
+	/* three of one size, the middle one unplugged: told by place only, the one now at 1920 keeps
+	 * the output at 1920 (the layout PDU names no monitor) */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(0, 0, 1920, 1080), slot(1920, 0, 1920, 1080),
+			                             slot(3840, 0, 1920, 1080) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 1920, 1080), slot(1920, 0, 1920, 1080) };
+		const UINT32 want[] = { 0, 1 };
+		expect_match("three of one size, the middle one unplugged", slots, 16, 0, m, 2, 0, want);
+	}
+	/* from the first one to three (a connection's first layout) */
+	{
+		SHADOW_LAYOUT_SLOT slots[16] = { slot(0, 0, 1024, 768) };
+		const SHADOW_LAYOUT_SLOT m[] = { slot(1920, 0, 1920, 1080), slot(0, 0, 1920, 1080),
+			                             slot(3840, 0, 1280, 1024) };
+		const UINT32 want[] = { 0, 1, 2 };
+		expect_match("the first one to three", slots, 16, 16, m, 3, 0, want);
+	}
+	/* more monitors than outputs */
+	{
+		const SHADOW_LAYOUT_SLOT m[] = { slot(0, 0, 800, 600), slot(800, 0, 800, 600),
+			                             slot(1600, 0, 800, 600) };
+		const UINT32 want[] = { UINT32_MAX };
+		expect_match("three monitors, two outputs", free16, 2, 2, m, 3, 0, want);
+	}
 }
 
 int TestShadowMonitorList(int argc, char* argv[])
@@ -157,6 +292,8 @@ int TestShadowMonitorList(int argc, char* argv[])
 		if (!one || !selected)
 			failures++;
 	}
+
+	test_match();
 
 	(void)printf("TestShadowMonitorList: %s\n", (failures == 0) ? "all passed" : "FAILED");
 	return (failures == 0) ? 0 : -1;

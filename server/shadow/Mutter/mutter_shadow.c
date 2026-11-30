@@ -1129,9 +1129,9 @@ static void mutter_set_monitor_size(mutterShadowSubsystem* mutter)
 	rdpShadowSubsystem* subsystem = &mutter->common;
 
 	/* Virtual monitors made for a client's monitors are this server's monitors: each output
-	 * with a picture, output 0 the primary. The Reset Graphics PDU lists them (allMonitors), so
-	 * a /multimon client sees its own layout again and shows each monitor on its own screen;
-	 * with the whole desktop as one monitor it showed all of it on one screen.
+	 * with a picture, the client's primary flagged. The Reset Graphics PDU lists them
+	 * (allMonitors), so a /multimon client sees its own layout again and shows each monitor on
+	 * its own screen; with the whole desktop as one monitor it showed all of it on one screen.
 	 * /monitors:<index> keeps one monitor, the whole desktop, as before. */
 	const rdpShadowServer* server = subsystem->server;
 	const BOOL one = server && (server->monitorsChoice == SHADOW_MONITORS_CHOICE_ONE);
@@ -1911,9 +1911,11 @@ static BOOL mutter_output_start(mutterShadowSubsystem* mutter, mutterOutput* out
 	return TRUE;
 }
 
-/* Subsystem thread: a virtual monitor per client monitor. The client's primary is output 0,
- * which keeps the virtual monitor that holds the session's windows; the others get new ones.
- * The rects move into the desktop (no negative positions), each output copies to its rect. */
+/* Subsystem thread: a virtual monitor per client monitor. A new layout keeps the output of each
+ * monitor that stays (by size and place), resizes one that changed, stops the ones that went
+ * away and starts one for each new monitor; any output may hold the client's primary (in a
+ * remote desktop session a stopped stream ends only itself, not the session). The rects move
+ * into the desktop (no negative positions), each output copies to its rect. */
 static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYOUT* layout)
 {
 	WINPR_ASSERT(mutter);
@@ -1932,7 +1934,6 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 		          i, m->width, m->height, m->x, m->y, m->is_primary ? ", primary" : "");
 	}
 
-	UINT32 order[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
 	UINT32 primary = 0;
 	for (UINT32 i = 0; i < count; i++)
 	{
@@ -1941,13 +1942,6 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 			primary = i;
 			break;
 		}
-	}
-	UINT32 n = 0;
-	order[n++] = primary;
-	for (UINT32 i = 0; i < count; i++)
-	{
-		if (i != primary)
-			order[n++] = i;
 	}
 
 	INT32 minX = INT32_MAX;
@@ -1958,24 +1952,68 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 		minY = MIN(minY, layout->monitors[i].y);
 	}
 
+	/* each monitor that stays keeps its output, its virtual monitor (its windows) and its
+	 * stream; one that went away is the one stopped (shadow_layout_match_slots) */
+	SHADOW_LAYOUT_SLOT slots[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+	SHADOW_LAYOUT_SLOT wanted[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+	UINT32 oldPrimary = MUTTER_SHADOW_MAX_MONITORS;
+	for (UINT32 k = 0; k < MUTTER_SHADOW_MAX_MONITORS; k++)
+	{
+		const mutterOutput* output = &mutter->outputs[k];
+		const BOOL used = (k < mutter->outputCount) && output->used;
+		slots[k] = (SHADOW_LAYOUT_SLOT){ .x = output->x,
+			                             .y = output->y,
+			                             .width = output->wantWidth,
+			                             .height = output->wantHeight,
+			                             .used = used };
+		if (used && output->primary && (oldPrimary == MUTTER_SHADOW_MAX_MONITORS))
+			oldPrimary = k;
+	}
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const rdpMonitor* m = &layout->monitors[i];
+		wanted[i] =
+		    (SHADOW_LAYOUT_SLOT){ .x = m->x - minX,
+			                      .y = m->y - minY,
+			                      .width = mutter_virtual_side((UINT32)MAX(m->width, 0), 320),
+			                      .height = mutter_virtual_side((UINT32)MAX(m->height, 0), 200),
+			                      .used = TRUE };
+	}
+	UINT32 slotOf[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+	if (!shadow_layout_match_slots(slots, MUTTER_SHADOW_MAX_MONITORS, oldPrimary, wanted, count,
+	                               primary, slotOf))
+	{
+		WLog_WARN(TAG, "the client's layout: no output for each of its %" PRIu32 " monitor(s)",
+		          count);
+		return;
+	}
+	BOOL kept[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+	for (UINT32 i = 0; i < count; i++)
+		kept[slotOf[i]] = TRUE;
+
 	/* the client threads map the pointer with the outputs' places */
 	EnterCriticalSection(&mutter->eiLock);
-	for (UINT32 k = 0; k < count; k++)
+	for (UINT32 i = 0; i < count; i++)
 	{
-		const rdpMonitor* m = &layout->monitors[order[k]];
-		mutterOutput* output = &mutter->outputs[k];
-		output->x = m->x - minX;
-		output->y = m->y - minY;
-		output->primary = (k == 0);
+		mutterOutput* output = &mutter->outputs[slotOf[i]];
+		output->x = wanted[i].x;
+		output->y = wanted[i].y;
+		output->primary = (i == primary);
 	}
 	LeaveCriticalSection(&mutter->eiLock);
 
-	for (UINT32 k = 0; k < count; k++)
+	/* the monitors that went away first: Mutter moves their windows to the others */
+	for (UINT32 k = 0; k < MUTTER_SHADOW_MAX_MONITORS; k++)
 	{
-		const rdpMonitor* m = &layout->monitors[order[k]];
-		mutterOutput* output = &mutter->outputs[k];
-		const UINT32 width = mutter_virtual_side((UINT32)MAX(m->width, 0), 320);
-		const UINT32 height = mutter_virtual_side((UINT32)MAX(m->height, 0), 200);
+		if (slots[k].used && !kept[k])
+			mutter_output_stop(mutter, &mutter->outputs[k]);
+	}
+	UINT32 last = 0;
+	for (UINT32 i = 0; i < count; i++)
+	{
+		mutterOutput* output = &mutter->outputs[slotOf[i]];
+		const UINT32 width = wanted[i].width;
+		const UINT32 height = wanted[i].height;
 		if (!output->used)
 		{
 			if (!mutter_output_start(mutter, output, width, height))
@@ -1984,18 +2022,17 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 		}
 		else if ((width != output->wantWidth) || (height != output->wantHeight))
 			mutter_output_resize(output, width, height);
-		if (k == 0)
+		else
+			WLog_INFO(TAG, "output %" PRIu32 ": kept for the client's monitor %" PRIu32,
+			          output->index, i);
+		if (i == primary)
 		{
 			mutter->virtualWidth = width;
 			mutter->virtualHeight = height;
 		}
+		last = MAX(last, slotOf[i] + 1);
 	}
-	for (UINT32 k = count; k < mutter->outputCount; k++)
-	{
-		if (mutter->outputs[k].used)
-			mutter_output_stop(mutter, &mutter->outputs[k]);
-	}
-	mutter->outputCount = count;
+	mutter->outputCount = last;
 
 	/* the outputs may have moved: the desktop, the clients' size and a whole picture; the
 	 * monitors may have changed in a desktop of the same size, and the clients get them too (the
@@ -2008,13 +2045,14 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 			WLog_ERR(TAG, "cannot resize the screen to %" PRIu32 "x%" PRIu32, mutter->width,
 			         mutter->height);
 	}
-	for (UINT32 k = 0; k < count; k++)
+	for (UINT32 k = 0; k < mutter->outputCount; k++)
 		mutter->outputs[k].fullPaint = TRUE;
 
 	if (count > 1)
 		mutter->layoutPending = TRUE;
 	mutter->layoutAt = GetTickCount64();
-	WLog_INFO(TAG, "the client's layout: %" PRIu32 " monitor(s), its primary is output 0", count);
+	WLog_INFO(TAG, "the client's layout: %" PRIu32 " monitor(s), its primary is output %" PRIu32,
+	          count, slotOf[primary]);
 }
 
 /* the number in Meta-<n>, or a large one */
