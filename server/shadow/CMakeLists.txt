@@ -108,10 +108,32 @@ if(WITH_SHADOW_USB)
   list(APPEND SRCS ${SHADOW_USB_SRCS})
 endif()
 
+# a client's shared drives in the session (MS-RDPEFS): server/shadow/drive, at ~/RemoteDrives/<name>
+# with a FUSE 3 mount of the session's user. Off by default here; at run time FREERDP_SHADOW_DRIVE=off
+# turns it off again
+option(WITH_SHADOW_DRIVE "Show a client's shared drives in the session (Linux: FUSE 3)" OFF)
+if(WITH_SHADOW_DRIVE)
+  if(NOT CHANNEL_RDPDR_SERVER)
+    message(FATAL_ERROR "WITH_SHADOW_DRIVE needs CHANNEL_RDPDR_SERVER")
+  endif()
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "WITH_SHADOW_DRIVE is for Linux only (FUSE 3)")
+  endif()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(FUSE3 REQUIRED IMPORTED_TARGET fuse3)
+  add_subdirectory(drive)
+  list(APPEND SRCS ${SHADOW_DRIVE_SRCS})
+endif()
+
 addtargetwithresourcefile(${MODULE_NAME} "FALSE" "${FREERDP_VERSION}" SRCS)
 
 if(WITH_SHADOW_USB)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_USB)
+endif()
+
+if(WITH_SHADOW_DRIVE)
+  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_DRIVE)
+  target_link_libraries(${MODULE_NAME} PRIVATE PkgConfig::FUSE3)
 endif()
 
 if(WITH_SHADOW_CAMERA)
