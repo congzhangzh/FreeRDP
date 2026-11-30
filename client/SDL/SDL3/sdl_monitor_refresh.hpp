@@ -83,6 +83,26 @@ namespace sdl_monitor_refresh
 		return { originX - m.x, originY - m.y };
 	}
 
+	/** The session's displays after display @a id was added or removed while connected
+	 * (/multimon): with every display taken (@a followAll: no /monitors: list) a new one joins,
+	 * at the end; a picked list stays as picked. A removed one leaves, unless it is the last:
+	 * the layout there is stays then (an empty one cannot be sent).
+	 * @return the new list, the same one when nothing changes */
+	inline std::vector<SDL_DisplayID> sessionDisplays(const std::vector<SDL_DisplayID>& current,
+	                                                  bool added, SDL_DisplayID id, bool followAll)
+	{
+		std::vector<SDL_DisplayID> ids = current;
+		const auto found = std::find(ids.begin(), ids.end(), id);
+		if (added)
+		{
+			if (followAll && (id != 0) && (found == ids.end()))
+				ids.push_back(id);
+		}
+		else if ((found != ids.end()) && (ids.size() > 1))
+			ids.erase(found);
+		return ids;
+	}
+
 	/** @return the monitor of the layout showing display id, nullptr if none does */
 	inline const rdpMonitor* find(const std::vector<rdpMonitor>& layout, SDL_DisplayID id)
 	{

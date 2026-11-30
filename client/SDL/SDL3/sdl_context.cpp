@@ -1499,10 +1499,14 @@ bool SdlContext::addDisplayWindow(SDL_DisplayID id)
 
 bool SdlContext::removeDisplayWindow(SDL_DisplayID id)
 {
-	for (auto& w : _windows)
+	/* the display the window was made for: SDL may already have moved it to another one. Erased
+	 * by iterator: erasing the element a range-for stands on invalidates it */
+	for (auto it = _windows.begin(); it != _windows.end();)
 	{
-		if (w.second.displayIndex() == id)
-			_windows.erase(w.first);
+		if ((it->second.displayId() == id) || (it->second.displayIndex() == id))
+			it = _windows.erase(it);
+		else
+			++it;
 	}
 	return true;
 }
@@ -2040,7 +2044,75 @@ bool SdlContext::refreshDisplay(SDL_DisplayID id)
 		return true;
 	}
 	_displays.insert_or_assign(id, monitor);
+	if (!applyDisplays())
+		return false;
+	WLog_Print(getWLog(), WLOG_DEBUG,
+	           "display %" PRIu32 " now %" PRId32 "x%" PRId32 " scale %" PRIu32 " device %" PRIu32,
+	           id, monitor.width, monitor.height, monitor.attributes.desktopScaleFactor,
+	           monitor.attributes.deviceScaleFactor);
+	return true;
+}
 
+bool SdlContext::changeDisplaySet(SDL_DisplayID id, bool added)
+{
+	/* the display itself comes or goes whether or not the session shows it */
+	if (added)
+	{
+		const auto monitor = SdlWindow::measureDisplay(id);
+		if ((monitor.width <= 0) || (monitor.height <= 0))
+		{
+			WLog_Print(getWLog(), WLOG_WARN,
+			           "display %" PRIu32 " plugged in: no usable size, not taken", id);
+			return true;
+		}
+		_displays.insert_or_assign(id, monitor);
+	}
+	else
+		_displays.erase(id);
+
+	const auto ids =
+	    sdl_monitor_refresh::sessionDisplays(_monitorIds, added, id, _followAllDisplays);
+	if (ids == _monitorIds)
+	{
+		WLog_Print(getWLog(), WLOG_DEBUG, "display %" PRIu32 " %s: the session's displays stay", id,
+		           added ? "plugged in" : "removed");
+		return true;
+	}
+	_monitorIds = ids;
+
+	/* another display may be the primary now, and each one's flag follows */
+	for (auto display : _monitorIds)
+	{
+		const auto monitor = SdlWindow::measureDisplay(display);
+		if ((monitor.width > 0) && (monitor.height > 0))
+			_displays.insert_or_assign(display, monitor);
+	}
+	WLog_Print(getWLog(), WLOG_INFO,
+	           "display %" PRIu32 " %s: the session has %" PRIuz " display(s), a new layout", id,
+	           added ? "plugged in" : "removed", _monitorIds.size());
+	/* a new display's window first, so it gets its part of the layout too */
+	if (added && !addDisplayWindow(id))
+		return false;
+	return applyDisplays();
+}
+
+bool SdlContext::inSession(SDL_DisplayID id) const
+{
+	return std::find(_monitorIds.begin(), _monitorIds.end(), id) != _monitorIds.end();
+}
+
+void SdlContext::setFollowAllDisplays(bool follow)
+{
+	_followAllDisplays = follow;
+}
+
+bool SdlContext::followAllDisplays() const
+{
+	return _followAllDisplays;
+}
+
+bool SdlContext::applyDisplays()
+{
 	/* a new pixel size moves the displays beside it, and a display may have moved itself */
 	_displayBounds.clear();
 	for (const auto& entry : _displays)
@@ -2073,10 +2145,6 @@ bool SdlContext::refreshDisplay(SDL_DisplayID id)
 		window.setOffsetY(y);
 		window.setMonitor(*m);
 	}
-	WLog_Print(getWLog(), WLOG_DEBUG,
-	           "display %" PRIu32 " now %" PRId32 "x%" PRId32 " scale %" PRIu32 " device %" PRIu32,
-	           id, monitor.width, monitor.height, monitor.attributes.desktopScaleFactor,
-	           monitor.attributes.deviceScaleFactor);
 	return true;
 }
 

@@ -162,9 +162,64 @@ static bool checkBack()
 	return true;
 }
 
+/* /multimon while connected: displays plugged in and removed
+ * (sdl_monitor_refresh::sessionDisplays). Every display taken: a new one joins, a removed one
+ * leaves, never the last. */
+static bool checkHotplugAll()
+{
+	constexpr SDL_DisplayID C = 3;
+	constexpr SDL_DisplayID D = 7;
+	using V = std::vector<SDL_DisplayID>;
+	CHECK((sdl_monitor_refresh::sessionDisplays({ A, B, C }, false, B, true) == V{ A, C }));
+	CHECK((sdl_monitor_refresh::sessionDisplays({ A, C }, true, D, true) == V{ A, C, D }));
+	CHECK((sdl_monitor_refresh::sessionDisplays({ A, C }, true, C, true) == V{ A, C }));
+	CHECK((sdl_monitor_refresh::sessionDisplays({ A, C }, false, 42, true) == V{ A, C }));
+	CHECK((sdl_monitor_refresh::sessionDisplays({ A, C }, true, 0, true) == V{ A, C }));
+	CHECK((sdl_monitor_refresh::sessionDisplays({ A }, false, A, true) == V{ A }));
+	return true;
+}
+
+/* a /monitors: list: a display plugged in does not join; a picked one removed leaves */
+static bool checkHotplugPicked()
+{
+	using V = std::vector<SDL_DisplayID>;
+	CHECK((sdl_monitor_refresh::sessionDisplays({ A }, true, B, false) == V{ A }));
+	CHECK((sdl_monitor_refresh::sessionDisplays({ A, B }, false, B, false) == V{ A }));
+	CHECK((sdl_monitor_refresh::sessionDisplays({ A }, false, A, false) == V{ A }));
+	return true;
+}
+
+/* three displays of mixed sizes, the middle one removed (kit run 46390047381's layout): the right
+ * one moves next to the first, the layout has two */
+static bool checkHotplugLayout()
+{
+	constexpr SDL_DisplayID C = 3;
+	sdl_monitor_refresh::Bounds bounds{ { A, { 0, 0, 2560, 1600 } },
+		                                { B, { 2560, 0, 2560, 1440 } },
+		                                { C, { 5120, 0, 1280, 1024 } } };
+	sdl_monitor_refresh::Displays displays{
+		{ A, measure(A, bounds.at(A), 1.0f, 1.0f, Mode::Pixels) },
+		{ B, measure(B, bounds.at(B), 1.0f, 1.0f, Mode::Pixels) },
+		{ C, measure(C, bounds.at(C), 1.0f, 1.0f, Mode::Pixels) }
+	};
+	sdl_monitor_refresh::place(displays, bounds, A, { A, B, C });
+	CHECK(displays.at(C).x == 5120);
+
+	const auto ids = sdl_monitor_refresh::sessionDisplays({ A, B, C }, false, B, true);
+	displays.erase(B);
+	bounds.erase(B);
+	bounds.insert_or_assign(C, SDL_Rect{ 2560, 0, 1280, 1024 }); /* the desktop closes the gap */
+	sdl_monitor_refresh::place(displays, bounds, A, ids);
+	CHECK(displays.size() == 2);
+	CHECK((displays.at(A).x == 0) && (displays.at(A).width == 2560));
+	CHECK((displays.at(C).x == 2560) && (displays.at(C).y == 0) && (displays.at(C).width == 1280));
+	return true;
+}
+
 int main()
 {
-	for (auto* check : { checkRightToWindows150, checkLeftTo2x, checkBack })
+	for (auto* check : { checkRightToWindows150, checkLeftTo2x, checkBack, checkHotplugAll,
+	                     checkHotplugPicked, checkHotplugLayout })
 	{
 		if (!check())
 			return -1;
