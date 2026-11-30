@@ -1720,7 +1720,7 @@ static void libusb_udev_cancel_all_transfer_request(IUDEVICE* idev)
 WINPR_ATTR_NODISCARD
 static int libusb_udev_cancel_transfer_request(IUDEVICE* idev, UINT32 RequestId)
 {
-	int rc = -1;
+	int rc = 0;
 	UDEVICE* pdev = (UDEVICE*)idev;
 	struct libusb_transfer* transfer = nullptr;
 	uint32_t cancelID1 = 0x40000000 | RequestId;
@@ -1739,6 +1739,17 @@ static int libusb_udev_cancel_transfer_request(IUDEVICE* idev, UINT32 RequestId)
 		URBDRC_PLUGIN* urbdrc = pdev->urbdrc;
 
 		rc = func_cancel_xact_request(urbdrc, transfer);
+	}
+	else
+	{
+		/* [MS-RDPEUSB] 2.2.6.1 CANCEL_REQUEST has no reply. Only queued (asynchronous)
+		 * transfers can be cancelled here: a control transfer is synchronous, and any request
+		 * may already be completed when the cancel arrives (the server cancels when its side
+		 * gives up waiting, which can cross our completion). Nothing is left to cancel then,
+		 * so this is not a failure of the request. */
+		WLog_Print(pdev->urbdrc->log, WLOG_DEBUG,
+		           "CANCEL_REQUEST %08" PRIx32 ": not pending (synchronous or already completed)",
+		           RequestId);
 	}
 	ArrayList_Unlock(pdev->request_queue);
 	return rc;
