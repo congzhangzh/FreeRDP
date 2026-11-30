@@ -19,6 +19,13 @@
 set(MODULE_NAME "freerdp-shadow-sesman")
 
 add_executable(${MODULE_NAME} sesman.c sesman_env.c sesman_env.h)
+# --udp: FreeRDP's UDP listener in the session manager, relaying each tunnel to the user's
+# shadow server (WITH_SHADOW_SESMAN_UDP, set in ../CMakeLists.txt: a static build only)
+if(WITH_SHADOW_SESMAN_UDP)
+  target_sources(${MODULE_NAME} PRIVATE sesman_udp.c sesman_udp.h)
+  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_SESMAN_UDP)
+  target_link_libraries(${MODULE_NAME} PRIVATE freerdp winpr)
+endif()
 # the shadow server it starts for each user, where it is installed
 target_compile_definitions(
   ${MODULE_NAME} PRIVATE SESMAN_SHADOW="${CMAKE_INSTALL_FULL_BINDIR}/$<TARGET_FILE_NAME:freerdp-shadow-cli>"

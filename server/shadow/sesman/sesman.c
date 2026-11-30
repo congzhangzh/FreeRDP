@@ -65,6 +65,16 @@
 
 #include "sesman_env.h"
 
+#if defined(WITH_SHADOW_SESMAN_UDP)
+#include "sesman_udp.h"
+#include "../../../libfreerdp/core/udplistener.h"
+/* one control socket per connection that may relay UDP, the most upstream's listener relays */
+#define UDP_RELAYS_MAX 256
+#define UDP_POLL_MAX UDP_RELAYS_MAX
+#else
+#define UDP_POLL_MAX 1
+#endif
+
 #define CR_MAX 1024          /* a Connection Request is far smaller */
 #define CR_TIMEOUT_S 10      /* to send it */
 #define SHADOW_TIMEOUT_S 120 /* for the shadow server to listen (GNOME may be starting) */
@@ -91,6 +101,7 @@ typedef struct
 	const char* headlessSize;
 	char** shadowArgs; /* after "--" */
 	int shadowArgCount;
+	bool udp; /* --udp: RDP's UDP on --bind/--port, relayed to each user's shadow server */
 } Config;
 
 static void logmsg(const char* fmt, ...)
@@ -576,6 +587,8 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw)
 	argv[argc++] = (char*)cfg->shadow;
 	argv[argc++] = ipc;
 	argv[argc++] = "/sec:tls";
+	if (cfg->udp)
+		argv[argc++] = "/multitransport";
 	for (int x = 0; (x < cfg->shadowArgCount) && (argc < (int)(sizeof(argv) / sizeof(argv[0])) - 1);
 	     x++)
 		argv[argc++] = cfg->shadowArgs[x];
@@ -739,7 +752,7 @@ static void keep_alive(int fd)
 	(void)setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ackMs, sizeof(ackMs));
 }
 
-static void handle(const Config* cfg, int client, const char* peer)
+static void handle(const Config* cfg, int client, const char* peer, int ctl)
 {
 	const struct timeval tv = { .tv_sec = CR_TIMEOUT_S };
 	(void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -779,6 +792,17 @@ static void handle(const Config* cfg, int client, const char* peer)
 	const int shadow = shadow_connect(cfg, &pw);
 	if (shadow < 0)
 		return;
+
+	/* --udp: the connection's control socket goes to the shadow server first, before RDP, and
+	 * this child keeps no copy: the relay then lasts as long as the shadow server's client */
+	if (ctl >= 0)
+	{
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		if (!sesman_udp_send_preamble(shadow, ctl))
+			logmsg("%s: could not hand the shadow server its UDP relay: TCP only", peer);
+#endif
+		close(ctl);
+	}
 
 	/* nothing below needs root: copy the bytes as the user */
 	if ((setgroups(0, NULL) < 0) || (setresgid(pw.pw_gid, pw.pw_gid, pw.pw_gid) < 0) ||
@@ -938,6 +962,83 @@ static int listen_unix(const char* path, const char* group)
 }
 
 /* a clean stop removes the socket: only the listening process, never a connection's child */
+#if defined(WITH_SHADOW_SESMAN_UDP)
+/* ---------------------------------------------------------------------- */
+/* --udp: the relays, in the parent (root), which owns the UDP port       */
+/* ---------------------------------------------------------------------- */
+
+/* A connection's control socket: the parent's end of the socket pair it made before the fork.
+ * Only that connection's shadow server can write to it (sesman_udp.h), but it runs as the
+ * user: an offer is checked (sesman_udp_read_offer), at most one relay per connection, and a
+ * malformed message closes the control socket. */
+typedef struct
+{
+	int fd; /* -1: free */
+	bool relayed;
+	uint8_t hash[SESMAN_UDP_HASH_LEN];
+	char peer[NI_MAXHOST + NI_MAXSERV + 2];
+} UdpSlot;
+
+static UdpSlot g_udpSlots[UDP_RELAYS_MAX];
+
+static UdpSlot* udp_free_slot(void)
+{
+	for (size_t x = 0; x < UDP_RELAYS_MAX; x++)
+		if (g_udpSlots[x].fd < 0)
+			return &g_udpSlots[x];
+	return NULL;
+}
+
+static void udp_slot_close(freerdp_udp_listener* udp, UdpSlot* slot)
+{
+	if (slot->relayed)
+		(void)freerdp_udp_listener_remove_relay(udp, slot->hash);
+	close(slot->fd);
+	slot->fd = -1;
+	slot->relayed = false;
+}
+
+/* a child: the parent's ends of the other connections' control sockets are not its own */
+static void udp_slots_close_in_child(void)
+{
+	for (size_t x = 0; x < UDP_RELAYS_MAX; x++)
+		if (g_udpSlots[x].fd >= 0)
+			close(g_udpSlots[x].fd);
+}
+
+static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
+{
+	uint8_t hash[SESMAN_UDP_HASH_LEN];
+	int fd = -1;
+	const int rc = sesman_udp_read_offer(slot->fd, hash, &fd);
+	if (rc == 1)
+	{
+		bool relayed = false;
+		if (slot->relayed)
+			logmsg("%s: a second UDP offer on one connection: refused", slot->peer);
+		else if (freerdp_udp_listener_add_relay(udp, hash, fd))
+		{
+			relayed = true;
+			fd = -1; /* the relay's now */
+			slot->relayed = true;
+			memcpy(slot->hash, hash, sizeof(hash));
+			logmsg("%s: relaying its UDP", slot->peer);
+		}
+		else
+			logmsg("%s: UDP relay refused (its cookie is taken, or %d relays are in use): TCP only",
+			       slot->peer, UDP_RELAYS_MAX);
+		if (fd >= 0)
+			close(fd);
+		if (!sesman_udp_answer(slot->fd, relayed) && relayed)
+			logmsg("%s: could not answer its UDP offer", slot->peer);
+		return;
+	}
+	if (rc < 0)
+		logmsg("%s: a malformed UDP offer: its control socket is closed", slot->peer);
+	udp_slot_close(udp, slot);
+}
+#endif
+
 static const char* g_socketPath = NULL;
 static pid_t g_listenerPid = 0;
 
@@ -961,7 +1062,9 @@ static void usage(const char* self)
 	    "  --socket-group <group>   who may connect (without: its own group, root as a service)\n"
 	    "  --shadow <path>          the shadow server (" SESMAN_SHADOW ")\n"
 	    "  --headless-group <group> its users get a headless GNOME when they have none\n"
-	    "  --headless-size <WxH>    that GNOME's monitor (1920x1080)\n",
+	    "  --headless-size <WxH>    that GNOME's monitor (1920x1080)\n"
+	    "  --udp                    also RDP's UDP on --bind/--port, relayed to each user's\n"
+	    "                           shadow server (not with --socket)\n",
 	    self);
 }
 
@@ -975,6 +1078,7 @@ int main(int argc, char** argv)
 		                                     { "shadow", required_argument, NULL, 's' },
 		                                     { "headless-group", required_argument, NULL, 'g' },
 		                                     { "headless-size", required_argument, NULL, 'z' },
+		                                     { "udp", no_argument, NULL, 'U' },
 		                                     { "help", no_argument, NULL, 'h' },
 		                                     { NULL, 0, NULL, 0 } };
 	bool tcpAsked = false;
@@ -1004,6 +1108,9 @@ int main(int argc, char** argv)
 				break;
 			case 'z':
 				cfg.headlessSize = optarg;
+				break;
+			case 'U':
+				cfg.udp = true;
 				break;
 			default:
 				usage(argv[0]);
@@ -1036,6 +1143,19 @@ int main(int argc, char** argv)
 		logmsg("--socket %s: give an absolute path", cfg.socketPath);
 		return 2;
 	}
+	if (cfg.udp && cfg.socketPath)
+	{
+		logmsg("--udp needs --bind/--port: a Unix socket has no address for UDP");
+		return 2;
+	}
+#if !defined(WITH_SHADOW_SESMAN_UDP)
+	if (cfg.udp)
+	{
+		logmsg(
+		    "--udp: this build has no UDP relay (it needs WITH_RDPEUDP_SERVER and a static build)");
+		return 2;
+	}
+#endif
 	if (geteuid() != 0)
 		logmsg("not root: only the own user's session can be reached");
 
@@ -1043,6 +1163,27 @@ int main(int argc, char** argv)
 	                                    : listen_on(cfg.bind, cfg.port);
 	if (listener < 0)
 		return 1;
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	freerdp_udp_listener* udp = NULL;
+	for (size_t x = 0; x < UDP_RELAYS_MAX; x++)
+		g_udpSlots[x].fd = -1;
+	if (cfg.udp)
+	{
+		char* end = NULL;
+		const long port = strtol(cfg.port, &end, 10);
+		udp = freerdp_udp_listener_new();
+		/* its own thread; a child closes its copy (freerdp_udp_listener_close_after_fork) */
+		if (!udp || !end || (*end != '\0') || (port < 1) || (port > 65535) ||
+		    !freerdp_udp_listener_open(udp, cfg.bind, (UINT16)port) ||
+		    !freerdp_udp_listener_start(udp))
+		{
+			logmsg("cannot listen for UDP on %s:%s", cfg.bind ? cfg.bind : "*", cfg.port);
+			return 1;
+		}
+		logmsg("UDP on %s:%s, relayed to each user's shadow server", cfg.bind ? cfg.bind : "*",
+		       cfg.port);
+	}
+#endif
 	signal(SIGCHLD, SIG_IGN); /* children are reaped by the kernel */
 	signal(SIGPIPE, SIG_IGN);
 	if (cfg.socketPath)
@@ -1068,6 +1209,36 @@ int main(int argc, char** argv)
 
 	for (;;)
 	{
+		/* the listener, and with --udp the connections' control sockets */
+		struct pollfd fds[1 + UDP_POLL_MAX];
+		size_t slotOf[1 + UDP_POLL_MAX];
+		nfds_t n = 0;
+		fds[n++] = (struct pollfd){ .fd = listener, .events = POLLIN };
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		for (size_t x = 0; x < UDP_RELAYS_MAX; x++)
+		{
+			if (g_udpSlots[x].fd < 0)
+				continue;
+			slotOf[n] = x;
+			fds[n++] = (struct pollfd){ .fd = g_udpSlots[x].fd, .events = POLLIN };
+		}
+#endif
+		if (poll(fds, n, -1) < 0)
+		{
+			if (errno != EINTR)
+				logmsg("poll: %s", strerror(errno));
+			continue;
+		}
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		for (nfds_t x = 1; x < n; x++)
+			if (fds[x].revents)
+				udp_slot_ready(udp, &g_udpSlots[slotOf[x]]);
+#else
+		(void)slotOf;
+#endif
+		if (!(fds[0].revents & POLLIN))
+			continue;
+
 		struct sockaddr_storage addr;
 		socklen_t alen = sizeof(addr);
 		const int client = accept4(listener, (struct sockaddr*)&addr, &alen, SOCK_CLOEXEC);
@@ -1100,17 +1271,54 @@ int main(int argc, char** argv)
 			snprintf(peer, sizeof(peer), "%s:%s", host, serv);
 		}
 
+		/* --udp: the connection's control socket, made before the fork, so that only this
+		 * connection's child (and the shadow server it hands it to) has the other end */
+		int ctl[2] = { -1, -1 };
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		UdpSlot* slot = udp ? udp_free_slot() : NULL;
+		if (udp && !slot)
+			logmsg("%s: %d connections can relay UDP already: this one stays on TCP", peer,
+			       UDP_RELAYS_MAX);
+		if (slot && (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ctl) != 0))
+		{
+			logmsg("%s: no control socket for UDP (%s): TCP only", peer, strerror(errno));
+			ctl[0] = ctl[1] = -1;
+			slot = NULL;
+		}
+#endif
+
 		const pid_t pid = fork();
 		if (pid == 0)
 		{
 			close(listener);
+#if defined(WITH_SHADOW_SESMAN_UDP)
+			/* none of the parent's UDP is the child's: the shared UDP socket (it runs as the
+			 * user soon) and the other connections' control sockets */
+			udp_slots_close_in_child();
+			if (udp)
+				freerdp_udp_listener_close_after_fork(udp);
+			if (ctl[0] >= 0)
+				close(ctl[0]);
+#endif
 			signal(SIGCHLD, SIG_DFL); /* run() waits for its own children */
-			handle(&cfg, client, peer);
+			handle(&cfg, client, peer, ctl[1]);
 			close(client);
 			_exit(0);
 		}
 		if (pid < 0)
 			logmsg("fork: %s", strerror(errno));
+		if (ctl[1] >= 0)
+			close(ctl[1]);
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		if (slot && (pid > 0))
+		{
+			slot->fd = ctl[0];
+			slot->relayed = false;
+			snprintf(slot->peer, sizeof(slot->peer), "%s", peer);
+		}
+		else if (ctl[0] >= 0)
+			close(ctl[0]);
+#endif
 		close(client);
 	}
 }
