@@ -46,6 +46,12 @@
 #include <linux/input-event-codes.h>
 
 #include <spa/param/video/format-utils.h>
+#if defined(__has_include)
+#if __has_include(<spa/param/tag-utils.h>)
+#include <spa/param/tag-utils.h> /* PipeWire 0.3.79 and newer */
+#define MUTTER_STREAM_TAGS 1
+#endif
+#endif
 #include <spa/param/buffers.h>
 #include <spa/buffer/meta.h>
 
@@ -180,12 +186,17 @@ static BOOL mutter_virtual_size(UINT32* width, UINT32* height)
 
 /* DisplayConfig.GetCurrentState: a physical monitor's connector and the size of
  * its current mode */
+#define MUTTER_SHADOW_MAX_SCALES 64
+
 typedef struct
 {
 	char connector[MUTTER_SHADOW_CONNECTOR_SIZE];
 	char modeId[MUTTER_SHADOW_CONNECTOR_SIZE];
 	INT32 width;
 	INT32 height;
+	/* the scales GNOME takes for the current mode (in its layout mode) */
+	double scales[MUTTER_SHADOW_MAX_SCALES];
+	size_t nscales;
 } MUTTER_MODE;
 
 /* the client's monitors, to the subsystem thread */
@@ -350,8 +361,10 @@ static BOOL mutter_read_monitor(sd_bus_message* reply, MUTTER_MODE* mode, BOOL* 
 		int32_t width = 0;
 		int32_t height = 0;
 		int current = 0;
+		const void* scales = nullptr;
+		size_t scalesSize = 0;
 		if ((sd_bus_message_read(reply, "siidd", &modeId, &width, &height, nullptr, nullptr) < 0) ||
-		    (sd_bus_message_skip(reply, "ad") < 0) ||
+		    (sd_bus_message_read_array(reply, 'd', &scales, &scalesSize) < 0) ||
 		    !mutter_read_dict(reply, "is-current", 'b', &current) ||
 		    (sd_bus_message_exit_container(reply) < 0))
 			return FALSE;
@@ -361,6 +374,9 @@ static BOOL mutter_read_monitor(sd_bus_message* reply, MUTTER_MODE* mode, BOOL* 
 			mode->width = width;
 			mode->height = height;
 			(void)_snprintf(mode->modeId, sizeof(mode->modeId), "%s", modeId ? modeId : "");
+			mode->nscales = MIN(scalesSize / sizeof(double), (size_t)MUTTER_SHADOW_MAX_SCALES);
+			if (scales && (mode->nscales > 0))
+				memcpy(mode->scales, scales, mode->nscales * sizeof(double));
 		}
 	}
 
@@ -1705,6 +1721,49 @@ static const struct spa_pod* mutter_stream_format(struct spa_pod_builder* b,
 	WINPR_PRAGMA_DIAG_POP
 }
 
+/* The client's scale for a virtual monitor: a Tag param, org.gnome.preferred-scale, which
+ * Mutter 50 and newer take as the monitor's preferred scale (GNOME's default scale for it, also
+ * when GNOME lays the monitors out again itself); older ones leave it. nullptr for none. */
+static const struct spa_pod* mutter_stream_scale_tag(struct spa_pod_builder* b,
+                                                     const mutterOutput* output)
+{
+	WINPR_ASSERT(b);
+	WINPR_ASSERT(output);
+	WINPR_ASSERT(output->mutter);
+
+#if defined(MUTTER_STREAM_TAGS)
+	const double scale = shadow_layout_client_scale(output->scaleFactor);
+	if (!output->mutter->virtualMonitor || (scale == 1.0))
+		return nullptr;
+
+	/* g_ascii_strtod on Mutter's side: a '.' whatever the locale */
+	char value[16] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(value, sizeof(value), "%" PRIu32 ".%02" PRIu32, output->scaleFactor / 100,
+	                output->scaleFactor % 100);
+	const struct spa_dict_item items[] = { SPA_DICT_ITEM_INIT("org.gnome.preferred-scale", value) };
+	const struct spa_dict dict = SPA_DICT_INIT(items, ARRAYSIZE(items));
+	struct spa_pod_frame frame = WINPR_C_ARRAY_INIT;
+	spa_tag_build_start(b, &frame, SPA_PARAM_Tag, SPA_DIRECTION_INPUT);
+	spa_tag_build_add_dict(b, &dict);
+	return spa_tag_build_end(b, &frame);
+#else
+	return nullptr;
+#endif
+}
+
+/* the params a virtual monitor's stream asks with: its format, and its scale when it has one */
+static UINT32 mutter_stream_params(struct spa_pod_builder* b, const mutterOutput* output,
+                                   const struct spa_rectangle* size, const struct spa_pod** params)
+{
+	WINPR_ASSERT(output);
+	UINT32 n = 0;
+	params[n++] = mutter_stream_format(b, size, mutter_stream_max_rate(output->mutter));
+	const struct spa_pod* tag = mutter_stream_scale_tag(b, output);
+	if (tag)
+		params[n++] = tag;
+	return n;
+}
+
 /* A new stream, connected to Mutter's node output->nodeId. Each node gets a
  * stream of its own: a stream connected again keeps its first target. */
 WINPR_ATTR_NODISCARD
@@ -1730,13 +1789,13 @@ static BOOL mutter_stream_connect_node(mutterShadowSubsystem* mutter, mutterOutp
 	const struct spa_rectangle size = mutter->virtualMonitor
 	                                      ? SPA_RECTANGLE(output->wantWidth, output->wantHeight)
 	                                      : SPA_RECTANGLE(1920, 1080);
-	const UINT32 fps = mutter_stream_max_rate(mutter);
-	const struct spa_pod* params[] = { mutter_stream_format(&b, &size, fps) };
+	const struct spa_pod* params[2] = WINPR_C_ARRAY_INIT;
+	const UINT32 nparams = mutter_stream_params(&b, output, &size, params);
 
 	if (pw_stream_connect(
 	        output->stream, PW_DIRECTION_INPUT, output->nodeId,
 	        (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS), params,
-	        ARRAYSIZE(params)) < 0)
+	        nparams) < 0)
 	{
 		WLog_ERR(TAG, "pw_stream_connect failed");
 		return FALSE;
@@ -1758,9 +1817,9 @@ static void mutter_output_resize(mutterOutput* output, UINT32 width, UINT32 heig
 	uint8_t podBuffer[1024] = WINPR_C_ARRAY_INIT;
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(podBuffer, sizeof(podBuffer));
 	const struct spa_rectangle size = SPA_RECTANGLE(width, height);
-	const UINT32 fps = mutter_stream_max_rate(output->mutter);
-	const struct spa_pod* params[] = { mutter_stream_format(&b, &size, fps) };
-	if (pw_stream_update_params(output->stream, params, ARRAYSIZE(params)) < 0)
+	const struct spa_pod* params[2] = WINPR_C_ARRAY_INIT;
+	const UINT32 nparams = mutter_stream_params(&b, output, &size, params);
+	if (pw_stream_update_params(output->stream, params, nparams) < 0)
 		WLog_WARN(TAG, "output %" PRIu32 ": cannot ask for %" PRIu32 "x%" PRIu32, output->index,
 		          width, height);
 }
@@ -1930,8 +1989,9 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 		const rdpMonitor* m = &layout->monitors[i];
 		WLog_INFO(TAG,
 		          "the client's monitor %" PRIu32 ": %" PRId32 "x%" PRId32 " at %" PRId32
-		          ",%" PRId32 "%s",
-		          i, m->width, m->height, m->x, m->y, m->is_primary ? ", primary" : "");
+		          ",%" PRId32 " scale %" PRIu32 "%%%s",
+		          i, m->width, m->height, m->x, m->y, m->attributes.desktopScaleFactor,
+		          m->is_primary ? ", primary" : "");
 	}
 
 	UINT32 primary = 0;
@@ -2009,18 +2069,25 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 			mutter_output_stop(mutter, &mutter->outputs[k]);
 	}
 	UINT32 last = 0;
+	BOOL scaled = FALSE;
 	for (UINT32 i = 0; i < count; i++)
 	{
 		mutterOutput* output = &mutter->outputs[slotOf[i]];
 		const UINT32 width = wanted[i].width;
 		const UINT32 height = wanted[i].height;
+		/* a new scale goes with the stream's params (mutter_stream_scale_tag) */
+		const UINT32 scaleFactor = layout->monitors[i].attributes.desktopScaleFactor;
+		const BOOL rescaled = output->used && (shadow_layout_client_scale(scaleFactor) !=
+		                                       shadow_layout_client_scale(output->scaleFactor));
+		output->scaleFactor = scaleFactor;
+		scaled |= (shadow_layout_client_scale(scaleFactor) != 1.0);
 		if (!output->used)
 		{
 			if (!mutter_output_start(mutter, output, width, height))
 				WLog_WARN(TAG, "output %" PRIu32 ": no virtual monitor for the client's monitor",
 				          output->index);
 		}
-		else if ((width != output->wantWidth) || (height != output->wantHeight))
+		else if ((width != output->wantWidth) || (height != output->wantHeight) || rescaled)
 			mutter_output_resize(output, width, height);
 		else
 			WLog_INFO(TAG, "output %" PRIu32 ": kept for the client's monitor %" PRIu32,
@@ -2048,7 +2115,8 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 	for (UINT32 k = 0; k < mutter->outputCount; k++)
 		mutter->outputs[k].fullPaint = TRUE;
 
-	if (count > 1)
+	/* GNOME gets the layout for several monitors, or for one with a scale */
+	if ((count > 1) || scaled)
 		mutter->layoutPending = TRUE;
 	mutter->layoutAt = GetTickCount64();
 	WLog_INFO(TAG, "the client's layout: %" PRIu32 " monitor(s), its primary is output %" PRIu32,
@@ -2062,6 +2130,81 @@ static UINT32 mutter_meta_number(const char* connector)
 	if (strncmp(connector, "Meta-", 5) != 0)
 		return UINT32_MAX;
 	return (UINT32)strtoul(&connector[5], nullptr, 10);
+}
+
+/* the monitors of one ApplyMonitorsConfig (mutter_monitors_config_call) */
+typedef struct
+{
+	mutterShadowSubsystem* mutter;
+	uint32_t serial;
+	UINT32 count;
+	const mutterOutput* outputs[MUTTER_SHADOW_MAX_MONITORS];
+	const char* modeIds[MUTTER_SHADOW_MAX_MONITORS];
+} MUTTER_CONFIG_CALL;
+
+/* DisplayConfig.ApplyMonitorsConfig for this session only: method 0 verifies, 1 applies (as
+ * temporary); a SHADOW_LAYOUT_CONFIG_FN */
+WINPR_ATTR_NODISCARD
+static BOOL mutter_monitors_config_call(void* context, UINT32 method, const INT32* x,
+                                        const INT32* y, const double* scales, UINT32 count)
+{
+	MUTTER_CONFIG_CALL* config = context;
+	WINPR_ASSERT(config);
+	WINPR_ASSERT(config->mutter);
+	WINPR_ASSERT(count == config->count);
+	mutterShadowSubsystem* mutter = config->mutter;
+
+	sd_bus_message* call = nullptr;
+	sd_bus_message* reply = nullptr;
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	BOOL ok = (sd_bus_message_new_method_call(mutter->bus, &call, DC_NAME, DC_PATH, DC_NAME,
+	                                          "ApplyMonitorsConfig") >= 0) &&
+	          (sd_bus_message_append(call, "uu", config->serial, (uint32_t)method) >= 0) &&
+	          (sd_bus_message_open_container(call, 'a', "(iiduba(ssa{sv}))") >= 0);
+	for (UINT32 i = 0; ok && (i < count); i++)
+	{
+		const mutterOutput* output = config->outputs[i];
+		ok = (sd_bus_message_open_container(call, 'r', "iiduba(ssa{sv})") >= 0) &&
+		     (sd_bus_message_append(call, "iidub", x[i], y[i], scales[i], (uint32_t)0,
+		                            output->primary ? 1 : 0) >= 0) &&
+		     (sd_bus_message_open_container(call, 'a', "(ssa{sv})") >= 0) &&
+		     (sd_bus_message_open_container(call, 'r', "ssa{sv}") >= 0) &&
+		     (sd_bus_message_append(call, "ss", output->connector, config->modeIds[i]) >= 0) &&
+		     (sd_bus_message_open_container(call, 'a', "{sv}") >= 0) &&
+		     (sd_bus_message_close_container(call) >= 0) &&
+		     (sd_bus_message_close_container(call) >= 0) &&
+		     (sd_bus_message_close_container(call) >= 0) &&
+		     (sd_bus_message_close_container(call) >= 0);
+	}
+	ok = ok && (sd_bus_message_close_container(call) >= 0) &&
+	     (sd_bus_message_open_container(call, 'a', "{sv}") >= 0) &&
+	     (sd_bus_message_close_container(call) >= 0);
+	if (!ok)
+	{
+		WLog_WARN(TAG, "GNOME's layout: cannot build ApplyMonitorsConfig");
+		sd_bus_message_unref(call);
+		return FALSE;
+	}
+	const int applied = sd_bus_call(mutter->bus, call, 0, &err, &reply);
+	if (applied < 0)
+		WLog_WARN(TAG, "ApplyMonitorsConfig (%s) failed: %s", (method == 0) ? "verify" : "apply",
+		          err.message ? err.message : strerror(-applied));
+	else if (method != 0)
+	{
+		for (UINT32 i = 0; i < count; i++)
+		{
+			const mutterOutput* output = config->outputs[i];
+			WLog_INFO(TAG,
+			          "GNOME's monitor %s is output %" PRIu32 ": %" PRIu32 "x%" PRIu32
+			          " at %" PRId32 ",%" PRId32 " scale %.2f%s",
+			          output->connector, output->index, output->width, output->height, x[i], y[i],
+			          scales[i], output->primary ? ", primary" : "");
+		}
+	}
+	sd_bus_error_free(&err);
+	sd_bus_message_unref(reply);
+	sd_bus_message_unref(call);
+	return applied >= 0;
 }
 
 /* Subsystem thread, once the outputs have their streams: GNOME gets the client's layout, each
@@ -2172,67 +2315,52 @@ static void mutter_apply_monitors_config(mutterShadowSubsystem* mutter)
 		}
 	}
 
-	sd_bus_message* call = nullptr;
-	sd_bus_message* reply = nullptr;
-	sd_bus_error err = SD_BUS_ERROR_NULL;
-	UINT32 given = 0;
-	BOOL ok = (sd_bus_message_new_method_call(mutter->bus, &call, DC_NAME, DC_PATH, DC_NAME,
-	                                          "ApplyMonitorsConfig") >= 0) &&
-	          (sd_bus_message_append(call, "uu", serial, (uint32_t)1) >= 0) &&
-	          (sd_bus_message_open_container(call, 'a', "(iiduba(ssa{sv}))") >= 0);
-	for (UINT32 k = 0; ok && (k < mutter->outputCount); k++)
+	/* each output GNOME has a monitor for, at its place in pixels, at the scale GNOME takes
+	 * nearest to the client's */
+	MUTTER_CONFIG_CALL config = { .mutter = mutter, .serial = serial };
+	SHADOW_LAYOUT_SLOT rects[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+	double scales[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+	for (UINT32 k = 0; k < mutter->outputCount; k++)
 	{
 		const mutterOutput* output = &mutter->outputs[k];
-		const char* modeId = nullptr;
+		const MUTTER_MODE* mode = nullptr;
 		for (size_t m = 0; m < nmodes; m++)
 		{
 			if (strcmp(modes[m].connector, output->connector) == 0)
-				modeId = modes[m].modeId;
+				mode = &modes[m];
 		}
-		if (!output->used || !modeId || !modeId[0])
+		if (!output->used || !mode || !mode->modeId[0])
 			continue;
-		ok = (sd_bus_message_open_container(call, 'r', "iiduba(ssa{sv})") >= 0) &&
-		     (sd_bus_message_append(call, "iidub", gx[k], gy[k], 1.0, (uint32_t)0,
-		                            output->primary ? 1 : 0) >= 0) &&
-		     (sd_bus_message_open_container(call, 'a', "(ssa{sv})") >= 0) &&
-		     (sd_bus_message_open_container(call, 'r', "ssa{sv}") >= 0) &&
-		     (sd_bus_message_append(call, "ss", output->connector, modeId) >= 0) &&
-		     (sd_bus_message_open_container(call, 'a', "{sv}") >= 0) &&
-		     (sd_bus_message_close_container(call) >= 0) &&
-		     (sd_bus_message_close_container(call) >= 0) &&
-		     (sd_bus_message_close_container(call) >= 0) &&
-		     (sd_bus_message_close_container(call) >= 0);
-		given++;
+		const UINT32 n = config.count++;
+		config.outputs[n] = output;
+		config.modeIds[n] = mode->modeId;
+		rects[n] = (SHADOW_LAYOUT_SLOT){
+			.x = gx[k], .y = gy[k], .width = output->width, .height = output->height, .used = TRUE
+		};
+		scales[n] = shadow_layout_closest_scale(shadow_layout_client_scale(output->scaleFactor),
+		                                        mode->scales, mode->nscales);
 	}
-	ok = ok && (sd_bus_message_close_container(call) >= 0) &&
-	     (sd_bus_message_open_container(call, 'a', "{sv}") >= 0) &&
-	     (sd_bus_message_close_container(call) >= 0);
-	if (!ok || (given == 0))
+	if (config.count == 0)
 	{
-		WLog_WARN(TAG, "GNOME's layout: nothing to give (%" PRIu32 " monitor(s))", given);
-		sd_bus_message_unref(call);
+		WLog_WARN(TAG, "GNOME's layout: nothing to give");
 		return;
 	}
-	const int applied = sd_bus_call(mutter->bus, call, 0, &err, &reply);
-	if (applied < 0)
-		WLog_WARN(TAG, "ApplyMonitorsConfig failed: %s",
-		          err.message ? err.message : strerror(-applied));
-	else
+	switch (shadow_layout_apply_config(mutter_monitors_config_call, &config, rects, scales,
+	                                   config.count))
 	{
-		for (UINT32 k = 0; k < mutter->outputCount; k++)
-		{
-			const mutterOutput* output = &mutter->outputs[k];
-			if (output->used)
-				WLog_INFO(TAG,
-				          "GNOME's monitor %s is output %" PRIu32 ": %" PRIu32 "x%" PRIu32
-				          " at %" PRId32 ",%" PRId32 "%s",
-				          output->connector, k, output->width, output->height, gx[k], gy[k],
-				          output->primary ? ", primary" : "");
-		}
+		case SHADOW_LAYOUT_CONFIG_SCALED:
+			WLog_INFO(TAG, "GNOME's layout: the client's scales");
+			break;
+		case SHADOW_LAYOUT_CONFIG_FALLBACK:
+			WLog_WARN(TAG, "GNOME's layout: the client's scales refused, every monitor at 1.0");
+			break;
+		case SHADOW_LAYOUT_CONFIG_PLAIN:
+			break;
+		case SHADOW_LAYOUT_CONFIG_FAILED:
+		default:
+			WLog_WARN(TAG, "GNOME's layout: not applied");
+			break;
 	}
-	sd_bus_error_free(&err);
-	sd_bus_message_unref(reply);
-	sd_bus_message_unref(call);
 }
 
 /* the layout for GNOME waits for every output's stream, a while at most */
@@ -4023,6 +4151,8 @@ static void mutter_virtual_follow_client(mutterShadowSubsystem* mutter, rdpShado
 	/* a client with several monitors gets a virtual monitor for each */
 	const UINT32 count = MIN(freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount),
 	                         MUTTER_SHADOW_MAX_MONITORS);
+	/* the client's scale: each monitor's (Client Monitor Extended Data), else the core data's */
+	const UINT32 scaleFactor = freerdp_settings_get_uint32(settings, FreeRDP_DesktopScaleFactor);
 	MUTTER_LAYOUT* layout = calloc(1, sizeof(MUTTER_LAYOUT));
 	if (!layout)
 		return;
@@ -4038,7 +4168,10 @@ static void mutter_virtual_follow_client(mutterShadowSubsystem* mutter, rdpShado
 			    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, i);
 			if (!m)
 				continue;
-			layout->monitors[layout->count++] = *m;
+			rdpMonitor* monitor = &layout->monitors[layout->count++];
+			*monitor = *m;
+			if (monitor->attributes.desktopScaleFactor == 0)
+				monitor->attributes.desktopScaleFactor = scaleFactor;
 			minX = MIN(minX, m->x);
 			minY = MIN(minY, m->y);
 			maxX = MAX(maxX, m->x + m->width);
@@ -4053,12 +4186,18 @@ static void mutter_virtual_follow_client(mutterShadowSubsystem* mutter, rdpShado
 	if (layout->count <= 1)
 	{
 		layout->count = 1;
-		layout->monitors[0] = (rdpMonitor){
-			.x = 0, .y = 0, .width = (INT32)width, .height = (INT32)height, .is_primary = 1
-		};
+		layout->monitors[0] = (rdpMonitor){ .x = 0,
+			                                .y = 0,
+			                                .width = (INT32)width,
+			                                .height = (INT32)height,
+			                                .is_primary = 1,
+			                                .attributes = { .desktopScaleFactor = scaleFactor } };
 	}
+	/* (the output's scale is the subsystem thread's: only a hint here, as the size) */
 	const BOOL same = (layout->count == 1) && (mutter->outputCount == 1) &&
-	                  (width == mutter->width) && (height == mutter->height);
+	                  (width == mutter->width) && (height == mutter->height) &&
+	                  (shadow_layout_client_scale(scaleFactor) ==
+	                   shadow_layout_client_scale(mutter->outputs[0].scaleFactor));
 	const UINT32 posted = layout->count; /* the subsystem thread owns the layout */
 	const LONG taken = InterlockedCompareExchange(&mutter->layoutsTaken, 0, 0);
 	if (same || !mutter_layout_request(mutter, layout))
