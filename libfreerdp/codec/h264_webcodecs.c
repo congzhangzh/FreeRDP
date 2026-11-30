@@ -30,6 +30,10 @@
  * Some (Firefox) return RGB frames instead, converted with the colour description of the
  * stream; h264_webcodecs.js turns those back into full resolution Y'CbCr planes, see
  * h264_wc_copy. The chroma planes are therefore always allocated at full resolution.
+ *
+ * A decoder opened for 10-bit HEVC (H264_CONTEXT_OPTION_HEVC_BIT_DEPTH) has 16-bit samples:
+ * I420P10 and I444P10 frames are copied as they are, 8-bit frames into the same planes with
+ * their own sample size, and h264->bitDepth says which it was.
  */
 
 #include <freerdp/config.h>
@@ -49,6 +53,8 @@
 
 #define H264_WC_NEEDS_BUFFER 2 /* picture decoded but larger than the planes */
 #define H264_WC_YUV444 3       /* picture copied as full resolution 4:4:4 planes */
+#define H264_WC_YUV420_10 4    /* 4:2:0 picture with 16-bit samples (I420P10) */
+#define H264_WC_YUV444_10 5    /* 4:4:4 picture with 16-bit samples (I444P10) */
 
 typedef struct
 {
@@ -59,6 +65,7 @@ typedef struct
 	               * each with a 4 byte start code */
 	size_t paramsSize;
 	BYTE* yuv; /* Y, U and V planes in one allocation */
+	UINT32 bytesPerSample; /* 2 when opened for 10-bit HEVC */
 	UINT32 width;
 	UINT32 height;
 	UINT32 stride[3];
@@ -78,8 +85,8 @@ typedef struct
 	UINT32 maxWidth;
 	UINT32 maxHeight;
 	UINT32 dim[2]; /* decoded width and height */
-	int rc;        /* 1: 4:2:0 picture copied, 3: 4:4:4 picture copied, 0: no picture, 2: planes too
-	                * small, <0: error */
+	int rc;        /* 1: 4:2:0 picture copied, 3: 4:4:4 picture copied, 4 / 5: the same with 16-bit
+	                * samples, 0: no picture, 2: planes too small, <0: error */
 } h264_wc_job;
 
 /* in h264_webcodecs.js */
@@ -347,7 +354,7 @@ static BOOL ensure_planes(H264_CONTEXT_WEBCODECS* sys, UINT32 width, UINT32 heig
 
 	/* same padding as the encoder planes in h264.c; relaxes bounds checks in the converters.
 	 * The chroma planes have full resolution for 4:4:4 pictures, 4:2:0 ones use part of them. */
-	const UINT32 ystride = width + 32 - width % 16;
+	const UINT32 ystride = (width + 32 - width % 16) * sys->bytesPerSample;
 	const UINT32 cstride = ystride;
 	const size_t lines = height + 32 - height % 16;
 	const size_t ysize = (size_t)ystride * lines;
@@ -453,9 +460,16 @@ static int webcodecs_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
 	if (rc < 0)
 		WLog_Print(h264->log, WLOG_WARN, "WebCodecs %s decode failed (%d)",
 		           sys->hevc ? "HEVC" : "H.264", rc);
-	if ((rc != 1) && (rc != H264_WC_YUV444))
+	if ((rc != 1) && (rc != H264_WC_YUV444) && (rc != H264_WC_YUV420_10) &&
+	    (rc != H264_WC_YUV444_10))
 		goto fail;
-	h264->yuv444 = (rc == H264_WC_YUV444);
+	if ((rc >= H264_WC_YUV420_10) && (sys->bytesPerSample != 2))
+	{
+		rc = -1; /* the JavaScript side copies those only into 16-bit planes */
+		goto fail;
+	}
+	h264->yuv444 = (rc == H264_WC_YUV444) || (rc == H264_WC_YUV444_10);
+	h264->bitDepth = (rc >= H264_WC_YUV420_10) ? 10 : 8;
 	rc = 1;
 
 	for (size_t x = 0; x < 3; x++)
@@ -495,9 +509,8 @@ static BOOL webcodecs_init(H264_CONTEXT* h264)
 {
 	WINPR_ASSERT(h264);
 
-	/* decoder only; the main thread cannot wait for the asynchronous VideoDecoder; 8 bits
-	 * (I420P10 / I444P10 frames are not read yet) */
-	if (h264->Compressor || emscripten_is_main_browser_thread() || (h264->hevcBitDepth > 8))
+	/* decoder only; the main thread cannot wait for the asynchronous VideoDecoder */
+	if (h264->Compressor || emscripten_is_main_browser_thread())
 		return FALSE;
 
 	H264_CONTEXT_WEBCODECS* sys = calloc(1, sizeof(*sys));
@@ -505,6 +518,8 @@ static BOOL webcodecs_init(H264_CONTEXT* h264)
 		return FALSE;
 	sys->hevc = h264->hevc;
 	sys->hevc444 = h264->hevc && h264->hevc444;
+	const BOOL tenBit = h264->hevc && (h264->hevcBitDepth > 8);
+	sys->bytesPerSample = tenBit ? 2 : 1;
 
 	/* H.264 Constrained Baseline 3.1 / HEVC Main 3.1: every decoder of the codec handles them.
 	 * HEVC 4:4:4 needs a Main 4:4:4 (Range Extensions) decoder, which most browsers only have
@@ -512,6 +527,9 @@ static BOOL webcodecs_init(H264_CONTEXT* h264)
 	const char* probe = "avc1.42e01f";
 	if (sys->hevc)
 		probe = sys->hevc444 ? "hvc1.4.10.L120.9E.08" : "hvc1.1.6.L93.B0";
+	/* 10 bits: Main 10, and Main 4:4:4 10 (general_max_8bit_constraint_flag 0) */
+	if (tenBit)
+		probe = sys->hevc444 ? "hvc1.4.10.L120.9C.08" : "hvc1.2.4.L93.B0";
 	h264_wc_open open = { .handle = 0, .probe = probe };
 	if (!on_main(main_open, &open) || (open.handle <= 0))
 	{

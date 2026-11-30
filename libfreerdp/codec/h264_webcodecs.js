@@ -59,14 +59,17 @@ function h264_wc_copy_rgb(frame, t, order)
 }
 
 /* Copies frame into the planes t (y, u, v, ys, cs, gbr), whose chroma planes have full
- * resolution; resolves with 1 for a 4:2:0 picture, 3 for a 4:4:4 one, or -4 for an
- * unsupported pixel format. */
+ * resolution; resolves with 1 for a 4:2:0 picture, 3 for a 4:4:4 one, 4 and 5 for the same with
+ * 10-bit samples in 16-bit words (I420P10, I444P10: the planes then have 2 bytes per sample, the
+ * strides are in bytes), or -4 for an unsupported pixel format. */
 function h264_wc_copy(frame, t)
 {
 	const w = frame.visibleRect.width, h = frame.visibleRect.height;
 	const cw = (w + 1) >> 1, ch = (h + 1) >> 1;
-	if (frame.format === "I444")
+	if ((frame.format === "I444") || (frame.format === "I444P10"))
 	{
+		if ((frame.format === "I444P10") && (t.ys < 2 * w))
+			return Promise.resolve(-4);
 		const view = HEAPU8.subarray(t.y, t.v + t.cs * h);
 		return frame
 		    .copyTo(view, {
@@ -75,7 +78,21 @@ function h264_wc_copy(frame, t)
 				    { offset: t.v - t.y, stride: t.cs }
 			    ]
 		    })
-		    .then(() => 3);
+		    .then(() => (frame.format === "I444P10" ? 5 : 3));
+	}
+	if (frame.format === "I420P10")
+	{
+		if (t.ys < 2 * w)
+			return Promise.resolve(-4);
+		const view = HEAPU8.subarray(t.y, t.v + t.cs * ch);
+		return frame
+		    .copyTo(view, {
+			    layout: [
+				    { offset: 0, stride: t.ys }, { offset: t.u - t.y, stride: t.cs },
+				    { offset: t.v - t.y, stride: t.cs }
+			    ]
+		    })
+		    .then(() => 4);
 	}
 	/* byte offsets of red, green and blue */
 	if ((frame.format === "RGBX") || (frame.format === "RGBA"))
