@@ -1110,9 +1110,12 @@ static BOOL testEncodeHEVCModes(void)
 				continue;
 			worst = MAX(worst, abs((int)out[i] - (int)rgb[i]));
 		}
-		ok = !modes[m].i444 || (worst <= 3);
+		/* 4:4:4 keeps every pixel its own chroma: this picture's 4:2:0 encode is off by 111 at QP
+		 * 0. The bound leaves room for the encoder: Kvazaar is within 2, x265 (FFmpeg's libx265
+		 * too) within 4, as psy-rd raises a 4:4:4 picture's chroma QP by 6 */
+		ok = !modes[m].i444 || (worst <= 8);
 		printf("%s %s: %" PRIu32 " bytes, worst colour error %d%s\n", __func__, modes[m].name, size,
-		       worst, ok ? "" : " (4:4:4 must stay within 3)");
+		       worst, ok ? "" : " (4:4:4 must stay within 8)");
 	next:
 		printf("%s %s: %s\n", __func__, modes[m].name, ok ? "SUCCESS" : "FAILURE");
 		if (!ok)
