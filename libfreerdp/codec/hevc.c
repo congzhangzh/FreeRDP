@@ -122,8 +122,10 @@ INT32 freerdp_hevc_compress(FREERDP_HEVC_CONTEXT* hevc, const BYTE* pSrcData, DW
 	if (!p)
 		return -1;
 
-	const pstatus_t res = p->RGBToYUV444_8u_P3AC4R(pSrcData, SrcFormat, nSrcStep, h264->pYUV444Data,
-	                                               h264->iYUV444Stride, &roi);
+	/* every pixel its own chroma: RGBToYUV444_8u_P3AC4R is AVC444's conversion, which replaces
+	 * the first chroma sample of each 2x2 block by the block's average for the main view */
+	const pstatus_t res = p->RGBToI444_8u(pSrcData, SrcFormat, nSrcStep, h264->pYUV444Data,
+	                                      h264->iYUV444Stride, &roi);
 	if (res != 0)
 		return -1;
 	const BYTE* pcYUV444Data[3] = { h264->pYUV444Data[0], h264->pYUV444Data[1],
