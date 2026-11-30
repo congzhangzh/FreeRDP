@@ -118,6 +118,37 @@ int TestShadowCapsOrder(int argc, char* argv[])
 	if (!expect("no sets", own, 0, TRUE, TRUE, TRUE, 32, nullptr, 0))
 		rc = -1;
 
+	/* FreeRDP's information only set first, as our clients send it: its flags are read, and it
+	 * is never a version to confirm, even when the server's list named it */
+	SETS(info, RDPGFX_CAPVERSION_FRDP_3, RDPGFX_CAPVERSION_107, RDPGFX_CAPVERSION_115);
+	info[0].flags = RDPGFX_CAPS_FLAG_HEVC_10BIT;
+	{
+		const UINT32 want[] = { RDPGFX_CAPVERSION_115, RDPGFX_CAPVERSION_107 };
+		if (!expect("FRDP_3 first: 11.5 then 10.7, never FRDP_3", info, ARRAYSIZE(info), TRUE, TRUE,
+		            TRUE, 32, want, ARRAYSIZE(want)))
+			rc = -1;
+		const UINT32 withInfo[] = { RDPGFX_CAPVERSION_FRDP_3, RDPGFX_CAPVERSION_115,
+			                        RDPGFX_CAPVERSION_107 };
+		UINT32 got[8] = WINPR_C_ARRAY_INIT;
+		const size_t n =
+		    shadow_caps_client_order(info, ARRAYSIZE(info), withInfo, ARRAYSIZE(withInfo), TRUE,
+		                             TRUE, TRUE, got, ARRAYSIZE(got));
+		for (size_t x = 0; x < n; x++)
+		{
+			if (got[x] == RDPGFX_CAPVERSION_FRDP_3)
+			{
+				(void)fprintf(stderr, "FRDP_3 returned as a version to confirm\n");
+				rc = -1;
+			}
+		}
+	}
+	if ((shadow_caps_hevc_flags(info, ARRAYSIZE(info)) != RDPGFX_CAPS_FLAG_HEVC_10BIT) ||
+	    (shadow_caps_hevc_flags(own, ARRAYSIZE(own)) != 0) || (shadow_caps_hevc_flags(own, 0) != 0))
+	{
+		(void)fprintf(stderr, "FRDP_3 flags not read as sent\n");
+		rc = -1;
+	}
+
 	return rc;
 }
 #else

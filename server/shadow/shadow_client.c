@@ -1585,6 +1585,10 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 	rdpSettings* clientSettings = client->context.settings;
 	WINPR_ASSERT(clientSettings);
 
+	/* FreeRDP's HEVC information (10-bit decoding): read here, never confirmed */
+	client->hevcFlags =
+	    shadow_caps_hevc_flags(capsAdvertise->capsSets, capsAdvertise->capsSetCount);
+
 	/* Request full screen update for new gfx channel */
 	if (!shadow_client_refresh_rect(&client->context, 0, nullptr))
 		return rc;

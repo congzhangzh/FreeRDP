@@ -42,6 +42,12 @@ extern "C"
 	    const RDPGFX_CAPSET* sets, size_t setCount, const UINT32* supported, size_t supportedCount,
 	    BOOL av2On, BOOL av1On, BOOL hevcOn, UINT32* versions, size_t size);
 
+	/** The flags of the client's RDPGFX_CAPVERSION_FRDP_3 set (RDPGFX_CAPS_FLAG_HEVC_10BIT), 0
+	 *  without one or without HEVC in the build. The set is information only:
+	 *  shadow_caps_client_order never returns it, and it is no confirmable version. */
+	WINPR_ATTR_NODISCARD FREERDP_LOCAL UINT32 shadow_caps_hevc_flags(const RDPGFX_CAPSET* sets,
+	                                                                 size_t setCount);
+
 #ifdef __cplusplus
 }
 #endif
