@@ -474,8 +474,15 @@ if(MBEDTLS_FOUND)
   add_compile_definitions("WITH_MBEDTLS")
 endif()
 
+# Kvazaar (BSD-3-Clause): HEVC in software, 4:2:0 and 4:4:4, 8 and 10 bit, an encoder only
+option(WITH_KVAZAAR "Encode HEVC in software with Kvazaar (pkg-config kvazaar)" OFF)
+if(WITH_KVAZAAR)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(KVAZAAR REQUIRED kvazaar)
+endif()
+
 if(WITH_OPENH264 OR WITH_MEDIA_FOUNDATION OR WITH_VIDEO_FFMPEG OR WITH_MEDIACODEC OR WITH_APPLE_VIDEOTOOLBOX
-   OR WITH_H264_WEBCODECS
+   OR WITH_H264_WEBCODECS OR WITH_KVAZAAR
 )
   set(WITH_GFX_H264 ON)
 else()

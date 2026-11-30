@@ -329,6 +329,13 @@ if(WITH_H264_WEBCODECS)
   endif()
 endif()
 
+if(WITH_KVAZAAR)
+  list(APPEND CODEC_SRCS h264_kvazaar.c)
+  include_directories(SYSTEM ${KVAZAAR_INCLUDE_DIRS})
+  list(APPEND CODEC_LIBS ${KVAZAAR_LINK_LIBRARIES})
+  freerdp_pc_add_requires_private("kvazaar")
+endif()
+
 if(WITH_OPENH264)
   set(CODEC_SRCS ${CODEC_SRCS} h264_openh264.c)
   include_directories(SYSTEM ${OPENH264_INCLUDE_DIR})

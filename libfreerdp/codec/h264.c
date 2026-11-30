@@ -1101,6 +1101,14 @@ static BOOL CALLBACK h264_register_subsystems(WINPR_ATTR_UNUSED PINIT_ONCE once,
 		i++;
 	}
 #endif
+#ifdef WITH_KVAZAAR
+	/* HEVC encoding in software, after the hardware encoders and before FFmpeg, whose HEVC
+	 * encoder is x265 (GPL) where it has one */
+	{
+		subSystems[i] = &g_Subsystem_Kvazaar;
+		i++;
+	}
+#endif
 #ifdef WITH_OPENH264
 	{
 		subSystems[i] = &g_Subsystem_OpenH264;

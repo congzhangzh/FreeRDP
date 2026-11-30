@@ -115,6 +115,9 @@ extern "C"
 #ifdef WITH_OPENH264
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_OpenH264;
 #endif
+#ifdef WITH_KVAZAAR
+	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_Kvazaar;
+#endif
 #ifdef WITH_APPLE_VIDEOTOOLBOX
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_VideoToolbox;
 #endif
