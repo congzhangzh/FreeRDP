@@ -29,6 +29,11 @@ typedef struct
 	pfnShadowSubsystemEntry entry;
 } RDP_SHADOW_SUBSYSTEM;
 
+#if defined(WITH_SHADOW_KWIN)
+extern int KWinShadowSubsystemEntry(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
+extern const char* KWinShadowSubsystemName(void);
+#endif
+
 #if defined(WITH_SHADOW_MUTTER)
 extern int MutterShadowSubsystemEntry(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
 extern const char* MutterShadowSubsystemName(void);
@@ -40,9 +45,13 @@ extern int ShadowSubsystemEntry(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
 extern const char* ShadowSubsystemName(void);
 #endif
 
-/* In the order they are tried. Mutter comes first: inside a GNOME session on
- * Wayland, X11 would only see Xwayland, and outside GNOME Mutter finds nothing. */
+/* In the order they are tried. KWin first: outside KDE Plasma it finds no zkde_screencast and
+ * gives up at once, while Mutter waits up to 10 s for its D-Bus name. Then Mutter: inside a GNOME
+ * session on Wayland, X11 would only see Xwayland, and outside GNOME Mutter finds nothing. */
 static const RDP_SHADOW_SUBSYSTEM g_Subsystems[] = {
+#if defined(WITH_SHADOW_KWIN)
+	{ KWinShadowSubsystemName, KWinShadowSubsystemEntry },
+#endif
 #if defined(WITH_SHADOW_MUTTER)
 	{ MutterShadowSubsystemName, MutterShadowSubsystemEntry },
 #endif
