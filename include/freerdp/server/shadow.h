@@ -226,6 +226,10 @@ extern "C"
 		 *  one (server/shadow/sesman/sesman_udp.h)
 		 *  @since version 3.34.0 */
 		int sesmanUdpCtl;
+		/** the flags of the client's RDPGFX_CAPVERSION_FRDP_3 set (RDPGFX_CAPS_FLAG_HEVC_10BIT),
+		 *  0 without one; information only, never confirmed
+		 *  @since version 3.35.0 */
+		UINT32 hevcFlags;
 	};
 
 	/** Whether a subsystem can share all monitors (rdpShadowSubsystem::allMonitors): its capture
@@ -386,6 +390,16 @@ extern "C"
 		BOOL AV2FixedQP;
 #else
 	    BOOL reservedAV2FixedQP;
+#endif
+#if defined(WITH_GFX_AZURE)
+		/** hevc:qp (FREERDP_HEVC_CONTEXT_OPTION_QP): the QP of constant quality
+		 *  (FREERDP_HEVC_Q, the default) and hevc:bit-depth: 10 (the default) to clients that
+		 *  decode 10-bit HEVC (RDPGFX_CAPS_FLAG_HEVC_10BIT), 8 to the others; 8 for everyone
+		 *  @since version 3.35.0 */
+		UINT32 HEVCQP;
+		UINT32 HEVCBitDepth;
+#else
+	    UINT32 reservedHEVCTune[2];
 #endif
 	};
 
