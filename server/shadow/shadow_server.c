@@ -1826,10 +1826,11 @@ static UINT32 shadow_server_cpus(void)
 
 /* The encoders' settings, all in one place: the best quality per bit measured on screen content
  * (1600x900 4:4:4, a terminal still and scrolling, video in a window and full screen).
- * Constrained quality: as sharp as the quality setting while the picture is cheap, the target
- * bit rate as a ceiling when it is busy: quality most, limited by the bandwidth (AV1 12 Mbit/s,
- * AV2 10 Mbit/s). Text keeps its quality at any ceiling from 4 Mbit/s up (AV1 47 dB, about 230
- * kbit/s still and 720 scrolling); the ceiling decides video. A busy second went 4 to 6 % over it.
+ * AV1, constrained quality: as sharp as the quality setting while the picture is cheap, the
+ * target bit rate as a ceiling when it is busy: quality most, limited by the bandwidth (12
+ * Mbit/s). Text keeps its quality at any ceiling from 4 Mbit/s up (47 dB, about 230 kbit/s still
+ * and 720 scrolling); the ceiling decides video. A busy second went 4 to 6 % over it. AV2,
+ * constant quality: the same quantizer whatever the picture costs (see below).
  * /codec changes them (FREERDP_SHADOW_CODEC in the environment or the configuration file). */
 static void shadow_server_encoder_defaults(rdpShadowServer* server)
 {
@@ -1856,12 +1857,15 @@ static void shadow_server_encoder_defaults(rdpShadowServer* server)
 	server->HEVCRateControlMode = FREERDP_HEVC_VBR;
 #endif
 #if defined(WITH_GFX_AV2)
-	/* libavm: qp 100 under 10 Mbit/s, cpu-used 10, 4 threads on 2 tile columns, 4 reference
-	 * frames (libavm keeps 8, each a whole frame in 16 bits: 4 saves about 100 MB at 1080p in
-	 * 4:4:4); qp 160 left marks on scrolling text, 100 is 46 dB on it at 21 to 28 fps */
-	server->AV2RateControlMode = FREERDP_AV2_CQ;
+	/* libavm: constant quality (q) at qp 120, cpu-used 10, 4 threads on 2 tile columns, 4
+	 * reference frames (libavm keeps 8, each a whole frame in 16 bits: 4 saves about 100 MB at
+	 * 1080p in 4:4:4). q 120 is the setting in daily use (q 140 before it, sharper now); cq at
+	 * qp 100 under 10 Mbit/s, the default before, let busy frames go up to qp 118 and blurred
+	 * them. In q mode libavm reads no bit rate (the same bytes at 3000 and 10000 kbit/s, libavm
+	 * 060f61204): the target only counts for cq, vbr and cbr. */
+	server->AV2RateControlMode = FREERDP_AV2_Q;
 	server->AV2BitRate = 10000;
-	server->AV2QP = 100;
+	server->AV2QP = 120;
 	server->AV2Threads = MIN(4, shadow_server_cpus());
 	server->AV2Speed = 10;
 	server->AV2TileColumns = 1;

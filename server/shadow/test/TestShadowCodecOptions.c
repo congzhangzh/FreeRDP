@@ -105,8 +105,8 @@ static BOOL expect_defaults(void)
 	     (server->AV1TileColumns == 2) && !server->CodecFirst;
 #endif
 #if defined(WITH_GFX_AV2)
-	ok = ok && (server->AV2RateControlMode == FREERDP_AV2_CQ) && (server->AV2BitRate == 10000) &&
-	     (server->AV2QP == 100) && (server->AV2Threads >= 1) && (server->AV2Threads <= 4) &&
+	ok = ok && (server->AV2RateControlMode == FREERDP_AV2_Q) && (server->AV2BitRate == 10000) &&
+	     (server->AV2QP == 120) && (server->AV2Threads >= 1) && (server->AV2Threads <= 4) &&
 	     (server->AV2Speed == 10) && (server->AV2TileColumns == 1) && (server->AV2DpbSize == 4);
 #endif
 	shadow_server_free(server);

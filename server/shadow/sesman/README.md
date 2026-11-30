@@ -108,9 +108,9 @@ Environment=FREERDP_SHADOW_CODEC=av1:rate-control:cq,av1:cq-level:26,av1:bitrate
 | `av1:threads` | 0 | 0 for up to 4 |
 | `av1:cpu-used` | 10 | 0 (slowest) to 12 |
 | `av1:tile-columns` | 2 | log2, 0 to 6: 2 is four columns, 0 one |
-| `av2:rate-control` | `cq` | as for AV1 |
-| `av2:bitrate` | 10000 | kbit/s, as for AV1 |
-| `av2:qp` | 100 | libavm's quantizer, 0 (libavm's) to 255, lower is better |
+| `av2:rate-control` | `q` | as for AV1; `q` codes at `av2:qp`, key and golden frames finer (cq at qp 100 blurred busy frames) |
+| `av2:bitrate` | 10000 | kbit/s, for `cq`, `vbr` and `cbr`; `q` does not use it |
+| `av2:qp` | 120 | libavm's quantizer, 0 (libavm's) to 255, lower is better |
 | `av2:threads` | up to 4 | 1 to 64 |
 | `av2:cpu-used` | 10 | 0 (slowest) to 10 |
 | `av2:tile-columns` | 1 | log2, 0 to 6: 1 is two columns |
