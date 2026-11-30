@@ -490,6 +490,40 @@ static int shadow_encoder_init_hevc(rdpShadowEncoder* encoder, UINT32 codecs)
 	                                     ((codecs & FREERDP_CODEC_HEVC_I444) != 0) ? 1 : 0))
 		goto fail;
 
+	/* 10-bit to a client that decodes it (its FRDP_3 says so), unless the server sends 8-bit to
+	 * everyone; 8-bit to the others, still HEVC. An encoder that cannot make the depth is an
+	 * error, never another codec. */
+	{
+		const BOOL clientTen =
+		    encoder->client && ((encoder->client->hevcFlags & RDPGFX_CAPS_FLAG_HEVC_10BIT) != 0);
+		const UINT32 bitDepth = ((encoder->server->HEVCBitDepth >= 10) && clientTen) ? 10 : 8;
+		if ((encoder->server->HEVCBitDepth >= 10) && !clientTen && !encoder->hevc8BitLogged)
+		{
+			encoder->hevc8BitLogged = TRUE;
+			WLog_INFO(TAG, "HEVC: %s can't decode 10-bit, sending 8-bit",
+			          (encoder->client && encoder->client->context.peer &&
+			           encoder->client->context.peer->hostname)
+			              ? encoder->client->context.peer->hostname
+			              : "a client");
+		}
+		const char* chroma = ((codecs & FREERDP_CODEC_HEVC_I444) != 0) ? "4:4:4" : "4:2:0";
+		BOOL depthSet = freerdp_hevc_context_set_option(
+		    encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH, bitDepth);
+		/* no 10-bit encoder here (VideoToolbox is 8-bit, Kvazaar not built in): 8-bit, still HEVC
+		 */
+		if (!depthSet && (bitDepth > 8))
+		{
+			WLog_WARN(TAG, "HEVC: no 10-bit HEVC %s encoder here, sending 8-bit", chroma);
+			depthSet = freerdp_hevc_context_set_option(encoder->hevc,
+			                                           FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH, 8);
+		}
+		if (!depthSet)
+		{
+			WLog_ERR(TAG, "HEVC: no encoder for HEVC %s", chroma);
+			goto fail;
+		}
+	}
+
 	if (!freerdp_hevc_context_reset(encoder->hevc, encoder->width, encoder->height))
 		goto fail;
 
@@ -498,6 +532,9 @@ static int shadow_encoder_init_hevc(rdpShadowEncoder* encoder, UINT32 codecs)
 		goto fail;
 	if (!freerdp_hevc_context_set_option(encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_BITRATE,
 	                                     encoder->server->HEVCBitRate))
+		goto fail;
+	if (!freerdp_hevc_context_set_option(encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_QP,
+	                                     encoder->server->HEVCQP))
 		goto fail;
 
 	encoder->codecs &= ~(FREERDP_CODEC_HEVC_I420 | FREERDP_CODEC_HEVC_I444);

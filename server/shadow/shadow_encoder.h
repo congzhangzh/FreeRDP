@@ -80,6 +80,7 @@ struct rdp_shadow_encoder
 	UINT32 fps;
 	UINT32 maxFps;
 	BOOL frameAck;
+	BOOL hevc8BitLogged; /**< "can't decode 10-bit" was said for this client */
 	UINT32 frameId;
 	UINT32 lastAckframeId;
 	UINT32 queueDepth;
