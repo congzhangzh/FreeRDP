@@ -193,6 +193,12 @@ struct mutter_shadow_subsystem
 	volatile LONG clients;
 
 	void* volatile sizeClient; /* the newest client, only ever compared */
+	/* the client whose login PAM just took as the session's own user (mutter_shadow_client_connect
+	 * takes it), only ever compared */
+	void* volatile pamClient;
+	/* subsystem thread: a real screen (no monitor of its own) that a client's login unlocked; it
+	 * is locked again when the last client goes (mutter_relock_screen) */
+	BOOL unlockedByLogin;
 
 	HANDLE thread;
 	HANDLE stopEvent;
