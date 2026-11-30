@@ -36,7 +36,7 @@ typedef struct
 	UINT32 spsId; /**< a PPS: its SPS; an HEVC SPS: its VPS */
 } H264_VT_PARAMETER_SET;
 
-/* The decoder takes H.264 or HEVC 4:2:0 (Main), an Annex B stream either way. */
+/* The decoder takes H.264 or HEVC 4:2:0 (Main, Main 10), an Annex B stream either way. */
 typedef struct
 {
 	VTDecompressionSessionRef session;
@@ -48,6 +48,9 @@ typedef struct
 	BOOL hevc;     /**< HEVC (H.265) instead of H.264 */
 	UINT32 ppsId;
 	OSType pixelFormat;
+	UINT32 bitDepth;   /**< of the session's stream: 8, or 10 (HEVC Main 10) */
+	UINT16 *planes[3]; /**< 10 bits: the picture as planar 16-bit samples, value in the low bits */
+	size_t planeSize[3];            /**< samples allocated in planes[] */
 	H264_VT_PARAMETER_SET vps[16];  /**< HEVC only */
 	H264_VT_PARAMETER_SET sps[32];  /**< HEVC uses the first 16 */
 	H264_VT_PARAMETER_SET pps[256]; /**< HEVC uses the first 64 */
@@ -523,6 +526,43 @@ static void videotoolbox_output(WINPR_ATTR_UNUSED void *context, void *sourceFra
 	}
 }
 
+/* bit_depth_luma_minus8 and bit_depth_chroma_minus8 of an HEVC SPS ([H.265] 7.3.2.2.1); the
+ * decoder takes 4:2:0 with the same depth for luma and chroma only */
+WINPR_ATTR_NODISCARD
+static BOOL videotoolbox_hevc_bit_depth(const H264_VT_PARAMETER_SET *sps, UINT32 *bitDepth)
+{
+	WINPR_ASSERT(sps);
+	WINPR_ASSERT(bitDepth);
+
+	if (!sps->data || (sps->size < 3))
+		return FALSE;
+	H264_VT_BITS bits = { .data = sps->data + 2, .size = sps->size - 2 };
+	UINT32 maxSubLayersMinus1 = 0;
+	UINT32 value = 0;
+	UINT32 chroma = 0;
+	UINT32 conformance = 0;
+	UINT32 luma = 0;
+	UINT32 chromaDepth = 0;
+	if (!videotoolbox_skip_bits(&bits, 4) ||
+	    !videotoolbox_read_bits(&bits, 3, &maxSubLayersMinus1) || (maxSubLayersMinus1 > 6) ||
+	    !videotoolbox_skip_bits(&bits, 1) ||
+	    !videotoolbox_skip_profile_tier_level(&bits, maxSubLayersMinus1) ||
+	    !videotoolbox_read_ue(&bits, &value) || !videotoolbox_read_ue(&bits, &chroma) ||
+	    (chroma != 1) || !videotoolbox_read_ue(&bits, &value) ||
+	    !videotoolbox_read_ue(&bits, &value) || !videotoolbox_read_bits(&bits, 1, &conformance))
+		return FALSE;
+	for (size_t x = 0; (conformance != 0) && (x < 4); x++)
+	{
+		if (!videotoolbox_read_ue(&bits, &value))
+			return FALSE;
+	}
+	if (!videotoolbox_read_ue(&bits, &luma) || !videotoolbox_read_ue(&bits, &chromaDepth) ||
+	    (luma != chromaDepth) || (luma > 2))
+		return FALSE;
+	*bitDepth = 8 + luma;
+	return (*bitDepth == 8) || (*bitDepth == 10);
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
 {
@@ -567,12 +607,31 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
 		return FALSE;
 	}
 	/* Preserve sample values, including auxiliary AVC444 chroma encoded in luma.
-	 * Do not ask VideoToolbox to scale, convert to RGB, or change the video range. */
+	 * Do not ask VideoToolbox to scale, convert to RGB, or change the video range or the bit
+	 * depth: Main 10 comes as 10 bits (biplanar, the only 10-bit 4:2:0 output), Main as 8. */
+	UINT32 bitDepth = 8;
+	if (sys->hevc && !videotoolbox_hevc_bit_depth(sps, &bitDepth))
+	{
+		WLog_Print(h264->log, WLOG_WARN, "VideoToolbox: HEVC SPS not 4:2:0 at 8 or 10 bits");
+		CFRelease(format);
+		return FALSE;
+	}
+	if (bitDepth > h264->hevcBitDepth)
+	{
+		WLog_Print(h264->log, WLOG_WARN,
+		           "VideoToolbox: %" PRIu32 "-bit HEVC, but the decoder was opened for %" PRIu32,
+		           bitDepth, h264->hevcBitDepth);
+		CFRelease(format);
+		return FALSE;
+	}
 	const BOOL fullRange =
 	    CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo) ==
 	    kCFBooleanTrue;
-	const OSType pixelFormat = fullRange ? kCVPixelFormatType_420YpCbCr8PlanarFullRange
-	                                     : kCVPixelFormatType_420YpCbCr8Planar;
+	OSType pixelFormat = fullRange ? kCVPixelFormatType_420YpCbCr8PlanarFullRange
+	                               : kCVPixelFormatType_420YpCbCr8Planar;
+	if (bitDepth > 8)
+		pixelFormat = fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+		                        : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
 	if (sys->session && (sys->pixelFormat == pixelFormat) &&
 	    VTDecompressionSessionCanAcceptFormatDescription(sys->session, format))
 	{
@@ -618,6 +677,7 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
 	}
 	sys->format = format;
 	sys->pixelFormat = pixelFormat;
+	sys->bitDepth = bitDepth;
 	sys->ppsId = ppsId;
 	sys->parametersChanged = FALSE;
 	/* RealTime is a scheduling hint, not permission to drop RDP subframes. */
@@ -645,6 +705,72 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
 }
 
 WINPR_ATTR_NODISCARD
+static BOOL videotoolbox_plane16(H264_CONTEXT_VIDEOTOOLBOX *sys, size_t x, size_t samples)
+{
+	WINPR_ASSERT(sys);
+	if (sys->planeSize[x] >= samples)
+		return TRUE;
+	UINT16 *plane = realloc(sys->planes[x], samples * sizeof(UINT16));
+	if (!plane)
+		return FALSE;
+	sys->planes[x] = plane;
+	sys->planeSize[x] = samples;
+	return TRUE;
+}
+
+/* A 10-bit picture (Y plane, interleaved CbCr plane, each sample 10 bits in the high bits of 16)
+ * to planar 16-bit samples with the value in the low bits, as h26X_decompress takes them */
+WINPR_ATTR_NODISCARD
+static BOOL videotoolbox_map_image10(H264_CONTEXT *h264, CVPixelBufferRef image, size_t width,
+                                     size_t height)
+{
+	H264_CONTEXT_VIDEOTOOLBOX *sys = h264->pSystemData;
+	WINPR_ASSERT(sys);
+
+	const size_t cw = (width + 1) / 2;
+	const size_t ch = (height + 1) / 2;
+	if ((CVPixelBufferGetPlaneCount(image) != 2) || !videotoolbox_plane16(sys, 0, width * height) ||
+	    !videotoolbox_plane16(sys, 1, cw * ch) || !videotoolbox_plane16(sys, 2, cw * ch))
+		return FALSE;
+	const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+	const size_t cStride = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
+	const BYTE *y = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+	const BYTE *c = CVPixelBufferGetBaseAddressOfPlane(image, 1);
+	if (!y || !c || (yStride < width * 2) || (cStride < cw * 4) ||
+	    (CVPixelBufferGetWidthOfPlane(image, 0) < width) ||
+	    (CVPixelBufferGetHeightOfPlane(image, 0) < height) ||
+	    (CVPixelBufferGetWidthOfPlane(image, 1) < cw) ||
+	    (CVPixelBufferGetHeightOfPlane(image, 1) < ch))
+		return FALSE;
+
+	for (size_t row = 0; row < height; row++)
+	{
+		const UINT16 *src = (const UINT16 *)(y + row * yStride);
+		UINT16 *dst = &sys->planes[0][row * width];
+		for (size_t col = 0; col < width; col++)
+			dst[col] = src[col] >> 6;
+	}
+	for (size_t row = 0; row < ch; row++)
+	{
+		const UINT16 *src = (const UINT16 *)(c + row * cStride);
+		UINT16 *u = &sys->planes[1][row * cw];
+		UINT16 *v = &sys->planes[2][row * cw];
+		for (size_t col = 0; col < cw; col++)
+		{
+			u[col] = src[2 * col] >> 6;
+			v[col] = src[2 * col + 1] >> 6;
+		}
+	}
+	for (size_t x = 0; x < 3; x++)
+		h264->pYUVData[x] = (BYTE *)sys->planes[x];
+	h264->iStride[0] = (UINT32)(width * 2);
+	h264->iStride[1] = (UINT32)(cw * 2);
+	h264->iStride[2] = (UINT32)(cw * 2);
+	h264->bitDepth = 10;
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
 static BOOL videotoolbox_map_image(H264_CONTEXT *h264)
 {
 	WINPR_ASSERT(h264);
@@ -658,12 +784,22 @@ static BOOL videotoolbox_map_image(H264_CONTEXT *h264)
 	const size_t width = CVPixelBufferGetWidth(image);
 	const size_t height = CVPixelBufferGetHeight(image);
 	if ((width == 0) || (height == 0) || (width > UINT32_MAX) || (height > UINT32_MAX) ||
-	    (CVPixelBufferGetPixelFormatType(image) != sys->pixelFormat) ||
-	    (CVPixelBufferGetPlaneCount(image) != 3))
+	    (CVPixelBufferGetPixelFormatType(image) != sys->pixelFormat))
 		return FALSE;
 	if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
 		return FALSE;
 	sys->imageLocked = TRUE;
+	h264->bitDepth = 8;
+	if (sys->bitDepth > 8)
+	{
+		if (!videotoolbox_map_image10(h264, image, width, height))
+			return FALSE;
+		h264->YUVWidth = (UINT32)width;
+		h264->YUVHeight = (UINT32)height;
+		return TRUE;
+	}
+	if (CVPixelBufferGetPlaneCount(image) != 3)
+		return FALSE;
 	for (size_t x = 0; x < 3; x++)
 	{
 		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, x);
@@ -1476,6 +1612,8 @@ static void videotoolbox_uninit(H264_CONTEXT *h264)
 		free(sys->sps[x].data);
 	for (size_t x = 0; x < ARRAYSIZE(sys->pps); x++)
 		free(sys->pps[x].data);
+	for (size_t x = 0; x < ARRAYSIZE(sys->planes); x++)
+		free(sys->planes[x]);
 	free(sys);
 	h264->pSystemData = nullptr;
 }
@@ -1485,8 +1623,8 @@ static BOOL videotoolbox_init(H264_CONTEXT *h264)
 {
 	WINPR_ASSERT(h264);
 
-	/* HEVC: 4:2:0 only (Main), in both directions; 8 bits (Main 10 is not wired up yet) */
-	if (h264->hevc444 || (h264->hevcBitDepth > 8))
+	/* HEVC: 4:2:0 only, in both directions; the decoder takes Main 10 too */
+	if (h264->hevc444 || (h264->Compressor && (h264->hevcBitDepth > 8)))
 		return FALSE;
 
 	if (h264->Compressor)
