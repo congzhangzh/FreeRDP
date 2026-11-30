@@ -114,6 +114,13 @@ typedef enum WINPR_C23_ENUM_TYPE(uint32_t)
 	RDPGFX_CAPVERSION_FRDP_2 = 0x00020000u, /**< Custom capversion for FreeRDP extensions: AV2
 		                                     * @since version 3.34.0 */
 #endif
+#if defined(WITH_GFX_AZURE)
+	RDPGFX_CAPVERSION_FRDP_3 =
+		0x00030000u, /**< Custom capversion for FreeRDP extensions: what the client decodes of
+		              * HEVC. INFO ONLY, NEVER CONFIRMED: a server reads its flags from the caps
+		              * advertise and confirms another set; one that does not know it skips it.
+		              * @since version 3.35.0 */
+#endif
 	RDPGFX_CAPVERSION_8 = 0x00080004u,   /**< [MS-RDPEGFX] 2.2.3.1 */
 	RDPGFX_CAPVERSION_81 = 0x00080105u,  /**< [MS-RDPEGFX] 2.2.3.2 */
 	RDPGFX_CAPVERSION_10 = 0x000A0002u,  /**< [MS-RDPEGFX] 2.2.3.3 */
@@ -168,6 +175,14 @@ typedef enum WINPR_C23_ENUM_TYPE(uint32_t)
 	 * RDPGFX_CAPVERSION_FRDP_2 (AV2) capability sets, the same flags for both */
 	RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED = 0x10000000U,
 	RDPGFX_CAPS_FLAG_AV1_I444_DISABLED = 0x20000000U
+#endif
+#if defined(WITH_GFX_AZURE)
+	,
+	/* Custom extension: only valid in RDPGFX_CAPVERSION_FRDP_3 (info only, never confirmed).
+	 * The client decodes 10-bit HEVC in every HEVC form it offers: Main 10, and RExt 4:4:4 10
+	 * when it offers HEVC 4:4:4. Without it a server sends 8-bit HEVC.
+	 * @since version 3.35.0 */
+	RDPGFX_CAPS_FLAG_HEVC_10BIT = 0x40000000U
 #endif
 } RDPGFX_CAPS_FLAG;
 

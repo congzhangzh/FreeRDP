@@ -501,7 +501,8 @@ static BOOL rdpgfx_is_capability_filtered(RDPGFX_PLUGIN* gfx, UINT32 caps)
 		RDPGFX_CAPVERSION_111,
 		RDPGFX_CAPVERSION_112,
 		RDPGFX_CAPVERSION_113,
-		RDPGFX_CAPVERSION_115
+		RDPGFX_CAPVERSION_115,
+		RDPGFX_CAPVERSION_FRDP_3 /* last: the bits of the other sets keep their meaning */
 #endif
 	};
 
@@ -561,6 +562,10 @@ static size_t rdpgfx_capset_rank(UINT32 order, UINT32 version)
 		case RDPGFX_CAPVERSION_113:
 		case RDPGFX_CAPVERSION_115:
 			return rdpgfx_codec_rank(order, RDPGFX_CODEC_ORDER_HEVC);
+		case RDPGFX_CAPVERSION_FRDP_3:
+			/* never confirmed: stays first, where a server that takes the last set it knows
+			 * never looks */
+			return RDPGFX_CODEC_ORDER_MAX_SLOTS + 1;
 #endif
 		default:
 		{
@@ -640,6 +645,31 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 		return ERROR_BAD_CONFIGURATION;
 
 	RDPGFX_CAPS_ADVERTISE_PDU pdu = { .capsSetCount = 0, .capsSets = capsSets };
+
+#if defined(WITH_GFX_AZURE)
+	const BOOL hevc = rdpgfx_hevc_enabled(gfx);
+	const BOOL hevc444 =
+	    hevc && freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxCodecHEVC444) &&
+	    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I444, FALSE);
+
+	/* FreeRDP's HEVC information, first in the list: info only, a server never confirms it */
+	if (hevc && !rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_3))
+	{
+		const BOOL tenBit =
+		    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I420_10BIT, FALSE) &&
+		    (!hevc444 ||
+		     freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I444_10BIT, FALSE));
+		if (tenBit)
+		{
+			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+			if (!capsSet)
+				return ERROR_BAD_CONFIGURATION;
+			capsSet->version = RDPGFX_CAPVERSION_FRDP_3;
+			capsSet->length = 0x4;
+			capsSet->flags = RDPGFX_CAPS_FLAG_HEVC_10BIT;
+		}
+	}
+#endif
 
 	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_8))
 	{
@@ -802,14 +832,10 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 	 * comes only in them, so a client that cannot scale (FreeRDP Web) offers them for HEVC too,
 	 * with RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE as 10.7. A client that asks for no HEVC offers
 	 * what it did before. */
-	const BOOL hevc = rdpgfx_hevc_enabled(gfx);
 	if (freerdp_image_scaling_supported() || hevc)
 	{
 		const UINT32 caps[] = { RDPGFX_CAPVERSION_111, RDPGFX_CAPVERSION_112, RDPGFX_CAPVERSION_113,
 			                    RDPGFX_CAPVERSION_115 };
-		const BOOL hevc444 =
-		    hevc && freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxCodecHEVC444) &&
-		    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I444, FALSE);
 
 		for (size_t x = 0; x < ARRAYSIZE(caps); x++)
 		{
@@ -934,6 +960,14 @@ static UINT rdpgfx_recv_caps_confirm_pdu(GENERIC_CHANNEL_CALLBACK* callback, wSt
 	Stream_Read_UINT32(s, capsSet.version); /* version (4 bytes) */
 	Stream_Read_UINT32(s, capsSet.length);  /* capsDataLength (4 bytes) */
 	Stream_Read_UINT32(s, capsSet.flags);   /* capsData (4 bytes) */
+#if defined(WITH_GFX_AZURE)
+	if (capsSet.version == RDPGFX_CAPVERSION_FRDP_3)
+	{
+		WLog_Print(gfx->base.log, WLOG_ERROR,
+		           "the server confirmed RDPGFX_CAPVERSION_FRDP_3, which is information only");
+		return ERROR_INVALID_DATA;
+	}
+#endif
 	gfx->TotalDecodedFrames = 0;
 	gfx->ConnectionCaps = capsSet;
 	if (context)
@@ -2862,9 +2896,13 @@ static UINT rdpgfx_recv_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStream* data)
 			break;
 
 		case RDPGFX_CMDID_CAPSCONFIRM:
+			/* without a confirmed set nothing is agreed: no cache offer, the error stays */
 			if ((error = rdpgfx_recv_caps_confirm_pdu(callback, s)))
+			{
 				WLog_Print(gfx->base.log, WLOG_ERROR,
 				           "rdpgfx_recv_caps_confirm_pdu failed with error %" PRIu32 "!", error);
+				break;
+			}
 
 			if ((error = rdpgfx_send_cache_offer(gfx)))
 				WLog_Print(gfx->base.log, WLOG_ERROR,

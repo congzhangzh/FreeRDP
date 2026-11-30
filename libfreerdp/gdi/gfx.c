@@ -1015,15 +1015,28 @@ static UINT gdi_SurfaceCommand_HEVC(rdpGdi* gdi, RdpgfxClientContext* context,
 		return ERROR_NOT_SUPPORTED;
 
 	/* HEVC 4:2:0 and 4:4:4 may need different decoders (the hardware ones and Media Foundation
-	 * often lack 4:4:4), follow the codec of each command. A switch starts with a key frame. */
+	 * often lack 4:4:4), follow the codec of each command. A switch starts with a key frame.
+	 * Where 10 bits are decodable the client said so (RDPGFX_CAPS_FLAG_HEVC_10BIT) and the
+	 * stream may have them: open a decoder that takes them. */
 	const UINT32 profile = (cmd->codecId == RDPGFX_CODECID_HEVC444) ? 1 : 0;
-	if (freerdp_hevc_context_get_option(surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_PROFILE) !=
-	    profile)
+	const UINT32 bitDepth = freerdp_codec_supported(gdi->context,
+	                                                profile ? FREERDP_CODEC_HEVC_I444_10BIT
+	                                                        : FREERDP_CODEC_HEVC_I420_10BIT,
+	                                                FALSE)
+	                            ? 10
+	                            : 8;
+	if ((freerdp_hevc_context_get_option(surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_PROFILE) !=
+	     profile) ||
+	    (freerdp_hevc_context_get_option(surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH) !=
+	     bitDepth))
 	{
 		if (!freerdp_hevc_context_set_option(surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_PROFILE,
-		                                     profile))
+		                                     profile) ||
+		    !freerdp_hevc_context_set_option(surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH,
+		                                     bitDepth))
 		{
-			WLog_ERR(TAG, "no HEVC %s decoder available", profile ? "4:4:4" : "4:2:0");
+			WLog_ERR(TAG, "no HEVC %s %" PRIu32 "-bit decoder available",
+			         profile ? "4:4:4" : "4:2:0", bitDepth);
 			return ERROR_NOT_SUPPORTED;
 		}
 		if (!freerdp_hevc_context_reset(surface->hevc, surface->width, surface->height))

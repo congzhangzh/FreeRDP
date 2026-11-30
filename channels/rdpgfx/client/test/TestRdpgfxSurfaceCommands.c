@@ -78,8 +78,9 @@ static UINT32 testCodecOrder = 0;
 /* FreeRDP_GfxCodecAV1Profile and FreeRDP_GfxCodecAV2Profile for the next test_open() */
 static UINT32 testAvProfile = 1;
 
-/* FreeRDP_GfxCodecHEVC for the next test_open() (4:4:4 stays off) */
+/* FreeRDP_GfxCodecHEVC and FreeRDP_GfxCodecHEVC444 for the next test_open() */
 static BOOL testHevc = FALSE;
+static BOOL testHevc444 = FALSE;
 
 static test_seen seen = WINPR_C_ARRAY_INIT;
 
@@ -380,8 +381,8 @@ static BOOL test_open(test_session* session, UINT32 version, wStream* s)
 #if defined(WITH_GFX_AZURE)
 	TEST_CHECK(
 	    freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxCodecHEVC, testHevc));
-	TEST_CHECK(
-	    freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxCodecHEVC444, FALSE));
+	TEST_CHECK(freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxCodecHEVC444,
+	                                     testHevc444));
 #endif
 
 	PDVC_PLUGIN_ENTRY pluginEntry = WINPR_FUNC_PTR_CAST(
@@ -739,6 +740,71 @@ static BOOL test_hevc_offer(wStream* s)
 	testHevc = FALSE;
 	return TRUE;
 }
+
+/* RDPGFX_CAPVERSION_FRDP_3 says "HEVC 10-bit": sent when HEVC is offered and every HEVC form
+ * offered decodes 10 bits, always first in the list (a server takes the last set it knows, and
+ * no server confirms this one), whatever the codec order. */
+static BOOL test_hevc_10bit_offer(wStream* s)
+{
+	const UINT32 orders[] = { 0, RDPGFX_CODEC_ORDER_HEVC | (RDPGFX_CODEC_ORDER_AVC444 << 4),
+		                      RDPGFX_CODEC_ORDER_AVC444 | (RDPGFX_CODEC_ORDER_HEVC << 4) };
+	for (UINT32 hevc = 0; hevc <= 1; hevc++)
+	{
+		for (UINT32 i444 = 0; i444 <= 1; i444++)
+		{
+			for (size_t o = 0; o < ARRAYSIZE(orders); o++)
+			{
+				test_session session = WINPR_C_ARRAY_INIT;
+				testHevc = hevc ? TRUE : FALSE;
+				testHevc444 = i444 ? TRUE : FALSE;
+				testCodecOrder = orders[o];
+				TEST_CHECK(test_open(&session, RDPGFX_CAPVERSION_107, s));
+				rdpContext* ctx = session.context;
+				const BOOL offered444 =
+				    i444 && freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I444, FALSE);
+				const BOOL want =
+				    hevc && freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I420, FALSE) &&
+				    freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I420_10BIT, FALSE) &&
+				    (!offered444 ||
+				     freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I444_10BIT, FALSE));
+				test_close(&session);
+
+				UINT32 flags = 0;
+				const BOOL has = offered_flags(RDPGFX_CAPVERSION_FRDP_3, &flags);
+				(void)fprintf(stderr,
+				              "HEVC %s, 4:4:4 %s, order 0x%" PRIx32 ": FRDP_3 %s at %" PRIu32
+				              " of %" PRIu32 ", flags 0x%08" PRIx32 "\n",
+				              hevc ? "on" : "off", i444 ? "on" : "off", orders[o],
+				              has ? "offered" : "not offered",
+				              caps_position(RDPGFX_CAPVERSION_FRDP_3), seen.capsCount, flags);
+				TEST_CHECK(has == want);
+				if (has)
+				{
+					TEST_CHECK(caps_position(RDPGFX_CAPVERSION_FRDP_3) == 0);
+					TEST_CHECK(flags == RDPGFX_CAPS_FLAG_HEVC_10BIT);
+				}
+				TEST_CHECK(classic_ascending());
+			}
+		}
+	}
+	testHevc = FALSE;
+	testHevc444 = FALSE;
+	testCodecOrder = 0;
+	return TRUE;
+}
+
+/* A server that confirms the information only set is refused */
+static BOOL test_frdp3_confirm_refused(wStream* s)
+{
+	test_session session = WINPR_C_ARRAY_INIT;
+	testHevc = TRUE;
+	(void)fprintf(stderr, "a confirm of RDPGFX_CAPVERSION_FRDP_3 must fail (errors expected):\n");
+	const BOOL opened = test_open(&session, RDPGFX_CAPVERSION_FRDP_3, s);
+	test_close(&session);
+	testHevc = FALSE;
+	TEST_CHECK(!opened);
+	return TRUE;
+}
 #endif
 
 int TestRdpgfxSurfaceCommands(int argc, char* argv[])
@@ -756,7 +822,7 @@ int TestRdpgfxSurfaceCommands(int argc, char* argv[])
 	if (!test_codec_order(s))
 		goto out;
 #if defined(WITH_GFX_AZURE)
-	if (!test_hevc_offer(s))
+	if (!test_hevc_offer(s) || !test_hevc_10bit_offer(s) || !test_frdp3_confirm_refused(s))
 		goto out;
 #endif
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
