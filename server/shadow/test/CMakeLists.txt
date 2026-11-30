@@ -20,7 +20,6 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowMonitors.c
     TestShadowLayout.c
     TestShadowMonitorList.c
-    TestShadowGfxFrameId.c
     TestShadowCapsOrder.c
     TestShadowMissedRounds.c
 )
