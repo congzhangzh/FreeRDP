@@ -1021,10 +1021,136 @@ static void hevc_encode_picture(BYTE* rgb)
 	}
 }
 
+/* An Annex B HEVC stream's first SPS ([H.265] 7.3.2.2.1): general_profile_idc, chroma_format_idc
+ * and the luma bit depth; FALSE without one. The emulation prevention bytes are skipped. */
+typedef struct
+{
+	const BYTE* data;
+	size_t size;
+	size_t pos; /* in bits */
+	int zeros;
+} hevc_bits;
+
+static BOOL hevc_bit(hevc_bits* b, UINT32* v)
+{
+	const size_t byte = b->pos / 8;
+	if (byte >= b->size)
+		return FALSE;
+	*v = (b->data[byte] >> (7 - (b->pos % 8))) & 1u;
+	b->pos++;
+	return TRUE;
+}
+
+static BOOL hevc_bits_read(hevc_bits* b, UINT32 n, UINT32* v)
+{
+	*v = 0;
+	for (UINT32 x = 0; x < n; x++)
+	{
+		UINT32 bit = 0;
+		if (!hevc_bit(b, &bit))
+			return FALSE;
+		*v = (*v << 1) | bit;
+	}
+	return TRUE;
+}
+
+static BOOL hevc_ue(hevc_bits* b, UINT32* v)
+{
+	UINT32 zeros = 0;
+	UINT32 bit = 0;
+	while (hevc_bit(b, &bit) && (bit == 0))
+	{
+		if (++zeros > 31)
+			return FALSE;
+	}
+	if (bit != 1)
+		return FALSE;
+	UINT32 rest = 0;
+	if (!hevc_bits_read(b, zeros, &rest))
+		return FALSE;
+	*v = (1u << zeros) - 1u + rest;
+	return TRUE;
+}
+
+static BOOL hevc_first_sps(const BYTE* data, size_t size, UINT32* profile, UINT32* chroma,
+                           UINT32* bitDepth)
+{
+	for (size_t x = 0; x + 5 < size; x++)
+	{
+		if ((data[x] != 0) || (data[x + 1] != 0) || (data[x + 2] != 1) ||
+		    (((data[x + 3] >> 1) & 0x3f) != 33))
+			continue;
+		/* the RBSP after the 2 byte NAL header, without emulation prevention bytes */
+		BYTE rbsp[256] = WINPR_C_ARRAY_INIT;
+		size_t n = 0;
+		int zeros = 0;
+		for (size_t y = x + 5; (y < size) && (n < sizeof(rbsp)); y++)
+		{
+			if ((zeros >= 2) && (data[y] == 3))
+			{
+				zeros = 0;
+				continue;
+			}
+			if ((zeros >= 2) && (data[y] <= 1))
+				break; /* the next start code */
+			zeros = (data[y] == 0) ? zeros + 1 : 0;
+			rbsp[n++] = data[y];
+		}
+		hevc_bits b = { rbsp, n, 0, 0 };
+		UINT32 v = 0;
+		UINT32 maxSubLayersMinus1 = 0;
+		UINT32 profileIdc = 0;
+		/* vps id, max_sub_layers_minus1, temporal_id_nesting; profile_tier_level: space, tier */
+		if (!hevc_bits_read(&b, 4, &v) || !hevc_bits_read(&b, 3, &maxSubLayersMinus1) ||
+		    !hevc_bits_read(&b, 1, &v) || !hevc_bits_read(&b, 3, &v) ||
+		    !hevc_bits_read(&b, 5, &profileIdc))
+			return FALSE;
+		/* the rest of the general profile (32 + 48 bits) and its level (8) */
+		b.pos += 32 + 48 + 8;
+		/* sub-layer flags and the sub-layers' profiles and levels */
+		UINT32 profilePresent = 0;
+		UINT32 levelPresent = 0;
+		UINT32 subPresent[8] = WINPR_C_ARRAY_INIT;
+		for (UINT32 i = 0; i < maxSubLayersMinus1; i++)
+		{
+			if (!hevc_bits_read(&b, 1, &profilePresent) || !hevc_bits_read(&b, 1, &levelPresent))
+				return FALSE;
+			subPresent[i] = (profilePresent << 1) | levelPresent;
+		}
+		if (maxSubLayersMinus1 > 0)
+			b.pos += 2u * (8u - maxSubLayersMinus1);
+		for (UINT32 i = 0; i < maxSubLayersMinus1; i++)
+			b.pos += ((subPresent[i] & 2u) ? 88u : 0u) + ((subPresent[i] & 1u) ? 8u : 0u);
+		UINT32 chromaIdc = 0;
+		UINT32 conformance = 0;
+		UINT32 depthMinus8 = 0;
+		if (!hevc_ue(&b, &v) || !hevc_ue(&b, &chromaIdc))
+			return FALSE;
+		if ((chromaIdc == 3) && !hevc_bits_read(&b, 1, &v))
+			return FALSE;
+		if (!hevc_ue(&b, &v) || !hevc_ue(&b, &v) || !hevc_bits_read(&b, 1, &conformance))
+			return FALSE;
+		for (int i = 0; (conformance != 0) && (i < 4); i++)
+		{
+			if (!hevc_ue(&b, &v))
+				return FALSE;
+		}
+		if (!hevc_ue(&b, &depthMinus8))
+			return FALSE;
+		*profile = profileIdc;
+		*chroma = chromaIdc;
+		*bitDepth = depthMinus8 + 8;
+		return TRUE;
+	}
+	return FALSE;
+}
+
 /* Each HEVC mode through the encoder this build has (Kvazaar where built) at QP 0 and back
  * through the decoder: the decoder sees the mode (chroma format, bit depth), and 4:4:4 keeps
- * every pixel's colour (the 1 pixel columns, the alternating blue) within 3. Skipped for a mode
- * no subsystem encodes or decodes. */
+ * every pixel's colour (the 1 pixel columns, the alternating blue) within 3. The stream's SPS
+ * says the mode: profile (Main 1, Main 10 2, RExt 4), chroma_format_idc (1 or 3) and the bit
+ * depth; where no subsystem decodes the mode (VideoToolbox and 4:4:4), that is the whole check.
+ * Skipped for a mode no subsystem encodes. */
 WINPR_ATTR_NODISCARD
 static BOOL testEncodeHEVCModes(void)
 {
@@ -1082,12 +1208,32 @@ static BOOL testEncodeHEVCModes(void)
 			goto next;
 		}
 
+		{
+			UINT32 profile = 0;
+			UINT32 chroma = 0;
+			UINT32 depth = 0;
+			const UINT32 wantProfile = modes[m].i444 ? 4 : ((modes[m].bitDepth > 8) ? 2 : 1);
+			if (!hevc_first_sps(data, size, &profile, &chroma, &depth) ||
+			    (profile != wantProfile) || (chroma != (modes[m].i444 ? 3u : 1u)) ||
+			    (depth != modes[m].bitDepth))
+			{
+				(void)fprintf(stderr,
+				              "[%s] %s: the stream's SPS says profile %" PRIu32
+				              ", chroma_format_idc %" PRIu32 ", %" PRIu32 " bits\n",
+				              __func__, modes[m].name, profile, chroma, depth);
+				goto next;
+			}
+			printf("%s %s: SPS profile %" PRIu32 ", chroma_format_idc %" PRIu32 ", %" PRIu32
+			       " bits\n",
+			       __func__, modes[m].name, profile, chroma, depth);
+		}
+
 		if (!h264_context_set_option(dec, H264_CONTEXT_OPTION_HEVC, TRUE) ||
 		    !h264_context_set_option(dec, H264_CONTEXT_OPTION_HEVC444, modes[m].i444) ||
 		    !h264_context_set_option(dec, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, modes[m].bitDepth))
 		{
-			(void)fprintf(stderr, "[%s] %s: no HEVC decoder for it, skipping\n", __func__,
-			              modes[m].name);
+			(void)fprintf(stderr, "[%s] %s: no HEVC decoder for it, the encoder's SPS only\n",
+			              __func__, modes[m].name);
 			ok = TRUE;
 			goto next;
 		}
