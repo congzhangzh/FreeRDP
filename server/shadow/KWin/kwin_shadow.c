@@ -74,6 +74,7 @@
 #include "zkde-screencast-unstable-v1-client-protocol.h"
 
 #include "kwin_shadow.h"
+#include "kwin_clipboard.h"
 #include "../shadow_layout.h"
 
 #define TAG SERVER_TAG("shadow.kwin")
@@ -1589,6 +1590,10 @@ static void kwin_registry_global(void* data, struct wl_registry* registry, uint3
 	WINPR_ASSERT(kwin);
 	WINPR_ASSERT(interface);
 
+	/* the clipboard's: ext_data_control_manager_v1 and the seat */
+	if (kwin_clipboard_global(kwin, registry, name, interface, version))
+		return;
+
 	/* KWin's protocols change between releases: what is bound depends on what is offered */
 	if (strcmp(interface, wl_output_interface.name) == 0)
 	{
@@ -2310,6 +2315,10 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 				kwin_apply_layout(kwin, &one);
 				(void)InterlockedIncrement(&kwin->layoutsTaken);
 			}
+			else if (kwin_clipboard_message(kwin, &message))
+			{
+				/* the clipboard's */
+			}
 			else if (message.id == KWIN_MSG_LAYOUT)
 			{
 				kwin_apply_layout(kwin, (const KWIN_LAYOUT*)message.context);
@@ -2428,6 +2437,8 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		pw_loop_leave(kwin->loop);
 	}
 
+	const BOOL clipboard = kwin_clipboard_start(kwin);
+
 	/* the outputs made for a client's monitors are all shared, each one listed */
 	subsystem->allMonitors = SHADOW_ALL_MONITORS_DEFAULT;
 	kwin_set_monitor_size(kwin);
@@ -2438,10 +2449,11 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 
 	WLog_INFO(TAG,
 	          "sharing KWin's output: %" PRIu32 "x%" PRIu32 ", PipeWire node %" PRIu32
-	          ", input %s, its size %s",
+	          ", input %s, its size %s, clipboard %s",
 	          kwin->width, kwin->height, output->nodeId,
 	          kwin->fakeInput ? "through fake_input" : "off",
-	          (kwin->device && kwin->management) ? "follows the client" : "fixed");
+	          (kwin->device && kwin->management) ? "follows the client" : "fixed",
+	          clipboard ? "through ext_data_control_v1" : "off");
 	return 1;
 }
 
@@ -2457,6 +2469,7 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 
 	/* the clients' threads send input on the connection: not while it goes */
 	EnterCriticalSection(&kwin->inputLock);
+	kwin_clipboard_free(kwin);
 	for (UINT32 i = 0; i < KWIN_SHADOW_MAX_OUTPUTS; i++)
 	{
 		kwin->outputs[i].kwin = kwin;
@@ -2524,6 +2537,11 @@ static int kwin_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 		return -1;
 
 	(void)ResetEvent(kwin->stopEvent);
+	if (!kwin_clipboard_thread_start(kwin))
+	{
+		WLog_ERR(TAG, "Failed to create the clipboard thread");
+		return -1;
+	}
 	kwin->thread = CreateThread(nullptr, 0, kwin_shadow_subsystem_thread, kwin, 0, nullptr);
 	if (!kwin->thread)
 	{
@@ -2547,6 +2565,7 @@ static int kwin_shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
 		(void)CloseHandle(kwin->thread);
 		kwin->thread = nullptr;
 	}
+	kwin_clipboard_thread_stop(kwin);
 	return 1;
 }
 
