@@ -145,13 +145,27 @@ struct mutter_shadow_subsystem
 	BOOL damageCheck;
 
 	/* The next frame's changes are staged here while the clients encode the surface
-	 * (mutter_on_process), then only those rectangles (backPending) are copied into the surface:
-	 * the surface stays the one picture. The subsystem thread's alone, the surface's size. */
+	 * (mutter_on_process), then only those rectangles (backPending) are copied into the surface
+	 * by the publisher thread: the surface stays the one picture. The surface's size; under
+	 * backLock (the PipeWire callback stages, the publisher moves). */
 	BYTE* back;
 	UINT32 backWidth;
 	UINT32 backHeight;
 	UINT32 backScanline;
 	REGION16 backPending;
+	UINT64 backStartNs;  /* when the first change of the pending frame was staged */
+	UINT64 backCopyNs;   /* the time its staging took */
+	BOOL refreshPending; /* the whole picture goes again (a client's refresh) */
+	CRITICAL_SECTION backLock;
+
+	/* The publisher thread waits for the clients to encode a frame, moves the staged changes
+	 * into the surface and publishes them, so the PipeWire loop (the subsystem thread) is never
+	 * held for an encode: held, PipeWire replaced a picture we had not taken yet with the next
+	 * buffer, and a window that closed left its last frame on the client. publishLock keeps a
+	 * resize of the surface (subsystem thread) out of a move and publish. */
+	HANDLE publishEvent;
+	HANDLE publishThread;
+	CRITICAL_SECTION publishLock;
 
 	/* libei, under eiLock: the client threads post input, the subsystem
 	 * thread reads its events */

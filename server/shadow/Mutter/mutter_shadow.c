@@ -1139,6 +1139,20 @@ static void mutter_cursor_update(mutterShadowSubsystem* mutter, const mutterOutp
 /* PipeWire                                                                  */
 /* ------------------------------------------------------------------------ */
 
+/* subsystem thread: the screen (the surface and the clients) at the desktop's new size, never
+ * during a move and publish of the publisher thread (mutter_publish_thread) */
+WINPR_ATTR_NODISCARD
+static BOOL mutter_resize_screen(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+	WINPR_ASSERT(mutter->common.server);
+
+	EnterCriticalSection(&mutter->publishLock);
+	const BOOL rc = shadow_screen_resize(mutter->common.server->screen);
+	LeaveCriticalSection(&mutter->publishLock);
+	return rc;
+}
+
 static void mutter_set_monitor_size(mutterShadowSubsystem* mutter)
 {
 	WINPR_ASSERT(mutter);
@@ -1263,7 +1277,7 @@ static void mutter_on_param_changed(void* data, uint32_t id, const struct spa_po
 	{
 		/* the monitor changed its mode: the clients get the new size */
 		mutter_set_monitor_size(mutter);
-		if (!shadow_screen_resize(mutter->common.server->screen))
+		if (!mutter_resize_screen(mutter))
 			WLog_ERR(TAG, "cannot resize the screen to %" PRIu32 "x%" PRIu32, mutter->width,
 			         mutter->height);
 	}
@@ -1447,6 +1461,8 @@ static BOOL mutter_back_ready(mutterShadowSubsystem* mutter, const rdpShadowSurf
 	return TRUE;
 }
 
+static void mutter_publish(mutterShadowSubsystem* mutter);
+
 static void mutter_on_process(void* data)
 {
 	const UINT64 captureStart = winpr_GetTickCount64NS();
@@ -1463,6 +1479,8 @@ static void mutter_on_process(void* data)
 	BOOL ready = FALSE;
 	struct pw_buffer* pb = nullptr;
 
+	/* the publisher thread moves staged changes under the same lock */
+	EnterCriticalSection(&mutter->backLock);
 	/* every queued buffer: no damage is lost when frames come faster */
 	while ((pb = pw_stream_dequeue_buffer(output->stream)) != nullptr)
 	{
@@ -1501,7 +1519,8 @@ static void mutter_on_process(void* data)
 			continue;
 		}
 
-		/* staged, no lock: the clients encode the surface meanwhile, which is only read here */
+		/* staged under backLock, not the surface's lock: the clients encode the surface
+		 * meanwhile, which is only read here (the publisher writes it under backLock too) */
 		if (!ready && !(ready = mutter_back_ready(mutter, surface)))
 		{
 			WLog_ERR(TAG, "no memory for the next frame");
@@ -1536,47 +1555,131 @@ static void mutter_on_process(void* data)
 		painted = TRUE;
 		(void)pw_stream_queue_buffer(output->stream, pb);
 	}
+	if (painted)
+	{
+		const UINT64 now = winpr_GetTickCount64NS();
+		if (mutter->backStartNs == 0)
+			mutter->backStartNs = captureStart;
+		mutter->backCopyNs += now - captureStart;
+	}
+	LeaveCriticalSection(&mutter->backLock);
 
 	if (!painted)
 		return;
 
-	/* Not under the clients list lock: the frame update waits until every client has encoded
-	 * the frame (an AV2 frame takes 40 to 120 ms, a key frame up to 800 ms), and the sound
-	 * thread needs the lock for each chunk it hands to the clients; it stalled, and PipeWire
-	 * dropped the sound. The update has a subscriber list of its own (see win_shadow.c). */
-	/* the clients are done with the surface's frame: the staged rectangles go into it, and only
-	 * they; the surface stays the one picture */
-	const UINT64 waitStart = winpr_GetTickCount64NS();
-	shadow_subsystem_frame_wait(&mutter->common);
-	const UINT64 waited = winpr_GetTickCount64NS() - waitStart;
-	EnterCriticalSection(&surface->lock);
-	UINT32 count = 0;
-	const RECTANGLE_16* rects = region16_rects(&mutter->backPending, &count);
-	for (UINT32 i = 0; i < count; i++)
-	{
-		const RECTANGLE_16* r = &rects[i];
-		const UINT32 right = MIN(r->right, surface->width);
-		const UINT32 bottom = MIN(r->bottom, surface->height);
-		for (UINT32 y = r->top; (y < bottom) && (r->left < right); y++)
-		{
-			const size_t at = 1ull * y * surface->scanline + 4ull * r->left;
-			memcpy(&surface->data[at], &mutter->back[at], 4ull * (right - r->left));
-		}
-	}
-	/* the clients took the region of the round before: this round's is the staged one */
-	if (!region16_copy(&surface->invalidRegion, &mutter->backPending))
-		WLog_ERR(TAG, "cannot mark the changed region");
-	LeaveCriticalSection(&surface->lock);
-	region16_clear(&mutter->backPending);
+	/* the publisher thread takes it from here (mutter_publish_thread): the PipeWire loop goes
+	 * on at once, so no buffer waits behind an encode */
+	mutter_publish(mutter);
+}
 
-	if (ArrayList_Count(server->clients) > 0)
+/* Publisher thread: once the clients are done with the surface's frame, the staged rectangles go
+ * into it, and only they (the surface stays the one picture), and the clients get them. Not
+ * under the clients list lock: the frame update waits until every client has encoded the frame
+ * (an AV2 frame takes 40 to 120 ms, a key frame up to 800 ms), and the sound thread needs the
+ * lock for each chunk it hands to the clients; it stalled, and PipeWire dropped the sound. The
+ * update has a subscriber list of its own (see win_shadow.c). */
+static void mutter_publish_staged(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
 	{
-		/* the capture: from PipeWire's buffer to the surface, without the wait */
-		mutter->common.captureStartNs = captureStart;
-		mutter->common.captureNs = winpr_GetTickCount64NS() - captureStart - waited;
-		/* the next frame is copied while they encode this one */
-		shadow_subsystem_frame_publish(&mutter->common);
+		/* the clients take the frame before; the PipeWire callback goes on staging meanwhile */
+		shadow_subsystem_frame_wait(&mutter->common);
+
+		EnterCriticalSection(&mutter->publishLock);
+		rdpShadowServer* server = mutter->common.server;
+		rdpShadowSurface* surface = server ? server->surface : nullptr;
+		BOOL moved = FALSE;
+		BOOL refresh = FALSE;
+		UINT64 startNs = 0;
+		UINT64 copyNs = 0;
+		if (surface)
+		{
+			EnterCriticalSection(&surface->lock);
+			EnterCriticalSection(&mutter->backLock);
+			/* staged for another size: the next frame after a resize comes whole */
+			if (mutter->back && (mutter->backWidth == surface->width) &&
+			    (mutter->backHeight == surface->height) &&
+			    (mutter->backScanline == surface->scanline) &&
+			    !region16_is_empty(&mutter->backPending))
+			{
+				UINT32 count = 0;
+				const RECTANGLE_16* rects = region16_rects(&mutter->backPending, &count);
+				for (UINT32 i = 0; i < count; i++)
+				{
+					const RECTANGLE_16* r = &rects[i];
+					const UINT32 right = MIN(r->right, surface->width);
+					const UINT32 bottom = MIN(r->bottom, surface->height);
+					for (UINT32 y = r->top; (y < bottom) && (r->left < right); y++)
+					{
+						const size_t at = 1ull * y * surface->scanline + 4ull * r->left;
+						memcpy(&surface->data[at], &mutter->back[at], 4ull * (right - r->left));
+					}
+				}
+				/* the clients took the region of the round before: this round's is the staged
+				 * one */
+				if (!region16_copy(&surface->invalidRegion, &mutter->backPending))
+					WLog_ERR(TAG, "cannot mark the changed region");
+				moved = TRUE;
+			}
+			region16_clear(&mutter->backPending);
+			/* a client's refresh: the whole picture, with what was staged */
+			refresh = mutter->refreshPending;
+			mutter->refreshPending = FALSE;
+			if (refresh)
+			{
+				if (!moved)
+					region16_clear(&surface->invalidRegion);
+				const RECTANGLE_16 all = { 0, 0, (UINT16)surface->width, (UINT16)surface->height };
+				if (!region16_union_rect(&surface->invalidRegion, &surface->invalidRegion, &all))
+					WLog_ERR(TAG, "cannot mark the screen changed");
+				moved = TRUE;
+			}
+			startNs = mutter->backStartNs;
+			copyNs = mutter->backCopyNs;
+			mutter->backStartNs = 0;
+			mutter->backCopyNs = 0;
+			LeaveCriticalSection(&mutter->backLock);
+			LeaveCriticalSection(&surface->lock);
+		}
+
+		if (moved && (ArrayList_Count(server->clients) > 0))
+		{
+			/* the capture: from PipeWire's buffers to the surface, without the waits */
+			mutter->common.captureStartNs = startNs;
+			mutter->common.captureNs = copyNs;
+			/* the next frame is staged while they encode this one */
+			shadow_subsystem_frame_publish(&mutter->common);
+		}
+		LeaveCriticalSection(&mutter->publishLock);
 	}
+}
+
+WINPR_ATTR_NODISCARD
+static DWORD WINAPI mutter_publish_thread(LPVOID arg)
+{
+	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)arg;
+	WINPR_ASSERT(mutter);
+	HANDLE events[] = { mutter->stopEvent, mutter->publishEvent };
+
+	while (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+	{
+		/* manual reset (WinPR has no auto-reset events): a frame staged after this is taken by
+		 * the next pass */
+		(void)ResetEvent(mutter->publishEvent);
+		mutter_publish_staged(mutter);
+	}
+	return 0;
+}
+
+/* a frame staged, or a refresh asked for: to the publisher thread, or at once on this loop
+ * (FREERDP_SHADOW_MUTTER_PUBLISHER=off, as before the thread) */
+static void mutter_publish(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+	if (mutter->publishThread)
+		(void)SetEvent(mutter->publishEvent);
+	else
+		mutter_publish_staged(mutter);
 }
 
 static void mutter_on_state_changed(WINPR_ATTR_UNUSED void* data,
@@ -2109,7 +2212,7 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 	if (resized || ((mutter->width > 0) && (mutter->height > 0)))
 	{
 		mutter_set_monitor_size(mutter);
-		if (mutter->common.server && !shadow_screen_resize(mutter->common.server->screen))
+		if (mutter->common.server && !mutter_resize_screen(mutter))
 			WLog_ERR(TAG, "cannot resize the screen to %" PRIu32 "x%" PRIu32, mutter->width,
 			         mutter->height);
 	}
@@ -2941,29 +3044,12 @@ static void mutter_shadow_refresh(mutterShadowSubsystem* mutter)
 	else
 		mutter_cursor_send_default(mutter);
 
-	rdpShadowServer* server = mutter->common.server;
-	rdpShadowSurface* surface = server ? server->surface : nullptr;
-	if (!surface)
-		return;
-
-	EnterCriticalSection(&surface->lock);
-	const RECTANGLE_16 all = { 0, 0, (UINT16)surface->width, (UINT16)surface->height };
-	if (!region16_union_rect(&surface->invalidRegion, &surface->invalidRegion, &all))
-		WLog_ERR(TAG, "cannot mark the screen changed");
-	LeaveCriticalSection(&surface->lock);
-
-	/* not under the clients list lock, as in mutter_on_process */
-	if (ArrayList_Count(server->clients) > 0)
-	{
-		/* the same picture again, no capture */
-		mutter->common.captureStartNs = 0;
-		mutter->common.captureNs = 0;
-		shadow_subsystem_frame_update(&mutter->common);
-	}
-
-	EnterCriticalSection(&surface->lock);
-	region16_clear(&surface->invalidRegion);
-	LeaveCriticalSection(&surface->lock);
+	/* the same picture again, by the publisher thread (the only one that publishes frames), so
+	 * the PipeWire loop is not held for its encode either */
+	EnterCriticalSection(&mutter->backLock);
+	mutter->refreshPending = TRUE;
+	LeaveCriticalSection(&mutter->backLock);
+	mutter_publish(mutter);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -4132,6 +4218,27 @@ static int mutter_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 		}
 	}
 
+	/* FREERDP_SHADOW_MUTTER_PUBLISHER=off: frames published on the PipeWire loop, as before the
+	 * publisher thread (a way back without a release, and the A of an A/B) */
+	const char* publisher = getenv("FREERDP_SHADOW_MUTTER_PUBLISHER");
+	if (publisher && (strcmp(publisher, "off") == 0))
+		WLog_INFO(TAG,
+		          "frames published on the PipeWire loop (FREERDP_SHADOW_MUTTER_PUBLISHER=off)");
+	else
+	{
+		mutter->publishEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+		if (mutter->publishEvent)
+			mutter->publishThread =
+			    CreateThread(nullptr, 0, mutter_publish_thread, mutter, 0, nullptr);
+		if (!mutter->publishThread)
+		{
+			WLog_ERR(TAG, "Failed to create the publisher thread");
+			return -1;
+		}
+		WLog_INFO(TAG, "frames published by their own thread: the PipeWire loop never waits for "
+		               "an encode");
+	}
+
 	mutter->thread = CreateThread(nullptr, 0, mutter_shadow_subsystem_thread, mutter, 0, nullptr);
 	if (!mutter->thread)
 	{
@@ -4154,6 +4261,19 @@ static int mutter_shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
 		(void)WaitForSingleObject(mutter->thread, INFINITE);
 		(void)CloseHandle(mutter->thread);
 		mutter->thread = nullptr;
+	}
+	/* after the subsystem thread: nothing is staged any more */
+	if (mutter->publishThread)
+	{
+		(void)SetEvent(mutter->stopEvent);
+		(void)WaitForSingleObject(mutter->publishThread, INFINITE);
+		(void)CloseHandle(mutter->publishThread);
+		mutter->publishThread = nullptr;
+	}
+	if (mutter->publishEvent)
+	{
+		(void)CloseHandle(mutter->publishEvent);
+		mutter->publishEvent = nullptr;
 	}
 
 	if (mutter->clipboardThread)
@@ -4447,6 +4567,8 @@ static void mutter_shadow_subsystem_free(rdpShadowSubsystem* subsystem)
 	free(mutter->cursorPixels);
 	free(mutter->back);
 	region16_uninit(&mutter->backPending);
+	DeleteCriticalSection(&mutter->backLock);
+	DeleteCriticalSection(&mutter->publishLock);
 	free(mutter);
 }
 
@@ -4468,6 +4590,19 @@ static rdpShadowSubsystem* mutter_shadow_subsystem_new(void)
 
 	if (!InitializeCriticalSectionAndSpinCount(&mutter->eiLock, 4000))
 	{
+		free(mutter);
+		return nullptr;
+	}
+	if (!InitializeCriticalSectionAndSpinCount(&mutter->backLock, 4000))
+	{
+		DeleteCriticalSection(&mutter->eiLock);
+		free(mutter);
+		return nullptr;
+	}
+	if (!InitializeCriticalSectionAndSpinCount(&mutter->publishLock, 4000))
+	{
+		DeleteCriticalSection(&mutter->backLock);
+		DeleteCriticalSection(&mutter->eiLock);
 		free(mutter);
 		return nullptr;
 	}
