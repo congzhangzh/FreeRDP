@@ -122,6 +122,10 @@ FREERDP_LOCAL void multitransport_server_disconnect(rdpContext* context);
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL multitransport_ended_connection(const rdpMultitransport* multi);
 
+/** Milliseconds since a ready UDP tunnel last heard from the peer; 0 without a ready tunnel. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL UINT64 multitransport_tunnel_silent_ms(rdpMultitransport* multi);
+
 /** Tears down any tunnel, e.g. when the main connection goes away. */
 FREERDP_LOCAL void multitransport_reset(rdpMultitransport* multi);
 

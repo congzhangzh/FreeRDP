@@ -690,6 +690,18 @@ BOOL multitransport_ended_connection(const rdpMultitransport* multi)
 	return multi->endedConnection;
 }
 
+UINT64 multitransport_tunnel_silent_ms(rdpMultitransport* multi)
+{
+	WINPR_ASSERT(multi);
+	EnterCriticalSection(&multi->lock);
+	const UINT64 silence =
+	    (multi->reliable && (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY))
+	        ? rdpemt_get_silence_ms(multi->reliable)
+	        : 0;
+	LeaveCriticalSection(&multi->lock);
+	return silence;
+}
+
 void multitransport_reset(rdpMultitransport* multi)
 {
 	if (!multi)

@@ -111,6 +111,10 @@ FREERDP_LOCAL size_t rdpudp_get_send_window(const rdpUdp* udp);
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL UINT32 rdpudp_get_rtt(const rdpUdp* udp);
 
+/** Milliseconds since the last datagram from the peer, 0 unless the connection is established. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL UINT64 rdpudp_get_silence_ms(const rdpUdp* udp);
+
 /** Returns TRUE if the socket error indicates a transient datagram loss. */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdpudp_socket_error_is_transient(int error);

@@ -1746,6 +1746,15 @@ UINT32 rdpemt_get_request_id(const rdpEmt* emt)
 	return emt->requestId;
 }
 
+UINT64 rdpemt_get_silence_ms(rdpEmt* emt)
+{
+	WINPR_ASSERT(emt);
+	EnterCriticalSection(&emt->lock);
+	const UINT64 silence = emt->udp ? rdpudp_get_silence_ms(emt->udp) : 0;
+	LeaveCriticalSection(&emt->lock);
+	return silence;
+}
+
 UINT32 rdpemt_get_serial(const rdpEmt* emt)
 {
 	WINPR_ASSERT(emt);

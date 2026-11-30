@@ -175,6 +175,10 @@ FREERDP_LOCAL void rdpemt_clear_receiver(rdpEmt* emt);
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL UINT32 rdpemt_take_direct_bytes(rdpEmt* emt);
 
+/** Milliseconds since the tunnel last heard from the peer, 0 before it is up. Thread safe. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL UINT64 rdpemt_get_silence_ms(rdpEmt* emt);
+
 #else
 
 /* Built without UDP multitransport: requests are declined and no tunnel ever exists. */
@@ -251,6 +255,12 @@ WINPR_ATTR_NODISCARD
 static inline BOOL rdpemt_flush(WINPR_ATTR_UNUSED rdpEmt* emt)
 {
 	return FALSE;
+}
+
+WINPR_ATTR_NODISCARD
+static inline UINT64 rdpemt_get_silence_ms(WINPR_ATTR_UNUSED rdpEmt* emt)
+{
+	return 0;
 }
 
 #endif

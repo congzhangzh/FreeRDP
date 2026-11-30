@@ -3379,6 +3379,15 @@ UINT32 rdpudp_get_rtt(const rdpUdp* udp)
 	return (udp->srtt > 0) ? udp->srtt : 1;
 }
 
+UINT64 rdpudp_get_silence_ms(const rdpUdp* udp)
+{
+	WINPR_ASSERT(udp);
+	if (udp->state != RDPUDP_STATE_ESTABLISHED)
+		return 0;
+	const UINT64 now = now_ms(udp);
+	return (now > udp->lastReceived) ? now - udp->lastReceived : 0;
+}
+
 UINT32 rdpudp_get_timeout(const rdpUdp* udp)
 {
 	WINPR_ASSERT(udp);

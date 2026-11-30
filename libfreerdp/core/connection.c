@@ -798,12 +798,28 @@ static BOOL rdp_client_reconnect_via_broker(rdpRdp* rdp, BOOL* viaBroker)
 /* Pause before reconnecting a connection that its UDP tunnel ended, see rdp_client_reconnect. */
 #define TUNNEL_RECONNECT_PAUSE_MS 2000
 
+/* A server that sends the picture notices a dead UDP path first: its retransmits give up (10 of
+ * them, the timeout capped at 2 s; or the 16.5 s peer timeout) and it ends the connection, so this
+ * client sees only TCP end. 14.6 s passed between the loss and the server's end on a CI runner, and
+ * by those limits it stays under about 20 s. A ready tunnel that heard nothing for that long when
+ * TCP ended had died first. A live tunnel hears at least every 4 s (keepalives), so the silence
+ * must be two of those intervals at least; longer than 30 s it is this client that was away (a
+ * sleep), and UDP is tried again. */
+#define TUNNEL_SILENT_MIN_MS 8000u
+#define TUNNEL_SILENT_MAX_MS 30000u
+
 BOOL rdp_client_reconnect(rdpRdp* rdp)
 {
 	/* A connection ended by its UDP tunnel closes TCP cleanly, and the server starts tearing
 	 * the session down at once. Windows drops a reconnect that arrives during that teardown,
 	 * and the auto-reconnect then waits out its whole retry delay. */
-	const BOOL tunnelEnded = multitransport_ended_connection(rdp->multitransport);
+	const UINT64 silent = multitransport_tunnel_silent_ms(rdp->multitransport);
+	const BOOL tunnelDied = (silent >= TUNNEL_SILENT_MIN_MS) && (silent <= TUNNEL_SILENT_MAX_MS);
+	if (tunnelDied)
+		WLog_INFO(TAG,
+		          "the UDP tunnel heard nothing for %" PRIu64 " ms before the connection ended",
+		          silent);
+	const BOOL tunnelEnded = multitransport_ended_connection(rdp->multitransport) || tunnelDied;
 
 	if (!rdp_client_disconnect_and_clear(rdp))
 		return FALSE;
