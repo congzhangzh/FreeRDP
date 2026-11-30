@@ -147,6 +147,9 @@ addtargetwithresourcefile(${MODULE_NAME} "FALSE" "${FREERDP_VERSION}" SRCS)
 
 if(WITH_SHADOW_USB)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_USB)
+  # the USB/IP wire format, shared with the urbdrc client's usbip backend
+  target_include_directories(${MODULE_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/channels/urbdrc/common)
+  target_link_libraries(${MODULE_NAME} PRIVATE urbdrc-common)
 endif()
 
 if(WITH_SHADOW_DRIVE)
