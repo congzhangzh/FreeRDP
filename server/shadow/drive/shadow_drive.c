@@ -44,6 +44,7 @@
 #include <freerdp/server/rdpdr.h>
 
 #include "shadow_drive.h"
+#include "shadow_drive_fuse.h"
 #include "shadow_drive_names.h"
 
 #define TAG SERVER_TAG("shadow.drive")
@@ -58,7 +59,7 @@ typedef struct
 	UINT32 deviceId;
 	char name[SHADOW_DRIVE_NAME_MAX + 4]; /* with "-<n>" */
 	char path[PATH_MAX];                  /* ~/RemoteDrives/<name> */
-	BOOL mounted;
+	ShadowDriveFuse* fuse;                /* its mount, NULL if it has none */
 } ShadowDrive;
 
 typedef struct
@@ -201,9 +202,15 @@ static void drive_clean_stale(void)
 	(void)closedir(dir);
 }
 
+static void drive_unmount(ShadowDrive* drive);
+
+/* ArrayList's free: the drive's mount goes with it */
 static void drive_free(void* obj)
 {
-	free(obj);
+	ShadowDrive* drive = obj;
+	if (drive)
+		drive_unmount(drive);
+	free(drive);
 }
 
 /* Is the name taken: a folder in ~/RemoteDrives, or a drive of a client of this server?
@@ -234,26 +241,137 @@ static BOOL drive_name_taken(const char* name, void* arg)
 	return FALSE;
 }
 
-/* Serves the drive's files at its folder. Not built yet: the drive is named and logged, and
- * nothing appears in the home. */
-static BOOL drive_mount(DriveClient* dc, ShadowDrive* drive)
+/* The drive's files at its folder: ~/RemoteDrives (0700) and the drive's own empty folder (0700),
+ * a FUSE mount on it */
+static ShadowDriveFuse* drive_mount(DriveClient* dc, ShadowDrive* drive)
 {
 	WINPR_ASSERT(dc);
 	WINPR_ASSERT(drive);
-	WLog_INFO(TAG, "drive %" PRIu32 " '%s' would be %s: serving its files is not built yet",
-	          drive->deviceId, drive->name, drive->path);
-	return FALSE;
+	if ((mkdir(g_drive.root, 0700) != 0) && (errno != EEXIST))
+	{
+		WLog_WARN(TAG, "cannot make %s: %s", g_drive.root, strerror(errno));
+		return nullptr;
+	}
+	if (mkdir(drive->path, 0700) != 0)
+	{
+		WLog_WARN(TAG, "cannot make %s: %s", drive->path, strerror(errno));
+		return nullptr;
+	}
+	ShadowDriveFuse* fuse = shadow_drive_fuse_new(dc->rdpdr, drive->deviceId, drive->path);
+	if (!fuse)
+	{
+		(void)rmdir(drive->path);
+		(void)rmdir(g_drive.root);
+		return nullptr;
+	}
+	WLog_INFO(TAG, "drive %" PRIu32 " '%s' is at %s", drive->deviceId, drive->name, drive->path);
+	return fuse;
 }
 
 static void drive_unmount(ShadowDrive* drive)
 {
 	WINPR_ASSERT(drive);
-	if (!drive->mounted)
+	if (!drive->fuse)
 		return;
-	if (!fuse_unmount(drive->path))
-		WLog_WARN(TAG, "cannot unmount %s", drive->path);
+	shadow_drive_fuse_free(drive->fuse);
+	drive->fuse = nullptr;
 	(void)rmdir(drive->path);
-	drive->mounted = FALSE;
+	/* only once the last drive is gone */
+	(void)rmdir(g_drive.root);
+}
+
+/* the mount of the client's drive, NULL if it has none: the rdpdr channel's thread alone makes
+ * and frees them (and the channel is stopped before its client's drives go) */
+static ShadowDriveFuse* drive_fuse_of(RdpdrServerContext* context, UINT32 deviceId)
+{
+	DriveClient* dc = context->data;
+	ShadowDriveFuse* fuse = nullptr;
+	if (!dc)
+		return nullptr;
+	EnterCriticalSection(&g_drive.lock);
+	const size_t count = ArrayList_Count(dc->drives);
+	for (size_t i = 0; i < count; i++)
+	{
+		const ShadowDrive* drive = ArrayList_GetItem(dc->drives, i);
+		if (drive && (drive->deviceId == deviceId))
+		{
+			fuse = drive->fuse;
+			break;
+		}
+	}
+	LeaveCriticalSection(&g_drive.lock);
+	return fuse;
+}
+
+static void on_query_directory_complete(RdpdrServerContext* context, void* callbackData,
+                                        UINT32 ioStatus, FILE_DIRECTORY_INFORMATION* fdi)
+{
+	ShadowDriveRequestData* data = callbackData;
+	ShadowDriveFuse* fuse = data ? drive_fuse_of(context, data->deviceId) : nullptr;
+	if (fuse)
+		shadow_drive_fuse_query_directory_complete(fuse, data->requestId, ioStatus, fdi);
+	/* a listing completes once per entry, then once more without one */
+	if ((ioStatus != 0) || !fdi)
+		free(data);
+}
+
+static void on_open_file_complete(RdpdrServerContext* context, void* callbackData, UINT32 ioStatus,
+                                  UINT32 deviceId, UINT32 fileId)
+{
+	WINPR_UNUSED(deviceId);
+	ShadowDriveRequestData* data = callbackData;
+	ShadowDriveFuse* fuse = data ? drive_fuse_of(context, data->deviceId) : nullptr;
+	if (fuse)
+		shadow_drive_fuse_open_file_complete(fuse, data->requestId, ioStatus, fileId);
+	free(data);
+}
+
+static void on_read_file_complete(RdpdrServerContext* context, void* callbackData, UINT32 ioStatus,
+                                  const char* buffer, UINT32 length)
+{
+	ShadowDriveRequestData* data = callbackData;
+	ShadowDriveFuse* fuse = data ? drive_fuse_of(context, data->deviceId) : nullptr;
+	if (fuse)
+		shadow_drive_fuse_read_file_complete(fuse, data->requestId, ioStatus, buffer, length);
+	free(data);
+}
+
+static void on_write_file_complete(RdpdrServerContext* context, void* callbackData, UINT32 ioStatus,
+                                   UINT32 bytesWritten)
+{
+	ShadowDriveRequestData* data = callbackData;
+	ShadowDriveFuse* fuse = data ? drive_fuse_of(context, data->deviceId) : nullptr;
+	if (fuse)
+		shadow_drive_fuse_write_file_complete(fuse, data->requestId, ioStatus, bytesWritten);
+	free(data);
+}
+
+static void on_status_complete(RdpdrServerContext* context, void* callbackData, UINT32 ioStatus)
+{
+	ShadowDriveRequestData* data = callbackData;
+	ShadowDriveFuse* fuse = data ? drive_fuse_of(context, data->deviceId) : nullptr;
+	if (fuse)
+		shadow_drive_fuse_status_complete(fuse, data->requestId, ioStatus);
+	free(data);
+}
+
+static void on_volume_complete(RdpdrServerContext* context, void* callbackData, UINT32 ioStatus,
+                               UINT64 totalBytes, UINT64 availableBytes)
+{
+	ShadowDriveRequestData* data = callbackData;
+	ShadowDriveFuse* fuse = data ? drive_fuse_of(context, data->deviceId) : nullptr;
+	if (fuse)
+		shadow_drive_fuse_volume_complete(fuse, data->requestId, ioStatus, totalBytes,
+		                                  availableBytes);
+	free(data);
+}
+
+/* a close: nobody waits for it */
+static void on_close_file_complete(RdpdrServerContext* context, void* callbackData, UINT32 ioStatus)
+{
+	WINPR_UNUSED(context);
+	WINPR_UNUSED(ioStatus);
+	free(callbackData);
 }
 
 static UINT on_drive_create(RdpdrServerContext* context, const RdpdrDevice* device)
@@ -276,6 +394,18 @@ static UINT on_drive_create(RdpdrServerContext* context, const RdpdrDevice* devi
 		return CHANNEL_RC_OK;
 	}
 
+	for (size_t i = 0; i < ArrayList_Count(dc->drives); i++)
+	{
+		const ShadowDrive* other = ArrayList_GetItem(dc->drives, i);
+		if (other && (other->deviceId == device->DeviceId))
+		{
+			WLog_WARN(TAG, "drive %" PRIu32 " announced twice: the first one stays",
+			          device->DeviceId);
+			free(drive);
+			return CHANNEL_RC_OK;
+		}
+	}
+
 	EnterCriticalSection(&g_drive.lock);
 	BOOL named =
 	    shadow_drive_unique(base, drive_name_taken, nullptr, drive->name, sizeof(drive->name));
@@ -296,7 +426,10 @@ static UINT on_drive_create(RdpdrServerContext* context, const RdpdrDevice* devi
 		free(drive);
 		return CHANNEL_RC_OK;
 	}
-	drive->mounted = drive_mount(dc, drive);
+	/* the rdpdr thread alone changes the drive after this */
+	drive->fuse = drive_mount(dc, drive);
+	if (!drive->fuse)
+		WLog_WARN(TAG, "drive %" PRIu32 " '%s' could not be mounted", drive->deviceId, drive->name);
 	return CHANNEL_RC_OK;
 }
 
@@ -313,8 +446,8 @@ static UINT on_drive_delete(RdpdrServerContext* context, UINT32 deviceId)
 		ShadowDrive* drive = ArrayList_GetItem(dc->drives, i);
 		if (drive && (drive->deviceId == deviceId))
 		{
-			drive_unmount(drive);
 			WLog_INFO(TAG, "drive %" PRIu32 " '%s' removed by the client", deviceId, drive->name);
+			/* unmounted by drive_free */
 			ArrayList_RemoveAt(dc->drives, i);
 			break;
 		}
@@ -333,13 +466,7 @@ static void drive_client_free(DriveClient* dc)
 			(void)dc->rdpdr->Stop(dc->rdpdr);
 		rdpdr_server_context_free(dc->rdpdr);
 	}
-	const size_t count = ArrayList_Count(dc->drives);
-	for (size_t i = 0; i < count; i++)
-	{
-		ShadowDrive* drive = ArrayList_GetItem(dc->drives, i);
-		if (drive)
-			drive_unmount(drive);
-	}
+	/* the channel's thread is gone: the drives are unmounted by drive_free */
 	ArrayList_Free(dc->drives);
 	free(dc);
 }
@@ -377,6 +504,15 @@ BOOL shadow_drive_client_init(rdpShadowClient* client)
 		obj->fnObjectFree = drive_free;
 	}
 	dc->rdpdr = rdpdr_server_context_new(client->vcm);
+	/* the drive calls with 64-bit offsets, nothing less (FreeRDP 3.33) */
+	if (dc->rdpdr && (!dc->rdpdr->DriveReadFileEx || !dc->rdpdr->DriveWriteFileEx ||
+	                  !dc->rdpdr->DriveRenameFileEx || !dc->rdpdr->DriveSetFileSize ||
+	                  !dc->rdpdr->DriveSetFileTimes || !dc->rdpdr->DriveQueryVolumeInformation))
+	{
+		WLog_WARN(TAG, "the rdpdr server has no 64-bit drive calls: no shared drives");
+		rdpdr_server_context_free(dc->rdpdr);
+		dc->rdpdr = nullptr;
+	}
 	if (!dc->drives || !dc->rdpdr)
 	{
 		drive_client_free(dc);
@@ -388,6 +524,17 @@ BOOL shadow_drive_client_init(rdpShadowClient* client)
 	dc->rdpdr->supported = RDPDR_DTYP_FILESYSTEM;
 	dc->rdpdr->OnDriveCreate = on_drive_create;
 	dc->rdpdr->OnDriveDelete = on_drive_delete;
+	dc->rdpdr->OnDriveQueryDirectoryComplete = on_query_directory_complete;
+	dc->rdpdr->OnDriveOpenFileComplete = on_open_file_complete;
+	dc->rdpdr->OnDriveReadFileComplete = on_read_file_complete;
+	dc->rdpdr->OnDriveWriteFileComplete = on_write_file_complete;
+	dc->rdpdr->OnDriveCloseFileComplete = on_close_file_complete;
+	dc->rdpdr->OnDriveCreateDirectoryComplete = on_status_complete;
+	dc->rdpdr->OnDriveDeleteDirectoryComplete = on_status_complete;
+	dc->rdpdr->OnDriveDeleteFileComplete = on_status_complete;
+	dc->rdpdr->OnDriveRenameFileComplete = on_status_complete;
+	dc->rdpdr->OnDriveSetFileInformationComplete = on_status_complete;
+	dc->rdpdr->OnDriveQueryVolumeInformationComplete = on_volume_complete;
 
 	EnterCriticalSection(&g_drive.lock);
 	if (!g_drive.cleaned)

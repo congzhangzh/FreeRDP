@@ -30,11 +30,13 @@ if(WITH_GFX_AZURE)
   set(TEST_SHADOW_HEVC_SRCS ../shadow_gfx_caps.c)
 endif()
 
-# shared drives (WITH_SHADOW_DRIVE only): the folder names and which mounts are this server's
+# shared drives (WITH_SHADOW_DRIVE only): the folder names, which mounts are this server's, and
+# a drive through a real FUSE mount against a fake client (skipped without /dev/fuse;
+# SHADOW_DRIVE_TEST_TIMEOUT=1 adds the 60 s no-answer case)
 set(TEST_SHADOW_DRIVE_SRCS "")
 if(WITH_SHADOW_DRIVE)
-  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowDriveNames.c)
-  set(TEST_SHADOW_DRIVE_SRCS ../drive/shadow_drive_names.c)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowDriveNames.c TestShadowDriveFuse.c)
+  set(TEST_SHADOW_DRIVE_SRCS ../drive/shadow_drive_names.c ../drive/shadow_drive_fuse.c)
 endif()
 
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
@@ -46,6 +48,9 @@ add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../
                               ${TEST_SHADOW_HEVC_SRCS} ${TEST_SHADOW_DRIVE_SRCS})
 
 target_link_libraries(${MODULE_NAME} PRIVATE freerdp-shadow freerdp winpr)
+if(WITH_SHADOW_DRIVE)
+  target_link_libraries(${MODULE_NAME} PRIVATE PkgConfig::FUSE3)
+endif()
 
 set_target_properties(${MODULE_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
 
