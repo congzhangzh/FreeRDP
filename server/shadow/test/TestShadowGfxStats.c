@@ -82,6 +82,32 @@ static BOOL test_zero_sent(void)
 	                   "ack delay -, encode -, in flight max 0 of 8");
 }
 
+/* Rounds held for the UDP tunnel's queue and stalls show at the end, each only when there was
+ * one: a TCP session's line stays as it was (the cases above). */
+WINPR_ATTR_NODISCARD
+static BOOL test_udp_held_and_stalls(void)
+{
+	SHADOW_GFX_STATS stats = { 0 };
+	stats.captured = 10;
+	stats.held = 4;
+	stats.udpHeld = 3;
+	if (!expect_line("udp held", &stats, 8, FALSE, 5000,
+	                 "gfx 5.0 s: captured 10 (2.0/s), sent 0 (0.0/s), held 4, merged 0, acks 0, "
+	                 "ack delay -, encode -, in flight max 0 of 8, udp held 3"))
+		return FALSE;
+
+	stats.stalls = 2;
+	if (!expect_line("udp held, stalls", &stats, 8, FALSE, 5000,
+	                 "gfx 5.0 s: captured 10 (2.0/s), sent 0 (0.0/s), held 4, merged 0, acks 0, "
+	                 "ack delay -, encode -, in flight max 0 of 8, udp held 3, stalls 2"))
+		return FALSE;
+
+	stats.udpHeld = 0;
+	return expect_line("stalls", &stats, 8, FALSE, 5000,
+	                   "gfx 5.0 s: captured 10 (2.0/s), sent 0 (0.0/s), held 4, merged 0, acks 0, "
+	                   "ack delay -, encode -, in flight max 0 of 8, stalls 2");
+}
+
 /* No time passed: no rates; no limit on the frames in flight. */
 WINPR_ATTR_NODISCARD
 static BOOL test_elapsed_zero(void)
@@ -337,9 +363,10 @@ int TestShadowGfxStats(int argc, char* argv[])
 	WINPR_UNUSED(argc);
 	WINPR_UNUSED(argv);
 
-	if (!test_normal() || !test_zero_sent() || !test_elapsed_zero() || !test_ring_wrap() ||
-	    !test_suspended_and_periods() || !test_limits() || !test_debug_switch() || !test_window() ||
-	    !test_window_next() || !test_wait())
+	if (!test_normal() || !test_zero_sent() || !test_udp_held_and_stalls() ||
+	    !test_elapsed_zero() || !test_ring_wrap() || !test_suspended_and_periods() ||
+	    !test_limits() || !test_debug_switch() || !test_window() || !test_window_next() ||
+	    !test_wait())
 		return -1;
 	return 0;
 }

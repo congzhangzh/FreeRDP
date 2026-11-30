@@ -70,8 +70,15 @@ typedef struct
 	UINT64 roundMaxNs;
 	UINT32 firstFrameId; /* the first and the last frame sent, when sent > 0 */
 	UINT32 lastFrameId;
+	UINT64 udpHeld; /* of the held rounds, those that waited for the UDP tunnel's queue */
+	UINT64 stalls;  /* held rounds that ended after more than SHADOW_GFX_STALL_RTTS round trips */
 	SHADOW_GFX_SENT_FRAME ring[SHADOW_GFX_STATS_RING];
 } SHADOW_GFX_STATS;
+
+/* a stall: frames held longer than this many round trips without a queue, and at least
+ * SHADOW_GFX_STALL_MIN_MS (shadow_client_send_frame) */
+#define SHADOW_GFX_STALL_RTTS 4u
+#define SHADOW_GFX_STALL_MIN_MS 100u
 
 /* One period's numbers as a program reads them (the stats socket, the stats channel): exact
  * integers, the averages rounded, 0 where there was nothing to average */

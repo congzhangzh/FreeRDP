@@ -85,7 +85,8 @@ struct rdp_shadow_encoder
 	UINT32 queueDepth;
 
 	/* GFX flow control (shadow_client.c): no new frame while maxInFlight frames are not
-	 * acknowledged (0: no limit). gfxHeld: a round's damage waits in the client's region.
+	 * acknowledged (0: no limit, nor any wait for a UDP tunnel's queue). gfxHeld: a round's
+	 * damage waits in the client's region.
 	 * maxInFlight follows the link (shadow_encoder_ack_delay()) unless
 	 * FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT fixes it (fixedInFlight). */
 	UINT32 maxInFlight;
@@ -100,6 +101,10 @@ struct rdp_shadow_encoder
 	UINT32 inFlightPeak; /* the most frames out in this second (shadow_client_gfx_must_wait) */
 	UINT64 lastAckTick;
 	BOOL gfxHeld;
+	/* the held rounds' start (0: none held), and whether the last wait was the UDP tunnel's
+	 * queue (shadow_client_gfx_must_wait) */
+	UINT64 heldSince;
+	BOOL udpQueueHeld;
 	BOOL everAcked; /* the client acknowledged a frame at least once */
 	BOOL warnedNoAck;
 	UINT64 statsLogged;

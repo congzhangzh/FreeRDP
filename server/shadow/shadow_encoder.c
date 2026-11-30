@@ -855,7 +855,8 @@ rdpShadowEncoder* shadow_encoder_new(rdpShadowClient* client)
 	}
 	{
 		/* like xrdp's XRDP_GFX_FRAMES_IN_FLIGHT, but sized to the link by default; the
-		 * variable fixes it, 0 turns the limit off */
+		 * variable fixes it, 0 turns the limit off, and with it the wait for a UDP tunnel's
+		 * queue (shadow_client_gfx_must_wait): there is one flow control */
 		// NOLINTNEXTLINE(concurrency-mt-unsafe)
 		const char* env = getenv("FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT");
 		encoder->maxInFlight = SHADOW_GFX_WINDOW_MIN;

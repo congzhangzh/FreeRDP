@@ -473,14 +473,24 @@ BOOL shadow_gfx_stats_format(const SHADOW_GFX_STATS* stats, UINT32 inFlightLimit
 	if (inFlightLimit > 0)
 		(void)snprintf(limit, sizeof(limit), " of %" PRIu32, inFlightLimit);
 
+	/* only when there were any: a TCP session's line stays as it was */
+	char udp[64] = WINPR_C_ARRAY_INIT;
+	if (stats->udpHeld > 0)
+		(void)snprintf(udp, sizeof(udp), ", udp held %" PRIu64, stats->udpHeld);
+	if (stats->stalls > 0)
+	{
+		const size_t used = strlen(udp);
+		(void)snprintf(&udp[used], sizeof(udp) - used, ", stalls %" PRIu64, stats->stalls);
+	}
+
 	const UINT64 seconds = div_round(elapsedMs, 100);
 	const int rc =
 	    snprintf(buffer, size,
 	             "gfx %" PRIu64 ".%" PRIu64 " s: captured %" PRIu64 " (%s/s), sent %" PRIu64
 	             " (%s/s), held %" PRIu64 ", merged %" PRIu64 ", acks %" PRIu64
-	             "%s, ack delay %s, encode %s, in flight max %" PRIu32 "%s%s",
+	             "%s, ack delay %s, encode %s, in flight max %" PRIu32 "%s%s%s",
 	             seconds / 10, seconds % 10, stats->captured, captured, stats->sent, sent,
 	             stats->held, stats->merged, stats->acks, acksSuspended ? " (suspended)" : "",
-	             delay, encode, stats->maxInFlight, limit, times);
+	             delay, encode, stats->maxInFlight, limit, times, udp);
 	return (rc > 0) && ((size_t)rc < size);
 }

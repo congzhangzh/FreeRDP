@@ -3843,6 +3843,28 @@ static void shadow_client_sound_thread_stop(rdpShadowClient* client)
  * the client showed old pictures, the sound and the pointer came late. Like xrdp, at most
  * maxInFlight frames go out without an acknowledgement; the damage of the rounds in between
  * waits in the client's region and goes out in one frame when an acknowledgement comes. */
+#if defined(WITH_RDPEUDP_SERVER)
+/* More than one round trip of data waits in the UDP tunnel's own queue, beyond what its
+ * congestion window lets out: a new frame would only wait behind it, so the round's damage is
+ * held as for a client behind on its acknowledgements (one flow control, the frames in flight's)
+ * and goes out merged once the queue is down. The tunnel's acknowledgements are frames' too, so
+ * the window sees a slow tunnel later; this sees it at once. Below SHADOW_UDP_QUEUE_MIN nothing
+ * is held: one frame of a changed screen may be that big by itself. */
+#define SHADOW_UDP_QUEUE_MIN (64u * 1024u)
+
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_udp_queue_over(rdpShadowClient* client)
+{
+	FreeRDP_UdpSendState state = WINPR_C_ARRAY_INIT;
+	state.size = sizeof(state);
+	if (!freerdp_peer_get_udp_send_state(client->context.peer, &state) ||
+	    (state.size < sizeof(state)) || (state.rateBytesPerSecond == 0) || (state.rttMs == 0))
+		return FALSE;
+	const UINT64 roundTrip = state.rateBytesPerSecond * state.rttMs / 1000u;
+	return state.queuedBytes > MAX(roundTrip, SHADOW_UDP_QUEUE_MIN);
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GFX_STATUS* status)
 {
@@ -3851,6 +3873,7 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 	rdpShadowEncoder* encoder = client->encoder;
 	WINPR_ASSERT(encoder);
 
+	encoder->udpQueueHeld = FALSE;
 	if ((encoder->maxInFlight == 0) || !status->gfxOpened || !client->areGfxCapsReady ||
 	    !freerdp_settings_get_bool(client->context.settings, FreeRDP_SupportGraphicsPipeline))
 		return FALSE;
@@ -3859,6 +3882,15 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 	const UINT32 inFlight = shadow_encoder_inflight_frames(encoder);
 	encoder->gfxStats.maxInFlight = MAX(encoder->gfxStats.maxInFlight, inFlight);
 	encoder->inFlightPeak = MAX(encoder->inFlightPeak, inFlight);
+#if defined(WITH_RDPEUDP_SERVER)
+	/* after the peaks: the window's sizing (shadow_gfx_window_next) still sees a second held
+	 * for the tunnel as one whose frames were out */
+	if (shadow_client_udp_queue_over(client))
+	{
+		encoder->udpQueueHeld = TRUE;
+		return TRUE;
+	}
+#endif
 	if (inFlight < encoder->maxInFlight)
 		return FALSE;
 
@@ -3980,8 +4012,22 @@ static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS*
 	if (!shadow_client_send_surface_update(client, status))
 		return FALSE;
 	if (encoder->gfxHeld && (encoder->gfxStats.sent != sent))
+	{
 		encoder->gfxStats.merged++;
+		/* a stall: held longer than SHADOW_GFX_STALL_RTTS round trips without a queue (the
+		 * lowest acknowledgement delay of the last minute or two), counted to show how a real link
+		 * fares */
+		UINT64 baseNs = encoder->ackDelayMinNs;
+		if ((encoder->ackDelayPrevMinNs != 0) &&
+		    ((baseNs == 0) || (encoder->ackDelayPrevMinNs < baseNs)))
+			baseNs = encoder->ackDelayPrevMinNs;
+		const UINT64 stallMs =
+		    MAX(SHADOW_GFX_STALL_MIN_MS, SHADOW_GFX_STALL_RTTS * baseNs / 1000000u);
+		if ((encoder->heldSince != 0) && (GetTickCount64() - encoder->heldSince > stallMs))
+			encoder->gfxStats.stalls++;
+	}
 	encoder->gfxHeld = FALSE;
+	encoder->heldSince = 0;
 	return TRUE;
 }
 
@@ -4230,8 +4276,12 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 						WLog_ERR(TAG, "Failed to handle surface update");
 						break;
 					}
+					if (!client->encoder->gfxHeld)
+						client->encoder->heldSince = GetTickCount64();
 					client->encoder->gfxHeld = TRUE;
 					client->encoder->gfxStats.held++;
+					if (client->encoder->udpQueueHeld)
+						client->encoder->gfxStats.udpHeld++;
 				}
 				else
 				{
