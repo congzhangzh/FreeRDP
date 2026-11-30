@@ -79,21 +79,12 @@ static BOOL usb_enabled(void)
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <arpa/inet.h>
 
 /* ------------------------------------------------------------------------------------------ */
-/* USB/IP (Linux's drivers/usb/usbip, usbip_common.h): big-endian, 48-byte headers */
+/* USB/IP (Linux's drivers/usb/usbip, usbip_common.h): big-endian, 48-byte headers; the wire
+ * format is shared with the urbdrc client's usbip backend (channels/urbdrc/common/usbip.h) */
 
-#define USBIP_CMD_SUBMIT 0x0001
-#define USBIP_CMD_UNLINK 0x0002
-#define USBIP_RET_SUBMIT 0x0003
-#define USBIP_RET_UNLINK 0x0004
-#define USBIP_DIR_OUT 0
-#define USBIP_DIR_IN 1
-#define USBIP_HEADER 48
-
-#define USB_SPEED_FULL 2
-#define USB_SPEED_HIGH 3
+#include "usbip.h"
 
 /* a request sent to the client, waiting for its completion */
 typedef enum
@@ -236,7 +227,7 @@ static BOOL vhci_attach(UsbClient* uc, ShadowUsbDevice* dev, BOOL highSpeed)
 	char text[64] = WINPR_C_ARRAY_INIT;
 	(void)_snprintf(text, sizeof(text), "%d %d %" PRIu32 " %d", port, sv[1],
 	                (UINT32)((1u << 16) | (dev->UsbDevice & 0xFFFF)),
-	                highSpeed ? USB_SPEED_HIGH : USB_SPEED_FULL);
+	                highSpeed ? USBIP_SPEED_HIGH : USBIP_SPEED_FULL);
 	if (!sysfs_write(uc->vhci, "attach", text))
 		goto fail;
 
@@ -324,54 +315,32 @@ static BOOL usbip_send(ShadowUsbDevice* dev, const BYTE* data, size_t length)
 	return TRUE;
 }
 
-static void put32(BYTE* p, UINT32 v)
-{
-	const UINT32 be = htonl(v);
-	memcpy(p, &be, 4);
-}
-
-static UINT32 get32(const BYTE* p)
-{
-	UINT32 be = 0;
-	memcpy(&be, p, 4);
-	return ntohl(be);
-}
-
 static BOOL ret_submit(ShadowUsbDevice* dev, UINT32 seqnum, INT32 status, const BYTE* data,
                        UINT32 actual)
 {
-	BYTE header[USBIP_HEADER] = WINPR_C_ARRAY_INIT;
-	put32(&header[0], USBIP_RET_SUBMIT);
-	put32(&header[4], seqnum);
-	put32(&header[20], (UINT32)status);
-	put32(&header[24], actual); /* actual_length; start_frame, packets, errors 0 */
-	if (!usbip_send(dev, header, sizeof(header)))
+	BYTE header[USBIP_HEADER_LENGTH] = WINPR_C_ARRAY_INIT;
+	/* actual_length; start_frame, packets, errors 0 */
+	const USBIP_HEADER h = {
+		.command = USBIP_RET_SUBMIT, .seqnum = seqnum, .status = status, .actual_length = actual
+	};
+	if (!usbip_header_write(header, &h) || !usbip_send(dev, header, sizeof(header)))
 		return FALSE;
 	return (actual == 0) || !data || usbip_send(dev, data, actual);
 }
 
 static BOOL ret_unlink(ShadowUsbDevice* dev, UINT32 seqnum, INT32 status)
 {
-	BYTE header[USBIP_HEADER] = WINPR_C_ARRAY_INIT;
-	put32(&header[0], USBIP_RET_UNLINK);
-	put32(&header[4], seqnum);
-	put32(&header[20], (UINT32)status);
+	BYTE header[USBIP_HEADER_LENGTH] = WINPR_C_ARRAY_INIT;
+	const USBIP_HEADER h = { .command = USBIP_RET_UNLINK, .seqnum = seqnum, .status = status };
+	if (!usbip_header_write(header, &h))
+		return FALSE;
 	return usbip_send(dev, header, sizeof(header));
 }
 
+/* success, a stall, a cancel; anything else is a protocol error (-EPROTO) */
 static INT32 usbd_to_errno(const URBDRC_SERVER_COMPLETION* c)
 {
-	switch (c->UsbdStatus)
-	{
-		case URBDRC_USBD_STATUS_SUCCESS:
-			return (c->HResult < 0) ? -EPROTO : 0;
-		case URBDRC_USBD_STATUS_STALL_PID:
-			return -EPIPE;
-		case URBDRC_USBD_STATUS_CANCELED:
-			return -ECONNRESET;
-		default:
-			return -EPROTO;
-	}
+	return usbip_status_from_usbd(c->UsbdStatus, c->HResult);
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -422,14 +391,14 @@ static BOOL send_built(UsbClient* uc, ShadowUsbDevice* dev, UsbPending* req, wSt
 static BOOL handle_submit(UsbClient* uc, ShadowUsbDevice* dev, const BYTE* h, const BYTE* data,
                           UINT32 dataLength)
 {
-	const UINT32 seqnum = get32(&h[4]);
-	const BOOL in = (get32(&h[12]) == USBIP_DIR_IN);
-	const UINT32 ep = get32(&h[16]);
-	const UINT32 length = get32(&h[24]);
-	const UINT32 packets = get32(&h[32]);
+	const UINT32 seqnum = usbip_get32(&h[4]);
+	const BOOL in = (usbip_get32(&h[12]) == USBIP_DIR_IN);
+	const UINT32 ep = usbip_get32(&h[16]);
+	const UINT32 length = usbip_get32(&h[24]);
+	const UINT32 packets = usbip_get32(&h[32]);
 	const BYTE* setup = &h[40];
 
-	if ((packets != 0) && (packets != 0xFFFFFFFF))
+	if (USBIP_IS_ISO_PACKETS(packets))
 	{
 		/* isochronous: not in this version */
 		return ret_submit(dev, seqnum, -EPIPE, nullptr, 0);
@@ -546,8 +515,8 @@ static BOOL handle_submit(UsbClient* uc, ShadowUsbDevice* dev, const BYTE* h, co
 
 static BOOL handle_unlink(UsbClient* uc, ShadowUsbDevice* dev, const BYTE* h)
 {
-	const UINT32 seqnum = get32(&h[4]);
-	const UINT32 victim = get32(&h[20]);
+	const UINT32 seqnum = usbip_get32(&h[4]);
+	const UINT32 victim = usbip_get32(&h[20]);
 	const size_t count = ArrayList_Count(dev->pending);
 	for (size_t i = 0; i < count; i++)
 	{
@@ -589,17 +558,17 @@ static BOOL device_read(UsbClient* uc, ShadowUsbDevice* dev)
 	BYTE* buffer = Stream_Buffer(dev->rx);
 	const size_t have = Stream_GetPosition(dev->rx);
 	size_t at = 0;
-	while (have - at >= USBIP_HEADER)
+	while (have - at >= USBIP_HEADER_LENGTH)
 	{
 		const BYTE* h = &buffer[at];
-		const UINT32 command = get32(&h[0]);
-		size_t need = USBIP_HEADER;
-		if ((command == USBIP_CMD_SUBMIT) && (get32(&h[12]) == USBIP_DIR_OUT))
-			need += get32(&h[24]);
-		const UINT32 packets = get32(&h[32]);
-		if ((command == USBIP_CMD_SUBMIT) && (packets != 0) && (packets != 0xFFFFFFFF) &&
-		    (packets < 1024))
-			need += 16ull * packets; /* iso descriptors */
+		const UINT32 command = usbip_get32(&h[0]);
+		size_t need = USBIP_HEADER_LENGTH;
+		if ((command == USBIP_CMD_SUBMIT) && (usbip_get32(&h[12]) == USBIP_DIR_OUT))
+			need += usbip_get32(&h[24]);
+		const UINT32 packets = usbip_get32(&h[32]);
+		if ((command == USBIP_CMD_SUBMIT) && USBIP_IS_ISO_PACKETS(packets) &&
+		    (packets < USBIP_MAX_ISO_PACKETS))
+			need += (size_t)USBIP_ISO_PACKET_LENGTH * packets; /* iso descriptors */
 		if (need > 16u * 1024u * 1024u)
 			return FALSE;
 		if (have - at < need)
@@ -607,7 +576,8 @@ static BOOL device_read(UsbClient* uc, ShadowUsbDevice* dev)
 
 		BOOL ok = TRUE;
 		if (command == USBIP_CMD_SUBMIT)
-			ok = handle_submit(uc, dev, h, h + USBIP_HEADER, (UINT32)(need - USBIP_HEADER));
+			ok = handle_submit(uc, dev, h, h + USBIP_HEADER_LENGTH,
+			                   (UINT32)(need - USBIP_HEADER_LENGTH));
 		else if (command == USBIP_CMD_UNLINK)
 			ok = handle_unlink(uc, dev, h);
 		else
