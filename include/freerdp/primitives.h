@@ -184,6 +184,15 @@ typedef pstatus_t (*fn_YUV444ToRGB_8u_P3AC4R_t)(const BYTE* WINPR_RESTRICT pSrc[
 	                                            const UINT32 srcStep[3], BYTE* WINPR_RESTRICT pDst,
 	                                            UINT32 dstStep, UINT32 DstFormat,
 	                                            const prim_size_t* WINPR_RESTRICT roi);
+/** Planar YUV with samples of bitDepth (8 to 16) bits, one native-endian 16-bit word each with
+ *  the value in the low bits (FFmpeg's yuv4xxp10, WebCodecs I420P10 / I444P10), to 8-bit RGB.
+ *  pSrc[] and pDst point at the top left of the whole picture and only rect is converted, so a
+ *  4:2:0 rectangle may start on an odd row or column. BT.709 full range: each colour is computed
+ *  from the n-bit samples and rounded once, no 8-bit YUV step in between.
+ */
+typedef pstatus_t (*fn_YUV16ToRGB_8u_t)(const BYTE* WINPR_RESTRICT pSrc[3], const UINT32 srcStep[3],
+	                                    UINT32 bitDepth, BYTE* WINPR_RESTRICT pDst, UINT32 dstStep,
+	                                    UINT32 DstFormat, const RECTANGLE_16* WINPR_RESTRICT rect);
 typedef pstatus_t (*fn_RGBToYUV420_8u_P3AC4R_t)(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat,
 	                                            UINT32 srcStep, BYTE* WINPR_RESTRICT pDst[3],
 	                                            const UINT32 dstStep[3],
@@ -308,6 +317,14 @@ typedef struct
 	 *  @version since 3.33.0
 	 */
 	WINPR_ATTR_NODISCARD fn_YUV444ToRGB_8u_P3AC4R_t I444ToRGB_8u;
+	/** \brief Convert a planar 4:2:0 picture with 8 to 16 bit samples (e.g. 10-bit HEVC) to RGB.
+	 *  @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD fn_YUV16ToRGB_8u_t I420P16ToRGB_8u;
+	/** \brief Convert a planar 4:4:4 picture with 8 to 16 bit samples (e.g. 10-bit HEVC) to RGB.
+	 *  @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD fn_YUV16ToRGB_8u_t I444P16ToRGB_8u;
 } primitives_t;
 
 typedef enum

@@ -568,6 +568,118 @@ static pstatus_t general_YUV444ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3
 	}
 }
 
+/* BT.709 full range for n-bit samples (H.273): Y = (2^n - 1) * E'y, C = (2^n - 1) * E'c + 2^(n-1).
+ * The coefficients take the samples straight to 8-bit colours (the factor 255 / (2^n - 1) is in
+ * them), in fixed point with YUV16_SHIFT fraction bits, so each colour is rounded once. */
+#define YUV16_SHIFT 24
+
+typedef struct
+{
+	INT64 y;
+	INT64 rv;
+	INT64 gu;
+	INT64 gv;
+	INT64 bu;
+	INT32 half;
+} yuv16_coeffs;
+
+WINPR_ATTR_NODISCARD
+static BOOL yuv16_coeffs_init(UINT32 bitDepth, yuv16_coeffs* WINPR_RESTRICT c)
+{
+	WINPR_ASSERT(c);
+	if ((bitDepth < 8) || (bitDepth > 16))
+		return FALSE;
+
+	const double kr = 0.2126;
+	const double kb = 0.0722;
+	const double kg = 1.0 - kr - kb;
+	const double scale = 255.0 / (double)((1u << bitDepth) - 1u) * (double)(1LL << YUV16_SHIFT);
+	/* all positive: + 0.5 rounds, no libm */
+	c->y = (INT64)(scale + 0.5);
+	c->rv = (INT64)(2.0 * (1.0 - kr) * scale + 0.5);
+	c->gu = (INT64)(2.0 * kb * (1.0 - kb) / kg * scale + 0.5);
+	c->gv = (INT64)(2.0 * kr * (1.0 - kr) / kg * scale + 0.5);
+	c->bu = (INT64)(2.0 * (1.0 - kb) * scale + 0.5);
+	c->half = (INT32)(1u << (bitDepth - 1u));
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
+static inline BYTE yuv16_clip(INT64 v)
+{
+	if (v < 0)
+		return 0;
+	v = (v + (1LL << (YUV16_SHIFT - 1))) >> YUV16_SHIFT;
+	return (v > 255) ? 255 : (BYTE)v;
+}
+
+static inline BYTE* yuv16_write_pixel(BYTE* WINPR_RESTRICT dst, UINT32 DstFormat, DWORD formatSize,
+                                      const yuv16_coeffs* WINPR_RESTRICT c, UINT16 Y, UINT16 U,
+                                      UINT16 V, fkt_writePixel writePixel)
+{
+	const INT64 y = c->y * Y;
+	const INT64 u = (INT32)U - c->half;
+	const INT64 v = (INT32)V - c->half;
+	const BYTE r = yuv16_clip(y + c->rv * v);
+	const BYTE g = yuv16_clip(y - c->gu * u - c->gv * v);
+	const BYTE b = yuv16_clip(y + c->bu * u);
+	return writePixel(dst, formatSize, DstFormat, r, g, b, 0);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL yuv16_rect_valid(const RECTANGLE_16* WINPR_RESTRICT rect)
+{
+	return rect && (rect->left <= rect->right) && (rect->top <= rect->bottom);
+}
+
+static pstatus_t general_YUV16ToRGB_8u(const BYTE* WINPR_RESTRICT pSrc[3], const UINT32 srcStep[3],
+                                       UINT32 bitDepth, BYTE* WINPR_RESTRICT pDst, UINT32 dstStep,
+                                       UINT32 DstFormat, const RECTANGLE_16* WINPR_RESTRICT rect,
+                                       UINT32 chromaShift)
+{
+	yuv16_coeffs c = WINPR_C_ARRAY_INIT;
+	if (!pSrc || !srcStep || !pDst || !yuv16_rect_valid(rect) || !yuv16_coeffs_init(bitDepth, &c))
+		return -1;
+
+	fkt_writePixel writePixel = getPixelWriteFunction(DstFormat, FALSE);
+	if (!writePixel)
+		return -1;
+	const DWORD formatSize = FreeRDPGetBytesPerPixel(DstFormat);
+
+	for (size_t y = rect->top; y < rect->bottom; y++)
+	{
+		const size_t cy = y >> chromaShift;
+		const UINT16* WINPR_RESTRICT pY = (const UINT16*)(pSrc[0] + y * srcStep[0]);
+		const UINT16* WINPR_RESTRICT pU = (const UINT16*)(pSrc[1] + cy * srcStep[1]);
+		const UINT16* WINPR_RESTRICT pV = (const UINT16*)(pSrc[2] + cy * srcStep[2]);
+		BYTE* WINPR_RESTRICT pRGB = pDst + y * dstStep + rect->left * formatSize;
+
+		for (size_t x = rect->left; x < rect->right; x++)
+		{
+			const size_t cx = x >> chromaShift;
+			pRGB = yuv16_write_pixel(pRGB, DstFormat, formatSize, &c, pY[x], pU[cx], pV[cx],
+			                         writePixel);
+		}
+	}
+	return PRIMITIVES_SUCCESS;
+}
+
+static pstatus_t general_I420P16ToRGB_8u(const BYTE* WINPR_RESTRICT pSrc[3],
+                                         const UINT32 srcStep[3], UINT32 bitDepth,
+                                         BYTE* WINPR_RESTRICT pDst, UINT32 dstStep,
+                                         UINT32 DstFormat, const RECTANGLE_16* WINPR_RESTRICT rect)
+{
+	return general_YUV16ToRGB_8u(pSrc, srcStep, bitDepth, pDst, dstStep, DstFormat, rect, 1);
+}
+
+static pstatus_t general_I444P16ToRGB_8u(const BYTE* WINPR_RESTRICT pSrc[3],
+                                         const UINT32 srcStep[3], UINT32 bitDepth,
+                                         BYTE* WINPR_RESTRICT pDst, UINT32 dstStep,
+                                         UINT32 DstFormat, const RECTANGLE_16* WINPR_RESTRICT rect)
+{
+	return general_YUV16ToRGB_8u(pSrc, srcStep, bitDepth, pDst, dstStep, DstFormat, rect, 0);
+}
+
 /**
  * Convert a plain YUV444 picture, as produced by AV1 decoders, to RGB.
  *
@@ -2488,6 +2600,8 @@ void primitives_init_YUV(primitives_t* WINPR_RESTRICT prims)
 	prims->RGBToYUV444_8u_P3AC4R = general_RGBToYUV444_8u_P3AC4R;
 	prims->RGBToI444_8u = general_RGBToI444_8u;
 	prims->I444ToRGB_8u = general_I444ToRGB_8u;
+	prims->I420P16ToRGB_8u = general_I420P16ToRGB_8u;
+	prims->I444P16ToRGB_8u = general_I444P16ToRGB_8u;
 	prims->YUV420CombineToYUV444 = general_YUV420CombineToYUV444;
 	prims->YUV444SplitToYUV420 = general_YUV444SplitToYUV420;
 	prims->RGBToAVC444YUV = general_RGBToAVC444YUV;
