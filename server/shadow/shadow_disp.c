@@ -168,6 +168,8 @@ static UINT shadow_disp_monitor_layout(DispServerContext* context,
 			monitors[x].width = (INT32)MIN(m->Width, (UINT32)SHADOW_DISP_MAX_SIDE);
 			monitors[x].height = (INT32)MIN(m->Height, (UINT32)SHADOW_DISP_MAX_SIDE);
 			monitors[x].is_primary = (m->Flags & DISPLAY_CONTROL_MONITOR_PRIMARY) ? 1 : 0;
+			monitors[x].attributes.desktopScaleFactor = m->DesktopScaleFactor;
+			monitors[x].attributes.deviceScaleFactor = m->DeviceScaleFactor;
 		}
 		if (!subsystem->ClientLayout(subsystem, client, monitors, count))
 			WLog_WARN(TAG, "cannot follow the client to its %" PRIu32 " monitor(s)", count);

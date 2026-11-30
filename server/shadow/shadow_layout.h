@@ -254,6 +254,180 @@ extern "C"
 		return TRUE;
 	}
 
+	/** A client's desktop scale factor ([MS-RDPBCGR] 2.2.1.3.2 and [MS-RDPEDISP] 2.2.2.2.1:
+	 *  100 to 500 percent, else none) as a scale; 1.0 for none */
+	WINPR_ATTR_NODISCARD static inline double shadow_layout_client_scale(UINT32 desktopScaleFactor)
+	{
+		if ((desktopScaleFactor < 100) || (desktopScaleFactor > 500))
+			return 1.0;
+		return desktopScaleFactor / 100.0;
+	}
+
+	/** The scale of @a supported nearest to @a want (the smaller on a tie); 1.0 when there is
+	 *  none, or when @a want is 1.0 */
+	WINPR_ATTR_NODISCARD static inline double
+	shadow_layout_closest_scale(double want, const double* supported, size_t count)
+	{
+		if ((want == 1.0) || !supported || (count == 0))
+			return 1.0;
+		double best = 1.0;
+		double bestError = -1.0;
+		for (size_t i = 0; i < count; i++)
+		{
+			if (supported[i] <= 0.0)
+				continue;
+			const double error = (supported[i] > want) ? supported[i] - want : want - supported[i];
+			if ((bestError < 0.0) || (error < bestError) ||
+			    (!(error > bestError) && (supported[i] < best)))
+			{
+				best = supported[i];
+				bestError = error;
+			}
+		}
+		return best;
+	}
+
+	/* a side divided by a scale, as Mutter's logical layout has it */
+	static inline INT64 shadow_layout_logical_side(INT64 side, double scale)
+	{
+		return (INT64)((double)side / scale + 0.5);
+	}
+
+	/* one axis of shadow_layout_logical_places: along x (@a vertical FALSE) or y */
+	static inline void shadow_layout_logical_axis(const SHADOW_LAYOUT_SLOT* rects,
+	                                              const double* scales, UINT32 count, BOOL vertical,
+	                                              INT32* out)
+	{
+		BOOL done[64] = { 0 };
+		for (UINT32 n = 0; n < count; n++)
+		{
+			/* the next one along the axis: the ones before it are placed */
+			UINT32 a = UINT32_MAX;
+			for (UINT32 i = 0; i < count; i++)
+			{
+				const INT32 pos = vertical ? rects[i].y : rects[i].x;
+				if (!done[i] && ((a == UINT32_MAX) || (pos < (vertical ? rects[a].y : rects[a].x))))
+					a = i;
+			}
+			const SHADOW_LAYOUT_SLOT* ra = &rects[a];
+			const INT64 pos = vertical ? ra->y : ra->x;
+			const INT64 cross = vertical ? ra->x : ra->y;
+			const INT64 crossSide = vertical ? ra->width : ra->height;
+			INT64 place = shadow_layout_logical_side(pos, scales[a]);
+			BOOL found = FALSE;
+			for (UINT32 b = 0; (b < count) && !found; b++)
+			{
+				const SHADOW_LAYOUT_SLOT* rb = &rects[b];
+				const INT64 bPos = vertical ? rb->y : rb->x;
+				const INT64 bSide = vertical ? rb->height : rb->width;
+				const INT64 bCross = vertical ? rb->x : rb->y;
+				const INT64 bCrossSide = vertical ? rb->width : rb->height;
+				/* b ends where a starts, side by side: a starts at b's logical end */
+				if (done[b] && (bPos + bSide == pos) && (cross < bCross + bCrossSide) &&
+				    (bCross < cross + crossSide))
+				{
+					place = out[b] + shadow_layout_logical_side(bSide, scales[b]);
+					found = TRUE;
+				}
+			}
+			for (UINT32 b = 0; (b < count) && !found; b++)
+			{
+				const SHADOW_LAYOUT_SLOT* rb = &rects[b];
+				const INT64 bPos = vertical ? rb->y : rb->x;
+				const INT64 bSide = vertical ? rb->height : rb->width;
+				/* a starts inside b along the axis (above or below it): as far into b */
+				if (done[b] && (bPos <= pos) && (pos < bPos + bSide))
+				{
+					place = out[b] + shadow_layout_logical_side(pos - bPos, scales[b]);
+					found = TRUE;
+				}
+			}
+			out[a] = (INT32)place;
+			done[a] = TRUE;
+		}
+	}
+
+	/**
+	 * The places of monitors in a logical layout (Mutter's, where a monitor's size is its mode
+	 * divided by its scale), from their places in pixels (the desktop's top left at 0,0): a
+	 * monitor that starts where another ends, side by side, starts at that one's logical end;
+	 * one that starts inside another along an axis (stacked) as far into it as that one's scale
+	 * makes it; else at its place divided by its own scale. With one scale for all, each place
+	 * is its place divided by the scale.
+	 */
+	static inline BOOL shadow_layout_logical_places(const SHADOW_LAYOUT_SLOT* rects,
+	                                                const double* scales, UINT32 count, INT32* x,
+	                                                INT32* y)
+	{
+		WINPR_ASSERT(rects || (count == 0));
+		WINPR_ASSERT(scales || (count == 0));
+		WINPR_ASSERT(x);
+		WINPR_ASSERT(y);
+		if (count > 64)
+			return FALSE;
+		for (UINT32 i = 0; i < count; i++)
+		{
+			if (scales[i] <= 0.0)
+				return FALSE;
+		}
+		shadow_layout_logical_axis(rects, scales, count, FALSE, x);
+		shadow_layout_logical_axis(rects, scales, count, TRUE, y);
+		return TRUE;
+	}
+
+	/** How a layout went to the session (shadow_layout_apply_config) */
+	typedef enum
+	{
+		SHADOW_LAYOUT_CONFIG_FAILED = 0,
+		SHADOW_LAYOUT_CONFIG_PLAIN,    /* every scale 1.0: the places in pixels */
+		SHADOW_LAYOUT_CONFIG_SCALED,   /* the scales, the logical places */
+		SHADOW_LAYOUT_CONFIG_FALLBACK, /* the scaled one refused: as PLAIN */
+	} SHADOW_LAYOUT_CONFIG_RESULT;
+
+	/** Sends a layout: @a method 0 verifies it, 1 applies it (DisplayConfig.ApplyMonitorsConfig
+	 *  of Mutter); each monitor at @a x, @a y with @a scales */
+	typedef BOOL (*SHADOW_LAYOUT_CONFIG_FN)(void* context, UINT32 method, const INT32* x,
+	                                        const INT32* y, const double* scales, UINT32 count);
+
+	/**
+	 * Gives the session a layout with its monitors' scales, never worse than with none: a layout
+	 * with a scale other than 1.0 is verified first and applied with the logical places; when
+	 * the session refuses it (or the places cannot be found), the layout every monitor at
+	 * scale 1.0 at its place in pixels is applied, as when no client sent a scale.
+	 * @param rects the monitors' places in pixels (the desktop's top left at 0,0) and sizes
+	 */
+	WINPR_ATTR_NODISCARD static inline SHADOW_LAYOUT_CONFIG_RESULT
+	shadow_layout_apply_config(SHADOW_LAYOUT_CONFIG_FN fn, void* context,
+	                           const SHADOW_LAYOUT_SLOT* rects, const double* scales, UINT32 count)
+	{
+		WINPR_ASSERT(fn);
+		WINPR_ASSERT(rects || (count == 0));
+		WINPR_ASSERT(scales || (count == 0));
+		if ((count == 0) || (count > 64))
+			return SHADOW_LAYOUT_CONFIG_FAILED;
+
+		BOOL scaled = FALSE;
+		for (UINT32 i = 0; i < count; i++)
+			scaled |= (scales[i] != 1.0);
+
+		INT32 x[64] = { 0 };
+		INT32 y[64] = { 0 };
+		if (scaled && shadow_layout_logical_places(rects, scales, count, x, y) &&
+		    fn(context, 0, x, y, scales, count) && fn(context, 1, x, y, scales, count))
+			return SHADOW_LAYOUT_CONFIG_SCALED;
+
+		double ones[64] = { 0 };
+		for (UINT32 i = 0; i < count; i++)
+		{
+			x[i] = rects[i].x;
+			y[i] = rects[i].y;
+			ones[i] = 1.0;
+		}
+		if (!fn(context, 1, x, y, ones, count))
+			return SHADOW_LAYOUT_CONFIG_FAILED;
+		return scaled ? SHADOW_LAYOUT_CONFIG_FALLBACK : SHADOW_LAYOUT_CONFIG_PLAIN;
+	}
+
 #ifdef __cplusplus
 }
 #endif

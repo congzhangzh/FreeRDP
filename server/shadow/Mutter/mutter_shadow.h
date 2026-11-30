@@ -74,6 +74,8 @@ struct mutter_output
 	BOOL primary;
 	UINT32 wantWidth;
 	UINT32 wantHeight;
+	/* the client's desktop scale factor for its monitor, in percent (0: none sent) */
+	UINT32 scaleFactor;
 	/* its monitor in GNOME (Meta-<n>), and when it was made, to tell which one that is */
 	char connector[MUTTER_SHADOW_CONNECTOR_SIZE];
 	UINT64 createdSeq;

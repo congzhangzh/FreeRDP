@@ -2,7 +2,8 @@
  * FreeRDP: A Remote Desktop Protocol Implementation
  * The monitors a client's Reset Graphics lists: from the virtual monitors made for its
  * monitors (Mutter, shadow_layout_output_monitors) to the PDU (shadow_layout_gfx_monitors), and
- * which virtual monitor each of a new layout's monitors keeps (shadow_layout_match_slots)
+ * which virtual monitor each of a new layout's monitors keeps (shadow_layout_match_slots), and
+ * the client's scale in GNOME's layout, never worse than none (shadow_layout_apply_config)
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -204,6 +205,186 @@ static void test_match(void)
 	}
 }
 
+/* the client's scale: GNOME's nearest, the logical places, and the layout never worse than with
+ * no scale */
+typedef struct
+{
+	BOOL refuseVerify;
+	BOOL refuseScaledApply;
+	BOOL refuseAll;
+	UINT32 calls;
+	UINT32 method[4];
+	INT32 x[4][4];
+	INT32 y[4][4];
+	double scale[4][4];
+} FAKE_GNOME;
+
+static BOOL fake_config(void* context, UINT32 method, const INT32* x, const INT32* y,
+                        const double* scales, UINT32 count)
+{
+	FAKE_GNOME* g = context;
+	BOOL scaled = FALSE;
+	for (UINT32 i = 0; i < count; i++)
+		scaled |= (scales[i] != 1.0);
+	if (g->calls < 4)
+	{
+		g->method[g->calls] = method;
+		for (UINT32 i = 0; (i < count) && (i < 4); i++)
+		{
+			g->x[g->calls][i] = x[i];
+			g->y[g->calls][i] = y[i];
+			g->scale[g->calls][i] = scales[i];
+		}
+	}
+	g->calls++;
+	if (g->refuseAll)
+		return FALSE;
+	if (scaled && (method == 0) && g->refuseVerify)
+		return FALSE;
+	if (scaled && (method == 1) && g->refuseScaledApply)
+		return FALSE;
+	return TRUE;
+}
+
+static void check(const char* what, BOOL ok)
+{
+	(void)printf("%s  %s\n", ok ? "PASS" : "FAIL", what);
+	if (!ok)
+		failures++;
+}
+
+static void expect_places(const char* what, const SHADOW_LAYOUT_SLOT* rects, const double* scales,
+                          UINT32 count, const INT32* wantX, const INT32* wantY)
+{
+	INT32 x[8] = WINPR_C_ARRAY_INIT;
+	INT32 y[8] = WINPR_C_ARRAY_INIT;
+	BOOL same = shadow_layout_logical_places(rects, scales, count, x, y);
+	for (UINT32 i = 0; same && (i < count); i++)
+		same = (x[i] == wantX[i]) && (y[i] == wantY[i]);
+	(void)printf("%s  %-52s ->", same ? "PASS" : "FAIL", what);
+	for (UINT32 i = 0; i < count; i++)
+		(void)printf(" %" PRId32 ",%" PRId32, x[i], y[i]);
+	(void)printf("\n");
+	if (!same)
+		failures++;
+}
+
+static void test_scale(void)
+{
+	check("client scale: 0, 99, 501 none; 100, 150, 200, 500",
+	      (shadow_layout_client_scale(0) == 1.0) && (shadow_layout_client_scale(99) == 1.0) &&
+	          (shadow_layout_client_scale(501) == 1.0) &&
+	          (shadow_layout_client_scale(100) == 1.0) &&
+	          (shadow_layout_client_scale(150) == 1.5) &&
+	          (shadow_layout_client_scale(200) == 2.0) && (shadow_layout_client_scale(500) == 5.0));
+	{
+		const double fractional[] = { 1.0, 1.25, 1.5009380863039399, 1.7518248175182483, 2.0 };
+		const double whole[] = { 1.0, 2.0 };
+		check("GNOME's nearest scale: 1.5 of fractional ones -> 1.5009",
+		      shadow_layout_closest_scale(1.5, fractional, ARRAYSIZE(fractional)) ==
+		          1.5009380863039399);
+		check("GNOME's nearest scale: 2 of 1, 2 -> 2",
+		      shadow_layout_closest_scale(2.0, whole, ARRAYSIZE(whole)) == 2.0);
+		check("GNOME's nearest scale: 1.5 of 1, 2 -> 1 (the smaller on a tie)",
+		      shadow_layout_closest_scale(1.5, whole, ARRAYSIZE(whole)) == 1.0);
+		check("GNOME's nearest scale: none listed -> 1",
+		      shadow_layout_closest_scale(2.0, nullptr, 0) == 1.0);
+		check("GNOME's nearest scale: 1 asked -> 1",
+		      shadow_layout_closest_scale(1.0, whole, ARRAYSIZE(whole)) == 1.0);
+	}
+
+	/* logical places */
+	{
+		const SHADOW_LAYOUT_SLOT r[] = { slot(0, 0, 2560, 1600), slot(2560, 0, 2560, 1440) };
+		const double s[] = { 2.0, 2.0 };
+		const INT32 x[] = { 0, 1280 };
+		const INT32 y[] = { 0, 0 };
+		expect_places("two at 2: the places halved", r, s, 2, x, y);
+	}
+	{
+		const SHADOW_LAYOUT_SLOT r[] = { slot(0, 0, 2560, 1600), slot(2560, 0, 1920, 1080) };
+		const double s[] = { 2.0, 1.0 };
+		const INT32 x[] = { 0, 1280 };
+		const INT32 y[] = { 0, 0 };
+		expect_places("2 and 1 side by side: the right at the left's end", r, s, 2, x, y);
+	}
+	{
+		const SHADOW_LAYOUT_SLOT r[] = { slot(1920, 0, 2560, 1600), slot(0, 0, 1920, 1080) };
+		const double s[] = { 2.0, 1.0 };
+		const INT32 x[] = { 1920, 0 };
+		const INT32 y[] = { 0, 0 };
+		expect_places("1 left of 2 (the primary at 2 listed first)", r, s, 2, x, y);
+	}
+	{
+		const SHADOW_LAYOUT_SLOT r[] = { slot(0, 0, 2560, 1600), slot(0, 1600, 1920, 1080) };
+		const double s[] = { 2.0, 1.0 };
+		const INT32 x[] = { 0, 0 };
+		const INT32 y[] = { 0, 800 };
+		expect_places("1 below 2: at the upper one's logical bottom", r, s, 2, x, y);
+	}
+	{
+		const SHADOW_LAYOUT_SLOT r[] = { slot(0, 0, 3840, 2160), slot(960, 2160, 1920, 1080) };
+		const double s[] = { 2.0, 1.0 };
+		const INT32 x[] = { 0, 480 };
+		const INT32 y[] = { 0, 1080 };
+		expect_places("1 below 2, offset: as far into it", r, s, 2, x, y);
+	}
+	{
+		const SHADOW_LAYOUT_SLOT r[] = { slot(0, 0, 1920, 1080), slot(1920, 0, 3840, 2160),
+			                             slot(5760, 0, 1280, 1024) };
+		const double s[] = { 1.0, 2.0, 1.0 };
+		const INT32 x[] = { 0, 1920, 3840 };
+		const INT32 y[] = { 0, 0, 0 };
+		expect_places("three in a row, the middle at 2", r, s, 3, x, y);
+	}
+
+	/* never worse than no scale */
+	const SHADOW_LAYOUT_SLOT two[] = { slot(0, 0, 2560, 1600), slot(2560, 0, 2560, 1440) };
+	const double ones[] = { 1.0, 1.0 };
+	const double twos[] = { 2.0, 2.0 };
+	{
+		FAKE_GNOME g = WINPR_C_ARRAY_INIT;
+		const SHADOW_LAYOUT_CONFIG_RESULT r =
+		    shadow_layout_apply_config(fake_config, &g, two, ones, 2);
+		check("no scale: one apply, the places in pixels, 1.0 (as before)",
+		      (r == SHADOW_LAYOUT_CONFIG_PLAIN) && (g.calls == 1) && (g.method[0] == 1) &&
+		          (g.x[0][0] == 0) && (g.x[0][1] == 2560) && (g.scale[0][0] == 1.0) &&
+		          (g.scale[0][1] == 1.0));
+	}
+	{
+		FAKE_GNOME g = WINPR_C_ARRAY_INIT;
+		const SHADOW_LAYOUT_CONFIG_RESULT r =
+		    shadow_layout_apply_config(fake_config, &g, two, twos, 2);
+		check("scale 2 taken: verify, then apply, the logical places",
+		      (r == SHADOW_LAYOUT_CONFIG_SCALED) && (g.calls == 2) && (g.method[0] == 0) &&
+		          (g.method[1] == 1) && (g.x[1][1] == 1280) && (g.scale[1][0] == 2.0));
+	}
+	{
+		FAKE_GNOME g = { .refuseVerify = TRUE };
+		const SHADOW_LAYOUT_CONFIG_RESULT r =
+		    shadow_layout_apply_config(fake_config, &g, two, twos, 2);
+		check("scale 2 refused (verify): the layout with no scale, as before",
+		      (r == SHADOW_LAYOUT_CONFIG_FALLBACK) && (g.calls == 2) && (g.method[0] == 0) &&
+		          (g.method[1] == 1) && (g.x[1][0] == 0) && (g.x[1][1] == 2560) &&
+		          (g.y[1][1] == 0) && (g.scale[1][0] == 1.0) && (g.scale[1][1] == 1.0));
+	}
+	{
+		FAKE_GNOME g = { .refuseScaledApply = TRUE };
+		const SHADOW_LAYOUT_CONFIG_RESULT r =
+		    shadow_layout_apply_config(fake_config, &g, two, twos, 2);
+		check("scale 2 verified, its apply refused: the layout with no scale",
+		      (r == SHADOW_LAYOUT_CONFIG_FALLBACK) && (g.calls == 3) && (g.method[2] == 1) &&
+		          (g.x[2][1] == 2560) && (g.scale[2][1] == 1.0));
+	}
+	{
+		FAKE_GNOME g = { .refuseAll = TRUE };
+		const SHADOW_LAYOUT_CONFIG_RESULT r =
+		    shadow_layout_apply_config(fake_config, &g, two, ones, 2);
+		check("everything refused: failed, one try",
+		      (r == SHADOW_LAYOUT_CONFIG_FAILED) && (g.calls == 1));
+	}
+}
+
 int TestShadowMonitorList(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -294,6 +475,7 @@ int TestShadowMonitorList(int argc, char* argv[])
 	}
 
 	test_match();
+	test_scale();
 
 	(void)printf("TestShadowMonitorList: %s\n", (failures == 0) ? "all passed" : "FAILED");
 	return (failures == 0) ? 0 : -1;
