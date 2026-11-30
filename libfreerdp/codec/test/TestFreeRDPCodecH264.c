@@ -12,6 +12,11 @@
 #include <freerdp/primitives.h>
 #include <freerdp/codecs.h>
 
+#if defined(WITH_GFX_AZURE)
+#include <freerdp/codec/hevc.h>
+#include "../h264.h"
+#endif
+
 #if defined(WITH_APPLE_VIDEOTOOLBOX)
 #include <CoreMedia/CoreMedia.h>
 #include <freerdp/codec/video.h>
@@ -960,10 +965,18 @@ static BOOL testHEVCBitDepthOption(void)
 			(void)fprintf(stderr, "[%s] probe says %d, the decoder %d\n", __func__, !ten, ten);
 			goto fail;
 		}
-		if (freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I420_10BIT, TRUE))
 		{
-			(void)fprintf(stderr, "[%s] probe says a 10-bit HEVC encoder exists\n", __func__);
-			goto fail;
+			H264_CONTEXT* henc = h264_context_new(TRUE);
+			const BOOL tenEnc =
+			    henc && h264_context_set_option(henc, H264_CONTEXT_OPTION_HEVC, TRUE) &&
+			    h264_context_set_option(henc, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, 10);
+			h264_context_free(henc);
+			if (freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I420_10BIT, TRUE) != tenEnc)
+			{
+				(void)fprintf(stderr, "[%s] encoder probe says %d, an HEVC compressor %d\n",
+				              __func__, !tenEnc, tenEnc);
+				goto fail;
+			}
 		}
 #endif
 		printf("%s: 10-bit HEVC decoder %s\n", __func__, ten ? "available" : "not available");
@@ -975,6 +988,144 @@ fail:
 	h264_context_free(enc);
 	return rc;
 }
+
+#if defined(WITH_GFX_AZURE)
+/* The encode test picture, 70x42 (not a multiple of the encoders' 8 pixel blocks): rows 0-19 one
+ * pixel wide red and blue columns (only 4:4:4 keeps them), rows 20-41 columns whose blue
+ * alternates 100 and 124 (neighbours closer than 30 in chroma: AVC444's chroma filter, which
+ * HEVC 4:4:4 must not use, averages them). BGRX. */
+#define ENC_W 70
+#define ENC_H 42
+static void hevc_encode_picture(BYTE* rgb)
+{
+	for (size_t y = 0; y < ENC_H; y++)
+	{
+		for (size_t x = 0; x < ENC_W; x++)
+		{
+			BYTE* px = &rgb[(y * ENC_W + x) * 4];
+			const BOOL odd = (x & 1) != 0;
+			if (y < 20)
+			{
+				px[0] = odd ? 220 : 30; /* B */
+				px[1] = 30;
+				px[2] = odd ? 30 : 220; /* R */
+			}
+			else
+			{
+				px[0] = odd ? 124 : 100;
+				px[1] = 60;
+				px[2] = 60;
+			}
+			px[3] = 0xFF;
+		}
+	}
+}
+
+/* Each HEVC mode through the encoder this build has (Kvazaar where built) at QP 0 and back
+ * through the decoder: the decoder sees the mode (chroma format, bit depth), and 4:4:4 keeps
+ * every pixel's colour (the 1 pixel columns, the alternating blue) within 3. Skipped for a mode
+ * no subsystem encodes or decodes. */
+WINPR_ATTR_NODISCARD
+static BOOL testEncodeHEVCModes(void)
+{
+	const struct
+	{
+		const char* name;
+		BOOL i444;
+		UINT32 bitDepth;
+	} modes[] = { { "4:2:0 8-bit", FALSE, 8 },
+		          { "4:2:0 10-bit", FALSE, 10 },
+		          { "4:4:4 8-bit", TRUE, 8 },
+		          { "4:4:4 10-bit", TRUE, 10 } };
+	const UINT32 format = PIXEL_FORMAT_BGRX32;
+	const UINT32 stride = ENC_W * 4;
+	const RECTANGLE_16 rect = { 0, 0, ENC_W, ENC_H };
+	BOOL rc = TRUE;
+
+	for (size_t m = 0; m < ARRAYSIZE(modes); m++)
+	{
+		BOOL ok = FALSE;
+		BYTE* rgb = calloc(ENC_H, stride);
+		BYTE* out = calloc(ENC_H, stride);
+		FREERDP_HEVC_CONTEXT* enc = freerdp_hevc_context_new(TRUE);
+		H264_CONTEXT* dec = h264_context_new(FALSE);
+		RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+		BYTE* data = nullptr;
+		UINT32 size = 0;
+		int worst = 0;
+		if (!rgb || !out || !enc || !dec)
+			goto next;
+		hevc_encode_picture(rgb);
+
+		if (!freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_PROFILE,
+		                                     modes[m].i444) ||
+		    !freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH,
+		                                     modes[m].bitDepth))
+		{
+			(void)fprintf(stderr, "[%s] %s: no HEVC encoder for it, skipping\n", __func__,
+			              modes[m].name);
+			ok = TRUE;
+			goto next;
+		}
+		if (!freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_RATECONTROL,
+		                                     FREERDP_HEVC_Q) ||
+		    !freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_QP, 0) ||
+		    (freerdp_hevc_context_get_option(enc, FREERDP_HEVC_CONTEXT_OPTION_RATECONTROL) !=
+		     FREERDP_HEVC_Q) ||
+		    !freerdp_hevc_context_reset(enc, ENC_W, ENC_H))
+			goto next;
+		if (freerdp_hevc_compress(enc, rgb, format, stride, ENC_W, ENC_H, &rect, &data, &size,
+		                          &meta) < 0 ||
+		    !data || (size == 0))
+		{
+			(void)fprintf(stderr, "[%s] %s: encode failed\n", __func__, modes[m].name);
+			goto next;
+		}
+
+		if (!h264_context_set_option(dec, H264_CONTEXT_OPTION_HEVC, TRUE) ||
+		    !h264_context_set_option(dec, H264_CONTEXT_OPTION_HEVC444, modes[m].i444) ||
+		    !h264_context_set_option(dec, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, modes[m].bitDepth))
+		{
+			(void)fprintf(stderr, "[%s] %s: no HEVC decoder for it, skipping\n", __func__,
+			              modes[m].name);
+			ok = TRUE;
+			goto next;
+		}
+		if (!h264_context_reset(dec, ENC_W, ENC_H) ||
+		    (avc420_decompress(dec, data, size, out, format, stride, ENC_W, ENC_H, &rect, 1) < 0))
+		{
+			(void)fprintf(stderr, "[%s] %s: decode failed\n", __func__, modes[m].name);
+			goto next;
+		}
+		if ((dec->bitDepth != modes[m].bitDepth) || (dec->yuv444 != modes[m].i444))
+		{
+			(void)fprintf(stderr, "[%s] %s: decoded as %" PRIu32 "-bit %s\n", __func__,
+			              modes[m].name, dec->bitDepth, dec->yuv444 ? "4:4:4" : "4:2:0");
+			goto next;
+		}
+
+		for (size_t i = 0; i < 1ull * ENC_W * ENC_H * 4; i++)
+		{
+			if ((i % 4) == 3)
+				continue;
+			worst = MAX(worst, abs((int)out[i] - (int)rgb[i]));
+		}
+		ok = !modes[m].i444 || (worst <= 3);
+		printf("%s %s: %" PRIu32 " bytes, worst colour error %d%s\n", __func__, modes[m].name, size,
+		       worst, ok ? "" : " (4:4:4 must stay within 3)");
+	next:
+		printf("%s %s: %s\n", __func__, modes[m].name, ok ? "SUCCESS" : "FAILURE");
+		if (!ok)
+			rc = FALSE;
+		free_h264_metablock(&meta);
+		freerdp_hevc_context_free(enc);
+		h264_context_free(dec);
+		free(rgb);
+		free(out);
+	}
+	return rc;
+}
+#endif
 
 /* H264_CONTEXT_OPTION_HEVC444: every pixel keeps its own colour, also in a region that does not
  * start at the picture origin, and pixels outside the regions are left alone. Skipped if no
@@ -1552,6 +1703,10 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 		return -1;
 	if (!testHEVCBitDepthOption())
 		return -1;
+#if defined(WITH_GFX_AZURE)
+	if (!testEncodeHEVCModes())
+		return -1;
+#endif
 	/* Both AVC444 packing formats must support combined and separate updates. */
 	if (!testLastDecode() || !testLastDecodeAvc444(RDPGFX_CODECID_AVC444) ||
 	    !testLastDecodeAvc444(RDPGFX_CODECID_AVC444v2))
