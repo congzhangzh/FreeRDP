@@ -199,6 +199,8 @@ struct mutter_shadow_subsystem
 	/* subsystem thread: a real screen (no monitor of its own) that a client's login unlocked; it
 	 * is locked again when the last client goes (mutter_relock_screen) */
 	BOOL unlockedByLogin;
+	/* subsystem thread: said once that this GNOME cannot lock (no screen shield: no GDM) */
+	BOOL noShieldSaid;
 
 	HANDLE thread;
 	HANDLE stopEvent;
