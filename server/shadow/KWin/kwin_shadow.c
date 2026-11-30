@@ -74,7 +74,7 @@
 #include "zkde-screencast-unstable-v1-client-protocol.h"
 
 #include "kwin_shadow.h"
-#include "kwin_clipboard.h"
+#include "../Wayland/wayland_clipboard.h"
 #include "../shadow_layout.h"
 
 #define TAG SERVER_TAG("shadow.kwin")
@@ -1591,7 +1591,7 @@ static void kwin_registry_global(void* data, struct wl_registry* registry, uint3
 	WINPR_ASSERT(interface);
 
 	/* the clipboard's: ext_data_control_manager_v1 and the seat */
-	if (kwin_clipboard_global(kwin, registry, name, interface, version))
+	if (wayland_clipboard_global(kwin->clipboard, registry, name, interface, version))
 		return;
 
 	/* KWin's protocols change between releases: what is bound depends on what is offered */
@@ -2242,6 +2242,33 @@ static void kwin_apply_layout(kwinShadowSubsystem* kwin, const KWIN_LAYOUT* layo
 	kwin_connect_outputs(kwin);
 }
 
+/* the clipboard core's hooks: the Wayland module's (wayland_clipboard.c) */
+WINPR_ATTR_NODISCARD
+static BOOL kwin_clip_offer(rdpShadowSubsystem* subsystem, const char* const* mimeTypes,
+                            size_t count)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
+	WINPR_ASSERT(kwin);
+	return wayland_clipboard_offer(kwin->clipboard, mimeTypes, count);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL kwin_clip_read(rdpShadowSubsystem* subsystem, const char* mimeType)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
+	WINPR_ASSERT(kwin);
+	return wayland_clipboard_read(kwin->clipboard, mimeType);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL kwin_clip_provide(rdpShadowSubsystem* subsystem, UINT32 request, const BYTE* data,
+                              size_t size)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
+	WINPR_ASSERT(kwin);
+	return wayland_clipboard_provide(kwin->clipboard, request, data, size);
+}
+
 static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 {
 	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)arg;
@@ -2315,7 +2342,7 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 				kwin_apply_layout(kwin, &one);
 				(void)InterlockedIncrement(&kwin->layoutsTaken);
 			}
-			else if (kwin_clipboard_message(kwin, &message))
+			else if (wayland_clipboard_message(kwin->clipboard, &message))
 			{
 				/* the clipboard's */
 			}
@@ -2361,6 +2388,8 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		WLog_INFO(TAG, "no Wayland display to connect to: not a KDE Plasma session");
 		return -1;
 	}
+	/* the clipboard's globals come with the registry's (wayland_clipboard_global) */
+	kwin->clipboard = wayland_clipboard_new(subsystem, kwin->display, "KWin");
 	kwin->registry = wl_display_get_registry(kwin->display);
 	if (!kwin->registry ||
 	    (wl_registry_add_listener(kwin->registry, &kwin_registry_listener, kwin) != 0) ||
@@ -2437,7 +2466,15 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		pw_loop_leave(kwin->loop);
 	}
 
-	const BOOL clipboard = kwin_clipboard_start(kwin);
+	const BOOL clipboard = wayland_clipboard_start(kwin->clipboard);
+	if (clipboard)
+	{
+		subsystem->ClipboardOffer = kwin_clip_offer;
+		subsystem->ClipboardRead = kwin_clip_read;
+		subsystem->ClipboardProvide = kwin_clip_provide;
+		/* the pipes are written on a thread of their own: they can wait for a client's files */
+		subsystem->ClipboardFiles = TRUE;
+	}
 
 	/* the outputs made for a client's monitors are all shared, each one listed */
 	subsystem->allMonitors = SHADOW_ALL_MONITORS_DEFAULT;
@@ -2469,7 +2506,8 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 
 	/* the clients' threads send input on the connection: not while it goes */
 	EnterCriticalSection(&kwin->inputLock);
-	kwin_clipboard_free(kwin);
+	wayland_clipboard_free(kwin->clipboard);
+	kwin->clipboard = nullptr;
 	for (UINT32 i = 0; i < KWIN_SHADOW_MAX_OUTPUTS; i++)
 	{
 		kwin->outputs[i].kwin = kwin;
@@ -2537,7 +2575,7 @@ static int kwin_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 		return -1;
 
 	(void)ResetEvent(kwin->stopEvent);
-	if (!kwin_clipboard_thread_start(kwin))
+	if (!wayland_clipboard_thread_start(kwin->clipboard))
 	{
 		WLog_ERR(TAG, "Failed to create the clipboard thread");
 		return -1;
@@ -2565,7 +2603,7 @@ static int kwin_shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
 		(void)CloseHandle(kwin->thread);
 		kwin->thread = nullptr;
 	}
-	kwin_clipboard_thread_stop(kwin);
+	wayland_clipboard_thread_stop(kwin->clipboard);
 	return 1;
 }
 

@@ -83,6 +83,7 @@
 
 #include "wlroots_shadow.h"
 #include "wlroots_keymap.h"
+#include "../Wayland/wayland_clipboard.h"
 #include "../shadow_layout.h"
 
 #define TAG SERVER_TAG("shadow.wlroots")
@@ -1436,6 +1437,12 @@ static void wlroots_registry_global(void* data, struct wl_registry* registry, ui
 	WINPR_ASSERT(wlr);
 	WINPR_ASSERT(interface);
 
+	/* the clipboard's: ext_data_control_manager_v1 and the seat, which the virtual keyboard and
+	 * pointer need too: a wl_seat goes on to be bound here as well */
+	if (wayland_clipboard_global(wlr->clipboard, registry, name, interface, version) &&
+	    (strcmp(interface, wl_seat_interface.name) != 0))
+		return;
+
 	if (strcmp(interface, wl_shm_interface.name) == 0)
 	{
 		if (!wlr->shm)
@@ -2397,6 +2404,33 @@ static void wlroots_shadow_refresh(wlrootsShadowSubsystem* wlr)
 	LeaveCriticalSection(&surface->lock);
 }
 
+/* the clipboard core's hooks: the Wayland module's (wayland_clipboard.c) */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_clip_offer(rdpShadowSubsystem* subsystem, const char* const* mimeTypes,
+                               size_t count)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)subsystem;
+	WINPR_ASSERT(wlr);
+	return wayland_clipboard_offer(wlr->clipboard, mimeTypes, count);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_clip_read(rdpShadowSubsystem* subsystem, const char* mimeType)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)subsystem;
+	WINPR_ASSERT(wlr);
+	return wayland_clipboard_read(wlr->clipboard, mimeType);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_clip_provide(rdpShadowSubsystem* subsystem, UINT32 request, const BYTE* data,
+                                 size_t size)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)subsystem;
+	WINPR_ASSERT(wlr);
+	return wayland_clipboard_provide(wlr->clipboard, request, data, size);
+}
+
 static DWORD WINAPI wlroots_shadow_subsystem_thread(LPVOID arg)
 {
 	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)arg;
@@ -2494,6 +2528,10 @@ static DWORD WINAPI wlroots_shadow_subsystem_thread(LPVOID arg)
 				if (InterlockedCompareExchange(&wlr->clients, 0, 0) == 0)
 					wlroots_no_clients(wlr);
 			}
+			else if (wayland_clipboard_message(wlr->clipboard, &message))
+			{
+				/* the clipboard's */
+			}
 			else
 				WLog_ERR(TAG, "Unknown message id: %" PRIu32 "", message.id);
 			if (message.Free)
@@ -2530,6 +2568,8 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		WLog_INFO(TAG, "no Wayland display to connect to: not a wlroots session");
 		return -1;
 	}
+	/* the clipboard's globals come with the registry's (wayland_clipboard_global) */
+	wlr->clipboard = wayland_clipboard_new(subsystem, wlr->display, "the compositor");
 	wlr->registry = wl_display_get_registry(wlr->display);
 	if (!wlr->registry ||
 	    (wl_registry_add_listener(wlr->registry, &wlroots_registry_listener, wlr) != 0) ||
@@ -2629,6 +2669,16 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	subsystem->allMonitors = SHADOW_ALL_MONITORS_DEFAULT;
 	wlroots_desktop_changed(wlr);
 
+	const BOOL clipboard = wayland_clipboard_start(wlr->clipboard);
+	if (clipboard)
+	{
+		subsystem->ClipboardOffer = wlroots_clip_offer;
+		subsystem->ClipboardRead = wlroots_clip_read;
+		subsystem->ClipboardProvide = wlroots_clip_provide;
+		/* the pipes are written on a thread of their own: they can wait for a client's files */
+		subsystem->ClipboardFiles = TRUE;
+	}
+
 	wlr->audio = shadow_pipewire_audio_new(subsystem);
 
 	/* the cursor is in the frames: the clients get a hidden pointer, which needs
@@ -2637,12 +2687,13 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 
 	WLog_INFO(TAG,
 	          "sharing the output %s: %" PRIu32 "x%" PRIu32 " (mode %" PRId32 "x%" PRId32
-	          "), pointer %s, keys %s, its size %s, several monitors %s%s",
+	          "), pointer %s, keys %s, its size %s, several monitors %s%s, clipboard %s",
 	          output->name[0] ? output->name : "?", wlr->width, wlr->height, first->info.width,
 	          first->info.height, wlr->pointer ? "through zwlr_virtual_pointer_v1" : "off",
 	          wlr->keyboard ? "through zwp_virtual_keyboard_v1" : "off",
 	          wlr->outputManager ? "follows the client" : "fixed",
-	          ipc ? "through sway's IPC at " : "off (no sway IPC)", ipc ? wlr->ipcPath : "");
+	          ipc ? "through sway's IPC at " : "off (no sway IPC)", ipc ? wlr->ipcPath : "",
+	          clipboard ? "through ext_data_control_v1" : "off");
 	return 1;
 }
 
@@ -2662,6 +2713,8 @@ static int wlroots_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 
 	/* the clients' threads send input on the connection: not while it goes */
 	EnterCriticalSection(&wlr->inputLock);
+	wayland_clipboard_free(wlr->clipboard);
+	wlr->clipboard = nullptr;
 	wlr->capturing = FALSE;
 	for (UINT32 i = 0; i < WLROOTS_SHADOW_MAX_OUTPUTS; i++)
 	{
@@ -2745,6 +2798,11 @@ static int wlroots_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 		return -1;
 
 	(void)ResetEvent(wlr->stopEvent);
+	if (!wayland_clipboard_thread_start(wlr->clipboard))
+	{
+		WLog_ERR(TAG, "Failed to create the clipboard thread");
+		return -1;
+	}
 	/* the frames are asked for from the thread on */
 	wlr->capturing = TRUE;
 	wlr->thread = CreateThread(nullptr, 0, wlroots_shadow_subsystem_thread, wlr, 0, nullptr);
@@ -2772,6 +2830,7 @@ static int wlroots_shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
 		wlr->thread = nullptr;
 	}
 	wlr->capturing = FALSE;
+	wayland_clipboard_thread_stop(wlr->clipboard);
 	return 1;
 }
 

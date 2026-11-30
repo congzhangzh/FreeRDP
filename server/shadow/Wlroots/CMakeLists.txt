@@ -53,7 +53,7 @@ foreach(xml ${WLROOTS_PROTOCOL_XMLS})
 endforeach()
 
 # the sound: the shared PipeWire module (it brings libpipewire)
-set(LIBS PkgConfig::WAYLAND_CLIENT PkgConfig::XKBCOMMON freerdp-shadow-pipewire)
+set(LIBS PkgConfig::WAYLAND_CLIENT PkgConfig::XKBCOMMON freerdp-shadow-pipewire freerdp-shadow-wayland)
 
 find_package(PAM)
 if(PAM_FOUND)
