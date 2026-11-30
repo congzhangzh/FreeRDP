@@ -32,7 +32,12 @@ typedef struct wlroots_shadow_subsystem wlrootsShadowSubsystem;
 /* the Linux input codes a virtual keyboard sends: KEY_MAX + 1 */
 #define WLROOTS_SHADOW_MAX_KEYS 0x300
 
-/* what the compositor tells of the output shared (wl_output): for the log and the probe */
+/* the outputs shared (the client's monitors), the wl_outputs and heads known */
+#define WLROOTS_SHADOW_MAX_OUTPUTS 16
+#define WLROOTS_SHADOW_MAX_WL_OUTPUTS 32
+#define WLROOTS_SHADOW_MAX_HEADS 32
+
+/* what the compositor tells of a wl_output: for the log, the probe and to find its head */
 typedef struct
 {
 	char name[64];
@@ -41,31 +46,41 @@ typedef struct
 	UINT32 transform;
 } wlrootsOutputInfo;
 
-struct wlroots_shadow_subsystem
+/* a wl_output the compositor announced; a free entry has no output. Entries stay where they are:
+ * the listener's data points into them */
+typedef struct
 {
-	rdpShadowSubsystem common;
+	struct wl_output* output;
+	uint32_t global;
+	wlrootsOutputInfo info;
+} wlrootsWlOutput;
 
-	HANDLE thread;
-	HANDLE stopEvent;
+/* a head of wlr-output-management: what configures the output of the same name */
+typedef struct
+{
+	struct zwlr_output_head_v1* head;
+	char name[64];
+	BOOL enabled;
+} wlrootsHead;
 
-	/* the compositor: one Wayland connection, read only by the subsystem thread; the clients'
-	 * threads send input on it under inputLock */
-	struct wl_display* display;
-	struct wl_registry* registry;
-	struct wl_shm* shm;
-	struct wl_seat* seat;     /* the first one the compositor announces */
-	struct wl_output* output; /* the output shared: the first one the compositor announces */
-	wlrootsOutputInfo outputInfo;
-	struct ext_output_image_capture_source_manager_v1* sourceManager;
-	struct ext_image_copy_capture_manager_v1* copyManager;
-	struct zwlr_virtual_pointer_manager_v1* pointerManager;
-	UINT32 pointerManagerVersion;
-	struct zwp_virtual_keyboard_manager_v1* keyboardManager;
-	UINT32 copyManagerOffered; /* versions the compositor offers, 0 for none: for the log */
-	UINT32 pointerManagerOffered;
-	UINT32 keyboardManagerOffered;
+/* An output shared: the compositor's first (outputs[0], the client's primary monitor), or one
+ * the server made through sway's IPC for another monitor of the client; each captured in a
+ * session of its own and copied to its place in the desktop */
+typedef struct
+{
+	wlrootsShadowSubsystem* wlr;
+	UINT32 index;
+	BOOL used;
+	BOOL made;                /* made through sway's IPC (create_output): unplugged again */
+	char name[64];            /* the compositor's name for it */
+	struct wl_output* output; /* the wlOutputs entry's, not owned */
+	INT32 x;                  /* its place in the desktop and in the compositor's layout */
+	INT32 y;
+	UINT32 wantWidth; /* the client's monitor's size, 0: none asked for */
+	UINT32 wantHeight;
+	BOOL primary;
 
-	/* the capture: ext_image_copy_capture_v1 into a wl_shm buffer of our own (subsystem thread) */
+	/* the capture: ext_image_copy_capture_v1 into a wl_shm buffer of our own */
 	struct ext_image_capture_source_v1* source;
 	struct ext_image_copy_capture_session_v1* session;
 	struct ext_image_copy_capture_frame_v1* frame; /* the compositor owns the buffer meanwhile */
@@ -85,22 +100,79 @@ struct wlroots_shadow_subsystem
 	BOOL noFormat;        /* the compositor offers no shm format this server takes */
 	BOOL fullPaint;       /* the next capture fills the whole buffer */
 	BOOL frameFull;       /* the frame in flight fills the whole buffer */
-	BOOL transformWarned;
+	BOOL filled;          /* the buffer holds the whole output (a frame came since it was made) */
 	REGION16 frameDamage; /* the frame in flight's damage, as the compositor sends it */
-	BOOL capturing;       /* the subsystem thread runs: frames are asked for */
 	UINT64 lastCaptureMs; /* when the last frame was asked for */
 	UINT64 captureDueMs;  /* when the next one may be asked for (the frame rate), 0: not waiting */
-	BOOL closed;          /* the compositor stopped the capture, or the connection broke */
+} wlrootsOutput;
+
+struct wlroots_shadow_subsystem
+{
+	rdpShadowSubsystem common;
+
+	HANDLE thread;
+	HANDLE stopEvent;
+
+	/* the compositor: one Wayland connection, read only by the subsystem thread; the clients'
+	 * threads send input on it under inputLock */
+	struct wl_display* display;
+	struct wl_registry* registry;
+	struct wl_shm* shm;
+	struct wl_seat* seat; /* the first one the compositor announces */
+	wlrootsWlOutput wlOutputs[WLROOTS_SHADOW_MAX_WL_OUTPUTS];
+	struct ext_output_image_capture_source_manager_v1* sourceManager;
+	struct ext_image_copy_capture_manager_v1* copyManager;
+	struct zwlr_virtual_pointer_manager_v1* pointerManager;
+	UINT32 pointerManagerVersion;
+	struct zwp_virtual_keyboard_manager_v1* keyboardManager;
+	UINT32 copyManagerOffered; /* versions the compositor offers, 0 for none: for the log */
+	UINT32 pointerManagerOffered;
+	UINT32 keyboardManagerOffered;
+	UINT32 outputManagerOffered;
+
+	/* the outputs' sizes and places: wlr-output-management (subsystem thread) */
+	struct zwlr_output_manager_v1* outputManager;
+	UINT32 outputManagerSerial;
+	BOOL outputManagerDone; /* a serial came */
+	wlrootsHead heads[WLROOTS_SHADOW_MAX_HEADS];
+	UINT32 headCount;
+	struct zwlr_output_configuration_v1* config; /* applied, no answer yet */
+	BOOL layoutDirty;                            /* the outputs' sizes or places to send */
+	BOOL arranging; /* the outputs change (wlroots_apply_layout): no configuration yet */
+	BOOL resizeWarned;
+
+	/* sway's IPC (create_output, output <name> unplug): the socket, "" without one */
+	char ipcPath[108];
+	BOOL ipcWarned;
+
+	/* the outputs shared: outputs[0] .. [outputCount - 1] (subsystem thread) */
+	wlrootsOutput outputs[WLROOTS_SHADOW_MAX_OUTPUTS];
+	UINT32 outputCount;
+	BOOL capturing; /* the subsystem thread runs: frames are asked for */
+	BOOL closed;    /* the compositor stopped the first output's capture, or the connection broke */
 	BOOL closedLogged;
-	UINT32 width; /* the desktop's size: the output's buffer, under inputLock */
+	BOOL transformWarned;
+
+	/* the desktop: the box around the outputs with a picture, under inputLock (the pointer) */
+	UINT32 width;
 	UINT32 height;
+	UINT32 primaryWidth; /* outputs[0]'s buffer */
+	UINT32 primaryHeight;
+	UINT32 liveOutputs; /* the outputs with a picture */
+
+	/* the newest client decides the size, the monitors and the keymap; only ever compared */
+	void* volatile sizeClient;
+	volatile LONG layoutsTaken; /* the client layouts the subsystem thread took */
 
 	/* input: zwlr_virtual_pointer_v1 and zwp_virtual_keyboard_v1, under inputLock */
 	CRITICAL_SECTION inputLock;
-	struct zwlr_virtual_pointer_v1* pointer;
-	struct zwp_virtual_keyboard_v1* keyboard; /* only once its keymap went */
+	struct zwlr_virtual_pointer_v1* pointer;    /* over outputs[0] (version 2), else the layout */
+	struct zwlr_virtual_pointer_v1* pointerAll; /* over the whole layout: several outputs */
+	struct zwp_virtual_keyboard_v1* keyboard;   /* only once its keymap went */
 	struct xkb_keymap* keymap;
-	struct xkb_state* xkbState;                 /* the modifiers the compositor gets from us */
+	struct xkb_state* xkbState; /* the modifiers the compositor gets from us */
+	char keymapLayout[32];      /* the keymap sent: its xkb layout and variant */
+	char keymapVariant[64];
 	BYTE keysDown[WLROOTS_SHADOW_MAX_KEYS / 8]; /* the keys pressed, by their Linux input code */
 
 	/* the next frame, staged while the clients encode the surface (as KWin's) */
