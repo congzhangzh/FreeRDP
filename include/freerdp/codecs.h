@@ -63,8 +63,10 @@ typedef enum
 	FREERDP_CODEC_AV2_I444 = 0x00001000u, /* @since version 3.34.0 */
 #endif
 #if defined(WITH_GFX_AZURE)
-	FREERDP_CODEC_HEVC_I420 = 0x00002000u, /* @since version 3.34.0 */
-	FREERDP_CODEC_HEVC_I444 = 0x00004000u, /* @since version 3.34.0 */
+	FREERDP_CODEC_HEVC_I420 = 0x00002000u,       /* @since version 3.34.0 */
+	FREERDP_CODEC_HEVC_I444 = 0x00004000u,       /* @since version 3.34.0 */
+	FREERDP_CODEC_HEVC_I420_10BIT = 0x00008000u, /* Main 10, @since version 3.35.0 */
+	FREERDP_CODEC_HEVC_I444_10BIT = 0x00010000u, /* RExt 4:4:4 10, @since version 3.35.0 */
 #endif
 	FREERDP_CODEC_ALL = 0x7FFFFFFFu /* C enum types are restricted to int */
 } FreeRDP_CodecFlags;

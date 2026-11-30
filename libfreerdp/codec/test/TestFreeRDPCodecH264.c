@@ -10,6 +10,7 @@
 #include <freerdp/freerdp.h>
 #include <freerdp/codec/color.h>
 #include <freerdp/primitives.h>
+#include <freerdp/codecs.h>
 
 #if defined(WITH_APPLE_VIDEOTOOLBOX)
 #include <CoreMedia/CoreMedia.h>
@@ -859,8 +860,10 @@ static BOOL testDecodeHEVCModes(void)
 		if (!h264 || !dst || !want)
 			goto next;
 
+		/* as gdi opens them: a 10-bit stream with H264_CONTEXT_OPTION_HEVC_BIT_DEPTH */
 		if (!h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC, TRUE) ||
-		    !h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC444, modes[m].i444))
+		    !h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC444, modes[m].i444) ||
+		    !h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, modes[m].bitDepth))
 		{
 			(void)fprintf(stderr, "[%s] %s: no HEVC decoder available, skipping\n", __func__,
 			              modes[m].name);
@@ -909,6 +912,67 @@ static BOOL testDecodeHEVCModes(void)
 		free(dst);
 		free(want);
 	}
+	return rc;
+}
+
+/* H264_CONTEXT_OPTION_HEVC_BIT_DEPTH takes 8 or 10 for an HEVC decoder only, and the codec probes
+ * say 10-bit HEVC is decodable exactly when a decoder takes the option. */
+WINPR_ATTR_NODISCARD
+static BOOL testHEVCBitDepthOption(void)
+{
+	BOOL rc = FALSE;
+	H264_CONTEXT* h264 = h264_context_new(FALSE);
+	H264_CONTEXT* enc = h264_context_new(TRUE);
+	if (!h264)
+		goto fail;
+
+	if (h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, 10))
+	{
+		(void)fprintf(stderr, "[%s] 10 bits taken for H.264\n", __func__);
+		goto fail;
+	}
+	if (!h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC, TRUE))
+	{
+		(void)fprintf(stderr, "[%s] no HEVC decoder available, skipping\n", __func__);
+		rc = TRUE;
+		goto fail;
+	}
+	if ((h264_context_get_option(h264, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH) != 8) ||
+	    h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, 12) ||
+	    h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, 9))
+	{
+		(void)fprintf(stderr, "[%s] default not 8, or 12 / 9 bits taken\n", __func__);
+		goto fail;
+	}
+	if (enc && h264_context_set_option(enc, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, 10))
+	{
+		(void)fprintf(stderr, "[%s] taken by an encoder\n", __func__);
+		goto fail;
+	}
+
+	{
+		const BOOL ten = h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, 10);
+		if (ten && (h264_context_get_option(h264, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH) != 10))
+			goto fail;
+#if defined(WITH_GFX_AZURE)
+		if (freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I420_10BIT, FALSE) != ten)
+		{
+			(void)fprintf(stderr, "[%s] probe says %d, the decoder %d\n", __func__, !ten, ten);
+			goto fail;
+		}
+		if (freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I420_10BIT, TRUE))
+		{
+			(void)fprintf(stderr, "[%s] probe says a 10-bit HEVC encoder exists\n", __func__);
+			goto fail;
+		}
+#endif
+		printf("%s: 10-bit HEVC decoder %s\n", __func__, ten ? "available" : "not available");
+	}
+	rc = TRUE;
+fail:
+	printf("%s: %s\n", __func__, rc ? "SUCCESS" : "FAILURE");
+	h264_context_free(h264);
+	h264_context_free(enc);
 	return rc;
 }
 
@@ -1485,6 +1549,8 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 	if (!testDecodeHEVC444())
 		return -1;
 	if (!testDecodeHEVCModes())
+		return -1;
+	if (!testHEVCBitDepthOption())
 		return -1;
 	/* Both AVC444 packing formats must support combined and separate updates. */
 	if (!testLastDecode() || !testLastDecodeAvc444(RDPGFX_CODECID_AVC444) ||

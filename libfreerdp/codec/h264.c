@@ -1224,6 +1224,7 @@ H264_CONTEXT* h264_context_new_ex(BOOL Compressor, BOOL hevc, BOOL hevc444)
 
 	h264->hevc = hevc;
 	h264->hevc444 = hevc444;
+	h264->hevcBitDepth = 8;
 	h264->Compressor = Compressor;
 	if (Compressor)
 	{
@@ -1357,6 +1358,25 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 			           hevc444 ? "4:4:4" : "4:2:0");
 			return FALSE;
 		}
+		case H264_CONTEXT_OPTION_HEVC_BIT_DEPTH:
+		{
+			if (h264->hevcBitDepth == value)
+				return TRUE;
+			if (!h264->hevc || h264->Compressor || ((value != 8) && (value != 10)))
+			{
+				WLog_Print(h264->log, WLOG_WARN,
+				           "HEVC bit depth %" PRIu32 ": 8 or 10, for an HEVC decoder only", value);
+				return FALSE;
+			}
+			if (h264->subsystem)
+				IFCALL(h264->subsystem->Uninit, h264);
+			h264->hevcBitDepth = value;
+			if (h264_context_init(h264))
+				return TRUE;
+			WLog_Print(h264->log, WLOG_WARN, "no H264 subsystem decodes %" PRIu32 "-bit HEVC %s",
+			           value, h264->hevc444 ? "4:4:4" : "4:2:0");
+			return FALSE;
+		}
 		default:
 			WLog_Print(h264->log, WLOG_WARN, "Unknown H264_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
@@ -1385,6 +1405,8 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
 			return h264->hevc ? 1 : 0;
 		case H264_CONTEXT_OPTION_HEVC444:
 			return h264->hevc444 ? 1 : 0;
+		case H264_CONTEXT_OPTION_HEVC_BIT_DEPTH:
+			return h264->hevcBitDepth;
 		default:
 			WLog_Print(h264->log, WLOG_WARN, "Unknown H264_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
@@ -1457,11 +1479,16 @@ static BOOL test_hevc(BOOL Compressor, UINT32 flags)
 	if (!hevc)
 		return FALSE;
 
-	UINT32 profile = 0;
-	if (flags == FREERDP_CODEC_HEVC_I444)
-		profile = 1;
-	const BOOL decoder =
+	const UINT32 profile =
+	    ((flags == FREERDP_CODEC_HEVC_I444) || (flags == FREERDP_CODEC_HEVC_I444_10BIT)) ? 1 : 0;
+	const UINT32 bitDepth =
+	    ((flags == FREERDP_CODEC_HEVC_I420_10BIT) || (flags == FREERDP_CODEC_HEVC_I444_10BIT)) ? 10
+	                                                                                           : 8;
+	BOOL decoder =
 	    freerdp_hevc_context_set_option(hevc, FREERDP_HEVC_CONTEXT_OPTION_PROFILE, profile);
+	if (decoder && (bitDepth != 8))
+		decoder =
+		    freerdp_hevc_context_set_option(hevc, FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH, bitDepth);
 	freerdp_hevc_context_free(hevc);
 	return decoder;
 }
@@ -1515,6 +1542,12 @@ static BOOL CALLBACK codec_support_status_init(WINPR_ATTR_UNUSED PINIT_ONCE once
 		                      test_hevc(TRUE, FREERDP_CODEC_HEVC_I420));
 		setCodecSupportStatus(FREERDP_CODEC_HEVC_I444, test_hevc(FALSE, FREERDP_CODEC_HEVC_I444),
 		                      test_hevc(TRUE, FREERDP_CODEC_HEVC_I444));
+		setCodecSupportStatus(FREERDP_CODEC_HEVC_I420_10BIT,
+		                      test_hevc(FALSE, FREERDP_CODEC_HEVC_I420_10BIT),
+		                      test_hevc(TRUE, FREERDP_CODEC_HEVC_I420_10BIT));
+		setCodecSupportStatus(FREERDP_CODEC_HEVC_I444_10BIT,
+		                      test_hevc(FALSE, FREERDP_CODEC_HEVC_I444_10BIT),
+		                      test_hevc(TRUE, FREERDP_CODEC_HEVC_I444_10BIT));
 	}
 #endif
 

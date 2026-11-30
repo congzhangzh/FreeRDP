@@ -495,8 +495,9 @@ static BOOL webcodecs_init(H264_CONTEXT* h264)
 {
 	WINPR_ASSERT(h264);
 
-	/* decoder only; the main thread cannot wait for the asynchronous VideoDecoder */
-	if (h264->Compressor || emscripten_is_main_browser_thread())
+	/* decoder only; the main thread cannot wait for the asynchronous VideoDecoder; 8 bits
+	 * (I420P10 / I444P10 frames are not read yet) */
+	if (h264->Compressor || emscripten_is_main_browser_thread() || (h264->hevcBitDepth > 8))
 		return FALSE;
 
 	H264_CONTEXT_WEBCODECS* sys = calloc(1, sizeof(*sys));

@@ -1460,6 +1460,13 @@ static BOOL mf_init(H264_CONTEXT* h264)
 		return FALSE;
 	}
 
+	/* the output types are 8-bit (IYUV, NV12): leave 10-bit HEVC to the next subsystem */
+	if (h264->hevcBitDepth > 8)
+	{
+		WLog_Print(h264->log, WLOG_DEBUG, "MediaFoundation is not used for 10-bit HEVC");
+		return FALSE;
+	}
+
 	H264_CONTEXT_MF* sys = (H264_CONTEXT_MF*)calloc(1, sizeof(H264_CONTEXT_MF));
 
 	if (!sys)

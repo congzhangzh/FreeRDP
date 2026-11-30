@@ -1485,8 +1485,8 @@ static BOOL videotoolbox_init(H264_CONTEXT *h264)
 {
 	WINPR_ASSERT(h264);
 
-	/* HEVC: 4:2:0 only (Main), in both directions */
-	if (h264->hevc444)
+	/* HEVC: 4:2:0 only (Main), in both directions; 8 bits (Main 10 is not wired up yet) */
+	if (h264->hevc444 || (h264->hevcBitDepth > 8))
 		return FALSE;
 
 	if (h264->Compressor)

@@ -47,7 +47,10 @@ extern "C"
 		FREERDP_HEVC_CONTEXT_OPTION_RATECONTROL, /**< a FREERDP_HEVC_RATECONTROL value */
 		FREERDP_HEVC_CONTEXT_OPTION_BITRATE,     /**< target bitrate in bit/s */
 		FREERDP_HEVC_CONTEXT_OPTION_USAGETYPE, /**< the encoder's usage (good quality, realtime) */
-		FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL   /**< hardware acceleration support */
+		FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL,  /**< hardware acceleration support */
+		FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH  /**< decoder: the most bits per sample the stream
+		                                        *   may have, 8 (default) or 10;
+		                                        *   @since version 3.35.0 */
 	} FREERDP_HEVC_CONTEXT_OPTION;
 
 	/** @brief Set a codec option
