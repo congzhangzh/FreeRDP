@@ -2224,7 +2224,15 @@ static void kwin_apply_layout(kwinShadowSubsystem* kwin, const KWIN_LAYOUT* layo
 	}
 	kwin->outputCount = count;
 	kwin->layoutState = 0;
-	WLog_INFO(TAG, "the client asks for %" PRIu32 " monitor(s)", count);
+	char sizes[256] = WINPR_C_ARRAY_INIT;
+	for (UINT32 i = 0; i < count; i++)
+	{
+		char one[32] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(one, sizeof(one), "%s%" PRIu32 "x%" PRIu32, (i > 0) ? " " : "",
+		                kwin->outputs[i].wantWidth, kwin->outputs[i].wantHeight);
+		(void)winpr_str_append(one, sizes, sizeof(sizes), nullptr);
+	}
+	WLog_INFO(TAG, "the client asks for %" PRIu32 " monitor(s): %s", count, sizes);
 	kwin_desktop_changed(kwin);
 	kwin_connect_outputs(kwin);
 }
