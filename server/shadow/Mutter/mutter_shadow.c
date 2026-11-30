@@ -164,6 +164,7 @@ static BOOL mutter_virtual_size(UINT32* width, UINT32* height)
 #define MUTTER_MSG_VIRTUAL_SIZE 0x10005
 #define MUTTER_MSG_UNLOCK 0x10006
 #define MUTTER_MSG_LAYOUT 0x10007
+#define MUTTER_MSG_RELOCK 0x10008
 
 /* GNOME's layout waits this long for the outputs' streams at most */
 #define MUTTER_LAYOUT_WAIT_MS 5000
@@ -2837,8 +2838,7 @@ static int mutter_shadow_pam_conv(int num_msg, const struct pam_message** msg,
 /* The session shared belongs to the user running the server: only that user
  * may log in, with the password of their account. */
 WINPR_ATTR_NODISCARD
-static int mutter_shadow_pam_authenticate(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
-                                          WINPR_ATTR_UNUSED rdpShadowClient* client,
+static int mutter_shadow_pam_authenticate(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
                                           const char* user, WINPR_ATTR_UNUSED const char* domain,
                                           const char* password)
 {
@@ -2898,7 +2898,20 @@ static int mutter_shadow_pam_authenticate(WINPR_ATTR_UNUSED rdpShadowSubsystem* 
 
 	pam_end(handle, status);
 	free(buf);
-	return (status == PAM_SUCCESS) ? 1 : -1;
+	if (status != PAM_SUCCESS)
+		return -1;
+
+	/* the session's own user with their account's password: this client may unlock it */
+	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
+	if (mutter)
+	{
+		void* older = nullptr;
+		do
+		{
+			older = mutter->pamClient;
+		} while (InterlockedCompareExchangePointer(&mutter->pamClient, client, older) != older);
+	}
+	return 1;
 }
 #endif
 
@@ -3572,9 +3585,10 @@ static void mutter_clipboard_enable(mutterShadowSubsystem* mutter)
 	sd_bus_error_free(&err);
 }
 
-/* subsystem thread. A client gets here with the user's password, and a session with a
- * monitor of its own has no real screen anyone could be sitting at: a lock screen would
- * only ask for the same password again. A real screen stays locked. */
+/* subsystem thread. A client gets here with the user's password: a lock screen would only ask
+ * for the same password again. On a real screen the desktop is then unlocked there too, for
+ * anyone at the computer, while the client is connected (Boss Cong, 2026-11-30: "yes, RDP login
+ * unlocks it"; the README says so). */
 static void mutter_unlock_screen(mutterShadowSubsystem* mutter)
 {
 	WINPR_ASSERT(mutter);
@@ -3593,12 +3607,46 @@ static void mutter_unlock_screen(mutterShadowSubsystem* mutter)
 		rc = sd_bus_call_method(mutter->bus, SCREEN_SAVER_NAME, SCREEN_SAVER_PATH,
 		                        SCREEN_SAVER_NAME, "SetActive", &err, nullptr, "b", 0);
 		if (rc >= 0)
+		{
 			WLog_INFO(TAG, "the login unlocked the session");
+			/* a real screen goes back to its lock screen with the last client */
+			if (!mutter->virtualMonitor)
+				mutter->unlockedByLogin = TRUE;
+		}
 	}
 	if (rc < 0)
 	{
 		char buffer[128] = WINPR_C_ARRAY_INIT;
 		WLog_WARN(TAG, "the screen stays as it is: %s",
+		          err.message ? err.message : winpr_strerror(-rc, buffer, sizeof(buffer)));
+	}
+	sd_bus_error_free(&err);
+}
+
+/* subsystem thread: the last client went (or the server ends). A real screen that a client's
+ * login unlocked is locked again: anyone at the computer saw the desktop only while a client was
+ * connected. Only when the login unlocked it; a session with a monitor of its own stays as it
+ * is. Lock, not SetActive: it locks whatever the lock-enabled setting says. */
+static void mutter_relock_screen(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	if (!mutter->unlockedByLogin)
+		return;
+	mutter->unlockedByLogin = FALSE;
+	if (!mutter->bus)
+		return;
+
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	const int rc = sd_bus_call_method(mutter->bus, SCREEN_SAVER_NAME, SCREEN_SAVER_PATH,
+	                                  SCREEN_SAVER_NAME, "Lock", &err, nullptr, "");
+	if (rc >= 0)
+		WLog_INFO(TAG, "the last client left: the session is locked again (a login had "
+		               "unlocked it)");
+	else
+	{
+		char buffer[128] = WINPR_C_ARRAY_INIT;
+		WLog_WARN(TAG, "the last client left, but the session could not be locked again: %s",
 		          err.message ? err.message : winpr_strerror(-rc, buffer, sizeof(buffer)));
 	}
 	sd_bus_error_free(&err);
@@ -3627,6 +3675,10 @@ static void mutter_shadow_process_message(mutterShadowSubsystem* mutter, wMessag
 
 		case MUTTER_MSG_UNLOCK:
 			mutter_unlock_screen(mutter);
+			break;
+
+		case MUTTER_MSG_RELOCK:
+			mutter_relock_screen(mutter);
 			break;
 
 		case MUTTER_MSG_CLIPBOARD_OFFER:
@@ -3848,6 +3900,8 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 	}
 
 out:
+	/* the server ends: a real screen a login unlocked does not stay unlocked */
+	mutter_relock_screen(mutter);
 	if (busEvent)
 		(void)CloseHandle(busEvent);
 	if (pwEvent)
@@ -4308,12 +4362,29 @@ static BOOL mutter_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShado
 	} while (InterlockedCompareExchangePointer(&mutter->sizeClient, client, older) != older);
 	if (mutter->virtualMonitor)
 		mutter_virtual_follow_client(mutter, client);
+	/* PAM took this client's login as the session's own user, with that account's password: it
+	 * marked this client, and this connection went that way (shadow_client_post_connect asks
+	 * the subsystem only with authentication on and neither NLA nor extended security; it
+	 * refuses a failed one). Both, so a mark left by a client that went away before this point
+	 * counts for nobody else. */
+	const rdpSettings* settings = client->context.settings;
+	const BOOL viaPam = mutter->common.server->authentication &&
+	                    !freerdp_settings_get_bool(settings, FreeRDP_NlaSecurity) &&
+	                    !freerdp_settings_get_bool(settings, FreeRDP_ExtSecurity);
+	const BOOL marked =
+	    InterlockedCompareExchangePointer(&mutter->pamClient, nullptr, client) == client;
+	const BOOL ownPassword = viaPam && marked;
 	if (client->mayInteract)
 	{
 		mutter_wake_screen(mutter);
-		if (mutter->virtualMonitor && mutter->common.server->authentication &&
-		    !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_UNLOCK, nullptr,
-		                       nullptr))
+		/* A login with the session's own password unlocks it, on a real screen too. A session
+		 * with a monitor of its own (headless: nobody sits at it) with any login the server
+		 * checked, as before. Not a login of NLA's SAM file for a real screen: that is not the
+		 * account's own password. */
+		const BOOL unlock =
+		    ownPassword || (mutter->virtualMonitor && mutter->common.server->authentication);
+		if (unlock && !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_UNLOCK,
+		                                 nullptr, nullptr))
 			WLog_WARN(TAG, "cannot ask for the session to unlock");
 	}
 	return TRUE;
@@ -4325,8 +4396,14 @@ static void mutter_shadow_client_disconnect(rdpShadowSubsystem* subsystem, rdpSh
 	WINPR_ASSERT(mutter);
 
 	(void)InterlockedCompareExchangePointer(&mutter->sizeClient, nullptr, client);
+	(void)InterlockedCompareExchangePointer(&mutter->pamClient, nullptr, client);
 	const LONG clients = InterlockedDecrement(&mutter->clients);
 	shadow_pipewire_audio_clients(mutter->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
+	/* the last one: a real screen its login unlocked is locked again (mutter_relock_screen) */
+	if ((clients == 0) && mutter->common.MsgPipe &&
+	    !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_RELOCK, nullptr,
+	                       nullptr))
+		WLog_WARN(TAG, "cannot ask for the session to be locked again");
 }
 
 WINPR_ATTR_NODISCARD
