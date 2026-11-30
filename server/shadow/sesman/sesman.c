@@ -94,6 +94,19 @@
 #define SOCKET_NAME "freerdp-sesman-shadow.sock"
 #define SHADOW_UNIT "freerdp-sesman-shadow"
 #define GNOME_UNIT "freerdp-sesman-gnome"
+#define PLASMA_UNIT "freerdp-sesman-plasma"
+/* each user's choice of desktop for the sessions started here, one word: gnome, plasma (kde) or
+ * sway; read as the user, in the user's home */
+#define DESKTOP_FILE ".config/freerdp/sesman/desktop"
+#define DESKTOP_WORD_MAX 32
+
+typedef enum
+{
+	DESKTOP_GNOME,
+	DESKTOP_PLASMA,
+	DESKTOP_SWAY,
+	DESKTOP_UNKNOWN
+} Desktop;
 
 typedef struct
 {
@@ -102,9 +115,10 @@ typedef struct
 	const char* socketPath;  /* --socket: a Unix socket in place of --bind/--port */
 	const char* socketGroup; /* who may connect to it (mode 0660) */
 	const char* shadow;
-	const char* headlessGroup; /* users of this group get a headless GNOME */
+	const char* headlessGroup; /* users of this group get a headless desktop */
 	const char* headlessSize;
-	char** shadowArgs; /* after "--" */
+	Desktop headlessDesktop; /* --headless-desktop: theirs when they chose none */
+	char** shadowArgs;       /* after "--" */
 	int shadowArgCount;
 	bool udp; /* --udp: RDP's UDP on --bind/--port, relayed to each user's shadow server */
 } Config;
@@ -273,8 +287,8 @@ static bool find_user(const char* name, struct passwd* out, char* buf, size_t si
 	return (getpwnam_r(match, out, buf, size, &found) == 0) && found;
 }
 
-/* Does the user run GNOME Shell? */
-static bool has_gnome_shell(uid_t uid)
+/* Does the user run this program (its name as /proc/<pid>/status says, 15 characters at most)? */
+static bool has_process(uid_t uid, const char* name)
 {
 	DIR* proc = opendir("/proc");
 	if (!proc)
@@ -291,11 +305,13 @@ static bool has_gnome_shell(uid_t uid)
 		if (!f)
 			continue;
 		char line[256];
+		char wanted[64];
+		snprintf(wanted, sizeof(wanted), "Name:\t%s\n", name);
 		bool shell = false;
 		bool mine = false;
 		while (fgets(line, sizeof(line), f))
 		{
-			if (strncmp(line, "Name:\tgnome-shell\n", 18) == 0)
+			if (strcmp(line, wanted) == 0)
 				shell = true;
 			unsigned real = 0;
 			if (sscanf(line, "Uid:\t%u", &real) == 1)
@@ -345,13 +361,148 @@ static bool run(char* const argv[])
 	return WIFEXITED(status) && (WEXITSTATUS(status) == 0);
 }
 
+static const char* desktop_word(Desktop desktop)
+{
+	switch (desktop)
+	{
+		case DESKTOP_GNOME:
+			return "gnome";
+		case DESKTOP_PLASMA:
+			return "plasma";
+		case DESKTOP_SWAY:
+			return "sway";
+		default:
+			return "?";
+	}
+}
+
+/* its name in the log, as the users know it */
+static const char* desktop_name(Desktop desktop)
+{
+	switch (desktop)
+	{
+		case DESKTOP_GNOME:
+			return "GNOME";
+		case DESKTOP_PLASMA:
+			return "KDE Plasma";
+		case DESKTOP_SWAY:
+			return "sway";
+		default:
+			return "?";
+	}
+}
+
+static Desktop desktop_parse(const char* word)
+{
+	if (strcmp(word, "gnome") == 0)
+		return DESKTOP_GNOME;
+	if ((strcmp(word, "plasma") == 0) || (strcmp(word, "kde") == 0))
+		return DESKTOP_PLASMA;
+	if (strcmp(word, "sway") == 0)
+		return DESKTOP_SWAY;
+	return DESKTOP_UNKNOWN;
+}
+
+/* The first word of the user's DESKTOP_FILE, in lower case; false without one. Read as the user:
+ * root would follow a link of the user's to a file only root may read. */
+static bool desktop_file_word(const struct passwd* pw, char* word, size_t size)
+{
+	int fds[2];
+	if (pipe2(fds, O_CLOEXEC) < 0)
+		return false;
+	const pid_t pid = fork();
+	if (pid < 0)
+	{
+		close(fds[0]);
+		close(fds[1]);
+		return false;
+	}
+	if (pid == 0)
+	{
+		close(fds[0]);
+		if ((setgroups(0, NULL) < 0) || (setresgid(pw->pw_gid, pw->pw_gid, pw->pw_gid) < 0) ||
+		    (setresuid(pw->pw_uid, pw->pw_uid, pw->pw_uid) < 0))
+			_exit(1);
+		char path[PATH_MAX];
+		snprintf(path, sizeof(path), "%s/" DESKTOP_FILE, pw->pw_dir);
+		FILE* f = fopen(path, "r");
+		if (!f)
+			_exit(1);
+		char text[DESKTOP_WORD_MAX];
+		const int got = fscanf(f, "%31s", text);
+		fclose(f);
+		if (got != 1)
+			text[0] = '\0';
+		const ssize_t put = write(fds[1], text, strlen(text));
+		_exit(put < 0 ? 1 : 0);
+	}
+	close(fds[1]);
+	size_t len = 0;
+	while (len + 1 < size)
+	{
+		const ssize_t n = read(fds[0], word + len, size - 1 - len);
+		if (n > 0)
+			len += (size_t)n;
+		else if ((n < 0) && (errno == EINTR))
+			continue;
+		else
+			break;
+	}
+	close(fds[0]);
+	word[len] = '\0';
+	int status = 0;
+	while (waitpid(pid, &status, 0) < 0)
+	{
+		if (errno != EINTR)
+			return false;
+	}
+	if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0))
+		return false;
+	for (size_t x = 0; word[x]; x++)
+	{
+		/* printable in the log, whatever the file holds */
+		const unsigned char c = (unsigned char)word[x];
+		word[x] = isprint(c) ? (char)tolower(c) : '?';
+	}
+	return true;
+}
+
+/* The desktop the user chose for the sessions started here, or --headless-desktop */
+static Desktop user_desktop(const Config* cfg, const struct passwd* pw)
+{
+	char word[DESKTOP_WORD_MAX] = { 0 };
+	if (!desktop_file_word(pw, word, sizeof(word)))
+		return cfg->headlessDesktop;
+	const Desktop desktop = desktop_parse(word);
+	if (desktop == DESKTOP_UNKNOWN)
+	{
+		logmsg("~%s/" DESKTOP_FILE " says \"%s\", which isn't gnome, plasma or sway: starting %s",
+		       pw->pw_name, word, desktop_word(cfg->headlessDesktop));
+		return cfg->headlessDesktop;
+	}
+	if (desktop == DESKTOP_SWAY)
+	{
+		logmsg("~%s/" DESKTOP_FILE " says \"sway\", which this session manager can't start yet: "
+		       "starting %s",
+		       pw->pw_name, desktop_word(cfg->headlessDesktop));
+		return cfg->headlessDesktop;
+	}
+	return desktop;
+}
+
+/* Is the system unit of a headless desktop this session manager started active? */
+static bool unit_is_active(const char* prefix, const struct passwd* pw)
+{
+	char unit[USER_MAX + 32];
+	snprintf(unit, sizeof(unit), "%s-%s.service", prefix, pw->pw_name);
+	char* argv[] = { "systemctl", "is-active", "--quiet", unit, NULL };
+	return run(argv);
+}
+
 /* Is the user's GNOME Shell a headless one this session manager started? */
 static bool headless_is_ours(const struct passwd* pw)
 {
-	char unit[USER_MAX + 32];
-	snprintf(unit, sizeof(unit), GNOME_UNIT "-%s.service", pw->pw_name);
-	char* argv[] = { "systemctl", "is-active", "--quiet", unit, NULL };
-	return run(argv);
+	return unit_is_active(GNOME_UNIT, pw);
 }
 
 /* Mutter answers on the user's session bus once GNOME Shell is up */
@@ -475,6 +626,145 @@ static bool start_headless(const Config* cfg, const struct passwd* pw)
 	return true;
 }
 
+static int connect_unix(const char* path);
+
+/* The Wayland socket of the user's KWin: the one in the user's runtime directory that answers.
+ * A Plasma of ours is the user's only compositor (handle() shares no other), and KWin picks the
+ * first free wayland-<n>. */
+static bool kwin_socket(const struct passwd* pw, char* name, size_t size)
+{
+	char dir[64];
+	snprintf(dir, sizeof(dir), "/run/user/%u", (unsigned)pw->pw_uid);
+	DIR* d = opendir(dir);
+	if (!d)
+		return false;
+	bool found = false;
+	for (struct dirent* e = readdir(d); e && !found; e = readdir(d))
+	{
+		if ((strncmp(e->d_name, "wayland-", 8) != 0) || strchr(e->d_name, '.') ||
+		    (strlen(e->d_name) >= size))
+			continue;
+		char path[128];
+		snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+		const int fd = connect_unix(path);
+		if (fd < 0)
+			continue;
+		close(fd);
+		strcpy(name, e->d_name);
+		found = true;
+	}
+	closedir(d);
+	return found;
+}
+
+/* Plasma's classic boot (systemdBoot=false): Plasma's own boot starts KWin as a unit drawing on
+ * a seat's devices, and a headless session has no seat. KWin starts Plasma instead and exits
+ * with it. The file goes first in the session's XDG_CONFIG_DIRS. */
+static bool plasma_config(void)
+{
+	static const char* const dirs[] = { AUTOSTART_ROOT, AUTOSTART_ROOT "/plasma" };
+	for (size_t x = 0; x < sizeof(dirs) / sizeof(dirs[0]); x++)
+	{
+		if ((mkdir(dirs[x], 0755) < 0) && (errno != EEXIST))
+		{
+			logmsg("%s: %s", dirs[x], strerror(errno));
+			return false;
+		}
+	}
+	FILE* file = fopen(AUTOSTART_ROOT "/plasma/startkderc", "w");
+	if (!file)
+	{
+		logmsg("cannot write Plasma's boot setting: %s", strerror(errno));
+		return false;
+	}
+	fputs("[General]\nsystemdBoot=false\n", file);
+	fclose(file);
+	return true;
+}
+
+/* A headless KDE Plasma, as start_headless() a GNOME: a system unit with a PAM session (a
+ * session with no seat), KWin on its virtual backend at --headless-size, Plasma in it. KWin casts
+ * only while it composites with OpenGL: KWin 6.8 and newer render in software through
+ * /dev/udmabuf, which the user must be able to open, older ones need a DRM render node. */
+static bool start_plasma(const Config* cfg, const struct passwd* pw)
+{
+	char unit[USER_MAX + 32];
+	char uid[32];
+	char runtime[64];
+	char bus[96];
+	char machine[USER_MAX + 16];
+	char width[16];
+	char height[16];
+	unsigned w = 0;
+	unsigned h = 0;
+	if (sscanf(cfg->headlessSize, "%ux%u", &w, &h) != 2)
+		return false;
+	snprintf(unit, sizeof(unit), "--unit=" PLASMA_UNIT "-%s", pw->pw_name);
+	snprintf(uid, sizeof(uid), "--uid=%u", (unsigned)pw->pw_uid);
+	snprintf(runtime, sizeof(runtime), "--setenv=XDG_RUNTIME_DIR=/run/user/%u",
+	         (unsigned)pw->pw_uid);
+	snprintf(bus, sizeof(bus), "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%u/bus",
+	         (unsigned)pw->pw_uid);
+	snprintf(machine, sizeof(machine), "--machine=%s@.host", pw->pw_name);
+	snprintf(width, sizeof(width), "%u", w);
+	snprintf(height, sizeof(height), "%u", h);
+
+	if (!plasma_config())
+		return false;
+	logmsg("%s has no KDE Plasma session: starting a headless one (%s)", pw->pw_name,
+	       cfg->headlessSize);
+	char* startPlasma[] = { "systemd-run",
+		                    "--quiet",
+		                    "--collect",
+		                    unit,
+		                    uid,
+		                    "--property=PAMName=login",
+		                    "--setenv=XDG_SESSION_TYPE=wayland",
+		                    "--setenv=XDG_SESSION_CLASS=user",
+		                    runtime,
+		                    bus,
+		                    "--setenv=XDG_CURRENT_DESKTOP=KDE",
+		                    "--setenv=XDG_SESSION_DESKTOP=KDE",
+		                    "--setenv=DESKTOP_SESSION=plasma",
+		                    "--setenv=XDG_CONFIG_DIRS=" AUTOSTART_ROOT "/plasma:/etc/xdg",
+		                    "kwin_wayland_wrapper",
+		                    "--xwayland",
+		                    "--virtual",
+		                    "--width",
+		                    width,
+		                    "--height",
+		                    height,
+		                    "--exit-with-session=startplasma-wayland",
+		                    NULL };
+	char* startPipewire[] = {
+		"systemctl",           machine, "--user", "start", "pipewire.socket", "pipewire.service",
+		"wireplumber.service", NULL
+	};
+	if (!run(startPlasma))
+	{
+		logmsg("cannot start KDE Plasma for %s", pw->pw_name);
+		return false;
+	}
+	if (!run(startPipewire))
+		logmsg("PipeWire did not start for %s: no picture", pw->pw_name);
+
+	char socketName[64];
+	const time_t end = time(NULL) + SHADOW_TIMEOUT_S;
+	while (!kwin_socket(pw, socketName, sizeof(socketName)))
+	{
+		if ((time(NULL) >= end) || !unit_is_active(PLASMA_UNIT, pw))
+		{
+			logmsg("KDE Plasma of %s did not come up (it needs KWin 6.8 or newer, or a DRM "
+			       "render node; see: journalctl -u " PLASMA_UNIT "-%s)",
+			       pw->pw_name, pw->pw_name);
+			return false;
+		}
+		sleep(1);
+	}
+	logmsg("headless KDE Plasma of %s is up (%s)", pw->pw_name, socketName);
+	return true;
+}
+
 /* ---------------------------------------------------------------------- */
 /* the shadow server                                                       */
 /* ---------------------------------------------------------------------- */
@@ -536,7 +826,7 @@ static bool server_replaced(int fd, const struct passwd* pw)
 	return WIFEXITED(status) && (WEXITSTATUS(status) == 1);
 }
 
-static int shadow_connect(const Config* cfg, const struct passwd* pw)
+static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop desktop)
 {
 	char path[128];
 	snprintf(path, sizeof(path), "/run/user/%u/" SOCKET_NAME, (unsigned)pw->pw_uid);
@@ -564,7 +854,19 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw)
 	/* a headless GNOME of ours has no monitor: the shadow server adds its own,
 	 * which also lets the clients draw the cursor */
 	snprintf(virtualMonitor, sizeof(virtualMonitor), "--setenv=FREERDP_SHADOW_MUTTER_VIRTUAL=%s",
-	         headless_is_ours(pw) ? cfg->headlessSize : "");
+	         ((desktop == DESKTOP_GNOME) && headless_is_ours(pw)) ? cfg->headlessSize : "");
+	/* KDE Plasma: the KWin subsystem finds KWin on its Wayland socket */
+	char wayland[96] = { 0 };
+	if (desktop == DESKTOP_PLASMA)
+	{
+		char socketName[64];
+		if (!kwin_socket(pw, socketName, sizeof(socketName)))
+		{
+			logmsg("the KWin of %s has no Wayland socket", pw->pw_name);
+			return -1;
+		}
+		snprintf(wayland, sizeof(wayland), "--setenv=WAYLAND_DISPLAY=%s", socketName);
+	}
 
 	/* its log goes to the journal: WinPR's journald appender when it has one,
 	 * else lines on stdout, which a pipe would buffer in blocks (stdbuf) */
@@ -583,6 +885,8 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw)
 		                                     "--setenv=WLOG_APPENDER=journald",
 		                                     virtualMonitor };
 	int argc = 8;
+	if (wayland[0])
+		argv[argc++] = wayland;
 	/* systemd-run's own options, before the command */
 	for (size_t x = 0; x < envCount; x++)
 		argv[argc++] = env[x];
@@ -783,18 +1087,37 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 		return;
 	}
 
-	if (!has_gnome_shell(pw.pw_uid))
+	/* the user's running desktop first; the choice only for a new one */
+	const Desktop chosen = user_desktop(cfg, &pw);
+	Desktop desktop = chosen;
+	if (has_process(pw.pw_uid, "gnome-shell"))
+		desktop = DESKTOP_GNOME;
+	else if (has_process(pw.pw_uid, "kwin_wayland"))
+	{
+		if (!unit_is_active(PLASMA_UNIT, &pw))
+		{
+			logmsg("%s: %s runs a KDE Plasma this session manager did not start: refused (sharing "
+			       "it is not supported yet)",
+			       peer, pw.pw_name);
+			return;
+		}
+		desktop = DESKTOP_PLASMA;
+	}
+	else
 	{
 		if (!in_group(&pw, cfg->headlessGroup))
 		{
-			logmsg("%s: %s has no GNOME session: refused", peer, pw.pw_name);
+			logmsg("%s: %s has no %s session: refused", peer, pw.pw_name, desktop_name(chosen));
 			return;
 		}
-		if (!start_headless(cfg, &pw))
+		if ((chosen == DESKTOP_PLASMA) ? !start_plasma(cfg, &pw) : !start_headless(cfg, &pw))
 			return;
 	}
+	if (desktop != chosen)
+		logmsg("%s: %s chose %s, but runs %s: sharing it", peer, pw.pw_name, desktop_word(chosen),
+		       desktop_name(desktop));
 
-	const int shadow = shadow_connect(cfg, &pw);
+	const int shadow = shadow_connect(cfg, &pw, desktop);
 	if (shadow < 0)
 		return;
 
@@ -820,7 +1143,8 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 
 	const struct timeval none = { 0 };
 	(void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
-	logmsg("%s: %s -> the shadow server of their GNOME session", peer, pw.pw_name);
+	logmsg("%s: %s -> the shadow server of their %s session", peer, pw.pw_name,
+	       desktop_name(desktop));
 	if (write_full(shadow, cr, len))
 		relay(client, shadow);
 	close(shadow);
@@ -1066,8 +1390,11 @@ static void usage(const char* self)
 	    "                           --bind or --port)\n"
 	    "  --socket-group <group>   who may connect (without: its own group, root as a service)\n"
 	    "  --shadow <path>          the shadow server (" SESMAN_SHADOW ")\n"
-	    "  --headless-group <group> its users get a headless GNOME when they have none\n"
-	    "  --headless-size <WxH>    that GNOME's monitor (1920x1080)\n"
+	    "  --headless-group <group> its users get a headless desktop when they have none\n"
+	    "  --headless-desktop <word> that desktop, unless a user chose another in\n"
+	    "                           ~/" DESKTOP_FILE ": gnome (the default) or\n"
+	    "                           plasma (kde; KWin 6.8 or newer)\n"
+	    "  --headless-size <WxH>    that desktop's monitor (1920x1080)\n"
 	    "%s",
 	    self, UDP_USAGE);
 }
@@ -1082,6 +1409,7 @@ int main(int argc, char** argv)
 		                                     { "shadow", required_argument, NULL, 's' },
 		                                     { "headless-group", required_argument, NULL, 'g' },
 		                                     { "headless-size", required_argument, NULL, 'z' },
+		                                     { "headless-desktop", required_argument, NULL, 'D' },
 		                                     { "udp", no_argument, NULL, 'U' },
 		                                     { "help", no_argument, NULL, 'h' },
 		                                     { NULL, 0, NULL, 0 } };
@@ -1112,6 +1440,17 @@ int main(int argc, char** argv)
 				break;
 			case 'z':
 				cfg.headlessSize = optarg;
+				break;
+			case 'D':
+				cfg.headlessDesktop = desktop_parse(optarg);
+				if ((cfg.headlessDesktop != DESKTOP_GNOME) &&
+				    (cfg.headlessDesktop != DESKTOP_PLASMA))
+				{
+					logmsg("--headless-desktop '%s': gnome or plasma (kde)%s", optarg,
+					       (cfg.headlessDesktop == DESKTOP_SWAY) ? "; sway isn't supported yet"
+					                                             : "");
+					return 2;
+				}
 				break;
 			case 'U':
 				cfg.udp = true;
@@ -1202,14 +1541,16 @@ int main(int argc, char** argv)
 		const struct group* gr = (stat(cfg.socketPath, &st) == 0) ? getgrgid(st.st_gid) : NULL;
 		char gid[32];
 		snprintf(gid, sizeof(gid), "%u", (unsigned)st.st_gid);
-		logmsg("listening on %s (group %s, mode 0660)%s%s", cfg.socketPath, gr ? gr->gr_name : gid,
-		       cfg.headlessGroup ? ", headless GNOME for group " : "",
-		       cfg.headlessGroup ? cfg.headlessGroup : "");
+		logmsg("listening on %s (group %s, mode 0660)%s%s%s%s", cfg.socketPath,
+		       gr ? gr->gr_name : gid, cfg.headlessGroup ? ", headless " : "",
+		       cfg.headlessGroup ? desktop_name(cfg.headlessDesktop) : "",
+		       cfg.headlessGroup ? " for group " : "", cfg.headlessGroup ? cfg.headlessGroup : "");
 	}
 	else
-		logmsg("listening on %s:%s%s%s", cfg.bind ? cfg.bind : "*", cfg.port,
-		       cfg.headlessGroup ? ", headless GNOME for group " : "",
-		       cfg.headlessGroup ? cfg.headlessGroup : "");
+		logmsg("listening on %s:%s%s%s%s%s", cfg.bind ? cfg.bind : "*", cfg.port,
+		       cfg.headlessGroup ? ", headless " : "",
+		       cfg.headlessGroup ? desktop_name(cfg.headlessDesktop) : "",
+		       cfg.headlessGroup ? " for group " : "", cfg.headlessGroup ? cfg.headlessGroup : "");
 
 	for (;;)
 	{

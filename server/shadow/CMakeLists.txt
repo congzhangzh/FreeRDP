@@ -303,10 +303,10 @@ if(WITH_SERVER_SHADOW_CLI)
 endif()
 
 # Linux: a session manager in front of the shadow server, one per user
-option(WITH_SHADOW_SESMAN "Linux: route RDP connections to the GNOME session of the user they name" OFF)
+option(WITH_SHADOW_SESMAN "Linux: route RDP connections to the desktop (GNOME, KDE Plasma) of the user they name" OFF)
 if(WITH_SHADOW_SESMAN)
-  if(WIN32 OR APPLE OR NOT WITH_SHADOW_MUTTER OR NOT WITH_SERVER_SHADOW_CLI)
-    message(FATAL_ERROR "WITH_SHADOW_SESMAN needs Linux, WITH_SHADOW_MUTTER and WITH_SERVER_SHADOW_CLI")
+  if(WIN32 OR APPLE OR NOT (WITH_SHADOW_MUTTER OR WITH_SHADOW_KWIN) OR NOT WITH_SERVER_SHADOW_CLI)
+    message(FATAL_ERROR "WITH_SHADOW_SESMAN needs Linux, WITH_SHADOW_MUTTER or WITH_SHADOW_KWIN, and WITH_SERVER_SHADOW_CLI")
   endif()
   add_subdirectory(sesman)
 endif()
