@@ -69,6 +69,8 @@
 #endif
 
 #include "fake-input-client-protocol.h"
+#include "kde-output-device-v2-client-protocol.h"
+#include "kde-output-management-v2-client-protocol.h"
 #include "zkde-screencast-unstable-v1-client-protocol.h"
 
 #include "kwin_shadow.h"
@@ -78,9 +80,26 @@
 /* zkde_screencast_unstable_v1 pointer mode: the cursor comes as buffer metadata, not painted in */
 #define KWIN_POINTER_METADATA 4u
 
-/* the versions bound: fake_input has keyboard_key from version 4 */
+/* the versions bound: fake_input has keyboard_key from version 4; the output devices come from
+ * the registry, which exists from version 21; custom modes come with kde_output_management_v2 18,
+ * and KWin 6.8 takes them only from clients of version 22 or later: the newest version both KWin
+ * and the protocol files know is bound, from 18 on */
 #define KWIN_SCREENCAST_VERSION 6u
 #define KWIN_FAKE_INPUT_VERSION 4u
+#define KWIN_DEVICE_REGISTRY_VERSION 21u
+#define KWIN_MANAGEMENT_VERSION 18u
+
+/* the refresh rate of a custom mode, mHz */
+#define KWIN_CUSTOM_REFRESH 60000
+
+/* the subsystem thread's message: the output's size, wParam x lParam */
+#define KWIN_MSG_SIZE 0x10101
+
+/* how long a client that connects waits for the output to take its size, before its first frame */
+#define KWIN_SIZE_WAIT_MS 2000u
+
+/* even sizes: the 4:2:0 encoders need them */
+#define KWIN_SIDE(side, least) (MIN(MAX((side), (least)), 8192u) & ~1u)
 
 /* how long KWin may take to announce the stream's node, and the stream to get a format */
 #define KWIN_STREAM_TIMEOUT_MS 5000u
@@ -714,6 +733,561 @@ static BOOL kwin_connect_stream(kwinShadowSubsystem* kwin)
 }
 
 /* ------------------------------------------------------------------------ */
+/* the output's size                                                        */
+/* ------------------------------------------------------------------------ */
+
+/* KWin's virtual outputs have only the mode they started with: a size they lack becomes a
+ * custom mode (kde_output_management_v2 18), applied once KWin announces it (kwin_device_done).
+ * From the wlup module's KWin backend. */
+
+WINPR_ATTR_NODISCARD
+static kwinMode* kwin_find_mode(kwinShadowSubsystem* kwin, UINT32 width, UINT32 height)
+{
+	WINPR_ASSERT(kwin);
+	for (UINT32 i = 0; i < kwin->modeCount; i++)
+	{
+		if ((kwin->modes[i].width == width) && (kwin->modes[i].height == height))
+			return &kwin->modes[i];
+	}
+	return nullptr;
+}
+
+static void kwin_mode_size(void* data, struct kde_output_device_mode_v2* mode, int32_t width,
+                           int32_t height)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	for (UINT32 i = 0; i < kwin->modeCount; i++)
+	{
+		if (kwin->modes[i].mode == mode)
+		{
+			kwin->modes[i].width = (UINT32)MAX(width, 0);
+			kwin->modes[i].height = (UINT32)MAX(height, 0);
+		}
+	}
+}
+
+static void kwin_mode_refresh(WINPR_ATTR_UNUSED void* data,
+                              WINPR_ATTR_UNUSED struct kde_output_device_mode_v2* mode,
+                              WINPR_ATTR_UNUSED int32_t refresh)
+{
+}
+
+static void kwin_mode_preferred(WINPR_ATTR_UNUSED void* data,
+                                WINPR_ATTR_UNUSED struct kde_output_device_mode_v2* mode)
+{
+}
+
+static void kwin_mode_removed(void* data, struct kde_output_device_mode_v2* mode)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	for (UINT32 i = 0; i < kwin->modeCount; i++)
+	{
+		if (kwin->modes[i].mode == mode)
+		{
+			kwin->modes[i] = kwin->modes[--kwin->modeCount];
+			break;
+		}
+	}
+	if (kwin->currentMode == mode)
+		kwin->currentMode = nullptr;
+	kde_output_device_mode_v2_destroy(mode);
+}
+
+static void kwin_mode_flags(WINPR_ATTR_UNUSED void* data,
+                            WINPR_ATTR_UNUSED struct kde_output_device_mode_v2* mode,
+                            WINPR_ATTR_UNUSED uint32_t flags)
+{
+}
+
+/* the events up to the version bound (KWIN_DEVICE_REGISTRY_VERSION): the newer ones are never sent
+ */
+static const struct kde_output_device_mode_v2_listener kwin_mode_listener = {
+	.size = kwin_mode_size,
+	.refresh = kwin_mode_refresh,
+	.preferred = kwin_mode_preferred,
+	.removed = kwin_mode_removed,
+	.flags = kwin_mode_flags,
+};
+
+static void kwin_config_applied(WINPR_ATTR_UNUSED void* data,
+                                struct kde_output_configuration_v2* config)
+{
+	kde_output_configuration_v2_destroy(config);
+}
+
+static void kwin_config_failed(void* data, struct kde_output_configuration_v2* config)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	WLog_WARN(TAG, "KWin did not apply the output's new size: it keeps %" PRIu32 "x%" PRIu32,
+	          kwin->width, kwin->height);
+	kde_output_configuration_v2_destroy(config);
+	kwin->wantWidth = 0;
+	kwin->wantHeight = 0;
+}
+
+static void kwin_config_failure_reason(WINPR_ATTR_UNUSED void* data,
+                                       WINPR_ATTR_UNUSED struct kde_output_configuration_v2* config,
+                                       const char* reason)
+{
+	WLog_WARN(TAG, "KWin's output configuration failed: %s", reason ? reason : "");
+}
+
+static const struct kde_output_configuration_v2_listener kwin_config_listener = {
+	.applied = kwin_config_applied,
+	.failed = kwin_config_failed,
+	.failure_reason = kwin_config_failure_reason,
+};
+
+/* switches the shared output to one of its modes */
+static void kwin_apply_mode(kwinShadowSubsystem* kwin, const kwinMode* mode)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(mode);
+	WLog_INFO(TAG, "KWin's output to %" PRIu32 "x%" PRIu32, mode->width, mode->height);
+	struct kde_output_configuration_v2* config =
+	    kde_output_management_v2_create_configuration(kwin->management);
+	if (!config)
+		return;
+	(void)kde_output_configuration_v2_add_listener(config, &kwin_config_listener, kwin);
+	kde_output_configuration_v2_mode(config, kwin->device, mode->mode);
+	kde_output_configuration_v2_apply(config);
+}
+
+/* subsystem thread: asks for an output of width x height, one of its modes or a custom one */
+static void kwin_request_output_size(kwinShadowSubsystem* kwin, UINT32 width, UINT32 height)
+{
+	WINPR_ASSERT(kwin);
+
+	if (!kwin->device || !kwin->management)
+	{
+		WLog_WARN(TAG,
+		          "KWin's output cannot take the client's size %" PRIu32 "x%" PRIu32
+		          " (no kde_output_device_registry_v2 v%" PRIu32
+		          " and kde_output_management_v2 v%" PRIu32 ")",
+		          width, height, KWIN_DEVICE_REGISTRY_VERSION, KWIN_MANAGEMENT_VERSION);
+		return;
+	}
+	if ((width == kwin->width) && (height == kwin->height))
+		return;
+
+	const kwinMode* mode = kwin_find_mode(kwin, width, height);
+	if (mode)
+	{
+		kwin_apply_mode(kwin, mode);
+		return;
+	}
+
+	/* the custom modes are replaced as a whole: the current one stays among them */
+	if (kwin->modeList)
+		kde_mode_list_v2_destroy(kwin->modeList);
+	kwin->modeList = kde_output_management_v2_create_mode_list(kwin->management);
+	if (!kwin->modeList)
+		return;
+	for (UINT32 i = 0; i < kwin->modeCount; i++)
+	{
+		if (kwin->modes[i].mode != kwin->currentMode)
+			continue;
+		kde_mode_list_v2_set_resolution(kwin->modeList, kwin->modes[i].width,
+		                                kwin->modes[i].height);
+		kde_mode_list_v2_set_refresh_rate(kwin->modeList, KWIN_CUSTOM_REFRESH);
+		kde_mode_list_v2_add_mode(kwin->modeList);
+	}
+	kde_mode_list_v2_set_resolution(kwin->modeList, width, height);
+	kde_mode_list_v2_set_refresh_rate(kwin->modeList, KWIN_CUSTOM_REFRESH);
+	kde_mode_list_v2_add_mode(kwin->modeList);
+
+	WLog_INFO(TAG, "a %" PRIu32 "x%" PRIu32 " mode for KWin's output", width, height);
+	struct kde_output_configuration_v2* config =
+	    kde_output_management_v2_create_configuration(kwin->management);
+	if (!config)
+		return;
+	(void)kde_output_configuration_v2_add_listener(config, &kwin_config_listener, kwin);
+	kde_output_configuration_v2_set_custom_modes(config, kwin->device, kwin->modeList);
+	kde_output_configuration_v2_apply(config);
+	kwin->wantWidth = width;
+	kwin->wantHeight = height;
+}
+
+/* the events of a device that do not matter here (generated from the protocol's header) */
+static void
+kwin_device_geometry(WINPR_ATTR_UNUSED void* data,
+                     WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                     WINPR_ATTR_UNUSED int32_t x, WINPR_ATTR_UNUSED int32_t y,
+                     WINPR_ATTR_UNUSED int32_t physical_width,
+                     WINPR_ATTR_UNUSED int32_t physical_height, WINPR_ATTR_UNUSED int32_t subpixel,
+                     WINPR_ATTR_UNUSED const char* make, WINPR_ATTR_UNUSED const char* model,
+                     WINPR_ATTR_UNUSED int32_t transform)
+{
+}
+
+static void kwin_device_scale(WINPR_ATTR_UNUSED void* data,
+                              WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                              WINPR_ATTR_UNUSED wl_fixed_t factor)
+{
+}
+
+static void kwin_device_edid(WINPR_ATTR_UNUSED void* data,
+                             WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                             WINPR_ATTR_UNUSED const char* raw)
+{
+}
+
+static void kwin_device_uuid(WINPR_ATTR_UNUSED void* data,
+                             WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                             WINPR_ATTR_UNUSED const char* uuid)
+{
+}
+
+static void
+kwin_device_serial_number(WINPR_ATTR_UNUSED void* data,
+                          WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                          WINPR_ATTR_UNUSED const char* serialNumber)
+{
+}
+
+static void kwin_device_eisa_id(WINPR_ATTR_UNUSED void* data,
+                                WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                                WINPR_ATTR_UNUSED const char* eisaId)
+{
+}
+
+static void
+kwin_device_capabilities(WINPR_ATTR_UNUSED void* data,
+                         WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                         WINPR_ATTR_UNUSED uint32_t flags)
+{
+}
+
+static void
+kwin_device_overscan(WINPR_ATTR_UNUSED void* data,
+                     WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                     WINPR_ATTR_UNUSED uint32_t overscan)
+{
+}
+
+static void
+kwin_device_vrr_policy(WINPR_ATTR_UNUSED void* data,
+                       WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                       WINPR_ATTR_UNUSED uint32_t vrr_policy)
+{
+}
+
+static void
+kwin_device_rgb_range(WINPR_ATTR_UNUSED void* data,
+                      WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                      WINPR_ATTR_UNUSED uint32_t rgb_range)
+{
+}
+
+static void
+kwin_device_high_dynamic_range(WINPR_ATTR_UNUSED void* data,
+                               WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                               WINPR_ATTR_UNUSED uint32_t hdr_enabled)
+{
+}
+
+static void
+kwin_device_sdr_brightness(WINPR_ATTR_UNUSED void* data,
+                           WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                           WINPR_ATTR_UNUSED uint32_t sdr_brightness)
+{
+}
+
+static void
+kwin_device_wide_color_gamut(WINPR_ATTR_UNUSED void* data,
+                             WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                             WINPR_ATTR_UNUSED uint32_t wcg_enabled)
+{
+}
+
+static void
+kwin_device_auto_rotate_policy(WINPR_ATTR_UNUSED void* data,
+                               WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                               WINPR_ATTR_UNUSED uint32_t policy)
+{
+}
+
+static void
+kwin_device_icc_profile_path(WINPR_ATTR_UNUSED void* data,
+                             WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                             WINPR_ATTR_UNUSED const char* profile_path)
+{
+}
+
+static void
+kwin_device_brightness_metadata(WINPR_ATTR_UNUSED void* data,
+                                WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                                WINPR_ATTR_UNUSED uint32_t max_peak_brightness,
+                                WINPR_ATTR_UNUSED uint32_t max_frame_average_brightness,
+                                WINPR_ATTR_UNUSED uint32_t min_brightness)
+{
+}
+
+static void kwin_device_brightness_overrides(
+    WINPR_ATTR_UNUSED void* data,
+    WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+    WINPR_ATTR_UNUSED int32_t max_peak_brightness, WINPR_ATTR_UNUSED int32_t max_average_brightness,
+    WINPR_ATTR_UNUSED int32_t min_brightness)
+{
+}
+
+static void
+kwin_device_sdr_gamut_wideness(WINPR_ATTR_UNUSED void* data,
+                               WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                               WINPR_ATTR_UNUSED uint32_t gamut_wideness)
+{
+}
+
+static void kwin_device_color_profile_source(
+    WINPR_ATTR_UNUSED void* data,
+    WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+    WINPR_ATTR_UNUSED uint32_t source)
+{
+}
+
+static void
+kwin_device_brightness(WINPR_ATTR_UNUSED void* data,
+                       WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                       WINPR_ATTR_UNUSED uint32_t brightness)
+{
+}
+
+static void kwin_device_color_power_tradeoff(
+    WINPR_ATTR_UNUSED void* data,
+    WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+    WINPR_ATTR_UNUSED uint32_t preference)
+{
+}
+
+static void kwin_device_dimming(WINPR_ATTR_UNUSED void* data,
+                                WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                                WINPR_ATTR_UNUSED uint32_t multiplier)
+{
+}
+
+static void
+kwin_device_replication_source(WINPR_ATTR_UNUSED void* data,
+                               WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                               WINPR_ATTR_UNUSED const char* source)
+{
+}
+
+static void
+kwin_device_ddc_ci_allowed(WINPR_ATTR_UNUSED void* data,
+                           WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                           WINPR_ATTR_UNUSED uint32_t allowed)
+{
+}
+
+static void
+kwin_device_max_bits_per_color(WINPR_ATTR_UNUSED void* data,
+                               WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                               WINPR_ATTR_UNUSED uint32_t max_bpc)
+{
+}
+
+static void kwin_device_max_bits_per_color_range(
+    WINPR_ATTR_UNUSED void* data,
+    WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+    WINPR_ATTR_UNUSED uint32_t min_value, WINPR_ATTR_UNUSED uint32_t max_value)
+{
+}
+
+static void kwin_device_automatic_max_bits_per_color_limit(
+    WINPR_ATTR_UNUSED void* data,
+    WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+    WINPR_ATTR_UNUSED uint32_t max_bpc_limit)
+{
+}
+
+static void
+kwin_device_edr_policy(WINPR_ATTR_UNUSED void* data,
+                       WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                       WINPR_ATTR_UNUSED uint32_t policy)
+{
+}
+
+static void
+kwin_device_sharpness(WINPR_ATTR_UNUSED void* data,
+                      WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                      WINPR_ATTR_UNUSED uint32_t sharpness)
+{
+}
+
+static void
+kwin_device_priority(WINPR_ATTR_UNUSED void* data,
+                     WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                     WINPR_ATTR_UNUSED uint32_t priority)
+{
+}
+
+static void
+kwin_device_auto_brightness(WINPR_ATTR_UNUSED void* data,
+                            WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
+                            WINPR_ATTR_UNUSED uint32_t enabled)
+{
+}
+
+static void kwin_device_current_mode(void* data, struct kde_output_device_v2* device,
+                                     struct kde_output_device_mode_v2* mode)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	if (!kwin->device || (device == kwin->device))
+		kwin->currentMode = mode;
+}
+
+static void kwin_device_mode(void* data, struct kde_output_device_v2* device,
+                             struct kde_output_device_mode_v2* mode)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	(void)kde_output_device_mode_v2_add_listener(mode, &kwin_mode_listener, kwin);
+	/* the modes of the device being described, until one is the output shared */
+	if ((kwin->modeCount < ARRAYSIZE(kwin->modes)) && (!kwin->device || (device == kwin->device)))
+		kwin->modes[kwin->modeCount++] = (kwinMode){ .mode = mode, .width = 0, .height = 0 };
+}
+
+static void kwin_device_enabled(void* data, WINPR_ATTR_UNUSED struct kde_output_device_v2* device,
+                                int32_t enabled)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	kwin->deviceEnabled = (enabled != 0);
+}
+
+static void kwin_device_name(WINPR_ATTR_UNUSED void* data,
+                             WINPR_ATTR_UNUSED struct kde_output_device_v2* device,
+                             const char* name)
+{
+	WLog_DBG(TAG, "KWin's output device %s", name ? name : "");
+}
+
+static void kwin_device_done(void* data, struct kde_output_device_v2* device)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+
+	if (!kwin->device)
+	{
+		if (!kwin->deviceEnabled)
+		{
+			/* its modes are not the shared output's */
+			kwin->modeCount = 0;
+			kwin->currentMode = nullptr;
+			return;
+		}
+		kwin->device = device;
+	}
+	if ((device != kwin->device) || (kwin->wantWidth == 0))
+		return;
+
+	/* a custom mode asked for has come: the output takes it */
+	const kwinMode* mode = kwin_find_mode(kwin, kwin->wantWidth, kwin->wantHeight);
+	if (!mode)
+		return;
+	kwin->wantWidth = 0;
+	kwin->wantHeight = 0;
+	if (kwin->modeList)
+		kde_mode_list_v2_destroy(kwin->modeList);
+	kwin->modeList = nullptr;
+	kwin_apply_mode(kwin, mode);
+}
+
+static void kwin_device_removed(void* data, struct kde_output_device_v2* device)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	for (UINT32 i = 0; i < kwin->deviceCount; i++)
+	{
+		if (kwin->devices[i] == device)
+		{
+			kwin->devices[i] = kwin->devices[--kwin->deviceCount];
+			break;
+		}
+	}
+	if (device == kwin->device)
+	{
+		WLog_WARN(TAG, "KWin's output device went away: the output keeps its size");
+		kwin->device = nullptr;
+		kwin->modeCount = 0;
+		kwin->currentMode = nullptr;
+	}
+	kde_output_device_v2_destroy(device);
+}
+
+/* the events up to the version bound (KWIN_DEVICE_REGISTRY_VERSION): the newer ones are never sent
+ */
+static const struct kde_output_device_v2_listener kwin_device_listener = {
+	.geometry = kwin_device_geometry,
+	.current_mode = kwin_device_current_mode,
+	.mode = kwin_device_mode,
+	.done = kwin_device_done,
+	.scale = kwin_device_scale,
+	.edid = kwin_device_edid,
+	.enabled = kwin_device_enabled,
+	.uuid = kwin_device_uuid,
+	.serial_number = kwin_device_serial_number,
+	.eisa_id = kwin_device_eisa_id,
+	.capabilities = kwin_device_capabilities,
+	.overscan = kwin_device_overscan,
+	.vrr_policy = kwin_device_vrr_policy,
+	.rgb_range = kwin_device_rgb_range,
+	.name = kwin_device_name,
+	.high_dynamic_range = kwin_device_high_dynamic_range,
+	.sdr_brightness = kwin_device_sdr_brightness,
+	.wide_color_gamut = kwin_device_wide_color_gamut,
+	.auto_rotate_policy = kwin_device_auto_rotate_policy,
+	.icc_profile_path = kwin_device_icc_profile_path,
+	.brightness_metadata = kwin_device_brightness_metadata,
+	.brightness_overrides = kwin_device_brightness_overrides,
+	.sdr_gamut_wideness = kwin_device_sdr_gamut_wideness,
+	.color_profile_source = kwin_device_color_profile_source,
+	.brightness = kwin_device_brightness,
+	.color_power_tradeoff = kwin_device_color_power_tradeoff,
+	.dimming = kwin_device_dimming,
+	.replication_source = kwin_device_replication_source,
+	.ddc_ci_allowed = kwin_device_ddc_ci_allowed,
+	.max_bits_per_color = kwin_device_max_bits_per_color,
+	.max_bits_per_color_range = kwin_device_max_bits_per_color_range,
+	.automatic_max_bits_per_color_limit = kwin_device_automatic_max_bits_per_color_limit,
+	.edr_policy = kwin_device_edr_policy,
+	.sharpness = kwin_device_sharpness,
+	.priority = kwin_device_priority,
+	.auto_brightness = kwin_device_auto_brightness,
+	.removed = kwin_device_removed,
+};
+
+/* each device sends its state, then done(); the first one enabled is the output shared */
+static void kwin_registry_device(void* data,
+                                 WINPR_ATTR_UNUSED struct kde_output_device_registry_v2* registry,
+                                 struct kde_output_device_v2* device)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	kwin->deviceEnabled = FALSE;
+	if (kwin->deviceCount < ARRAYSIZE(kwin->devices))
+		kwin->devices[kwin->deviceCount++] = device;
+	(void)kde_output_device_v2_add_listener(device, &kwin_device_listener, kwin);
+}
+
+static void kwin_registry_finished(void* data, struct kde_output_device_registry_v2* registry)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	kde_output_device_registry_v2_destroy(registry);
+	kwin->deviceRegistry = nullptr;
+}
+
+static const struct kde_output_device_registry_v2_listener kwin_device_registry_listener = {
+	.finished = kwin_registry_finished,
+	.output = kwin_registry_device,
+};
+
+/* ------------------------------------------------------------------------ */
 /* KWin                                                                      */
 /* ------------------------------------------------------------------------ */
 
@@ -794,6 +1368,27 @@ static void kwin_registry_global(void* data, struct wl_registry* registry, uint3
 		if (!kwin->fakeInput && (version >= KWIN_FAKE_INPUT_VERSION))
 			kwin->fakeInput = wl_registry_bind(registry, name, &org_kde_kwin_fake_input_interface,
 			                                   KWIN_FAKE_INPUT_VERSION);
+	}
+	else if (strcmp(interface, kde_output_device_registry_v2_interface.name) == 0)
+	{
+		kwin->deviceRegistryOffered = version;
+		if (!kwin->deviceRegistry && (version >= KWIN_DEVICE_REGISTRY_VERSION))
+		{
+			kwin->deviceRegistry =
+			    wl_registry_bind(registry, name, &kde_output_device_registry_v2_interface,
+			                     KWIN_DEVICE_REGISTRY_VERSION);
+			if (kwin->deviceRegistry)
+				(void)kde_output_device_registry_v2_add_listener(
+				    kwin->deviceRegistry, &kwin_device_registry_listener, kwin);
+		}
+	}
+	else if (strcmp(interface, kde_output_management_v2_interface.name) == 0)
+	{
+		kwin->managementOffered = version;
+		if (!kwin->management && (version >= KWIN_MANAGEMENT_VERSION))
+			kwin->management = wl_registry_bind(
+			    registry, name, &kde_output_management_v2_interface,
+			    MIN(version, (uint32_t)kde_output_management_v2_interface.version));
 	}
 }
 
@@ -1254,6 +1849,9 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 				goto out;
 			if (message.id == SHADOW_MSG_IN_REFRESH_REQUEST_ID)
 				kwin_shadow_refresh(kwin);
+			else if (message.id == KWIN_MSG_SIZE)
+				kwin_request_output_size(kwin, (UINT32)(size_t)message.wParam,
+				                         (UINT32)(size_t)message.lParam);
 			else
 				WLog_ERR(TAG, "Unknown message id: %" PRIu32 "", message.id);
 			if (message.Free)
@@ -1300,10 +1898,18 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		return -1;
 	}
 
+	/* the events of the output devices just bound: their modes */
+	if (wl_display_roundtrip(kwin->display) < 0)
+	{
+		WLog_ERR(TAG, "cannot read the compositor's output devices");
+		return -1;
+	}
 	WLog_INFO(TAG,
 	          "the compositor offers zkde_screencast_unstable_v1 v%" PRIu32
-	          ", org_kde_kwin_fake_input v%" PRIu32 " (0: none to this server)",
-	          kwin->screencastOffered, kwin->fakeInputOffered);
+	          ", org_kde_kwin_fake_input v%" PRIu32 ", kde_output_device_registry_v2 v%" PRIu32
+	          ", kde_output_management_v2 v%" PRIu32 " (0: none to this server)",
+	          kwin->screencastOffered, kwin->fakeInputOffered, kwin->deviceRegistryOffered,
+	          kwin->managementOffered);
 	if (!kwin->output || !kwin->screencast)
 	{
 		/* another compositor (Mutter, sway), or a KWin that does not trust this server */
@@ -1343,9 +1949,12 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	/* the cursor comes as metadata: the clients draw it, which needs ShowMouseCursor */
 	subsystem->server->ShowMouseCursor = TRUE;
 
-	WLog_INFO(
-	    TAG, "sharing KWin's output: %" PRIu32 "x%" PRIu32 ", PipeWire node %" PRIu32 ", input %s",
-	    kwin->width, kwin->height, kwin->nodeId, kwin->fakeInput ? "through fake_input" : "off");
+	WLog_INFO(TAG,
+	          "sharing KWin's output: %" PRIu32 "x%" PRIu32 ", PipeWire node %" PRIu32
+	          ", input %s, its size %s",
+	          kwin->width, kwin->height, kwin->nodeId,
+	          kwin->fakeInput ? "through fake_input" : "off",
+	          (kwin->device && kwin->management) ? "follows the client" : "fixed");
 	return 1;
 }
 
@@ -1375,6 +1984,23 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 
 	/* the clients' threads send input on the connection: not while it goes */
 	EnterCriticalSection(&kwin->inputLock);
+	if (kwin->modeList)
+		kde_mode_list_v2_destroy(kwin->modeList);
+	kwin->modeList = nullptr;
+	for (UINT32 i = 0; i < kwin->modeCount; i++)
+		kde_output_device_mode_v2_destroy(kwin->modes[i].mode);
+	kwin->modeCount = 0;
+	kwin->currentMode = nullptr;
+	for (UINT32 i = 0; i < kwin->deviceCount; i++)
+		kde_output_device_v2_destroy(kwin->devices[i]);
+	kwin->deviceCount = 0;
+	kwin->device = nullptr;
+	if (kwin->deviceRegistry)
+		kde_output_device_registry_v2_destroy(kwin->deviceRegistry);
+	kwin->deviceRegistry = nullptr;
+	if (kwin->management)
+		kde_output_management_v2_destroy(kwin->management);
+	kwin->management = nullptr;
 	if (kwin->stream)
 		zkde_screencast_stream_unstable_v1_close(kwin->stream);
 	kwin->stream = nullptr;
@@ -1439,9 +2065,44 @@ static int kwin_shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
 	return 1;
 }
 
+/* the output to width x height, on the subsystem thread */
 WINPR_ATTR_NODISCARD
-static BOOL kwin_shadow_client_connect(rdpShadowSubsystem* subsystem,
-                                       WINPR_ATTR_UNUSED rdpShadowClient* client)
+static BOOL kwin_size_request(kwinShadowSubsystem* kwin, UINT32 width, UINT32 height)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(kwin->common.MsgPipe);
+	return MessageQueue_Post(kwin->common.MsgPipe->In, nullptr, KWIN_MSG_SIZE,
+	                         (void*)(size_t)KWIN_SIDE(width, 320u),
+	                         (void*)(size_t)KWIN_SIDE(height, 200u));
+}
+
+/* The output is this session's own (headless): it takes the size of the client that connects,
+ * before the client is activated, so the client does not get a picture of the old size first. On
+ * a timeout the client is resized once KWin answers, or keeps the size it has. */
+static void kwin_follow_client(kwinShadowSubsystem* kwin, rdpShadowClient* client)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(client);
+
+	const rdpSettings* settings = client->context.settings;
+	const UINT32 width =
+	    KWIN_SIDE(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth), 320u);
+	const UINT32 height =
+	    KWIN_SIDE(freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight), 200u);
+	if ((width == kwin->width) && (height == kwin->height))
+		return;
+	if (!kwin_size_request(kwin, width, height))
+		return;
+
+	const UINT64 end = GetTickCount64() + KWIN_SIZE_WAIT_MS;
+	while ((GetTickCount64() < end) && ((kwin->width != width) || (kwin->height != height)))
+		Sleep(10);
+	WLog_INFO(TAG, "KWin's output for a %" PRIu32 "x%" PRIu32 " client is %" PRIu32 "x%" PRIu32,
+	          width, height, kwin->width, kwin->height);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL kwin_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
 {
 	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
 	WINPR_ASSERT(kwin);
@@ -1450,15 +2111,40 @@ static BOOL kwin_shadow_client_connect(rdpShadowSubsystem* subsystem,
 	kwin->cursorResend = TRUE;
 	const LONG clients = InterlockedIncrement(&kwin->clients);
 	shadow_pipewire_audio_clients(kwin->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
+	/* the newest client decides the size */
+	void* older = nullptr;
+	do
+	{
+		older = kwin->sizeClient;
+	} while (InterlockedCompareExchangePointer(&kwin->sizeClient, client, older) != older);
+	kwin_follow_client(kwin, client);
 	return TRUE;
 }
 
-static void kwin_shadow_client_disconnect(rdpShadowSubsystem* subsystem,
-                                          WINPR_ATTR_UNUSED rdpShadowClient* client)
+/* The newest connection decides: an older one may be a laptop that was closed, and nothing tells
+ * the server for a while yet (as mutter_shadow_client_resize) */
+WINPR_ATTR_NODISCARD
+static BOOL kwin_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
+                                      UINT32 width, UINT32 height)
 {
 	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
 	WINPR_ASSERT(kwin);
 
+	const void* newest = InterlockedCompareExchangePointer(&kwin->sizeClient, nullptr, nullptr);
+	if (newest && (newest != client))
+		return TRUE;
+	WLog_INFO(TAG, "the client asks for %" PRIu32 "x%" PRIu32, width, height);
+	return kwin_size_request(kwin, width, height);
+}
+
+static void kwin_shadow_client_disconnect(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
+	WINPR_ASSERT(kwin);
+
+	/* the newest client went: the next one to connect or resize decides */
+	if (InterlockedCompareExchangePointer(&kwin->sizeClient, nullptr, client) == client)
+		WLog_DBG(TAG, "the client that decided the size left");
 	const LONG clients = InterlockedDecrement(&kwin->clients);
 	shadow_pipewire_audio_clients(kwin->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
 }
@@ -1524,6 +2210,7 @@ static rdpShadowSubsystem* kwin_shadow_subsystem_new(void)
 	kwin->common.ExtendedMouseEvent = kwin_shadow_input_extended_mouse_event;
 	kwin->common.ClientConnect = kwin_shadow_client_connect;
 	kwin->common.ClientDisconnect = kwin_shadow_client_disconnect;
+	kwin->common.ClientResize = kwin_shadow_client_resize;
 	kwin->common.AudinServerReceiveSamples = kwin_shadow_microphone;
 #ifdef WITH_PAM
 	kwin->common.Authenticate = kwin_shadow_pam_authenticate;

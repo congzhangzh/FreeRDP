@@ -7,7 +7,8 @@ pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 find_program(WAYLAND_SCANNER_EXECUTABLE NAMES wayland-scanner REQUIRED)
 
-# KDE's protocol files (plasma-wayland-protocols, LGPL-2.1-or-later and MIT-CMU): only the code
+# KDE's protocol files (plasma-wayland-protocols: fake-input and zkde-screencast LGPL-2.1-or-later,
+# kde-output-device-v2 and kde-output-management-v2 MIT-CMU): only the code
 # wayland-scanner generates from them is built in. Its CMake package, or the folder that has them
 # (the release tarball's src/protocols needs no install).
 set(PLASMA_WAYLAND_PROTOCOLS_DIR "" CACHE PATH "The folder of KDE's Wayland protocol files")
@@ -20,7 +21,7 @@ if(NOT PLASMA_WAYLAND_PROTOCOLS_DIR OR NOT EXISTS "${PLASMA_WAYLAND_PROTOCOLS_DI
   )
 endif()
 
-set(KWIN_PROTOCOLS fake-input zkde-screencast-unstable-v1)
+set(KWIN_PROTOCOLS fake-input zkde-screencast-unstable-v1 kde-output-device-v2 kde-output-management-v2)
 set(KWIN_GENERATED "")
 foreach(protocol ${KWIN_PROTOCOLS})
   set(xml "${PLASMA_WAYLAND_PROTOCOLS_DIR}/${protocol}.xml")
