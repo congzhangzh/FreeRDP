@@ -1329,10 +1329,20 @@ static BOOL a_manual_tunnel_runs_on_the_application_thread(void)
 	LeaveCriticalSection(&multi->lock);
 	state.size = sizeof(state);
 	rc = freerdp_peer_get_udp_send_state(peer, &state) && (state.size == sizeof(state)) &&
-	     !state.writeBlocked && (state.rttMs > 0) &&
-	     freerdp_peer_get_udp_send_state_full(peer, &full) && !full.writeBlocked &&
-	     (full.queuedBytes == 0) && (full.rttMs > 0) && (full.rateBytesPerSecond > 0) &&
-	     freerdp_peer_set_udp_send_limit(peer, 1u << 20);
+	     !state.writeBlocked && (state.rttMs > 0) && (state.queuedBytes == 0) &&
+	     (state.rateBytesPerSecond > 0) && freerdp_peer_get_udp_send_state_full(peer, &full) &&
+	     !full.writeBlocked && (full.queuedBytes == 0) && (full.rttMs > 0) &&
+	     (full.rateBytesPerSecond > 0) && freerdp_peer_set_udp_send_limit(peer, 1u << 20);
+	/* a caller of the 3.34.0 structure (it ends with rttMs) gets that much, nothing beyond */
+	if (rc)
+	{
+		FreeRDP_UdpSendState old = WINPR_C_ARRAY_INIT;
+		old.size = offsetof(FreeRDP_UdpSendState, queuedBytes);
+		old.queuedBytes = 77;
+		rc = freerdp_peer_get_udp_send_state(peer, &old) &&
+		     (old.size == offsetof(FreeRDP_UdpSendState, queuedBytes)) && (old.rttMs > 0) &&
+		     (old.queuedBytes == 77) && (old.rateBytesPerSecond == 0);
+	}
 	if (!rc)
 		(void)printf("%s: no send state for a ready tunnel\n", __func__);
 out:

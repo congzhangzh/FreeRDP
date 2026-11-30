@@ -724,6 +724,8 @@ BOOL freerdp_peer_get_udp_send_state(freerdp_peer* peer, FreeRDP_UdpSendState* s
 	FreeRDP_UdpSendState out = WINPR_C_ARRAY_INIT;
 	out.writeBlocked = full.writeBlocked;
 	out.rttMs = full.rttMs;
+	out.queuedBytes = full.queuedBytes;
+	out.rateBytesPerSecond = full.rateBytesPerSecond;
 	/* Update size to inform the caller how many bytes were filled */
 	const size_t size = (state->size < sizeof(out)) ? state->size : sizeof(out);
 	out.size = size;

@@ -63,7 +63,14 @@ extern "C"
 		ALIGN64 BOOL writeBlocked; /**< TRUE if queued data exceeds link capacity; see
 		                                WriteUnblocked. */
 		ALIGN64 UINT32 rttMs;      /**< Smoothed round-trip time; 0 before the first sample. */
-		UINT64 reserved[64 - 3];   /* Reserve some space for ABI compatibility */
+		/** Bytes accepted but not yet sent for the first time: the tunnel's own queue.
+		 *  @since version 3.35.0 */
+		ALIGN64 UINT64 queuedBytes;
+		/** What the congestion window carries at rttMs, bytes per second; 0 before the
+		 *  first sample.
+		 *  @since version 3.35.0 */
+		ALIGN64 UINT64 rateBytesPerSecond;
+		UINT64 reserved[64 - 5]; /* Reserve some space for ABI compatibility */
 	} FreeRDP_UdpSendState;
 
 	/** Callback invoked when the peer's UDP connection state changes. */
