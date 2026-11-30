@@ -74,6 +74,7 @@
 #include "zkde-screencast-unstable-v1-client-protocol.h"
 
 #include "kwin_shadow.h"
+#include "../shadow_layout.h"
 
 #define TAG SERVER_TAG("shadow.kwin")
 
@@ -98,6 +99,8 @@
 
 /* the subsystem thread's message: the output's size, wParam x lParam */
 #define KWIN_MSG_SIZE 0x10101
+/* the subsystem thread's message: the client's monitors, a KWIN_LAYOUT in context */
+#define KWIN_MSG_LAYOUT 0x10102
 
 /* how long a client that connects waits for the output to take its size, before its first frame */
 #define KWIN_SIZE_WAIT_MS 2000u
@@ -288,10 +291,13 @@ static void kwin_cursor_send_default(kwinShadowSubsystem* kwin)
 	kwin_cursor_send_shape(kwin, pixels, ARROW_WIDTH, ARROW_HEIGHT, 0, 0);
 }
 
-/* The cursor in a buffer's metadata: its position, and its shape when it changed */
-static void kwin_cursor_update(kwinShadowSubsystem* kwin, struct spa_buffer* buf)
+/* The cursor in a buffer's metadata: its position, and its shape when it changed. With several
+ * outputs only the one the pointer is on speaks for it: another one may call it hidden. */
+static void kwin_cursor_update(kwinShadowSubsystem* kwin, const kwinOutput* output,
+                               struct spa_buffer* buf)
 {
 	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(output);
 	WINPR_ASSERT(buf);
 
 	struct spa_meta* meta = spa_buffer_find_meta(buf, SPA_META_Cursor);
@@ -301,6 +307,10 @@ static void kwin_cursor_update(kwinShadowSubsystem* kwin, struct spa_buffer* buf
 	const struct spa_meta_cursor* mc = (const struct spa_meta_cursor*)meta->data;
 	if (mc->id == 0)
 		return; /* no cursor in this buffer */
+	if ((kwin->outputCount > 1) &&
+	    ((mc->position.x < 0) || (mc->position.y < 0) ||
+	     ((UINT32)mc->position.x >= output->width) || ((UINT32)mc->position.y >= output->height)))
+		return;
 
 	if (mc->bitmap_offset != 0)
 	{
@@ -361,29 +371,98 @@ static void kwin_cursor_update(kwinShadowSubsystem* kwin, struct spa_buffer* buf
 		}
 	}
 
-	kwin_cursor_send_position(kwin, mc->position.x, mc->position.y);
+	/* the position is the output's: the clients have the desktop */
+	kwin_cursor_send_position(kwin, output->x + mc->position.x, output->y + mc->position.y);
 }
 
 /* ------------------------------------------------------------------------ */
 /* PipeWire                                                                  */
 /* ------------------------------------------------------------------------ */
 
-/* one monitor, the output shared, at the stream's size */
+/* the server's monitors: each output with a picture when there are several (the client's own
+ * layout comes back in its Reset Graphics), else one, the desktop (shadow_layout.c) */
 static void kwin_set_monitor_size(kwinShadowSubsystem* kwin)
 {
 	WINPR_ASSERT(kwin);
 
 	rdpShadowSubsystem* subsystem = &kwin->common;
-	subsystem->numMonitors = 1;
+	const rdpShadowServer* server = subsystem->server;
+	const BOOL one = server && (server->monitorsChoice == SHADOW_MONITORS_CHOICE_ONE);
+	SHADOW_LAYOUT_OUTPUT outputs[KWIN_SHADOW_MAX_OUTPUTS] = WINPR_C_ARRAY_INIT;
+	const UINT32 count = MIN(kwin->outputCount, KWIN_SHADOW_MAX_OUTPUTS);
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const kwinOutput* output = &kwin->outputs[i];
+		outputs[i] = (SHADOW_LAYOUT_OUTPUT){ .x = output->x,
+			                                 .y = output->y,
+			                                 .width = output->width,
+			                                 .height = output->height,
+			                                 .primary = output->primary,
+			                                 .ready = output->used && output->haveFormat };
+	}
+	subsystem->numMonitors =
+	    shadow_layout_output_monitors(outputs, count, one, kwin->width, kwin->height,
+	                                  subsystem->monitors, ARRAYSIZE(subsystem->monitors));
 	subsystem->selectedMonitor = 0;
-	subsystem->monitors[0] =
-	    (MONITOR_DEF){ 0, 0, (INT32)kwin->width - 1, (INT32)kwin->height - 1, 1 };
-	subsystem->virtualScreen = subsystem->monitors[0];
+
+	MONITOR_DEF* virtualScreen = &subsystem->virtualScreen;
+	*virtualScreen = subsystem->monitors[0];
+	for (UINT32 x = 1; x < subsystem->numMonitors; x++)
+	{
+		const MONITOR_DEF* m = &subsystem->monitors[x];
+		virtualScreen->left = MIN(virtualScreen->left, m->left);
+		virtualScreen->top = MIN(virtualScreen->top, m->top);
+		virtualScreen->right = MAX(virtualScreen->right, m->right);
+		virtualScreen->bottom = MAX(virtualScreen->bottom, m->bottom);
+	}
+	virtualScreen->flags = 1;
+}
+
+/* the desktop is the box around the outputs with a picture; TRUE when its size changed */
+static BOOL kwin_update_desktop(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+
+	UINT32 width = 0;
+	UINT32 height = 0;
+	for (UINT32 i = 0; i < kwin->outputCount; i++)
+	{
+		const kwinOutput* output = &kwin->outputs[i];
+		if (!output->used || !output->haveFormat)
+			continue;
+		width = MAX(width, (UINT32)output->x + output->width);
+		height = MAX(height, (UINT32)output->y + output->height);
+	}
+	const BOOL changed = (width != kwin->width) || (height != kwin->height);
+	/* the client threads map the pointer with it */
+	EnterCriticalSection(&kwin->inputLock);
+	kwin->width = width;
+	kwin->height = height;
+	LeaveCriticalSection(&kwin->inputLock);
+	return changed;
+}
+
+/* subsystem thread: the desktop changed (an output's size or place, an output more or less):
+ * the clients get its new size and monitors */
+static void kwin_desktop_changed(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+	const UINT32 monitors = kwin->common.numMonitors;
+	const BOOL changed = kwin_update_desktop(kwin);
+	kwin_set_monitor_size(kwin);
+	if (!changed && (monitors == kwin->common.numMonitors) && (kwin->outputCount <= 1))
+		return;
+	if (kwin->common.server && kwin->common.server->screen &&
+	    !shadow_screen_resize(kwin->common.server->screen))
+		WLog_ERR(TAG, "cannot resize the screen to %" PRIu32 "x%" PRIu32, kwin->width,
+		         kwin->height);
 }
 
 static void kwin_on_param_changed(void* data, uint32_t id, const struct spa_pod* param)
 {
-	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	kwinOutput* output = (kwinOutput*)data;
+	WINPR_ASSERT(output);
+	kwinShadowSubsystem* kwin = output->kwin;
 	WINPR_ASSERT(kwin);
 
 	struct spa_video_info_raw info = WINPR_C_ARRAY_INIT;
@@ -399,38 +478,40 @@ static void kwin_on_param_changed(void* data, uint32_t id, const struct spa_pod*
 		return;
 	}
 
-	/* the first format sizes the surface the server starts with */
-	const BOOL sized = kwin->haveFormat;
-	const BOOL changed = (info.size.width != kwin->width) || (info.size.height != kwin->height);
-	/* the client threads map the pointer with it */
-	EnterCriticalSection(&kwin->inputLock);
-	kwin->width = info.size.width;
-	kwin->height = info.size.height;
-	kwin->haveFormat = TRUE;
-	LeaveCriticalSection(&kwin->inputLock);
-	kwin->format =
+	/* the first format of the first output sizes the surface the server starts with */
+	const BOOL sized = (kwin->width > 0) && (kwin->height > 0);
+	output->width = info.size.width;
+	output->height = info.size.height;
+	output->haveFormat = TRUE;
+	output->format =
 	    (info.format == SPA_VIDEO_FORMAT_BGRA) ? PIXEL_FORMAT_BGRA32 : PIXEL_FORMAT_BGRX32;
-	kwin->fullPaint = TRUE;
-	WLog_INFO(TAG, "stream: %" PRIu32 "x%" PRIu32 " %s", kwin->width, kwin->height,
-	          (info.format == SPA_VIDEO_FORMAT_BGRA) ? "BGRA" : "BGRx");
+	output->fullPaint = TRUE;
+	if (kwin->outputCount > 1)
+		WLog_INFO(TAG,
+		          "stream of output %" PRIu32 " at %" PRId32 ",%" PRId32 ": %" PRIu32 "x%" PRIu32
+		          " %s",
+		          output->index, output->x, output->y, output->width, output->height,
+		          (info.format == SPA_VIDEO_FORMAT_BGRA) ? "BGRA" : "BGRx");
+	else
+		WLog_INFO(TAG, "stream: %" PRIu32 "x%" PRIu32 " %s", output->width, output->height,
+		          (info.format == SPA_VIDEO_FORMAT_BGRA) ? "BGRA" : "BGRx");
 
-	if (sized && changed)
+	if (sized)
+		kwin_desktop_changed(kwin);
+	else
 	{
-		/* KWin's output changed its mode: the clients get the new size */
+		(void)kwin_update_desktop(kwin);
 		kwin_set_monitor_size(kwin);
-		if (!shadow_screen_resize(kwin->common.server->screen))
-			WLog_ERR(TAG, "cannot resize the screen to %" PRIu32 "x%" PRIu32, kwin->width,
-			         kwin->height);
 	}
 
 	WINPR_PRAGMA_DIAG_PUSH
 	WINPR_PRAGMA_DIAG("-Wgnu-statement-expression-from-macro-expansion")
 	/* shared memory only (no dma-buf), with the damage and the cursor */
-	const int32_t stride = (int32_t)kwin->width * 4;
+	const int32_t stride = (int32_t)output->width * 4;
 	params[0] = spa_pod_builder_add_object(
 	    &b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers,
 	    SPA_POD_CHOICE_RANGE_Int(4, 2, 16), SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-	    SPA_PARAM_BUFFERS_size, SPA_POD_Int(stride * (int32_t)kwin->height),
+	    SPA_PARAM_BUFFERS_size, SPA_POD_Int(stride * (int32_t)output->height),
 	    SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride), SPA_PARAM_BUFFERS_dataType,
 	    SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)));
 	params[1] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
@@ -451,24 +532,26 @@ static void kwin_on_param_changed(void* data, uint32_t id, const struct spa_pod*
 	        KWIN_CURSOR_META_SIZE(KWIN_CURSOR_META_MAX, KWIN_CURSOR_META_MAX)));
 	WINPR_PRAGMA_DIAG_POP
 
-	if (pw_stream_update_params(kwin->pwStream, params, ARRAYSIZE(params)) < 0)
+	if (pw_stream_update_params(output->pwStream, params, ARRAYSIZE(params)) < 0)
 		WLog_WARN(TAG, "cannot set the stream's buffers and metadata");
 }
 
-/* the part of the frame at x, y into dst, a buffer of the surface's size and layout, and into
- * region */
-static void kwin_copy_rect(const kwinShadowSubsystem* kwin, const rdpShadowSurface* surface,
-                           BYTE* dst, REGION16* region, const BYTE* src, UINT32 stride, INT32 x,
-                           INT32 y, INT32 width, INT32 height)
+/* the part of an output's frame at x, y (the output's coordinates) to its place in dst, a buffer
+ * of the surface's size and layout, and into region */
+static void kwin_copy_rect(const kwinOutput* output, const rdpShadowSurface* surface, BYTE* dst,
+                           REGION16* region, const BYTE* src, UINT32 stride, INT32 x, INT32 y,
+                           INT32 width, INT32 height)
 {
-	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(output);
 	WINPR_ASSERT(surface);
 	WINPR_ASSERT(dst);
 	WINPR_ASSERT(region);
 	WINPR_ASSERT(src);
 
-	const INT32 maxW = MIN((INT32)kwin->width, (INT32)surface->width);
-	const INT32 maxH = MIN((INT32)kwin->height, (INT32)surface->height);
+	const INT32 ox = output->x;
+	const INT32 oy = output->y;
+	const INT32 maxW = MIN((INT32)output->width, (INT32)surface->width - ox);
+	const INT32 maxH = MIN((INT32)output->height, (INT32)surface->height - oy);
 	const INT32 left = MAX(x, 0);
 	const INT32 top = MAX(y, 0);
 	const INT32 right = MIN(x + width, maxW);
@@ -476,15 +559,16 @@ static void kwin_copy_rect(const kwinShadowSubsystem* kwin, const rdpShadowSurfa
 	if ((right <= left) || (bottom <= top))
 		return;
 
-	if (!freerdp_image_copy_no_overlap(dst, surface->format, surface->scanline, (UINT32)left,
-	                                   (UINT32)top, (UINT32)(right - left), (UINT32)(bottom - top),
-	                                   src, kwin->format, stride, (UINT32)left, (UINT32)top,
-	                                   nullptr, FREERDP_FLIP_NONE))
+	if (!freerdp_image_copy_no_overlap(dst, surface->format, surface->scanline, (UINT32)(left + ox),
+	                                   (UINT32)(top + oy), (UINT32)(right - left),
+	                                   (UINT32)(bottom - top), src, output->format, stride,
+	                                   (UINT32)left, (UINT32)top, nullptr, FREERDP_FLIP_NONE))
 	{
 		WLog_ERR(TAG, "cannot copy the frame to the surface");
 		return;
 	}
-	const RECTANGLE_16 rect = { (UINT16)left, (UINT16)top, (UINT16)right, (UINT16)bottom };
+	const RECTANGLE_16 rect = { (UINT16)(left + ox), (UINT16)(top + oy), (UINT16)(right + ox),
+		                        (UINT16)(bottom + oy) };
 	if (!region16_union_rect(region, region, &rect))
 		WLog_ERR(TAG, "cannot mark the changed region");
 }
@@ -517,7 +601,9 @@ static BOOL kwin_back_ready(kwinShadowSubsystem* kwin, const rdpShadowSurface* s
 static void kwin_on_process(void* data)
 {
 	const UINT64 captureStart = winpr_GetTickCount64NS();
-	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	kwinOutput* output = (kwinOutput*)data;
+	WINPR_ASSERT(output);
+	kwinShadowSubsystem* kwin = output->kwin;
 	WINPR_ASSERT(kwin);
 
 	rdpShadowServer* server = kwin->common.server;
@@ -529,12 +615,12 @@ static void kwin_on_process(void* data)
 	struct pw_buffer* pb = nullptr;
 
 	/* every queued buffer: no damage is lost when frames come faster */
-	while ((pb = pw_stream_dequeue_buffer(kwin->pwStream)) != nullptr)
+	while ((pb = pw_stream_dequeue_buffer(output->pwStream)) != nullptr)
 	{
 		struct spa_buffer* buf = pb->buffer;
 		struct spa_data* d = &buf->datas[0]; // codespell:ignore datas
 
-		kwin_cursor_update(kwin, buf);
+		kwin_cursor_update(kwin, output, buf);
 
 		const struct spa_meta_header* h =
 		    spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(struct spa_meta_header));
@@ -542,21 +628,22 @@ static void kwin_on_process(void* data)
 		    (d->chunk->size == 0))
 		{
 			/* no picture in this buffer (only the cursor moved) */
-			(void)pw_stream_queue_buffer(kwin->pwStream, pb);
+			(void)pw_stream_queue_buffer(output->pwStream, pb);
 			continue;
 		}
 
 		const BYTE* src = (const BYTE*)d->data + d->chunk->offset;
-		const UINT32 stride = (d->chunk->stride > 0) ? (UINT32)d->chunk->stride : kwin->width * 4;
+		const UINT32 stride = (d->chunk->stride > 0) ? (UINT32)d->chunk->stride : output->width * 4;
 
 		/* a buffer of the old size, still queued when the stream grew, is skipped */
-		const size_t need =
-		    (kwin->height == 0) ? 0 : (size_t)stride * (kwin->height - 1) + 4ull * kwin->width;
-		if ((stride < 4ull * kwin->width) || (d->chunk->offset > d->maxsize) ||
+		const size_t need = (output->height == 0)
+		                        ? 0
+		                        : (size_t)stride * (output->height - 1) + 4ull * output->width;
+		if ((stride < 4ull * output->width) || (d->chunk->offset > d->maxsize) ||
 		    (d->chunk->size < need) || (d->maxsize - d->chunk->offset < need))
 		{
-			kwin->fullPaint = TRUE;
-			(void)pw_stream_queue_buffer(kwin->pwStream, pb);
+			output->fullPaint = TRUE;
+			(void)pw_stream_queue_buffer(output->pwStream, pb);
 			continue;
 		}
 
@@ -564,17 +651,17 @@ static void kwin_on_process(void* data)
 		if (!ready && !(ready = kwin_back_ready(kwin, surface)))
 		{
 			WLog_ERR(TAG, "no memory for the next frame");
-			(void)pw_stream_queue_buffer(kwin->pwStream, pb);
+			(void)pw_stream_queue_buffer(output->pwStream, pb);
 			continue;
 		}
 		BYTE* dst = kwin->back;
 		REGION16* changed = &kwin->backPending;
 		struct spa_meta* dm = spa_buffer_find_meta(buf, SPA_META_VideoDamage);
-		if (!dm || kwin->fullPaint)
+		if (!dm || output->fullPaint)
 		{
-			kwin_copy_rect(kwin, surface, dst, changed, src, stride, 0, 0, (INT32)kwin->width,
-			               (INT32)kwin->height);
-			kwin->fullPaint = FALSE;
+			kwin_copy_rect(output, surface, dst, changed, src, stride, 0, 0, (INT32)output->width,
+			               (INT32)output->height);
+			output->fullPaint = FALSE;
 		}
 		else
 		{
@@ -583,13 +670,13 @@ static void kwin_on_process(void* data)
 			{
 				if (!spa_meta_region_is_valid(r))
 					break;
-				kwin_copy_rect(kwin, surface, dst, changed, src, stride, r->region.position.x,
+				kwin_copy_rect(output, surface, dst, changed, src, stride, r->region.position.x,
 				               r->region.position.y, (INT32)r->region.size.width,
 				               (INT32)r->region.size.height);
 			}
 		}
 		painted = TRUE;
-		(void)pw_stream_queue_buffer(kwin->pwStream, pb);
+		(void)pw_stream_queue_buffer(output->pwStream, pb);
 	}
 
 	if (!painted)
@@ -687,25 +774,25 @@ static const struct spa_pod* kwin_stream_format(const kwinShadowSubsystem* kwin,
 	WINPR_PRAGMA_DIAG_POP
 }
 
-/* subsystem thread: the stream again at width x height (as mutter_output_resize): a new format
- * comes, and kwin_on_param_changed resizes the clients' screen */
-static void kwin_stream_size(kwinShadowSubsystem* kwin, UINT32 width, UINT32 height)
+/* subsystem thread: an output's stream again at width x height (as mutter_output_resize): a new
+ * format comes, and kwin_on_param_changed resizes the clients' screen */
+static void kwin_stream_size(kwinOutput* output, UINT32 width, UINT32 height)
 {
-	WINPR_ASSERT(kwin);
-	if (!kwin->pwStream || ((width == kwin->width) && (height == kwin->height)))
+	WINPR_ASSERT(output);
+	if (!output->pwStream || ((width == output->width) && (height == output->height)))
 		return;
 	uint8_t podBuffer[1024] = WINPR_C_ARRAY_INIT;
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(podBuffer, sizeof(podBuffer));
-	const struct spa_pod* params[1] = { kwin_stream_format(kwin, &b, width, height) };
-	WLog_INFO(TAG, "the stream to %" PRIu32 "x%" PRIu32, width, height);
-	if (pw_stream_update_params(kwin->pwStream, params, ARRAYSIZE(params)) < 0)
+	const struct spa_pod* params[1] = { kwin_stream_format(output->kwin, &b, width, height) };
+	WLog_INFO(TAG, "the stream of output %" PRIu32 " to %" PRIu32 "x%" PRIu32, output->index, width,
+	          height);
+	if (pw_stream_update_params(output->pwStream, params, ARRAYSIZE(params)) < 0)
 		WLog_WARN(TAG, "cannot ask the stream for %" PRIu32 "x%" PRIu32, width, height);
 }
 
-/* The stream of KWin's node, and its first format: the surface needs the size before the server
- * starts */
+/* PipeWire's loop and the session's daemon, once */
 WINPR_ATTR_NODISCARD
-static BOOL kwin_connect_stream(kwinShadowSubsystem* kwin)
+static BOOL kwin_pipewire_connect(kwinShadowSubsystem* kwin)
 {
 	WINPR_ASSERT(kwin);
 
@@ -726,44 +813,55 @@ static BOOL kwin_connect_stream(kwinShadowSubsystem* kwin)
 		return FALSE;
 	}
 	pw_core_add_listener(kwin->core, &kwin->coreListener, &kwin_core_events, kwin);
+	return TRUE;
+}
 
-	kwin->pwStream =
+/* A stream of the output's node, asking for width x height (its own size) */
+WINPR_ATTR_NODISCARD
+static BOOL kwin_output_connect(kwinShadowSubsystem* kwin, kwinOutput* output, UINT32 width,
+                                UINT32 height)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(output);
+	WINPR_ASSERT(kwin->core);
+
+	if (output->pwStream)
+		pw_stream_destroy(output->pwStream);
+	output->pwStream =
 	    pw_stream_new(kwin->core, "FreeRDP shadow server",
 	                  pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY,
 	                                    "Capture", PW_KEY_MEDIA_ROLE, "Screen", nullptr));
-	if (!kwin->pwStream)
+	if (!output->pwStream)
 		return FALSE;
-	pw_stream_add_listener(kwin->pwStream, &kwin->streamListener, &kwin_stream_events, kwin);
+	pw_stream_add_listener(output->pwStream, &output->streamListener, &kwin_stream_events, output);
 
-	/* the output's own size when KWin named it (kde_output_device_v2), else a usual one */
-	const UINT32 width = (kwin->outputWidth > 0) ? kwin->outputWidth : 1920;
-	const UINT32 height = (kwin->outputHeight > 0) ? kwin->outputHeight : 1080;
 	uint8_t podBuffer[1024] = WINPR_C_ARRAY_INIT;
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(podBuffer, sizeof(podBuffer));
 	const struct spa_pod* params[1] = { kwin_stream_format(kwin, &b, width, height) };
-
 	if (pw_stream_connect(
-	        kwin->pwStream, PW_DIRECTION_INPUT, kwin->nodeId,
+	        output->pwStream, PW_DIRECTION_INPUT, output->nodeId,
 	        (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS), params,
 	        ARRAYSIZE(params)) < 0)
 	{
 		WLog_ERR(TAG, "pw_stream_connect failed");
 		return FALSE;
 	}
-
-	const UINT64 start = GetTickCount64();
-	while (!kwin->haveFormat)
-	{
-		if (GetTickCount64() - start > KWIN_FORMAT_TIMEOUT_MS)
-		{
-			WLog_ERR(TAG, "the stream got no format");
-			return FALSE;
-		}
-		pw_loop_enter(kwin->loop);
-		(void)pw_loop_iterate(kwin->loop, 100);
-		pw_loop_leave(kwin->loop);
-	}
 	return TRUE;
+}
+
+/* an output's streams go, KWin's cast too (an output KWin made goes with it) */
+static void kwin_output_close(kwinOutput* output)
+{
+	WINPR_ASSERT(output);
+	if (output->pwStream)
+		pw_stream_destroy(output->pwStream);
+	output->pwStream = nullptr;
+	if (output->stream)
+		zkde_screencast_stream_unstable_v1_close(output->stream);
+	output->stream = nullptr;
+	kwinShadowSubsystem* kwin = output->kwin;
+	const UINT32 index = output->index;
+	*output = (kwinOutput){ .kwin = kwin, .index = index };
 }
 
 /* ------------------------------------------------------------------------ */
@@ -949,7 +1047,7 @@ static void kwin_request_output_size(kwinShadowSubsystem* kwin, UINT32 width, UI
 		          width, height, KWIN_DEVICE_REGISTRY_VERSION, KWIN_MANAGEMENT_VERSION);
 		return;
 	}
-	if ((width == kwin->width) && (height == kwin->height))
+	if ((width == kwin->outputs[0].width) && (height == kwin->outputs[0].height))
 		return;
 
 	const kwinMode* mode = kwin_find_mode(kwin, width, height);
@@ -1241,10 +1339,17 @@ static void kwin_device_enabled(void* data, WINPR_ATTR_UNUSED struct kde_output_
 	kwin->deviceEnabled = (enabled != 0);
 }
 
-static void kwin_device_name(WINPR_ATTR_UNUSED void* data,
-                             WINPR_ATTR_UNUSED struct kde_output_device_v2* device,
-                             const char* name)
+static void kwin_device_name(void* data, struct kde_output_device_v2* device, const char* name)
 {
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	/* an output KWin made is found by its name (kwin_output_device) */
+	for (UINT32 i = 0; i < kwin->deviceCount; i++)
+	{
+		if (kwin->devices[i] == device)
+			(void)_snprintf(kwin->deviceNames[i], sizeof(kwin->deviceNames[i]), "%s",
+			                name ? name : "");
+	}
 	WLog_DBG(TAG, "KWin's output device %s", name ? name : "");
 }
 
@@ -1296,7 +1401,7 @@ static void kwin_device_done(void* data, struct kde_output_device_v2* device)
 		          height, kwin->modeCount);
 		kwin->outputWidth = width;
 		kwin->outputHeight = height;
-		kwin_stream_size(kwin, width, height);
+		kwin_stream_size(&kwin->outputs[0], width, height);
 	}
 
 	if (kwin->wantWidth == 0)
@@ -1329,7 +1434,10 @@ static void kwin_device_removed(void* data, struct kde_output_device_v2* device)
 	{
 		if (kwin->devices[i] == device)
 		{
-			kwin->devices[i] = kwin->devices[--kwin->deviceCount];
+			kwin->deviceCount--;
+			kwin->devices[i] = kwin->devices[kwin->deviceCount];
+			(void)_snprintf(kwin->deviceNames[i], sizeof(kwin->deviceNames[i]), "%s",
+			                kwin->deviceNames[kwin->deviceCount]);
 			break;
 		}
 	}
@@ -1394,7 +1502,10 @@ static void kwin_registry_device(void* data,
 	WINPR_ASSERT(kwin);
 	kwin->deviceEnabled = FALSE;
 	if (kwin->deviceCount < ARRAYSIZE(kwin->devices))
+	{
+		kwin->deviceNames[kwin->deviceCount][0] = '\0';
 		kwin->devices[kwin->deviceCount++] = device;
+	}
 	(void)kde_output_device_v2_add_listener(device, &kwin_device_listener, kwin);
 }
 
@@ -1418,36 +1529,42 @@ static const struct kde_output_device_registry_v2_listener kwin_device_registry_
 static void kwin_stream_closed(void* data,
                                WINPR_ATTR_UNUSED struct zkde_screencast_stream_unstable_v1* stream)
 {
-	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
-	WINPR_ASSERT(kwin);
-	kwin->closed = TRUE;
+	kwinOutput* output = (kwinOutput*)data;
+	WINPR_ASSERT(output);
+	WINPR_ASSERT(output->kwin);
+	/* the shared output's cast ends the server; an output KWin made is the layout's to close */
+	if (output->index == 0)
+		output->kwin->closed = TRUE;
+	else
+		WLog_INFO(TAG, "KWin closed the stream of %s", output->name);
 }
 
 static void kwin_stream_created(void* data,
                                 WINPR_ATTR_UNUSED struct zkde_screencast_stream_unstable_v1* stream,
                                 uint32_t node)
 {
-	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
-	WINPR_ASSERT(kwin);
-	kwin->nodeId = node;
-	kwin->haveNode = TRUE;
-	WLog_DBG(TAG, "PipeWire node %" PRIu32, node);
+	kwinOutput* output = (kwinOutput*)data;
+	WINPR_ASSERT(output);
+	output->nodeId = node;
+	output->haveNode = TRUE;
+	WLog_DBG(TAG, "output %" PRIu32 ": PipeWire node %" PRIu32, output->index, node);
 }
 
 static void kwin_stream_failed(void* data,
                                WINPR_ATTR_UNUSED struct zkde_screencast_stream_unstable_v1* stream,
                                const char* error)
 {
-	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
-	WINPR_ASSERT(kwin);
+	kwinOutput* output = (kwinOutput*)data;
+	WINPR_ASSERT(output);
 
-	WLog_ERR(TAG, "KWin cannot cast its output: %s%s", error ? error : "",
+	WLog_ERR(TAG, "KWin cannot cast output %" PRIu32 "%s%s: %s%s", output->index,
+	         output->name[0] ? " " : "", output->name, error ? error : "",
 	         (error && strstr(error, "compositing"))
 	             ? " (KWin casts only while it composites with OpenGL: with a DRM render node, "
 	               "or from KWin 6.8 in software through /dev/udmabuf; the session's user needs "
 	               "the device's group, as a session without a seat gets no access from logind)"
 	             : "");
-	kwin->streamFailed = TRUE;
+	output->streamFailed = TRUE;
 }
 
 static void kwin_stream_serial(WINPR_ATTR_UNUSED void* data,
@@ -1550,14 +1667,15 @@ static BOOL kwin_dispatch(kwinShadowSubsystem* kwin)
 	return wl_display_get_error(kwin->display) == 0;
 }
 
-/* Waits for the stream's PipeWire node */
+/* Waits for the shared output's PipeWire node */
 WINPR_ATTR_NODISCARD
-static BOOL kwin_wait_for_node(kwinShadowSubsystem* kwin)
+static BOOL kwin_wait_for_node(kwinShadowSubsystem* kwin, const kwinOutput* output)
 {
 	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(output);
 
 	const UINT64 start = GetTickCount64();
-	while (!kwin->haveNode && !kwin->streamFailed && !kwin->closed)
+	while (!output->haveNode && !output->streamFailed && !kwin->closed)
 	{
 		if (GetTickCount64() - start > KWIN_STREAM_TIMEOUT_MS)
 		{
@@ -1571,7 +1689,7 @@ static BOOL kwin_wait_for_node(kwinShadowSubsystem* kwin)
 		if ((poll(&pfd, 1, 100) > 0) && (wl_display_dispatch(kwin->display) < 0))
 			return FALSE;
 	}
-	return kwin->haveNode && !kwin->streamFailed && !kwin->closed;
+	return output->haveNode && !output->streamFailed && !kwin->closed;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1881,7 +1999,8 @@ static void kwin_shadow_refresh(kwinShadowSubsystem* kwin)
 {
 	WINPR_ASSERT(kwin);
 
-	kwin->fullPaint = TRUE;
+	for (UINT32 i = 0; i < kwin->outputCount; i++)
+		kwin->outputs[i].fullPaint = TRUE;
 	kwin->cursorResend = TRUE;
 	if (kwin->cursorPixels)
 		kwin_cursor_send_shape(kwin, kwin->cursorPixels, kwin->cursorWidth, kwin->cursorHeight,
@@ -1912,6 +2031,202 @@ static void kwin_shadow_refresh(kwinShadowSubsystem* kwin)
 	EnterCriticalSection(&surface->lock);
 	region16_clear(&surface->invalidRegion);
 	LeaveCriticalSection(&surface->lock);
+}
+
+/* ------------------------------------------------------------------------ */
+/* several monitors                                                          */
+/* ------------------------------------------------------------------------ */
+
+/* A layout of the client's monitors, from a client thread to the subsystem thread */
+typedef struct
+{
+	UINT32 count;
+	rdpMonitor monitors[KWIN_SHADOW_MAX_OUTPUTS];
+} KWIN_LAYOUT;
+
+static void kwin_layout_message_free(wMessage* message)
+{
+	if (message)
+		free(message->context);
+}
+
+/* the output device of an output: the shared one's, or the one KWin made, which KWin names
+ * Virtual-<the name it was made with>; nullptr while KWin has not announced it */
+WINPR_ATTR_NODISCARD
+static struct kde_output_device_v2* kwin_output_device(const kwinShadowSubsystem* kwin,
+                                                       const kwinOutput* output)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(output);
+	if (output->index == 0)
+		return kwin->device;
+	for (UINT32 i = 0; i < kwin->deviceCount; i++)
+	{
+		const char* name = kwin->deviceNames[i];
+		if ((strcmp(name, output->name) == 0) ||
+		    ((strncmp(name, "Virtual-", 8) == 0) && (strcmp(name + 8, output->name) == 0)))
+			return kwin->devices[i];
+	}
+	return nullptr;
+}
+
+static void kwin_layout_applied(void* data, struct kde_output_configuration_v2* config)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	kde_output_configuration_v2_destroy(config);
+	kwin->layoutState = 2;
+	WLog_INFO(TAG, "KWin has the client's layout: %" PRIu32 " outputs", kwin->outputCount);
+}
+
+static void kwin_layout_failed(void* data, struct kde_output_configuration_v2* config)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	kde_output_configuration_v2_destroy(config);
+	kwin->layoutState = 2;
+	WLog_WARN(TAG, "KWin did not take the client's layout: the outputs stay where KWin put them");
+}
+
+static const struct kde_output_configuration_v2_listener kwin_layout_listener = {
+	.applied = kwin_layout_applied,
+	.failed = kwin_layout_failed,
+	.failure_reason = kwin_config_failure_reason,
+};
+
+/* Subsystem thread: once every output's device is known, KWin gets the outputs' places (KWin's
+ * space is then the desktop, which fake_input's absolute positions are in) and their order, the
+ * client's primary monitor first (Plasma's panel goes there) */
+static void kwin_send_layout(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+	if ((kwin->layoutState != 0) || !kwin->management || (kwin->outputCount < 2))
+		return;
+	for (UINT32 i = 0; i < kwin->outputCount; i++)
+	{
+		if (!kwin_output_device(kwin, &kwin->outputs[i]))
+			return;
+	}
+	struct kde_output_configuration_v2* config =
+	    kde_output_management_v2_create_configuration(kwin->management);
+	if (!config)
+		return;
+	(void)kde_output_configuration_v2_add_listener(config, &kwin_layout_listener, kwin);
+	uint32_t priority = 2;
+	for (UINT32 i = 0; i < kwin->outputCount; i++)
+	{
+		const kwinOutput* output = &kwin->outputs[i];
+		struct kde_output_device_v2* device = kwin_output_device(kwin, output);
+		kde_output_configuration_v2_position(config, device, output->x, output->y);
+		kde_output_configuration_v2_set_priority(config, device, output->primary ? 1 : priority++);
+	}
+	kde_output_configuration_v2_apply(config);
+	kwin->layoutState = 1;
+	WLog_INFO(TAG, "the client's layout to KWin: %" PRIu32 " outputs", kwin->outputCount);
+}
+
+/* Subsystem thread: the streams of the outputs KWin made since */
+static void kwin_connect_outputs(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+	for (UINT32 i = 1; i < kwin->outputCount; i++)
+	{
+		kwinOutput* output = &kwin->outputs[i];
+		if (!output->used || !output->haveNode || output->pwStream)
+			continue;
+		if (!kwin_output_connect(kwin, output, output->wantWidth, output->wantHeight))
+			WLog_ERR(TAG, "cannot receive the stream of output %" PRIu32, i);
+	}
+	kwin_send_layout(kwin);
+}
+
+/* whether monitor a goes after b: the client's primary first, then left to right, top to bottom */
+WINPR_ATTR_NODISCARD
+static BOOL kwin_monitor_after(const rdpMonitor* a, const rdpMonitor* b)
+{
+	if ((a->is_primary != 0) != (b->is_primary != 0))
+		return b->is_primary != 0;
+	return (a->x > b->x) || ((a->x == b->x) && (a->y > b->y));
+}
+
+/* Subsystem thread: an output per monitor of the client: KWin's own for the primary (the
+ * session's windows are there and stay), one KWin makes for each other one. KWin's outputs keep
+ * the size they were made with, so one whose monitor changed size is made again. */
+static void kwin_apply_layout(kwinShadowSubsystem* kwin, const KWIN_LAYOUT* layout)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(layout);
+
+	rdpMonitor monitors[KWIN_SHADOW_MAX_OUTPUTS] = WINPR_C_ARRAY_INIT;
+	UINT32 count = MIN(layout->count, KWIN_SHADOW_MAX_OUTPUTS);
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const rdpMonitor m = layout->monitors[i];
+		UINT32 j = i;
+		for (; (j > 0) && kwin_monitor_after(&monitors[j - 1], &m); j--)
+			monitors[j] = monitors[j - 1];
+		monitors[j] = m;
+	}
+	if (count == 0)
+		return;
+	if ((count > 1) && (zkde_screencast_unstable_v1_get_version(kwin->screencast) <
+	                    ZKDE_SCREENCAST_UNSTABLE_V1_STREAM_VIRTUAL_OUTPUT_SINCE_VERSION))
+	{
+		WLog_WARN(TAG, "zkde_screencast_unstable_v1 before version 2 makes no outputs: one "
+		               "monitor");
+		count = 1;
+	}
+
+	/* the desktop starts at 0,0: the monitors as the client places them, moved there */
+	INT32 minX = INT32_MAX;
+	INT32 minY = INT32_MAX;
+	for (UINT32 i = 0; i < count; i++)
+	{
+		minX = MIN(minX, monitors[i].x);
+		minY = MIN(minY, monitors[i].y);
+	}
+
+	for (UINT32 i = count; i < kwin->outputCount; i++)
+		kwin_output_close(&kwin->outputs[i]);
+	for (UINT32 i = 0; i < count; i++)
+	{
+		kwinOutput* output = &kwin->outputs[i];
+		const UINT32 width = KWIN_SIDE((UINT32)MAX(monitors[i].width, 0), 64u);
+		const UINT32 height = KWIN_SIDE((UINT32)MAX(monitors[i].height, 0), 64u);
+		if ((i > 0) && output->used &&
+		    ((width != output->wantWidth) || (height != output->wantHeight)))
+			kwin_output_close(output);
+		output->x = monitors[i].x - minX;
+		output->y = monitors[i].y - minY;
+		output->primary = (i == 0);
+		output->wantWidth = width;
+		output->wantHeight = height;
+		if (i == 0)
+		{
+			kwin_request_output_size(kwin, width, height);
+			continue;
+		}
+		if (output->used)
+			continue;
+		output->used = TRUE;
+		(void)_snprintf(output->name, sizeof(output->name), "freerdp-%" PRIu32,
+		                ++kwin->outputsMade);
+		output->stream = zkde_screencast_unstable_v1_stream_virtual_output(
+		    kwin->screencast, output->name, (int32_t)width, (int32_t)height, wl_fixed_from_int(1),
+		    KWIN_POINTER_METADATA);
+		if (output->stream)
+			(void)zkde_screencast_stream_unstable_v1_add_listener(output->stream,
+			                                                      &kwin_stream_listener, output);
+		WLog_INFO(TAG,
+		          "an output of KWin for monitor %" PRIu32 ": %s, %" PRIu32 "x%" PRIu32
+		          " at %" PRId32 ",%" PRId32,
+		          i, output->name, width, height, output->x, output->y);
+	}
+	kwin->outputCount = count;
+	kwin->layoutState = 0;
+	WLog_INFO(TAG, "the client asks for %" PRIu32 " monitor(s)", count);
+	kwin_desktop_changed(kwin);
+	kwin_connect_outputs(kwin);
 }
 
 static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
@@ -1961,6 +2276,8 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 			if (kwin->common.server)
 				(void)SetEvent(kwin->common.server->StopEvent);
 		}
+		/* the outputs KWin made since, and their places once their devices came */
+		kwin_connect_outputs(kwin);
 
 		pw_loop_enter(kwin->loop);
 		(void)pw_loop_iterate(kwin->loop, 0);
@@ -1974,8 +2291,22 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 			if (message.id == SHADOW_MSG_IN_REFRESH_REQUEST_ID)
 				kwin_shadow_refresh(kwin);
 			else if (message.id == KWIN_MSG_SIZE)
-				kwin_request_output_size(kwin, (UINT32)(size_t)message.wParam,
-				                         (UINT32)(size_t)message.lParam);
+			{
+				/* one monitor: the outputs KWin made go */
+				const KWIN_LAYOUT one = { .count = 1,
+					                      .monitors = { { .x = 0,
+					                                      .y = 0,
+					                                      .width = (INT32)(size_t)message.wParam,
+					                                      .height = (INT32)(size_t)message.lParam,
+					                                      .is_primary = 1 } } };
+				kwin_apply_layout(kwin, &one);
+				(void)InterlockedIncrement(&kwin->layoutsTaken);
+			}
+			else if (message.id == KWIN_MSG_LAYOUT)
+			{
+				kwin_apply_layout(kwin, (const KWIN_LAYOUT*)message.context);
+				(void)InterlockedIncrement(&kwin->layoutsTaken);
+			}
 			else
 				WLog_ERR(TAG, "Unknown message id: %" PRIu32 "", message.id);
 			if (message.Free)
@@ -2021,7 +2352,6 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		WLog_ERR(TAG, "cannot read the compositor's globals");
 		return -1;
 	}
-
 	/* the events of the output devices just bound: their modes */
 	if (wl_display_roundtrip(kwin->display) < 0)
 	{
@@ -2054,19 +2384,44 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		WLog_WARN(TAG, "no org_kde_kwin_fake_input v%" PRIu32 ": no input",
 		          KWIN_FAKE_INPUT_VERSION);
 
-	kwin->stream = zkde_screencast_unstable_v1_stream_output(kwin->screencast, kwin->output,
-	                                                         KWIN_POINTER_METADATA);
-	if (!kwin->stream || (zkde_screencast_stream_unstable_v1_add_listener(
-	                          kwin->stream, &kwin_stream_listener, kwin) != 0))
+	/* the shared output: KWin's own, the client's primary monitor */
+	kwinOutput* output = &kwin->outputs[0];
+	output->used = TRUE;
+	output->primary = TRUE;
+	kwin->outputCount = 1;
+	output->stream = zkde_screencast_unstable_v1_stream_output(kwin->screencast, kwin->output,
+	                                                           KWIN_POINTER_METADATA);
+	if (!output->stream || (zkde_screencast_stream_unstable_v1_add_listener(
+	                            output->stream, &kwin_stream_listener, output) != 0))
 	{
 		WLog_ERR(TAG, "cannot ask KWin to cast its output");
 		return -1;
 	}
-	if (!kwin_wait_for_node(kwin))
+	if (!kwin_wait_for_node(kwin, output))
 		return -1;
-	if (!kwin_connect_stream(kwin))
+	if (!kwin_pipewire_connect(kwin))
 		return -1;
+	/* the output's own size when KWin named it (kde_output_device_v2), else a usual one */
+	output->wantWidth = (kwin->outputWidth > 0) ? kwin->outputWidth : 1920;
+	output->wantHeight = (kwin->outputHeight > 0) ? kwin->outputHeight : 1080;
+	if (!kwin_output_connect(kwin, output, output->wantWidth, output->wantHeight))
+		return -1;
+	/* the surface needs the stream's size before the server starts */
+	const UINT64 start = GetTickCount64();
+	while (!output->haveFormat)
+	{
+		if (GetTickCount64() - start > KWIN_FORMAT_TIMEOUT_MS)
+		{
+			WLog_ERR(TAG, "the stream got no format");
+			return -1;
+		}
+		pw_loop_enter(kwin->loop);
+		(void)pw_loop_iterate(kwin->loop, 100);
+		pw_loop_leave(kwin->loop);
+	}
 
+	/* the outputs made for a client's monitors are all shared, each one listed */
+	subsystem->allMonitors = SHADOW_ALL_MONITORS_DEFAULT;
 	kwin_set_monitor_size(kwin);
 	kwin->audio = shadow_pipewire_audio_new(subsystem);
 
@@ -2076,7 +2431,7 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	WLog_INFO(TAG,
 	          "sharing KWin's output: %" PRIu32 "x%" PRIu32 ", PipeWire node %" PRIu32
 	          ", input %s, its size %s",
-	          kwin->width, kwin->height, kwin->nodeId,
+	          kwin->width, kwin->height, output->nodeId,
 	          kwin->fakeInput ? "through fake_input" : "off",
 	          (kwin->device && kwin->management) ? "follows the client" : "fixed");
 	return 1;
@@ -2092,10 +2447,15 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	shadow_pipewire_audio_free(kwin->audio);
 	kwin->audio = nullptr;
 
-	if (kwin->pwStream)
-		pw_stream_destroy(kwin->pwStream);
-	kwin->pwStream = nullptr;
-	kwin->haveFormat = FALSE;
+	/* the clients' threads send input on the connection: not while it goes */
+	EnterCriticalSection(&kwin->inputLock);
+	for (UINT32 i = 0; i < KWIN_SHADOW_MAX_OUTPUTS; i++)
+	{
+		kwin->outputs[i].kwin = kwin;
+		kwin->outputs[i].index = i;
+		kwin_output_close(&kwin->outputs[i]);
+	}
+	kwin->outputCount = 0;
 	if (kwin->core)
 		pw_core_disconnect(kwin->core);
 	kwin->core = nullptr;
@@ -2106,8 +2466,6 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 		pw_loop_destroy(kwin->loop);
 	kwin->loop = nullptr;
 
-	/* the clients' threads send input on the connection: not while it goes */
-	EnterCriticalSection(&kwin->inputLock);
 	if (kwin->modeList)
 		kde_mode_list_v2_destroy(kwin->modeList);
 	kwin->modeList = nullptr;
@@ -2125,9 +2483,6 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	if (kwin->management)
 		kde_output_management_v2_destroy(kwin->management);
 	kwin->management = nullptr;
-	if (kwin->stream)
-		zkde_screencast_stream_unstable_v1_close(kwin->stream);
-	kwin->stream = nullptr;
 	if (kwin->screencast)
 		zkde_screencast_unstable_v1_destroy(kwin->screencast);
 	kwin->screencast = nullptr;
@@ -2148,8 +2503,6 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	kwin->display = nullptr;
 	LeaveCriticalSection(&kwin->inputLock);
 
-	kwin->haveNode = FALSE;
-	kwin->streamFailed = FALSE;
 	kwin->closed = FALSE;
 	kwin->closedLogged = FALSE;
 	return 1;
@@ -2189,7 +2542,7 @@ static int kwin_shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
 	return 1;
 }
 
-/* the output to width x height, on the subsystem thread */
+/* one monitor of width x height, on the subsystem thread */
 WINPR_ATTR_NODISCARD
 static BOOL kwin_size_request(kwinShadowSubsystem* kwin, UINT32 width, UINT32 height)
 {
@@ -2200,29 +2553,93 @@ static BOOL kwin_size_request(kwinShadowSubsystem* kwin, UINT32 width, UINT32 he
 	                         (void*)(size_t)KWIN_SIDE(height, 200u));
 }
 
-/* The output is this session's own (headless): it takes the size of the client that connects,
- * before the client is activated, so the client does not get a picture of the old size first. On
- * a timeout the client is resized once KWin answers, or keeps the size it has. */
+/* the client's monitors, on the subsystem thread, which frees the layout */
+WINPR_ATTR_NODISCARD
+static BOOL kwin_layout_request(kwinShadowSubsystem* kwin, KWIN_LAYOUT* layout)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(kwin->common.MsgPipe);
+	WINPR_ASSERT(layout);
+	wMessage message = WINPR_C_ARRAY_INIT;
+	message.id = KWIN_MSG_LAYOUT;
+	message.context = layout;
+	message.Free = kwin_layout_message_free;
+	return MessageQueue_Dispatch(kwin->common.MsgPipe->In, &message);
+}
+
+/* The outputs are this session's own (headless): they take the size and the monitors of the
+ * client that connects, before the client is activated, so the client does not get a picture of
+ * the old size first. On a timeout the client is resized once KWin answers, or keeps what it has.
+ */
 static void kwin_follow_client(kwinShadowSubsystem* kwin, rdpShadowClient* client)
 {
 	WINPR_ASSERT(kwin);
 	WINPR_ASSERT(client);
 
 	const rdpSettings* settings = client->context.settings;
-	const UINT32 width =
-	    KWIN_SIDE(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth), 320u);
-	const UINT32 height =
-	    KWIN_SIDE(freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight), 200u);
-	if ((width == kwin->width) && (height == kwin->height))
-		return;
-	if (!kwin_size_request(kwin, width, height))
-		return;
+	const UINT32 count =
+	    MIN(freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount), KWIN_SHADOW_MAX_OUTPUTS);
+	const LONG taken = InterlockedCompareExchange(&kwin->layoutsTaken, 0, 0);
+	UINT32 width = KWIN_SIDE(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth), 320u);
+	UINT32 height = KWIN_SIDE(freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight), 200u);
+	UINT32 monitors = 1;
+	if (count > 1)
+	{
+		KWIN_LAYOUT* layout = calloc(1, sizeof(KWIN_LAYOUT));
+		if (!layout)
+			return;
+		INT32 minX = INT32_MAX;
+		INT32 minY = INT32_MAX;
+		INT32 maxX = INT32_MIN;
+		INT32 maxY = INT32_MIN;
+		for (UINT32 i = 0; i < count; i++)
+		{
+			const rdpMonitor* m =
+			    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, i);
+			if (!m)
+				continue;
+			layout->monitors[layout->count++] = *m;
+			minX = MIN(minX, m->x);
+			minY = MIN(minY, m->y);
+			maxX = MAX(maxX, m->x + m->width);
+			maxY = MAX(maxY, m->y + m->height);
+		}
+		if (layout->count < 2)
+			free(layout);
+		else
+		{
+			width = (UINT32)(maxX - minX);
+			height = (UINT32)(maxY - minY);
+			monitors = layout->count;
+			if (!kwin_layout_request(kwin, layout))
+			{
+				free(layout);
+				return;
+			}
+		}
+	}
+	if (monitors == 1)
+	{
+		if ((kwin->outputCount <= 1) && (width == kwin->width) && (height == kwin->height))
+			return;
+		if (!kwin_size_request(kwin, width, height))
+			return;
+	}
 
-	const UINT64 end = GetTickCount64() + KWIN_SIZE_WAIT_MS;
-	while ((GetTickCount64() < end) && ((kwin->width != width) || (kwin->height != height)))
+	/* the first Reset Graphics lists the server's monitors: wait for the layout, the desktop's
+	 * size and each monitor with a picture (KWin's custom modes may be a few pixels narrower) */
+	const UINT64 end =
+	    GetTickCount64() + ((monitors > 1) ? 3 * KWIN_SIZE_WAIT_MS : KWIN_SIZE_WAIT_MS);
+	while ((GetTickCount64() < end) &&
+	       ((InterlockedCompareExchange(&kwin->layoutsTaken, 0, 0) == taken) ||
+	        (kwin->common.numMonitors != monitors) || (kwin->width + KWIN_MODE_SLACK < width) ||
+	        (kwin->width > width) || (kwin->height + KWIN_MODE_SLACK < height) ||
+	        (kwin->height > height)))
 		Sleep(10);
-	WLog_INFO(TAG, "KWin's output for a %" PRIu32 "x%" PRIu32 " client is %" PRIu32 "x%" PRIu32,
-	          width, height, kwin->width, kwin->height);
+	WLog_INFO(TAG,
+	          "KWin's output for a %" PRIu32 "x%" PRIu32 " client is %" PRIu32 "x%" PRIu32
+	          ", %" PRIu32 " monitor(s)",
+	          width, height, kwin->width, kwin->height, kwin->common.numMonitors);
 }
 
 WINPR_ATTR_NODISCARD
@@ -2259,6 +2676,30 @@ static BOOL kwin_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShadowCl
 		return TRUE;
 	WLog_INFO(TAG, "the client asks for %" PRIu32 "x%" PRIu32, width, height);
 	return kwin_size_request(kwin, width, height);
+}
+
+/* the client's monitors (Display Control): an output each (kwin_apply_layout) */
+WINPR_ATTR_NODISCARD
+static BOOL kwin_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
+                                      const rdpMonitor* monitors, UINT32 count)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(monitors || (count == 0));
+
+	const void* newest = InterlockedCompareExchangePointer(&kwin->sizeClient, nullptr, nullptr);
+	if ((newest && (newest != client)) || (count == 0))
+		return TRUE;
+
+	KWIN_LAYOUT* layout = calloc(1, sizeof(KWIN_LAYOUT));
+	if (!layout)
+		return FALSE;
+	layout->count = MIN(count, KWIN_SHADOW_MAX_OUTPUTS);
+	memcpy(layout->monitors, monitors, layout->count * sizeof(rdpMonitor));
+	if (kwin_layout_request(kwin, layout))
+		return TRUE;
+	free(layout);
+	return FALSE;
 }
 
 static void kwin_shadow_client_disconnect(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
@@ -2335,6 +2776,12 @@ static rdpShadowSubsystem* kwin_shadow_subsystem_new(void)
 	kwin->common.ClientConnect = kwin_shadow_client_connect;
 	kwin->common.ClientDisconnect = kwin_shadow_client_disconnect;
 	kwin->common.ClientResize = kwin_shadow_client_resize;
+	kwin->common.ClientLayout = kwin_shadow_client_layout;
+	for (UINT32 i = 0; i < KWIN_SHADOW_MAX_OUTPUTS; i++)
+	{
+		kwin->outputs[i].kwin = kwin;
+		kwin->outputs[i].index = i;
+	}
 	kwin->common.AudinServerReceiveSamples = kwin_shadow_microphone;
 #ifdef WITH_PAM
 	kwin->common.Authenticate = kwin_shadow_pam_authenticate;
