@@ -1,6 +1,6 @@
 # freerdp-shadow-sesman
 
-Route each RDP connection to the GNOME session of the user it names.
+Route each RDP connection to the desktop session (GNOME, or KDE Plasma) of the user it names.
 
 ```
 client --TCP 3389--> freerdp-shadow-sesman (root) --unix socket--> freerdp-shadow-cli
@@ -15,11 +15,13 @@ cookie, `Cookie: mstshash=<user>`. The session manager reads that packet and not
 
 1. finds the user (or the one local user whose name starts with the cookie,
    since some clients cut it short);
-2. finds the user's GNOME Shell; without one, users of `--headless-group` get a
-   headless GNOME session (a system unit with a PAM session, so logind registers
-   it and the user's systemd manager stays up), others are refused;
-3. starts FreeRDP's shadow server (Mutter backend) in the user's own systemd
-   manager unless it already listens on `/run/user/<uid>/freerdp-sesman-shadow.sock`;
+2. finds the user's GNOME Shell, or a KDE Plasma this session manager started; without one,
+   users of `--headless-group` get a headless session of the desktop they chose (see
+   [Choosing the desktop](#choosing-the-desktop); a system unit with a PAM session, so logind
+   registers it and the user's systemd manager stays up), others are refused;
+3. starts FreeRDP's shadow server (the Mutter backend for GNOME, the KWin backend for
+   Plasma) in the user's own systemd manager unless it already listens on
+   `/run/user/<uid>/freerdp-sesman-shadow.sock`;
 4. hands it the packet, drops to the user and copies the bytes both ways.
 
 TLS and the login (PAM, the session's owner only) happen in the shadow server:
@@ -28,16 +30,33 @@ redirected).
 
 ## Build
 
-`-DWITH_SHADOW_MUTTER=ON -DWITH_SHADOW_SESMAN=ON` (Linux). Headless sessions
-use the Mutter backend's virtual monitor (`FREERDP_SHADOW_MUTTER_VIRTUAL`), so
-the clients draw the cursor. Needs Mutter >= 45, systemd (logind, user
-managers, `systemd-run --machine=<user>@.host`) and PAM.
+`-DWITH_SHADOW_MUTTER=ON -DWITH_SHADOW_SESMAN=ON` (Linux), and `-DWITH_SHADOW_KWIN=ON` for
+KDE Plasma (either backend is enough to build it). Headless GNOME sessions use the Mutter
+backend's virtual monitor (`FREERDP_SHADOW_MUTTER_VIRTUAL`), so the clients draw the cursor.
+Needs Mutter >= 45 for GNOME, KWin >= 6.8 for Plasma, systemd (logind, user managers,
+`systemd-run --machine=<user>@.host`) and PAM.
+
+## Choosing the desktop
+
+A headless session the session manager starts is `--headless-desktop` (`gnome` by default),
+unless the user chose another in `~/.config/freerdp/sesman/desktop`, one word: `gnome`,
+`plasma` (`kde` means the same) or `sway` (not supported yet). The file is read as the user,
+at each new session; a missing file means `--headless-desktop`, and an unknown word means
+`--headless-desktop` plus one log line. The choice is only for a new session: a user who
+already runs GNOME Shell, or a Plasma of the session manager's, gets that one.
+
+A Plasma session is KWin on its virtual backend at `--headless-size`, with Plasma's classic
+boot (`/run/freerdp-sesman/plasma/startkderc`, first in `XDG_CONFIG_DIRS`), as the system
+unit `freerdp-sesman-plasma-<user>`. KWin casts its output only while it composites with
+OpenGL: KWin 6.8 and newer render in software through `/dev/udmabuf` (the user must be able
+to open it), older ones need a DRM render node. A Plasma the user started (a local login) is
+refused for now: only the session manager's own Plasma sessions are shared.
 
 ## Headless sessions
 
-A headless GNOME started by the session manager keeps running after the client leaves,
+A headless desktop started by the session manager keeps running after the client leaves,
 so the next connection finds the same desktop. It ends when the user logs out
-in it, or with `systemctl stop freerdp-sesman-gnome-<user>`.
+in it, or with `systemctl stop freerdp-sesman-gnome-<user>` (`freerdp-sesman-plasma-<user>`).
 
 An update of the shadow server takes effect at the next connection: the session manager
 sees that the running program is gone from disk and restarts it. The desktop stays; a client
@@ -57,16 +76,17 @@ a terminal still starts it, and it then asks like any other program.
 
 - The session manager runs as root, reads at most one 1 KiB packet from a client before
   routing it, and drops to the user before relaying.
-- Without `--headless-group`, only users with a running GNOME Shell are
-  reachable. With it, a client that only names a user of that group starts a
-  headless GNOME for them *before* any login (the login happens in the shadow
+- Without `--headless-group`, only users with a running GNOME Shell (or a Plasma of the
+  session manager's) are reachable. With it, a client that only names a user of that group
+  starts a headless desktop for them *before* any login (the login happens in the shadow
   server): keep the group small, or the port private (SSH tunnel, VPN).
 
 ## Use
 
 ```
 freerdp-shadow-sesman [--port 3389] [--bind <address>] [--shadow <freerdp-shadow-cli>]
-           [--headless-group <group>] [--headless-size 1920x1080]
+           [--headless-group <group>] [--headless-desktop gnome|plasma]
+           [--headless-size 1920x1080]
            [-- <shadow server options>]
 freerdp-shadow-sesman --socket <path> [--socket-group <group>] [the same other options]
 ```
