@@ -20,28 +20,36 @@
  * through the protocols wlroots offers every client. Ported from the author's wlroots backend of
  * xrdp's wlup module (Apache-2.0); the FreeRDP side is the KWin subsystem's (kwin_shadow.c).
  *
- *   1. wl_output                                       the output shared: the first one
- *   2. ext_output_image_capture_source_manager_v1      the output as a capture source
+ *   1. wl_output                                       the outputs: the first one, and those the
+ *                                                      server makes for a client's other monitors
+ *                                                      (sway's IPC: create_output)
+ *   2. ext_output_image_capture_source_manager_v1      each output as a capture source
  *   3. ext_image_copy_capture_manager_v1               its frames copied into a wl_shm buffer,
  *                                                      with their damage, the cursor painted in
- *   4. zwlr_virtual_pointer_v1, zwp_virtual_keyboard_v1  the pointer, the wheel and the keys
+ *   4. zwlr_output_manager_v1                          the outputs' sizes (custom modes) and
+ *                                                      places: the client's monitors
+ *   5. zwlr_virtual_pointer_v1, zwp_virtual_keyboard_v1  the pointer, the wheel and the keys, in
+ *                                                      the keymap of the client's layout
  *
  * wlroots has the capture protocols from 0.19 (sway 1.11). The compositor holds each frame asked
  * for until the output changes, and sends what changed: the frames follow the damage. One thread
- * reads the Wayland connection and copies the frames; the clients' threads send input on the
- * connection under a lock. One output, at its own size: the output does not follow the client.
+ * reads the Wayland connection, copies the frames and arranges the outputs; the clients' threads
+ * send input on the connection under a lock.
  */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE /* memfd_create */
 #endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <linux/input-event-codes.h>
@@ -70,22 +78,46 @@
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
+#include "wlr-output-management-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 
 #include "wlroots_shadow.h"
+#include "wlroots_keymap.h"
+#include "../shadow_layout.h"
 
 #define TAG SERVER_TAG("shadow.wlroots")
 
 /* the versions bound: wl_output has its name from version 4; zwlr_virtual_pointer_manager_v1
- * makes a pointer bound to an output from version 2 */
+ * makes a pointer bound to an output from version 2; wlr-output-management's first version has
+ * all this server asks of it */
 #define WLROOTS_OUTPUT_VERSION 4u
 #define WLROOTS_POINTER_VERSION 2u
+#define WLROOTS_OUTPUT_MANAGER_VERSION 1u
 
 /* how long the compositor may take to send the capture's buffer constraints */
 #define WLROOTS_CONSTRAINTS_TIMEOUT_MS 5000u
 
+/* how long an output sway made may take to appear */
+#define WLROOTS_OUTPUT_TIMEOUT_MS 2000u
+
+/* how long sway's IPC may take to answer */
+#define WLROOTS_IPC_TIMEOUT_MS 2000
+
 /* the largest output shared */
 #define WLROOTS_MAX_SIDE 8192u
+
+/* even sizes: the 4:2:0 encoders need them (as KWIN_SIDE) */
+#define WLROOTS_SIDE(side, least) (MIN(MAX((side), (least)), WLROOTS_MAX_SIDE) & ~1u)
+
+/* how long a client that connects waits for the outputs to take its size, before its first
+ * frame */
+#define WLROOTS_SIZE_WAIT_MS 2000u
+
+/* the subsystem thread's messages: one monitor of wParam x lParam; the client's monitors, a
+ * WLROOTS_LAYOUT in context; the last client left */
+#define WLROOTS_MSG_SIZE 0x10201
+#define WLROOTS_MSG_LAYOUT 0x10202
+#define WLROOTS_MSG_NO_CLIENTS 0x10203
 
 /* one wheel notch: 15, libinput's default, as the wlup module sends it; RDP's notch is 120 */
 #define WLROOTS_WHEEL_STEP 15.0
@@ -93,6 +125,22 @@
 
 /* X11 keycodes, the keymap's, are the Linux input codes plus 8 */
 #define WLROOTS_XKB_OFFSET 8u
+
+/* sway's IPC: "i3-ipc", the payload's length, its type; RUN_COMMAND */
+#define WLROOTS_IPC_MAGIC "i3-ipc"
+#define WLROOTS_IPC_HEADER (sizeof(WLROOTS_IPC_MAGIC) - 1 + 8)
+#define WLROOTS_IPC_RUN_COMMAND 0u
+#define WLROOTS_IPC_MAX_REPLY (64u * 1024u)
+
+/* A layout of the client's monitors, from a client thread to the subsystem thread */
+typedef struct
+{
+	UINT32 count;
+	rdpMonitor monitors[WLROOTS_SHADOW_MAX_OUTPUTS];
+} WLROOTS_LAYOUT;
+
+static void wlroots_desktop_changed(wlrootsShadowSubsystem* wlr);
+static void wlroots_layout_text(const wlrootsShadowSubsystem* wlr, char* text, size_t size);
 
 /* ------------------------------------------------------------------------ */
 /* the cursor                                                                */
@@ -142,83 +190,279 @@ static void wlroots_cursor_hide(wlrootsShadowSubsystem* wlr)
 }
 
 /* ------------------------------------------------------------------------ */
+/* sway's IPC                                                                */
+/* ------------------------------------------------------------------------ */
+
+/* a connection to the socket at path, -1 when it does not answer */
+WINPR_ATTR_NODISCARD
+static int wlroots_ipc_open(const char* path)
+{
+	WINPR_ASSERT(path);
+
+	struct sockaddr_un addr = WINPR_C_ARRAY_INIT;
+	addr.sun_family = AF_UNIX;
+	const int len = _snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+	if ((len <= 0) || ((size_t)len >= sizeof(addr.sun_path)))
+		return -1;
+	const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+	if (connect(fd, (const struct sockaddr*)&addr, sizeof(addr)) != 0)
+	{
+		(void)close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* sway's IPC socket: $SWAYSOCK, else the first sway-ipc.<uid>.*.sock in XDG_RUNTIME_DIR that
+ * answers; FALSE without one (another wlroots compositor) */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_ipc_find(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+
+	wlr->ipcPath[0] = '\0';
+	const char* swaysock = getenv("SWAYSOCK");
+	if (swaysock && (swaysock[0] != '\0'))
+	{
+		const int fd = wlroots_ipc_open(swaysock);
+		if (fd >= 0)
+		{
+			(void)close(fd);
+			(void)_snprintf(wlr->ipcPath, sizeof(wlr->ipcPath), "%s", swaysock);
+			return TRUE;
+		}
+	}
+
+	const char* runtime = getenv("XDG_RUNTIME_DIR");
+	if (!runtime || (runtime[0] == '\0'))
+		return FALSE;
+	char prefix[64] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(prefix, sizeof(prefix), "sway-ipc.%u.", (unsigned)getuid());
+	DIR* dir = opendir(runtime);
+	if (!dir)
+		return FALSE;
+	BOOL found = FALSE;
+	const struct dirent* entry = nullptr;
+	while (!found && ((entry = readdir(dir)) != nullptr))
+	{
+		const char* name = entry->d_name;
+		const size_t length = strlen(name);
+		if ((strncmp(name, prefix, strlen(prefix)) != 0) || (length < 5) ||
+		    (strcmp(&name[length - 5], ".sock") != 0))
+			continue;
+		char path[sizeof(wlr->ipcPath)] = WINPR_C_ARRAY_INIT;
+		const int n = _snprintf(path, sizeof(path), "%s/%s", runtime, name);
+		if ((n <= 0) || ((size_t)n >= sizeof(path)))
+			continue;
+		const int fd = wlroots_ipc_open(path);
+		if (fd < 0)
+			continue;
+		(void)close(fd);
+		(void)_snprintf(wlr->ipcPath, sizeof(wlr->ipcPath), "%s", path);
+		found = TRUE;
+	}
+	(void)closedir(dir);
+	return found;
+}
+
+/* all of size bytes, within the IPC's time */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_ipc_io(int fd, BYTE* data, size_t size, BOOL write)
+{
+	size_t done = 0;
+	while (done < size)
+	{
+		struct pollfd pfd = { .fd = fd, .events = write ? POLLOUT : POLLIN, .revents = 0 };
+		const int ready = poll(&pfd, 1, WLROOTS_IPC_TIMEOUT_MS);
+		if ((ready < 0) && (errno == EINTR))
+			continue;
+		if (ready <= 0)
+			return FALSE;
+		const ssize_t n = write ? send(fd, &data[done], size - done, MSG_NOSIGNAL)
+		                        : recv(fd, &data[done], size - done, 0);
+		if ((n < 0) && (errno == EINTR))
+			continue;
+		if (n <= 0)
+			return FALSE;
+		done += (size_t)n;
+	}
+	return TRUE;
+}
+
+/* whether a RUN_COMMAND's answer, [ { "success": true } ], says it worked */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_ipc_success(const char* reply)
+{
+	WINPR_ASSERT(reply);
+
+	const char* key = strstr(reply, "\"success\"");
+	if (!key)
+		return FALSE;
+	const char* value = key + strlen("\"success\"");
+	while ((*value == ' ') || (*value == '\t') || (*value == '\n') || (*value == '\r') ||
+	       (*value == ':'))
+		value++;
+	return strncmp(value, "true", 4) == 0;
+}
+
+/* subsystem thread: runs a sway command (create_output, output <name> unplug) */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_ipc_command(wlrootsShadowSubsystem* wlr, const char* command)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(command);
+
+	if (wlr->ipcPath[0] == '\0')
+		return FALSE;
+	const int fd = wlroots_ipc_open(wlr->ipcPath);
+	if (fd < 0)
+	{
+		WLog_WARN(TAG, "sway's IPC at %s does not answer", wlr->ipcPath);
+		return FALSE;
+	}
+
+	/* little-endian, as the machines sway runs on */
+	const size_t length = strlen(command);
+	BYTE header[WLROOTS_IPC_HEADER] = WINPR_C_ARRAY_INIT;
+	memcpy(header, WLROOTS_IPC_MAGIC, sizeof(WLROOTS_IPC_MAGIC) - 1);
+	for (size_t i = 0; i < 4; i++)
+	{
+		header[sizeof(WLROOTS_IPC_MAGIC) - 1 + i] = (BYTE)((length >> (8 * i)) & 0xFF);
+		header[sizeof(WLROOTS_IPC_MAGIC) - 1 + 4 + i] =
+		    (BYTE)((WLROOTS_IPC_RUN_COMMAND >> (8 * i)) & 0xFF);
+	}
+
+	BOOL rc = FALSE;
+	char* reply = nullptr;
+	if (wlroots_ipc_io(fd, header, sizeof(header), TRUE) &&
+	    wlroots_ipc_io(fd, (BYTE*)command, length, TRUE) &&
+	    wlroots_ipc_io(fd, header, sizeof(header), FALSE) &&
+	    (memcmp(header, WLROOTS_IPC_MAGIC, sizeof(WLROOTS_IPC_MAGIC) - 1) == 0))
+	{
+		UINT32 size = 0;
+		for (size_t i = 0; i < 4; i++)
+			size |= (UINT32)header[sizeof(WLROOTS_IPC_MAGIC) - 1 + i] << (8 * i);
+		if (size <= WLROOTS_IPC_MAX_REPLY)
+		{
+			reply = calloc(1ull + size, sizeof(char));
+			if (reply && wlroots_ipc_io(fd, (BYTE*)reply, size, FALSE))
+				rc = wlroots_ipc_success(reply);
+		}
+	}
+	(void)close(fd);
+	if (!rc)
+		WLog_WARN(TAG, "sway did not run '%s'%s%s", command, reply ? ": " : "", reply ? reply : "");
+	free(reply);
+	return rc;
+}
+
+/* ------------------------------------------------------------------------ */
 /* the desktop                                                               */
 /* ------------------------------------------------------------------------ */
 
-/* one monitor, the output's buffer */
+/* the server's monitors: each output with a picture when there are several (the client's own
+ * layout comes back in its Reset Graphics), else one, the desktop (shadow_layout.c) */
 static void wlroots_set_monitor_size(wlrootsShadowSubsystem* wlr)
 {
 	WINPR_ASSERT(wlr);
 
 	rdpShadowSubsystem* subsystem = &wlr->common;
-	const INT32 width = WINPR_ASSERTING_INT_CAST(INT32, MAX(wlr->width, 1u));
-	const INT32 height = WINPR_ASSERTING_INT_CAST(INT32, MAX(wlr->height, 1u));
-	subsystem->monitors[0] = (MONITOR_DEF){ 0, 0, width - 1, height - 1, 1 };
-	subsystem->numMonitors = 1;
+	const rdpShadowServer* server = subsystem->server;
+	const BOOL one = server && (server->monitorsChoice == SHADOW_MONITORS_CHOICE_ONE);
+	SHADOW_LAYOUT_OUTPUT outputs[WLROOTS_SHADOW_MAX_OUTPUTS] = WINPR_C_ARRAY_INIT;
+	const UINT32 count = MIN(wlr->outputCount, WLROOTS_SHADOW_MAX_OUTPUTS);
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const wlrootsOutput* output = &wlr->outputs[i];
+		outputs[i] = (SHADOW_LAYOUT_OUTPUT){ .x = output->x,
+			                                 .y = output->y,
+			                                 .width = output->bufferWidth,
+			                                 .height = output->bufferHeight,
+			                                 .primary = output->primary,
+			                                 .ready = output->used && output->buffer };
+	}
+	subsystem->numMonitors = shadow_layout_output_monitors(
+	    outputs, count, one, MAX(wlr->width, 1u), MAX(wlr->height, 1u), subsystem->monitors,
+	    ARRAYSIZE(subsystem->monitors));
 	subsystem->selectedMonitor = 0;
-	subsystem->virtualScreen = subsystem->monitors[0];
-	subsystem->virtualScreen.flags = 1;
+
+	MONITOR_DEF* virtualScreen = &subsystem->virtualScreen;
+	*virtualScreen = subsystem->monitors[0];
+	for (UINT32 x = 1; x < subsystem->numMonitors; x++)
+	{
+		const MONITOR_DEF* m = &subsystem->monitors[x];
+		virtualScreen->left = MIN(virtualScreen->left, m->left);
+		virtualScreen->top = MIN(virtualScreen->top, m->top);
+		virtualScreen->right = MAX(virtualScreen->right, m->right);
+		virtualScreen->bottom = MAX(virtualScreen->bottom, m->bottom);
+	}
+	virtualScreen->flags = 1;
 }
 
-/* the desktop is the output's buffer; TRUE when its size changed */
+/* the desktop is the box around the outputs with a picture; TRUE when its size changed */
 WINPR_ATTR_NODISCARD
 static BOOL wlroots_update_desktop(wlrootsShadowSubsystem* wlr)
 {
 	WINPR_ASSERT(wlr);
 
-	const BOOL changed = (wlr->bufferWidth != wlr->width) || (wlr->bufferHeight != wlr->height);
+	UINT32 width = 0;
+	UINT32 height = 0;
+	UINT32 live = 0;
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+	{
+		const wlrootsOutput* output = &wlr->outputs[i];
+		if (!output->used || !output->buffer)
+			continue;
+		width = MAX(width, (UINT32)MAX(output->x, 0) + output->bufferWidth);
+		height = MAX(height, (UINT32)MAX(output->y, 0) + output->bufferHeight);
+		live++;
+	}
+	const BOOL changed = (width != wlr->width) || (height != wlr->height);
 	/* the client threads map the pointer with it */
 	EnterCriticalSection(&wlr->inputLock);
-	wlr->width = wlr->bufferWidth;
-	wlr->height = wlr->bufferHeight;
+	wlr->width = width;
+	wlr->height = height;
+	wlr->primaryWidth = wlr->outputs[0].bufferWidth;
+	wlr->primaryHeight = wlr->outputs[0].bufferHeight;
+	wlr->liveOutputs = live;
 	LeaveCriticalSection(&wlr->inputLock);
 	return changed;
-}
-
-/* subsystem thread: the output changed its size (its mode, its scale, a transform): the clients
- * get the new size. Before the server starts there is no screen yet: the monitor only. */
-static void wlroots_desktop_changed(wlrootsShadowSubsystem* wlr)
-{
-	WINPR_ASSERT(wlr);
-
-	const BOOL changed = wlroots_update_desktop(wlr);
-	wlroots_set_monitor_size(wlr);
-	if (!changed)
-		return;
-	if (wlr->common.server && wlr->common.server->screen &&
-	    !shadow_screen_resize(wlr->common.server->screen))
-		WLog_ERR(TAG, "cannot resize the screen to %" PRIu32 "x%" PRIu32, wlr->width, wlr->height);
 }
 
 /* ------------------------------------------------------------------------ */
 /* the shared memory                                                         */
 /* ------------------------------------------------------------------------ */
 
-static void wlroots_buffer_free(wlrootsShadowSubsystem* wlr)
+static void wlroots_buffer_free(wlrootsOutput* output)
 {
-	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(output);
 
-	if (wlr->buffer)
-		wl_buffer_destroy(wlr->buffer);
-	wlr->buffer = nullptr;
-	if (wlr->pixels)
-		(void)munmap(wlr->pixels, wlr->pixelsSize);
-	wlr->pixels = nullptr;
-	wlr->pixelsSize = 0;
-	wlr->bufferWidth = 0;
-	wlr->bufferHeight = 0;
-	wlr->bufferStride = 0;
+	if (output->buffer)
+		wl_buffer_destroy(output->buffer);
+	output->buffer = nullptr;
+	if (output->pixels)
+		(void)munmap(output->pixels, output->pixelsSize);
+	output->pixels = nullptr;
+	output->pixelsSize = 0;
+	output->bufferWidth = 0;
+	output->bufferHeight = 0;
+	output->bufferStride = 0;
+	output->filled = FALSE;
 }
 
-/* A wl_shm buffer of width x height for the frames: the compositor copies the output into it */
+/* A wl_shm buffer of width x height for an output's frames: the compositor copies into it */
 WINPR_ATTR_NODISCARD
-static BOOL wlroots_buffer_alloc(wlrootsShadowSubsystem* wlr, UINT32 width, UINT32 height,
+static BOOL wlroots_buffer_alloc(wlrootsOutput* output, UINT32 width, UINT32 height,
                                  UINT32 shmFormat)
 {
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
 	WINPR_ASSERT(wlr);
 	WINPR_ASSERT(wlr->shm);
 
-	wlroots_buffer_free(wlr);
+	wlroots_buffer_free(output);
 	if ((width == 0) || (height == 0) || (width > WLROOTS_MAX_SIDE) || (height > WLROOTS_MAX_SIDE))
 	{
 		WLog_ERR(TAG, "the compositor asks for a buffer of %" PRIu32 "x%" PRIu32, width, height);
@@ -247,35 +491,34 @@ static BOOL wlroots_buffer_alloc(wlrootsShadowSubsystem* wlr, UINT32 width, UINT
 		(void)close(fd);
 		return FALSE;
 	}
-	wlr->pixels = (BYTE*)pixels;
-	wlr->pixelsSize = size;
+	output->pixels = (BYTE*)pixels;
+	output->pixelsSize = size;
 
 	struct wl_shm_pool* pool = wl_shm_create_pool(wlr->shm, fd, (int32_t)size);
 	if (pool)
 	{
-		wlr->buffer = wl_shm_pool_create_buffer(pool, 0, (int32_t)width, (int32_t)height,
-		                                        (int32_t)stride, shmFormat);
+		output->buffer = wl_shm_pool_create_buffer(pool, 0, (int32_t)width, (int32_t)height,
+		                                           (int32_t)stride, shmFormat);
 		wl_shm_pool_destroy(pool);
 	}
 	(void)close(fd);
-	if (!wlr->buffer)
+	if (!output->buffer)
 	{
 		WLog_ERR(TAG, "cannot make a wl_shm buffer of %" PRIu32 "x%" PRIu32, width, height);
-		wlroots_buffer_free(wlr);
+		wlroots_buffer_free(output);
 		return FALSE;
 	}
 
-	wlr->bufferWidth = width;
-	wlr->bufferHeight = height;
-	wlr->bufferStride = (UINT32)stride;
-	wlr->bufferShmFormat = shmFormat;
+	output->bufferWidth = width;
+	output->bufferHeight = height;
+	output->bufferStride = (UINT32)stride;
+	output->bufferShmFormat = shmFormat;
 	/* both are 0xAARRGGBB little-endian: B, G, R, A in memory */
-	wlr->bufferFormat =
+	output->bufferFormat =
 	    (shmFormat == WL_SHM_FORMAT_ARGB8888) ? PIXEL_FORMAT_BGRA32 : PIXEL_FORMAT_BGRX32;
 	/* a fresh buffer: the compositor fills all of it */
-	wlr->fullPaint = TRUE;
-	WLog_INFO(TAG, "capture buffer %" PRIu32 "x%" PRIu32 " %s", width, height,
-	          (shmFormat == WL_SHM_FORMAT_ARGB8888) ? "ARGB8888" : "XRGB8888");
+	output->fullPaint = TRUE;
+	output->filled = FALSE;
 	return TRUE;
 }
 
@@ -283,17 +526,22 @@ static BOOL wlroots_buffer_alloc(wlrootsShadowSubsystem* wlr, UINT32 width, UINT
 /* the frames                                                                */
 /* ------------------------------------------------------------------------ */
 
-/* the part of the buffer at x, y to the same place in the staging buffer, and into backPending */
-static void wlroots_copy_rect(wlrootsShadowSubsystem* wlr, const rdpShadowSurface* surface, INT32 x,
-                              INT32 y, INT32 width, INT32 height)
+/* the part of an output's buffer at x, y (the output's coordinates) to its place in the staging
+ * buffer, and into backPending */
+static void wlroots_copy_rect(wlrootsShadowSubsystem* wlr, const wlrootsOutput* output,
+                              const rdpShadowSurface* surface, INT32 x, INT32 y, INT32 width,
+                              INT32 height)
 {
 	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(output);
 	WINPR_ASSERT(surface);
-	WINPR_ASSERT(wlr->pixels);
+	WINPR_ASSERT(output->pixels);
 	WINPR_ASSERT(wlr->back);
 
-	const INT32 maxW = (INT32)MIN(wlr->bufferWidth, surface->width);
-	const INT32 maxH = (INT32)MIN(wlr->bufferHeight, surface->height);
+	const INT32 ox = output->x;
+	const INT32 oy = output->y;
+	const INT32 maxW = MIN((INT32)output->bufferWidth, (INT32)surface->width - ox);
+	const INT32 maxH = MIN((INT32)output->bufferHeight, (INT32)surface->height - oy);
 	const INT32 left = MAX(x, 0);
 	const INT32 top = MAX(y, 0);
 	const INT32 right = MIN(x + width, maxW);
@@ -301,15 +549,16 @@ static void wlroots_copy_rect(wlrootsShadowSubsystem* wlr, const rdpShadowSurfac
 	if ((right <= left) || (bottom <= top))
 		return;
 
-	if (!freerdp_image_copy_no_overlap(wlr->back, surface->format, surface->scanline, (UINT32)left,
-	                                   (UINT32)top, (UINT32)(right - left), (UINT32)(bottom - top),
-	                                   wlr->pixels, wlr->bufferFormat, wlr->bufferStride,
-	                                   (UINT32)left, (UINT32)top, nullptr, FREERDP_FLIP_NONE))
+	if (!freerdp_image_copy_no_overlap(
+	        wlr->back, surface->format, surface->scanline, (UINT32)(left + ox), (UINT32)(top + oy),
+	        (UINT32)(right - left), (UINT32)(bottom - top), output->pixels, output->bufferFormat,
+	        output->bufferStride, (UINT32)left, (UINT32)top, nullptr, FREERDP_FLIP_NONE))
 	{
 		WLog_ERR(TAG, "cannot copy the frame to the surface");
 		return;
 	}
-	const RECTANGLE_16 rect = { (UINT16)left, (UINT16)top, (UINT16)right, (UINT16)bottom };
+	const RECTANGLE_16 rect = { (UINT16)(left + ox), (UINT16)(top + oy), (UINT16)(right + ox),
+		                        (UINT16)(bottom + oy) };
 	if (!region16_union_rect(&wlr->backPending, &wlr->backPending, &rect))
 		WLog_ERR(TAG, "cannot mark the changed region");
 }
@@ -339,107 +588,17 @@ static BOOL wlroots_back_ready(wlrootsShadowSubsystem* wlr, const rdpShadowSurfa
 	return TRUE;
 }
 
-static const struct ext_image_copy_capture_frame_v1_listener wlroots_frame_listener;
-
-/* subsystem thread: asks for the next frame, which the compositor holds until the output
- * changes; the first one of a fresh buffer fills all of it */
-static void wlroots_capture_start(wlrootsShadowSubsystem* wlr)
+/* subsystem thread: the staged rectangles go to the surface once the clients took the previous
+ * frame, and out to them (as kwin_on_process) */
+static void wlroots_publish(wlrootsShadowSubsystem* wlr, UINT64 captureStart)
 {
 	WINPR_ASSERT(wlr);
 
-	wlr->captureDueMs = 0;
-	if (!wlr->capturing || wlr->frame || !wlr->buffer || !wlr->session)
-		return;
-
-	region16_clear(&wlr->frameDamage);
-	wlr->frame = ext_image_copy_capture_session_v1_create_frame(wlr->session);
-	if (!wlr->frame || (ext_image_copy_capture_frame_v1_add_listener(
-	                        wlr->frame, &wlroots_frame_listener, wlr) != 0))
-	{
-		WLog_ERR(TAG, "cannot ask the compositor for a frame");
-		if (wlr->frame)
-			ext_image_copy_capture_frame_v1_destroy(wlr->frame);
-		wlr->frame = nullptr;
-		return;
-	}
-	ext_image_copy_capture_frame_v1_attach_buffer(wlr->frame, wlr->buffer);
-	wlr->frameFull = wlr->fullPaint;
-	wlr->fullPaint = FALSE;
-	if (wlr->frameFull)
-		ext_image_copy_capture_frame_v1_damage_buffer(wlr->frame, 0, 0, (int32_t)wlr->bufferWidth,
-		                                              (int32_t)wlr->bufferHeight);
-	ext_image_copy_capture_frame_v1_capture(wlr->frame);
-	wlr->lastCaptureMs = GetTickCount64();
-}
-
-/* subsystem thread: the next frame, at most at the server's frame rate (else at once the loop
- * waits until captureDueMs) */
-static void wlroots_capture_next(wlrootsShadowSubsystem* wlr)
-{
-	WINPR_ASSERT(wlr);
-
-	if (!wlr->capturing || wlr->frame || !wlr->buffer || !wlr->session)
-		return;
-
-	const rdpShadowServer* server = wlr->common.server;
-	const UINT32 fps = (server && (server->maxFrameRate > 0)) ? server->maxFrameRate : 60;
-	const UINT64 interval = 1000ull / fps;
-	const UINT64 now = GetTickCount64();
-	if (now - wlr->lastCaptureMs < interval)
-	{
-		wlr->captureDueMs = wlr->lastCaptureMs + interval;
-		return;
-	}
-	wlroots_capture_start(wlr);
-}
-
-/* subsystem thread: a frame is in the buffer. Its damage goes to the staging buffer, the next
- * frame is asked for, and the staged rectangles go to the surface once the clients took the
- * previous one (as kwin_on_process) */
-static void wlroots_on_frame(wlrootsShadowSubsystem* wlr)
-{
-	WINPR_ASSERT(wlr);
-
-	const UINT64 captureStart = winpr_GetTickCount64NS();
 	rdpShadowServer* server = wlr->common.server;
 	rdpShadowSurface* surface = server ? server->surface : nullptr;
-	BOOL staged = FALSE;
-	if (!surface)
-		WLog_DBG(TAG, "a frame and no surface yet");
-	else if (!wlroots_back_ready(wlr, surface))
-		WLog_ERR(TAG, "no memory for the next frame");
-	else
-	{
-		if (wlr->frameFull)
-			wlroots_copy_rect(wlr, surface, 0, 0, (INT32)wlr->bufferWidth,
-			                  (INT32)wlr->bufferHeight);
-		else
-		{
-			UINT32 count = 0;
-			const RECTANGLE_16* rects = region16_rects(&wlr->frameDamage, &count);
-			for (UINT32 i = 0; i < count; i++)
-			{
-				const RECTANGLE_16* r = &rects[i];
-				wlroots_copy_rect(wlr, surface, r->left, r->top, r->right - r->left,
-				                  r->bottom - r->top);
-			}
-		}
-		staged = TRUE;
-	}
-	/* a frame not staged is taken whole the next time */
-	if (!staged)
-		wlr->fullPaint = TRUE;
-	wlr->frameFull = FALSE;
-	region16_clear(&wlr->frameDamage);
-
-	/* the buffer is copied: the compositor may fill it again while the clients encode */
-	wlroots_capture_next(wlr);
-
-	if (!staged || region16_is_empty(&wlr->backPending))
+	if (!surface || !wlr->back || region16_is_empty(&wlr->backPending))
 		return;
 
-	/* the clients are done with the surface's frame: the staged rectangles go into it, and only
-	 * they */
 	const UINT64 waitStart = winpr_GetTickCount64NS();
 	shadow_subsystem_frame_wait(&wlr->common);
 	const UINT64 waited = winpr_GetTickCount64NS() - waitStart;
@@ -465,23 +624,155 @@ static void wlroots_on_frame(wlrootsShadowSubsystem* wlr)
 	if (ArrayList_Count(server->clients) > 0)
 	{
 		wlr->common.captureStartNs = captureStart;
-		wlr->common.captureNs = winpr_GetTickCount64NS() - captureStart - waited;
+		wlr->common.captureNs =
+		    (captureStart > 0) ? winpr_GetTickCount64NS() - captureStart - waited : 0;
 		/* the next frame is copied while they encode this one */
 		shadow_subsystem_frame_publish(&wlr->common);
 	}
+}
+
+/* subsystem thread: every output's whole picture again (a new surface, outputs moved). The buffer
+ * of an output whose frame is out may be written meanwhile: what the compositor writes there comes
+ * as that frame's damage, copied again. */
+static void wlroots_stage_all(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+
+	rdpShadowServer* server = wlr->common.server;
+	rdpShadowSurface* surface = server ? server->surface : nullptr;
+	if (!surface || !wlroots_back_ready(wlr, surface))
+		return;
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+	{
+		const wlrootsOutput* output = &wlr->outputs[i];
+		if (output->used && output->buffer && output->filled)
+			wlroots_copy_rect(wlr, output, surface, 0, 0, (INT32)output->bufferWidth,
+			                  (INT32)output->bufferHeight);
+	}
+	wlroots_publish(wlr, 0);
+}
+
+static const struct ext_image_copy_capture_frame_v1_listener wlroots_frame_listener;
+
+/* subsystem thread: asks for an output's next frame, which the compositor holds until the output
+ * changes; the first one of a fresh buffer fills all of it */
+static void wlroots_capture_start(wlrootsOutput* output)
+{
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+
+	output->captureDueMs = 0;
+	if (!wlr->capturing || !output->used || output->frame || !output->buffer || !output->session)
+		return;
+
+	region16_clear(&output->frameDamage);
+	output->frame = ext_image_copy_capture_session_v1_create_frame(output->session);
+	if (!output->frame || (ext_image_copy_capture_frame_v1_add_listener(
+	                           output->frame, &wlroots_frame_listener, output) != 0))
+	{
+		WLog_ERR(TAG, "cannot ask the compositor for a frame");
+		if (output->frame)
+			ext_image_copy_capture_frame_v1_destroy(output->frame);
+		output->frame = nullptr;
+		return;
+	}
+	ext_image_copy_capture_frame_v1_attach_buffer(output->frame, output->buffer);
+	output->frameFull = output->fullPaint;
+	output->fullPaint = FALSE;
+	if (output->frameFull)
+		ext_image_copy_capture_frame_v1_damage_buffer(
+		    output->frame, 0, 0, (int32_t)output->bufferWidth, (int32_t)output->bufferHeight);
+	ext_image_copy_capture_frame_v1_capture(output->frame);
+	output->lastCaptureMs = GetTickCount64();
+}
+
+/* subsystem thread: an output's next frame, at most at the server's frame rate (else the loop
+ * waits until captureDueMs) */
+static void wlroots_capture_next(wlrootsOutput* output)
+{
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+
+	if (!wlr->capturing || !output->used || output->frame || !output->buffer || !output->session)
+		return;
+
+	const rdpShadowServer* server = wlr->common.server;
+	const UINT32 fps = (server && (server->maxFrameRate > 0)) ? server->maxFrameRate : 60;
+	const UINT64 interval = 1000ull / fps;
+	const UINT64 now = GetTickCount64();
+	if (now - output->lastCaptureMs < interval)
+	{
+		output->captureDueMs = output->lastCaptureMs + interval;
+		return;
+	}
+	wlroots_capture_start(output);
+}
+
+/* subsystem thread: a frame is in an output's buffer. Its damage goes to the staging buffer, the
+ * next frame is asked for, and the staged rectangles go out */
+static void wlroots_on_frame(wlrootsOutput* output)
+{
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+
+	const UINT64 captureStart = winpr_GetTickCount64NS();
+	rdpShadowServer* server = wlr->common.server;
+	rdpShadowSurface* surface = server ? server->surface : nullptr;
+	BOOL staged = FALSE;
+	if (!surface)
+		WLog_DBG(TAG, "a frame and no surface yet");
+	else if (!wlroots_back_ready(wlr, surface))
+		WLog_ERR(TAG, "no memory for the next frame");
+	else
+	{
+		if (output->frameFull)
+			wlroots_copy_rect(wlr, output, surface, 0, 0, (INT32)output->bufferWidth,
+			                  (INT32)output->bufferHeight);
+		else
+		{
+			UINT32 count = 0;
+			const RECTANGLE_16* rects = region16_rects(&output->frameDamage, &count);
+			for (UINT32 i = 0; i < count; i++)
+			{
+				const RECTANGLE_16* r = &rects[i];
+				wlroots_copy_rect(wlr, output, surface, r->left, r->top, r->right - r->left,
+				                  r->bottom - r->top);
+			}
+		}
+		staged = TRUE;
+	}
+	/* the buffer holds the whole output once a frame that filled it came */
+	if (output->frameFull)
+		output->filled = TRUE;
+	/* a frame not staged is taken whole the next time */
+	if (!staged)
+		output->fullPaint = TRUE;
+	output->frameFull = FALSE;
+	region16_clear(&output->frameDamage);
+
+	/* the buffer is copied: the compositor may fill it again while the clients encode */
+	wlroots_capture_next(output);
+
+	if (staged)
+		wlroots_publish(wlr, captureStart);
 }
 
 static void wlroots_frame_transform(void* data,
                                     WINPR_ATTR_UNUSED struct ext_image_copy_capture_frame_v1* frame,
                                     uint32_t transform)
 {
-	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
 	WINPR_ASSERT(wlr);
 
 	if ((transform != WL_OUTPUT_TRANSFORM_NORMAL) && !wlr->transformWarned)
 	{
-		WLog_WARN(TAG, "the output's transform %" PRIu32 " is not undone: the picture is turned",
-		          transform);
+		WLog_WARN(TAG, "the transform %" PRIu32 " of %s is not undone: the picture is turned",
+		          transform, output->name);
 		wlr->transformWarned = TRUE;
 	}
 }
@@ -490,22 +781,22 @@ static void wlroots_frame_damage(void* data,
                                  WINPR_ATTR_UNUSED struct ext_image_copy_capture_frame_v1* frame,
                                  int32_t x, int32_t y, int32_t width, int32_t height)
 {
-	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
-	WINPR_ASSERT(wlr);
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
 
 	/* the buffer's coordinates, kept within it */
 	const INT64 left = MAX(x, 0);
 	const INT64 top = MAX(y, 0);
-	const INT64 right = MIN((INT64)x + width, (INT64)wlr->bufferWidth);
-	const INT64 bottom = MIN((INT64)y + height, (INT64)wlr->bufferHeight);
+	const INT64 right = MIN((INT64)x + width, (INT64)output->bufferWidth);
+	const INT64 bottom = MIN((INT64)y + height, (INT64)output->bufferHeight);
 	if ((right <= left) || (bottom <= top))
 		return;
 	const RECTANGLE_16 rect = { (UINT16)left, (UINT16)top, (UINT16)right, (UINT16)bottom };
-	if (!region16_union_rect(&wlr->frameDamage, &wlr->frameDamage, &rect))
+	if (!region16_union_rect(&output->frameDamage, &output->frameDamage, &rect))
 	{
-		/* the whole frame then */
+		/* the whole buffer is current: all of it then */
 		WLog_ERR(TAG, "cannot keep the frame's damage");
-		wlr->frameFull = TRUE;
+		output->frameFull = TRUE;
 	}
 }
 
@@ -518,40 +809,42 @@ static void wlroots_frame_presentation_time(
 
 static void wlroots_frame_ready(void* data, struct ext_image_copy_capture_frame_v1* frame)
 {
-	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
-	WINPR_ASSERT(wlr);
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
 
 	ext_image_copy_capture_frame_v1_destroy(frame);
-	wlr->frame = nullptr;
-	wlroots_on_frame(wlr);
+	output->frame = nullptr;
+	wlroots_on_frame(output);
 }
 
 static void wlroots_frame_failed(void* data, struct ext_image_copy_capture_frame_v1* frame,
                                  uint32_t reason)
 {
-	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
-	WINPR_ASSERT(wlr);
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
 
 	ext_image_copy_capture_frame_v1_destroy(frame);
-	wlr->frame = nullptr;
+	output->frame = nullptr;
 	/* what the buffer holds is undefined now */
-	wlr->fullPaint = TRUE;
-	wlr->frameFull = FALSE;
-	region16_clear(&wlr->frameDamage);
+	output->fullPaint = TRUE;
+	output->frameFull = FALSE;
+	output->filled = FALSE;
+	region16_clear(&output->frameDamage);
 
 	switch (reason)
 	{
 		case EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS:
 			/* new constraints follow, then done(), which makes a new buffer and asks again */
-			WLog_INFO(TAG, "the capture's buffer constraints changed");
+			WLog_DBG(TAG, "the buffer constraints of %s changed", output->name);
 			break;
 		case EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED:
 			/* the session's stopped() follows */
-			WLog_WARN(TAG, "the capture session stopped");
+			WLog_DBG(TAG, "the capture of %s stopped", output->name);
 			break;
 		default:
-			WLog_WARN(TAG, "a frame failed (%" PRIu32 "), asking again", reason);
-			wlroots_capture_next(wlr);
+			WLog_WARN(TAG, "a frame of %s failed (%" PRIu32 "), asking again", output->name,
+			          reason);
+			wlroots_capture_next(output);
 			break;
 	}
 }
@@ -565,18 +858,40 @@ static const struct ext_image_copy_capture_frame_v1_listener wlroots_frame_liste
 };
 
 /* ------------------------------------------------------------------------ */
-/* the capture session: the buffer's constraints                            */
+/* the capture sessions: the buffers' constraints                           */
 /* ------------------------------------------------------------------------ */
+
+/* an output's capture goes, and its buffer */
+static void wlroots_capture_close(wlrootsOutput* output)
+{
+	WINPR_ASSERT(output);
+
+	if (output->frame)
+		ext_image_copy_capture_frame_v1_destroy(output->frame);
+	output->frame = nullptr;
+	if (output->session)
+		ext_image_copy_capture_session_v1_destroy(output->session);
+	output->session = nullptr;
+	if (output->source)
+		ext_image_capture_source_v1_destroy(output->source);
+	output->source = nullptr;
+	wlroots_buffer_free(output);
+	region16_clear(&output->frameDamage);
+	output->constraintsDone = FALSE;
+	output->constraintUsable = FALSE;
+	output->noFormat = FALSE;
+	output->captureDueMs = 0;
+}
 
 static void
 wlroots_session_buffer_size(void* data,
                             WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session,
                             uint32_t width, uint32_t height)
 {
-	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
-	WINPR_ASSERT(wlr);
-	wlr->constraintWidth = width;
-	wlr->constraintHeight = height;
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	output->constraintWidth = width;
+	output->constraintHeight = height;
 }
 
 static void
@@ -584,20 +899,20 @@ wlroots_session_shm_format(void* data,
                            WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session,
                            uint32_t format)
 {
-	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
-	WINPR_ASSERT(wlr);
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
 
 	/* both have the B, G, R, x layout of the surface; XRGB first, its alpha means nothing */
 	if (format == WL_SHM_FORMAT_XRGB8888)
 	{
-		wlr->constraintShmFormat = format;
-		wlr->constraintUsable = TRUE;
+		output->constraintShmFormat = format;
+		output->constraintUsable = TRUE;
 	}
 	else if ((format == WL_SHM_FORMAT_ARGB8888) &&
-	         (!wlr->constraintUsable || (wlr->constraintShmFormat != WL_SHM_FORMAT_XRGB8888)))
+	         (!output->constraintUsable || (output->constraintShmFormat != WL_SHM_FORMAT_XRGB8888)))
 	{
-		wlr->constraintShmFormat = format;
-		wlr->constraintUsable = TRUE;
+		output->constraintShmFormat = format;
+		output->constraintUsable = TRUE;
 	}
 }
 
@@ -617,58 +932,81 @@ wlroots_session_dmabuf_format(WINPR_ATTR_UNUSED void* data,
 {
 }
 
+/* the constraints are complete: a buffer of the output's size (a new size is the output's new
+ * mode: the desktop follows) */
 static void
 wlroots_session_done(void* data,
                      WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session)
 {
-	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
 	WINPR_ASSERT(wlr);
 
-	if (!wlr->constraintUsable)
+	if (!output->constraintUsable)
 	{
-		if (!wlr->noFormat)
-			WLog_ERR(TAG, "the compositor offers no XRGB8888 or ARGB8888 shared memory buffer "
-			              "for the capture");
-		wlr->noFormat = TRUE;
+		if (!output->noFormat)
+			WLog_ERR(TAG,
+			         "the compositor offers no XRGB8888 or ARGB8888 shared memory buffer for the "
+			         "capture of %s",
+			         output->name);
+		output->noFormat = TRUE;
 		return;
 	}
-	wlr->noFormat = FALSE;
+	output->noFormat = FALSE;
 
-	if (!wlr->buffer || (wlr->bufferWidth != wlr->constraintWidth) ||
-	    (wlr->bufferHeight != wlr->constraintHeight) ||
-	    (wlr->bufferShmFormat != wlr->constraintShmFormat))
+	if (!output->buffer || (output->bufferWidth != output->constraintWidth) ||
+	    (output->bufferHeight != output->constraintHeight) ||
+	    (output->bufferShmFormat != output->constraintShmFormat))
 	{
 		/* a frame still out has the old buffer: the compositor fails it anyway */
-		if (wlr->frame)
-			ext_image_copy_capture_frame_v1_destroy(wlr->frame);
-		wlr->frame = nullptr;
-		if (!wlroots_buffer_alloc(wlr, wlr->constraintWidth, wlr->constraintHeight,
-		                          wlr->constraintShmFormat))
+		if (output->frame)
+			ext_image_copy_capture_frame_v1_destroy(output->frame);
+		output->frame = nullptr;
+		if (!wlroots_buffer_alloc(output, output->constraintWidth, output->constraintHeight,
+		                          output->constraintShmFormat))
 		{
-			wlr->noFormat = TRUE;
+			output->noFormat = TRUE;
 			return;
 		}
+		WLog_INFO(TAG, "the output is now %" PRIu32 "x%" PRIu32 " (%s, monitor %" PRIu32 ", %s)",
+		          output->bufferWidth, output->bufferHeight, output->name, output->index,
+		          (output->bufferShmFormat == WL_SHM_FORMAT_ARGB8888) ? "ARGB8888" : "XRGB8888");
+		output->constraintsDone = TRUE;
+		output->constraintUsable = FALSE;
+		wlroots_desktop_changed(wlr);
 	}
-	wlr->constraintsDone = TRUE;
-	/* the constraints come again from scratch, ending with done() */
-	wlr->constraintUsable = FALSE;
-
-	wlroots_desktop_changed(wlr);
-	wlroots_capture_next(wlr);
+	else
+	{
+		output->constraintsDone = TRUE;
+		/* the constraints come again from scratch, ending with done() */
+		output->constraintUsable = FALSE;
+	}
+	wlroots_capture_next(output);
 }
 
-static void wlroots_session_stopped(void* data, struct ext_image_copy_capture_session_v1* session)
+static void
+wlroots_session_stopped(void* data,
+                        WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session)
 {
-	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
 	WINPR_ASSERT(wlr);
 
-	WLog_ERR(TAG, "the compositor stopped the capture (the output went away?)");
-	if (wlr->frame)
-		ext_image_copy_capture_frame_v1_destroy(wlr->frame);
-	wlr->frame = nullptr;
-	ext_image_copy_capture_session_v1_destroy(session);
-	wlr->session = nullptr;
-	wlr->closed = TRUE;
+	wlroots_capture_close(output);
+	if (output->index == 0)
+	{
+		WLog_ERR(TAG, "the compositor stopped the capture of %s (the output went away?)",
+		         output->name);
+		wlr->closed = TRUE;
+		return;
+	}
+	/* an output of another monitor: the desktop goes on without it */
+	WLog_WARN(TAG, "the compositor stopped the capture of %s: monitor %" PRIu32 " goes",
+	          output->name, output->index);
+	output->used = FALSE;
+	wlroots_desktop_changed(wlr);
 }
 
 static const struct ext_image_copy_capture_session_v1_listener wlroots_session_listener = {
@@ -680,8 +1018,34 @@ static const struct ext_image_copy_capture_session_v1_listener wlroots_session_l
 	.stopped = wlroots_session_stopped,
 };
 
+/* an output's capture, the cursor painted in; its constraints and buffer come with done() */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_capture_open(wlrootsOutput* output)
+{
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(output->output);
+
+	wlroots_capture_close(output);
+	output->source = ext_output_image_capture_source_manager_v1_create_source(wlr->sourceManager,
+	                                                                          output->output);
+	if (output->source)
+		output->session = ext_image_copy_capture_manager_v1_create_session(
+		    wlr->copyManager, output->source,
+		    EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
+	if (!output->session || (ext_image_copy_capture_session_v1_add_listener(
+	                             output->session, &wlroots_session_listener, output) != 0))
+	{
+		WLog_ERR(TAG, "cannot ask the compositor to capture %s", output->name);
+		wlroots_capture_close(output);
+		return FALSE;
+	}
+	return TRUE;
+}
+
 /* ------------------------------------------------------------------------ */
-/* the output                                                                */
+/* the wl_outputs                                                            */
 /* ------------------------------------------------------------------------ */
 
 static void wlroots_output_geometry(void* data, WINPR_ATTR_UNUSED struct wl_output* output,
@@ -743,6 +1107,324 @@ static const struct wl_output_listener wlroots_output_listener = {
 	.description = wlroots_output_description,
 };
 
+static void wlroots_wl_output_release(struct wl_output* output)
+{
+	if (!output)
+		return;
+	if (wl_output_get_version(output) >= WL_OUTPUT_RELEASE_SINCE_VERSION)
+		wl_output_release(output);
+	else
+		wl_output_destroy(output);
+}
+
+/* the output a slot shares, by its wl_output */
+WINPR_ATTR_NODISCARD
+static wlrootsOutput* wlroots_output_of(wlrootsShadowSubsystem* wlr, const struct wl_output* wl)
+{
+	WINPR_ASSERT(wlr);
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+	{
+		if (wlr->outputs[i].used && (wlr->outputs[i].output == wl))
+			return &wlr->outputs[i];
+	}
+	return nullptr;
+}
+
+/* ------------------------------------------------------------------------ */
+/* the outputs' sizes and places: wlr-output-management                    */
+/* ------------------------------------------------------------------------ */
+
+WINPR_ATTR_NODISCARD
+static wlrootsHead* wlroots_find_head(wlrootsShadowSubsystem* wlr,
+                                      const struct zwlr_output_head_v1* head)
+{
+	WINPR_ASSERT(wlr);
+	for (UINT32 i = 0; i < wlr->headCount; i++)
+	{
+		if (wlr->heads[i].head == head)
+			return &wlr->heads[i];
+	}
+	return nullptr;
+}
+
+/* the head of an output, by its name; the only one when the compositor names no outputs */
+WINPR_ATTR_NODISCARD
+static wlrootsHead* wlroots_head_of(wlrootsShadowSubsystem* wlr, const wlrootsOutput* output)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(output);
+	for (UINT32 i = 0; i < wlr->headCount; i++)
+	{
+		if ((output->name[0] != '\0') && (strcmp(wlr->heads[i].name, output->name) == 0))
+			return &wlr->heads[i];
+	}
+	if ((output->index == 0) && (wlr->headCount == 1))
+		return &wlr->heads[0];
+	return nullptr;
+}
+
+static void wlroots_mode_size(WINPR_ATTR_UNUSED void* data,
+                              WINPR_ATTR_UNUSED struct zwlr_output_mode_v1* mode,
+                              WINPR_ATTR_UNUSED int32_t width, WINPR_ATTR_UNUSED int32_t height)
+{
+}
+
+static void wlroots_mode_refresh(WINPR_ATTR_UNUSED void* data,
+                                 WINPR_ATTR_UNUSED struct zwlr_output_mode_v1* mode,
+                                 WINPR_ATTR_UNUSED int32_t refresh)
+{
+}
+
+static void wlroots_mode_preferred(WINPR_ATTR_UNUSED void* data,
+                                   WINPR_ATTR_UNUSED struct zwlr_output_mode_v1* mode)
+{
+}
+
+static void wlroots_mode_finished(WINPR_ATTR_UNUSED void* data, struct zwlr_output_mode_v1* mode)
+{
+	zwlr_output_mode_v1_destroy(mode);
+}
+
+/* the modes are not used: a size is always a custom mode */
+static const struct zwlr_output_mode_v1_listener wlroots_mode_listener = {
+	.size = wlroots_mode_size,
+	.refresh = wlroots_mode_refresh,
+	.preferred = wlroots_mode_preferred,
+	.finished = wlroots_mode_finished,
+};
+
+static void wlroots_head_name(void* data, struct zwlr_output_head_v1* head, const char* name)
+{
+	wlrootsHead* h = wlroots_find_head((wlrootsShadowSubsystem*)data, head);
+	if (h)
+		(void)_snprintf(h->name, sizeof(h->name), "%s", name ? name : "");
+}
+
+static void wlroots_head_description(WINPR_ATTR_UNUSED void* data,
+                                     WINPR_ATTR_UNUSED struct zwlr_output_head_v1* head,
+                                     WINPR_ATTR_UNUSED const char* description)
+{
+}
+
+static void wlroots_head_physical_size(WINPR_ATTR_UNUSED void* data,
+                                       WINPR_ATTR_UNUSED struct zwlr_output_head_v1* head,
+                                       WINPR_ATTR_UNUSED int32_t width,
+                                       WINPR_ATTR_UNUSED int32_t height)
+{
+}
+
+static void wlroots_head_mode(void* data, WINPR_ATTR_UNUSED struct zwlr_output_head_v1* head,
+                              struct zwlr_output_mode_v1* mode)
+{
+	(void)zwlr_output_mode_v1_add_listener(mode, &wlroots_mode_listener, data);
+}
+
+static void wlroots_head_enabled(void* data, struct zwlr_output_head_v1* head, int32_t enabled)
+{
+	wlrootsHead* h = wlroots_find_head((wlrootsShadowSubsystem*)data, head);
+	if (h)
+		h->enabled = (enabled != 0);
+}
+
+static void wlroots_head_current_mode(WINPR_ATTR_UNUSED void* data,
+                                      WINPR_ATTR_UNUSED struct zwlr_output_head_v1* head,
+                                      WINPR_ATTR_UNUSED struct zwlr_output_mode_v1* mode)
+{
+}
+
+static void wlroots_head_position(WINPR_ATTR_UNUSED void* data,
+                                  WINPR_ATTR_UNUSED struct zwlr_output_head_v1* head,
+                                  WINPR_ATTR_UNUSED int32_t x, WINPR_ATTR_UNUSED int32_t y)
+{
+}
+
+static void wlroots_head_transform(WINPR_ATTR_UNUSED void* data,
+                                   WINPR_ATTR_UNUSED struct zwlr_output_head_v1* head,
+                                   WINPR_ATTR_UNUSED int32_t transform)
+{
+}
+
+static void wlroots_head_scale(WINPR_ATTR_UNUSED void* data,
+                               WINPR_ATTR_UNUSED struct zwlr_output_head_v1* head,
+                               WINPR_ATTR_UNUSED wl_fixed_t scale)
+{
+}
+
+static void wlroots_head_finished(void* data, struct zwlr_output_head_v1* head)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	WINPR_ASSERT(wlr);
+	wlrootsHead* h = wlroots_find_head(wlr, head);
+	zwlr_output_head_v1_destroy(head);
+	if (h)
+		*h = wlr->heads[--wlr->headCount];
+}
+
+/* the events of version 1, the one bound */
+static const struct zwlr_output_head_v1_listener wlroots_head_listener = {
+	.name = wlroots_head_name,
+	.description = wlroots_head_description,
+	.physical_size = wlroots_head_physical_size,
+	.mode = wlroots_head_mode,
+	.enabled = wlroots_head_enabled,
+	.current_mode = wlroots_head_current_mode,
+	.position = wlroots_head_position,
+	.transform = wlroots_head_transform,
+	.scale = wlroots_head_scale,
+	.finished = wlroots_head_finished,
+};
+
+static void wlroots_manager_head(void* data,
+                                 WINPR_ATTR_UNUSED struct zwlr_output_manager_v1* manager,
+                                 struct zwlr_output_head_v1* head)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	WINPR_ASSERT(wlr);
+
+	if (wlr->headCount >= ARRAYSIZE(wlr->heads))
+	{
+		WLog_WARN(TAG, "too many outputs, one is left out");
+		zwlr_output_head_v1_destroy(head);
+		return;
+	}
+	wlr->heads[wlr->headCount++] = (wlrootsHead){ .head = head, .name = { 0 }, .enabled = FALSE };
+	(void)zwlr_output_head_v1_add_listener(head, &wlroots_head_listener, wlr);
+}
+
+static void wlroots_send_config(wlrootsShadowSubsystem* wlr);
+
+static void wlroots_manager_done(void* data,
+                                 WINPR_ATTR_UNUSED struct zwlr_output_manager_v1* manager,
+                                 uint32_t serial)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	WINPR_ASSERT(wlr);
+	wlr->outputManagerSerial = serial;
+	wlr->outputManagerDone = TRUE;
+	/* a layout that waited for the heads or a new serial */
+	wlroots_send_config(wlr);
+}
+
+static void wlroots_manager_finished(void* data, struct zwlr_output_manager_v1* manager)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	WINPR_ASSERT(wlr);
+	zwlr_output_manager_v1_destroy(manager);
+	wlr->outputManager = nullptr;
+}
+
+static const struct zwlr_output_manager_v1_listener wlroots_manager_listener = {
+	.head = wlroots_manager_head,
+	.done = wlroots_manager_done,
+	.finished = wlroots_manager_finished,
+};
+
+static void wlroots_config_succeeded(void* data, struct zwlr_output_configuration_v1* config)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	WINPR_ASSERT(wlr);
+	zwlr_output_configuration_v1_destroy(config);
+	wlr->config = nullptr;
+	/* the sizes come with each capture's new constraints (wlroots_session_done) */
+	WLog_DBG(TAG, "the compositor took the outputs' sizes and places");
+	wlroots_send_config(wlr);
+}
+
+static void wlroots_config_failed(void* data, struct zwlr_output_configuration_v1* config)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	WINPR_ASSERT(wlr);
+	zwlr_output_configuration_v1_destroy(config);
+	wlr->config = nullptr;
+	char sizes[256] = WINPR_C_ARRAY_INIT;
+	wlroots_layout_text(wlr, sizes, sizeof(sizes));
+	WLog_WARN(TAG, "the compositor did not take the outputs' sizes %s: they stay as they are",
+	          sizes);
+	wlroots_desktop_changed(wlr);
+	wlroots_send_config(wlr);
+}
+
+static void wlroots_config_cancelled(void* data, struct zwlr_output_configuration_v1* config)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	WINPR_ASSERT(wlr);
+	zwlr_output_configuration_v1_destroy(config);
+	wlr->config = nullptr;
+	/* the outputs changed meanwhile: again with the next serial (wlroots_manager_done) */
+	WLog_DBG(TAG, "the outputs changed while their configuration was out: again");
+	wlr->layoutDirty = TRUE;
+}
+
+static const struct zwlr_output_configuration_v1_listener wlroots_config_listener = {
+	.succeeded = wlroots_config_succeeded,
+	.failed = wlroots_config_failed,
+	.cancelled = wlroots_config_cancelled,
+};
+
+/* Subsystem thread: the outputs' sizes (custom modes) and places, once every output has its head.
+ * Every head is in a configuration: the others as they are. */
+static void wlroots_send_config(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+
+	if (!wlr->layoutDirty || wlr->arranging || wlr->config || !wlr->outputManagerDone)
+		return;
+	if (!wlr->outputManager)
+	{
+		if (!wlr->resizeWarned)
+			WLog_WARN(TAG, "the compositor cannot size or place its outputs (no "
+			               "zwlr_output_manager_v1): they keep their size");
+		wlr->resizeWarned = TRUE;
+		wlr->layoutDirty = FALSE;
+		return;
+	}
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+	{
+		if (wlr->outputs[i].used && !wlroots_head_of(wlr, &wlr->outputs[i]))
+			return; /* its head comes with a later done() */
+	}
+
+	struct zwlr_output_configuration_v1* config =
+	    zwlr_output_manager_v1_create_configuration(wlr->outputManager, wlr->outputManagerSerial);
+	if (!config)
+		return;
+	(void)zwlr_output_configuration_v1_add_listener(config, &wlroots_config_listener, wlr);
+	for (UINT32 h = 0; h < wlr->headCount; h++)
+	{
+		const wlrootsHead* head = &wlr->heads[h];
+		const wlrootsOutput* output = nullptr;
+		for (UINT32 i = 0; i < wlr->outputCount; i++)
+		{
+			if (wlr->outputs[i].used && (wlroots_head_of(wlr, &wlr->outputs[i]) == head))
+				output = &wlr->outputs[i];
+		}
+		if (!output && !head->enabled)
+		{
+			zwlr_output_configuration_v1_disable_head(config, head->head);
+			continue;
+		}
+		struct zwlr_output_configuration_head_v1* ch =
+		    zwlr_output_configuration_v1_enable_head(config, head->head);
+		if (!ch || !output)
+		{
+			/* an output this server does not share: as it is */
+			if (ch)
+				zwlr_output_configuration_head_v1_destroy(ch);
+			continue;
+		}
+		if ((output->wantWidth > 0) && ((output->wantWidth != output->bufferWidth) ||
+		                                (output->wantHeight != output->bufferHeight)))
+			zwlr_output_configuration_head_v1_set_custom_mode(ch, (int32_t)output->wantWidth,
+			                                                  (int32_t)output->wantHeight, 0);
+		zwlr_output_configuration_head_v1_set_position(ch, output->x, output->y);
+		/* sent with enable_head and its requests: the proxy only goes */
+		zwlr_output_configuration_head_v1_destroy(ch);
+	}
+	zwlr_output_configuration_v1_apply(config);
+	wlr->config = config;
+	wlr->layoutDirty = FALSE;
+}
+
 /* ------------------------------------------------------------------------ */
 /* the compositor                                                            */
 /* ------------------------------------------------------------------------ */
@@ -766,14 +1448,19 @@ static void wlroots_registry_global(void* data, struct wl_registry* registry, ui
 	}
 	else if (strcmp(interface, wl_output_interface.name) == 0)
 	{
-		/* the first output is the desktop; version 4 has its name, for the log */
-		if (!wlr->output)
+		/* every output, in a free entry: the first is the desktop's, the others may be ones
+		 * the server makes; version 4 has their names */
+		for (size_t i = 0; i < ARRAYSIZE(wlr->wlOutputs); i++)
 		{
-			wlr->output = wl_registry_bind(registry, name, &wl_output_interface,
-			                               MIN(version, WLROOTS_OUTPUT_VERSION));
-			if (wlr->output)
-				(void)wl_output_add_listener(wlr->output, &wlroots_output_listener,
-				                             &wlr->outputInfo);
+			wlrootsWlOutput* entry = &wlr->wlOutputs[i];
+			if (entry->output)
+				continue;
+			*entry = (wlrootsWlOutput){ .output = nullptr, .global = name };
+			entry->output = wl_registry_bind(registry, name, &wl_output_interface,
+			                                 MIN(version, WLROOTS_OUTPUT_VERSION));
+			if (entry->output)
+				(void)wl_output_add_listener(entry->output, &wlroots_output_listener, &entry->info);
+			break;
 		}
 	}
 	else if (strcmp(interface, ext_output_image_capture_source_manager_v1_interface.name) == 0)
@@ -807,12 +1494,52 @@ static void wlroots_registry_global(void* data, struct wl_registry* registry, ui
 			wlr->keyboardManager =
 			    wl_registry_bind(registry, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
 	}
+	else if (strcmp(interface, zwlr_output_manager_v1_interface.name) == 0)
+	{
+		wlr->outputManagerOffered = version;
+		if (!wlr->outputManager)
+		{
+			wlr->outputManager = wl_registry_bind(registry, name, &zwlr_output_manager_v1_interface,
+			                                      WLROOTS_OUTPUT_MANAGER_VERSION);
+			if (wlr->outputManager)
+				(void)zwlr_output_manager_v1_add_listener(wlr->outputManager,
+				                                          &wlroots_manager_listener, wlr);
+		}
+	}
 }
 
-static void wlroots_registry_global_remove(WINPR_ATTR_UNUSED void* data,
+/* an output went: its capture too (the first one's ends the server, wlroots_session_stopped) */
+static void wlroots_registry_global_remove(void* data,
                                            WINPR_ATTR_UNUSED struct wl_registry* registry,
-                                           WINPR_ATTR_UNUSED uint32_t name)
+                                           uint32_t name)
 {
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	WINPR_ASSERT(wlr);
+
+	for (size_t i = 0; i < ARRAYSIZE(wlr->wlOutputs); i++)
+	{
+		wlrootsWlOutput* entry = &wlr->wlOutputs[i];
+		if (!entry->output || (entry->global != name))
+			continue;
+		wlrootsOutput* output = wlroots_output_of(wlr, entry->output);
+		if (output && (output->index == 0))
+		{
+			WLog_ERR(TAG, "the output %s went away", output->name);
+			wlroots_capture_close(output);
+			wlr->closed = TRUE;
+		}
+		else if (output)
+		{
+			WLog_WARN(TAG, "the output %s of monitor %" PRIu32 " went away", output->name,
+			          output->index);
+			wlroots_capture_close(output);
+			output->used = FALSE;
+			output->output = nullptr;
+			wlroots_desktop_changed(wlr);
+		}
+		wlroots_wl_output_release(entry->output);
+		*entry = (wlrootsWlOutput){ .output = nullptr };
+	}
 }
 
 static const struct wl_registry_listener wlroots_registry_listener = {
@@ -844,6 +1571,229 @@ static BOOL wlroots_dispatch(wlrootsShadowSubsystem* wlr)
 }
 
 /* ------------------------------------------------------------------------ */
+/* the client's monitors                                                     */
+/* ------------------------------------------------------------------------ */
+
+static void wlroots_layout_message_free(wMessage* message)
+{
+	if (message)
+		free(message->context);
+}
+
+/* whether monitor a goes after b: the client's primary first, then left to right, top to bottom */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_monitor_after(const rdpMonitor* a, const rdpMonitor* b)
+{
+	if ((a->is_primary != 0) != (b->is_primary != 0))
+		return b->is_primary != 0;
+	return (a->x > b->x) || ((a->x == b->x) && (a->y > b->y));
+}
+
+/* Subsystem thread: an output the server made goes: its capture, then the output itself. Never
+ * one the server did not make. */
+static void wlroots_output_unplug(wlrootsShadowSubsystem* wlr, wlrootsOutput* output)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(output);
+
+	wlroots_capture_close(output);
+	if (output->used && output->made && (output->name[0] != '\0'))
+	{
+		char command[96] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(command, sizeof(command), "output %s unplug", output->name);
+		if (wlroots_ipc_command(wlr, command))
+			WLog_INFO(TAG, "an output the server made is gone: %s", output->name);
+	}
+	wlrootsShadowSubsystem* owner = output->wlr;
+	const UINT32 index = output->index;
+	*output = (wlrootsOutput){ .wlr = owner, .index = index };
+	region16_init(&output->frameDamage);
+}
+
+/* Subsystem thread: a new output from sway (create_output), HEADLESS-<n>: the first wl_output that
+ * was not there before, once it has its name */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_output_make(wlrootsShadowSubsystem* wlr, wlrootsOutput* output)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(output);
+
+	uint32_t before[WLROOTS_SHADOW_MAX_WL_OUTPUTS] = WINPR_C_ARRAY_INIT;
+	size_t known = 0;
+	for (size_t i = 0; i < ARRAYSIZE(wlr->wlOutputs); i++)
+	{
+		if (wlr->wlOutputs[i].output)
+			before[known++] = wlr->wlOutputs[i].global;
+	}
+	if (!wlroots_ipc_command(wlr, "create_output"))
+		return FALSE;
+
+	const UINT64 start = GetTickCount64();
+	while (GetTickCount64() - start < WLROOTS_OUTPUT_TIMEOUT_MS)
+	{
+		if (wl_display_roundtrip(wlr->display) < 0)
+			return FALSE;
+		for (size_t i = 0; i < ARRAYSIZE(wlr->wlOutputs); i++)
+		{
+			const wlrootsWlOutput* entry = &wlr->wlOutputs[i];
+			if (!entry->output || (entry->info.name[0] == '\0') ||
+			    wlroots_output_of(wlr, entry->output))
+				continue;
+			BOOL old = FALSE;
+			for (size_t k = 0; k < known; k++)
+				old |= (before[k] == entry->global);
+			if (old)
+				continue;
+			output->used = TRUE;
+			output->made = TRUE;
+			output->output = entry->output;
+			(void)_snprintf(output->name, sizeof(output->name), "%s", entry->info.name);
+			return TRUE;
+		}
+	}
+	WLog_WARN(TAG, "the output sway made did not appear");
+	return FALSE;
+}
+
+/* the sizes of the outputs, for the log */
+static void wlroots_layout_text(const wlrootsShadowSubsystem* wlr, char* text, size_t size)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(text);
+	if (size > 0)
+		text[0] = '\0';
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+	{
+		char one[32] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(one, sizeof(one), "%s%" PRIu32 "x%" PRIu32, (i > 0) ? " " : "",
+		                wlr->outputs[i].wantWidth, wlr->outputs[i].wantHeight);
+		(void)winpr_str_append(one, text, size, nullptr);
+	}
+}
+
+/* Subsystem thread: an output per monitor of the client, placed as the client places them, the
+ * desktop at 0,0 (as kwin_apply_layout): the compositor's first output for the primary, one
+ * sway makes for each other one; the outputs made for monitors no longer there go */
+static void wlroots_apply_layout(wlrootsShadowSubsystem* wlr, const WLROOTS_LAYOUT* layout)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(layout);
+
+	rdpMonitor monitors[WLROOTS_SHADOW_MAX_OUTPUTS] = WINPR_C_ARRAY_INIT;
+	UINT32 count = MIN(layout->count, WLROOTS_SHADOW_MAX_OUTPUTS);
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const rdpMonitor m = layout->monitors[i];
+		UINT32 j = i;
+		for (; (j > 0) && wlroots_monitor_after(&monitors[j - 1], &m); j--)
+			monitors[j] = monitors[j - 1];
+		monitors[j] = m;
+	}
+	if (count == 0)
+		return;
+
+	/* what the client asks for, for the log */
+	char sizes[256] = WINPR_C_ARRAY_INIT;
+	for (UINT32 i = 0; i < count; i++)
+	{
+		char one[32] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(one, sizeof(one), "%s%" PRIu32 "x%" PRIu32, (i > 0) ? " " : "",
+		                WLROOTS_SIDE((UINT32)MAX(monitors[i].width, 0), 64u),
+		                WLROOTS_SIDE((UINT32)MAX(monitors[i].height, 0), 64u));
+		(void)winpr_str_append(one, sizes, sizeof(sizes), nullptr);
+	}
+	WLog_INFO(TAG, "the client asks for %" PRIu32 " monitor(s): %s", count, sizes);
+
+	if ((count > 1) && (wlr->ipcPath[0] == '\0'))
+	{
+		if (!wlr->ipcWarned)
+			WLog_WARN(TAG,
+			          "%" PRIu32 " monitors need sway's IPC (create_output), and this "
+			          "compositor has none: one monitor",
+			          count);
+		wlr->ipcWarned = TRUE;
+		count = 1;
+	}
+
+	/* the desktop starts at 0,0: the monitors as the client places them, moved there */
+	INT32 minX = INT32_MAX;
+	INT32 minY = INT32_MAX;
+	for (UINT32 i = 0; i < count; i++)
+	{
+		minX = MIN(minX, monitors[i].x);
+		minY = MIN(minY, monitors[i].y);
+	}
+
+	/* no configuration goes out while the outputs change (the roundtrips of
+	 * wlroots_output_make dispatch the heads' done()) */
+	wlr->arranging = TRUE;
+
+	/* fewer monitors: the outputs made for the others go */
+	for (UINT32 i = count; i < wlr->outputCount; i++)
+		wlroots_output_unplug(wlr, &wlr->outputs[i]);
+
+	BOOL resized = FALSE;
+	UINT32 taken = 0;
+	for (; taken < count; taken++)
+	{
+		wlrootsOutput* output = &wlr->outputs[taken];
+		const UINT32 width = WLROOTS_SIDE((UINT32)MAX(monitors[taken].width, 0), 64u);
+		const UINT32 height = WLROOTS_SIDE((UINT32)MAX(monitors[taken].height, 0), 64u);
+		output->x = (count > 1) ? monitors[taken].x - minX : 0;
+		output->y = (count > 1) ? monitors[taken].y - minY : 0;
+		output->primary = (taken == 0);
+		output->wantWidth = width;
+		output->wantHeight = height;
+		resized |= (width != output->bufferWidth) || (height != output->bufferHeight);
+		if (output->used)
+			continue;
+
+		/* another monitor: an output from sway */
+		if (!wlroots_output_make(wlr, output))
+		{
+			WLog_WARN(TAG, "no output for monitor %" PRIu32 ": %" PRIu32 " monitor(s)", taken,
+			          taken);
+			break;
+		}
+		WLog_INFO(TAG,
+		          "an output for monitor %" PRIu32 ": %s, %" PRIu32 "x%" PRIu32 " at %" PRId32
+		          ",%" PRId32,
+		          taken, output->name, width, height, output->x, output->y);
+		if (!wlroots_capture_open(output))
+		{
+			wlroots_output_unplug(wlr, output);
+			break;
+		}
+	}
+	wlr->outputCount = taken;
+	wlr->arranging = FALSE;
+
+	wlr->layoutDirty = TRUE;
+	wlroots_send_config(wlr);
+	/* the outputs moved: the desktop now; a new size comes with the captures' constraints */
+	if (!resized)
+		wlroots_desktop_changed(wlr);
+}
+
+/* Subsystem thread: the last client left: the outputs the server made go, the first output keeps
+ * the size the client gave it */
+static void wlroots_no_clients(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+
+	if (wlr->outputCount <= 1)
+		return;
+	for (UINT32 i = 1; i < wlr->outputCount; i++)
+		wlroots_output_unplug(wlr, &wlr->outputs[i]);
+	wlr->outputCount = 1;
+	wlr->outputs[0].x = 0;
+	wlr->outputs[0].y = 0;
+	wlr->layoutDirty = TRUE;
+	wlroots_send_config(wlr);
+	wlroots_desktop_changed(wlr);
+}
+
+/* ------------------------------------------------------------------------ */
 /* input                                                                     */
 /* ------------------------------------------------------------------------ */
 
@@ -852,70 +1802,6 @@ WINPR_ATTR_NODISCARD
 static uint32_t wlroots_time_ms(void)
 {
 	return (uint32_t)(winpr_GetTickCount64NS() / 1000000ull);
-}
-
-/* The keymap of the virtual keyboard: the system's default layout (XKB_DEFAULT_LAYOUT and the
- * like in the environment, else us), compiled once and sent as a file */
-WINPR_ATTR_NODISCARD
-static BOOL wlroots_send_keymap(wlrootsShadowSubsystem* wlr)
-{
-	WINPR_ASSERT(wlr);
-	WINPR_ASSERT(wlr->keyboard);
-
-	struct xkb_context* ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-	if (!ctx)
-	{
-		WLog_ERR(TAG, "xkb_context_new failed");
-		return FALSE;
-	}
-	const struct xkb_rule_names names = WINPR_C_ARRAY_INIT;
-	wlr->keymap = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
-	xkb_context_unref(ctx);
-	if (!wlr->keymap)
-	{
-		WLog_ERR(TAG, "cannot compile the default XKB keymap");
-		return FALSE;
-	}
-	wlr->xkbState = xkb_state_new(wlr->keymap);
-	if (!wlr->xkbState)
-		return FALSE;
-
-	char* text = xkb_keymap_get_as_string(wlr->keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
-	if (!text)
-		return FALSE;
-	const size_t size = strlen(text) + 1;
-
-	char msg[128] = WINPR_C_ARRAY_INIT;
-	BOOL rc = FALSE;
-	const int fd = memfd_create("freerdp-shadow-wlroots-keymap", MFD_CLOEXEC);
-	if (fd < 0)
-		WLog_ERR(TAG, "memfd_create failed: %s", winpr_strerror(errno, msg, sizeof(msg)));
-	else
-	{
-		size_t written = 0;
-		while (written < size)
-		{
-			const ssize_t n = write(fd, &text[written], size - written);
-			if (n <= 0)
-			{
-				if ((n < 0) && (errno == EINTR))
-					continue;
-				break;
-			}
-			written += (size_t)n;
-		}
-		if (written == size)
-		{
-			zwp_virtual_keyboard_v1_keymap(wlr->keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd,
-			                               (uint32_t)size);
-			rc = TRUE;
-		}
-		else
-			WLog_ERR(TAG, "cannot write the keymap: %s", winpr_strerror(errno, msg, sizeof(msg)));
-		(void)close(fd);
-	}
-	free(text);
-	return rc;
 }
 
 /* under inputLock: the modifiers as the keymap has them now. The compositor does not derive them
@@ -976,6 +1862,135 @@ static void wlroots_input_flush(wlrootsShadowSubsystem* wlr)
 	WINPR_ASSERT(wlr);
 	if (wlr->display)
 		(void)wl_display_flush(wlr->display);
+}
+
+/* under inputLock: a keymap compiled from the xkb layout and variant ("" for none) and sent as a
+ * file; the keys held go up first */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_send_keymap(wlrootsShadowSubsystem* wlr, const char* layout,
+                                const char* variant)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(wlr->keyboard);
+	WINPR_ASSERT(layout);
+	WINPR_ASSERT(variant);
+
+	struct xkb_context* ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	if (!ctx)
+	{
+		WLog_ERR(TAG, "xkb_context_new failed");
+		return FALSE;
+	}
+	const struct xkb_rule_names names = { .rules = nullptr,
+		                                  .model = nullptr,
+		                                  .layout = layout,
+		                                  .variant = (variant[0] != '\0') ? variant : nullptr,
+		                                  .options = nullptr };
+	struct xkb_keymap* keymap = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	xkb_context_unref(ctx);
+	if (!keymap)
+	{
+		WLog_ERR(TAG, "cannot compile the XKB keymap %s%s%s%s", layout,
+		         (variant[0] != '\0') ? "(" : "", variant, (variant[0] != '\0') ? ")" : "");
+		return FALSE;
+	}
+	struct xkb_state* state = xkb_state_new(keymap);
+	char* text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+	if (!state || !text)
+	{
+		free(text);
+		xkb_state_unref(state);
+		xkb_keymap_unref(keymap);
+		return FALSE;
+	}
+	const size_t size = strlen(text) + 1;
+
+	char msg[128] = WINPR_C_ARRAY_INIT;
+	BOOL rc = FALSE;
+	const int fd = memfd_create("freerdp-shadow-wlroots-keymap", MFD_CLOEXEC);
+	if (fd < 0)
+		WLog_ERR(TAG, "memfd_create failed: %s", winpr_strerror(errno, msg, sizeof(msg)));
+	else
+	{
+		size_t written = 0;
+		while (written < size)
+		{
+			const ssize_t n = write(fd, &text[written], size - written);
+			if (n <= 0)
+			{
+				if ((n < 0) && (errno == EINTR))
+					continue;
+				break;
+			}
+			written += (size_t)n;
+		}
+		if (written == size)
+			rc = TRUE;
+		else
+			WLog_ERR(TAG, "cannot write the keymap: %s", winpr_strerror(errno, msg, sizeof(msg)));
+	}
+	free(text);
+	if (!rc)
+	{
+		if (fd >= 0)
+			(void)close(fd);
+		xkb_state_unref(state);
+		xkb_keymap_unref(keymap);
+		return FALSE;
+	}
+
+	/* the keys of the old keymap go up in it */
+	if (wlr->xkbState)
+		wlroots_keys_release(wlr);
+	zwp_virtual_keyboard_v1_keymap(wlr->keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd,
+	                               (uint32_t)size);
+	(void)close(fd);
+	if (wlr->xkbState)
+		xkb_state_unref(wlr->xkbState);
+	if (wlr->keymap)
+		xkb_keymap_unref(wlr->keymap);
+	wlr->keymap = keymap;
+	wlr->xkbState = state;
+	(void)_snprintf(wlr->keymapLayout, sizeof(wlr->keymapLayout), "%s", layout);
+	(void)_snprintf(wlr->keymapVariant, sizeof(wlr->keymapVariant), "%s", variant);
+	/* a fresh state: no modifier */
+	wlroots_send_modifiers(wlr);
+	return TRUE;
+}
+
+/* under inputLock: the keymap of an RDP keyboard layout (0x40C French), us when none is known */
+static void wlroots_keymap_for(wlrootsShadowSubsystem* wlr, UINT32 layoutId)
+{
+	WINPR_ASSERT(wlr);
+
+	if (!wlr->keyboard)
+		return;
+	char layout[32] = WINPR_C_ARRAY_INIT;
+	char variant[64] = WINPR_C_ARRAY_INIT;
+	const BOOL known =
+	    wlroots_keymap_names(layoutId, layout, sizeof(layout), variant, sizeof(variant));
+	if (!known)
+	{
+		(void)_snprintf(layout, sizeof(layout), "us");
+		variant[0] = '\0';
+	}
+	if (wlr->keymap && (strcmp(layout, wlr->keymapLayout) == 0) &&
+	    (strcmp(variant, wlr->keymapVariant) == 0))
+		return;
+
+	BOOL sent = wlroots_send_keymap(wlr, layout, variant);
+	if (!sent && (strcmp(layout, "us") != 0))
+	{
+		(void)_snprintf(layout, sizeof(layout), "us");
+		variant[0] = '\0';
+		sent = wlroots_send_keymap(wlr, layout, variant);
+	}
+	if (!sent)
+		return;
+	WLog_INFO(TAG, "keymap: %s%s%s%s for the client's layout 0x%08" PRIX32 "%s", layout,
+	          (variant[0] != '\0') ? "(" : "", variant, (variant[0] != '\0') ? ")" : "", layoutId,
+	          known ? "" : " (no xkb layout known for it)");
+	wlroots_input_flush(wlr);
 }
 
 /* The client's focus came back: the keys it held are up, and its lock keys are the session's */
@@ -1069,31 +2084,47 @@ static BOOL wlroots_shadow_input_unicode_keyboard_event(rdpShadowSubsystem* subs
 	return TRUE;
 }
 
-/* under inputLock: the position over the output, which the pointer is bound to */
+/* under inputLock: the virtual pointer for the layout now: over the first output while it is the
+ * only one, else over the whole layout */
+WINPR_ATTR_NODISCARD
+static struct zwlr_virtual_pointer_v1* wlroots_pointer(const wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+	if ((wlr->liveOutputs > 1) && wlr->pointerAll)
+		return wlr->pointerAll;
+	return wlr->pointer;
+}
+
+/* under inputLock: a position in the desktop, which is the compositor's layout: the first output's
+ * own while it is alone */
 static void wlroots_pointer_move(wlrootsShadowSubsystem* wlr, UINT16 x, UINT16 y)
 {
 	WINPR_ASSERT(wlr);
-	WINPR_ASSERT(wlr->pointer);
 
-	if ((wlr->width == 0) || (wlr->height == 0))
+	struct zwlr_virtual_pointer_v1* pointer = wlroots_pointer(wlr);
+	const BOOL all = (pointer == wlr->pointerAll) || (wlr->pointerManagerVersion < 2);
+	const UINT32 width = all ? wlr->width : wlr->primaryWidth;
+	const UINT32 height = all ? wlr->height : wlr->primaryHeight;
+	if (!pointer || (width == 0) || (height == 0))
 		return;
-	const UINT32 px = MIN((UINT32)x, wlr->width - 1);
-	const UINT32 py = MIN((UINT32)y, wlr->height - 1);
-	zwlr_virtual_pointer_v1_motion_absolute(wlr->pointer, wlroots_time_ms(), px, py, wlr->width,
-	                                        wlr->height);
-	zwlr_virtual_pointer_v1_frame(wlr->pointer);
+	const UINT32 px = MIN((UINT32)x, width - 1);
+	const UINT32 py = MIN((UINT32)y, height - 1);
+	zwlr_virtual_pointer_v1_motion_absolute(pointer, wlroots_time_ms(), px, py, width, height);
+	zwlr_virtual_pointer_v1_frame(pointer);
 }
 
 /* under inputLock */
 static void wlroots_pointer_button(wlrootsShadowSubsystem* wlr, uint32_t button, BOOL down)
 {
 	WINPR_ASSERT(wlr);
-	WINPR_ASSERT(wlr->pointer);
 
-	zwlr_virtual_pointer_v1_button(wlr->pointer, wlroots_time_ms(), button,
+	struct zwlr_virtual_pointer_v1* pointer = wlroots_pointer(wlr);
+	if (!pointer)
+		return;
+	zwlr_virtual_pointer_v1_button(pointer, wlroots_time_ms(), button,
 	                               down ? WL_POINTER_BUTTON_STATE_PRESSED
 	                                    : WL_POINTER_BUTTON_STATE_RELEASED);
-	zwlr_virtual_pointer_v1_frame(wlr->pointer);
+	zwlr_virtual_pointer_v1_frame(pointer);
 }
 
 /* under inputLock. RDP: 120 a notch, positive turns away from the user (up) or to the right;
@@ -1102,8 +2133,10 @@ static void wlroots_pointer_button(wlrootsShadowSubsystem* wlr, uint32_t button,
 static void wlroots_pointer_wheel(wlrootsShadowSubsystem* wlr, UINT16 flags, BOOL horizontal)
 {
 	WINPR_ASSERT(wlr);
-	WINPR_ASSERT(wlr->pointer);
 
+	struct zwlr_virtual_pointer_v1* pointer = wlroots_pointer(wlr);
+	if (!pointer)
+		return;
 	INT32 value = flags & 0xFF;
 	if (flags & PTR_FLAGS_WHEEL_NEGATIVE)
 		value -= 0x100;
@@ -1117,14 +2150,14 @@ static void wlroots_pointer_wheel(wlrootsShadowSubsystem* wlr, UINT16 flags, BOO
 	const wl_fixed_t amount =
 	    wl_fixed_from_double((double)value * WLROOTS_WHEEL_STEP / WLROOTS_WHEEL_NOTCH);
 	const uint32_t time = wlroots_time_ms();
-	zwlr_virtual_pointer_v1_axis_source(wlr->pointer, WL_POINTER_AXIS_SOURCE_WHEEL);
+	zwlr_virtual_pointer_v1_axis_source(pointer, WL_POINTER_AXIS_SOURCE_WHEEL);
 	/* whole notches as such, a high resolution wheel's parts of one without */
 	if ((value % WLROOTS_WHEEL_NOTCH) == 0)
-		zwlr_virtual_pointer_v1_axis_discrete(wlr->pointer, time, axis, amount,
+		zwlr_virtual_pointer_v1_axis_discrete(pointer, time, axis, amount,
 		                                      value / WLROOTS_WHEEL_NOTCH);
 	else
-		zwlr_virtual_pointer_v1_axis(wlr->pointer, time, axis, amount);
-	zwlr_virtual_pointer_v1_frame(wlr->pointer);
+		zwlr_virtual_pointer_v1_axis(pointer, time, axis, amount);
+	zwlr_virtual_pointer_v1_frame(pointer);
 }
 
 WINPR_ATTR_NODISCARD
@@ -1311,6 +2344,24 @@ static int wlroots_shadow_pam_authenticate(WINPR_ATTR_UNUSED rdpShadowSubsystem*
 /* the subsystem                                                             */
 /* ------------------------------------------------------------------------ */
 
+/* subsystem thread: the desktop changed (an output's size or place, an output more or less): the
+ * clients get its new size and monitors, and every output's picture again. Before the server
+ * starts there is no screen yet: the monitors only. */
+static void wlroots_desktop_changed(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+
+	const UINT32 monitors = wlr->common.numMonitors;
+	const BOOL changed = wlroots_update_desktop(wlr);
+	wlroots_set_monitor_size(wlr);
+	if (!changed && (monitors == wlr->common.numMonitors) && (wlr->outputCount <= 1))
+		return;
+	if (wlr->common.server && wlr->common.server->screen &&
+	    !shadow_screen_resize(wlr->common.server->screen))
+		WLog_ERR(TAG, "cannot resize the screen to %" PRIu32 "x%" PRIu32, wlr->width, wlr->height);
+	wlroots_stage_all(wlr);
+}
+
 /* the surface goes out whole, and the clients hide their pointer again: a client that activates
  * asks for this (shadow_client_activate), after its connect */
 static void wlroots_shadow_refresh(wlrootsShadowSubsystem* wlr)
@@ -1367,17 +2418,21 @@ static DWORD WINAPI wlroots_shadow_subsystem_thread(LPVOID arg)
 	events[count++] = MessageQueue_Event(MsgPipe->In);
 	events[count++] = wlEvent;
 
-	/* the first frame: the compositor sends it at once, the whole output */
-	wlroots_capture_start(wlr);
+	/* the first frames: the compositor sends them at once, the whole outputs */
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+		wlroots_capture_start(&wlr->outputs[i]);
 	(void)wl_display_flush(wlr->display);
 
 	while (1)
 	{
+		/* the frame rate's waits */
 		DWORD timeout = 1000;
-		if (wlr->captureDueMs > 0)
+		const UINT64 now = GetTickCount64();
+		for (UINT32 i = 0; i < wlr->outputCount; i++)
 		{
-			const UINT64 now = GetTickCount64();
-			timeout = (wlr->captureDueMs > now) ? (DWORD)(wlr->captureDueMs - now) : 0;
+			const UINT64 due = wlr->outputs[i].captureDueMs;
+			if (due > 0)
+				timeout = MIN(timeout, (due > now) ? (DWORD)(due - now) : 0);
 		}
 		const DWORD status = WaitForMultipleObjects(count, events, FALSE, timeout);
 		if ((status == WAIT_FAILED) || (WaitForSingleObject(wlr->stopEvent, 0) == WAIT_OBJECT_0))
@@ -1392,17 +2447,21 @@ static DWORD WINAPI wlroots_shadow_subsystem_thread(LPVOID arg)
 		}
 		if (wlr->closed && !wlr->closedLogged)
 		{
-			/* the compositor ended the capture (it is ending, or the output went away): the
-			 * server ends, as KWin's does when its cast closes */
+			/* the compositor ended the first output's capture (it is ending, or the output
+			 * went away): the server ends, as KWin's does when its cast closes */
 			WLog_WARN(TAG, "the compositor ended the capture: the server ends");
 			wlr->closedLogged = TRUE;
 			if (wlr->common.server)
 				(void)SetEvent(wlr->common.server->StopEvent);
 		}
 
-		/* the frame rate's wait is over */
-		if ((wlr->captureDueMs > 0) && (GetTickCount64() >= wlr->captureDueMs))
-			wlroots_capture_start(wlr);
+		const UINT64 then = GetTickCount64();
+		for (UINT32 i = 0; i < wlr->outputCount; i++)
+		{
+			wlrootsOutput* output = &wlr->outputs[i];
+			if ((output->captureDueMs > 0) && (then >= output->captureDueMs))
+				wlroots_capture_start(output);
+		}
 
 		wMessage message = WINPR_C_ARRAY_INIT;
 		while (MessageQueue_Peek(MsgPipe->In, &message, TRUE))
@@ -1411,6 +2470,30 @@ static DWORD WINAPI wlroots_shadow_subsystem_thread(LPVOID arg)
 				goto out;
 			if (message.id == SHADOW_MSG_IN_REFRESH_REQUEST_ID)
 				wlroots_shadow_refresh(wlr);
+			else if (message.id == WLROOTS_MSG_SIZE)
+			{
+				/* one monitor: the outputs made go */
+				const WLROOTS_LAYOUT one = { .count = 1,
+					                         .monitors = {
+					                             { .x = 0,
+					                               .y = 0,
+					                               .width = (INT32)(size_t)message.wParam,
+					                               .height = (INT32)(size_t)message.lParam,
+					                               .is_primary = 1 } } };
+				wlroots_apply_layout(wlr, &one);
+				(void)InterlockedIncrement(&wlr->layoutsTaken);
+			}
+			else if (message.id == WLROOTS_MSG_LAYOUT)
+			{
+				wlroots_apply_layout(wlr, (const WLROOTS_LAYOUT*)message.context);
+				(void)InterlockedIncrement(&wlr->layoutsTaken);
+			}
+			else if (message.id == WLROOTS_MSG_NO_CLIENTS)
+			{
+				/* a client may have come meanwhile */
+				if (InterlockedCompareExchange(&wlr->clients, 0, 0) == 0)
+					wlroots_no_clients(wlr);
+			}
 			else
 				WLog_ERR(TAG, "Unknown message id: %" PRIu32 "", message.id);
 			if (message.Free)
@@ -1455,33 +2538,53 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		WLog_ERR(TAG, "cannot read the compositor's globals");
 		return -1;
 	}
-	/* the events of the output just bound: its name and mode */
+	/* the events of the globals just bound: the outputs' names and modes, the heads */
 	if (wl_display_roundtrip(wlr->display) < 0)
 	{
-		WLog_ERR(TAG, "cannot read the compositor's output");
+		WLog_ERR(TAG, "cannot read the compositor's outputs");
 		return -1;
 	}
 	WLog_INFO(TAG,
 	          "the compositor offers ext_image_copy_capture_manager_v1 v%" PRIu32
 	          ", zwlr_virtual_pointer_manager_v1 v%" PRIu32
-	          ", zwp_virtual_keyboard_manager_v1 v%" PRIu32 " (0: none)",
-	          wlr->copyManagerOffered, wlr->pointerManagerOffered, wlr->keyboardManagerOffered);
-	if (!wlr->shm || !wlr->output || !wlr->sourceManager || !wlr->copyManager)
+	          ", zwp_virtual_keyboard_manager_v1 v%" PRIu32 ", zwlr_output_manager_v1 v%" PRIu32
+	          " (0: none)",
+	          wlr->copyManagerOffered, wlr->pointerManagerOffered, wlr->keyboardManagerOffered,
+	          wlr->outputManagerOffered);
+
+	/* the desktop's output: the first one the compositor announced */
+	const wlrootsWlOutput* first = nullptr;
+	for (size_t i = 0; !first && (i < ARRAYSIZE(wlr->wlOutputs)); i++)
+	{
+		if (wlr->wlOutputs[i].output)
+			first = &wlr->wlOutputs[i];
+	}
+	if (!wlr->shm || !first || !wlr->sourceManager || !wlr->copyManager)
 	{
 		/* another compositor (KWin, Mutter), or a wlroots before 0.19 (sway 1.11) */
 		WLog_INFO(TAG, "not a wlroots session that lets this server capture its output: no%s%s%s%s",
-		          wlr->shm ? "" : " wl_shm", wlr->output ? "" : " wl_output",
+		          wlr->shm ? "" : " wl_shm", first ? "" : " wl_output",
 		          wlr->sourceManager ? "" : " ext_output_image_capture_source_manager_v1",
 		          wlr->copyManager ? "" : " ext_image_copy_capture_manager_v1");
 		return -1;
 	}
+	wlrootsOutput* output = &wlr->outputs[0];
+	output->used = TRUE;
+	output->primary = TRUE;
+	output->output = first->output;
+	(void)_snprintf(output->name, sizeof(output->name), "%s", first->info.name);
+	wlr->outputCount = 1;
 
 	/* input is optional: without it the desktop is only shown */
 	if (wlr->pointerManager)
 	{
 		if (wlr->pointerManagerVersion >= 2)
+		{
 			wlr->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
-			    wlr->pointerManager, wlr->seat, wlr->output);
+			    wlr->pointerManager, wlr->seat, output->output);
+			wlr->pointerAll = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(
+			    wlr->pointerManager, wlr->seat);
+		}
 		else
 			wlr->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(
 			    wlr->pointerManager, wlr->seat);
@@ -1492,8 +2595,9 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	{
 		wlr->keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(
 		    wlr->keyboardManager, wlr->seat);
-		/* a key before the keymap is a protocol error: no keymap, no keyboard */
-		if (wlr->keyboard && !wlroots_send_keymap(wlr))
+		/* a key before the keymap is a protocol error: no keymap, no keyboard; us until a
+		 * client says its layout */
+		if (wlr->keyboard && !wlroots_send_keymap(wlr, "us", ""))
 		{
 			zwp_virtual_keyboard_v1_destroy(wlr->keyboard);
 			wlr->keyboard = nullptr;
@@ -1502,21 +2606,11 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	if (!wlr->keyboard)
 		WLog_WARN(TAG, "no zwp_virtual_keyboard_manager_v1 and wl_seat, or no keymap: no keys");
 
-	/* the output's frames, the cursor painted in */
-	wlr->source =
-	    ext_output_image_capture_source_manager_v1_create_source(wlr->sourceManager, wlr->output);
-	if (wlr->source)
-		wlr->session = ext_image_copy_capture_manager_v1_create_session(
-		    wlr->copyManager, wlr->source, EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
-	if (!wlr->session || (ext_image_copy_capture_session_v1_add_listener(
-	                          wlr->session, &wlroots_session_listener, wlr) != 0))
-	{
-		WLog_ERR(TAG, "cannot ask the compositor to capture its output");
+	/* the first output's frames; the buffer's constraints give the surface's size */
+	if (!wlroots_capture_open(output))
 		return -1;
-	}
-	/* the buffer's constraints: the size of the surface the server starts with */
 	const UINT64 start = GetTickCount64();
-	while (!wlr->constraintsDone && !wlr->noFormat && wlr->session)
+	while (!output->constraintsDone && !output->noFormat && output->session)
 	{
 		if ((GetTickCount64() - start > WLROOTS_CONSTRAINTS_TIMEOUT_MS) ||
 		    (wl_display_roundtrip(wlr->display) < 0))
@@ -1525,9 +2619,15 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 			return -1;
 		}
 	}
-	if (!wlr->constraintsDone || !wlr->session)
+	if (!output->constraintsDone || !output->session)
 		return -1;
-	wlroots_set_monitor_size(wlr);
+
+	/* several monitors: outputs from sway */
+	const BOOL ipc = wlroots_ipc_find(wlr);
+
+	/* the outputs made for a client's monitors are all shared, each one listed */
+	subsystem->allMonitors = SHADOW_ALL_MONITORS_DEFAULT;
+	wlroots_desktop_changed(wlr);
 
 	wlr->audio = shadow_pipewire_audio_new(subsystem);
 
@@ -1537,11 +2637,12 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 
 	WLog_INFO(TAG,
 	          "sharing the output %s: %" PRIu32 "x%" PRIu32 " (mode %" PRId32 "x%" PRId32
-	          "), pointer %s, keys %s, the size fixed",
-	          wlr->outputInfo.name[0] ? wlr->outputInfo.name : "?", wlr->width, wlr->height,
-	          wlr->outputInfo.width, wlr->outputInfo.height,
-	          wlr->pointer ? "through zwlr_virtual_pointer_v1" : "off",
-	          wlr->keyboard ? "through zwp_virtual_keyboard_v1" : "off");
+	          "), pointer %s, keys %s, its size %s, several monitors %s%s",
+	          output->name[0] ? output->name : "?", wlr->width, wlr->height, first->info.width,
+	          first->info.height, wlr->pointer ? "through zwlr_virtual_pointer_v1" : "off",
+	          wlr->keyboard ? "through zwp_virtual_keyboard_v1" : "off",
+	          wlr->outputManager ? "follows the client" : "fixed",
+	          ipc ? "through sway's IPC at " : "off (no sway IPC)", ipc ? wlr->ipcPath : "");
 	return 1;
 }
 
@@ -1555,22 +2656,36 @@ static int wlroots_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	shadow_pipewire_audio_free(wlr->audio);
 	wlr->audio = nullptr;
 
+	/* the outputs the server made go with it */
+	for (UINT32 i = 1; i < wlr->outputCount; i++)
+		wlroots_output_unplug(wlr, &wlr->outputs[i]);
+
 	/* the clients' threads send input on the connection: not while it goes */
 	EnterCriticalSection(&wlr->inputLock);
 	wlr->capturing = FALSE;
-	if (wlr->frame)
-		ext_image_copy_capture_frame_v1_destroy(wlr->frame);
-	wlr->frame = nullptr;
-	if (wlr->session)
-		ext_image_copy_capture_session_v1_destroy(wlr->session);
-	wlr->session = nullptr;
-	if (wlr->source)
-		ext_image_capture_source_v1_destroy(wlr->source);
-	wlr->source = nullptr;
-	wlroots_buffer_free(wlr);
+	for (UINT32 i = 0; i < WLROOTS_SHADOW_MAX_OUTPUTS; i++)
+	{
+		wlroots_capture_close(&wlr->outputs[i]);
+		wlr->outputs[i].used = FALSE;
+		wlr->outputs[i].output = nullptr;
+	}
+	wlr->outputCount = 0;
+	if (wlr->config)
+		zwlr_output_configuration_v1_destroy(wlr->config);
+	wlr->config = nullptr;
+	for (UINT32 i = 0; i < wlr->headCount; i++)
+		zwlr_output_head_v1_destroy(wlr->heads[i].head);
+	wlr->headCount = 0;
+	if (wlr->outputManager)
+		zwlr_output_manager_v1_destroy(wlr->outputManager);
+	wlr->outputManager = nullptr;
+	wlr->outputManagerDone = FALSE;
 	if (wlr->pointer)
 		zwlr_virtual_pointer_v1_destroy(wlr->pointer);
 	wlr->pointer = nullptr;
+	if (wlr->pointerAll)
+		zwlr_virtual_pointer_v1_destroy(wlr->pointerAll);
+	wlr->pointerAll = nullptr;
 	if (wlr->keyboard)
 		zwp_virtual_keyboard_v1_destroy(wlr->keyboard);
 	wlr->keyboard = nullptr;
@@ -1580,6 +2695,8 @@ static int wlroots_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	if (wlr->keymap)
 		xkb_keymap_unref(wlr->keymap);
 	wlr->keymap = nullptr;
+	wlr->keymapLayout[0] = '\0';
+	wlr->keymapVariant[0] = '\0';
 	memset(wlr->keysDown, 0, sizeof(wlr->keysDown));
 	if (wlr->keyboardManager)
 		zwp_virtual_keyboard_manager_v1_destroy(wlr->keyboardManager);
@@ -1593,9 +2710,11 @@ static int wlroots_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	if (wlr->sourceManager)
 		ext_output_image_capture_source_manager_v1_destroy(wlr->sourceManager);
 	wlr->sourceManager = nullptr;
-	if (wlr->output)
-		wl_output_destroy(wlr->output);
-	wlr->output = nullptr;
+	for (size_t i = 0; i < ARRAYSIZE(wlr->wlOutputs); i++)
+	{
+		wlroots_wl_output_release(wlr->wlOutputs[i].output);
+		wlr->wlOutputs[i] = (wlrootsWlOutput){ .output = nullptr };
+	}
 	if (wlr->seat)
 		wl_seat_destroy(wlr->seat);
 	wlr->seat = nullptr;
@@ -1613,8 +2732,6 @@ static int wlroots_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	wlr->display = nullptr;
 	LeaveCriticalSection(&wlr->inputLock);
 
-	wlr->constraintsDone = FALSE;
-	wlr->noFormat = FALSE;
 	wlr->closed = FALSE;
 	wlr->closedLogged = FALSE;
 	return 1;
@@ -1624,7 +2741,7 @@ WINPR_ATTR_NODISCARD
 static int wlroots_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 {
 	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)subsystem;
-	if (!wlr || !wlr->display || !wlr->session)
+	if (!wlr || !wlr->display || !wlr->outputs[0].session)
 		return -1;
 
 	(void)ResetEvent(wlr->stopEvent);
@@ -1658,24 +2775,179 @@ static int wlroots_shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
 	return 1;
 }
 
+/* one monitor of width x height, on the subsystem thread */
 WINPR_ATTR_NODISCARD
-static BOOL wlroots_shadow_client_connect(rdpShadowSubsystem* subsystem,
-                                          WINPR_ATTR_UNUSED rdpShadowClient* client)
+static BOOL wlroots_size_request(wlrootsShadowSubsystem* wlr, UINT32 width, UINT32 height)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(wlr->common.MsgPipe);
+	return MessageQueue_Post(wlr->common.MsgPipe->In, nullptr, WLROOTS_MSG_SIZE,
+	                         (void*)(size_t)WLROOTS_SIDE(width, 320u),
+	                         (void*)(size_t)WLROOTS_SIDE(height, 200u));
+}
+
+/* the client's monitors, on the subsystem thread, which frees the layout */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_layout_request(wlrootsShadowSubsystem* wlr, WLROOTS_LAYOUT* layout)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(wlr->common.MsgPipe);
+	WINPR_ASSERT(layout);
+	wMessage message = WINPR_C_ARRAY_INIT;
+	message.id = WLROOTS_MSG_LAYOUT;
+	message.context = layout;
+	message.Free = wlroots_layout_message_free;
+	return MessageQueue_Dispatch(wlr->common.MsgPipe->In, &message);
+}
+
+/* The outputs take the size and the monitors of the client that connects, before the client is
+ * activated, so the client does not get a picture of the old size first. On a timeout the client
+ * is resized once the compositor answers, or keeps what it has (as kwin_follow_client). */
+static void wlroots_follow_client(wlrootsShadowSubsystem* wlr, rdpShadowClient* client)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(client);
+
+	const rdpSettings* settings = client->context.settings;
+	const UINT32 count = MIN(freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount),
+	                         WLROOTS_SHADOW_MAX_OUTPUTS);
+	const LONG taken = InterlockedCompareExchange(&wlr->layoutsTaken, 0, 0);
+	UINT32 width = WLROOTS_SIDE(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth), 320u);
+	UINT32 height =
+	    WLROOTS_SIDE(freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight), 200u);
+	UINT32 monitors = 1;
+	if ((count > 1) && (wlr->ipcPath[0] != '\0'))
+	{
+		WLROOTS_LAYOUT* layout = calloc(1, sizeof(WLROOTS_LAYOUT));
+		if (!layout)
+			return;
+		INT32 minX = INT32_MAX;
+		INT32 minY = INT32_MAX;
+		INT32 maxX = INT32_MIN;
+		INT32 maxY = INT32_MIN;
+		for (UINT32 i = 0; i < count; i++)
+		{
+			const rdpMonitor* m =
+			    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, i);
+			if (!m)
+				continue;
+			layout->monitors[layout->count++] = *m;
+			minX = MIN(minX, m->x);
+			minY = MIN(minY, m->y);
+			maxX = MAX(maxX, m->x + m->width);
+			maxY = MAX(maxY, m->y + m->height);
+		}
+		if (layout->count < 2)
+			free(layout);
+		else
+		{
+			width = (UINT32)(maxX - minX);
+			height = (UINT32)(maxY - minY);
+			monitors = layout->count;
+			if (!wlroots_layout_request(wlr, layout))
+			{
+				free(layout);
+				return;
+			}
+		}
+	}
+	if (monitors == 1)
+	{
+		if ((wlr->outputCount <= 1) && (width == wlr->width) && (height == wlr->height))
+			return;
+		if (!wlroots_size_request(wlr, width, height))
+			return;
+	}
+
+	/* the first Reset Graphics lists the server's monitors: wait for the layout, the desktop's
+	 * size and each monitor with a picture */
+	const UINT64 end =
+	    GetTickCount64() + ((monitors > 1) ? 3 * WLROOTS_SIZE_WAIT_MS : WLROOTS_SIZE_WAIT_MS);
+	while ((GetTickCount64() < end) &&
+	       ((InterlockedCompareExchange(&wlr->layoutsTaken, 0, 0) == taken) ||
+	        (wlr->common.numMonitors != monitors) || (wlr->width != width) ||
+	        (wlr->height != height)))
+		Sleep(10);
+	WLog_INFO(TAG,
+	          "the outputs for a %" PRIu32 "x%" PRIu32 " client are %" PRIu32 "x%" PRIu32
+	          ", %" PRIu32 " monitor(s)",
+	          width, height, wlr->width, wlr->height, wlr->common.numMonitors);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
 {
 	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)subsystem;
 	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(client);
 
 	/* the hidden pointer goes once the client is active: with the refresh it asks for then */
 	const LONG clients = InterlockedIncrement(&wlr->clients);
 	shadow_pipewire_audio_clients(wlr->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
+	/* the newest client decides the size, the monitors and the keymap */
+	void* older = nullptr;
+	do
+	{
+		older = wlr->sizeClient;
+	} while (InterlockedCompareExchangePointer(&wlr->sizeClient, client, older) != older);
+
+	EnterCriticalSection(&wlr->inputLock);
+	wlroots_keymap_for(
+	    wlr, freerdp_settings_get_uint32(client->context.settings, FreeRDP_KeyboardLayout));
+	LeaveCriticalSection(&wlr->inputLock);
+
+	wlroots_follow_client(wlr, client);
 	return TRUE;
 }
 
-static void wlroots_shadow_client_disconnect(rdpShadowSubsystem* subsystem,
-                                             WINPR_ATTR_UNUSED rdpShadowClient* client)
+/* The newest connection decides: an older one may be a laptop that was closed, and nothing tells
+ * the server for a while yet (as kwin_shadow_client_resize) */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
+                                         UINT32 width, UINT32 height)
 {
 	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)subsystem;
 	WINPR_ASSERT(wlr);
+
+	const void* newest = InterlockedCompareExchangePointer(&wlr->sizeClient, nullptr, nullptr);
+	if (newest && (newest != client))
+		return TRUE;
+	WLog_INFO(TAG, "the client asks for %" PRIu32 "x%" PRIu32, width, height);
+	return wlroots_size_request(wlr, width, height);
+}
+
+/* the client's monitors (Display Control): an output each (wlroots_apply_layout) */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
+                                         const rdpMonitor* monitors, UINT32 count)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)subsystem;
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(monitors || (count == 0));
+
+	const void* newest = InterlockedCompareExchangePointer(&wlr->sizeClient, nullptr, nullptr);
+	if ((newest && (newest != client)) || (count == 0))
+		return TRUE;
+
+	WLROOTS_LAYOUT* layout = calloc(1, sizeof(WLROOTS_LAYOUT));
+	if (!layout)
+		return FALSE;
+	layout->count = MIN(count, WLROOTS_SHADOW_MAX_OUTPUTS);
+	memcpy(layout->monitors, monitors, layout->count * sizeof(rdpMonitor));
+	if (wlroots_layout_request(wlr, layout))
+		return TRUE;
+	free(layout);
+	return FALSE;
+}
+
+static void wlroots_shadow_client_disconnect(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)subsystem;
+	WINPR_ASSERT(wlr);
+
+	/* the newest client went: the next one to connect or resize decides */
+	if (InterlockedCompareExchangePointer(&wlr->sizeClient, nullptr, client) == client)
+		WLog_DBG(TAG, "the client that decided the size left");
 
 	/* no key stays down for a client that left holding it */
 	EnterCriticalSection(&wlr->inputLock);
@@ -1688,6 +2960,11 @@ static void wlroots_shadow_client_disconnect(rdpShadowSubsystem* subsystem,
 
 	const LONG clients = InterlockedDecrement(&wlr->clients);
 	shadow_pipewire_audio_clients(wlr->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
+	/* the last one: the outputs the server made go (the subsystem thread) */
+	if ((clients == 0) && wlr->common.MsgPipe &&
+	    !MessageQueue_Post(wlr->common.MsgPipe->In, nullptr, WLROOTS_MSG_NO_CLIENTS, nullptr,
+	                       nullptr))
+		WLog_WARN(TAG, "the outputs the server made stay");
 }
 
 WINPR_ATTR_NODISCARD
@@ -1715,7 +2992,8 @@ static void wlroots_shadow_subsystem_free(rdpShadowSubsystem* subsystem)
 		(void)CloseHandle(wlr->stopEvent);
 	free(wlr->back);
 	region16_uninit(&wlr->backPending);
-	region16_uninit(&wlr->frameDamage);
+	for (UINT32 i = 0; i < WLROOTS_SHADOW_MAX_OUTPUTS; i++)
+		region16_uninit(&wlr->outputs[i].frameDamage);
 	free(wlr);
 }
 
@@ -1726,12 +3004,18 @@ static rdpShadowSubsystem* wlroots_shadow_subsystem_new(void)
 	if (!wlr)
 		return nullptr;
 	region16_init(&wlr->backPending);
-	region16_init(&wlr->frameDamage);
+	for (UINT32 i = 0; i < WLROOTS_SHADOW_MAX_OUTPUTS; i++)
+	{
+		wlr->outputs[i].wlr = wlr;
+		wlr->outputs[i].index = i;
+		region16_init(&wlr->outputs[i].frameDamage);
+	}
 
 	if (!InitializeCriticalSectionAndSpinCount(&wlr->inputLock, 4000))
 	{
 		region16_uninit(&wlr->backPending);
-		region16_uninit(&wlr->frameDamage);
+		for (UINT32 i = 0; i < WLROOTS_SHADOW_MAX_OUTPUTS; i++)
+			region16_uninit(&wlr->outputs[i].frameDamage);
 		free(wlr);
 		return nullptr;
 	}
@@ -1751,6 +3035,8 @@ static rdpShadowSubsystem* wlroots_shadow_subsystem_new(void)
 	wlr->common.ExtendedMouseEvent = wlroots_shadow_input_extended_mouse_event;
 	wlr->common.ClientConnect = wlroots_shadow_client_connect;
 	wlr->common.ClientDisconnect = wlroots_shadow_client_disconnect;
+	wlr->common.ClientResize = wlroots_shadow_client_resize;
+	wlr->common.ClientLayout = wlroots_shadow_client_layout;
 	wlr->common.AudinServerReceiveSamples = wlroots_shadow_microphone;
 #ifdef WITH_PAM
 	wlr->common.Authenticate = wlroots_shadow_pam_authenticate;
@@ -1792,9 +3078,15 @@ static void wlroots_probe_global(void* data, struct wl_registry* registry, uint3
 	}
 }
 
+static void wlroots_probe_global_remove(WINPR_ATTR_UNUSED void* data,
+                                        WINPR_ATTR_UNUSED struct wl_registry* registry,
+                                        WINPR_ATTR_UNUSED uint32_t name)
+{
+}
+
 static const struct wl_registry_listener wlroots_probe_listener = {
 	.global = wlroots_probe_global,
-	.global_remove = wlroots_registry_global_remove,
+	.global_remove = wlroots_probe_global_remove,
 };
 
 /* The compositor's first output, when it captures outputs (ext_image_copy_capture_v1): another
@@ -1822,8 +3114,7 @@ static UINT32 wlroots_shadow_enum_monitors(MONITOR_DEF* monitors, UINT32 maxMoni
 		monitors[0] = (MONITOR_DEF){ 0, 0, width - 1, height - 1, 1 };
 		count = 1;
 	}
-	if (probe.output)
-		wl_output_destroy(probe.output);
+	wlroots_wl_output_release(probe.output);
 	if (registry)
 		wl_registry_destroy(registry);
 	wl_display_disconnect(display);

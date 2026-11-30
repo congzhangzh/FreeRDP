@@ -1,7 +1,9 @@
 # The screen of a wlroots compositor's session (sway, labwc, ...) through the protocols wlroots
 # offers every client: ext-image-copy-capture-v1 copies an output into shared memory (damage
-# driven, the cursor painted in), zwlr_virtual_pointer_v1 and zwp_virtual_keyboard_v1 take the
-# pointer and the keys. wlroots has the capture protocols from 0.19 (sway 1.11).
+# driven, the cursor painted in), zwlr_output_manager_v1 gives the outputs the client's sizes and
+# places (sway's IPC makes the outputs of its other monitors), zwlr_virtual_pointer_v1 and
+# zwp_virtual_keyboard_v1 take the pointer and the keys. wlroots has the capture protocols from
+# 0.19 (sway 1.11).
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
@@ -27,12 +29,14 @@ if(NOT WAYLAND_PROTOCOLS_DIR
   )
 endif()
 
-# The code of those and of the input's protocols: wlroots' virtual pointer and the input method's
-# virtual keyboard (MIT), vendored in protocols/ as no package installs them
+# The code of those and of wlroots' own protocols, vendored in protocols/ as no package installs
+# them: the virtual pointer and the input method's virtual keyboard (MIT), the output management
+# (the outputs' sizes and places, HPND-style)
 set(WLROOTS_PROTOCOL_XMLS
     "${WLROOTS_CAPTURE_SOURCE_XML}" "${WLROOTS_COPY_CAPTURE_XML}" "${WLROOTS_TOPLEVEL_LIST_XML}"
     "${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml"
     "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-output-management-unstable-v1.xml"
 )
 set(WLROOTS_GENERATED "")
 foreach(xml ${WLROOTS_PROTOCOL_XMLS})
@@ -60,6 +64,11 @@ else()
   message("building without PAM authentication support")
 endif()
 
-add_library(freerdp-shadow-subsystem-wlroots STATIC wlroots_shadow.h wlroots_shadow.c ${WLROOTS_GENERATED})
+# wlroots_keymap.c compiles in libfreerdp's private table of xkb layouts
+# (libfreerdp/locale/xkb_layout_ids.c), read the other way: a client's layout to its keymap
+add_library(
+  freerdp-shadow-subsystem-wlroots STATIC wlroots_shadow.h wlroots_shadow.c wlroots_keymap.h wlroots_keymap.c
+                                          ${WLROOTS_GENERATED}
+)
 target_include_directories(freerdp-shadow-subsystem-wlroots PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(freerdp-shadow-subsystem-wlroots PRIVATE ${LIBS})
