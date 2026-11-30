@@ -71,8 +71,13 @@
 /* one control socket per connection that may relay UDP, the most upstream's listener relays */
 #define UDP_RELAYS_MAX 256
 #define UDP_POLL_MAX UDP_RELAYS_MAX
+/* listed only where it works: an installer reads --help to know whether --udp may be given */
+#define UDP_USAGE                                                                          \
+	"  --udp                    also RDP's UDP on --bind/--port, relayed to each user's\n" \
+	"                           shadow server (not with --socket)\n"
 #else
 #define UDP_POLL_MAX 1
+#define UDP_USAGE ""
 #endif
 
 #define CR_MAX 1024          /* a Connection Request is far smaller */
@@ -1063,9 +1068,8 @@ static void usage(const char* self)
 	    "  --shadow <path>          the shadow server (" SESMAN_SHADOW ")\n"
 	    "  --headless-group <group> its users get a headless GNOME when they have none\n"
 	    "  --headless-size <WxH>    that GNOME's monitor (1920x1080)\n"
-	    "  --udp                    also RDP's UDP on --bind/--port, relayed to each user's\n"
-	    "                           shadow server (not with --socket)\n",
-	    self);
+	    "%s",
+	    self, UDP_USAGE);
 }
 
 int main(int argc, char** argv)
