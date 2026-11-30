@@ -2816,12 +2816,67 @@ static rdpShadowSubsystem* kwin_shadow_subsystem_new(void)
 	return &kwin->common;
 }
 
-/* KWin's output only: the monitors are known once it casts */
+/* what the probe saw in the session's registry */
+typedef struct
+{
+	BOOL screencast;
+	BOOL fakeInput;
+} kwinProbe;
+
+static void kwin_probe_global(void* data, WINPR_ATTR_UNUSED struct wl_registry* registry,
+                              WINPR_ATTR_UNUSED uint32_t name, const char* interface,
+                              WINPR_ATTR_UNUSED uint32_t version)
+{
+	kwinProbe* probe = (kwinProbe*)data;
+	WINPR_ASSERT(probe);
+	if (!interface)
+		return;
+	if (strcmp(interface, zkde_screencast_unstable_v1_interface.name) == 0)
+		probe->screencast = TRUE;
+	else if (strcmp(interface, org_kde_kwin_fake_input_interface.name) == 0)
+		probe->fakeInput = TRUE;
+}
+
+static void kwin_probe_global_remove(WINPR_ATTR_UNUSED void* data,
+                                     WINPR_ATTR_UNUSED struct wl_registry* registry,
+                                     WINPR_ATTR_UNUSED uint32_t name)
+{
+}
+
+static const struct wl_registry_listener kwin_probe_listener = {
+	.global = kwin_probe_global,
+	.global_remove = kwin_probe_global_remove,
+};
+
+/* The server picks the first subsystem whose probe finds a monitor (shadow_subsystem_select): a
+ * monitor only where the session's compositor is KWin, which offers its screencast and fake
+ * input. GNOME, sway, a session with no Wayland at all: none, and the next subsystem is tried.
+ * Its outputs are known once it casts: one stands for them. */
 WINPR_ATTR_NODISCARD
 static UINT32 kwin_shadow_enum_monitors(MONITOR_DEF* monitors, UINT32 maxMonitors)
 {
 	if (!monitors || (maxMonitors < 1))
 		return 0;
+
+	struct wl_display* display = wl_display_connect(nullptr);
+	if (!display)
+		return 0;
+	kwinProbe probe = WINPR_C_ARRAY_INIT;
+	struct wl_registry* registry = wl_display_get_registry(display);
+	if (registry)
+	{
+		(void)wl_registry_add_listener(registry, &kwin_probe_listener, &probe);
+		(void)wl_display_roundtrip(display);
+		wl_registry_destroy(registry);
+	}
+	wl_display_disconnect(display);
+
+	if (!probe.screencast || !probe.fakeInput)
+	{
+		WLog_DBG(TAG, "the session's compositor is not KWin (screencast %s, fake input %s)",
+		         probe.screencast ? "yes" : "no", probe.fakeInput ? "yes" : "no");
+		return 0;
+	}
 	monitors[0] = (MONITOR_DEF){ 0, 0, 0, 0, 1 };
 	return 1;
 }
