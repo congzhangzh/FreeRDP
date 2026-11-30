@@ -72,7 +72,9 @@ struct kwin_shadow_subsystem
 	UINT32 modeCount;
 	struct kde_output_device_mode_v2* currentMode;
 	struct kde_mode_list_v2* modeList; /* the custom modes sent, kept until applied */
-	UINT32 wantWidth;                  /* a custom mode asked for, not announced yet; 0: none */
+	UINT32 outputWidth;                /* the shared output's current mode, 0: not known yet */
+	UINT32 outputHeight;
+	UINT32 wantWidth; /* a custom mode asked for, not announced yet; 0: none */
 	UINT32 wantHeight;
 	UINT32 deviceRegistryOffered;
 	UINT32 managementOffered;

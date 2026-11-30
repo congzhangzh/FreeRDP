@@ -650,6 +650,54 @@ static const struct pw_core_events kwin_core_events = {
 	.error = kwin_on_core_error,
 };
 
+/* The format the stream asks for: KWin's cast renders at the size the consumer prefers (it scales
+ * the output into it), so the preferred size is the output's own, else the picture is scaled */
+WINPR_ATTR_NODISCARD
+static const struct spa_pod* kwin_stream_format(const kwinShadowSubsystem* kwin,
+                                                struct spa_pod_builder* b, UINT32 width,
+                                                UINT32 height)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(b);
+	const rdpShadowServer* server = kwin->common.server;
+	const UINT32 fps = (server && (server->maxFrameRate > 0)) ? server->maxFrameRate : 60;
+	const struct spa_rectangle size = SPA_RECTANGLE(width, height);
+	const struct spa_rectangle minSize = SPA_RECTANGLE(1, 1);
+	const struct spa_rectangle maxSize = SPA_RECTANGLE(8192, 8192);
+	const struct spa_fraction rate = SPA_FRACTION(0, 1);
+	const struct spa_fraction maxRate = SPA_FRACTION(fps, 1);
+	const struct spa_fraction minRate = SPA_FRACTION(1, 1);
+
+	WINPR_PRAGMA_DIAG_PUSH
+	WINPR_PRAGMA_DIAG("-Wgnu-statement-expression-from-macro-expansion")
+	/* no modifiers offered: KWin sends frames in shared memory */
+	return spa_pod_builder_add_object(
+	    b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType,
+	    SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype,
+	    SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format,
+	    SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
+	                           SPA_VIDEO_FORMAT_BGRA),
+	    SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&size, &minSize, &maxSize),
+	    SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&rate), SPA_FORMAT_VIDEO_maxFramerate,
+	    SPA_POD_CHOICE_RANGE_Fraction(&maxRate, &minRate, &maxRate));
+	WINPR_PRAGMA_DIAG_POP
+}
+
+/* subsystem thread: the stream again at width x height (as mutter_output_resize): a new format
+ * comes, and kwin_on_param_changed resizes the clients' screen */
+static void kwin_stream_size(kwinShadowSubsystem* kwin, UINT32 width, UINT32 height)
+{
+	WINPR_ASSERT(kwin);
+	if (!kwin->pwStream || ((width == kwin->width) && (height == kwin->height)))
+		return;
+	uint8_t podBuffer[1024] = WINPR_C_ARRAY_INIT;
+	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(podBuffer, sizeof(podBuffer));
+	const struct spa_pod* params[1] = { kwin_stream_format(kwin, &b, width, height) };
+	WLog_INFO(TAG, "the stream to %" PRIu32 "x%" PRIu32, width, height);
+	if (pw_stream_update_params(kwin->pwStream, params, ARRAYSIZE(params)) < 0)
+		WLog_WARN(TAG, "cannot ask the stream for %" PRIu32 "x%" PRIu32, width, height);
+}
+
 /* The stream of KWin's node, and its first format: the surface needs the size before the server
  * starts */
 WINPR_ATTR_NODISCARD
@@ -683,30 +731,12 @@ static BOOL kwin_connect_stream(kwinShadowSubsystem* kwin)
 		return FALSE;
 	pw_stream_add_listener(kwin->pwStream, &kwin->streamListener, &kwin_stream_events, kwin);
 
-	const rdpShadowServer* server = kwin->common.server;
-	const UINT32 fps = (server && (server->maxFrameRate > 0)) ? server->maxFrameRate : 60;
-	const struct spa_rectangle size = SPA_RECTANGLE(1920, 1080);
-	const struct spa_rectangle minSize = SPA_RECTANGLE(1, 1);
-	const struct spa_rectangle maxSize = SPA_RECTANGLE(8192, 8192);
-	const struct spa_fraction rate = SPA_FRACTION(0, 1);
-	const struct spa_fraction maxRate = SPA_FRACTION(fps, 1);
-	const struct spa_fraction minRate = SPA_FRACTION(1, 1);
+	/* the output's own size when KWin named it (kde_output_device_v2), else a usual one */
+	const UINT32 width = (kwin->outputWidth > 0) ? kwin->outputWidth : 1920;
+	const UINT32 height = (kwin->outputHeight > 0) ? kwin->outputHeight : 1080;
 	uint8_t podBuffer[1024] = WINPR_C_ARRAY_INIT;
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(podBuffer, sizeof(podBuffer));
-
-	WINPR_PRAGMA_DIAG_PUSH
-	WINPR_PRAGMA_DIAG("-Wgnu-statement-expression-from-macro-expansion")
-	/* no modifiers offered: KWin sends frames in shared memory */
-	const struct spa_pod* params[1] = { spa_pod_builder_add_object(
-		&b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType,
-		SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype,
-		SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format,
-		SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
-		                       SPA_VIDEO_FORMAT_BGRA),
-		SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&size, &minSize, &maxSize),
-		SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&rate), SPA_FORMAT_VIDEO_maxFramerate,
-		SPA_POD_CHOICE_RANGE_Fraction(&maxRate, &minRate, &maxRate)) };
-	WINPR_PRAGMA_DIAG_POP
+	const struct spa_pod* params[1] = { kwin_stream_format(kwin, &b, width, height) };
 
 	if (pw_stream_connect(
 	        kwin->pwStream, PW_DIRECTION_INPUT, kwin->nodeId,
@@ -814,6 +844,7 @@ static const struct kde_output_device_mode_v2_listener kwin_mode_listener = {
 static void kwin_config_applied(WINPR_ATTR_UNUSED void* data,
                                 struct kde_output_configuration_v2* config)
 {
+	WLog_INFO(TAG, "KWin applied the output configuration");
 	kde_output_configuration_v2_destroy(config);
 }
 
@@ -899,7 +930,16 @@ static void kwin_request_output_size(kwinShadowSubsystem* kwin, UINT32 width, UI
 	kde_mode_list_v2_set_refresh_rate(kwin->modeList, KWIN_CUSTOM_REFRESH);
 	kde_mode_list_v2_add_mode(kwin->modeList);
 
-	WLog_INFO(TAG, "a %" PRIu32 "x%" PRIu32 " mode for KWin's output", width, height);
+	char sizes[256] = WINPR_C_ARRAY_INIT;
+	for (UINT32 i = 0; i < kwin->modeCount; i++)
+	{
+		char one[24] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(one, sizeof(one), "%s%" PRIu32 "x%" PRIu32, (i > 0) ? " " : "",
+		                kwin->modes[i].width, kwin->modes[i].height);
+		(void)winpr_str_append(one, sizes, sizeof(sizes), nullptr);
+	}
+	WLog_INFO(TAG, "a %" PRIu32 "x%" PRIu32 " mode for KWin's output (it has: %s)", width, height,
+	          sizes);
 	struct kde_output_configuration_v2* config =
 	    kde_output_management_v2_create_configuration(kwin->management);
 	if (!config)
@@ -1166,6 +1206,22 @@ static void kwin_device_name(WINPR_ATTR_UNUSED void* data,
 	WLog_DBG(TAG, "KWin's output device %s", name ? name : "");
 }
 
+/* the size of the shared output's current mode, 0 x 0 when it has none yet */
+static void kwin_current_size(const kwinShadowSubsystem* kwin, UINT32* width, UINT32* height)
+{
+	WINPR_ASSERT(kwin);
+	*width = 0;
+	*height = 0;
+	for (UINT32 i = 0; i < kwin->modeCount; i++)
+	{
+		if (kwin->modes[i].mode == kwin->currentMode)
+		{
+			*width = kwin->modes[i].width;
+			*height = kwin->modes[i].height;
+		}
+	}
+}
+
 static void kwin_device_done(void* data, struct kde_output_device_v2* device)
 {
 	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
@@ -1176,15 +1232,33 @@ static void kwin_device_done(void* data, struct kde_output_device_v2* device)
 		if (!kwin->deviceEnabled)
 		{
 			/* its modes are not the shared output's */
+			for (UINT32 i = 0; i < kwin->modeCount; i++)
+				kde_output_device_mode_v2_destroy(kwin->modes[i].mode);
 			kwin->modeCount = 0;
 			kwin->currentMode = nullptr;
 			return;
 		}
 		kwin->device = device;
 	}
-	if ((device != kwin->device) || (kwin->wantWidth == 0))
+	if (device != kwin->device)
 		return;
 
+	/* the output's size: the stream follows it (KWin's cast keeps the size it was given) */
+	UINT32 width = 0;
+	UINT32 height = 0;
+	kwin_current_size(kwin, &width, &height);
+	if ((width > 0) && (height > 0) &&
+	    ((width != kwin->outputWidth) || (height != kwin->outputHeight)))
+	{
+		WLog_INFO(TAG, "KWin's output is %" PRIu32 "x%" PRIu32 " (%" PRIu32 " mode(s))", width,
+		          height, kwin->modeCount);
+		kwin->outputWidth = width;
+		kwin->outputHeight = height;
+		kwin_stream_size(kwin, width, height);
+	}
+
+	if (kwin->wantWidth == 0)
+		return;
 	/* a custom mode asked for has come: the output takes it */
 	const kwinMode* mode = kwin_find_mode(kwin, kwin->wantWidth, kwin->wantHeight);
 	if (!mode)
