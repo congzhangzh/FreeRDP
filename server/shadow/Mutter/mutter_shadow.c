@@ -1126,11 +1126,51 @@ static void mutter_set_monitor_size(mutterShadowSubsystem* mutter)
 	WINPR_ASSERT(mutter);
 
 	rdpShadowSubsystem* subsystem = &mutter->common;
-	MONITOR_DEF* monitor = &subsystem->monitors[subsystem->selectedMonitor];
 
-	/* the surface has the size of the frames */
-	monitor->right = monitor->left + (INT32)mutter->width - 1;
-	monitor->bottom = monitor->top + (INT32)mutter->height - 1;
+	/* Virtual monitors made for a client's monitors are this server's monitors: each output
+	 * with a picture, output 0 the primary. The Reset Graphics PDU lists them (allMonitors), so
+	 * a /multimon client sees its own layout again and shows each monitor on its own screen;
+	 * with the whole desktop as one monitor it showed all of it on one screen.
+	 * /monitors:<index> keeps one monitor, the whole desktop, as before. */
+	const rdpShadowServer* server = subsystem->server;
+	const BOOL one = server && (server->monitorsChoice == SHADOW_MONITORS_CHOICE_ONE);
+	UINT32 count = 0;
+	if (mutter->virtualMonitor && (mutter->outputCount > 1) && !one)
+	{
+		for (UINT32 i = 0; (i < mutter->outputCount) && (count < ARRAYSIZE(subsystem->monitors));
+		     i++)
+		{
+			const mutterOutput* output = &mutter->outputs[i];
+			if (!output->used || !output->haveFormat)
+				continue;
+			subsystem->monitors[count++] =
+			    (MONITOR_DEF){ .left = output->x,
+				               .top = output->y,
+				               .right = output->x + (INT32)output->width - 1,
+				               .bottom = output->y + (INT32)output->height - 1,
+				               .flags = output->primary ? MONITOR_PRIMARY : 0 };
+		}
+	}
+	if (count > 1)
+	{
+		subsystem->numMonitors = count;
+		subsystem->selectedMonitor = 0;
+	}
+	else
+	{
+		if (mutter->virtualMonitor)
+		{
+			/* one virtual monitor (or one with a picture yet): the whole desktop */
+			subsystem->numMonitors = 1;
+			subsystem->selectedMonitor = 0;
+			subsystem->monitors[0] = (MONITOR_DEF){ .flags = MONITOR_PRIMARY };
+		}
+		MONITOR_DEF* monitor = &subsystem->monitors[subsystem->selectedMonitor];
+
+		/* the surface has the size of the frames */
+		monitor->right = monitor->left + (INT32)mutter->width - 1;
+		monitor->bottom = monitor->top + (INT32)mutter->height - 1;
+	}
 
 	MONITOR_DEF* virtualScreen = &subsystem->virtualScreen;
 	*virtualScreen = subsystem->monitors[0];
@@ -1209,7 +1249,8 @@ static void mutter_on_param_changed(void* data, uint32_t id, const struct spa_po
 		WLog_INFO(TAG, "stream: %" PRIu32 "x%" PRIu32 " %s", output->width, output->height,
 		          (info.format == SPA_VIDEO_FORMAT_BGRA) ? "BGRA" : "BGRx");
 
-	if (sized && changed)
+	/* with several virtual monitors one of them may change in a desktop of the same size */
+	if (sized && (changed || (mutter->virtualMonitor && (mutter->outputCount > 1))))
 	{
 		/* the monitor changed its mode: the clients get the new size */
 		mutter_set_monitor_size(mutter);
@@ -1964,8 +2005,11 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 	}
 	mutter->outputCount = count;
 
-	/* the outputs may have moved: the desktop, the clients' size and a whole picture */
-	if (mutter_update_desktop(mutter))
+	/* the outputs may have moved: the desktop, the clients' size and a whole picture; the
+	 * monitors may have changed in a desktop of the same size, and the clients get them too (the
+	 * screen counts a new layout version only for a change) */
+	const BOOL resized = mutter_update_desktop(mutter);
+	if (resized || ((mutter->width > 0) && (mutter->height > 0)))
 	{
 		mutter_set_monitor_size(mutter);
 		if (mutter->common.server && !shadow_screen_resize(mutter->common.server->screen))
@@ -3709,6 +3753,9 @@ static int mutter_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	{
 		mutter->common.ClientResize = mutter_shadow_client_resize;
 		mutter->common.ClientLayout = mutter_shadow_client_layout;
+		/* the virtual monitors made for a client's monitors are all shared, each one listed
+		 * (mutter_set_monitor_size) */
+		subsystem->allMonitors = SHADOW_ALL_MONITORS_DEFAULT;
 		/* one monitor, this server's own */
 		subsystem->monitors[0] = (MONITOR_DEF){ 0, 0, (INT32)mutter->virtualWidth - 1,
 			                                    (INT32)mutter->virtualHeight - 1, 1 };
