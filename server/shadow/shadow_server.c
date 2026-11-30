@@ -278,7 +278,8 @@ static BOOL shadow_server_parse_av_mode(const char* text, UINT32* mode)
  *   av2: rate-control:vbr|cbr|cq|q, bitrate:<kbit/s>, qp:<0-255>, threads:<1-64>,
  *        cpu-used:<0-10>, tile-columns:<0-6> (log2), dpb-size:<1-16>, fixed-qp:on|off (on: every
  *        frame at qp, in q mode whatever rate-control says)
- *   hevc: rate-control:vbr, bitrate:<kbit/s>
+ *   hevc: rate-control:q|vbr, qp:<0-51>, bitrate:<kbit/s>, bit-depth:8|10 (10: 10-bit to the
+ *         clients that decode it, 8-bit to the others; 8: 8-bit for every client)
  * The same value comes from FREERDP_SHADOW_CODEC (the environment, the configuration file).
  * 0 for av1 cq-level and threads and av2 qp is the library's own. Nothing changes unless the
  * whole value is right. */
@@ -311,6 +312,9 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 #if defined(WITH_GFX_AZURE)
 	FREERDP_HEVC_RATECONTROL hevcMode = server->HEVCRateControlMode;
 	UINT32 hevcBitRate = server->HEVCBitRate; /* bit/s: the H.264 context's */
+	UINT32 hevcQP = server->HEVCQP;
+	UINT32 hevcBitDepth = server->HEVCBitDepth;
+	BOOL hevcDepthGiven = FALSE;
 #endif
 
 	BOOL ok = (value != nullptr);
@@ -393,17 +397,31 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 #if defined(WITH_GFX_AZURE)
 		else if ((rest = shadow_server_after(cur, "hevc:")) != nullptr)
 		{
-			/* only vbr: the HEVC encoder hands its mode to the H.264 context, which knows VBR
-			 * and CQP only, and FREERDP_HEVC_CBR has CQP's value */
+			/* q (constant quality at qp) and vbr: the H.264 context the HEVC encoder runs in
+			 * knows constant QP and VBR */
 			if ((v = shadow_server_after(rest, "rate-control:")) != nullptr)
 			{
-				if (strcmp(v, "vbr") == 0)
+				if (strcmp(v, "q") == 0)
+					hevcMode = FREERDP_HEVC_Q;
+				else if (strcmp(v, "vbr") == 0)
 					hevcMode = FREERDP_HEVC_VBR;
 				else
 					ok = FALSE;
 			}
+			else if ((v = shadow_server_after(rest, "qp:")) != nullptr)
+				ok = shadow_server_parse_u32(v, 0, 51, &hevcQP);
 			else if ((v = shadow_server_after(rest, "bitrate:")) != nullptr)
 				ok = shadow_server_parse_bitrate(v, 1000, &hevcBitRate);
+			else if ((v = shadow_server_after(rest, "bit-depth:")) != nullptr)
+			{
+				hevcDepthGiven = TRUE;
+				if (strcmp(v, "8") == 0)
+					hevcBitDepth = 8;
+				else if (strcmp(v, "10") == 0)
+					hevcBitDepth = 10;
+				else
+					ok = FALSE;
+			}
 			else
 				ok = FALSE;
 		}
@@ -439,6 +457,10 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 #if defined(WITH_GFX_AZURE)
 	server->HEVCRateControlMode = hevcMode;
 	server->HEVCBitRate = hevcBitRate;
+	server->HEVCQP = hevcQP;
+	server->HEVCBitDepth = hevcBitDepth;
+	if (hevcDepthGiven && (hevcBitDepth == 8))
+		WLog_INFO(TAG, "HEVC: 8-bit for every client (hevc:bit-depth:8)");
 #endif
 	return TRUE;
 }
@@ -1865,8 +1887,13 @@ static void shadow_server_encoder_defaults(rdpShadowServer* server)
 	server->AV1TileColumns = 2;
 #endif
 #if defined(WITH_GFX_AZURE)
+	/* constant quality first (QP 22: about 47 dB PSNR on screen content with Kvazaar ultrafast,
+	 * the encoder probe of 2026-11-30); bitrate applies to vbr. 10-bit to the clients that
+	 * decode it (his word: 10-bit by default), 8-bit to the others. */
 	server->HEVCBitRate = 500000;
-	server->HEVCRateControlMode = FREERDP_HEVC_VBR;
+	server->HEVCRateControlMode = FREERDP_HEVC_Q;
+	server->HEVCQP = 22;
+	server->HEVCBitDepth = 10;
 #endif
 #if defined(WITH_GFX_AV2)
 	/* libavm: constant quality (q) at qp 120, cpu-used 10, 4 threads on 2 tile columns, 4

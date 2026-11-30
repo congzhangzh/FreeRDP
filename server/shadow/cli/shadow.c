@@ -172,8 +172,9 @@ int main(int argc, char** argv)
 		  "h264:qp:<0-51>; av1 and av2: rate-control:vbr|cbr|cq|q, bitrate, threads, cpu-used; "
 		  "av1: cq-level:<0-63>; av1 and av2: tile-columns:<0-6>; av2: qp:<0-255>, "
 		  "dpb-size:<1-16>, fixed-qp:on|off (every frame at qp, constant quality); hevc: "
-		  "rate-control:vbr, bitrate (a codec not built in is refused; or FREERDP_SHADOW_CODEC "
-		  "from the environment or the configuration file, keys over keys)" },
+		  "rate-control:q|vbr, qp:<0-51>, bitrate, bit-depth:8|10 (default 10: 10-bit to clients "
+		  "that can decode it, 8-bit to the others) (a codec not built in is refused; or "
+		  "FREERDP_SHADOW_CODEC from the environment or the configuration file, keys over keys)" },
 		{ "gfx-stats-period", COMMAND_LINE_VALUE_REQUIRED, "<seconds>", nullptr, nullptr, -1,
 		  nullptr,
 		  "Write the GFX counters of each client (captured, sent, held, acknowledged, encode "

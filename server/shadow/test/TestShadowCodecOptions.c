@@ -44,6 +44,8 @@ typedef struct
 #if defined(WITH_GFX_AZURE)
 	FREERDP_HEVC_RATECONTROL hevcMode;
 	UINT32 hevcBitRate;
+	UINT32 hevcQP;
+	UINT32 hevcBitDepth;
 #endif
 } FIELDS;
 
@@ -74,6 +76,8 @@ static void get_fields(const rdpShadowServer* server, FIELDS* fields)
 #if defined(WITH_GFX_AZURE)
 	fields->hevcMode = server->HEVCRateControlMode;
 	fields->hevcBitRate = server->HEVCBitRate;
+	fields->hevcQP = server->HEVCQP;
+	fields->hevcBitDepth = server->HEVCBitDepth;
 #endif
 }
 
@@ -111,6 +115,11 @@ static BOOL expect_defaults(void)
 	     (server->AV2QP == 120) && (server->AV2Threads >= 1) && (server->AV2Threads <= 4) &&
 	     (server->AV2Speed == 10) && (server->AV2TileColumns == 1) && (server->AV2DpbSize == 4) &&
 	     !server->AV2FixedQP;
+#endif
+#if defined(WITH_GFX_AZURE)
+	/* constant quality at QP 22, 10-bit to the clients that decode it */
+	ok = ok && (server->HEVCRateControlMode == FREERDP_HEVC_Q) && (server->HEVCQP == 22) &&
+	     (server->HEVCBitDepth == 10) && (server->HEVCBitRate == 500000);
 #endif
 	shadow_server_free(server);
 	if (!ok)
@@ -292,6 +301,19 @@ static void hevc_vbr_2000(FIELDS* f)
 	f->hevcMode = FREERDP_HEVC_VBR;
 	f->hevcBitRate = 2000000;
 }
+
+static void hevc_q_30_8bit(FIELDS* f)
+{
+	f->hevcMode = FREERDP_HEVC_Q;
+	f->hevcQP = 30;
+	f->hevcBitDepth = 8;
+}
+
+static void hevc_limits(FIELDS* f)
+{
+	f->hevcQP = 51;
+	f->hevcBitDepth = 10;
+}
 #endif
 
 static void mixed(FIELDS* f)
@@ -407,6 +429,14 @@ int TestShadowCodecOptions(int argc, char* argv[])
 	ok &= expect("hevc vbr 2000", "/codec:hevc:rate-control:vbr,hevc:bitrate:2000", TRUE,
 	             hevc_vbr_2000);
 	ok &= expect("hevc cbr", "/codec:hevc:rate-control:cbr", FALSE, nullptr);
+	ok &= expect("hevc q 30 8-bit", "/codec:hevc:rate-control:q,hevc:qp:30,hevc:bit-depth:8", TRUE,
+	             hevc_q_30_8bit);
+	ok &= expect("hevc limits", "/codec:hevc:qp:51,hevc:bit-depth:10", TRUE, hevc_limits);
+	ok &= expect("hevc qp 52", "/codec:hevc:qp:52", FALSE, nullptr);
+	ok &= expect("hevc bit-depth 12", "/codec:hevc:bit-depth:12", FALSE, nullptr);
+	ok &= expect("hevc bit-depth 9", "/codec:hevc:bit-depth:9", FALSE, nullptr);
+	/* nothing changes unless the whole value is right */
+	ok &= expect("hevc half wrong", "/codec:hevc:qp:30,hevc:bit-depth:7", FALSE, nullptr);
 #else
 	ok &= expect("hevc not built in", "/codec:hevc:bitrate:500", FALSE, nullptr);
 #endif
