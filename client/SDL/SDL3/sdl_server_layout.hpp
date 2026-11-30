@@ -226,6 +226,16 @@ namespace sdl_server_layout
 		return { Rect{ (display.w - w) / 2, (display.h - h) / 2, w, h }, scale };
 	}
 
+	/** @return whether the windows may follow a server's list: with /multimon only. /span
+	 * turns UseMultimon on too (client.c) but asks for one desktop and sends no monitors
+	 * (gcc.c), so a server lists that desktop as one monitor; the windows show their parts of
+	 * it, as with no list (following it put the whole desktop on the primary screen and left
+	 * the others black). */
+	[[nodiscard]] inline bool mayFollow(bool useMultimon, bool spanMonitors)
+	{
+		return useMultimon && !spanMonitors;
+	}
+
 	/** @return the windows for a server layout. The plan follows the server only with
 	 * /multimon, a server list, and a list that is not the layout the client sent; each server
 	 * monitor then gets a client screen, primary to primary, the others left to right, and is
