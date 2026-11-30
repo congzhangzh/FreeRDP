@@ -31,6 +31,35 @@
 
 typedef struct kwin_shadow_subsystem kwinShadowSubsystem;
 
+#define KWIN_SHADOW_MAX_OUTPUTS 16
+
+/* An output shared: KWin's own (outputs[0], the client's primary monitor), or one KWin made for
+ * another monitor of the client (zkde_screencast_unstable_v1.stream_virtual_output); each cast to
+ * a PipeWire stream of its own, copied to its place in the desktop */
+typedef struct
+{
+	kwinShadowSubsystem* kwin;
+	UINT32 index;
+	BOOL used;
+	char name[32]; /* an output KWin made: the name it was made with (KWin's: Virtual-<name>) */
+	struct zkde_screencast_stream_unstable_v1* stream;
+	UINT32 nodeId;
+	BOOL haveNode;
+	BOOL streamFailed;
+	struct pw_stream* pwStream;
+	struct spa_hook streamListener;
+	INT32 x; /* its place in the desktop (and in KWin's space, once KWin has the layout) */
+	INT32 y;
+	UINT32 width; /* the stream's size */
+	UINT32 height;
+	UINT32 wantWidth; /* the client's monitor's size */
+	UINT32 wantHeight;
+	BOOL primary;
+	UINT32 format;
+	BOOL haveFormat;
+	BOOL fullPaint;
+} kwinOutput;
+
 #define KWIN_SHADOW_MAX_MODES 64
 #define KWIN_SHADOW_MAX_DEVICES 16
 
@@ -55,7 +84,6 @@ struct kwin_shadow_subsystem
 	struct wl_registry* registry;
 	struct wl_output* output; /* the output cast: the first one KWin announces */
 	struct zkde_screencast_unstable_v1* screencast;
-	struct zkde_screencast_stream_unstable_v1* stream;
 	struct org_kde_kwin_fake_input* fakeInput;
 	CRITICAL_SECTION inputLock;
 	UINT64 pointerInput;      /* when a client last moved the pointer, under inputLock */
@@ -65,6 +93,7 @@ struct kwin_shadow_subsystem
 	struct kde_output_device_registry_v2* deviceRegistry;
 	struct kde_output_management_v2* management;
 	struct kde_output_device_v2* devices[KWIN_SHADOW_MAX_DEVICES]; /* all KWin announced */
+	char deviceNames[KWIN_SHADOW_MAX_DEVICES][64];                 /* their names */
 	UINT32 deviceCount;
 	struct kde_output_device_v2* device;   /* the output shared: the first one enabled */
 	BOOL deviceEnabled;                    /* of the device being described */
@@ -80,10 +109,12 @@ struct kwin_shadow_subsystem
 	UINT32 managementOffered;
 	/* the newest client decides the size (as Mutter's), only ever compared */
 	void* volatile sizeClient;
-	UINT32 nodeId; /* the stream's PipeWire node */
-	BOOL haveNode;
-	BOOL streamFailed;
-	BOOL closed; /* KWin closed the stream, or the connection broke */
+	kwinOutput outputs[KWIN_SHADOW_MAX_OUTPUTS];
+	UINT32 outputCount; /* outputs[0] .. [outputCount - 1] are used */
+	UINT32 outputsMade; /* names the outputs KWin makes: freerdp-<n> */
+	UINT32 layoutState; /* 0: the outputs' places not sent to KWin yet, 1: sent, 2: applied */
+	volatile LONG layoutsTaken; /* the client layouts the subsystem thread took */
+	BOOL closed; /* KWin closed the shared output's stream, or the connection broke */
 	BOOL closedLogged;
 
 	/* PipeWire: the frames */
@@ -91,13 +122,8 @@ struct kwin_shadow_subsystem
 	struct pw_context* context;
 	struct pw_core* core;
 	struct spa_hook coreListener;
-	struct pw_stream* pwStream;
-	struct spa_hook streamListener;
-	UINT32 width; /* the stream's size: the desktop's */
+	UINT32 width; /* the desktop's size: the box around the outputs with a picture */
 	UINT32 height;
-	UINT32 format;
-	BOOL haveFormat;
-	BOOL fullPaint;
 
 	/* the next frame, staged while the clients encode the surface (as Mutter's) */
 	BYTE* back;
