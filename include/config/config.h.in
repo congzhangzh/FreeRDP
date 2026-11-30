@@ -56,6 +56,7 @@
 #cmakedefine WITH_GFX_CLIENT_ORDER_DEFAULT
 #cmakedefine WITH_OPENH264
 #cmakedefine WITH_KVAZAAR
+#cmakedefine WITH_X265
 #cmakedefine WITH_OPENH264_LOADING
 #cmakedefine WITH_VIDEO_FFMPEG
 #cmakedefine WITH_APPLE_VIDEOTOOLBOX

@@ -481,8 +481,21 @@ if(WITH_KVAZAAR)
   pkg_check_modules(KVAZAAR REQUIRED kvazaar)
 endif()
 
+# x265 (GPL-2.0-or-later): HEVC in software, an encoder only. A FreeRDP linked with it can only
+# be distributed under the GPL's terms, so it takes a second switch that says so.
+option(WITH_X265 "Encode HEVC in software with x265 (GPL; needs WITH_GPL_CODECS)" OFF)
+option(WITH_GPL_CODECS "Allow codecs under the GPL (the build is then distributable under the GPL only)" OFF)
+if(WITH_X265)
+  if(NOT WITH_GPL_CODECS)
+    message(FATAL_ERROR "-DWITH_X265=ON links x265 (GPL-2.0-or-later): add -DWITH_GPL_CODECS=ON to say "
+                        "the build is distributed under the GPL's terms")
+  endif()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(X265 REQUIRED x265)
+endif()
+
 if(WITH_OPENH264 OR WITH_MEDIA_FOUNDATION OR WITH_VIDEO_FFMPEG OR WITH_MEDIACODEC OR WITH_APPLE_VIDEOTOOLBOX
-   OR WITH_H264_WEBCODECS OR WITH_KVAZAAR
+   OR WITH_H264_WEBCODECS OR WITH_KVAZAAR OR WITH_X265
 )
   set(WITH_GFX_H264 ON)
 else()

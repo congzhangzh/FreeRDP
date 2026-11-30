@@ -1101,6 +1101,13 @@ static BOOL CALLBACK h264_register_subsystems(WINPR_ATTR_UNUSED PINIT_ONCE once,
 		i++;
 	}
 #endif
+#ifdef WITH_X265
+	/* the "-gpl" build's HEVC encoder in software: a build that has it was made for it */
+	{
+		subSystems[i] = &g_Subsystem_x265;
+		i++;
+	}
+#endif
 #ifdef WITH_KVAZAAR
 	/* HEVC encoding in software, after the hardware encoders and before FFmpeg, whose HEVC
 	 * encoder is x265 (GPL) where it has one */
