@@ -79,6 +79,11 @@ size_t shadow_caps_client_order(const RDPGFX_CAPSET* sets, size_t setCount, cons
 		for (size_t x = setCount; (x > 0) && (n < size); x--)
 		{
 			const UINT32 version = sets[x - 1].version;
+#if defined(WITH_GFX_AZURE)
+			/* information only, never confirmed, whatever supported says */
+			if (version == RDPGFX_CAPVERSION_FRDP_3)
+				continue;
+#endif
 			if (!shadow_caps_in(supported, supportedCount, version))
 				continue;
 			const BOOL on = shadow_caps_codec_on(version, av2On, av1On, hevcOn);
@@ -90,4 +95,20 @@ size_t shadow_caps_client_order(const RDPGFX_CAPSET* sets, size_t setCount, cons
 		}
 	}
 	return n;
+}
+
+UINT32 shadow_caps_hevc_flags(const RDPGFX_CAPSET* sets, size_t setCount)
+{
+	WINPR_ASSERT(sets || (setCount == 0));
+#if defined(WITH_GFX_AZURE)
+	for (size_t x = 0; x < setCount; x++)
+	{
+		if (sets[x].version == RDPGFX_CAPVERSION_FRDP_3)
+			return sets[x].flags;
+	}
+#else
+	WINPR_UNUSED(sets);
+	WINPR_UNUSED(setCount);
+#endif
+	return 0;
 }
