@@ -404,6 +404,110 @@ fail:
 	return rc;
 }
 
+/* The quantizer of each frame in constant quality (q), 4:2:0 at 8 bits: without a fixed qp the
+ * key frame and the golden frames (every 32nd) are coded finer; with one every frame is at the qp,
+ * but those libavm still codes 2 steps coarser (its trellis offset, apply_tcq_qp_offset). frames
+ * must reach the first golden frame (33). Fills qps, returns FALSE on an encoder error. */
+WINPR_ATTR_NODISCARD
+static BOOL encodeQps(BOOL fixed, UINT32 qp, uint32_t width, uint32_t height, UINT32* qps,
+                      uint32_t frames)
+{
+	const uint32_t format = PIXEL_FORMAT_BGRX32;
+	const uint32_t bpp = FreeRDPGetBytesPerPixel(format);
+	const uint32_t stride = width * bpp;
+	BOOL rc = FALSE;
+	uint8_t* src = calloc(stride, height);
+	FREERDP_AV2_CONTEXT* enc = freerdp_av2_context_new(TRUE);
+	if (!src || !enc)
+		goto fail;
+
+	if (!freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_PROFILE, 0) ||
+	    !freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_RATECONTROL,
+	                                    FREERDP_AV2_Q) ||
+	    !freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_QP, qp) ||
+	    !freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_SPEED, 10) ||
+	    !freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_FIXED_QP, fixed ? 1 : 0) ||
+	    (freerdp_av2_context_get_option(enc, FREERDP_AV2_CONTEXT_OPTION_FIXED_QP) !=
+	     (fixed ? 1u : 0u)) ||
+	    freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_FIXED_QP, 2) ||
+	    freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_LAST_QP, 1) ||
+	    !freerdp_av2_context_reset(enc, width, height))
+		goto fail;
+
+	for (uint32_t f = 0; f < frames; f++)
+	{
+		/* 8x8 blocks moving 4 pixels a frame, and a bar that changes its colour */
+		for (uint32_t y = 0; y < height; y++)
+		{
+			for (uint32_t x = 0; x < width; x++)
+			{
+				const BOOL first = ((((x + 4 * f) / 8) + (y / 8)) % 2) == 0;
+				uint32_t color = first ? FreeRDPGetColor(format, 0xA0, 0x60, 0x60, 0xFF)
+				                       : FreeRDPGetColor(format, 0x60, 0x60, 0xA0, 0xFF);
+				if (y < 8)
+					color = FreeRDPGetColor(format, (BYTE)(f * 7), 0x80, 0x20, 0xFF);
+				if (!FreeRDPWriteColor(&src[y * stride + x * bpp], format, color))
+					goto fail;
+			}
+		}
+
+		RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+		const RECTANGLE_16 rect = { .left = 0, .top = 0, .right = width, .bottom = height };
+		uint8_t* dst = nullptr;
+		uint32_t dstsize = 0;
+		const INT32 crc = freerdp_av2_compress(enc, src, format, stride, width, height, &rect, &dst,
+		                                       &dstsize, &meta);
+		free_h264_metablock(&meta);
+		if ((crc <= 0) || !dst || (dstsize == 0))
+			goto fail;
+		qps[f] = freerdp_av2_context_get_option(enc, FREERDP_AV2_CONTEXT_OPTION_LAST_QP);
+	}
+	rc = TRUE;
+
+fail:
+	freerdp_av2_context_free(enc);
+	free(src);
+	return rc;
+}
+
+/* FREERDP_AV2_CONTEXT_OPTION_FIXED_QP: without it the key frame is far finer than the qp; with
+ * it every frame is at the qp, or 2 steps coarser (the key and golden frames), none finer */
+WINPR_ATTR_NODISCARD
+static BOOL testFixedQp(uint32_t width, uint32_t height)
+{
+	enum
+	{
+		FRAMES = 40
+	};
+	const UINT32 qp = 120;
+	UINT32 boosted[FRAMES] = WINPR_C_ARRAY_INIT;
+	UINT32 fixed[FRAMES] = WINPR_C_ARRAY_INIT;
+	if (!encodeQps(FALSE, qp, width, height, boosted, FRAMES) ||
+	    !encodeQps(TRUE, qp, width, height, fixed, FRAMES))
+		return FALSE;
+
+	size_t atQp = 0;
+	BOOL ok = TRUE;
+	for (size_t f = 0; f < FRAMES; f++)
+	{
+		(void)fprintf(stderr, "[%s] frame %" PRIuz ": qp %" PRIu32 ", fixed %" PRIu32 "\n",
+		              __func__, f, boosted[f], fixed[f]);
+		if ((fixed[f] < qp) || (fixed[f] > qp + 2))
+			ok = FALSE;
+		if (fixed[f] == qp)
+			atQp++;
+	}
+	/* the key frame and the golden frames are the only ones off the qp */
+	if (atQp + 1 + (FRAMES - 2) / 32 < FRAMES)
+		ok = FALSE;
+	/* without it libavm codes the key frame finer, by far */
+	if (boosted[0] + 40 > qp)
+		ok = FALSE;
+	if (!ok)
+		(void)fprintf(stderr, "[%s] the frames' qp are not as a fixed qp has them\n", __func__);
+	return ok;
+}
+
 /* A build that decodes in these tests must say so, the client offers AV2 only then */
 static BOOL testSupported(void)
 {
@@ -452,6 +556,8 @@ int TestFreeRDPCodecAV2(int argc, char* argv[])
 	if (!testSequence(64, 64, 4))
 		return -1;
 	if (!testTuning(128, 64))
+		return -1;
+	if (!testFixedQp(128, 64))
 		return -1;
 
 	return 0;

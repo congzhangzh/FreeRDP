@@ -434,8 +434,13 @@ static int shadow_encoder_init_av2(rdpShadowEncoder* encoder, UINT32 codecs)
 		goto fail;
 
 	const rdpShadowServer* server = encoder->server;
+	/* a fixed qp is constant quality, whatever the rate control says */
+	const FREERDP_AV2_RATECONTROL mode =
+	    server->AV2FixedQP ? FREERDP_AV2_Q : server->AV2RateControlMode;
 	if (!freerdp_av2_context_set_option(encoder->av2, FREERDP_AV2_CONTEXT_OPTION_RATECONTROL,
-	                                    server->AV2RateControlMode))
+	                                    mode) ||
+	    !freerdp_av2_context_set_option(encoder->av2, FREERDP_AV2_CONTEXT_OPTION_FIXED_QP,
+	                                    server->AV2FixedQP ? 1 : 0))
 		goto fail;
 	/* 0: constant quality, the target stays libavm's and goes unused */
 	if ((server->AV2BitRate > 0) &&

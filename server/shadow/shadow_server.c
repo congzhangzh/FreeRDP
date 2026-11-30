@@ -276,7 +276,8 @@ static BOOL shadow_server_parse_av_mode(const char* text, UINT32* mode)
  *   av1: rate-control:vbr|cbr|cq|q, bitrate:<kbit/s>, cq-level:<0-63>, threads:<0-64>,
  *        cpu-used:<0-12>, tile-columns:<0-6> (log2)
  *   av2: rate-control:vbr|cbr|cq|q, bitrate:<kbit/s>, qp:<0-255>, threads:<1-64>,
- *        cpu-used:<0-10>, tile-columns:<0-6> (log2), dpb-size:<1-16>
+ *        cpu-used:<0-10>, tile-columns:<0-6> (log2), dpb-size:<1-16>, fixed-qp:on|off (on: every
+ *        frame at qp, in q mode whatever rate-control says)
  *   hevc: rate-control:vbr, bitrate:<kbit/s>
  * The same value comes from FREERDP_SHADOW_CODEC (the environment, the configuration file).
  * 0 for av1 cq-level and threads and av2 qp is the library's own. Nothing changes unless the
@@ -305,6 +306,7 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 	UINT32 av2Speed = server->AV2Speed;
 	UINT32 av2TileColumns = server->AV2TileColumns;
 	UINT32 av2DpbSize = server->AV2DpbSize;
+	BOOL av2FixedQP = server->AV2FixedQP;
 #endif
 #if defined(WITH_GFX_AZURE)
 	FREERDP_HEVC_RATECONTROL hevcMode = server->HEVCRateControlMode;
@@ -375,6 +377,15 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 				ok = shadow_server_parse_u32(v, 0, 6, &av2TileColumns);
 			else if ((v = shadow_server_after(rest, "dpb-size:")) != nullptr)
 				ok = shadow_server_parse_u32(v, 1, 16, &av2DpbSize);
+			else if ((v = shadow_server_after(rest, "fixed-qp:")) != nullptr)
+			{
+				if (strcmp(v, "on") == 0)
+					av2FixedQP = TRUE;
+				else if (strcmp(v, "off") == 0)
+					av2FixedQP = FALSE;
+				else
+					ok = FALSE;
+			}
 			else
 				ok = FALSE;
 		}
@@ -423,6 +434,7 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 	server->AV2Speed = av2Speed;
 	server->AV2TileColumns = av2TileColumns;
 	server->AV2DpbSize = av2DpbSize;
+	server->AV2FixedQP = av2FixedQP;
 #endif
 #if defined(WITH_GFX_AZURE)
 	server->HEVCRateControlMode = hevcMode;
@@ -1870,6 +1882,8 @@ static void shadow_server_encoder_defaults(rdpShadowServer* server)
 	server->AV2Speed = 10;
 	server->AV2TileColumns = 1;
 	server->AV2DpbSize = 4;
+	/* the key and golden frames finer, as libavm codes them in q mode */
+	server->AV2FixedQP = FALSE;
 #endif
 }
 

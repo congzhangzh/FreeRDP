@@ -375,6 +375,14 @@ extern "C"
 		 *  after the others; FALSE: the server's order (GfxCodecOrder)
 		 *  @since version 3.34.0 */
 		BOOL GfxFollowClientCapsOrder;
+#if defined(WITH_GFX_AV2)
+		/** av2:fixed-qp (FREERDP_AV2_CONTEXT_OPTION_FIXED_QP): every frame at AV2QP, in constant
+		 *  quality; FALSE, the default: libavm codes the key and golden frames finer
+		 *  @since version 3.34.0 */
+		BOOL AV2FixedQP;
+#else
+	    BOOL reservedAV2FixedQP;
+#endif
 	};
 
 	struct rdp_shadow_surface

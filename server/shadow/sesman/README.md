@@ -115,6 +115,7 @@ Environment=FREERDP_SHADOW_CODEC=av1:rate-control:cq,av1:cq-level:26,av1:bitrate
 | `av2:cpu-used` | 10 | 0 (slowest) to 10 |
 | `av2:tile-columns` | 1 | log2, 0 to 6: 1 is two columns |
 | `av2:dpb-size` | 4 | reference frames, 1 to 16; libavm keeps 8, each a whole frame |
+| `av2:fixed-qp` | `off` | `on`: every frame at `av2:qp`, the key and golden frames too (libavm adds 2 steps to them at 8 bits), always in `q` |
 | `h264:rate-control` | `vbr` | `vbr` or `cqp` (H.264 has no other mode) |
 | `h264:bitrate` | 10000 | kbit/s, for `vbr` |
 | `h264:qp` | 0 | 0 to 51, for `cqp` |

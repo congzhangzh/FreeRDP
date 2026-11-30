@@ -53,8 +53,15 @@ extern "C"
 		FREERDP_AV2_CONTEXT_OPTION_SPEED,       /**< libavm's cpu-used, 0 (slowest) to 10;
 		                                             UINT32_MAX for 9 (realtime) or 6 */
 		FREERDP_AV2_CONTEXT_OPTION_TILE_COLUMNS, /**< log2 of the tile columns, 0 to 6 */
-		FREERDP_AV2_CONTEXT_OPTION_DPB_SIZE      /**< reference frames kept, 1 to 16; 0 leaves
+		FREERDP_AV2_CONTEXT_OPTION_DPB_SIZE,     /**< reference frames kept, 1 to 16; 0 leaves
 		                                              libavm's 8 */
+		FREERDP_AV2_CONTEXT_OPTION_FIXED_QP,     /**< 1: in FREERDP_AV2_Q every frame at the qp,
+		                                              the key and golden frames too (libavm's
+		                                              fixed qp offsets, all 0; libavm still codes
+		                                              those 2 steps coarser at 8 bits); 0, the
+		                                              default: libavm codes them finer */
+		FREERDP_AV2_CONTEXT_OPTION_LAST_QP       /**< read only: the quantizer (base qindex) of
+		                                              the last frame encoded */
 	} FREERDP_AV2_CONTEXT_OPTION;
 
 	/** @brief Set a codec option

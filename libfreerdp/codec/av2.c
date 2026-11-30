@@ -92,6 +92,7 @@ struct S_FREERDP_AV2_CONTEXT
 	UINT32 speed;       /* FREERDP_AV2_CONTEXT_OPTION_SPEED, UINT32_MAX: by usage */
 	UINT32 tileColumns; /* FREERDP_AV2_CONTEXT_OPTION_TILE_COLUMNS, log2 */
 	UINT32 dpbSize;     /* FREERDP_AV2_CONTEXT_OPTION_DPB_SIZE, 0: libavm's */
+	BOOL fixedQp;       /* FREERDP_AV2_CONTEXT_OPTION_FIXED_QP */
 #endif
 	avm_codec_flags_t flags;
 	avm_codec_iface_t* iface;
@@ -247,6 +248,13 @@ BOOL freerdp_av2_context_set_option(FREERDP_AV2_CONTEXT* av2, FREERDP_AV2_CONTEX
 				return FALSE;
 			av2->dpbSize = value;
 			break;
+		case FREERDP_AV2_CONTEXT_OPTION_FIXED_QP:
+			if (!av2->encoder || (value > 1))
+				return FALSE;
+			av2->fixedQp = (value != 0);
+			break;
+		case FREERDP_AV2_CONTEXT_OPTION_LAST_QP:
+			return FALSE; /* read only */
 		default:
 			WLog_Print(av2->log, WLOG_ERROR, "Unknown FREERDP_AV2_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
@@ -317,6 +325,19 @@ UINT32 freerdp_av2_context_get_option(FREERDP_AV2_CONTEXT* av2, FREERDP_AV2_CONT
 			if (!av2->encoder)
 				return 0;
 			return av2->dpbSize;
+		case FREERDP_AV2_CONTEXT_OPTION_FIXED_QP:
+			if (!av2->encoder)
+				return 0;
+			return av2->fixedQp ? 1 : 0;
+		case FREERDP_AV2_CONTEXT_OPTION_LAST_QP:
+		{
+			int qindex = 0;
+			if (!av2->encoder || !av2->initialized ||
+			    (avm_codec_control(&av2->ctx, AVME_GET_LAST_QUANTIZER, &qindex) != AVM_CODEC_OK) ||
+			    (qindex < 0))
+				return 0;
+			return (UINT32)qindex;
+		}
 		default:
 			WLog_Print(av2->log, WLOG_ERROR, "Unknown FREERDP_AV2_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
@@ -874,6 +895,17 @@ BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 he
 			}
 		}
 
+		/* Fixed qp: libavm's fixed qp offsets, all 0, so the key frame and the golden frames
+		 * (every 32nd) keep the qp too, where q mode codes them finer (qp 120: the key frame at
+		 * 36, the golden frames at 103); libavm then adds its own 2 steps to them at 8 bits
+		 * (apply_tcq_qp_offset, libavm 060f61204). libavm takes the offsets in q mode only. */
+		const BOOL fixed = av2->fixedQp && (av2->ecfg.rc_end_usage == AVM_Q);
+		if (av2->fixedQp && !fixed)
+			WLog_Print(av2->log, WLOG_WARN, "a fixed qp needs constant quality (q): not fixed");
+		av2->ecfg.use_fixed_qp_offsets = fixed ? 1 : 0;
+		for (size_t x = 0; x < ARRAYSIZE(av2->ecfg.fixed_qp_offsets); x++)
+			av2->ecfg.fixed_qp_offsets[x] = fixed ? 0 : -1;
+
 		const avm_codec_err_t rc =
 		    avm_codec_enc_init(&av2->ctx, av2->iface, &av2->ecfg, av2->flags);
 		if (rc != AVM_CODEC_OK)
@@ -927,9 +959,10 @@ BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 he
 		static const char* const modes[] = { "vbr", "cbr", "cq", "q" };
 		const UINT32 mode = (UINT32)av2->ecfg.rc_end_usage;
 		WLog_Print(av2->log, WLOG_DEBUG,
-		           "AV2 encoder %" PRIu32 "x%" PRIu32 ": %s, qp %" PRIu32 ", %" PRIu32
+		           "AV2 encoder %" PRIu32 "x%" PRIu32 ": %s, qp %" PRIu32 "%s, %" PRIu32
 		           " kbit/s, cpu-used %d, %u thread(s), %d tile column(s), dpb-size %" PRIu32,
 		           width, height, (mode < ARRAYSIZE(modes)) ? modes[mode] : "?", av2->qp,
+		           (av2->ecfg.use_fixed_qp_offsets != 0) ? " fixed" : "",
 		           av2->ecfg.rc_target_bitrate, cpuUsed, av2->ecfg.g_threads, 1 << av2->tileColumns,
 		           av2->dpbSize);
 

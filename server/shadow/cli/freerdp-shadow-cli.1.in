@@ -55,7 +55,9 @@ h264: rate-control:vbr|cqp, bitrate, qp:<0-51>;
 av1: rate-control:vbr|cbr|cq|q, bitrate, cq-level:<0-63>, threads:<0-64>, cpu-used:<0-12>,
 tile-columns:<0-6>;
 av2: rate-control:vbr|cbr|cq|q, bitrate, qp:<0-255>, threads:<1-64>, cpu-used:<0-10>,
-tile-columns:<0-6>, dpb-size:<1-16>;
+tile-columns:<0-6>, dpb-size:<1-16>, fixed-qp:on|off (on: every frame at qp, the key and
+golden frames too, in constant quality q whatever rate-control says; off, the default: libavm
+codes those finer);
 hevc: rate-control:vbr, bitrate. A key it does not name keeps its default; a wrong key or value
 is an error and changes nothing. The same value can come from FREERDP_SHADOW_CODEC in the
 configuration file and in the environment: the file's keys first, the environment's over them,

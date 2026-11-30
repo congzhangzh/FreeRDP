@@ -39,6 +39,7 @@ typedef struct
 	UINT32 av2Speed;
 	UINT32 av2TileColumns;
 	UINT32 av2DpbSize;
+	BOOL av2FixedQP;
 #endif
 #if defined(WITH_GFX_AZURE)
 	FREERDP_HEVC_RATECONTROL hevcMode;
@@ -68,6 +69,7 @@ static void get_fields(const rdpShadowServer* server, FIELDS* fields)
 	fields->av2Speed = server->AV2Speed;
 	fields->av2TileColumns = server->AV2TileColumns;
 	fields->av2DpbSize = server->AV2DpbSize;
+	fields->av2FixedQP = server->AV2FixedQP;
 #endif
 #if defined(WITH_GFX_AZURE)
 	fields->hevcMode = server->HEVCRateControlMode;
@@ -107,7 +109,8 @@ static BOOL expect_defaults(void)
 #if defined(WITH_GFX_AV2)
 	ok = ok && (server->AV2RateControlMode == FREERDP_AV2_Q) && (server->AV2BitRate == 10000) &&
 	     (server->AV2QP == 120) && (server->AV2Threads >= 1) && (server->AV2Threads <= 4) &&
-	     (server->AV2Speed == 10) && (server->AV2TileColumns == 1) && (server->AV2DpbSize == 4);
+	     (server->AV2Speed == 10) && (server->AV2TileColumns == 1) && (server->AV2DpbSize == 4) &&
+	     !server->AV2FixedQP;
 #endif
 	shadow_server_free(server);
 	if (!ok)
@@ -267,6 +270,12 @@ static void av2_owner(FIELDS* f)
 	f->av2BitRate = 3000;
 }
 
+static void av2_fixed(FIELDS* f)
+{
+	f->av2QP = 130;
+	f->av2FixedQP = TRUE;
+}
+
 static void av2_limits(FIELDS* f)
 {
 	f->av2QP = 255;
@@ -387,6 +396,9 @@ int TestShadowCodecOptions(int argc, char* argv[])
 	ok = expect("av2 tile-columns 7", "/codec:av2:tile-columns:7", FALSE, nullptr) && ok;
 	ok = expect("av2 dpb-size 0", "/codec:av2:dpb-size:0", FALSE, nullptr) && ok;
 	ok = expect("av2 cq-level", "/codec:av2:cq-level:20", FALSE, nullptr) && ok;
+	ok = expect("av2 fixed qp", "/codec:av2:fixed-qp:on,av2:qp:130", TRUE, av2_fixed) && ok;
+	ok = expect("av2 fixed qp off", "/codec:av2:fixed-qp:on,av2:fixed-qp:off", TRUE, nullptr) && ok;
+	ok = expect("av2 fixed qp yes", "/codec:av2:fixed-qp:yes", FALSE, nullptr) && ok;
 #else
 	ok &= expect("av2 not built in", "/codec:av2:bitrate:500", FALSE, nullptr);
 #endif
