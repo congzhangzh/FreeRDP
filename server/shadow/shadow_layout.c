@@ -78,3 +78,44 @@ BOOL shadow_layout_update(SHADOW_LAYOUT* stored, UINT32* version, const SHADOW_L
 		*version = 1;
 	return TRUE;
 }
+
+UINT32 shadow_layout_gfx_monitors(const MONITOR_DEF* monitors, UINT32 count, UINT32 selected,
+                                  BOOL all, UINT32 width, UINT32 height, MONITOR_DEF* out,
+                                  UINT32 max)
+{
+	WINPR_ASSERT(out);
+	WINPR_ASSERT(max > 0);
+
+	if (!all || !monitors || (count == 0))
+	{
+		out[0] = (MONITOR_DEF){ .left = 0,
+			                    .top = 0,
+			                    .right = WINPR_ASSERTING_INT_CAST(INT32, width) - 1,
+			                    .bottom = WINPR_ASSERTING_INT_CAST(INT32, height) - 1,
+			                    .flags = MONITOR_PRIMARY };
+		return 1;
+	}
+
+	const UINT32 n = MIN(count, max);
+	UINT32 primary = (selected < n) ? selected : 0;
+	for (UINT32 index = 0; index < n; index++)
+	{
+		if ((monitors[index].flags & MONITOR_PRIMARY) != 0)
+		{
+			primary = index;
+			break;
+		}
+	}
+	const INT32 x = monitors[primary].left;
+	const INT32 y = monitors[primary].top;
+	for (UINT32 index = 0; index < n; index++)
+	{
+		const MONITOR_DEF* monitor = &monitors[index];
+		out[index] = (MONITOR_DEF){ .left = monitor->left - x,
+			                        .top = monitor->top - y,
+			                        .right = monitor->right - x,
+			                        .bottom = monitor->bottom - y,
+			                        .flags = (index == primary) ? MONITOR_PRIMARY : 0 };
+	}
+	return n;
+}

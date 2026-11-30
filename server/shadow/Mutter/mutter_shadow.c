@@ -69,6 +69,7 @@
 #endif
 
 #include "mutter_shadow.h"
+#include "../shadow_layout.h"
 
 #define TAG SERVER_TAG("shadow.mutter")
 
@@ -1134,37 +1135,28 @@ static void mutter_set_monitor_size(mutterShadowSubsystem* mutter)
 	 * /monitors:<index> keeps one monitor, the whole desktop, as before. */
 	const rdpShadowServer* server = subsystem->server;
 	const BOOL one = server && (server->monitorsChoice == SHADOW_MONITORS_CHOICE_ONE);
-	UINT32 count = 0;
-	if (mutter->virtualMonitor && (mutter->outputCount > 1) && !one)
+	if (mutter->virtualMonitor)
 	{
-		for (UINT32 i = 0; (i < mutter->outputCount) && (count < ARRAYSIZE(subsystem->monitors));
-		     i++)
+		/* shadow_layout.c, where the tests reach it */
+		SHADOW_LAYOUT_OUTPUT outputs[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+		const UINT32 count = MIN(mutter->outputCount, MUTTER_SHADOW_MAX_MONITORS);
+		for (UINT32 i = 0; i < count; i++)
 		{
 			const mutterOutput* output = &mutter->outputs[i];
-			if (!output->used || !output->haveFormat)
-				continue;
-			subsystem->monitors[count++] =
-			    (MONITOR_DEF){ .left = output->x,
-				               .top = output->y,
-				               .right = output->x + (INT32)output->width - 1,
-				               .bottom = output->y + (INT32)output->height - 1,
-				               .flags = output->primary ? MONITOR_PRIMARY : 0 };
+			outputs[i] = (SHADOW_LAYOUT_OUTPUT){ .x = output->x,
+				                                 .y = output->y,
+				                                 .width = output->width,
+				                                 .height = output->height,
+				                                 .primary = output->primary,
+				                                 .ready = output->used && output->haveFormat };
 		}
-	}
-	if (count > 1)
-	{
-		subsystem->numMonitors = count;
+		subsystem->numMonitors =
+		    shadow_layout_output_monitors(outputs, count, one, mutter->width, mutter->height,
+		                                  subsystem->monitors, ARRAYSIZE(subsystem->monitors));
 		subsystem->selectedMonitor = 0;
 	}
 	else
 	{
-		if (mutter->virtualMonitor)
-		{
-			/* one virtual monitor (or one with a picture yet): the whole desktop */
-			subsystem->numMonitors = 1;
-			subsystem->selectedMonitor = 0;
-			subsystem->monitors[0] = (MONITOR_DEF){ .flags = MONITOR_PRIMARY };
-		}
 		MONITOR_DEF* monitor = &subsystem->monitors[subsystem->selectedMonitor];
 
 		/* the surface has the size of the frames */

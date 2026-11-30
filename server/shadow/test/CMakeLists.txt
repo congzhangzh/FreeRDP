@@ -19,6 +19,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowPipeline.c
     TestShadowMonitors.c
     TestShadowLayout.c
+    TestShadowMonitorList.c
     TestShadowGfxFrameId.c
     TestShadowCapsOrder.c
 )

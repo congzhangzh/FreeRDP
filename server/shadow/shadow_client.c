@@ -44,6 +44,7 @@
 #endif
 
 #include "shadow.h"
+#include "shadow_layout.h"
 #include "shadow_rfx_dirty.h"
 #include "shadow_autodetect.h"
 #include "shadow_stats_ipc.h"
@@ -326,38 +327,11 @@ static UINT32 shadow_client_gfx_monitors(const rdpShadowClient* client, MONITOR_
 	WINPR_ASSERT(server);
 	WINPR_ASSERT(subsystem);
 
-	if (!shadow_screen_all_monitors(server))
-	{
-		monitors[0] = (MONITOR_DEF){ .left = 0,
-			                         .top = 0,
-			                         .right = WINPR_ASSERTING_INT_CAST(INT32, width) - 1,
-			                         .bottom = WINPR_ASSERTING_INT_CAST(INT32, height) - 1,
-			                         .flags = MONITOR_PRIMARY };
-		return 1;
-	}
-
-	const UINT32 count = MIN(MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors)), max);
-	UINT32 primary = (subsystem->selectedMonitor < count) ? subsystem->selectedMonitor : 0;
-	for (UINT32 index = 0; index < count; index++)
-	{
-		if ((subsystem->monitors[index].flags & MONITOR_PRIMARY) != 0)
-		{
-			primary = index;
-			break;
-		}
-	}
-	const INT32 x = subsystem->monitors[primary].left;
-	const INT32 y = subsystem->monitors[primary].top;
-	for (UINT32 index = 0; index < count; index++)
-	{
-		const MONITOR_DEF* monitor = &subsystem->monitors[index];
-		monitors[index] = (MONITOR_DEF){ .left = monitor->left - x,
-			                             .top = monitor->top - y,
-			                             .right = monitor->right - x,
-			                             .bottom = monitor->bottom - y,
-			                             .flags = (index == primary) ? MONITOR_PRIMARY : 0 };
-	}
-	return count;
+	/* shadow_layout.c, where the tests reach it */
+	return shadow_layout_gfx_monitors(
+	    subsystem->monitors, MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors)),
+	    subsystem->selectedMonitor, shadow_screen_all_monitors(server), width, height, monitors,
+	    max);
 }
 
 WINPR_ATTR_NODISCARD
