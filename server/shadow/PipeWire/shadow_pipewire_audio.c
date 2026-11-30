@@ -23,7 +23,10 @@
  *   applications -> default sink -> its monitor -> capture stream -> rdpsnd -> clients
  *   client's microphone -> audin -> ring -> virtual source -> applications
  *
- * On a machine without one, WirePlumber's Dummy Output is the default sink. The virtual
+ * On a machine without one, the default sink is a Dummy Output, but only once something starts
+ * pipewire-pulse (GNOME does, a headless KDE Plasma may not have yet): a session with no sink
+ * at all gets the server's own, a null sink "FreeRDP speaker" (node freerdp-speaker), made when
+ * the session has none, while the server runs, and gone with it. The virtual
  * source is the node "freerdp-microphone": to the session's applications an ordinary
  * microphone, there only while clients are connected and one of them sends samples.
  *
@@ -77,6 +80,10 @@
 /* another client's microphone may take over after this much silence */
 #define MIC_TAKEOVER_MS 1000
 
+/* the server's own sink, for a session with none */
+#define SPEAKER_NODE "freerdp-speaker"
+#define SPEAKER_MAX_SINKS 64
+
 static const AUDIO_FORMAT sound_offered_formats[] = {
 	{ WAVE_FORMAT_OPUS, SOUND_CHANNELS, SOUND_RATE, 12000, 1, 16, 0, nullptr },
 	{ WAVE_FORMAT_PCM, SOUND_CHANNELS, SOUND_RATE, (SOUND_RATE * SOUND_FRAME_BYTES),
@@ -110,6 +117,16 @@ struct s_shadow_pipewire_audio
 	UINT64 logged;
 
 	volatile LONG clients;
+
+	/* the session's sinks (Audio/Sink nodes but ours), from the registry; the server's own
+	 * when there are none, after the registry's first listing */
+	struct pw_registry* registry;
+	struct spa_hook registryListener;
+	uint32_t sinks[SPEAKER_MAX_SINKS];
+	size_t sinkCount;
+	int listedSeq;
+	BOOL listed;
+	struct pw_proxy* speaker;
 
 	/* microphone: mono samples between the audin thread and the source */
 	struct pw_stream* mic;
@@ -514,6 +531,87 @@ BOOL shadow_pipewire_audio_microphone(ShadowPipewireAudio* audio, rdpShadowClien
 	return TRUE;
 }
 
+/* loop thread: the server's own sink, when the session has none */
+static void speaker_follow(ShadowPipewireAudio* audio)
+{
+	WINPR_ASSERT(audio);
+	if (!audio->listed || audio->speaker || (audio->sinkCount > 0) || !audio->core)
+		return;
+
+	struct pw_properties* props = pw_properties_new(
+	    "factory.name", "support.null-audio-sink", PW_KEY_NODE_NAME, SPEAKER_NODE,
+	    PW_KEY_NODE_DESCRIPTION, "FreeRDP speaker", PW_KEY_MEDIA_CLASS, "Audio/Sink",
+	    "audio.position", "FL,FR", "audio.rate", "48000",
+	    /* below any sound card: a real sink that comes later becomes the default */
+	    "priority.session", "100", "priority.driver", "100",
+	    /* the node goes with this connection, that is with the server */
+	    PW_KEY_OBJECT_LINGER, "false", nullptr);
+	if (!props)
+		return;
+	audio->speaker = pw_core_create_object(audio->core, "adapter", PW_TYPE_INTERFACE_Node,
+	                                       PW_VERSION_NODE, &props->dict, 0);
+	pw_properties_free(props);
+	if (!audio->speaker)
+	{
+		WLog_WARN(TAG, "sound: the session has no sound output, and the server could not make "
+		               "its own: no sound");
+		return;
+	}
+	WLog_INFO(TAG, "sound: the session has no sound output: the server made its own, "
+	               "\"FreeRDP speaker\"");
+}
+
+/* loop thread */
+static void registry_global(void* data, uint32_t id, WINPR_ATTR_UNUSED uint32_t permissions,
+                            const char* type, WINPR_ATTR_UNUSED uint32_t version,
+                            const struct spa_dict* props)
+{
+	ShadowPipewireAudio* audio = data;
+	WINPR_ASSERT(audio);
+	if (!type || (strcmp(type, PW_TYPE_INTERFACE_Node) != 0) || !props)
+		return;
+	const char* mediaClass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+	const char* name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+	if (!mediaClass || (strcmp(mediaClass, "Audio/Sink") != 0) ||
+	    (name && (strcmp(name, SPEAKER_NODE) == 0)))
+		return;
+	if (audio->sinkCount < ARRAYSIZE(audio->sinks))
+		audio->sinks[audio->sinkCount++] = id;
+}
+
+/* loop thread */
+static void registry_global_remove(void* data, uint32_t id)
+{
+	ShadowPipewireAudio* audio = data;
+	WINPR_ASSERT(audio);
+	for (size_t x = 0; x < audio->sinkCount; x++)
+	{
+		if (audio->sinks[x] != id)
+			continue;
+		audio->sinks[x] = audio->sinks[--audio->sinkCount];
+		/* the session's last sink went (a headset unplugged): ours from now on */
+		speaker_follow(audio);
+		return;
+	}
+}
+
+static const struct pw_registry_events audio_registry_events = {
+	PW_VERSION_REGISTRY_EVENTS,
+	.global = registry_global,
+	.global_remove = registry_global_remove,
+};
+
+/* loop thread: the registry's first listing is complete */
+static void audio_on_core_done(void* data, uint32_t id, int seq)
+{
+	ShadowPipewireAudio* audio = data;
+	WINPR_ASSERT(audio);
+	if ((id != PW_ID_CORE) || audio->listed || (seq != audio->listedSeq))
+		return;
+	audio->listed = TRUE;
+	speaker_follow(audio);
+}
+
 static void audio_on_core_error(WINPR_ATTR_UNUSED void* data, uint32_t id,
                                 WINPR_ATTR_UNUSED int seq, WINPR_ATTR_UNUSED int res,
                                 const char* message)
@@ -523,6 +621,7 @@ static void audio_on_core_error(WINPR_ATTR_UNUSED void* data, uint32_t id,
 
 static const struct pw_core_events audio_core_events = {
 	PW_VERSION_CORE_EVENTS,
+	.done = audio_on_core_done,
 	.error = audio_on_core_error,
 };
 
@@ -601,6 +700,14 @@ ShadowPipewireAudio* shadow_pipewire_audio_new(rdpShadowSubsystem* subsystem)
 	if (audio->core)
 	{
 		pw_core_add_listener(audio->core, &audio->coreListener, &audio_core_events, audio);
+		/* the session's sinks: the server makes its own when there are none */
+		audio->registry = pw_core_get_registry(audio->core, PW_VERSION_REGISTRY, 0);
+		if (audio->registry)
+		{
+			pw_registry_add_listener(audio->registry, &audio->registryListener,
+			                         &audio_registry_events, audio);
+			audio->listedSeq = pw_core_sync(audio->core, PW_ID_CORE, 0);
+		}
 		ready = TRUE;
 	}
 	pw_thread_loop_unlock(audio->loop);
@@ -627,6 +734,10 @@ void shadow_pipewire_audio_free(ShadowPipewireAudio* audio)
 		pw_stream_destroy(audio->mic);
 	if (audio->capture)
 		pw_stream_destroy(audio->capture);
+	if (audio->speaker)
+		pw_proxy_destroy(audio->speaker);
+	if (audio->registry)
+		pw_proxy_destroy((struct pw_proxy*)audio->registry);
 	if (audio->core)
 		pw_core_disconnect(audio->core);
 	if (audio->context)
