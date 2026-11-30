@@ -333,6 +333,15 @@ if(WITH_KVAZAAR)
   list(APPEND CODEC_SRCS h264_kvazaar.c)
   include_directories(SYSTEM ${KVAZAAR_INCLUDE_DIRS})
   list(APPEND CODEC_LIBS ${KVAZAAR_LINK_LIBRARIES})
+  if(NOT BUILD_SHARED_LIBS)
+    # a static libkvazaar needs its own libraries (pkg-config Libs.private: threads, libm) at the
+    # program's link, which a static libfreerdp passes on
+    foreach(lib ${KVAZAAR_STATIC_LIBRARIES})
+      if(NOT lib STREQUAL "kvazaar")
+        list(APPEND CODEC_LIBS ${lib})
+      endif()
+    endforeach()
+  endif()
   freerdp_pc_add_requires_private("kvazaar")
 endif()
 
