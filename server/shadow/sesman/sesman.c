@@ -99,6 +99,7 @@
  * sway; read as the user, in the user's home */
 #define DESKTOP_FILE ".config/freerdp/sesman/desktop"
 #define DESKTOP_WORD_MAX 32
+#define DESKTOP_READ_MS 2000 /* a file that blocks (a FIFO, a stuck mount) is no choice */
 
 typedef enum
 {
@@ -404,7 +405,8 @@ static Desktop desktop_parse(const char* word)
 }
 
 /* The first word of the user's DESKTOP_FILE, in lower case; false without one. Read as the user:
- * root would follow a link of the user's to a file only root may read. */
+ * root would follow a link of the user's to a file only root may read. Only a regular file, and
+ * within DESKTOP_READ_MS: anything else would hold this connection (and its UDP relay slot). */
 static bool desktop_file_word(const struct passwd* pw, char* word, size_t size)
 {
 	int fds[2];
@@ -425,21 +427,40 @@ static bool desktop_file_word(const struct passwd* pw, char* word, size_t size)
 			_exit(1);
 		char path[PATH_MAX];
 		snprintf(path, sizeof(path), "%s/" DESKTOP_FILE, pw->pw_dir);
-		FILE* f = fopen(path, "r");
-		if (!f)
+		const int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		struct stat st;
+		if ((fd < 0) || (fstat(fd, &st) < 0) || !S_ISREG(st.st_mode))
 			_exit(1);
-		char text[DESKTOP_WORD_MAX];
-		const int got = fscanf(f, "%31s", text);
-		fclose(f);
-		if (got != 1)
-			text[0] = '\0';
-		const ssize_t put = write(fds[1], text, strlen(text));
+		char text[DESKTOP_WORD_MAX + 1] = { 0 };
+		const ssize_t got = read(fd, text, DESKTOP_WORD_MAX);
+		close(fd);
+		if (got < 0)
+			_exit(1);
+		/* the first word */
+		size_t start = 0;
+		while (text[start] && isspace((unsigned char)text[start]))
+			start++;
+		size_t end = start;
+		while (text[end] && !isspace((unsigned char)text[end]))
+			end++;
+		const ssize_t put = write(fds[1], &text[start], end - start);
 		_exit(put < 0 ? 1 : 0);
 	}
 	close(fds[1]);
 	size_t len = 0;
+	bool late = false;
+	const time_t end = time(NULL) + (DESKTOP_READ_MS + 999) / 1000;
 	while (len + 1 < size)
 	{
+		struct pollfd p = { .fd = fds[0], .events = POLLIN };
+		const int ready = poll(&p, 1, DESKTOP_READ_MS);
+		if ((ready < 0) && (errno == EINTR))
+			continue;
+		if ((ready == 0) || (time(NULL) > end))
+		{
+			late = true;
+			break;
+		}
 		const ssize_t n = read(fds[0], word + len, size - 1 - len);
 		if (n > 0)
 			len += (size_t)n;
@@ -450,6 +471,16 @@ static bool desktop_file_word(const struct passwd* pw, char* word, size_t size)
 	}
 	close(fds[0]);
 	word[len] = '\0';
+	if (late)
+	{
+		(void)kill(pid, SIGKILL);
+		logmsg("~%s/" DESKTOP_FILE " could not be read within %d ms: no choice", pw->pw_name,
+		       DESKTOP_READ_MS);
+		/* not waited for: a reader stuck in a hung mount dies only when the mount answers;
+		 * this connection's process ends soon, and init takes the helper */
+		(void)waitpid(pid, NULL, WNOHANG);
+		return false;
+	}
 	int status = 0;
 	while (waitpid(pid, &status, 0) < 0)
 	{
