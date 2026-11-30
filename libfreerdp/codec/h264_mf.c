@@ -1460,6 +1460,13 @@ static BOOL mf_init(H264_CONTEXT* h264)
 		return FALSE;
 	}
 
+	/* its encoder makes H.264 only: an HEVC encoder is the next subsystem's */
+	if (h264->Compressor && h264->hevc)
+	{
+		WLog_Print(h264->log, WLOG_DEBUG, "MediaFoundation encodes H.264 only, not used for HEVC");
+		return FALSE;
+	}
+
 	/* the output types are 8-bit (IYUV, NV12): leave 10-bit HEVC to the next subsystem */
 	if (h264->hevcBitDepth > 8)
 	{

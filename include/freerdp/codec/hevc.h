@@ -37,7 +37,7 @@ extern "C"
 		FREERDP_HEVC_VBR, /**< Variable Bit Rate (VBR) mode */
 		FREERDP_HEVC_CBR, /**< Constant Bit Rate (CBR) mode */
 		FREERDP_HEVC_CQ,  /**< Constrained Quality (CQ)  mode */
-		FREERDP_HEVC_Q    /**< Constant Quality (Q) mode */
+		FREERDP_HEVC_Q /**< Constant Quality (Q) mode: a fixed QP, FREERDP_HEVC_CONTEXT_OPTION_QP */
 	} FREERDP_HEVC_RATECONTROL;
 
 	/** @since version 3.34,0 */
@@ -48,9 +48,11 @@ extern "C"
 		FREERDP_HEVC_CONTEXT_OPTION_BITRATE,     /**< target bitrate in bit/s */
 		FREERDP_HEVC_CONTEXT_OPTION_USAGETYPE, /**< the encoder's usage (good quality, realtime) */
 		FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL,  /**< hardware acceleration support */
-		FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH  /**< decoder: the most bits per sample the stream
-		                                        *   may have, 8 (default) or 10;
+		FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH, /**< bits per sample, 8 (default) or 10: the most
+		                                        *   a decoder takes, what an encoder makes;
 		                                        *   @since version 3.35.0 */
+		FREERDP_HEVC_CONTEXT_OPTION_QP         /**< the QP of FREERDP_HEVC_Q (constant quality),
+		                                        *   0 to 51; @since version 3.35.0 */
 	} FREERDP_HEVC_CONTEXT_OPTION;
 
 	/** @brief Set a codec option
