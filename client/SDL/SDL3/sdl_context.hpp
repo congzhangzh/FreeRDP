@@ -179,6 +179,15 @@ class SdlContext
 	/** /multimon: measure display id again after it changed its scale, mode or place, place the
 	 * displays again and give each window its part of the new layout (for the display channel) */
 	[[nodiscard]] bool refreshDisplay(SDL_DisplayID id);
+	/** /multimon: display @a id was plugged in (@a added) or removed while connected; the
+	 * session's displays follow (sdl_monitor_refresh::sessionDisplays), a display that joins gets
+	 * its window, and the layout is made again, for the display channel to send */
+	[[nodiscard]] bool changeDisplaySet(SDL_DisplayID id, bool added);
+	/** whether display @a id is one of the session's */
+	[[nodiscard]] bool inSession(SDL_DisplayID id) const;
+	/** /multimon without a /monitors: list: a display plugged in joins the session */
+	void setFollowAllDisplays(bool follow);
+	[[nodiscard]] bool followAllDisplays() const;
 	[[nodiscard]] bool detectDisplays();
 	[[nodiscard]] rdpMonitor getDisplay(SDL_DisplayID id) const;
 	[[nodiscard]] std::vector<SDL_DisplayID> getDisplayIds() const;
@@ -220,6 +229,10 @@ class SdlContext
 	[[nodiscard]] SdlWheelAxis& wheelAxis(bool horizontal);
 
   private:
+	/** /multimon: the displays placed again, the layout made from the session's displays and
+	 * each window's part of it (after a display changed, was plugged in or removed) */
+	[[nodiscard]] bool applyDisplays();
+
 	/** The window that shows the overlay, nullptr for none (RemoteApp) */
 	[[nodiscard]] SdlWindow* overlayWindow();
 	[[nodiscard]] bool resizeToScale(SdlWindow* window);
@@ -296,6 +309,7 @@ class SdlContext
 	std::unique_ptr<rdpPointer, void (*)(rdpPointer*)> _cursor;
 	CursorType _cursorType = CURSOR_NULL;
 	std::vector<SDL_DisplayID> _monitorIds;
+	bool _followAllDisplays = false;
 	std::mutex _queue_mux;
 	std::queue<std::vector<SDL_Rect>> _queue;
 	/* SDL */

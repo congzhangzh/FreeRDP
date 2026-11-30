@@ -409,14 +409,30 @@ bool sdlDispContext::updateMonitors(SDL_EventType type, SDL_DisplayID displayID)
 	if (!freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate))
 		return true;
 
+	/* RemoteApp takes every display for its windows, /span (which sets UseMultimon too) one
+	 * desktop over all: as they were */
+	const bool asItWas = freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode) ||
+	                     freerdp_settings_get_bool(settings, FreeRDP_SpanMonitors);
 	switch (type)
 	{
 		case SDL_EVENT_DISPLAY_ADDED:
-			if (!_sdl->addDisplayWindow(displayID))
+			/* the session's displays follow (a new one joins, with its window, with /multimon
+			 * and no /monitors: list) and the layout is made again; a display the session does
+			 * not show gets no window */
+			if (asItWas)
+			{
+				if (!_sdl->addDisplayWindow(displayID))
+					return false;
+			}
+			else if (!_sdl->changeDisplaySet(displayID, true))
 				return false;
 			break;
 		case SDL_EVENT_DISPLAY_REMOVED:
 			if (!_sdl->removeDisplayWindow(displayID))
+				return false;
+			/* the layout without it, which the timer below sends; before, the layout from
+			 * connect stayed and nothing was sent */
+			if (!asItWas && !_sdl->changeDisplaySet(displayID, false))
 				return false;
 			break;
 		default:

@@ -230,8 +230,11 @@ BOOL sdl_apply_display_properties(SdlContext* sdl)
 		monitors.emplace_back(monitor);
 	}
 	// With an explicit /monitors: list the first entry is the primary (like xfreerdp),
-	// not whatever the local desktop considers primary.
-	if (!monitors.empty() && (freerdp_settings_get_uint32(settings, FreeRDP_NumMonitorIds) > 0))
+	// not whatever the local desktop considers primary. NumMonitorIds counts every display
+	// taken once connected: with all of them taken the local primary stays the primary when the
+	// layout is made again (a display changed, was plugged in or removed).
+	if (!monitors.empty() && (freerdp_settings_get_uint32(settings, FreeRDP_NumMonitorIds) > 0) &&
+	    !sdl->followAllDisplays())
 	{
 		for (auto& monitor : monitors)
 			monitor.is_primary = FALSE;
@@ -300,6 +303,13 @@ BOOL sdl_detect_monitors(SdlContext* sdl, UINT32* pMaxWidth, UINT32* pMaxHeight)
 		if (!freerdp_settings_set_bool(settings, FreeRDP_UseMultimon, TRUE))
 			return FALSE;
 	}
+	/* /multimon without a /monitors: list: a display plugged in while connected joins (not in
+	 * RemoteApp mode, which takes every display for its windows, nor with /span, one desktop
+	 * over all, which sets UseMultimon too) */
+	sdl->setFollowAllDisplays((nr == 0) &&
+	                          freerdp_settings_get_bool(settings, FreeRDP_UseMultimon) &&
+	                          !freerdp_settings_get_bool(settings, FreeRDP_SpanMonitors) &&
+	                          !freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode));
 	if (nr == 0)
 	{
 		if (freerdp_settings_get_bool(settings, FreeRDP_UseMultimon))
