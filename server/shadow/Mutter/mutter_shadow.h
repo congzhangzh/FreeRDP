@@ -129,6 +129,9 @@ struct mutter_shadow_subsystem
 	 * would turn off */
 	BOOL layoutPending;
 	UINT64 layoutAt;
+	/* the client layouts the subsystem thread took (mutter_virtual_follow_client waits for its
+	 * own) */
+	volatile LONG layoutsTaken;
 	BOOL foreignKnown;
 	UINT32 foreignCount;
 	char foreign[MUTTER_SHADOW_MAX_MONITORS][MUTTER_SHADOW_CONNECTOR_SIZE];
