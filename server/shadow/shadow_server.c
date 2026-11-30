@@ -278,11 +278,10 @@ static BOOL shadow_server_parse_av_mode(const char* text, UINT32* mode)
  *   av2: rate-control:vbr|cbr|cq|q, bitrate:<kbit/s>, qp:<0-255>, threads:<1-64>,
  *        cpu-used:<0-10>, tile-columns:<0-6> (log2), dpb-size:<1-16>, fixed-qp:on|off (on: every
  *        frame at qp, in q mode whatever rate-control says)
- *   hevc: rate-control:q|vbr, qp:<0-51>, bitrate:<kbit/s>, bit-depth:8|10 (10: 10-bit to the
- *         clients that decode it, 8-bit to the others; 8: 8-bit for every client)
- * The same value comes from FREERDP_SHADOW_CODEC (the environment, the configuration file).
- * 0 for av1 cq-level and threads and av2 qp is the library's own. Nothing changes unless the
- * whole value is right. */
+ *   hevc: rate-control:q|vbr, qp:<0-51> (8-bit scale), bitrate:<kbit/s>, bit-depth:8|10 (10: 10-bit
+ * to the clients that decode it, 8-bit to the others; 8: 8-bit for every client) The same value
+ * comes from FREERDP_SHADOW_CODEC (the environment, the configuration file). 0 for av1 cq-level and
+ * threads and av2 qp is the library's own. Nothing changes unless the whole value is right. */
 WINPR_ATTR_NODISCARD
 static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value)
 {

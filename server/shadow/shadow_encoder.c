@@ -527,6 +527,8 @@ static int shadow_encoder_init_hevc(rdpShadowEncoder* encoder, UINT32 codecs)
 	if (!freerdp_hevc_context_reset(encoder->hevc, encoder->width, encoder->height))
 		goto fail;
 
+	/* after the reset: the encoders compare rate control, bit rate and QP with what they were
+	 * opened with at each frame and open again when they changed (Kvazaar, Media Foundation) */
 	if (!freerdp_hevc_context_set_option(encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_RATECONTROL,
 	                                     encoder->server->HEVCRateControlMode))
 		goto fail;
