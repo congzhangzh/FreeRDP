@@ -450,6 +450,9 @@ BOOL freerdp_settings_get_bool(WINPR_ATTR_UNUSED const rdpSettings* settings,
 		case FreeRDP_PromptForCredentials:
 			return settings->PromptForCredentials;
 
+		case FreeRDP_QuicTransport:
+			return settings->QuicTransport;
+
 		case FreeRDP_RdpSecurity:
 			return settings->RdpSecurity;
 
@@ -1219,6 +1222,10 @@ BOOL freerdp_settings_set_bool(WINPR_ATTR_UNUSED rdpSettings* settings,
 			settings->PromptForCredentials = cnv.c;
 			break;
 
+		case FreeRDP_QuicTransport:
+			settings->QuicTransport = cnv.c;
+			break;
+
 		case FreeRDP_RdpSecurity:
 			settings->RdpSecurity = cnv.c;
 			break;
@@ -1961,6 +1968,9 @@ UINT32 freerdp_settings_get_uint32(WINPR_ATTR_UNUSED const rdpSettings* settings
 		case FreeRDP_ProxyType:
 			return settings->ProxyType;
 
+		case FreeRDP_QuicPort:
+			return settings->QuicPort;
+
 		case FreeRDP_RdpVersion:
 			return settings->RdpVersion;
 
@@ -2478,6 +2488,10 @@ BOOL freerdp_settings_set_uint32(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_ProxyType:
 			settings->ProxyType = cnv.c;
+			break;
+
+		case FreeRDP_QuicPort:
+			settings->QuicPort = cnv.c;
 			break;
 
 		case FreeRDP_RdpVersion:
