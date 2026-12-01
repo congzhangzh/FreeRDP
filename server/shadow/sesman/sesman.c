@@ -950,7 +950,13 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	snprintf(virtualMonitor, sizeof(virtualMonitor), "--setenv=FREERDP_SHADOW_MUTTER_VIRTUAL=%s",
 	         ((desktop == DESKTOP_GNOME) && headless_is_ours(pw)) ? cfg->headlessSize : "");
 	/* KDE Plasma, sway: the KWin and wlroots subsystems find the compositor on its Wayland
-	 * socket (wlroots finds sway's IPC socket in the same runtime directory) */
+	 * socket (wlroots finds sway's IPC socket in the same runtime directory). A headless one of
+	 * ours follows the clients (its outputs are the server's); one the user started is mirrored,
+	 * its outputs as they are (FREERDP_SHADOW_HEADLESS unset) */
+	char headless[48] = { 0 };
+	const bool ours = ((desktop == DESKTOP_PLASMA) && unit_is_active(PLASMA_UNIT, pw)) ||
+	                  ((desktop == DESKTOP_SWAY) && unit_is_active(SWAY_UNIT, pw));
+	snprintf(headless, sizeof(headless), "--setenv=FREERDP_SHADOW_HEADLESS=%s", ours ? "1" : "");
 	char wayland[96] = { 0 };
 	if ((desktop == DESKTOP_PLASMA) || (desktop == DESKTOP_SWAY))
 	{
@@ -980,6 +986,7 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 		                                     "--setenv=WLOG_APPENDER=journald",
 		                                     virtualMonitor };
 	int argc = 8;
+	argv[argc++] = headless;
 	if (wayland[0])
 		argv[argc++] = wayland;
 	/* systemd-run's own options, before the command */
@@ -1189,24 +1196,18 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 		desktop = DESKTOP_GNOME;
 	else if (has_process(pw.pw_uid, "kwin_wayland"))
 	{
+		/* one the user started (a local login) is shared as it is: mirrored */
 		if (!unit_is_active(PLASMA_UNIT, &pw))
-		{
-			logmsg("%s: %s runs a KDE Plasma this session manager did not start: refused (sharing "
-			       "it is not supported yet)",
+			logmsg("%s: %s runs a KDE Plasma of their own: sharing it mirrored, its monitors as "
+			       "they are",
 			       peer, pw.pw_name);
-			return;
-		}
 		desktop = DESKTOP_PLASMA;
 	}
 	else if (has_process(pw.pw_uid, "sway"))
 	{
 		if (!unit_is_active(SWAY_UNIT, &pw))
-		{
-			logmsg("%s: %s runs a sway this session manager did not start: refused (sharing it is "
-			       "not supported yet)",
+			logmsg("%s: %s runs a sway of their own: sharing it mirrored, its monitors as they are",
 			       peer, pw.pw_name);
-			return;
-		}
 		desktop = DESKTOP_SWAY;
 	}
 	else

@@ -35,6 +35,7 @@ int TestSesmanEnv(int argc, char* argv[])
 		             "WLOG_LEVEL=DEBUG",
 		             "FREERDP_SHADOW_FRAMERATE=30",
 		             "FREERDP_SHADOW_MUTTER_VIRTUAL=1920x1080",
+		             "FREERDP_SHADOW_HEADLESS=1",
 		             "FREERDP_SHADOWX=1",
 		             "XFREERDP_SHADOW_CODEC=av2:qp:1",
 		             tooLong,
@@ -44,7 +45,7 @@ int TestSesmanEnv(int argc, char* argv[])
 	int ok = 1;
 	char out[SESMAN_ENV_MAX][SESMAN_ENV_LEN];
 
-	/* every FREERDP_SHADOW_* but the one sesman sets and the one that does not fit */
+	/* every FREERDP_SHADOW_* but the two sesman sets and the one that does not fit */
 	droppedCount = 0;
 	size_t n = sesman_shadow_env(envp, out, SESMAN_ENV_MAX, dropped);
 	ok &= check("count", n == 3);
@@ -57,15 +58,16 @@ int TestSesmanEnv(int argc, char* argv[])
 	ok = check("stats period",
 	           (n > 2) && (strcmp(out[2], "--setenv=FREERDP_SHADOW_GFX_STATS_PERIOD=5") == 0)) &&
 	     ok;
-	ok &= check("dropped", droppedCount == 2);
+	ok &= check("dropped", droppedCount == 3);
 	ok &= check("own", strstr(droppedWhy[0], "sesman sets it itself") != NULL);
-	ok &= check("too long", strstr(droppedWhy[1], "too long") != NULL);
+	ok &= check("own headless", strstr(droppedWhy[1], "sesman sets it itself") != NULL);
+	ok &= check("too long", strstr(droppedWhy[2], "too long") != NULL);
 
 	/* a full table: the rest is reported, not lost silently */
 	droppedCount = 0;
 	n = sesman_shadow_env(envp, out, 1, dropped);
 	ok &= check("full: count", n == 1);
-	ok &= check("full: dropped", droppedCount == 4);
+	ok &= check("full: dropped", droppedCount == 5);
 	ok &= check("full: why", strstr(droppedWhy[0], "too many settings") != NULL);
 
 	/* nothing to pass on */

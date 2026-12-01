@@ -15,7 +15,7 @@ cookie, `Cookie: mstshash=<user>`. The session manager reads that packet and not
 
 1. finds the user (or the one local user whose name starts with the cookie,
    since some clients cut it short);
-2. finds the user's GNOME Shell, or a KDE Plasma this session manager started; without one,
+2. finds the user's GNOME Shell, KDE Plasma or sway (one they started themselves too); without one,
    users of `--headless-group` get a headless session of the desktop they chose (see
    [Choosing the desktop](#choosing-the-desktop); a system unit with a PAM session, so logind
    registers it and the user's systemd manager stays up), others are refused;
@@ -43,20 +43,24 @@ unless the user chose another in `~/.config/freerdp/sesman/desktop`, one word: `
 `plasma` (`kde` means the same) or `sway`. The file is read as the user,
 at each new session; a missing file means `--headless-desktop`, and an unknown word means
 `--headless-desktop` plus one log line. The choice is only for a new session: a user who
-already runs GNOME Shell, or a Plasma or sway of the session manager's, gets that one.
+already runs GNOME Shell, Plasma or sway gets that one.
 
 A Plasma session is KWin on its virtual backend at `--headless-size`, with Plasma's classic
 boot (`/run/freerdp-sesman/plasma/startkderc`, first in `XDG_CONFIG_DIRS`), as the system
 unit `freerdp-sesman-plasma-<user>`. KWin casts its output only while it composites with
 OpenGL: KWin 6.8 and newer render in software through `/dev/udmabuf` (the user must be able
-to open it), older ones need a DRM render node. A Plasma the user started (a local login) is
-refused for now: only the session manager's own Plasma sessions are shared.
+to open it), older ones need a DRM render node.
+
+A Plasma or sway the user started themselves (a local login) is shared as it is, mirrored: its
+monitors as they are, never resized, no output added (the shadow server is started without
+`FREERDP_SHADOW_HEADLESS`, which the session manager sets only for its own headless sessions,
+whose outputs follow the clients). The computer's own screen shows what the remote user does.
 
 A sway session is sway on wlroots' headless backend with its pixman renderer (no GPU, no
 device) and no input devices but the shadow server's virtual ones, as the system unit
 `freerdp-sesman-sway-<user>`; the user's own sway configuration applies, else the system's.
 Its output follows the client's size and monitors (the shadow server's wlroots subsystem,
-through sway's IPC for extra monitors). A sway the user started is refused for now, as Plasma.
+through sway's IPC for extra monitors).
 
 ## Headless sessions
 
