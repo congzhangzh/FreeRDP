@@ -13,6 +13,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowConfigEnv.c
     TestShadowGfxStats.c
     TestShadowFrameRate.c
+    TestShadowLinkRate.c
     TestShadowGfxStatsPeriod.c
     TestShadowGfxDefault.c
     TestShadowStatsIpc.c
@@ -46,6 +47,7 @@ create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODU
 # are built in
 add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../shadow_stats_ipc.c
                               ../shadow_mcevent.c ../shadow_layout.c ../shadow_caps_order.c
+                              ../shadow_link_rate.c
                               ${TEST_SHADOW_HEVC_SRCS} ${TEST_SHADOW_DRIVE_SRCS})
 
 target_link_libraries(${MODULE_NAME} PRIVATE freerdp-shadow freerdp winpr)

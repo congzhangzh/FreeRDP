@@ -72,6 +72,7 @@ typedef struct
 	UINT32 lastFrameId;
 	UINT64 udpHeld; /* of the held rounds, those that waited for the UDP tunnel's queue */
 	UINT64 stalls;  /* held rounds that ended after more than SHADOW_GFX_STALL_RTTS round trips */
+	UINT32 liveKbps; /* the bit rate the encoder was last set to in this period, 0: not changed */
 	SHADOW_GFX_SENT_FRAME ring[SHADOW_GFX_STATS_RING];
 } SHADOW_GFX_STATS;
 

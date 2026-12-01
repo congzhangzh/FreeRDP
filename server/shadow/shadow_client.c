@@ -36,6 +36,7 @@
 #if defined(WITH_RDPEUDP_SERVER)
 #include <freerdp/server/udp.h>
 #endif
+#include "shadow_link_rate.h"
 #if defined(WITH_SHADOW_SESMAN_UDP)
 #include <unistd.h>
 #include "shadow_sesman_udp.h"
@@ -4033,6 +4034,67 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 	return TRUE;
 }
 
+#if defined(WITH_RDPEUDP_SERVER)
+/* AV1's and AV2's bit rate follows the UDP tunnel's rate (what its congestion window carries),
+ * changed in place (no key frame): down at once, up slowly after quiet seconds, never above what
+ * the server was given. Only for a target the server was given (a bit rate mode: VBR, CBR, CQ);
+ * a quality (0, Q, fixed qp) keeps its quality and the frames wait instead (T2a-1). TCP has no
+ * such rate: there the configured bit rate stays. It runs on the client thread, between two
+ * encodes, never beside one: the codecs' contexts are this thread's alone. */
+#define SHADOW_LINK_STEP_MS 2000u
+#define SHADOW_LINK_QUIET_MS 4000u
+
+static void shadow_client_follow_link(rdpShadowClient* client)
+{
+	rdpShadowEncoder* encoder = client->encoder;
+	const rdpShadowServer* server = client->server;
+	if (!encoder || !server)
+		return;
+	const UINT64 now = GetTickCount64();
+	if (now - encoder->linkStepTick < SHADOW_LINK_STEP_MS)
+		return;
+	encoder->linkStepTick = now;
+
+	FreeRDP_UdpSendState state = WINPR_C_ARRAY_INIT;
+	state.size = sizeof(state);
+	if (!freerdp_peer_get_udp_send_state(client->context.peer, &state) ||
+	    (state.size < sizeof(state)) || (state.rateBytesPerSecond == 0))
+		return;
+	const BOOL quiet = (now - encoder->udpHeldTick) >= SHADOW_LINK_QUIET_MS;
+
+#if defined(WITH_GFX_AV1)
+	if (encoder->av1 && (server->AV1BitRate > 0) && (server->AV1RateControlMode != FREERDP_AV1_Q))
+	{
+		const UINT32 next = shadow_encoder_link_kbps_next(server->AV1BitRate, encoder->av1LiveKbps,
+		                                                  state.rateBytesPerSecond, quiet);
+		if ((next > 0) && freerdp_av1_context_set_option(
+		                      encoder->av1, FREERDP_AV1_CONTEXT_OPTION_BITRATE_LIVE, next))
+		{
+			encoder->av1LiveKbps = next;
+			encoder->gfxStats.liveKbps = next;
+		}
+	}
+#endif
+#if defined(WITH_GFX_AV2)
+	if (encoder->av2 && (server->AV2BitRate > 0) && (server->AV2RateControlMode != FREERDP_AV2_Q))
+	{
+		const UINT32 next = shadow_encoder_link_kbps_next(server->AV2BitRate, encoder->av2LiveKbps,
+		                                                  state.rateBytesPerSecond, quiet);
+		if ((next > 0) && freerdp_av2_context_set_option(
+		                      encoder->av2, FREERDP_AV2_CONTEXT_OPTION_BITRATE_LIVE, next))
+		{
+			encoder->av2LiveKbps = next;
+			encoder->gfxStats.liveKbps = next;
+		}
+	}
+#endif
+#if !defined(WITH_GFX_AV1) && !defined(WITH_GFX_AV2)
+	WINPR_UNUSED(server);
+	WINPR_UNUSED(quiet);
+#endif
+}
+#endif
+
 /* What this client's frames did (shadow_gfx_stats.h), counted always, period by period (the
  * counters a client's overlay can be sent). The line is written when asked for
  * (rdpShadowServer::statsPeriod, /gfx-stats-period) or when its logger is at DEBUG or TRACE. */
@@ -4435,7 +4497,10 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 					client->encoder->gfxHeld = TRUE;
 					client->encoder->gfxStats.held++;
 					if (client->encoder->udpQueueHeld)
+					{
 						client->encoder->gfxStats.udpHeld++;
+						client->encoder->udpHeldTick = GetTickCount64();
+					}
 				}
 				else
 				{
@@ -4604,7 +4669,12 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			}
 		}
 		if (client->activated)
+		{
+#if defined(WITH_RDPEUDP_SERVER)
+			shadow_client_follow_link(client);
+#endif
 			shadow_client_gfx_stats(client);
+		}
 
 		if (WaitForSingleObject(MessageQueue_Event(MsgQueue), 0) == WAIT_OBJECT_0)
 		{

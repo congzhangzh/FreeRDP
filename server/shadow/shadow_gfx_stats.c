@@ -482,6 +482,12 @@ BOOL shadow_gfx_stats_format(const SHADOW_GFX_STATS* stats, UINT32 inFlightLimit
 		const size_t used = strlen(udp);
 		(void)snprintf(&udp[used], sizeof(udp) - used, ", stalls %" PRIu64, stats->stalls);
 	}
+	if (stats->liveKbps > 0)
+	{
+		const size_t used = strlen(udp);
+		(void)snprintf(&udp[used], sizeof(udp) - used, ", bitrate %" PRIu32 " kbit/s",
+		               stats->liveKbps);
+	}
 
 	const UINT64 seconds = div_round(elapsedMs, 100);
 	const int rc =
