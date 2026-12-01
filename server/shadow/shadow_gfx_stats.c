@@ -165,6 +165,47 @@ BOOL shadow_gfx_stats_process_cpu(UINT64* ns)
 #endif
 }
 
+BOOL shadow_gfx_stats_thread_cpu(UINT64* cpuNs, UINT64* runqueueNs)
+{
+	if (!cpuNs || !runqueueNs)
+		return FALSE;
+	*runqueueNs = UINT64_MAX;
+#if defined(__linux__)
+	/* "<on a CPU ns> <waiting on a run queue ns> <time slices>": only the wait is read here, the
+	 * time on a CPU lags (it is brought up to date at the scheduler's ticks and switches), while
+	 * the clock below counts to the moment */
+	FILE* f = fopen("/proc/thread-self/schedstat", "r");
+	if (f)
+	{
+		unsigned long long run = 0;
+		unsigned long long wait = 0;
+		if (fscanf(f, "%llu %llu", &run, &wait) == 2)
+			*runqueueNs = wait;
+		(void)fclose(f);
+	}
+#endif
+#if defined(_WIN32)
+	FILETIME created = WINPR_C_ARRAY_INIT;
+	FILETIME exited = WINPR_C_ARRAY_INIT;
+	FILETIME kernel = WINPR_C_ARRAY_INIT;
+	FILETIME user = WINPR_C_ARRAY_INIT;
+	if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+		return FALSE;
+	const UINT64 k = ((UINT64)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+	const UINT64 u = ((UINT64)user.dwHighDateTime << 32) | user.dwLowDateTime;
+	*cpuNs = (k + u) * 100ull; /* 100 ns units */
+	return TRUE;
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+	struct timespec t = WINPR_C_ARRAY_INIT;
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0)
+		return FALSE;
+	*cpuNs = (UINT64)t.tv_sec * 1000000000ull + (UINT64)t.tv_nsec;
+	return TRUE;
+#else
+	return FALSE;
+#endif
+}
+
 BOOL shadow_gfx_stats_host_load(UINT64* loadX100)
 {
 	if (!loadX100)

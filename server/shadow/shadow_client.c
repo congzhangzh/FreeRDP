@@ -1767,18 +1767,13 @@ static rdpShadowEncoder* shadow_client_codec(rdpShadowClient* client)
 	return encoder;
 }
 
-/* every GFX frame goes out here, so the 5 s line knows which encodes sent one; the frame id is
- * taken when the frame is sent (wrapRdpgfxSurfaceFrameCommand, or a round's StartFrame) */
+/* shadow_client_gfx_frame_command, untimed */
 WINPR_ATTR_NODISCARD
-static UINT shadow_client_gfx_frame_command(rdpShadowClient* client,
-                                            const RDPGFX_SURFACE_COMMAND* cmd,
-                                            const RDPGFX_START_FRAME_PDU* cmdstart,
-                                            const RDPGFX_END_FRAME_PDU* cmdend)
+static UINT shadow_client_gfx_frame_command_send(rdpShadowClient* client,
+                                                 const RDPGFX_SURFACE_COMMAND* cmd,
+                                                 const RDPGFX_START_FRAME_PDU* cmdstart,
+                                                 const RDPGFX_END_FRAME_PDU* cmdend)
 {
-	WINPR_ASSERT(client);
-	WINPR_ASSERT(client->rdpgfx);
-	WINPR_ASSERT(client->encoder);
-
 	UINT error = CHANNEL_RC_OK;
 	rdpShadowEncoder* encoder = client->encoder;
 	if (encoder->roundOpen)
@@ -1803,6 +1798,26 @@ static UINT shadow_client_gfx_frame_command(rdpShadowClient* client,
 	error = wrapRdpgfxSurfaceFrameCommand(encoder, client->rdpgfx, cmd, cmdstart, cmdend);
 	if ((error == CHANNEL_RC_OK) && client->rdpgfx->SurfaceFrameCommand)
 		encoder->gfxFrameOut = TRUE;
+	return error;
+}
+
+/* every GFX frame goes out here, so the 5 s line knows which encodes sent one; the frame id is
+ * taken when the frame is sent (wrapRdpgfxSurfaceFrameCommand, or a round's StartFrame); the time
+ * the sends take is the encode timing line's "send" */
+WINPR_ATTR_NODISCARD
+static UINT shadow_client_gfx_frame_command(rdpShadowClient* client,
+                                            const RDPGFX_SURFACE_COMMAND* cmd,
+                                            const RDPGFX_START_FRAME_PDU* cmdstart,
+                                            const RDPGFX_END_FRAME_PDU* cmdend)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->rdpgfx);
+	WINPR_ASSERT(client->encoder);
+
+	rdpShadowEncoder* encoder = client->encoder;
+	const UINT64 start = winpr_GetTickCount64NS();
+	const UINT error = shadow_client_gfx_frame_command_send(client, cmd, cmdstart, cmdend);
+	encoder->gfxSendNs += winpr_GetTickCount64NS() - start;
 	return error;
 }
 
@@ -3362,6 +3377,85 @@ static wLog* shadow_client_frames_log(void)
 	return frames;
 }
 
+/* An encode's cost at DEBUG under shadow.frames, after its "encode ends": the wall time, this
+ * thread's CPU time and its wait for a CPU (Linux), the time in the GFX sends, and the whole
+ * process's CPU time meanwhile (the codec's own worker threads, the capture, the input thread).
+ * The wall time less this thread's CPU and its wait for a CPU is the time it was blocked: on the
+ * codec's workers, the network, a lock. The capture's cost is the subsystem's "capture timing". */
+typedef struct
+{
+	BOOL on;
+	UINT64 wallNs;
+	UINT64 cpuNs;
+	UINT64 runqueueNs;
+	UINT64 processNs;
+	BOOL haveThread;
+	BOOL haveProcess;
+} SHADOW_ENCODE_TIMING;
+
+static void shadow_client_encode_timing_begin(rdpShadowClient* client, SHADOW_ENCODE_TIMING* t)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->encoder);
+	WINPR_ASSERT(t);
+
+	client->encoder->gfxSendNs = 0;
+	t->on = WLog_IsLevelActive(shadow_client_frames_log(), WLOG_DEBUG);
+	if (!t->on)
+		return;
+	t->haveThread = shadow_gfx_stats_thread_cpu(&t->cpuNs, &t->runqueueNs);
+	t->haveProcess = shadow_gfx_stats_process_cpu(&t->processNs);
+	t->wallNs = winpr_GetTickCount64NS();
+}
+
+static double shadow_client_ms(UINT64 ns)
+{
+	return (double)ns / 1000000.0;
+}
+
+static void shadow_client_encode_timing_end(rdpShadowClient* client, const SHADOW_ENCODE_TIMING* t)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->encoder);
+	WINPR_ASSERT(t);
+
+	if (!t->on)
+		return;
+	const UINT64 wall = winpr_GetTickCount64NS() - t->wallNs;
+	UINT64 cpu = 0;
+	UINT64 runqueue = UINT64_MAX;
+	UINT64 process = 0;
+	const BOOL haveThread = t->haveThread && shadow_gfx_stats_thread_cpu(&cpu, &runqueue);
+	const BOOL haveProcess = t->haveProcess && shadow_gfx_stats_process_cpu(&process);
+	cpu = (haveThread && (cpu >= t->cpuNs)) ? cpu - t->cpuNs : 0;
+	const BOOL haveRunqueue =
+	    haveThread && (runqueue != UINT64_MAX) && (t->runqueueNs != UINT64_MAX);
+	runqueue = (haveRunqueue && (runqueue >= t->runqueueNs)) ? runqueue - t->runqueueNs : 0;
+	process = (haveProcess && (process >= t->processNs)) ? process - t->processNs : 0;
+	const UINT64 busy = cpu + runqueue;
+	const UINT64 blocked = (haveThread && (wall > busy)) ? wall - busy : 0;
+
+	char runqueueText[32] = "-";
+	char blockedText[32] = "-";
+	if (haveRunqueue)
+	{
+		(void)_snprintf(runqueueText, sizeof(runqueueText), "%.1f", shadow_client_ms(runqueue));
+		(void)_snprintf(blockedText, sizeof(blockedText), "%.1f", shadow_client_ms(blocked));
+	}
+	char cpuText[32] = "-";
+	if (haveThread)
+		(void)_snprintf(cpuText, sizeof(cpuText), "%.1f", shadow_client_ms(cpu));
+	char processText[32] = "-";
+	if (haveProcess)
+		(void)_snprintf(processText, sizeof(processText), "%.1f", shadow_client_ms(process));
+
+	WLog_Print(shadow_client_frames_log(), WLOG_DEBUG,
+	           "encode timing: wall %.1f ms, thread cpu %s ms, waiting for a cpu %s ms, "
+	           "blocked %s ms, send %.1f ms, process cpu %s ms",
+	           shadow_client_ms(wall), cpuText, runqueueText, blockedText,
+	           shadow_client_ms(client->encoder->gfxSendNs), processText);
+}
+
 /* the connection goes to the input thread for an encode */
 static void shadow_client_input_begin(SHADOW_INPUT_THREAD* input)
 {
@@ -3713,6 +3807,8 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 
 	/* before the input thread takes the connection: a key it reads comes after this line */
 	WLog_Print(shadow_client_frames_log(), WLOG_DEBUG, "encode begins");
+	SHADOW_ENCODE_TIMING timing = WINPR_C_ARRAY_INIT;
+	shadow_client_encode_timing_begin(client, &timing);
 	shadow_client_input_begin(input);
 	ret = shadow_client_send_copy(client, pStatus, copy, &invalidRegion, pSrcData, nSrcStep,
 	                              SrcFormat, nXSrc, nYSrc, nWidth, nHeight);
@@ -3720,6 +3816,7 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 		ret = FALSE;
 	/* the input thread gave the connection back: no key it reads comes after this line */
 	WLog_Print(shadow_client_frames_log(), WLOG_DEBUG, "encode ends");
+	shadow_client_encode_timing_end(client, &timing);
 
 out:
 	if (locked)

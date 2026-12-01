@@ -1447,6 +1447,27 @@ static BOOL mutter_back_ready(mutterShadowSubsystem* mutter, const rdpShadowSurf
 	return TRUE;
 }
 
+/* A capture's cost at DEBUG under shadow.frames (where the client's "encode timing" is): the
+ * PipeWire buffers taken, their copy into the back frame, the compare for damage Mutter did not
+ * tell (FREERDP_SHADOW_MUTTER_DAMAGE_CHECK), the wait for the clients to take the frame before (not
+ * capture time), the store of the changed rectangles into the surface, and all of it from the
+ * start. */
+static void mutter_capture_timing(UINT32 buffers, UINT64 copyNs, UINT64 checkNs, UINT64 waitNs,
+                                  UINT64 storeNs, UINT64 start)
+{
+	static wLog* frames = nullptr;
+	if (!frames)
+		frames = WLog_Get(SERVER_TAG("shadow.frames"));
+	if (!WLog_IsLevelActive(frames, WLOG_DEBUG))
+		return;
+	WLog_Print(frames, WLOG_DEBUG,
+	           "capture timing: buffers %" PRIu32 ", copy %.1f ms, check %.1f ms, wait %.1f ms, "
+	           "store %.1f ms, all %.1f ms",
+	           buffers, (double)copyNs / 1000000.0, (double)checkNs / 1000000.0,
+	           (double)waitNs / 1000000.0, (double)storeNs / 1000000.0,
+	           (double)(winpr_GetTickCount64NS() - start) / 1000000.0);
+}
+
 static void mutter_on_process(void* data)
 {
 	const UINT64 captureStart = winpr_GetTickCount64NS();
@@ -1462,6 +1483,9 @@ static void mutter_on_process(void* data)
 	BOOL painted = FALSE;
 	BOOL ready = FALSE;
 	struct pw_buffer* pb = nullptr;
+	UINT32 buffers = 0;
+	UINT64 copyNs = 0;  /* PipeWire's buffers into the back frame */
+	UINT64 checkNs = 0; /* the compare for damage Mutter did not tell */
 
 	/* every queued buffer: no damage is lost when frames come faster */
 	while ((pb = pw_stream_dequeue_buffer(output->stream)) != nullptr)
@@ -1524,12 +1548,15 @@ static void mutter_on_process(void* data)
 		BYTE* dst = mutter->back;
 		REGION16* changed = &mutter->backPending;
 		struct spa_meta* dm = spa_buffer_find_meta(buf, SPA_META_VideoDamage);
+		const UINT64 copyStart = winpr_GetTickCount64NS();
+		buffers++;
 		if (!dm || output->fullPaint)
 		{
 			mutter_copy_rect(output, surface, dst, changed, src, stride, 0, 0, (INT32)output->width,
 			                 (INT32)output->height);
 			output->fullPaint = FALSE;
 			output->gapPending = FALSE;
+			copyNs += winpr_GetTickCount64NS() - copyStart;
 		}
 		else
 		{
@@ -1545,9 +1572,16 @@ static void mutter_on_process(void* data)
 			/* a whole picture after lost frames: what they changed is found by comparing (on
 			 * by default; after a gap also when the check is off) */
 			if (mutter->damageCheck || output->gapPending)
+			{
+				const UINT64 checkStart = winpr_GetTickCount64NS();
+				copyNs += checkStart - copyStart;
 				mutter_damage_stats(output,
 				                    mutter_repair_missed_damage(output, surface, surface->data, dst,
 				                                                changed, src, stride));
+				checkNs += winpr_GetTickCount64NS() - checkStart;
+			}
+			else
+				copyNs += winpr_GetTickCount64NS() - copyStart;
 			output->gapPending = FALSE;
 		}
 		painted = TRUE;
@@ -1566,6 +1600,7 @@ static void mutter_on_process(void* data)
 	const UINT64 waitStart = winpr_GetTickCount64NS();
 	shadow_subsystem_frame_wait(&mutter->common);
 	const UINT64 waited = winpr_GetTickCount64NS() - waitStart;
+	const UINT64 storeStart = waitStart + waited;
 	EnterCriticalSection(&surface->lock);
 	UINT32 count = 0;
 	const RECTANGLE_16* rects = region16_rects(&mutter->backPending, &count);
@@ -1585,6 +1620,8 @@ static void mutter_on_process(void* data)
 		WLog_ERR(TAG, "cannot mark the changed region");
 	LeaveCriticalSection(&surface->lock);
 	region16_clear(&mutter->backPending);
+	mutter_capture_timing(buffers, copyNs, checkNs, waited, winpr_GetTickCount64NS() - storeStart,
+	                      captureStart);
 
 	if (ArrayList_Count(server->clients) > 0)
 	{
