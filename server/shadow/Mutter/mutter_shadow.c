@@ -91,6 +91,19 @@ static wLog* trace459(void)
 	return log;
 }
 
+/* TRACE: the next round dumps the surface (after a whole frame was asked for) */
+static void trace459_request_dump(void)
+{
+	const char* dir = getenv("FREERDP_SHADOW_TRACE_DUMP_DIR");
+	if (!dir)
+		return;
+	char req[512] = { 0 };
+	(void)_snprintf(req, sizeof(req), "%s/dump", dir);
+	FILE* fp = winpr_fopen(req, "wb");
+	if (fp)
+		(void)fclose(fp);
+}
+
 static double trace459_ms(void)
 {
 	return (double)winpr_GetTickCount64NS() / 1000000.0;
@@ -1519,6 +1532,19 @@ static void mutter_on_process(void* data)
 
 		const struct spa_meta_header* h =
 		    spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(struct spa_meta_header));
+		/* frames Mutter recorded and that never came here: their damage is lost */
+		if (h)
+		{
+			if (output->haveSeq && (h->seq > output->lastSeq + 1))
+			{
+				output->gapPending = TRUE;
+				output->gapAt = GetTickCount64();
+				output->gapFrom = output->lastSeq;
+				output->gapTo = h->seq;
+			}
+			output->lastSeq = h->seq;
+			output->haveSeq = TRUE;
+		}
 		{
 			struct spa_meta* tdm = spa_buffer_find_meta(buf, SPA_META_VideoDamage);
 			UINT32 tn = 0;
@@ -1593,6 +1619,7 @@ static void mutter_on_process(void* data)
 			mutter_copy_rect(output, surface, dst, changed, src, stride, 0, 0, (INT32)output->width,
 			                 (INT32)output->height);
 			output->fullPaint = FALSE;
+			output->gapPending = FALSE;
 		}
 		else
 		{
@@ -1605,10 +1632,13 @@ static void mutter_on_process(void* data)
 				                 r->region.position.y, (INT32)r->region.size.width,
 				                 (INT32)r->region.size.height);
 			}
-			if (mutter->damageCheck)
+			/* a whole picture after lost frames: what they changed is found by comparing (on
+			 * by default; after a gap also when the check is off) */
+			if (mutter->damageCheck || output->gapPending)
 				mutter_damage_stats(output,
 				                    mutter_repair_missed_damage(output, surface, surface->data, dst,
 				                                                changed, src, stride));
+			output->gapPending = FALSE;
 		}
 		painted = TRUE;
 		(void)pw_stream_queue_buffer(output->stream, pb);
@@ -1667,6 +1697,59 @@ static void mutter_on_process(void* data)
 		/* the next frame is copied while they encode this one */
 		shadow_subsystem_frame_publish(&mutter->common);
 	}
+}
+
+/* #459: frames Mutter recorded were lost and only pointer buffers came after them: Mutter's damage
+ * is spent, so it records nothing more until something else changes (a closed full-screen window
+ * left its last frame for good). A stream that is paused and streams again makes Mutter redraw
+ * the whole stage (its virtual stream's enable, meta_screen_cast_virtual_stream_src_enable: a
+ * redraw with no clip), so a whole frame comes. Subsystem thread, as mutter_on_process. */
+#define MUTTER_GAP_WAIT_MS 100
+#define MUTTER_WHOLE_FRAME_PAUSE_MS 30
+#define MUTTER_WHOLE_FRAME_MIN_MS 500
+
+static DWORD mutter_whole_frame_timeout(const mutterOutput* output, DWORD timeout)
+{
+	WINPR_ASSERT(output);
+	if (output->wholeFrameResumeAt || output->gapPending)
+		return MIN(timeout, 20);
+	return timeout;
+}
+
+static void mutter_whole_frame_check(mutterOutput* output)
+{
+	WINPR_ASSERT(output);
+
+	const UINT64 now = GetTickCount64();
+	if (output->wholeFrameResumeAt)
+	{
+		if (now < output->wholeFrameResumeAt)
+			return;
+		output->wholeFrameResumeAt = 0;
+		if (output->stream && (pw_stream_set_active(output->stream, true) < 0))
+			WLog_WARN(TAG, "output %" PRIu32 ": the stream does not stream again", output->index);
+		WLog_Print(trace459(), WLOG_DEBUG, "t=%.1f whole frame: resumed", trace459_ms());
+		trace459_request_dump();
+		return;
+	}
+	if (!output->gapPending || !output->stream || (now - output->gapAt < MUTTER_GAP_WAIT_MS))
+		return;
+	if (output->wholeFrameAt && (now - output->wholeFrameAt < MUTTER_WHOLE_FRAME_MIN_MS))
+		return;
+
+	output->gapPending = FALSE;
+	output->wholeFrameAt = now;
+	WLog_INFO(TAG,
+	          "output %" PRIu32 ": frames Mutter recorded were lost (%" PRIu64 " to %" PRIu64
+	          ") and no picture came after them: asking Mutter for a whole frame",
+	          output->index, output->gapFrom, output->gapTo);
+	if (pw_stream_set_active(output->stream, false) < 0)
+	{
+		WLog_WARN(TAG, "output %" PRIu32 ": the stream cannot be paused", output->index);
+		return;
+	}
+	output->wholeFrameResumeAt = now + MUTTER_WHOLE_FRAME_PAUSE_MS;
+	WLog_Print(trace459(), WLOG_DEBUG, "t=%.1f whole frame: paused", trace459_ms());
 }
 
 static void mutter_on_state_changed(WINPR_ATTR_UNUSED void* data,
@@ -3942,6 +4025,11 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 		}
 		if (mutter->layoutPending)
 			timeout = MIN(timeout, 100);
+		for (UINT32 i = 0; i < mutter->outputCount; i++)
+		{
+			if (mutter->outputs[i].used)
+				timeout = mutter_whole_frame_timeout(&mutter->outputs[i], timeout);
+		}
 
 		const DWORD status = WaitForMultipleObjects(count, events, FALSE, timeout);
 		if ((status == WAIT_FAILED) || (WaitForSingleObject(mutter->stopEvent, 0) == WAIT_OBJECT_0))
@@ -3985,6 +4073,8 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 				mutter_record_again(mutter, output);
 			if (output->reconnect && !mutter->closed)
 				mutter_reconnect(mutter, output);
+			if (!output->streamGone && !mutter->closed)
+				mutter_whole_frame_check(output);
 		}
 		if (mutter->layoutPending && !mutter->closed && mutter_layout_ready(mutter))
 			mutter_apply_monitors_config(mutter);
