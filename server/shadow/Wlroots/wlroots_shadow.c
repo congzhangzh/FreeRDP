@@ -128,6 +128,17 @@
 /* "1": a headless session of the session manager, whose outputs follow the clients; else MIRROR */
 #define WLROOTS_HEADLESS_ENV "FREERDP_SHADOW_HEADLESS"
 
+/* the largest pointer sent to the clients, and how long after a client's own pointer motion the
+ * server leaves the pointer's position to it (as KWin's) */
+#define WLROOTS_CURSOR_MAX 96u
+#define WLROOTS_CURSOR_QUIET_MS 500u
+
+/* the largest cursor image taken (a cursor plane is 64 or 256 pixels a side) */
+#define WLROOTS_CURSOR_MAX_BUFFER 512u
+
+/* how long the compositor may take to answer the probe of its cursor sessions */
+#define WLROOTS_CURSOR_PROBE_MS 1000u
+
 /* one wheel notch: 15, libinput's default, as the wlup module sends it; RDP's notch is 120 */
 #define WLROOTS_WHEEL_STEP 15.0
 #define WLROOTS_WHEEL_NOTCH 120
@@ -199,6 +210,178 @@ static void wlroots_cursor_hide(wlrootsShadowSubsystem* wlr)
 	                                SHADOW_MSG_OUT_POINTER_ALPHA_UPDATE_ID, &msg->common,
 	                                nullptr) < 0)
 		WLog_DBG(TAG, "the hidden pointer was not sent");
+}
+
+WINPR_ATTR_NODISCARD
+static UINT32 wlroots_cursor_hash(const BYTE* pixels, UINT32 width, UINT32 height, UINT32 xHot,
+                                  UINT32 yHot)
+{
+	WINPR_ASSERT(pixels);
+
+	/* FNV-1a over the size, the hot spot and the pixels */
+	UINT32 hash = 2166136261u;
+	const UINT32 header[] = { width, height, xHot, yHot };
+	const BYTE* parts[] = { (const BYTE*)header, pixels };
+	const size_t sizes[] = { sizeof(header), 4ull * width * height };
+	for (size_t p = 0; p < ARRAYSIZE(parts); p++)
+	{
+		for (size_t x = 0; x < sizes[p]; x++)
+		{
+			hash ^= parts[p][x];
+			hash *= 16777619u;
+		}
+	}
+	return hash;
+}
+
+/* subsystem thread: a shape for the clients, B, G, R, A premultiplied (ARGB8888 little-endian);
+ * the same one again only to a client that came since (cursorResend), as kwin_cursor_send_shape */
+static void wlroots_cursor_send_shape(wlrootsShadowSubsystem* wlr, const BYTE* pixels, UINT32 width,
+                                      UINT32 height, UINT32 xHot, UINT32 yHot)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(pixels);
+
+	const UINT32 hash = wlroots_cursor_hash(pixels, width, height, xHot, yHot);
+	if (wlr->cursorKnown && !wlr->cursorResend && (hash == wlr->cursorHash))
+		return;
+
+	SHADOW_MSG_OUT_POINTER_ALPHA_UPDATE* msg =
+	    calloc(1, sizeof(SHADOW_MSG_OUT_POINTER_ALPHA_UPDATE));
+	if (!msg)
+		return;
+
+	msg->xHot = xHot;
+	msg->yHot = yHot;
+	msg->width = width;
+	msg->height = height;
+	if (shadow_subsystem_pointer_convert_alpha_pointer_data_to_format(pixels, PIXEL_FORMAT_BGRA32,
+	                                                                  TRUE, width, height, msg) < 0)
+	{
+		free(msg);
+		return;
+	}
+
+	msg->common.Free = wlroots_cursor_msg_free;
+	if (shadow_client_boardcast_msg(wlr->common.server, nullptr,
+	                                SHADOW_MSG_OUT_POINTER_ALPHA_UPDATE_ID, &msg->common,
+	                                nullptr) >= 0)
+	{
+		wlr->cursorHash = hash;
+		wlr->cursorKnown = TRUE;
+		wlr->cursorResend = FALSE;
+	}
+}
+
+/* subsystem thread: the pointer's position in the desktop, as kwin_cursor_send_position */
+static void wlroots_cursor_send_position(wlrootsShadowSubsystem* wlr, INT32 x, INT32 y)
+{
+	WINPR_ASSERT(wlr);
+
+	if ((x == wlr->cursorX) && (y == wlr->cursorY))
+		return;
+	wlr->cursorX = x;
+	wlr->cursorY = y;
+
+	/* while a client moves the pointer, it already knows where it is */
+	EnterCriticalSection(&wlr->inputLock);
+	const UINT64 input = wlr->pointerInput;
+	const UINT32 width = wlr->width;
+	const UINT32 height = wlr->height;
+	LeaveCriticalSection(&wlr->inputLock);
+	if (GetTickCount64() - input < WLROOTS_CURSOR_QUIET_MS)
+		return;
+
+	if ((x < 0) || (y < 0) || ((UINT32)x >= width) || ((UINT32)y >= height))
+		return;
+
+	wlr->common.pointerX = (UINT32)x;
+	wlr->common.pointerY = (UINT32)y;
+
+	SHADOW_MSG_OUT_POINTER_POSITION_UPDATE* msg =
+	    calloc(1, sizeof(SHADOW_MSG_OUT_POINTER_POSITION_UPDATE));
+	if (!msg)
+		return;
+	msg->xPos = (UINT32)x;
+	msg->yPos = (UINT32)y;
+	msg->common.Free = wlroots_cursor_msg_free;
+	/* the message is freed with its last reference, also when no client took it */
+	if (shadow_client_boardcast_msg(wlr->common.server, nullptr,
+	                                SHADOW_MSG_OUT_POINTER_POSITION_UPDATE_ID, &msg->common,
+	                                nullptr) < 0)
+		WLog_DBG(TAG, "the pointer position was not sent");
+}
+
+/* the shape goes again to a client that connects later */
+static void wlroots_cursor_remember(wlrootsShadowSubsystem* wlr, const BYTE* pixels, UINT32 width,
+                                    UINT32 height, UINT32 xHot, UINT32 yHot)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(pixels);
+
+	const size_t size = 4ull * width * height;
+	BYTE* copy = malloc(size);
+	if (!copy)
+		return;
+	memcpy(copy, pixels, size);
+
+	free(wlr->cursorPixels);
+	wlr->cursorPixels = copy;
+	wlr->cursorWidth = width;
+	wlr->cursorHeight = height;
+	wlr->cursorXHot = xHot;
+	wlr->cursorYHot = yHot;
+}
+
+/* Until the compositor has sent a shape: an arrow, so a client is never left with no pointer
+ * (as kwin_cursor_send_default) */
+static void wlroots_cursor_send_default(wlrootsShadowSubsystem* wlr)
+{
+	static const char* const arrow[] = { "X          ", "XX         ", "X.X        ", "X..X       ",
+		                                 "X...X      ", "X....X     ", "X.....X    ", "X......X   ",
+		                                 "X.......X  ", "X........X ", "X.....XXXXX", "X..X..X    ",
+		                                 "X.X X..X   ", "XX  X..X   ", "X    X..X  ", "     X..X  ",
+		                                 "      XX   " };
+	enum
+	{
+		ARROW_WIDTH = 11,
+		ARROW_HEIGHT = ARRAYSIZE(arrow)
+	};
+	BYTE pixels[4ull * ARROW_WIDTH * ARROW_HEIGHT] = WINPR_C_ARRAY_INIT;
+	for (size_t y = 0; y < ARROW_HEIGHT; y++)
+	{
+		for (size_t x = 0; x < ARROW_WIDTH; x++)
+		{
+			BYTE* pixel = &pixels[4ull * (y * ARROW_WIDTH + x)];
+			if (arrow[y][x] == ' ')
+				continue;
+			const BYTE value = (arrow[y][x] == '.') ? 0xff : 0x00;
+			pixel[0] = pixel[1] = pixel[2] = value;
+			pixel[3] = 0xff;
+		}
+	}
+	wlroots_cursor_send_shape(wlr, pixels, ARROW_WIDTH, ARROW_HEIGHT, 0, 0);
+}
+
+/* the pointer is over no output: a hidden one */
+static void wlroots_cursor_send_hidden(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+	const BYTE transparent[4] = WINPR_C_ARRAY_INIT;
+	wlroots_cursor_send_shape(wlr, transparent, 1, 1, 0, 0);
+	wlr->cursorHidden = TRUE;
+}
+
+/* the pointer is over an output again: the shape it had, an arrow until there is one */
+static void wlroots_cursor_send_known(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+	wlr->cursorHidden = FALSE;
+	if (wlr->cursorPixels)
+		wlroots_cursor_send_shape(wlr, wlr->cursorPixels, wlr->cursorWidth, wlr->cursorHeight,
+		                          wlr->cursorXHot, wlr->cursorYHot);
+	else
+		wlroots_cursor_send_default(wlr);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -502,6 +685,64 @@ static void wlroots_buffer_free(wlrootsOutput* output)
 	output->filled = FALSE;
 }
 
+/* A wl_shm buffer of width x height, 4 bytes a pixel, that the compositor copies into; FALSE:
+ * none (nothing to free) */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_shm_buffer(wlrootsShadowSubsystem* wlr, UINT32 width, UINT32 height,
+                               UINT32 shmFormat, struct wl_buffer** buffer, BYTE** pixels,
+                               size_t* pixelsSize)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(wlr->shm);
+	WINPR_ASSERT(buffer);
+	WINPR_ASSERT(pixels);
+	WINPR_ASSERT(pixelsSize);
+
+	*buffer = nullptr;
+	*pixels = nullptr;
+	*pixelsSize = 0;
+	char msg[128] = WINPR_C_ARRAY_INIT;
+	const size_t stride = 4ull * width;
+	const size_t size = stride * height;
+	const int fd = memfd_create("freerdp-shadow-wlroots", MFD_CLOEXEC);
+	if (fd < 0)
+	{
+		WLog_ERR(TAG, "memfd_create failed: %s", winpr_strerror(errno, msg, sizeof(msg)));
+		return FALSE;
+	}
+	if (ftruncate(fd, (off_t)size) != 0)
+	{
+		WLog_ERR(TAG, "ftruncate failed: %s", winpr_strerror(errno, msg, sizeof(msg)));
+		(void)close(fd);
+		return FALSE;
+	}
+	void* mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (mapped == MAP_FAILED)
+	{
+		WLog_ERR(TAG, "mmap failed: %s", winpr_strerror(errno, msg, sizeof(msg)));
+		(void)close(fd);
+		return FALSE;
+	}
+
+	struct wl_shm_pool* pool = wl_shm_create_pool(wlr->shm, fd, (int32_t)size);
+	if (pool)
+	{
+		*buffer = wl_shm_pool_create_buffer(pool, 0, (int32_t)width, (int32_t)height,
+		                                    (int32_t)stride, shmFormat);
+		wl_shm_pool_destroy(pool);
+	}
+	(void)close(fd);
+	if (!*buffer)
+	{
+		WLog_ERR(TAG, "cannot make a wl_shm buffer of %" PRIu32 "x%" PRIu32, width, height);
+		(void)munmap(mapped, size);
+		return FALSE;
+	}
+	*pixels = (BYTE*)mapped;
+	*pixelsSize = size;
+	return TRUE;
+}
+
 /* A wl_shm buffer of width x height for an output's frames: the compositor copies into it */
 WINPR_ATTR_NODISCARD
 static BOOL wlroots_buffer_alloc(wlrootsOutput* output, UINT32 width, UINT32 height,
@@ -519,49 +760,13 @@ static BOOL wlroots_buffer_alloc(wlrootsOutput* output, UINT32 width, UINT32 hei
 		return FALSE;
 	}
 
-	char msg[128] = WINPR_C_ARRAY_INIT;
-	const size_t stride = 4ull * width;
-	const size_t size = stride * height;
-	const int fd = memfd_create("freerdp-shadow-wlroots", MFD_CLOEXEC);
-	if (fd < 0)
-	{
-		WLog_ERR(TAG, "memfd_create failed: %s", winpr_strerror(errno, msg, sizeof(msg)));
+	if (!wlroots_shm_buffer(wlr, width, height, shmFormat, &output->buffer, &output->pixels,
+	                        &output->pixelsSize))
 		return FALSE;
-	}
-	if (ftruncate(fd, (off_t)size) != 0)
-	{
-		WLog_ERR(TAG, "ftruncate failed: %s", winpr_strerror(errno, msg, sizeof(msg)));
-		(void)close(fd);
-		return FALSE;
-	}
-	void* pixels = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (pixels == MAP_FAILED)
-	{
-		WLog_ERR(TAG, "mmap failed: %s", winpr_strerror(errno, msg, sizeof(msg)));
-		(void)close(fd);
-		return FALSE;
-	}
-	output->pixels = (BYTE*)pixels;
-	output->pixelsSize = size;
-
-	struct wl_shm_pool* pool = wl_shm_create_pool(wlr->shm, fd, (int32_t)size);
-	if (pool)
-	{
-		output->buffer = wl_shm_pool_create_buffer(pool, 0, (int32_t)width, (int32_t)height,
-		                                           (int32_t)stride, shmFormat);
-		wl_shm_pool_destroy(pool);
-	}
-	(void)close(fd);
-	if (!output->buffer)
-	{
-		WLog_ERR(TAG, "cannot make a wl_shm buffer of %" PRIu32 "x%" PRIu32, width, height);
-		wlroots_buffer_free(output);
-		return FALSE;
-	}
 
 	output->bufferWidth = width;
 	output->bufferHeight = height;
-	output->bufferStride = (UINT32)stride;
+	output->bufferStride = 4u * width;
 	output->bufferShmFormat = shmFormat;
 	/* both are 0xAARRGGBB little-endian: B, G, R, A in memory */
 	output->bufferFormat =
@@ -908,6 +1113,532 @@ static const struct ext_image_copy_capture_frame_v1_listener wlroots_frame_liste
 };
 
 /* ------------------------------------------------------------------------ */
+/* the pointer's cursor: ext_image_copy_capture_cursor_session_v1           */
+/* ------------------------------------------------------------------------ */
+
+/* With cursorDrawn each output has a cursor session: where the pointer is over it, its hotspot
+ * and its image (a capture session of its own, frames in shared memory). The output's frames are
+ * captured without the cursor, and the clients draw it, as with KWin. wlroots reports a cursor
+ * only while the output shows it as a hardware cursor (a cursor plane; the headless backend's
+ * outputs have one): a software cursor, painted into the output's picture, has none. */
+
+/* the capture sessions' events of no use here (shared memory only), below */
+static void wlroots_session_dmabuf_device(void* data,
+                                          struct ext_image_copy_capture_session_v1* session,
+                                          struct wl_array* device);
+static void wlroots_session_dmabuf_format(void* data,
+                                          struct ext_image_copy_capture_session_v1* session,
+                                          uint32_t format, struct wl_array* modifiers);
+
+static void wlroots_cursor_buffer_free(wlrootsCursor* cursor)
+{
+	WINPR_ASSERT(cursor);
+
+	if (cursor->buffer)
+		wl_buffer_destroy(cursor->buffer);
+	cursor->buffer = nullptr;
+	if (cursor->pixels)
+		(void)munmap(cursor->pixels, cursor->pixelsSize);
+	cursor->pixels = nullptr;
+	cursor->pixelsSize = 0;
+	cursor->width = 0;
+	cursor->height = 0;
+}
+
+/* whether the pointer is over one of the outputs shared */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_cursor_inside_any(const wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+	{
+		if (wlr->outputs[i].used && wlr->outputs[i].cursor.inside)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static const struct ext_image_copy_capture_frame_v1_listener wlroots_cursor_frame_listener;
+
+/* subsystem thread: the cursor's next image, which the compositor sends once it changes (the
+ * first one at once) */
+static void wlroots_cursor_capture_next(wlrootsOutput* output)
+{
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+	wlrootsCursor* cursor = &output->cursor;
+
+	if (!wlr->capturing || !cursor->capture || cursor->frame || !cursor->buffer)
+		return;
+	cursor->failed = FALSE;
+	cursor->frame = ext_image_copy_capture_session_v1_create_frame(cursor->capture);
+	if (!cursor->frame || (ext_image_copy_capture_frame_v1_add_listener(
+	                           cursor->frame, &wlroots_cursor_frame_listener, output) != 0))
+	{
+		if (cursor->frame)
+			ext_image_copy_capture_frame_v1_destroy(cursor->frame);
+		cursor->frame = nullptr;
+		cursor->failed = TRUE;
+		return;
+	}
+	ext_image_copy_capture_frame_v1_attach_buffer(cursor->frame, cursor->buffer);
+	ext_image_copy_capture_frame_v1_damage_buffer(cursor->frame, 0, 0, (int32_t)cursor->width,
+	                                              (int32_t)cursor->height);
+	ext_image_copy_capture_frame_v1_capture(cursor->frame);
+}
+
+/* subsystem thread: the cursor's image is in the buffer: the shape, cut to what is drawn (a
+ * cursor plane is larger than its image) with the hotspot in it, at most WLROOTS_CURSOR_MAX */
+static void wlroots_cursor_on_frame(wlrootsOutput* output)
+{
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+	const wlrootsCursor* cursor = &output->cursor;
+	const UINT32 width = cursor->width;
+	const UINT32 height = cursor->height;
+	const BYTE* src = cursor->pixels;
+	if (!src || (width == 0) || (height == 0))
+		return;
+
+	const UINT32 hotX = (UINT32)MIN(MAX(cursor->hotX, 0), (INT32)width - 1);
+	const UINT32 hotY = (UINT32)MIN(MAX(cursor->hotY, 0), (INT32)height - 1);
+	UINT32 left = hotX;
+	UINT32 top = hotY;
+	UINT32 right = hotX + 1;
+	UINT32 bottom = hotY + 1;
+	BOOL drawn = FALSE;
+	for (UINT32 y = 0; y < height; y++)
+	{
+		for (UINT32 x = 0; x < width; x++)
+		{
+			if (src[4ull * (1ull * y * width + x) + 3] == 0)
+				continue;
+			drawn = TRUE;
+			left = MIN(left, x);
+			top = MIN(top, y);
+			right = MAX(right, x + 1);
+			bottom = MAX(bottom, y + 1);
+		}
+	}
+
+	if (!drawn)
+	{
+		/* an empty image: the pointer is hidden (a program hid it) */
+		const BYTE transparent[4] = WINPR_C_ARRAY_INIT;
+		wlroots_cursor_remember(wlr, transparent, 1, 1, 0, 0);
+		if (cursor->inside)
+		{
+			wlr->cursorHidden = FALSE;
+			wlroots_cursor_send_shape(wlr, transparent, 1, 1, 0, 0);
+		}
+		return;
+	}
+
+	/* a pointer larger than the clients take is shrunk, nearest pixel */
+	const UINT32 boxW = right - left;
+	const UINT32 boxH = bottom - top;
+	const UINT32 side = MAX(boxW, boxH);
+	const UINT32 scaled = MIN(side, WLROOTS_CURSOR_MAX);
+	const UINT32 outW = MAX(1, boxW * scaled / side);
+	const UINT32 outH = MAX(1, boxH * scaled / side);
+	BYTE* pixels = calloc(4ull * outW, outH);
+	if (!pixels)
+		return;
+	for (UINT32 y = 0; y < outH; y++)
+	{
+		const BYTE* row = &src[4ull * (1ull * (top + y * side / scaled) * width + left)];
+		for (UINT32 x = 0; x < outW; x++)
+			memcpy(&pixels[4ull * (1ull * y * outW + x)], &row[4ull * (x * side / scaled)], 4);
+	}
+	const UINT32 xHot = MIN((hotX - left) * scaled / side, outW - 1);
+	const UINT32 yHot = MIN((hotY - top) * scaled / side, outH - 1);
+	wlroots_cursor_remember(wlr, pixels, outW, outH, xHot, yHot);
+	if (cursor->inside)
+	{
+		wlr->cursorHidden = FALSE;
+		wlroots_cursor_send_shape(wlr, pixels, outW, outH, xHot, yHot);
+	}
+	free(pixels);
+}
+
+static void
+wlroots_cursor_frame_transform(WINPR_ATTR_UNUSED void* data,
+                               WINPR_ATTR_UNUSED struct ext_image_copy_capture_frame_v1* frame,
+                               WINPR_ATTR_UNUSED uint32_t transform)
+{
+}
+
+static void
+wlroots_cursor_frame_damage(WINPR_ATTR_UNUSED void* data,
+                            WINPR_ATTR_UNUSED struct ext_image_copy_capture_frame_v1* frame,
+                            WINPR_ATTR_UNUSED int32_t x, WINPR_ATTR_UNUSED int32_t y,
+                            WINPR_ATTR_UNUSED int32_t width, WINPR_ATTR_UNUSED int32_t height)
+{
+	/* the image is small: taken whole */
+}
+
+static void wlroots_cursor_frame_ready(void* data, struct ext_image_copy_capture_frame_v1* frame)
+{
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+
+	ext_image_copy_capture_frame_v1_destroy(frame);
+	output->cursor.frame = nullptr;
+	wlroots_cursor_on_frame(output);
+	wlroots_cursor_capture_next(output);
+}
+
+static void wlroots_cursor_frame_failed(void* data, struct ext_image_copy_capture_frame_v1* frame,
+                                        uint32_t reason)
+{
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+
+	ext_image_copy_capture_frame_v1_destroy(frame);
+	output->cursor.frame = nullptr;
+	/* "stopped": the output shows no cursor image now (wlroots); asked again with the cursor's
+	 * next news, not at once: the compositor would fail it at its next frame again */
+	output->cursor.failed = TRUE;
+	WLog_DBG(TAG, "a cursor frame of %s failed (%" PRIu32 ")", output->name, reason);
+}
+
+static const struct ext_image_copy_capture_frame_v1_listener wlroots_cursor_frame_listener = {
+	.transform = wlroots_cursor_frame_transform,
+	.damage = wlroots_cursor_frame_damage,
+	.presentation_time = wlroots_frame_presentation_time,
+	.ready = wlroots_cursor_frame_ready,
+	.failed = wlroots_cursor_frame_failed,
+};
+
+static void
+wlroots_cursor_buffer_size(void* data,
+                           WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session,
+                           uint32_t width, uint32_t height)
+{
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	output->cursor.constraintWidth = width;
+	output->cursor.constraintHeight = height;
+}
+
+static void
+wlroots_cursor_shm_format(void* data,
+                          WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session,
+                          uint32_t format)
+{
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	/* the shape needs its alpha */
+	if (format == WL_SHM_FORMAT_ARGB8888)
+	{
+		output->cursor.constraintShmFormat = format;
+		output->cursor.constraintUsable = TRUE;
+	}
+}
+
+/* the cursor's constraints: none (0 x 0) until the output has shown a hardware cursor */
+static void wlroots_cursor_done(void* data,
+                                WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session)
+{
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+	wlrootsCursor* cursor = &output->cursor;
+
+	const BOOL usable = cursor->constraintUsable && (cursor->constraintWidth > 0) &&
+	                    (cursor->constraintHeight > 0) &&
+	                    (cursor->constraintWidth <= WLROOTS_CURSOR_MAX_BUFFER) &&
+	                    (cursor->constraintHeight <= WLROOTS_CURSOR_MAX_BUFFER);
+	/* the constraints come again from scratch, ending with done() */
+	cursor->constraintUsable = FALSE;
+	if (cursor->buffer && usable && (cursor->width == cursor->constraintWidth) &&
+	    (cursor->height == cursor->constraintHeight) &&
+	    (cursor->shmFormat == cursor->constraintShmFormat))
+	{
+		wlroots_cursor_capture_next(output);
+		return;
+	}
+
+	/* a frame still out has the old buffer: the compositor fails it anyway */
+	if (cursor->frame)
+		ext_image_copy_capture_frame_v1_destroy(cursor->frame);
+	cursor->frame = nullptr;
+	wlroots_cursor_buffer_free(cursor);
+	if (!usable)
+	{
+		if ((cursor->constraintWidth > 0) && (cursor->constraintHeight > 0))
+			WLog_WARN(TAG,
+			          "the cursor of %s comes as %" PRIu32 "x%" PRIu32 " without ARGB8888: "
+			          "the clients show an arrow",
+			          output->name, cursor->constraintWidth, cursor->constraintHeight);
+		return;
+	}
+	if (!wlroots_shm_buffer(wlr, cursor->constraintWidth, cursor->constraintHeight,
+	                        cursor->constraintShmFormat, &cursor->buffer, &cursor->pixels,
+	                        &cursor->pixelsSize))
+		return;
+	cursor->width = cursor->constraintWidth;
+	cursor->height = cursor->constraintHeight;
+	cursor->shmFormat = cursor->constraintShmFormat;
+	WLog_DBG(TAG, "the cursor of %s: %" PRIu32 "x%" PRIu32, output->name, cursor->width,
+	         cursor->height);
+	wlroots_cursor_capture_next(output);
+}
+
+static void wlroots_cursor_close(wlrootsOutput* output);
+
+static void
+wlroots_cursor_stopped(void* data,
+                       WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session)
+{
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	WLog_WARN(TAG, "the compositor stopped the cursor of %s", output->name);
+	wlroots_cursor_close(output);
+}
+
+static const struct ext_image_copy_capture_session_v1_listener wlroots_cursor_capture_listener = {
+	.buffer_size = wlroots_cursor_buffer_size,
+	.shm_format = wlroots_cursor_shm_format,
+	.dmabuf_device = wlroots_session_dmabuf_device,
+	.dmabuf_format = wlroots_session_dmabuf_format,
+	.done = wlroots_cursor_done,
+	.stopped = wlroots_cursor_stopped,
+};
+
+/* the pointer came over this output: the shape it had */
+static void
+wlroots_cursor_enter(void* data,
+                     WINPR_ATTR_UNUSED struct ext_image_copy_capture_cursor_session_v1* session)
+{
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+
+	output->cursor.inside = TRUE;
+	if (wlr->cursorHidden)
+		wlroots_cursor_send_known(wlr);
+	if (output->cursor.failed)
+		wlroots_cursor_capture_next(output);
+}
+
+/* the pointer left this output: hidden, unless it is over another one */
+static void
+wlroots_cursor_leave(void* data,
+                     WINPR_ATTR_UNUSED struct ext_image_copy_capture_cursor_session_v1* session)
+{
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+
+	output->cursor.inside = FALSE;
+	if (!wlroots_cursor_inside_any(wlr))
+		wlroots_cursor_send_hidden(wlr);
+}
+
+/* the hotspot's position in the output's buffer: in the desktop, the output's place added */
+static void
+wlroots_cursor_position(void* data,
+                        WINPR_ATTR_UNUSED struct ext_image_copy_capture_cursor_session_v1* session,
+                        int32_t x, int32_t y)
+{
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+
+	output->cursor.x = x;
+	output->cursor.y = y;
+	if (output->cursor.inside)
+		wlroots_cursor_send_position(wlr, output->x + x, output->y + y);
+	if (output->cursor.failed)
+		wlroots_cursor_capture_next(output);
+}
+
+/* the hotspot of the next image */
+static void
+wlroots_cursor_hotspot(void* data,
+                       WINPR_ATTR_UNUSED struct ext_image_copy_capture_cursor_session_v1* session,
+                       int32_t x, int32_t y)
+{
+	wlrootsOutput* output = (wlrootsOutput*)data;
+	WINPR_ASSERT(output);
+
+	output->cursor.hotX = x;
+	output->cursor.hotY = y;
+	if (output->cursor.failed)
+		wlroots_cursor_capture_next(output);
+}
+
+static const struct ext_image_copy_capture_cursor_session_v1_listener wlroots_cursor_listener = {
+	.enter = wlroots_cursor_enter,
+	.leave = wlroots_cursor_leave,
+	.position = wlroots_cursor_position,
+	.hotspot = wlroots_cursor_hotspot,
+};
+
+/* an output's cursor session goes; the pointer is hidden when it was over that output only */
+static void wlroots_cursor_close(wlrootsOutput* output)
+{
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+	wlrootsCursor* cursor = &output->cursor;
+
+	if (cursor->frame)
+		ext_image_copy_capture_frame_v1_destroy(cursor->frame);
+	if (cursor->capture)
+		ext_image_copy_capture_session_v1_destroy(cursor->capture);
+	if (cursor->session)
+		ext_image_copy_capture_cursor_session_v1_destroy(cursor->session);
+	wlroots_cursor_buffer_free(cursor);
+	const BOOL inside = cursor->inside;
+	*cursor = (wlrootsCursor){ .session = nullptr };
+	if (inside && wlr->capturing && !wlroots_cursor_inside_any(wlr))
+		wlroots_cursor_send_hidden(wlr);
+}
+
+/* an output's cursor session (its source made): FALSE without the seat's wl_pointer */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_cursor_open(wlrootsOutput* output)
+{
+	WINPR_ASSERT(output);
+	wlrootsShadowSubsystem* wlr = output->wlr;
+	WINPR_ASSERT(wlr);
+	wlrootsCursor* cursor = &output->cursor;
+
+	if (!wlr->wlPointer || !wlr->copyManager || !output->source)
+		return FALSE;
+	cursor->session = ext_image_copy_capture_manager_v1_create_pointer_cursor_session(
+	    wlr->copyManager, output->source, wlr->wlPointer);
+	if (!cursor->session || (ext_image_copy_capture_cursor_session_v1_add_listener(
+	                             cursor->session, &wlroots_cursor_listener, output) != 0))
+	{
+		wlroots_cursor_close(output);
+		return FALSE;
+	}
+	cursor->capture = ext_image_copy_capture_cursor_session_v1_get_capture_session(cursor->session);
+	if (!cursor->capture || (ext_image_copy_capture_session_v1_add_listener(
+	                             cursor->capture, &wlroots_cursor_capture_listener, output) != 0))
+	{
+		wlroots_cursor_close(output);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* what the probe of the compositor's cursor sessions saw */
+typedef struct
+{
+	BOOL done;
+	BOOL stopped;
+} WLROOTS_CURSOR_PROBE;
+
+static void
+wlroots_probe_buffer_size(WINPR_ATTR_UNUSED void* data,
+                          WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session,
+                          WINPR_ATTR_UNUSED uint32_t width, WINPR_ATTR_UNUSED uint32_t height)
+{
+}
+
+static void
+wlroots_probe_shm_format(WINPR_ATTR_UNUSED void* data,
+                         WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session,
+                         WINPR_ATTR_UNUSED uint32_t format)
+{
+}
+
+static void wlroots_probe_done(void* data,
+                               WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session)
+{
+	WLROOTS_CURSOR_PROBE* probe = (WLROOTS_CURSOR_PROBE*)data;
+	WINPR_ASSERT(probe);
+	probe->done = TRUE;
+}
+
+static void
+wlroots_probe_stopped(void* data,
+                      WINPR_ATTR_UNUSED struct ext_image_copy_capture_session_v1* session)
+{
+	WLROOTS_CURSOR_PROBE* probe = (WLROOTS_CURSOR_PROBE*)data;
+	WINPR_ASSERT(probe);
+	probe->stopped = TRUE;
+}
+
+static const struct ext_image_copy_capture_session_v1_listener wlroots_probe_capture_listener = {
+	.buffer_size = wlroots_probe_buffer_size,
+	.shm_format = wlroots_probe_shm_format,
+	.dmabuf_device = wlroots_session_dmabuf_device,
+	.dmabuf_format = wlroots_session_dmabuf_format,
+	.done = wlroots_probe_done,
+	.stopped = wlroots_probe_stopped,
+};
+
+/* Init: whether the compositor has cursor sessions for the seat's pointer. One that has none (no
+ * pointer on the seat, an image capture source without cursors) answers a cursor's capture
+ * session with stopped(), or not at all; one that has them with its constraints and done(), at
+ * once, even before it shows a cursor (0 x 0 then). The seat has a pointer once ours, the virtual
+ * pointer, is on it. */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_cursor_probe(wlrootsShadowSubsystem* wlr, const wlrootsOutput* output)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(output);
+
+	if (!wlr->seat || !wlr->pointer || !wlr->copyManager || !wlr->sourceManager || !output->output)
+		return FALSE;
+	/* the seat's capabilities since the virtual pointer came */
+	if (wl_display_roundtrip(wlr->display) < 0)
+		return FALSE;
+	if (!wlr->seatPointer)
+	{
+		WLog_DBG(TAG, "the seat has no pointer: no cursor session");
+		return FALSE;
+	}
+	if (!wlr->wlPointer)
+		wlr->wlPointer = wl_seat_get_pointer(wlr->seat);
+	if (!wlr->wlPointer)
+		return FALSE;
+
+	WLROOTS_CURSOR_PROBE probe = WINPR_C_ARRAY_INIT;
+	struct ext_image_capture_source_v1* source =
+	    ext_output_image_capture_source_manager_v1_create_source(wlr->sourceManager,
+	                                                             output->output);
+	struct ext_image_copy_capture_cursor_session_v1* session =
+	    source ? ext_image_copy_capture_manager_v1_create_pointer_cursor_session(
+	                 wlr->copyManager, source, wlr->wlPointer)
+	           : nullptr;
+	struct ext_image_copy_capture_session_v1* capture =
+	    session ? ext_image_copy_capture_cursor_session_v1_get_capture_session(session) : nullptr;
+	if (capture && (ext_image_copy_capture_session_v1_add_listener(
+	                    capture, &wlroots_probe_capture_listener, &probe) == 0))
+	{
+		const UINT64 start = GetTickCount64();
+		while (!probe.done && !probe.stopped &&
+		       (GetTickCount64() - start < WLROOTS_CURSOR_PROBE_MS))
+		{
+			if (wl_display_roundtrip(wlr->display) < 0)
+				break;
+			if (!probe.done && !probe.stopped)
+				Sleep(10);
+		}
+	}
+	if (capture)
+		ext_image_copy_capture_session_v1_destroy(capture);
+	if (session)
+		ext_image_copy_capture_cursor_session_v1_destroy(session);
+	if (source)
+		ext_image_capture_source_v1_destroy(source);
+	(void)wl_display_flush(wlr->display);
+	return probe.done && !probe.stopped;
+}
+
+/* ------------------------------------------------------------------------ */
 /* the capture sessions: the buffers' constraints                           */
 /* ------------------------------------------------------------------------ */
 
@@ -916,6 +1647,7 @@ static void wlroots_capture_close(wlrootsOutput* output)
 {
 	WINPR_ASSERT(output);
 
+	wlroots_cursor_close(output);
 	if (output->frame)
 		ext_image_copy_capture_frame_v1_destroy(output->frame);
 	output->frame = nullptr;
@@ -1074,7 +1806,8 @@ static const struct ext_image_copy_capture_session_v1_listener wlroots_session_l
 	.stopped = wlroots_session_stopped,
 };
 
-/* an output's capture, the cursor painted in; its constraints and buffer come with done() */
+/* an output's capture, the cursor painted in unless the clients draw it (cursorDrawn: a cursor
+ * session of its own); its constraints and buffer come with done() */
 WINPR_ATTR_NODISCARD
 static BOOL wlroots_capture_open(wlrootsOutput* output)
 {
@@ -1086,10 +1819,12 @@ static BOOL wlroots_capture_open(wlrootsOutput* output)
 	wlroots_capture_close(output);
 	output->source = ext_output_image_capture_source_manager_v1_create_source(wlr->sourceManager,
 	                                                                          output->output);
+	if (output->source && wlr->cursorDrawn && !wlroots_cursor_open(output))
+		WLog_WARN(TAG, "no cursor session for %s: the pointer is not shown over it", output->name);
 	if (output->source)
 		output->session = ext_image_copy_capture_manager_v1_create_session(
 		    wlr->copyManager, output->source,
-		    EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
+		    wlr->cursorDrawn ? 0 : EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
 	if (!output->session || (ext_image_copy_capture_session_v1_add_listener(
 	                             output->session, &wlroots_session_listener, output) != 0))
 	{
@@ -1658,6 +2393,25 @@ static void wlroots_mirror_ignore(wlrootsShadowSubsystem* wlr)
 	               "outputs stay as they are, a client's size and monitors are not taken");
 }
 
+/* the seat's capabilities: a cursor session needs its pointer */
+static void wlroots_seat_capabilities(void* data, WINPR_ATTR_UNUSED struct wl_seat* seat,
+                                      uint32_t capabilities)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)data;
+	WINPR_ASSERT(wlr);
+	wlr->seatPointer = (capabilities & WL_SEAT_CAPABILITY_POINTER) != 0;
+}
+
+static void wlroots_seat_name(WINPR_ATTR_UNUSED void* data, WINPR_ATTR_UNUSED struct wl_seat* seat,
+                              WINPR_ATTR_UNUSED const char* name)
+{
+}
+
+static const struct wl_seat_listener wlroots_seat_listener = {
+	.capabilities = wlroots_seat_capabilities,
+	.name = wlroots_seat_name,
+};
+
 static void wlroots_registry_global(void* data, struct wl_registry* registry, uint32_t name,
                                     const char* interface, uint32_t version)
 {
@@ -1679,7 +2433,11 @@ static void wlroots_registry_global(void* data, struct wl_registry* registry, ui
 	else if (strcmp(interface, wl_seat_interface.name) == 0)
 	{
 		if (!wlr->seat)
+		{
 			wlr->seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
+			if (wlr->seat)
+				(void)wl_seat_add_listener(wlr->seat, &wlroots_seat_listener, wlr);
+		}
 	}
 	else if (strcmp(interface, wl_output_interface.name) == 0)
 	{
@@ -2386,6 +3144,9 @@ static void wlroots_pointer_move(wlrootsShadowSubsystem* wlr, UINT16 x, UINT16 y
 		return;
 	const UINT32 px = MIN((UINT32)x, width - 1);
 	const UINT32 py = MIN((UINT32)y, height - 1);
+	/* the cursor session's positions are this client's own for a while
+	 * (wlroots_cursor_send_position) */
+	wlr->pointerInput = GetTickCount64();
 	zwlr_virtual_pointer_v1_motion_absolute(pointer, wlroots_time_ms(), px, py, width, height);
 	zwlr_virtual_pointer_v1_frame(pointer);
 }
@@ -2639,13 +3400,22 @@ static void wlroots_desktop_changed(wlrootsShadowSubsystem* wlr)
 	wlroots_stage_all(wlr);
 }
 
-/* the surface goes out whole, and the clients hide their pointer again: a client that activates
- * asks for this (shadow_client_activate), after its connect */
+/* the surface goes out whole, and the pointer's shape again (hidden when it is painted into the
+ * frames): a client that activates asks for this (shadow_client_activate), after its connect */
 static void wlroots_shadow_refresh(wlrootsShadowSubsystem* wlr)
 {
 	WINPR_ASSERT(wlr);
 
-	wlroots_cursor_hide(wlr);
+	if (wlr->cursorDrawn)
+	{
+		wlr->cursorResend = TRUE;
+		if (wlr->cursorHidden)
+			wlroots_cursor_send_hidden(wlr);
+		else
+			wlroots_cursor_send_known(wlr);
+	}
+	else
+		wlroots_cursor_hide(wlr);
 
 	rdpShadowServer* server = wlr->common.server;
 	rdpShadowSurface* surface = server ? server->surface : nullptr;
@@ -2724,7 +3494,10 @@ static DWORD WINAPI wlroots_shadow_subsystem_thread(LPVOID arg)
 
 	/* the first frames: the compositor sends them at once, the whole outputs */
 	for (UINT32 i = 0; i < wlr->outputCount; i++)
+	{
 		wlroots_capture_start(&wlr->outputs[i]);
+		wlroots_cursor_capture_next(&wlr->outputs[i]);
+	}
 	(void)wl_display_flush(wlr->display);
 
 	while (1)
@@ -2921,6 +3694,13 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	if (!wlr->keyboard)
 		WLog_WARN(TAG, "no zwp_virtual_keyboard_manager_v1 and wl_seat, or no keymap: no keys");
 
+	/* the pointer: drawn by the clients where the compositor has cursor sessions (KWin's way),
+	 * else painted into the frames */
+	wlr->cursorDrawn = wlroots_cursor_probe(wlr, output);
+	WLog_INFO(TAG, "%s",
+	          wlr->cursorDrawn ? "the pointer: drawn by the client (cursor session)"
+	                           : "the pointer: in the picture");
+
 	/* the first output's frames; the buffer's constraints give the surface's size */
 	if (!wlroots_capture_open(output))
 		return -1;
@@ -3047,6 +3827,16 @@ static int wlroots_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 		wlroots_wl_output_release(wlr->wlOutputs[i].output);
 		wlr->wlOutputs[i] = (wlrootsWlOutput){ .output = nullptr };
 	}
+	if (wlr->wlPointer)
+	{
+		if (wl_pointer_get_version(wlr->wlPointer) >= WL_POINTER_RELEASE_SINCE_VERSION)
+			wl_pointer_release(wlr->wlPointer);
+		else
+			wl_pointer_destroy(wlr->wlPointer);
+	}
+	wlr->wlPointer = nullptr;
+	wlr->seatPointer = FALSE;
+	wlr->cursorDrawn = FALSE;
 	if (wlr->seat)
 		wl_seat_destroy(wlr->seat);
 	wlr->seat = nullptr;
@@ -3219,7 +4009,9 @@ static BOOL wlroots_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShad
 	WINPR_ASSERT(wlr);
 	WINPR_ASSERT(client);
 
-	/* the hidden pointer goes once the client is active: with the refresh it asks for then */
+	/* the pointer's shape (or the hidden one) goes once the client is active: with the refresh it
+	 * asks for then */
+	wlr->cursorResend = TRUE;
 	const LONG clients = InterlockedIncrement(&wlr->clients);
 	shadow_pipewire_audio_clients(wlr->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
 	/* the newest client decides the size, the monitors and the keymap */
@@ -3341,6 +4133,7 @@ static void wlroots_shadow_subsystem_free(rdpShadowSubsystem* subsystem)
 	if (wlr->stopEvent)
 		(void)CloseHandle(wlr->stopEvent);
 	free(wlr->back);
+	free(wlr->cursorPixels);
 	region16_uninit(&wlr->backPending);
 	for (UINT32 i = 0; i < WLROOTS_SHADOW_MAX_OUTPUTS; i++)
 		region16_uninit(&wlr->outputs[i].frameDamage);
@@ -3383,6 +4176,8 @@ static rdpShadowSubsystem* wlroots_shadow_subsystem_new(void)
 	wlr->common.UnicodeKeyboardEvent = wlroots_shadow_input_unicode_keyboard_event;
 	wlr->common.MouseEvent = wlroots_shadow_input_mouse_event;
 	wlr->common.ExtendedMouseEvent = wlroots_shadow_input_extended_mouse_event;
+	wlr->cursorX = -1;
+	wlr->cursorY = -1;
 	wlr->common.ClientConnect = wlroots_shadow_client_connect;
 	wlr->common.ClientDisconnect = wlroots_shadow_client_disconnect;
 	wlr->common.ClientResize = wlroots_shadow_client_resize;

@@ -80,6 +80,31 @@ typedef struct
 	double scale;
 } wlrootsPlace;
 
+/* the pointer's cursor over an output (ext_image_copy_capture_cursor_session_v1): where it is,
+ * its hotspot, and its image in a wl_shm buffer of our own */
+typedef struct
+{
+	struct ext_image_copy_capture_cursor_session_v1* session;
+	struct ext_image_copy_capture_session_v1* capture;
+	struct ext_image_copy_capture_frame_v1* frame;
+	struct wl_buffer* buffer;
+	BYTE* pixels;
+	size_t pixelsSize;
+	UINT32 width; /* the buffer's */
+	UINT32 height;
+	UINT32 shmFormat;
+	UINT32 constraintWidth; /* the capture's constraints, until done */
+	UINT32 constraintHeight;
+	UINT32 constraintShmFormat;
+	BOOL constraintUsable;
+	BOOL inside; /* entered: the cursor is over this output */
+	INT32 x;     /* its hotspot's position in the output's buffer */
+	INT32 y;
+	INT32 hotX; /* the hotspot sent last, which the next frame's image has */
+	INT32 hotY;
+	BOOL failed; /* a frame failed (no cursor image): asked again with the cursor's next news */
+} wlrootsCursor;
+
 /* An output shared: the compositor's first (outputs[0], the client's primary monitor), or one
  * the server made through sway's IPC for another monitor of the client; each captured in a
  * session of its own and copied to its place in the desktop */
@@ -121,6 +146,8 @@ typedef struct
 	REGION16 frameDamage; /* the frame in flight's damage, as the compositor sends it */
 	UINT64 lastCaptureMs; /* when the last frame was asked for */
 	UINT64 captureDueMs;  /* when the next one may be asked for (the frame rate), 0: not waiting */
+
+	wlrootsCursor cursor; /* with cursorDrawn */
 } wlrootsOutput;
 
 struct wlroots_shadow_subsystem
@@ -135,7 +162,9 @@ struct wlroots_shadow_subsystem
 	struct wl_display* display;
 	struct wl_registry* registry;
 	struct wl_shm* shm;
-	struct wl_seat* seat; /* the first one the compositor announces */
+	struct wl_seat* seat;         /* the first one the compositor announces */
+	BOOL seatPointer;             /* the seat has a pointer (ours, the virtual pointer, at least) */
+	struct wl_pointer* wlPointer; /* the seat's, for the cursor sessions */
 	wlrootsWlOutput wlOutputs[WLROOTS_SHADOW_MAX_WL_OUTPUTS];
 	struct ext_output_image_capture_source_manager_v1* sourceManager;
 	struct ext_image_copy_capture_manager_v1* copyManager;
@@ -170,6 +199,21 @@ struct wlroots_shadow_subsystem
 	BOOL closedLogged;
 	BOOL transformWarned;
 
+	/* the pointer: drawn by the clients from the compositor's cursor sessions (cursorDrawn), else
+	 * painted into the frames and the clients' own hidden. Subsystem thread, as KWin's. */
+	BOOL cursorDrawn;
+	BOOL cursorKnown; /* a shape went out */
+	BOOL cursorResend;
+	BOOL cursorHidden; /* the hidden shape went out last: the pointer is over no output */
+	UINT32 cursorHash;
+	INT32 cursorX; /* the position sent last, in the desktop */
+	INT32 cursorY;
+	BYTE* cursorPixels; /* the shape sent last but a hidden one, for a client that comes later */
+	UINT32 cursorWidth;
+	UINT32 cursorHeight;
+	UINT32 cursorXHot;
+	UINT32 cursorYHot;
+
 	/* the desktop: the box around the outputs with a picture, under inputLock (the pointer) */
 	UINT32 width;
 	UINT32 height;
@@ -198,6 +242,7 @@ struct wlroots_shadow_subsystem
 	struct zwlr_virtual_pointer_v1* pointer;    /* over outputs[0] (version 2), else the layout */
 	struct zwlr_virtual_pointer_v1* pointerAll; /* over the whole layout: several outputs */
 	struct zwp_virtual_keyboard_v1* keyboard;   /* only once its keymap went */
+	UINT64 pointerInput;                        /* when a client last moved the pointer */
 	struct xkb_keymap* keymap;
 	struct xkb_state* xkbState; /* the modifiers the compositor gets from us */
 	char keymapLayout[32];      /* the keymap sent: its xkb layout and variant */
