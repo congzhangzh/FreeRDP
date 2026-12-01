@@ -51,6 +51,11 @@ extern "C"
 	FREERDP_API BOOL astats_server_context_report(astats_server_context* context,
 	                                              const ASTATS_VALUE* values, size_t count);
 
+	/** sends ASTATS_PDU_ENCODER: the encoder of the connection's frames, when it is first known
+	 *  and when it changes. FALSE while the channel is not open. @since version 3.34.0 */
+	FREERDP_API BOOL astats_server_context_encoder(astats_server_context* context,
+	                                               const ASTATS_ENCODER* encoder);
+
 	/** @return TRUE while the channel is open */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL astats_server_context_is_open(const astats_server_context* context);

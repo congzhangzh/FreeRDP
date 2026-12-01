@@ -64,7 +64,7 @@
 #include <unistd.h>
 #endif
 
-#define SESSION_STATS 58
+#define SESSION_STATS 61
 
 /* The default settings need rdpdr, which brings rdpsnd along: without it no connection starts.
  * Emscripten has no plain TCP server sockets (setsockopt is not implemented, listen is a
@@ -166,6 +166,9 @@ static BOOL check_names(void)
 		"SERVER_GFX_PERIOD_NUMBER",
 		"SERVER_GFX_PROCESS_CPU_MS",
 		"SERVER_GFX_HOST_LOAD_X100",
+		"SERVER_ENCODER_CHROMA",
+		"SERVER_ENCODER_BIT_DEPTH",
+		"SERVER_ENCODER_HARDWARE",
 	};
 
 	const size_t max = freerdp_client_stats_max_index();
@@ -213,12 +216,14 @@ static const char* string_value(const rdpContext* context, const char* name)
 
 static BOOL check_string_names(void)
 {
-	TEST_CHECK(freerdp_client_stats_string_max_index() == 3);
+	TEST_CHECK(freerdp_client_stats_string_max_index() == 5);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(0), "SERVER_HOSTNAME") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(1), "SERVER_CERT_CN") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(2), "SERVER_CONNECTION_ID") == 0);
+	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(3), "SERVER_ENCODER_CODEC") == 0);
+	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(4), "SERVER_ENCODER") == 0);
 	TEST_CHECK(
-	    strcmp(freerdp_client_stats_string_name_for_index(3), "FREERDP_CLIENT_STATS_UNUSED") == 0);
+	    strcmp(freerdp_client_stats_string_name_for_index(5), "FREERDP_CLIENT_STATS_UNUSED") == 0);
 	TEST_CHECK(!freerdp_client_stats_string_value_for_index(nullptr, 0));
 	return TRUE;
 }
@@ -336,9 +341,28 @@ static BOOL check_server_gfx(rdpContext* context)
 	TEST_CHECK(stat_value(context, "SERVER_GFX_CAPTURED") == 0);
 	TEST_CHECK(strcmp(string_value(context, "SERVER_CONNECTION_ID"), "00ab00cd00ef0012") == 0);
 
+	/* the server's encoder (ASTATS_PDU_ENCODER): nothing until it said */
+	TEST_CHECK(!string_value(context, "SERVER_ENCODER_CODEC"));
+	TEST_CHECK(!string_value(context, "SERVER_ENCODER"));
+	(void)strcpy(context->metrics->ServerEncoderCodec, "HEVC");
+	(void)strcpy(context->metrics->ServerEncoderBackend, "Kvazaar");
+	context->metrics->ServerEncoderChroma = 444;
+	context->metrics->ServerEncoderBitDepth = 10;
+	context->metrics->ServerEncoderHardware = 1;
+	TEST_CHECK(strcmp(string_value(context, "SERVER_ENCODER_CODEC"), "HEVC") == 0);
+	TEST_CHECK(strcmp(string_value(context, "SERVER_ENCODER"), "Kvazaar") == 0);
+	TEST_CHECK(stat_value(context, "SERVER_ENCODER_CHROMA") == 444);
+	TEST_CHECK(stat_value(context, "SERVER_ENCODER_BIT_DEPTH") == 10);
+	TEST_CHECK(stat_value(context, "SERVER_ENCODER_HARDWARE") == 1);
+
 	memset(context->metrics->ServerStats, 0, sizeof(context->metrics->ServerStats));
 	context->metrics->ServerStatsReports = 0;
 	context->metrics->ServerConnectionId[0] = '\0';
+	context->metrics->ServerEncoderCodec[0] = '\0';
+	context->metrics->ServerEncoderBackend[0] = '\0';
+	context->metrics->ServerEncoderChroma = 0;
+	context->metrics->ServerEncoderBitDepth = 0;
+	context->metrics->ServerEncoderHardware = 0;
 	TEST_CHECK(check_all_zero(context));
 	return TRUE;
 }
@@ -778,6 +802,7 @@ static BOOL check_decoder_chroma(const rdpContext* context, RdpgfxClientContext*
 	gfx->DecodeResult(gfx, RDPGFX_CODECID_AV1, &result, 1000);
 	TEST_CHECK(stat_value(context, "RDPGFX_CODECID_AV1_CHROMA") == 420);
 	TEST_CHECK(stat_value(context, "RDPGFX_CODECID_AVC420_CHROMA") == 0);
+
 	return TRUE;
 }
 #endif

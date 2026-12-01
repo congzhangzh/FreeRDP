@@ -38,6 +38,11 @@
  *  - ASTATS_PDU_REPORT, at the end of each period: UINT16 count, then count times
  *    (UINT16 id, UINT64 value) with the ASTATS_ID_* ids; a value the server does not know is
  *    left out.
+ *  - ASTATS_PDU_ENCODER, when the encoder of the connection's frames is first known and when it
+ *    changes (a fallback): UINT16 chroma (420, 444), UINT8 bitDepth, UINT8 hardware
+ *    (0 unknown, 1 software, 2 hardware), UINT8 length + the codec's name ("H.264", "HEVC",
+ *    "AV1", "AV2"), UINT8 length + the backend's name ("Kvazaar", "libaom", ...), both UTF-8
+ *    without a terminator. Since 2026-12 (FreeRDP 3.34.0).
  * A reader skips PDU types and ids it does not know, so new ones are added without a new
  * version.
  * @{ */
@@ -49,6 +54,7 @@
 
 #define ASTATS_PDU_HELLO 1u
 #define ASTATS_PDU_REPORT 2u
+#define ASTATS_PDU_ENCODER 3u
 
 /* the value ids of a report: never renumbered, new ones appended */
 typedef enum
@@ -87,6 +93,19 @@ typedef struct
 	UINT16 id;
 	UINT64 value;
 } ASTATS_VALUE;
+
+/* the longest name an ASTATS_PDU_ENCODER carries; a longer one is cut */
+#define ASTATS_NAME_MAX 63u
+
+/** what ASTATS_PDU_ENCODER says: the encoder of the connection's frames */
+typedef struct
+{
+	UINT16 chroma;  /**< 420 or 444, 0 unknown */
+	BYTE bitDepth;  /**< 8 or 10, 0 unknown */
+	BYTE hardware;  /**< 0 unknown, 1 software, 2 hardware (FREERDP_DECODE_HARDWARE) */
+	char codec[ASTATS_NAME_MAX + 1];   /**< "HEVC", NUL-terminated */
+	char backend[ASTATS_NAME_MAX + 1]; /**< "Kvazaar", NUL-terminated */
+} ASTATS_ENCODER;
 
 /** @} */
 

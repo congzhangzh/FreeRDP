@@ -150,6 +150,19 @@ BOOL astats_server_context_report(astats_server_context* context, const ASTATS_V
 	return astats_server_write(context);
 }
 
+BOOL astats_server_context_encoder(astats_server_context* context, const ASTATS_ENCODER* encoder)
+{
+	if (!context || !encoder)
+		return FALSE;
+	astats_server_context_check(context);
+	if (context->state != ASTATS_SERVER_OPEN)
+		return FALSE;
+	Stream_ResetPosition(context->s);
+	if (!astats_write_encoder(context->s, encoder))
+		return FALSE;
+	return astats_server_write(context);
+}
+
 BOOL astats_server_context_is_open(const astats_server_context* context)
 {
 	return context && (context->state == ASTATS_SERVER_OPEN);

@@ -63,7 +63,10 @@ enum
 	STATS_SERVER_GFX_PERIODS, /* then one per ASTATS_ID_*, in their order */
 	STATS_SERVER_GFX_FIRST,
 	STATS_SERVER_GFX_END = STATS_SERVER_GFX_FIRST + 23,
-	STATS_GFX_CAPS_VERSION = STATS_SERVER_GFX_END,
+	STATS_SERVER_ENCODER_CHROMA = STATS_SERVER_GFX_END, /* ASTATS_PDU_ENCODER */
+	STATS_SERVER_ENCODER_BIT_DEPTH,
+	STATS_SERVER_ENCODER_HARDWARE,
+	STATS_GFX_CAPS_VERSION,
 	STATS_GFX_CAPS_FLAGS,
 	STATS_GFX_SURFACES,
 	STATS_GFX_SURFACE1_CODECID, /* then _WIDTH, _HEIGHT, and so for each slot */
@@ -116,6 +119,9 @@ static const char* const sessionNames[] = { "NETWORK_BYTES_RECEIVED",
 	                                        "SERVER_GFX_PERIOD_NUMBER",
 	                                        "SERVER_GFX_PROCESS_CPU_MS",
 	                                        "SERVER_GFX_HOST_LOAD_X100",
+	                                        "SERVER_ENCODER_CHROMA",
+	                                        "SERVER_ENCODER_BIT_DEPTH",
+	                                        "SERVER_ENCODER_HARDWARE",
 	                                        "GFX_CAPS_VERSION",
 	                                        "GFX_CAPS_FLAGS",
 	                                        "RDPGFX_SURFACES",
@@ -137,11 +143,14 @@ enum
 	STRINGS_SERVER_HOSTNAME,
 	STRINGS_SERVER_CERT_CN,
 	STRINGS_SERVER_CONNECTION_ID,
+	STRINGS_SERVER_ENCODER_CODEC,
+	STRINGS_SERVER_ENCODER,
 	STRINGS_MAX
 };
 
 static const char* const stringNames[] = { "SERVER_HOSTNAME", "SERVER_CERT_CN",
-	                                       "SERVER_CONNECTION_ID" };
+	                                       "SERVER_CONNECTION_ID", "SERVER_ENCODER_CODEC",
+	                                       "SERVER_ENCODER" };
 
 static uint64_t network_value(const rdpContext* context, size_t index)
 {
@@ -212,6 +221,25 @@ static uint64_t server_gfx_value(const rdpContext* context, size_t index)
 		return metrics->ServerStatsReports;
 	const size_t id = index - STATS_SERVER_GFX_FIRST + ASTATS_ID_PERIOD_MS;
 	return (id < ARRAYSIZE(metrics->ServerStats)) ? metrics->ServerStats[id] : 0;
+}
+
+/* the encoder of the server's frames (ASTATS_PDU_ENCODER), 0 until it said */
+static uint64_t server_encoder_value(const rdpContext* context, size_t index)
+{
+	const rdpMetrics* metrics = context->metrics;
+	if (!metrics)
+		return 0;
+	switch (index)
+	{
+		case STATS_SERVER_ENCODER_CHROMA:
+			return metrics->ServerEncoderChroma;
+		case STATS_SERVER_ENCODER_BIT_DEPTH:
+			return metrics->ServerEncoderBitDepth;
+		case STATS_SERVER_ENCODER_HARDWARE:
+			return metrics->ServerEncoderHardware;
+		default:
+			return 0;
+	}
 }
 
 /* what the server announced: 0 until it has (freerdp_get_remote_settings) */
@@ -356,6 +384,8 @@ uint64_t freerdp_client_stats_value_for_index(const rdpContext* context, size_t 
 		return server_value(context, index);
 	if (index < STATS_SERVER_GFX_END)
 		return server_gfx_value(context, index);
+	if (index <= STATS_SERVER_ENCODER_HARDWARE)
+		return server_encoder_value(context, index);
 
 #if defined(CHANNEL_RDPGFX_CLIENT)
 	if (index < freerdp_client_stats_max_index())
@@ -393,6 +423,15 @@ const char* freerdp_client_stats_string_value_for_index(const rdpContext* contex
 			/* the server's id of this connection (FreeRDP::Advanced::Stats), "" until it came */
 			return (context->metrics && (context->metrics->ServerConnectionId[0] != '\0'))
 			           ? context->metrics->ServerConnectionId
+			           : nullptr;
+		case STRINGS_SERVER_ENCODER_CODEC:
+			/* the server's encoder (FreeRDP::Advanced::Stats), "" until it said */
+			return (context->metrics && (context->metrics->ServerEncoderCodec[0] != '\0'))
+			           ? context->metrics->ServerEncoderCodec
+			           : nullptr;
+		case STRINGS_SERVER_ENCODER:
+			return (context->metrics && (context->metrics->ServerEncoderBackend[0] != '\0'))
+			           ? context->metrics->ServerEncoderBackend
 			           : nullptr;
 		default:
 			return nullptr;

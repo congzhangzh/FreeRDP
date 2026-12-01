@@ -60,6 +60,14 @@ extern "C"
 		/** the server's id of this connection, 16 lowercase hex digits, "" while unknown
 		 *  @since version 3.34.0 */
 		char ServerConnectionId[17];
+		/** the encoder of the server's frames (ASTATS_PDU_ENCODER), "" and 0 while unknown:
+		 *  the codec's name ("HEVC"), the backend's ("Kvazaar"), 420 or 444, 8 or 10 bits,
+		 *  FREERDP_DECODE_HARDWARE @since version 3.34.0 */
+		char ServerEncoderCodec[64];
+		char ServerEncoderBackend[64];
+		UINT32 ServerEncoderChroma;
+		UINT32 ServerEncoderBitDepth;
+		UINT32 ServerEncoderHardware;
 	};
 	typedef struct rdp_metrics rdpMetrics;
 

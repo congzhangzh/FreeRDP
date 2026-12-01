@@ -88,6 +88,21 @@ static UINT astats_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 				         values[ASTATS_ID_FRAME_ID_LAST]);
 				break;
 			}
+			case ASTATS_PDU_ENCODER:
+				/* the names first, the numbers last: a reader that sees a bit depth sees its
+				 * names */
+				(void)_snprintf(metrics->ServerEncoderCodec, sizeof(metrics->ServerEncoderCodec),
+				                "%s", pdu->encoder.codec);
+				(void)_snprintf(metrics->ServerEncoderBackend,
+				                sizeof(metrics->ServerEncoderBackend), "%s",
+				                pdu->encoder.backend);
+				metrics->ServerEncoderChroma = pdu->encoder.chroma;
+				metrics->ServerEncoderHardware = pdu->encoder.hardware;
+				metrics->ServerEncoderBitDepth = pdu->encoder.bitDepth;
+				WLog_DBG(TAG, "encoder %s %" PRIu16 " %" PRIu8 "-bit: %s (hardware %" PRIu8 ")",
+				         pdu->encoder.codec, pdu->encoder.chroma, pdu->encoder.bitDepth,
+				         pdu->encoder.backend, pdu->encoder.hardware);
+				break;
 			default:
 				break;
 		}
