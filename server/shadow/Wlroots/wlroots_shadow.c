@@ -125,6 +125,9 @@
 #define WLROOTS_MSG_LAYOUT 0x10202
 #define WLROOTS_MSG_NO_CLIENTS 0x10203
 
+/* "1": a headless session of the session manager, whose outputs follow the clients; else MIRROR */
+#define WLROOTS_HEADLESS_ENV "FREERDP_SHADOW_HEADLESS"
+
 /* one wheel notch: 15, libinput's default, as the wlup module sends it; RDP's notch is 120 */
 #define WLROOTS_WHEEL_STEP 15.0
 #define WLROOTS_WHEEL_NOTCH 120
@@ -146,6 +149,9 @@ typedef struct
 } WLROOTS_LAYOUT;
 
 static void wlroots_desktop_changed(wlrootsShadowSubsystem* wlr);
+static void wlroots_mirror_drop(wlrootsShadowSubsystem* wlr, wlrootsOutput* output);
+WINPR_ATTR_NODISCARD
+static wlrootsHead* wlroots_head_of(wlrootsShadowSubsystem* wlr, const wlrootsOutput* output);
 static void wlroots_layout_text(const wlrootsShadowSubsystem* wlr, char* text, size_t size);
 
 /* ------------------------------------------------------------------------ */
@@ -426,8 +432,46 @@ static BOOL wlroots_update_desktop(wlrootsShadowSubsystem* wlr)
 		live++;
 	}
 	const BOOL changed = (width != wlr->width) || (height != wlr->height);
+
+	/* MIRROR: each monitor's pixels and its place in the compositor's logical layout, and the
+	 * layout's box, which the virtual pointer's extent covers */
+	wlrootsPlace places[WLROOTS_SHADOW_MAX_OUTPUTS] = WINPR_C_ARRAY_INIT;
+	UINT32 placeCount = 0;
+	double boxLeft = 0.0;
+	double boxTop = 0.0;
+	double boxRight = 0.0;
+	double boxBottom = 0.0;
+	for (UINT32 i = 0; !wlr->headless && (i < wlr->outputCount); i++)
+	{
+		const wlrootsOutput* output = &wlr->outputs[i];
+		if (!output->used || !output->buffer)
+			continue;
+		const wlrootsHead* head = wlroots_head_of(wlr, output);
+		wlrootsPlace* place = &places[placeCount];
+		*place = (wlrootsPlace){ .x = output->x,
+			                     .y = output->y,
+			                     .width = output->bufferWidth,
+			                     .height = output->bufferHeight,
+			                     .logicalX = head ? head->x : output->x,
+			                     .logicalY = head ? head->y : output->y,
+			                     .scale = (head && (head->scale > 0.0)) ? head->scale : 1.0 };
+		const double right = place->logicalX + place->width / place->scale;
+		const double bottom = place->logicalY + place->height / place->scale;
+		boxLeft = (placeCount == 0) ? place->logicalX : MIN(boxLeft, place->logicalX);
+		boxTop = (placeCount == 0) ? place->logicalY : MIN(boxTop, place->logicalY);
+		boxRight = (placeCount == 0) ? right : MAX(boxRight, right);
+		boxBottom = (placeCount == 0) ? bottom : MAX(boxBottom, bottom);
+		placeCount++;
+	}
+
 	/* the client threads map the pointer with it */
 	EnterCriticalSection(&wlr->inputLock);
+	memcpy(wlr->places, places, sizeof(places));
+	wlr->placeCount = placeCount;
+	wlr->boxX = (INT32)boxLeft;
+	wlr->boxY = (INT32)boxTop;
+	wlr->boxWidth = (UINT32)MAX(boxRight - boxLeft + 0.5, 1.0);
+	wlr->boxHeight = (UINT32)MAX(boxBottom - boxTop + 0.5, 1.0);
 	wlr->width = width;
 	wlr->height = height;
 	wlr->primaryWidth = wlr->outputs[0].bufferWidth;
@@ -1001,6 +1045,12 @@ wlroots_session_stopped(void* data,
 	WINPR_ASSERT(wlr);
 
 	wlroots_capture_close(output);
+	if (!wlr->headless)
+	{
+		/* MIRROR: the user's output went away */
+		wlroots_mirror_drop(wlr, output);
+		return;
+	}
 	if (output->index == 0)
 	{
 		WLog_ERR(TAG, "the compositor stopped the capture of %s (the output went away?)",
@@ -1238,10 +1288,15 @@ static void wlroots_head_current_mode(WINPR_ATTR_UNUSED void* data,
 {
 }
 
-static void wlroots_head_position(WINPR_ATTR_UNUSED void* data,
-                                  WINPR_ATTR_UNUSED struct zwlr_output_head_v1* head,
-                                  WINPR_ATTR_UNUSED int32_t x, WINPR_ATTR_UNUSED int32_t y)
+/* MIRROR: an output's place in the layout */
+static void wlroots_head_position(void* data, struct zwlr_output_head_v1* head, int32_t x,
+                                  int32_t y)
 {
+	wlrootsHead* h = wlroots_find_head((wlrootsShadowSubsystem*)data, head);
+	if (!h)
+		return;
+	h->x = x;
+	h->y = y;
 }
 
 static void wlroots_head_transform(WINPR_ATTR_UNUSED void* data,
@@ -1250,10 +1305,12 @@ static void wlroots_head_transform(WINPR_ATTR_UNUSED void* data,
 {
 }
 
-static void wlroots_head_scale(WINPR_ATTR_UNUSED void* data,
-                               WINPR_ATTR_UNUSED struct zwlr_output_head_v1* head,
-                               WINPR_ATTR_UNUSED wl_fixed_t scale)
+/* MIRROR: an output's scale, for the pointer over it */
+static void wlroots_head_scale(void* data, struct zwlr_output_head_v1* head, wl_fixed_t scale)
 {
+	wlrootsHead* h = wlroots_find_head((wlrootsShadowSubsystem*)data, head);
+	if (h)
+		h->scale = wl_fixed_to_double(scale);
 }
 
 static void wlroots_head_finished(void* data, struct zwlr_output_head_v1* head)
@@ -1293,7 +1350,9 @@ static void wlroots_manager_head(void* data,
 		zwlr_output_head_v1_destroy(head);
 		return;
 	}
-	wlr->heads[wlr->headCount++] = (wlrootsHead){ .head = head, .name = { 0 }, .enabled = FALSE };
+	wlr->heads[wlr->headCount++] = (wlrootsHead){
+		.head = head, .name = { 0 }, .enabled = FALSE, .x = 0, .y = 0, .scale = 0.0
+	};
 	(void)zwlr_output_head_v1_add_listener(head, &wlroots_head_listener, wlr);
 }
 
@@ -1373,7 +1432,9 @@ static void wlroots_send_config(wlrootsShadowSubsystem* wlr)
 {
 	WINPR_ASSERT(wlr);
 
-	if (!wlr->layoutDirty || wlr->arranging || wlr->config || !wlr->outputManagerDone)
+	/* MIRROR: the user's outputs are never configured */
+	if (!wlr->headless || !wlr->layoutDirty || wlr->arranging || wlr->config ||
+	    !wlr->outputManagerDone)
 		return;
 	if (!wlr->outputManager)
 	{
@@ -1434,6 +1495,168 @@ static void wlroots_send_config(wlrootsShadowSubsystem* wlr)
 /* ------------------------------------------------------------------------ */
 /* the compositor                                                            */
 /* ------------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------------ */
+/* MIRROR: the user's own outputs, shared as they are                        */
+/* ------------------------------------------------------------------------ */
+
+/* FREERDP_SHADOW_HEADLESS=1: a headless session the session manager made, whose outputs are the
+ * server's to size and to add (as FREERDP_SHADOW_MUTTER_VIRTUAL for Mutter); else a session the
+ * user started (a local login): its outputs are shared as they are */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_headless_session(void)
+{
+	const char* env = getenv(WLROOTS_HEADLESS_ENV);
+	return env && (strcmp(env, "1") == 0);
+}
+
+/* subsystem thread: each output's place in the desktop: the compositor's layout (its heads'
+ * places) times the largest scale (no two overlap; an output of a smaller scale leaves a gap),
+ * moved to 0,0; without wlr-output-management, side by side. TRUE when one moved */
+static BOOL wlroots_mirror_place(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+
+	BOOL heads = TRUE;
+	double factor = 1.0;
+	INT32 minX = INT32_MAX;
+	INT32 minY = INT32_MAX;
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+	{
+		const wlrootsOutput* output = &wlr->outputs[i];
+		if (!output->used)
+			continue;
+		const wlrootsHead* head = wlroots_head_of(wlr, output);
+		if (!head)
+		{
+			heads = FALSE;
+			continue;
+		}
+		factor = MAX(factor, (head->scale > 0.0) ? head->scale : 1.0);
+		minX = MIN(minX, head->x);
+		minY = MIN(minY, head->y);
+	}
+
+	BOOL moved = FALSE;
+	INT32 row = 0;
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+	{
+		wlrootsOutput* output = &wlr->outputs[i];
+		if (!output->used)
+			continue;
+		INT32 x = row;
+		INT32 y = 0;
+		const wlrootsHead* head = wlroots_head_of(wlr, output);
+		if (heads && head)
+		{
+			x = (INT32)(((double)head->x - minX) * factor + 0.5);
+			y = (INT32)(((double)head->y - minY) * factor + 0.5);
+		}
+		row += (INT32)output->bufferWidth;
+		moved |= (x != output->x) || (y != output->y);
+		output->x = x;
+		output->y = y;
+	}
+	return moved;
+}
+
+/* subsystem thread, MIRROR: the outputs as the user has them now: one the user added is shared
+ * too (its capture's constraints bring its picture: wlroots_session_done), the first one is the
+ * primary, and the desktop follows the places */
+static void wlroots_mirror_sync(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+	if (wlr->headless)
+		return;
+
+	for (size_t i = 0; i < ARRAYSIZE(wlr->wlOutputs); i++)
+	{
+		const wlrootsWlOutput* entry = &wlr->wlOutputs[i];
+		/* named once its events came */
+		if (!entry->output || entry->left || (entry->info.name[0] == '\0') ||
+		    wlroots_output_of(wlr, entry->output))
+			continue;
+		wlrootsOutput* output = nullptr;
+		for (UINT32 k = 1; !output && (k < WLROOTS_SHADOW_MAX_OUTPUTS); k++)
+		{
+			if (!wlr->outputs[k].used && !wlr->outputs[k].session)
+				output = &wlr->outputs[k];
+		}
+		if (!output && !wlr->outputs[0].used && !wlr->outputs[0].session)
+			output = &wlr->outputs[0];
+		if (!output)
+		{
+			WLog_WARN(TAG, "too many outputs: %s is left out", entry->info.name);
+			break;
+		}
+		output->used = TRUE;
+		output->made = FALSE;
+		output->primary = FALSE;
+		output->output = entry->output;
+		output->wantWidth = 0;
+		output->wantHeight = 0;
+		(void)_snprintf(output->name, sizeof(output->name), "%s", entry->info.name);
+		wlr->outputCount = MAX(wlr->outputCount, output->index + 1);
+		WLog_INFO(TAG, "the user's output %s: monitor %" PRIu32, output->name, output->index);
+		if (!wlroots_capture_open(output))
+		{
+			output->used = FALSE;
+			output->output = nullptr;
+		}
+	}
+
+	/* one primary: the first output */
+	BOOL primary = FALSE;
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+	{
+		wlrootsOutput* output = &wlr->outputs[i];
+		output->primary = output->used && !primary;
+		primary |= output->primary;
+	}
+	if (wlroots_mirror_place(wlr))
+		wlroots_desktop_changed(wlr);
+}
+
+/* MIRROR: an output went (the user's, or its capture stopped): the desktop goes on without it,
+ * the server ends with the last one */
+static void wlroots_mirror_drop(wlrootsShadowSubsystem* wlr, wlrootsOutput* output)
+{
+	WINPR_ASSERT(wlr);
+	WINPR_ASSERT(output);
+
+	WLog_INFO(TAG, "the user's output %s went away: monitor %" PRIu32 " goes", output->name,
+	          output->index);
+	/* a capture that stopped while its output stays is not tried again */
+	for (size_t i = 0; i < ARRAYSIZE(wlr->wlOutputs); i++)
+	{
+		if (output->output && (wlr->wlOutputs[i].output == output->output))
+			wlr->wlOutputs[i].left = TRUE;
+	}
+	wlroots_capture_close(output);
+	output->used = FALSE;
+	output->output = nullptr;
+	BOOL any = FALSE;
+	for (UINT32 i = 0; i < wlr->outputCount; i++)
+		any |= wlr->outputs[i].used;
+	if (!any)
+	{
+		wlr->closed = TRUE;
+		return;
+	}
+	wlroots_mirror_sync(wlr);
+	wlroots_desktop_changed(wlr);
+}
+
+/* MIRROR: a client's size or monitors are not taken, said once */
+static void wlroots_mirror_ignore(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+	if (wlr->mirrorLogged)
+		return;
+	wlr->mirrorLogged = TRUE;
+	WLog_INFO(TAG, "the session is the user's own (" WLROOTS_HEADLESS_ENV " is not 1): its "
+	               "outputs stay as they are, a client's size and monitors are not taken");
+}
 
 static void wlroots_registry_global(void* data, struct wl_registry* registry, uint32_t name,
                                     const char* interface, uint32_t version)
@@ -1534,7 +1757,9 @@ static void wlroots_registry_global_remove(void* data,
 		if (!entry->output || (entry->global != name))
 			continue;
 		wlrootsOutput* output = wlroots_output_of(wlr, entry->output);
-		if (output && (output->index == 0))
+		if (output && !wlr->headless)
+			wlroots_mirror_drop(wlr, output);
+		else if (output && (output->index == 0))
 		{
 			WLog_ERR(TAG, "the output %s went away", output->name);
 			wlroots_capture_close(output);
@@ -1793,7 +2018,8 @@ static void wlroots_no_clients(wlrootsShadowSubsystem* wlr)
 {
 	WINPR_ASSERT(wlr);
 
-	if (wlr->outputCount <= 1)
+	/* MIRROR: the outputs are the user's, none was made */
+	if (!wlr->headless || (wlr->outputCount <= 1))
 		return;
 	for (UINT32 i = 1; i < wlr->outputCount; i++)
 		wlroots_output_unplug(wlr, &wlr->outputs[i]);
@@ -2104,6 +2330,9 @@ static struct zwlr_virtual_pointer_v1* wlroots_pointer(const wlrootsShadowSubsys
 	WINPR_ASSERT(wlr);
 	if ((wlr->liveOutputs > 1) && wlr->pointerAll)
 		return wlr->pointerAll;
+	/* MIRROR: the first output went away: the one bound to it with it */
+	if (!wlr->headless && (wlr->primaryWidth == 0) && wlr->pointerAll)
+		return wlr->pointerAll;
 	return wlr->pointer;
 }
 
@@ -2115,6 +2344,42 @@ static void wlroots_pointer_move(wlrootsShadowSubsystem* wlr, UINT16 x, UINT16 y
 
 	struct zwlr_virtual_pointer_v1* pointer = wlroots_pointer(wlr);
 	const BOOL all = (pointer == wlr->pointerAll) || (wlr->pointerManagerVersion < 2);
+
+	/* MIRROR: over the whole layout, the monitor under the pointer: its pixels to its place in
+	 * the logical layout, in the extent of the layout's box */
+	if (!wlr->headless && all && pointer && (wlr->placeCount > 0))
+	{
+		const wlrootsPlace* place = &wlr->places[0];
+		INT64 best = INT64_MAX;
+		for (UINT32 i = 0; i < wlr->placeCount; i++)
+		{
+			const wlrootsPlace* p = &wlr->places[i];
+			const INT64 dx =
+			    (x < p->x)
+			        ? (INT64)p->x - x
+			        : (((INT64)x >= (INT64)p->x + p->width) ? (INT64)x - p->x - p->width + 1 : 0);
+			const INT64 dy =
+			    (y < p->y)
+			        ? (INT64)p->y - y
+			        : (((INT64)y >= (INT64)p->y + p->height) ? (INT64)y - p->y - p->height + 1 : 0);
+			if (dx + dy < best)
+			{
+				best = dx + dy;
+				place = p;
+			}
+		}
+		const INT64 lx = MIN(MAX((INT64)x - place->x, 0), (INT64)place->width - 1);
+		const INT64 ly = MIN(MAX((INT64)y - place->y, 0), (INT64)place->height - 1);
+		const double bx = place->logicalX + (double)lx / place->scale - wlr->boxX;
+		const double by = place->logicalY + (double)ly / place->scale - wlr->boxY;
+		const UINT32 mx = MIN((UINT32)MAX(bx, 0.0), wlr->boxWidth - 1);
+		const UINT32 my = MIN((UINT32)MAX(by, 0.0), wlr->boxHeight - 1);
+		zwlr_virtual_pointer_v1_motion_absolute(pointer, wlroots_time_ms(), mx, my, wlr->boxWidth,
+		                                        wlr->boxHeight);
+		zwlr_virtual_pointer_v1_frame(pointer);
+		return;
+	}
+
 	const UINT32 width = all ? wlr->width : wlr->primaryWidth;
 	const UINT32 height = all ? wlr->height : wlr->primaryHeight;
 	if (!pointer || (width == 0) || (height == 0))
@@ -2484,6 +2749,8 @@ static DWORD WINAPI wlroots_shadow_subsystem_thread(LPVOID arg)
 				         wl_display_get_error(wlr->display));
 			wlr->closed = TRUE;
 		}
+		/* MIRROR: outputs the user added, moved or scaled */
+		wlroots_mirror_sync(wlr);
 		if (wlr->closed && !wlr->closedLogged)
 		{
 			/* the compositor ended the first output's capture (it is ending, or the output
@@ -2565,6 +2832,9 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	    !freerdp_settings_set_uint32(subsystem->server->settings, FreeRDP_OsMinorType,
 	                                 OSMINORTYPE_NATIVE_WAYLAND))
 		return -1;
+
+	/* a headless session of the session manager, or the user's own (MIRROR) */
+	wlr->headless = wlroots_headless_session();
 
 	/* WAYLAND_DISPLAY in XDG_RUNTIME_DIR: the session's compositor */
 	wlr->display = wl_display_connect(nullptr);
@@ -2667,8 +2937,9 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	if (!output->constraintsDone || !output->session)
 		return -1;
 
-	/* several monitors: outputs from sway */
-	const BOOL ipc = wlroots_ipc_find(wlr);
+	/* several monitors: outputs from sway; MIRROR: every output the user has */
+	const BOOL ipc = wlr->headless && wlroots_ipc_find(wlr);
+	wlroots_mirror_sync(wlr);
 
 	/* the outputs made for a client's monitors are all shared, each one listed */
 	subsystem->allMonitors = SHADOW_ALL_MONITORS_DEFAULT;
@@ -2692,13 +2963,16 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 
 	WLog_INFO(TAG,
 	          "sharing the output %s: %" PRIu32 "x%" PRIu32 " (mode %" PRId32 "x%" PRId32
-	          "), pointer %s, keys %s, its size %s, several monitors %s%s, clipboard %s",
+	          "), pointer %s, keys %s, %s, several monitors %s%s, clipboard %s",
 	          output->name[0] ? output->name : "?", wlr->width, wlr->height, first->info.width,
 	          first->info.height, wlr->pointer ? "through zwlr_virtual_pointer_v1" : "off",
 	          wlr->keyboard ? "through zwp_virtual_keyboard_v1" : "off",
-	          wlr->outputManager ? "follows the client" : "fixed",
-	          ipc ? "through sway's IPC at " : "off (no sway IPC)", ipc ? wlr->ipcPath : "",
-	          clipboard ? "through ext_data_control_v1" : "off");
+	          !wlr->headless       ? "its outputs as the user's (mirrored)"
+	          : wlr->outputManager ? "its size follows the client"
+	                               : "its size fixed",
+	          !wlr->headless ? "as the user's"
+	                         : (ipc ? "through sway's IPC at " : "off (no sway IPC)"),
+	          ipc ? wlr->ipcPath : "", clipboard ? "through ext_data_control_v1" : "off");
 	return 1;
 }
 
@@ -2960,7 +3234,9 @@ static BOOL wlroots_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShad
 	    wlr, freerdp_settings_get_uint32(client->context.settings, FreeRDP_KeyboardLayout));
 	LeaveCriticalSection(&wlr->inputLock);
 
-	wlroots_follow_client(wlr, client);
+	/* MIRROR: the outputs stay the user's */
+	if (wlr->headless)
+		wlroots_follow_client(wlr, client);
 	return TRUE;
 }
 
@@ -2973,6 +3249,11 @@ static BOOL wlroots_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShado
 	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)subsystem;
 	WINPR_ASSERT(wlr);
 
+	if (!wlr->headless)
+	{
+		wlroots_mirror_ignore(wlr);
+		return TRUE;
+	}
 	const void* newest = InterlockedCompareExchangePointer(&wlr->sizeClient, nullptr, nullptr);
 	if (newest && (newest != client))
 		return TRUE;
@@ -2989,6 +3270,11 @@ static BOOL wlroots_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShado
 	WINPR_ASSERT(wlr);
 	WINPR_ASSERT(monitors || (count == 0));
 
+	if (!wlr->headless)
+	{
+		wlroots_mirror_ignore(wlr);
+		return TRUE;
+	}
 	const void* newest = InterlockedCompareExchangePointer(&wlr->sizeClient, nullptr, nullptr);
 	if ((newest && (newest != client)) || (count == 0))
 		return TRUE;
