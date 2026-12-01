@@ -56,6 +56,11 @@
 
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
+/* an older libxkbcommon (AlmaLinux 9's 1.0.3, the kit's Linux host) has no XKB_MOD_NAME_MOD1..MOD5:
+ * Num Lock's real modifier is "Mod2", its XKB_MOD_NAME_NUM */
+#ifndef XKB_MOD_NAME_MOD2
+#define XKB_MOD_NAME_MOD2 "Mod2"
+#endif
 
 #include <winpr/assert.h>
 #include <winpr/crt.h>
