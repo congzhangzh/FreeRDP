@@ -265,6 +265,23 @@ FREERDP_API const char* freerdp_keyboard_get_layout_name_from_id(DWORD keyboardL
 WINPR_ATTR_NODISCARD
 FREERDP_API DWORD freerdp_keyboard_get_layout_id_from_name(const char* name);
 
+/** @brief The xkb layout (and variant) of a keyboard layout id, from FreeRDP's table of xkb
+ *  layouts: a server with an xkb keymap of its own types what a client's layout would.
+ *  Several xkb layouts may share an id (fr and ma, de and at): the one of the id's country
+ *  comes first, then a layout with that id, then a variant with it.
+ *
+ *  @param keyboardLayoutId The keyboard layout id (e.g. 0x0000040C, French)
+ *  @param layout Receives the xkb layout name (e.g. "fr"); static, never freed
+ *  @param variant Receives the xkb variant name, or \b nullptr for the layout's own
+ *
+ *  @return \b TRUE when an xkb layout is known for the id, \b FALSE otherwise
+ *  @since version 3.35.0
+ */
+WINPR_ATTR_NODISCARD
+FREERDP_API BOOL freerdp_keyboard_get_xkb_layout_from_id(DWORD keyboardLayoutId,
+                                                         const char** layout,
+                                                         const char** variant);
+
 #if !defined(WITHOUT_FREERDP_3x_DEPRECATED)
 WINPR_DEPRECATED_VAR("since 3.11.0, implement yourself in client",
 	                 WINPR_ATTR_NODISCARD FREERDP_API DWORD
