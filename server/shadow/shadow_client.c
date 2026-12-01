@@ -4132,6 +4132,15 @@ static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS*
 	const UINT64 sent = encoder->gfxStats.sent;
 	if (!shadow_client_send_surface_update(client, status))
 		return FALSE;
+	/* at DEBUG under its own tag: when each frame went out, so a test can tell whether the input
+	 * was read while it was encoded (the keys' own lines are shadow.input's) */
+	if (encoder->gfxStats.sent != sent)
+	{
+		static wLog* frames = nullptr;
+		if (!frames)
+			frames = WLog_Get(SERVER_TAG("shadow.frames"));
+		WLog_Print(frames, WLOG_DEBUG, "frame sent");
+	}
 	if (encoder->gfxHeld && (encoder->gfxStats.sent != sent))
 	{
 		encoder->gfxStats.merged++;
