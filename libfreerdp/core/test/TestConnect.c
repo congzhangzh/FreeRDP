@@ -1,3 +1,5 @@
+#include <freerdp/config.h>
+
 #include <winpr/sysinfo.h>
 #include <winpr/path.h>
 #include <winpr/crypto.h>
@@ -296,22 +298,31 @@ fail:
 }
 
 WINPR_ATTR_NODISCARD
-static int testSuccess(int port)
+/* quicPort > 0: the server also listens for QUIC there, and the client's TCP target is a port
+ * nothing listens on, so only QUIC can connect (no silent fallback to TCP) */
+static int testSuccess(int port, int quicPort)
 {
 	int r = 0;
 	int rc = -2;
 	STARTUPINFOA si = WINPR_C_ARRAY_INIT;
 	PROCESS_INFORMATION process = WINPR_C_ARRAY_INIT;
 	char arg1[] = "/v:127.0.0.1:XXXXX";
-	char* clientArgs[] = { "test", "/v:127.0.0.1:XXXXX", "/cert:ignore", "/rfx", nullptr };
+	char quicArg[16] = WINPR_C_ARRAY_INIT;
+	char* clientArgs[] = { "test", "/v:127.0.0.1:XXXXX", "/cert:ignore", "/rfx", nullptr, nullptr };
 	char* commandLine = nullptr;
 	size_t commandLineLen = 0;
 	int argc = 4;
 	char* path = nullptr;
 	char* wpath = nullptr;
 	char* exe = GetCombinedPath(TESTING_OUTPUT_DIRECTORY, "server");
-	(void)_snprintf(arg1, 18, "/v:127.0.0.1:%d", port);
+	(void)_snprintf(arg1, 18, "/v:127.0.0.1:%d", (quicPort > 0) ? port + 1 : port);
 	clientArgs[1] = arg1;
+	if (quicPort > 0)
+	{
+		(void)_snprintf(quicArg, sizeof(quicArg), "/quic:%d", quicPort);
+		clientArgs[4] = quicArg;
+		argc = 5;
+	}
 
 	if (!exe)
 		goto fail;
@@ -350,13 +361,16 @@ static int testSuccess(int port)
 	}
 
 	// Start sample server locally.
-	commandLineLen = strlen(exe) + strlen("--port=XXXXX") + 1;
+	commandLineLen = strlen(exe) + strlen("--port=XXXXX --quic=XXXXX") + 1;
 	commandLine = malloc(commandLineLen);
 
 	if (!commandLine)
 		goto fail;
 
-	(void)_snprintf(commandLine, commandLineLen, "%s --port=%d", exe, port);
+	if (quicPort > 0)
+		(void)_snprintf(commandLine, commandLineLen, "%s --port=%d --quic=%d", exe, port, quicPort);
+	else
+		(void)_snprintf(commandLine, commandLineLen, "%s --port=%d", exe, port);
 	si.cb = sizeof(si);
 
 	printf("Createing process with '%s'\n", commandLine);
@@ -432,11 +446,20 @@ int TestConnect(int argc, char* argv[])
 
 	/* Test connect to existing server,
 	 * check if connection is working. */
-	if (testSuccess(randomPort))
+	if (testSuccess(randomPort, 0))
 	{
 		(void)fprintf(stderr, "testSuccess failed\n");
 		return -1;
 	}
+
+#if defined(WITH_QUIC)
+	/* the same over RDP over QUIC (UDP), with nothing on the client's TCP port */
+	if (testSuccess(randomPort + 400, randomPort + 400))
+	{
+		(void)fprintf(stderr, "testSuccess over QUIC failed\n");
+		return -1;
+	}
+#endif
 
 	return 0;
 }
