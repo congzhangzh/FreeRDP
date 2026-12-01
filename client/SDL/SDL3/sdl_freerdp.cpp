@@ -17,6 +17,7 @@
  * limitations under the License.
  */
 
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -241,6 +242,8 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 					break;
 					case SDL_EVENT_USER_UPDATE:
 					{
+						/* before the drain: a batch pushed from now on asks for a new event */
+						sdl->updateTaken();
 						std::vector<SDL_Rect> rectangles;
 						std::vector<SDL_Rect> cur;
 						do
@@ -249,13 +252,29 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 							rectangles.insert(rectangles.end(), cur.begin(), cur.end());
 						} while (!cur.empty());
 
+						const auto passStart = std::chrono::steady_clock::now();
 						if (!sdl->drawToWindows(rectangles))
 							throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
+						const auto drawn = std::chrono::steady_clock::now();
 
 						/* geometry updates come with the session updates, not with the
 						 * renderers' frames */
 						if (sdl->hasRenderers() && !sdl->presentRenderers())
 							throw ErrorMsg{ -1, windowEvent.type, "sdl->presentRenderers" };
+
+						/* a slow pass caps the frame rate: where its time goes */
+						const auto ms = [](auto d)
+						{
+							return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
+						};
+						const auto total = ms(std::chrono::steady_clock::now() - passStart);
+						if (total >= 50)
+							WLog_Print(sdl->getWLog(), WLOG_DEBUG,
+							           "update pass: %" PRIuz " rects, %lld ms (draw %lld ms, "
+							           "renderers %lld ms)",
+							           rectangles.size(), static_cast<long long>(total),
+							           static_cast<long long>(ms(drawn - passStart)),
+							           static_cast<long long>(total - ms(drawn - passStart)));
 					}
 					break;
 					case SDL_EVENT_USER_WINDOW_INFO:

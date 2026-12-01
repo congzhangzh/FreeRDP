@@ -115,6 +115,12 @@ class SdlContext
 	void push(std::vector<SDL_Rect>&& rects);
 	[[nodiscard]] std::vector<SDL_Rect> pop();
 
+	/* The main loop's SDL_EVENT_USER_UPDATE, at most one in SDL's queue: its pass takes every
+	 * batch pushed until then. requestUpdate() after push(), updateTaken() before the pass
+	 * drains with pop(): a batch pushed after the drain finds no event pending and asks anew. */
+	[[nodiscard]] bool requestUpdate();
+	void updateTaken();
+
 	void setHasCursor(bool val);
 	[[nodiscard]] std::optional<bool> allowScreenSaver() const;
 	[[nodiscard]] bool hasCursor() const;
@@ -371,6 +377,7 @@ class SdlContext
 	std::map<Uint64, MappedRenderer> _renderers;
 	Uint64 _nextRenderer = 1;
 	std::atomic<bool> _renderersPending = false;
+	std::atomic<bool> _updatePending = false;
 	/* rdpContext::windowInfoService: answered from these snapshots (channel threads), which
 	 * the main thread refreshes. _windowInfoLock is a leaf lock. */
 	static HRESULT windowInfoGet(void* custom, UINT64 remoteHwnd, WTS_WINDOW_INFO* info);

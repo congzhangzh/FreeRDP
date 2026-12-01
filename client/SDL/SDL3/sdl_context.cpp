@@ -1047,7 +1047,7 @@ BOOL SdlContext::endPaint(rdpContext* context)
 	}
 
 	sdl->push(std::move(rects));
-	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+	return sdl->requestUpdate();
 }
 
 static_assert(sdl::refused_login::SESSION_CODE == sdl::error::USER_PRIVILEGES,
@@ -2806,6 +2806,27 @@ void SdlContext::push(std::vector<SDL_Rect>&& rects)
 {
 	std::unique_lock lock(_queue_mux);
 	_queue.emplace(std::move(rects));
+}
+
+bool SdlContext::requestUpdate()
+{
+	/* One event per frame piled up whenever a pass is slower than the frames come (the kit's
+	 * CI: 16.5 frames/s, a pass of ~98 ms on three software-rendered windows): SDL's queue is
+	 * FIFO, so a display removed waited 3.6 s behind 36 of them, and 18 s in rounds that failed
+	 * the hotplug check; keys and the pointer wait the same way. One pending event is enough. */
+	if (_updatePending.exchange(true))
+		return true;
+	if (!sdl_push_user_event(SDL_EVENT_USER_UPDATE))
+	{
+		_updatePending = false;
+		return false;
+	}
+	return true;
+}
+
+void SdlContext::updateTaken()
+{
+	_updatePending = false;
 }
 
 std::vector<SDL_Rect> SdlContext::pop()
