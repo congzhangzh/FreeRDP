@@ -589,7 +589,7 @@ static UINT gdi_SurfaceCommand_AV1(rdpGdi* gdi, RdpgfxClientContext* context,
 
 	gdi_report_decode(context, cmd->codecId, startNS, surface);
 	/* TRACE (typing): each AV1 frame's decode */
-	WLog_DBG(TAG, "trace decoded av1 frame %" PRIu32 " in %.2f ms", cmd->frameId,
+	WLog_DBG(TAG, "trace decoded av1 in %.2f ms",
 	         (double)(winpr_GetTickCount64NS() - startNS) / 1000000.0);
 
 	if (rc < 0)
