@@ -707,35 +707,37 @@ static void quic_callbacks(ngtcp2_callbacks* cb, BOOL server)
 	cb->extend_max_stream_data = quic_cb_extend_max_stream_data;
 }
 
-/* the congestion controller: BBR (it follows the measured bandwidth, not loss);
- * FREERDP_QUIC_CC=cubic or reno for comparisons (the kit's QUIC/TCP tables split "QUIC" from "BBR"
- * that way) */
+/* the congestion controller: CUBIC by default, fair to the other flows on the link;
+ * FREERDP_QUIC_CC=bbr opts in to BBR, which follows the measured bandwidth, not loss: 2-2.5 times
+ * the frames on a lossy or shared link, but behind a shallow queue it takes most of the link from a
+ * CUBIC neighbour (the kit's fairness runs: the neighbour kept 14-29 % of a full 8 Mbit/s link
+ * beside BBR, 36-44 % beside CUBIC); reno for comparisons */
 static ngtcp2_cc_algo quic_cc_algo(void)
 {
 	char value[16] = WINPR_C_ARRAY_INIT;
 	const DWORD n = GetEnvironmentVariableA("FREERDP_QUIC_CC", value, sizeof(value));
 	if ((n > 0) && (n < sizeof(value)))
 	{
-		if (_stricmp(value, "cubic") == 0)
-			return NGTCP2_CC_ALGO_CUBIC;
+		if (_stricmp(value, "bbr") == 0)
+			return NGTCP2_CC_ALGO_BBR;
 		if (_stricmp(value, "reno") == 0)
 			return NGTCP2_CC_ALGO_RENO;
-		if (_stricmp(value, "bbr") != 0)
-			WLog_WARN(TAG, "FREERDP_QUIC_CC=%s: unknown, BBR it is", value);
+		if (_stricmp(value, "cubic") != 0)
+			WLog_WARN(TAG, "FREERDP_QUIC_CC=%s: unknown, CUBIC it is", value);
 	}
-	return NGTCP2_CC_ALGO_BBR;
+	return NGTCP2_CC_ALGO_CUBIC;
 }
 
 static const char* quic_cc_name(ngtcp2_cc_algo algo)
 {
 	switch (algo)
 	{
-		case NGTCP2_CC_ALGO_CUBIC:
-			return "CUBIC";
+		case NGTCP2_CC_ALGO_BBR:
+			return "BBR";
 		case NGTCP2_CC_ALGO_RENO:
 			return "Reno";
 		default:
-			return "BBR";
+			return "CUBIC";
 	}
 }
 
