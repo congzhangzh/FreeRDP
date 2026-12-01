@@ -3300,6 +3300,17 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	}
 
 	extents = region16_extents(&invalidRegion);
+	{
+		/* #459 trace (DEBUG only): what each client is sent */
+		static wLog* trace = nullptr;
+		if (!trace)
+			trace = WLog_Get(SERVER_TAG("shadow.trace459"));
+		WLog_Print(trace, WLOG_DEBUG,
+		           "t=%.1f send client=%p box=%" PRIu16 ",%" PRIu16 "-%" PRIu16 ",%" PRIu16
+		           " rects=%" PRIu32,
+		           (double)winpr_GetTickCount64NS() / 1000000.0, (void*)client, extents->left,
+		           extents->top, extents->right, extents->bottom, numRects);
+	}
 	nXSrc = extents->left;
 	nYSrc = extents->top;
 	nWidth = extents->right - extents->left;

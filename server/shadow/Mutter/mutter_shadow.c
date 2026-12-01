@@ -60,6 +60,7 @@
 #include <winpr/collections.h>
 #include <winpr/input.h>
 #include <winpr/interlocked.h>
+#include <winpr/file.h>
 #include <winpr/path.h>
 #include <winpr/synch.h>
 #include <winpr/sysinfo.h>
@@ -78,6 +79,51 @@
 #include "../shadow_layout.h"
 
 #define TAG SERVER_TAG("shadow.mutter")
+
+/* #459 trace (DEBUG only, no behaviour change): each PipeWire buffer, each round published, and on
+ * request (a file "dump" in FREERDP_SHADOW_TRACE_DUMP_DIR) the surface as the server holds it */
+#define TRACE_TAG SERVER_TAG("shadow.trace459")
+static wLog* trace459(void)
+{
+	static wLog* log = nullptr;
+	if (!log)
+		log = WLog_Get(TRACE_TAG);
+	return log;
+}
+
+static double trace459_ms(void)
+{
+	return (double)winpr_GetTickCount64NS() / 1000000.0;
+}
+
+static void trace459_dump(const rdpShadowSurface* surface)
+{
+	const char* dir = getenv("FREERDP_SHADOW_TRACE_DUMP_DIR");
+	if (!dir || !surface || !surface->data)
+		return;
+	char req[512] = { 0 };
+	(void)_snprintf(req, sizeof(req), "%s/dump", dir);
+	if (!winpr_PathFileExists(req))
+		return;
+	(void)winpr_DeleteFile(req);
+	char path[512] = { 0 };
+	(void)_snprintf(path, sizeof(path), "%s/surface-%.0f.ppm", dir, trace459_ms());
+	FILE* fp = winpr_fopen(path, "wb");
+	if (!fp)
+		return;
+	(void)fprintf(fp, "P6\n%" PRIu32 " %" PRIu32 "\n255\n", surface->width, surface->height);
+	for (UINT32 y = 0; y < surface->height; y++)
+	{
+		const BYTE* row = &surface->data[1ull * y * surface->scanline];
+		for (UINT32 x = 0; x < surface->width; x++)
+		{
+			const BYTE px[3] = { row[4ull * x + 2], row[4ull * x + 1], row[4ull * x] };
+			(void)fwrite(px, 1, 3, fp);
+		}
+	}
+	(void)fclose(fp);
+	WLog_Print(trace459(), WLOG_DEBUG, "t=%.1f dump %s", trace459_ms(), path);
+}
 
 #define DC_NAME "org.gnome.Mutter.DisplayConfig"
 #define DC_PATH "/org/gnome/Mutter/DisplayConfig"
@@ -1473,6 +1519,37 @@ static void mutter_on_process(void* data)
 
 		const struct spa_meta_header* h =
 		    spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(struct spa_meta_header));
+		{
+			struct spa_meta* tdm = spa_buffer_find_meta(buf, SPA_META_VideoDamage);
+			UINT32 tn = 0;
+			INT32 tx0 = INT32_MAX;
+			INT32 ty0 = INT32_MAX;
+			INT32 tx1 = 0;
+			INT32 ty1 = 0;
+			if (tdm)
+			{
+				struct spa_meta_region* tr = nullptr;
+				spa_meta_for_each(tr, tdm)
+				{
+					if (!spa_meta_region_is_valid(tr))
+						break;
+					tn++;
+					tx0 = MIN(tx0, tr->region.position.x);
+					ty0 = MIN(ty0, tr->region.position.y);
+					tx1 = MAX(tx1, tr->region.position.x + (INT32)tr->region.size.width);
+					ty1 = MAX(ty1, tr->region.position.y + (INT32)tr->region.size.height);
+				}
+			}
+			WLog_Print(
+			    trace459(), WLOG_DEBUG,
+			    "t=%.1f buf out=%" PRIu32 " seq=%" PRIu64 " pts=%" PRId64 " flags=0x%" PRIx32
+			    " data=%d chunk=%" PRIu32 " stride=%" PRId32 " damage=%s n=%" PRIu32 " box=%" PRId32
+			    ",%" PRId32 "-%" PRId32 ",%" PRId32 " fullPaint=%d out=%" PRIu32 "x%" PRIu32,
+			    trace459_ms(), output->index, h ? h->seq : 0, h ? h->pts : 0, h ? h->flags : 0,
+			    d->data ? 1 : 0, d->chunk ? d->chunk->size : 0, d->chunk ? d->chunk->stride : 0,
+			    tdm ? "yes" : "none", tn, (tn > 0) ? tx0 : 0, (tn > 0) ? ty0 : 0, tx1, ty1,
+			    output->fullPaint ? 1 : 0, output->width, output->height);
+		}
 		if ((h && (h->flags & SPA_META_HEADER_FLAG_CORRUPTED)) || !d->data || !d->chunk ||
 		    (d->chunk->size == 0))
 		{
@@ -1569,6 +1646,19 @@ static void mutter_on_process(void* data)
 	LeaveCriticalSection(&surface->lock);
 	region16_clear(&mutter->backPending);
 
+	{
+		UINT32 tcount = 0;
+		const RECTANGLE_16* trects = region16_rects(&surface->invalidRegion, &tcount);
+		const RECTANGLE_16* tex = region16_extents(&surface->invalidRegion);
+		WINPR_UNUSED(trects);
+		WLog_Print(trace459(), WLOG_DEBUG,
+		           "t=%.1f round out=%" PRIu32 " rects=%" PRIu32 " box=%" PRIu16 ",%" PRIu16
+		           "-%" PRIu16 ",%" PRIu16 " waited=%.1fms clients=%" PRIuz,
+		           trace459_ms(), output->index, tcount, tex ? tex->left : 0, tex ? tex->top : 0,
+		           tex ? tex->right : 0, tex ? tex->bottom : 0, (double)waited / 1000000.0,
+		           ArrayList_Count(server->clients));
+		trace459_dump(surface);
+	}
 	if (ArrayList_Count(server->clients) > 0)
 	{
 		/* the capture: from PipeWire's buffer to the surface, without the wait */
@@ -1585,6 +1675,8 @@ static void mutter_on_state_changed(WINPR_ATTR_UNUSED void* data,
 {
 	WLog_DBG(TAG, "stream %s%s%s", pw_stream_state_as_string(state), error ? ": " : "",
 	         error ? error : "");
+	WLog_Print(trace459(), WLOG_DEBUG, "t=%.1f stream %s", trace459_ms(),
+	           pw_stream_state_as_string(state));
 }
 
 static const struct pw_stream_events mutter_stream_events = {
