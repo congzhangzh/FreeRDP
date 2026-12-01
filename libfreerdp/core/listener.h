@@ -38,6 +38,7 @@ struct rdp_listener
 	int num_sockfds;
 	int sockfds[MAX_LISTENER_HANDLES];
 	HANDLE events[MAX_LISTENER_HANDLES];
+	void* quic; /* rdpQuicListener* with WITH_QUIC */
 };
 
 #endif /* FREERDP_LIB_CORE_LISTENER_H */

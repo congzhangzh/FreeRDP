@@ -217,6 +217,10 @@ extern "C"
 		 * and supplementary creds (NTLM).
 		 */
 		WINPR_ATTR_NODISCARD ALIGN64 psPeerRemoteCredentials RemoteCredentials;
+
+		/** @brief internal: the QUIC connection a QUIC listener accepted, until the peer's
+		 * transport takes it over. @since version 3.35.0 */
+		ALIGN64 void* QuicConnection;
 	};
 
 	FREERDP_API void freerdp_peer_context_free(freerdp_peer* client);

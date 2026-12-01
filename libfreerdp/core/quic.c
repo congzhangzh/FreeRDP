@@ -1,0 +1,1553 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * RDP over QUIC on UDP (our own transport, not part of MS-RDP*)
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <freerdp/config.h>
+
+#include <errno.h>
+#include <string.h>
+
+#include <winpr/assert.h>
+#include <winpr/cast.h>
+#include <winpr/crt.h>
+#include <winpr/synch.h>
+#include <winpr/sysinfo.h>
+#include <winpr/thread.h>
+#include <winpr/winsock.h>
+
+#if !defined(_WIN32)
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
+
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
+
+#include <openssl/err.h>
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+
+#include <freerdp/log.h>
+
+#include "../crypto/certificate.h"
+#include "../crypto/privatekey.h"
+#include "transport.h"
+#include "quic.h"
+
+#define TAG FREERDP_TAG("core.quic")
+
+#define QUIC_SCID_LEN 18          /* our connection IDs */
+#define QUIC_MAX_CONNS 64         /* per listener */
+#define QUIC_MAX_SCIDS 8          /* IDs we remember per connection for routing */
+#define QUIC_CHUNK (64u * 1024u)  /* send buffer unit: never moved while ngtcp2 points into it */
+#define QUIC_TX_LIMIT (16u << 20) /* unacknowledged bytes before Write() says EAGAIN */
+#define QUIC_STREAM_WINDOW (4u << 20)
+#define QUIC_CONN_WINDOW (16u << 20)
+#define QUIC_PKT 1500
+#define QUIC_IDLE_TIMEOUT (30ULL * NGTCP2_SECONDS)
+#define QUIC_KEEP_ALIVE (10ULL * NGTCP2_SECONDS) /* RDP sessions sit idle; keep NAT bindings */
+#define QUIC_CLOSE_LINGER_MS 2000 /* after Close(): wait this long for the last bytes' ACKs */
+
+static const uint8_t quic_alpn[] = "\x0a" QUIC_ALPN_NAME;
+
+typedef struct quic_chunk
+{
+	struct quic_chunk* next;
+	size_t len;
+	BYTE data[QUIC_CHUNK];
+} quicChunk;
+
+typedef struct quic_engine quicEngine;
+
+struct rdp_quic_conn
+{
+	volatile LONG refs;
+	quicEngine* engine; /* nullptr once the engine let go of it */
+
+	/* the I/O thread only */
+	ngtcp2_conn* conn;
+	ngtcp2_crypto_ossl_ctx* octx;
+	ngtcp2_crypto_conn_ref ref;
+	SSL* ssl;
+	ngtcp2_cid odcid; /* server: the DCID of the client's first Initial */
+	ngtcp2_cid scids[QUIC_MAX_SCIDS];
+	size_t nscids;
+	BOOL blocked;
+	BOOL closeSent;
+	UINT64 closeDeadline;
+
+	CRITICAL_SECTION lock; /* everything below */
+	struct sockaddr_storage remote;
+	int remoteLen;
+	HANDLE readEvent;  /* manual reset: stream data, EOF or an error to report */
+	HANDLE writeEvent; /* manual reset: room in the send buffer */
+	HANDLE doneEvent;  /* manual reset: client handshake finished or failed */
+	int64_t sid;       /* stream 0 once opened, else -1 */
+	BOOL handshakeDone;
+	BOOL queued; /* server: handed to the accept queue */
+	BOOL closed;
+	BOOL appClosed;
+
+	BYTE* rx;
+	size_t rxCap;
+	size_t rxStart;
+	size_t rxEnd;
+	BOOL rxFin;
+	size_t credit; /* bytes read by RDP, not yet given back to flow control */
+
+	quicChunk* txHead;
+	quicChunk* txTail;
+	UINT64 txHeadOffset; /* stream offset of txHead->data[0] */
+	UINT64 txAcked;
+	UINT64 txSent;
+	UINT64 txEnd;
+
+	X509* cert;
+	STACK_OF(X509) * chain;
+};
+
+struct quic_engine
+{
+	BOOL server;
+	SOCKET sock;
+	HANDLE sockEvent;
+	HANDLE wakeEvent;
+	HANDLE stopEvent;
+	HANDLE thread;
+	SSL_CTX* sslCtx;
+	struct sockaddr_storage local;
+	int localLen;
+	uint8_t resetSecret[32];
+	uint8_t serverId; /* first byte of every CID we issue (routing by CID, batch 4) */
+
+	CRITICAL_SECTION lock; /* conns, ready */
+	rdpQuicConn* conns[QUIC_MAX_CONNS];
+	size_t nconns;
+	rdpQuicConn* ready[QUIC_MAX_CONNS];
+	size_t nready;
+	HANDLE acceptEvent;
+
+	X509* cert; /* server: our certificate and chain */
+	STACK_OF(X509) * chain;
+};
+
+struct rdp_quic_listener
+{
+	quicEngine* engine;
+};
+
+static double quic_test_loss = 0.0;
+
+void quic_set_test_loss(double percent)
+{
+	quic_test_loss = percent;
+}
+
+static BOOL quic_lose(void)
+{
+	if (quic_test_loss <= 0.0)
+		return FALSE;
+	UINT32 r = 0;
+	if (RAND_bytes((unsigned char*)&r, sizeof(r)) != 1)
+		return FALSE;
+	return (r % 10000u) < (UINT32)(quic_test_loss * 100.0);
+}
+
+static UINT64 quic_now(void)
+{
+	return winpr_GetTickCount64NS();
+}
+
+static void quic_wake(quicEngine* engine)
+{
+	if (engine)
+		(void)SetEvent(engine->wakeEvent);
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* connections                                                                                 */
+/* ------------------------------------------------------------------------------------------ */
+
+static rdpQuicConn* quic_conn_new(quicEngine* engine)
+{
+	rdpQuicConn* c = calloc(1, sizeof(rdpQuicConn));
+	if (!c)
+		return nullptr;
+	c->refs = 1; /* the engine's */
+	c->engine = engine;
+	c->sid = -1;
+	if (!InitializeCriticalSectionAndSpinCount(&c->lock, 4000))
+	{
+		free(c);
+		return nullptr;
+	}
+	c->readEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	c->writeEvent = CreateEvent(nullptr, TRUE, TRUE, nullptr);
+	c->doneEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (!c->readEvent || !c->writeEvent || !c->doneEvent)
+	{
+		quic_conn_unref(c);
+		return nullptr;
+	}
+	return c;
+}
+
+static void quic_conn_free(rdpQuicConn* c)
+{
+	if (c->ssl)
+	{
+		/* ngtcp2's OpenSSL glue reaches the connection through the app data */
+		SSL_set_app_data(c->ssl, nullptr);
+		SSL_free(c->ssl);
+	}
+	if (c->octx)
+		ngtcp2_crypto_ossl_ctx_del(c->octx);
+	if (c->conn)
+		ngtcp2_conn_del(c->conn);
+	while (c->txHead)
+	{
+		quicChunk* next = c->txHead->next;
+		free(c->txHead);
+		c->txHead = next;
+	}
+	free(c->rx);
+	X509_free(c->cert);
+	sk_X509_pop_free(c->chain, X509_free);
+	if (c->readEvent)
+		(void)CloseHandle(c->readEvent);
+	if (c->writeEvent)
+		(void)CloseHandle(c->writeEvent);
+	if (c->doneEvent)
+		(void)CloseHandle(c->doneEvent);
+	DeleteCriticalSection(&c->lock);
+	free(c);
+}
+
+static void quic_conn_ref(rdpQuicConn* c)
+{
+	(void)InterlockedIncrement(&c->refs);
+}
+
+void quic_conn_unref(rdpQuicConn* conn)
+{
+	if (!conn)
+		return;
+	if (InterlockedDecrement(&conn->refs) == 0)
+		quic_conn_free(conn);
+}
+
+/* the connection is over: wake everyone who waits on it */
+static void quic_conn_set_closed(rdpQuicConn* c)
+{
+	EnterCriticalSection(&c->lock);
+	c->closed = TRUE;
+	(void)SetEvent(c->readEvent);
+	(void)SetEvent(c->writeEvent);
+	(void)SetEvent(c->doneEvent);
+	LeaveCriticalSection(&c->lock);
+}
+
+BOOL quic_conn_get_certificate(rdpQuicConn* conn, X509** cert, STACK_OF(X509) * *chain)
+{
+	WINPR_ASSERT(conn);
+	WINPR_ASSERT(cert);
+	WINPR_ASSERT(chain);
+
+	EnterCriticalSection(&conn->lock);
+	*cert = nullptr;
+	*chain = nullptr;
+	if (conn->cert && (X509_up_ref(conn->cert) == 1))
+		*cert = conn->cert;
+	if (conn->chain)
+		*chain = X509_chain_up_ref(conn->chain);
+	LeaveCriticalSection(&conn->lock);
+	return *cert != nullptr;
+}
+
+BOOL quic_conn_get_peer_address(rdpQuicConn* conn, struct sockaddr_storage* address, size_t* length)
+{
+	WINPR_ASSERT(conn);
+	WINPR_ASSERT(address);
+	WINPR_ASSERT(length);
+
+	EnterCriticalSection(&conn->lock);
+	*address = conn->remote;
+	*length = WINPR_ASSERTING_INT_CAST(size_t, conn->remoteLen);
+	LeaveCriticalSection(&conn->lock);
+	return TRUE;
+}
+
+/* ---- stream 0, the RDP side ---- */
+
+typedef struct
+{
+	rdpQuicConn* conn;
+} quicLayer;
+
+static int quic_layer_read(void* userContext, void* data, int bytes)
+{
+	quicLayer* layer = userContext;
+	if (!layer || !layer->conn || (bytes < 0))
+		return -1;
+	if (!data || !bytes)
+		return 0;
+
+	rdpQuicConn* c = layer->conn;
+	int rc = 0;
+	BOOL wake = FALSE;
+
+	EnterCriticalSection(&c->lock);
+	const size_t avail = c->rxEnd - c->rxStart;
+	if (avail == 0)
+	{
+		if (c->rxFin || c->closed)
+			rc = 0; /* end of the stream */
+		else
+		{
+			(void)ResetEvent(c->readEvent);
+			errno = EAGAIN;
+			rc = -1;
+		}
+	}
+	else
+	{
+		const size_t n = MIN(avail, (size_t)bytes);
+		memcpy(data, &c->rx[c->rxStart], n);
+		c->rxStart += n;
+		c->credit += n;
+		if (c->rxStart == c->rxEnd)
+		{
+			c->rxStart = c->rxEnd = 0;
+			if (!c->rxFin && !c->closed)
+				(void)ResetEvent(c->readEvent);
+		}
+		/* give the window back in steps, not per read */
+		wake = c->credit >= QUIC_STREAM_WINDOW / 8;
+		rc = WINPR_ASSERTING_INT_CAST(int, n);
+	}
+	LeaveCriticalSection(&c->lock);
+
+	if (wake)
+		quic_wake(c->engine);
+	return rc;
+}
+
+static int quic_layer_write(void* userContext, const void* data, int bytes)
+{
+	quicLayer* layer = userContext;
+	if (!layer || !layer->conn || (bytes < 0))
+		return -1;
+	if (!data || !bytes)
+		return 0;
+
+	rdpQuicConn* c = layer->conn;
+	const BYTE* src = data;
+	size_t left = (size_t)bytes;
+	int rc = bytes;
+
+	EnterCriticalSection(&c->lock);
+	if (c->closed || c->appClosed)
+	{
+		errno = EPIPE;
+		rc = -1;
+	}
+	else if (c->txEnd - c->txAcked >= QUIC_TX_LIMIT)
+	{
+		(void)ResetEvent(c->writeEvent);
+		errno = EAGAIN;
+		rc = -1;
+	}
+	else
+	{
+		while (left > 0)
+		{
+			quicChunk* t = c->txTail;
+			if (!t || (t->len == QUIC_CHUNK))
+			{
+				quicChunk* n = calloc(1, sizeof(quicChunk));
+				if (!n)
+				{
+					errno = ENOMEM;
+					rc = (left == (size_t)bytes) ? -1 : (int)((size_t)bytes - left);
+					break;
+				}
+				if (t)
+					t->next = n;
+				else
+				{
+					c->txHead = n;
+					c->txHeadOffset = c->txEnd;
+				}
+				c->txTail = t = n;
+			}
+			const size_t k = MIN(left, QUIC_CHUNK - t->len);
+			memcpy(&t->data[t->len], src, k);
+			t->len += k;
+			src += k;
+			left -= k;
+			c->txEnd += k;
+		}
+	}
+	LeaveCriticalSection(&c->lock);
+
+	if (rc > 0)
+		quic_wake(c->engine);
+	return rc;
+}
+
+static BOOL quic_layer_wait(void* userContext, BOOL waitWrite, DWORD timeout)
+{
+	quicLayer* layer = userContext;
+	if (!layer || !layer->conn)
+		return FALSE;
+	HANDLE h = waitWrite ? layer->conn->writeEvent : layer->conn->readEvent;
+	return WaitForSingleObject(h, timeout) == WAIT_OBJECT_0;
+}
+
+static HANDLE quic_layer_get_event(void* userContext)
+{
+	quicLayer* layer = userContext;
+	if (!layer || !layer->conn)
+		return nullptr;
+	return layer->conn->readEvent;
+}
+
+static void quic_engine_free(quicEngine* engine);
+
+static BOOL quic_layer_close(void* userContext)
+{
+	quicLayer* layer = userContext;
+	if (!layer || !layer->conn)
+		return FALSE;
+
+	rdpQuicConn* c = layer->conn;
+	layer->conn = nullptr;
+
+	EnterCriticalSection(&c->lock);
+	c->appClosed = TRUE;
+	quicEngine* engine = c->engine;
+	LeaveCriticalSection(&c->lock);
+
+	if (engine && !engine->server)
+	{
+		/* a client engine serves this one connection: let it flush and close, then stop it */
+		quic_wake(engine);
+		const UINT64 end = GetTickCount64() + QUIC_CLOSE_LINGER_MS + 500;
+		while (engine->thread && (GetTickCount64() < end))
+		{
+			if (WaitForSingleObject(engine->thread, 50) == WAIT_OBJECT_0)
+				break;
+		}
+		quic_engine_free(engine);
+	}
+	else
+		quic_wake(engine);
+
+	quic_conn_unref(c);
+	return TRUE;
+}
+
+rdpTransportLayer* quic_conn_new_layer(rdpQuicConn* conn, rdpTransport* transport)
+{
+	WINPR_ASSERT(conn);
+	rdpTransportLayer* layer = transport_layer_new(transport, sizeof(quicLayer));
+	if (!layer)
+		return nullptr;
+	quicLayer* ctx = layer->userContext;
+	ctx->conn = conn;
+	layer->Read = quic_layer_read;
+	layer->Write = quic_layer_write;
+	layer->Close = quic_layer_close;
+	layer->Wait = quic_layer_wait;
+	layer->GetEvent = quic_layer_get_event;
+	return layer;
+}
+
+/* ---- ngtcp2 callbacks (the I/O thread) ---- */
+
+static ngtcp2_conn* quic_get_conn(ngtcp2_crypto_conn_ref* ref)
+{
+	rdpQuicConn* c = ref->user_data;
+	return c->conn;
+}
+
+static void quic_cb_rand(uint8_t* dest, size_t destlen,
+                         WINPR_ATTR_UNUSED const ngtcp2_rand_ctx* ctx)
+{
+	(void)RAND_bytes(dest, WINPR_ASSERTING_INT_CAST(int, destlen));
+}
+
+static void quic_remember_scid(rdpQuicConn* c, const ngtcp2_cid* cid)
+{
+	if (c->nscids < QUIC_MAX_SCIDS)
+		c->scids[c->nscids++] = *cid;
+	else
+	{
+		memmove(&c->scids[0], &c->scids[1], sizeof(ngtcp2_cid) * (QUIC_MAX_SCIDS - 1));
+		c->scids[QUIC_MAX_SCIDS - 1] = *cid;
+	}
+}
+
+static int quic_cb_new_cid(WINPR_ATTR_UNUSED ngtcp2_conn* conn, ngtcp2_cid* cid,
+                           ngtcp2_stateless_reset_token* token, size_t cidlen, void* user_data)
+{
+	rdpQuicConn* c = user_data;
+	quicEngine* e = c->engine;
+	if (!e || (RAND_bytes(cid->data, WINPR_ASSERTING_INT_CAST(int, cidlen)) != 1))
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+	if (e->server && (cidlen > 0))
+		cid->data[0] = e->serverId;
+	cid->datalen = cidlen;
+	if (ngtcp2_crypto_generate_stateless_reset_token(token->data, e->resetSecret,
+	                                                 sizeof(e->resetSecret), cid) != 0)
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+	if (e->server)
+	{
+		EnterCriticalSection(&e->lock);
+		quic_remember_scid(c, cid);
+		LeaveCriticalSection(&e->lock);
+	}
+	return 0;
+}
+
+static int quic_cb_handshake_completed(ngtcp2_conn* conn, void* user_data)
+{
+	rdpQuicConn* c = user_data;
+	quicEngine* e = c->engine;
+	if (!e)
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+
+	X509* cert = nullptr;
+	STACK_OF(X509)* chain = nullptr;
+	if (e->server)
+	{
+		if (e->cert && (X509_up_ref(e->cert) == 1))
+			cert = e->cert;
+		if (e->chain)
+			chain = X509_chain_up_ref(e->chain);
+	}
+	else
+	{
+		cert = SSL_get1_peer_certificate(c->ssl);
+		STACK_OF(X509)* peerChain = SSL_get_peer_cert_chain(c->ssl);
+		if (peerChain)
+			chain = X509_chain_up_ref(peerChain);
+	}
+
+	int64_t sid = -1;
+	if (!e->server)
+	{
+		/* the client opens stream 0 right away: it is the RDP connection */
+		if (ngtcp2_conn_open_bidi_stream(conn, &sid, nullptr) != 0)
+		{
+			X509_free(cert);
+			sk_X509_pop_free(chain, X509_free);
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+		}
+	}
+
+	EnterCriticalSection(&c->lock);
+	c->cert = cert;
+	c->chain = chain;
+	c->handshakeDone = TRUE;
+	if (sid >= 0)
+		c->sid = sid;
+	(void)SetEvent(c->doneEvent);
+	LeaveCriticalSection(&c->lock);
+	return 0;
+}
+
+static int quic_cb_stream_open(ngtcp2_conn* conn, int64_t stream_id, void* user_data)
+{
+	rdpQuicConn* c = user_data;
+
+	EnterCriticalSection(&c->lock);
+	const BOOL take = (c->sid < 0) && (stream_id == 0) && (c->engine && c->engine->server);
+	if (take)
+		c->sid = stream_id;
+	LeaveCriticalSection(&c->lock);
+
+	if (!take)
+	{
+		/* batch 1 has one stream: the client's first */
+		WLog_WARN(TAG, "stream %" PRId64 " refused: only stream 0 is used", stream_id);
+		(void)ngtcp2_conn_shutdown_stream(conn, 0, stream_id, 0);
+	}
+	return 0;
+}
+
+static int quic_cb_recv_stream_data(WINPR_ATTR_UNUSED ngtcp2_conn* conn, uint32_t flags,
+                                    int64_t stream_id, WINPR_ATTR_UNUSED uint64_t offset,
+                                    const uint8_t* data, size_t datalen, void* user_data,
+                                    WINPR_ATTR_UNUSED void* stream_user_data)
+{
+	rdpQuicConn* c = user_data;
+	int rc = 0;
+
+	EnterCriticalSection(&c->lock);
+	if (stream_id != c->sid)
+		goto out;
+	if (datalen > 0)
+	{
+		if (c->rxStart > 0)
+		{
+			memmove(c->rx, &c->rx[c->rxStart], c->rxEnd - c->rxStart);
+			c->rxEnd -= c->rxStart;
+			c->rxStart = 0;
+		}
+		if (c->rxEnd + datalen > c->rxCap)
+		{
+			size_t cap = MAX(c->rxCap * 2, 64u * 1024u);
+			while (cap < c->rxEnd + datalen)
+				cap *= 2;
+			BYTE* rx = realloc(c->rx, cap);
+			if (!rx)
+			{
+				rc = NGTCP2_ERR_CALLBACK_FAILURE;
+				goto out;
+			}
+			c->rx = rx;
+			c->rxCap = cap;
+		}
+		memcpy(&c->rx[c->rxEnd], data, datalen);
+		c->rxEnd += datalen;
+	}
+	if (flags & NGTCP2_STREAM_DATA_FLAG_FIN)
+		c->rxFin = TRUE;
+	(void)SetEvent(c->readEvent);
+out:
+	LeaveCriticalSection(&c->lock);
+	/* flow control credit is given back when RDP has read the bytes (quic_layer_read) */
+	return rc;
+}
+
+static int quic_cb_acked_stream_data_offset(WINPR_ATTR_UNUSED ngtcp2_conn* conn, int64_t stream_id,
+                                            uint64_t offset, uint64_t datalen, void* user_data,
+                                            WINPR_ATTR_UNUSED void* stream_user_data)
+{
+	rdpQuicConn* c = user_data;
+
+	EnterCriticalSection(&c->lock);
+	if (stream_id == c->sid)
+	{
+		const UINT64 end = offset + datalen;
+		if (end > c->txAcked)
+			c->txAcked = end;
+		/* free the chunks ngtcp2 no longer points into */
+		while (c->txHead && (c->txHeadOffset + c->txHead->len <= c->txAcked) &&
+		       ((c->txHead != c->txTail) || (c->txHead->len == QUIC_CHUNK)))
+		{
+			quicChunk* next = c->txHead->next;
+			c->txHeadOffset += c->txHead->len;
+			free(c->txHead);
+			c->txHead = next;
+			if (!next)
+				c->txTail = nullptr;
+		}
+		if (c->txEnd - c->txAcked < QUIC_TX_LIMIT)
+			(void)SetEvent(c->writeEvent);
+	}
+	LeaveCriticalSection(&c->lock);
+	return 0;
+}
+
+static int quic_cb_extend_max_stream_data(WINPR_ATTR_UNUSED ngtcp2_conn* conn,
+                                          WINPR_ATTR_UNUSED int64_t stream_id,
+                                          WINPR_ATTR_UNUSED uint64_t max_data, void* user_data,
+                                          WINPR_ATTR_UNUSED void* stream_user_data)
+{
+	rdpQuicConn* c = user_data;
+	c->blocked = FALSE;
+	return 0;
+}
+
+static void quic_callbacks(ngtcp2_callbacks* cb, BOOL server)
+{
+	memset(cb, 0, sizeof(*cb));
+	if (server)
+		cb->recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
+	else
+	{
+		cb->client_initial = ngtcp2_crypto_client_initial_cb;
+		cb->recv_retry = ngtcp2_crypto_recv_retry_cb;
+	}
+	cb->recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+	cb->encrypt = ngtcp2_crypto_encrypt_cb;
+	cb->decrypt = ngtcp2_crypto_decrypt_cb;
+	cb->hp_mask = ngtcp2_crypto_hp_mask_cb;
+	cb->update_key = ngtcp2_crypto_update_key_cb;
+	cb->delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+	cb->delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+	cb->get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+	cb->version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+	cb->rand = quic_cb_rand;
+	cb->get_new_connection_id2 = quic_cb_new_cid;
+	cb->handshake_completed = quic_cb_handshake_completed;
+	cb->stream_open = quic_cb_stream_open;
+	cb->recv_stream_data = quic_cb_recv_stream_data;
+	cb->acked_stream_data_offset = quic_cb_acked_stream_data_offset;
+	cb->extend_max_stream_data = quic_cb_extend_max_stream_data;
+}
+
+static void quic_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, DWORD handshakeTimeout)
+{
+	ngtcp2_settings_default(st);
+	st->initial_ts = quic_now();
+	st->cc_algo = NGTCP2_CC_ALGO_BBR;
+	if (handshakeTimeout > 0)
+		st->handshake_timeout = (UINT64)handshakeTimeout * NGTCP2_MILLISECONDS;
+
+	ngtcp2_transport_params_default(tp);
+	tp->initial_max_streams_bidi = 1; /* batch 1: stream 0 only */
+	tp->initial_max_streams_uni = 0;
+	tp->initial_max_stream_data_bidi_local = QUIC_STREAM_WINDOW;
+	tp->initial_max_stream_data_bidi_remote = QUIC_STREAM_WINDOW;
+	tp->initial_max_data = QUIC_CONN_WINDOW;
+	tp->max_idle_timeout = QUIC_IDLE_TIMEOUT;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* the engine: one UDP socket, one I/O thread                                                  */
+/* ------------------------------------------------------------------------------------------ */
+
+static void quic_engine_send(quicEngine* e, const ngtcp2_path* path, const uint8_t* buf, size_t len)
+{
+	if (quic_lose())
+		return;
+	const int n = WINPR_ASSERTING_INT_CAST(int, len);
+	int rc = 0;
+	if (e->server)
+		rc = _sendto(e->sock, (const char*)buf, n, 0, path->remote.addr,
+		             WINPR_ASSERTING_INT_CAST(int, path->remote.addrlen));
+	else
+		rc = _send(e->sock, (const char*)buf, n, 0);
+	if (rc == n)
+		return;
+	const int err = WSAGetLastError();
+	/* a connected client socket reports the ICMP "port unreachable" of an earlier datagram on
+	 * the next send or receive: nothing listens there, so give up now (the caller falls back to
+	 * TCP) instead of after the handshake timeout */
+	if (!e->server && (rc < 0) && (err == WSAECONNREFUSED) && (e->nconns > 0))
+	{
+		WLog_DBG(TAG, "UDP: connection refused (ICMP port unreachable)");
+		quic_conn_set_closed(e->conns[0]);
+		return;
+	}
+	/* a lost datagram is QUIC's business (it retransmits); only say so when tracing */
+	WLog_DBG(TAG, "UDP send of %d bytes: %d (error %d)", n, rc, err);
+}
+
+/* send what the connection has: stream 0 data, ACKs, probes. FALSE: the connection is broken */
+static BOOL quic_conn_flush(quicEngine* e, rdpQuicConn* c, UINT64 ts)
+{
+	uint8_t buf[QUIC_PKT];
+	ngtcp2_path_storage ps;
+	ngtcp2_pkt_info pi = WINPR_C_ARRAY_INIT;
+	ngtcp2_path_storage_zero(&ps);
+
+	const size_t quantum = ngtcp2_conn_get_send_quantum2(c->conn);
+	size_t sent = 0;
+	c->blocked = FALSE;
+
+	while (sent < quantum)
+	{
+		int64_t sid = -1;
+		ngtcp2_vec vec = WINPR_C_ARRAY_INIT;
+		size_t vcnt = 0;
+
+		EnterCriticalSection(&c->lock);
+		if ((c->sid >= 0) && !c->blocked && (c->txSent < c->txEnd))
+		{
+			UINT64 off = c->txHeadOffset;
+			for (quicChunk* k = c->txHead; k; k = k->next)
+			{
+				if (c->txSent < off + k->len)
+				{
+					vec.base = &k->data[c->txSent - off];
+					vec.len = (size_t)(off + k->len - c->txSent);
+					vcnt = 1;
+					sid = c->sid;
+					break;
+				}
+				off += k->len;
+			}
+		}
+		LeaveCriticalSection(&c->lock);
+
+		ngtcp2_ssize ndatalen = -1;
+		const ngtcp2_ssize n = ngtcp2_conn_writev_stream(c->conn, &ps.path, &pi, buf, sizeof(buf),
+		                                                 &ndatalen, NGTCP2_WRITE_STREAM_FLAG_MORE,
+		                                                 sid, vcnt ? &vec : nullptr, vcnt, ts);
+		if ((sid >= 0) && (ndatalen > 0))
+		{
+			EnterCriticalSection(&c->lock);
+			c->txSent += (UINT64)ndatalen;
+			LeaveCriticalSection(&c->lock);
+		}
+		if (n < 0)
+		{
+			if (n == NGTCP2_ERR_WRITE_MORE)
+				continue;
+			if ((sid >= 0) &&
+			    ((n == NGTCP2_ERR_STREAM_DATA_BLOCKED) || (n == NGTCP2_ERR_STREAM_SHUT_WR)))
+			{
+				c->blocked = TRUE;
+				continue;
+			}
+			WLog_ERR(TAG, "ngtcp2_conn_writev_stream: %s", ngtcp2_strerror((int)n));
+			return FALSE;
+		}
+		if (n == 0)
+			break;
+		quic_engine_send(e, &ps.path, buf, (size_t)n);
+		sent += (size_t)n;
+	}
+	ngtcp2_conn_update_pkt_tx_time(c->conn, ts);
+	return TRUE;
+}
+
+static void quic_conn_send_close(quicEngine* e, rdpQuicConn* c, int liberr)
+{
+	if (c->closeSent || !c->conn)
+		return;
+	c->closeSent = TRUE;
+
+	uint8_t buf[QUIC_PKT];
+	ngtcp2_path_storage ps;
+	ngtcp2_pkt_info pi = WINPR_C_ARRAY_INIT;
+	ngtcp2_ccerr ccerr;
+	ngtcp2_path_storage_zero(&ps);
+	ngtcp2_ccerr_default(&ccerr);
+	if (liberr != 0)
+		ngtcp2_ccerr_set_liberr(&ccerr, liberr, nullptr, 0);
+	const ngtcp2_ssize n = ngtcp2_conn_write_connection_close(c->conn, &ps.path, &pi, buf,
+	                                                          sizeof(buf), &ccerr, quic_now());
+	if (n > 0)
+		quic_engine_send(e, &ps.path, buf, (size_t)n);
+}
+
+static BOOL quic_conn_read(quicEngine* e, rdpQuicConn* c, const struct sockaddr* from, int fromLen,
+                           const uint8_t* pkt, size_t len)
+{
+	ngtcp2_path path = WINPR_C_ARRAY_INIT;
+	ngtcp2_pkt_info pi = WINPR_C_ARRAY_INIT;
+	path.local.addr = (ngtcp2_sockaddr*)&e->local;
+	path.local.addrlen = WINPR_ASSERTING_INT_CAST(ngtcp2_socklen, e->localLen);
+	path.remote.addr = (ngtcp2_sockaddr*)from;
+	path.remote.addrlen = WINPR_ASSERTING_INT_CAST(ngtcp2_socklen, fromLen);
+
+	const int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, pkt, len, quic_now());
+	if (rv == 0)
+	{
+		EnterCriticalSection(&c->lock);
+		memcpy(&c->remote, from, (size_t)fromLen); /* follows the client on migration */
+		c->remoteLen = fromLen;
+		LeaveCriticalSection(&c->lock);
+		return TRUE;
+	}
+
+	if (!c->handshakeDone && ((rv == NGTCP2_ERR_RETRY) || (rv == NGTCP2_ERR_DROP_CONN)))
+	{
+		/* e.g. the 2nd Initial of a split ClientHello came first: forget it, the client resends */
+		WLog_DBG(TAG, "%s before the handshake: state dropped", ngtcp2_strerror(rv));
+		c->closeSent = TRUE;
+	}
+	else if ((rv == NGTCP2_ERR_DRAINING) || (rv == NGTCP2_ERR_CLOSING))
+		c->closeSent = TRUE;
+	else
+	{
+		WLog_WARN(TAG, "ngtcp2_conn_read_pkt: %s", ngtcp2_strerror(rv));
+		quic_conn_send_close(e, c, rv);
+	}
+	quic_conn_set_closed(c);
+	return FALSE;
+}
+
+static BOOL quic_cid_equal(const ngtcp2_cid* a, const uint8_t* data, size_t len)
+{
+	return (a->datalen == len) && (memcmp(a->data, data, len) == 0);
+}
+
+static rdpQuicConn* quic_engine_find(quicEngine* e, const uint8_t* dcid, size_t dcidlen)
+{
+	for (size_t x = 0; x < e->nconns; x++)
+	{
+		rdpQuicConn* c = e->conns[x];
+		if (quic_cid_equal(&c->odcid, dcid, dcidlen))
+			return c;
+		for (size_t y = 0; y < c->nscids; y++)
+		{
+			if (quic_cid_equal(&c->scids[y], dcid, dcidlen))
+				return c;
+		}
+	}
+	return nullptr;
+}
+
+static int quic_alpn_select(WINPR_ATTR_UNUSED SSL* ssl, const unsigned char** out,
+                            unsigned char* outlen, const unsigned char* in, unsigned int inlen,
+                            WINPR_ATTR_UNUSED void* arg)
+{
+	const size_t want = sizeof(quic_alpn) - 2;
+	for (unsigned int x = 0; x < inlen; x += 1u + in[x])
+	{
+		if ((in[x] == want) && (x + 1u + want <= inlen) &&
+		    (memcmp(&in[x + 1], QUIC_ALPN_NAME, want) == 0))
+		{
+			*out = &in[x + 1];
+			*outlen = (unsigned char)want;
+			return SSL_TLSEXT_ERR_OK;
+		}
+	}
+	return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+static BOOL quic_conn_init_tls(quicEngine* e, rdpQuicConn* c, const char* sni)
+{
+	c->ref.get_conn = quic_get_conn;
+	c->ref.user_data = c;
+	c->ssl = SSL_new(e->sslCtx);
+	if (!c->ssl)
+		return FALSE;
+	if (ngtcp2_crypto_ossl_ctx_new(&c->octx, c->ssl) != 0)
+		return FALSE;
+	SSL_set_app_data(c->ssl, &c->ref);
+	if (e->server)
+	{
+		SSL_set_accept_state(c->ssl);
+		if (ngtcp2_crypto_ossl_configure_server_session(c->ssl) != 0)
+			return FALSE;
+	}
+	else
+	{
+		SSL_set_connect_state(c->ssl);
+		if (SSL_set_alpn_protos(c->ssl, quic_alpn, sizeof(quic_alpn) - 1) != 0)
+			return FALSE;
+		if (sni && (SSL_set_tlsext_host_name(c->ssl, sni) != 1))
+			return FALSE;
+		if (ngtcp2_crypto_ossl_configure_client_session(c->ssl) != 0)
+			return FALSE;
+	}
+	ngtcp2_conn_set_tls_native_handle(c->conn, c->octx);
+	ngtcp2_conn_set_keep_alive_timeout(c->conn, QUIC_KEEP_ALIVE);
+	return TRUE;
+}
+
+static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, int fromLen,
+                                   const uint8_t* pkt, size_t len)
+{
+	ngtcp2_pkt_hd hd = WINPR_C_ARRAY_INIT;
+	if (ngtcp2_accept(&hd, pkt, len) != 0)
+		return;
+	if (e->nconns >= QUIC_MAX_CONNS)
+	{
+		WLog_WARN(TAG, "%u QUIC connections: a new one is refused", QUIC_MAX_CONNS);
+		return;
+	}
+
+	rdpQuicConn* c = quic_conn_new(e);
+	if (!c)
+		return;
+	memcpy(&c->remote, from, (size_t)fromLen);
+	c->remoteLen = fromLen;
+	c->odcid = hd.dcid;
+
+	ngtcp2_cid scid = WINPR_C_ARRAY_INIT;
+	scid.datalen = QUIC_SCID_LEN;
+	if (RAND_bytes(scid.data, QUIC_SCID_LEN) != 1)
+		goto fail;
+	scid.data[0] = e->serverId;
+	quic_remember_scid(c, &scid);
+
+	ngtcp2_path path = WINPR_C_ARRAY_INIT;
+	path.local.addr = (ngtcp2_sockaddr*)&e->local;
+	path.local.addrlen = WINPR_ASSERTING_INT_CAST(ngtcp2_socklen, e->localLen);
+	path.remote.addr = (ngtcp2_sockaddr*)&c->remote;
+	path.remote.addrlen = WINPR_ASSERTING_INT_CAST(ngtcp2_socklen, fromLen);
+
+	ngtcp2_callbacks cb;
+	ngtcp2_settings st;
+	ngtcp2_transport_params tp;
+	quic_callbacks(&cb, TRUE);
+	quic_settings(&st, &tp, 10000);
+	tp.original_dcid = hd.dcid;
+	tp.original_dcid_present = 1;
+
+	if (ngtcp2_conn_server_new(&c->conn, &hd.scid, &scid, &path, hd.version, &cb, &st, &tp, nullptr,
+	                           c) != 0)
+		goto fail;
+	if (!quic_conn_init_tls(e, c, nullptr))
+		goto fail;
+
+	EnterCriticalSection(&e->lock);
+	e->conns[e->nconns++] = c;
+	LeaveCriticalSection(&e->lock);
+
+	(void)quic_conn_read(e, c, from, fromLen, pkt, len);
+	return;
+
+fail:
+	WLog_WARN(TAG, "a new QUIC connection could not be set up");
+	quic_conn_unref(c);
+}
+
+static void quic_engine_receive(quicEngine* e)
+{
+	uint8_t buf[65536];
+
+	for (;;)
+	{
+		struct sockaddr_storage from = WINPR_C_ARRAY_INIT;
+		int fromLen = sizeof(from);
+		const int n =
+		    _recvfrom(e->sock, (char*)buf, sizeof(buf), 0, (struct sockaddr*)&from, &fromLen);
+		if (n <= 0)
+		{
+			if ((n < 0) && !e->server)
+			{
+				const int err = WSAGetLastError();
+				if ((err != WSAEWOULDBLOCK) && (err != WSAEINTR) && (e->nconns > 0))
+				{
+					/* nothing listens there (ICMP port unreachable on a connected socket) */
+					WLog_DBG(TAG, "UDP receive error %d", err);
+					quic_conn_set_closed(e->conns[0]);
+				}
+			}
+			return;
+		}
+		if (quic_lose())
+			continue;
+
+		if (!e->server)
+		{
+			if (e->nconns > 0)
+				(void)quic_conn_read(e, e->conns[0], (struct sockaddr*)&from, fromLen, buf,
+				                     (size_t)n);
+			continue;
+		}
+
+		ngtcp2_version_cid vc = WINPR_C_ARRAY_INIT;
+		const int rv = ngtcp2_pkt_decode_version_cid(&vc, buf, (size_t)n, QUIC_SCID_LEN);
+		if (rv != 0)
+			continue; /* version negotiation is not offered: QUIC v1 only */
+
+		rdpQuicConn* c = quic_engine_find(e, vc.dcid, vc.dcidlen);
+		if (c)
+			(void)quic_conn_read(e, c, (struct sockaddr*)&from, fromLen, buf, (size_t)n);
+		else
+			quic_engine_accept_new(e, (struct sockaddr*)&from, fromLen, buf, (size_t)n);
+	}
+}
+
+/* timers, flow control credit, sending, closing, the accept queue; returns the next wake-up in ms
+ */
+static DWORD quic_engine_service(quicEngine* e)
+{
+	UINT64 next = UINT64_MAX;
+	size_t x = 0;
+
+	while (x < e->nconns)
+	{
+		rdpQuicConn* c = e->conns[x];
+		const UINT64 now = quic_now();
+
+		EnterCriticalSection(&c->lock);
+		const size_t credit = c->credit;
+		c->credit = 0;
+		const int64_t sid = c->sid;
+		const BOOL appClosed = c->appClosed;
+		const BOOL closed = c->closed;
+		const BOOL drained = (c->txAcked == c->txEnd);
+		LeaveCriticalSection(&c->lock);
+
+		if (!closed)
+		{
+			if ((credit > 0) && (sid >= 0))
+			{
+				(void)ngtcp2_conn_extend_max_stream_offset(c->conn, sid, credit);
+				ngtcp2_conn_extend_max_offset(c->conn, credit);
+			}
+
+			if (ngtcp2_conn_get_expiry2(c->conn) <= now)
+			{
+				const int rv = ngtcp2_conn_handle_expiry(c->conn, now);
+				if (rv != 0)
+				{
+					WLog_INFO(TAG, "QUIC connection ended: %s", ngtcp2_strerror(rv));
+					c->closeSent = TRUE; /* idle or handshake timeout: nothing to say */
+					quic_conn_set_closed(c);
+					continue; /* removed below on the next pass */
+				}
+			}
+
+			if (appClosed)
+			{
+				if (c->closeDeadline == 0)
+					c->closeDeadline = GetTickCount64() + QUIC_CLOSE_LINGER_MS;
+				if (drained || (GetTickCount64() >= c->closeDeadline))
+				{
+					quic_conn_send_close(e, c, 0);
+					quic_conn_set_closed(c);
+					continue;
+				}
+			}
+
+			if (!quic_conn_flush(e, c, now))
+			{
+				quic_conn_send_close(e, c, NGTCP2_ERR_INTERNAL);
+				quic_conn_set_closed(c);
+				continue;
+			}
+
+			if (e->server)
+			{
+				EnterCriticalSection(&c->lock);
+				const BOOL ready = c->handshakeDone && (c->sid >= 0) && !c->queued;
+				if (ready)
+					c->queued = TRUE;
+				LeaveCriticalSection(&c->lock);
+				if (ready)
+				{
+					quic_conn_ref(c); /* the accept queue's */
+					EnterCriticalSection(&e->lock);
+					e->ready[e->nready++] = c;
+					(void)SetEvent(e->acceptEvent);
+					LeaveCriticalSection(&e->lock);
+				}
+			}
+
+			const UINT64 exp = ngtcp2_conn_get_expiry2(c->conn);
+			if (exp < next)
+				next = exp;
+			if (appClosed && (next > now + 50 * NGTCP2_MILLISECONDS))
+				next = now + 50 * NGTCP2_MILLISECONDS;
+			x++;
+			continue;
+		}
+
+		/* closed: the engine lets go of it */
+		EnterCriticalSection(&e->lock);
+		e->conns[x] = e->conns[--e->nconns];
+		LeaveCriticalSection(&e->lock);
+		EnterCriticalSection(&c->lock);
+		c->engine = e->server ? nullptr : c->engine; /* a client engine is freed by Close */
+		LeaveCriticalSection(&c->lock);
+		quic_conn_unref(c);
+	}
+
+	if (next == UINT64_MAX)
+		return 1000;
+	const UINT64 now = quic_now();
+	if (next <= now)
+		return 0;
+	const UINT64 ms = (next - now) / NGTCP2_MILLISECONDS + 1;
+	return (DWORD)MIN(ms, 1000);
+}
+
+static DWORD WINAPI quic_engine_thread(LPVOID arg)
+{
+	quicEngine* e = arg;
+	DWORD timeout = 0;
+
+	for (;;)
+	{
+		HANDLE events[] = { e->stopEvent, e->sockEvent, e->wakeEvent };
+		const DWORD status = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, timeout);
+		if (status == WAIT_OBJECT_0)
+			break;
+		if (status == WAIT_FAILED)
+		{
+			WLog_ERR(TAG, "WaitForMultipleObjects failed");
+			break;
+		}
+		(void)ResetEvent(e->wakeEvent);
+		(void)WSAResetEvent(e->sockEvent);
+		quic_engine_receive(e);
+		timeout = quic_engine_service(e);
+
+		/* a client engine ends with its connection */
+		if (!e->server && (e->nconns == 0))
+			break;
+	}
+	return 0;
+}
+
+static void quic_engine_free(quicEngine* e)
+{
+	if (!e)
+		return;
+	if (e->thread)
+	{
+		(void)SetEvent(e->stopEvent);
+		(void)WaitForSingleObject(e->thread, INFINITE);
+		(void)CloseHandle(e->thread);
+		e->thread = nullptr;
+	}
+	for (size_t x = 0; x < e->nconns; x++)
+	{
+		rdpQuicConn* c = e->conns[x];
+		quic_conn_send_close(e, c, 0);
+		quic_conn_set_closed(c);
+		EnterCriticalSection(&c->lock);
+		c->engine = nullptr;
+		LeaveCriticalSection(&c->lock);
+		quic_conn_unref(c);
+	}
+	e->nconns = 0;
+	for (size_t x = 0; x < e->nready; x++)
+		quic_conn_unref(e->ready[x]);
+	e->nready = 0;
+	if (e->sock != INVALID_SOCKET)
+		closesocket(e->sock);
+	if (e->sockEvent)
+		(void)CloseHandle(e->sockEvent);
+	if (e->wakeEvent)
+		(void)CloseHandle(e->wakeEvent);
+	if (e->stopEvent)
+		(void)CloseHandle(e->stopEvent);
+	if (e->acceptEvent)
+		(void)CloseHandle(e->acceptEvent);
+	SSL_CTX_free(e->sslCtx);
+	X509_free(e->cert);
+	sk_X509_pop_free(e->chain, X509_free);
+	DeleteCriticalSection(&e->lock);
+	free(e);
+}
+
+static quicEngine* quic_engine_new(BOOL server)
+{
+	quicEngine* e = calloc(1, sizeof(quicEngine));
+	if (!e)
+		return nullptr;
+	e->server = server;
+	e->sock = INVALID_SOCKET;
+	if (!InitializeCriticalSectionAndSpinCount(&e->lock, 4000))
+	{
+		free(e);
+		return nullptr;
+	}
+	e->wakeEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	e->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	e->acceptEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	e->sockEvent = WSACreateEvent();
+	if (!e->wakeEvent || !e->stopEvent || !e->acceptEvent || !e->sockEvent ||
+	    (RAND_bytes(e->resetSecret, sizeof(e->resetSecret)) != 1) ||
+	    (ngtcp2_crypto_ossl_init() != 0))
+	{
+		quic_engine_free(e);
+		return nullptr;
+	}
+	e->serverId = 0x2a;
+	return e;
+}
+
+static BOOL quic_engine_start(quicEngine* e)
+{
+	if (WSAEventSelect(e->sock, e->sockEvent, FD_READ) != 0)
+	{
+		WLog_ERR(TAG, "WSAEventSelect failed: %d", WSAGetLastError());
+		return FALSE;
+	}
+	e->thread = CreateThread(nullptr, 0, quic_engine_thread, e, 0, nullptr);
+	return e->thread != nullptr;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* client                                                                                      */
+/* ------------------------------------------------------------------------------------------ */
+
+static BOOL quic_is_address(const char* hostname)
+{
+	struct sockaddr_in6 a6 = WINPR_C_ARRAY_INIT;
+	struct sockaddr_in a4 = WINPR_C_ARRAY_INIT;
+	return (inet_pton(AF_INET, hostname, &a4.sin_addr) == 1) ||
+	       (inet_pton(AF_INET6, hostname, &a6.sin6_addr) == 1);
+}
+
+static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostname, DWORD timeout)
+{
+	quicEngine* e = quic_engine_new(FALSE);
+	rdpQuicConn* c = nullptr;
+	if (!e)
+		return nullptr;
+
+	e->sock = _socket(ai->ai_family, SOCK_DGRAM, IPPROTO_UDP);
+	if (e->sock == INVALID_SOCKET)
+		goto fail;
+	if (_connect(e->sock, ai->ai_addr, WINPR_ASSERTING_INT_CAST(int, ai->ai_addrlen)) != 0)
+		goto fail;
+	e->localLen = sizeof(e->local);
+	if (_getsockname(e->sock, (struct sockaddr*)&e->local, &e->localLen) != 0)
+		goto fail;
+
+	e->sslCtx = SSL_CTX_new(TLS_client_method());
+	if (!e->sslCtx)
+		goto fail;
+
+	c = quic_conn_new(e);
+	if (!c)
+		goto fail;
+	memcpy(&c->remote, ai->ai_addr, ai->ai_addrlen);
+	c->remoteLen = WINPR_ASSERTING_INT_CAST(int, ai->ai_addrlen);
+
+	{
+		ngtcp2_cid dcid = WINPR_C_ARRAY_INIT;
+		ngtcp2_cid scid = WINPR_C_ARRAY_INIT;
+		dcid.datalen = QUIC_SCID_LEN;
+		scid.datalen = QUIC_SCID_LEN;
+		if ((RAND_bytes(dcid.data, QUIC_SCID_LEN) != 1) ||
+		    (RAND_bytes(scid.data, QUIC_SCID_LEN) != 1))
+			goto fail;
+
+		ngtcp2_path path = WINPR_C_ARRAY_INIT;
+		path.local.addr = (ngtcp2_sockaddr*)&e->local;
+		path.local.addrlen = WINPR_ASSERTING_INT_CAST(ngtcp2_socklen, e->localLen);
+		path.remote.addr = (ngtcp2_sockaddr*)&c->remote;
+		path.remote.addrlen = WINPR_ASSERTING_INT_CAST(ngtcp2_socklen, c->remoteLen);
+
+		ngtcp2_callbacks cb;
+		ngtcp2_settings st;
+		ngtcp2_transport_params tp;
+		quic_callbacks(&cb, FALSE);
+		quic_settings(&st, &tp, timeout);
+		if (ngtcp2_conn_client_new(&c->conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb, &st,
+		                           &tp, nullptr, c) != 0)
+			goto fail;
+	}
+	if (!quic_conn_init_tls(e, c, quic_is_address(hostname) ? nullptr : hostname))
+		goto fail;
+
+	e->conns[e->nconns++] = c;
+	quic_conn_ref(c); /* ours, until we know how it went */
+	if (!quic_engine_start(e))
+	{
+		e->nconns = 0;
+		quic_conn_unref(c); /* the engine's */
+		goto fail;
+	}
+
+	const DWORD status = WaitForSingleObject(c->doneEvent, timeout);
+	EnterCriticalSection(&c->lock);
+	const BOOL ok = (status == WAIT_OBJECT_0) && c->handshakeDone && !c->closed && (c->sid >= 0);
+	LeaveCriticalSection(&c->lock);
+	if (!ok)
+	{
+		quic_conn_set_closed(c);
+		quic_engine_free(e); /* stops the thread, drops the engine's reference */
+		quic_conn_unref(c);
+		return nullptr;
+	}
+	return c; /* the caller's reference; the client engine is freed by the layer's Close */
+
+fail:
+	if (c)
+	{
+		c->engine = nullptr;
+		quic_conn_unref(c);
+	}
+	quic_engine_free(e);
+	return nullptr;
+}
+
+rdpQuicConn* quic_client_connect(WINPR_ATTR_UNUSED rdpContext* context, const char* hostname,
+                                 UINT16 port, DWORD timeout)
+{
+	WINPR_ASSERT(hostname);
+
+	char service[16] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(service, sizeof(service), "%" PRIu16, port);
+	struct addrinfo hints = WINPR_C_ARRAY_INIT;
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_DGRAM;
+	hints.ai_protocol = IPPROTO_UDP;
+	struct addrinfo* result = nullptr;
+	if ((getaddrinfo(hostname, service, &hints, &result) != 0) || !result)
+	{
+		WLog_INFO(TAG, "QUIC: cannot resolve %s", hostname);
+		return nullptr;
+	}
+
+	rdpQuicConn* c = nullptr;
+	const UINT64 end = GetTickCount64() + timeout;
+	for (const struct addrinfo* ai = result; ai && !c; ai = ai->ai_next)
+	{
+		const UINT64 now = GetTickCount64();
+		if (now >= end)
+			break;
+		c = quic_client_try(ai, hostname, (DWORD)(end - now));
+	}
+	freeaddrinfo(result);
+
+	if (c)
+		WLog_INFO(TAG, "QUIC connection to %s:%" PRIu16 " (ALPN %s)", hostname, port,
+		          QUIC_ALPN_NAME);
+	else
+		WLog_INFO(TAG, "QUIC: no answer from %s:%" PRIu16, hostname, port);
+	return c;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* server                                                                                      */
+/* ------------------------------------------------------------------------------------------ */
+
+static BOOL quic_engine_server_tls(quicEngine* e, const rdpSettings* settings)
+{
+	const rdpPrivateKey* key = freerdp_settings_get_pointer(settings, FreeRDP_RdpServerRsaKey);
+	const rdpCertificate* ccert =
+	    freerdp_settings_get_pointer(settings, FreeRDP_RdpServerCertificate);
+	if (!key || !ccert)
+	{
+		WLog_ERR(TAG, "QUIC needs the server certificate and key");
+		return FALSE;
+	}
+	rdpCertificate* cert = WINPR_CAST_CONST_PTR_AWAY(ccert, rdpCertificate*);
+
+	e->sslCtx = SSL_CTX_new(TLS_server_method());
+	if (!e->sslCtx)
+		return FALSE;
+	SSL_CTX_set_alpn_select_cb(e->sslCtx, quic_alpn_select, nullptr);
+
+	EVP_PKEY* pkey = freerdp_key_get_evp_pkey(key);
+	const int krc = pkey ? SSL_CTX_use_PrivateKey(e->sslCtx, pkey) : 0;
+	EVP_PKEY_free(pkey);
+	if (krc != 1)
+		return FALSE;
+
+	e->cert = freerdp_certificate_get_x509(cert); /* a new reference */
+	if (!e->cert || (SSL_CTX_use_certificate(e->sslCtx, e->cert) != 1))
+		return FALSE;
+
+	const size_t cnt = freerdp_certificate_get_chain_len(cert);
+	if (cnt > 0)
+	{
+		e->chain = sk_X509_new_null();
+		if (!e->chain)
+			return FALSE;
+	}
+	for (size_t x = 0; x < cnt; x++)
+	{
+		X509* xc = freerdp_certificate_get_chain_at(cert, x);
+		if (!xc || (SSL_CTX_add1_chain_cert(e->sslCtx, xc) != 1) || (X509_up_ref(xc) != 1))
+			return FALSE;
+		if (sk_X509_push(e->chain, xc) <= 0)
+		{
+			X509_free(xc);
+			return FALSE;
+		}
+	}
+	return SSL_CTX_check_private_key(e->sslCtx) == 1;
+}
+
+rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
+                                   const rdpSettings* settings)
+{
+	WINPR_ASSERT(settings);
+
+	rdpQuicListener* listener = calloc(1, sizeof(rdpQuicListener));
+	if (!listener)
+		return nullptr;
+	quicEngine* e = listener->engine = quic_engine_new(TRUE);
+	if (!e || !quic_engine_server_tls(e, settings))
+		goto fail;
+
+	{
+		char service[16] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(service, sizeof(service), "%" PRIu16, port);
+		struct addrinfo hints = WINPR_C_ARRAY_INIT;
+		hints.ai_family = AF_UNSPEC;
+		hints.ai_socktype = SOCK_DGRAM;
+		hints.ai_protocol = IPPROTO_UDP;
+		hints.ai_flags = AI_PASSIVE;
+		struct addrinfo* result = nullptr;
+		if ((getaddrinfo(bind_address, service, &hints, &result) != 0) || !result)
+			goto fail;
+		/* batch 1: one socket. Without an address, IPv4 (any): getaddrinfo() may list :: first,
+		 * and an IPv6 socket is IPv6-only on Windows. An address given chooses the family. */
+		const struct addrinfo* ai = result;
+		if (!bind_address)
+		{
+			for (const struct addrinfo* it = result; it; it = it->ai_next)
+			{
+				if (it->ai_family == AF_INET)
+				{
+					ai = it;
+					break;
+				}
+			}
+		}
+		e->sock = _socket(ai->ai_family, SOCK_DGRAM, IPPROTO_UDP);
+		const BOOL ok =
+		    (e->sock != INVALID_SOCKET) &&
+		    (_bind(e->sock, ai->ai_addr, WINPR_ASSERTING_INT_CAST(int, ai->ai_addrlen)) == 0);
+		freeaddrinfo(result);
+		if (!ok)
+		{
+			WLog_ERR(TAG, "QUIC: cannot bind UDP %s:%" PRIu16, bind_address ? bind_address : "*",
+			         port);
+			goto fail;
+		}
+	}
+	e->localLen = sizeof(e->local);
+	if (_getsockname(e->sock, (struct sockaddr*)&e->local, &e->localLen) != 0)
+		goto fail;
+	if (!quic_engine_start(e))
+		goto fail;
+
+	WLog_INFO(TAG, "listening for RDP over QUIC on UDP %s:%" PRIu16 " (ALPN %s)",
+	          bind_address ? bind_address : "*", port, QUIC_ALPN_NAME);
+	return listener;
+
+fail:
+	quic_listener_free(listener);
+	return nullptr;
+}
+
+void quic_listener_free(rdpQuicListener* listener)
+{
+	if (!listener)
+		return;
+	quic_engine_free(listener->engine);
+	free(listener);
+}
+
+HANDLE quic_listener_get_event(rdpQuicListener* listener)
+{
+	WINPR_ASSERT(listener);
+	return listener->engine->acceptEvent;
+}
+
+rdpQuicConn* quic_listener_accept(rdpQuicListener* listener)
+{
+	WINPR_ASSERT(listener);
+	quicEngine* e = listener->engine;
+	rdpQuicConn* c = nullptr;
+
+	EnterCriticalSection(&e->lock);
+	if (e->nready > 0)
+	{
+		c = e->ready[0];
+		memmove(&e->ready[0], &e->ready[1], sizeof(rdpQuicConn*) * (e->nready - 1));
+		e->nready--;
+	}
+	if (e->nready == 0)
+		(void)ResetEvent(e->acceptEvent);
+	LeaveCriticalSection(&e->lock);
+	return c;
+}

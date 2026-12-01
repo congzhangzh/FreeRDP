@@ -80,6 +80,11 @@
  *  \since version 3.34.0
  */
 #cmakedefine WITH_RDPEUDP_SERVER
+/** If defined, libfreerdp can carry RDP over QUIC on UDP (/quic, FreeRDP_QuicTransport).
+ *
+ *  \since version 3.35.0
+ */
+#cmakedefine WITH_QUIC
 
 #cmakedefine WITH_FFMPEG_HWACCEL
 
