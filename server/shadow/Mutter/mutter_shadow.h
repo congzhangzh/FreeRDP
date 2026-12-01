@@ -72,6 +72,11 @@ struct mutter_output
 	UINT64 lastSeq;
 	BOOL haveSeq;
 	BOOL gapPending; /* lost frames not repaired by a whole picture yet */
+	UINT64 gapAt;    /* GetTickCount64 */
+	UINT64 gapFrom;  /* the sequence numbers around the gap, for the log */
+	UINT64 gapTo;
+	UINT64 wholeFrameAt;       /* the last time a whole frame was asked for */
+	UINT64 wholeFrameResumeAt; /* paused to ask for one: streams again then */
 
 	/* its place in the desktop, and the size asked for a virtual monitor */
 	INT32 x;
