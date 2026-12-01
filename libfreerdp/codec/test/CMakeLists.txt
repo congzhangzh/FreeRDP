@@ -43,6 +43,9 @@ endif()
 
 if(WITH_GFX_AZURE)
   list(APPEND TESTS TestFreeRDPCodecHEVC.c)
+  if(BUILD_TESTING_INTERNAL)
+    list(APPEND TESTS TestFreeRDPCodecDxvaHevc.c)
+  endif()
 endif()
 
 if(WITH_OPUS AND WITH_SOXR AND NOT WITH_DSP_FFMPEG)
