@@ -1297,6 +1297,16 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 	if (count < 1)
 		return 1;
 
+	/* Every client is in an encode that ends later than the next tick and a grab from now: the
+	 * picture grabbed now would be replaced before any took it (at 1080p an 8 MB XGetImage and a
+	 * compare for nothing, three of four captures while an HEVC frame encodes). The last grab
+	 * before an encode ends still comes within a tick of its end, so the frame a client takes is
+	 * as recent as with every tick grabbed. */
+	const UINT32 rate =
+	    (subsystem->common.captureFrameRate > 0) ? subsystem->common.captureFrameRate : 16;
+	if (!shadow_subsystem_capture_due(&subsystem->common, 1000000000ull / rate + subsystem->grabNs))
+		return 1;
+
 	const UINT64 captureStart = winpr_GetTickCount64NS();
 
 	/* No lock: the clients hold it through their encode, and the next capture is to run
@@ -1321,6 +1331,9 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 
 		status = x11_shadow_screen_grab_disp_locked(subsystem, &image, &invalidRect, &grabbed);
 		compared = winpr_GetTickCount64NS();
+		subsystem->grabNs = (subsystem->grabNs == 0)
+		                        ? (compared - captureStart)
+		                        : (subsystem->grabNs * 3 + (compared - captureStart)) / 4;
 		if (status < 0)
 		{
 			/* No picture (XGetImage gave none: the BadMatch of a screen made smaller outside,
