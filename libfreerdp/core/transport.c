@@ -60,6 +60,10 @@
 #include "gateway/rdg.h"
 #include "gateway/wst.h"
 #include "gateway/arm.h"
+#if defined(WITH_QUIC)
+#include "quic.h"
+#include "../crypto/certificate.h"
+#endif
 
 #define TAG FREERDP_TAG("core.transport")
 
@@ -97,6 +101,8 @@ struct rdp_transport
 	HANDLE ioEvent;
 	BOOL useIoEvent;
 	BOOL earlyUserAuth;
+	BOOL quic;       /* the connection rides QUIC stream 0: QUIC's TLS is the outer TLS */
+	rdpTls* quicTls; /* that TLS, verified (client) or ours (server), until connect/accept */
 };
 
 typedef struct
@@ -328,6 +334,21 @@ static BOOL transport_default_connect_tls(rdpTransport* transport)
 
 	WINPR_ASSERT(transport);
 
+#if defined(WITH_QUIC)
+	if (transport->quic)
+	{
+		/* no second TLS inside QUIC: adopt the one the QUIC handshake made, whose certificate
+		 * transport_connect_quic() verified before the first RDP byte */
+		if (!transport->quicTls)
+			return FALSE;
+		freerdp_tls_free(transport->tls);
+		transport->tls = transport->quicTls;
+		transport->quicTls = nullptr;
+		transport->layer = TRANSPORT_LAYER_TLS;
+		return TRUE;
+	}
+#endif
+
 	context = transport_get_context(transport);
 	WINPR_ASSERT(context);
 
@@ -532,6 +553,108 @@ static BOOL transport_can_retry(const rdpContext* context, BOOL status)
 	}
 }
 
+#if defined(WITH_QUIC)
+/* QUIC first (UDP FreeRDP_QuicPort), TCP when nothing answers there. The certificate is verified
+ * here, as a TLS handshake would, before X.224 or anything else of RDP is sent. */
+static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const char* hostname,
+                                                 DWORD timeout, BOOL* fatal)
+{
+	rdpContext* context = transport_get_context(transport);
+	WINPR_ASSERT(context);
+	rdpSettings* settings = context->settings;
+	WINPR_ASSERT(settings);
+	WINPR_ASSERT(fatal);
+
+	const UINT32 qport = freerdp_settings_get_uint32(settings, FreeRDP_QuicPort);
+	if ((qport == 0) || (qport > UINT16_MAX))
+		return nullptr;
+
+	/* a closed UDP port answers at once (ICMP); a dropped one costs this long before TCP */
+	const DWORD qtimeout = (timeout > 0) ? MIN(timeout, 5000) : 5000;
+	rdpQuicConn* conn = quic_client_connect(context, hostname, (UINT16)qport, qtimeout);
+	if (!conn)
+	{
+		WLog_Print(transport->log, WLOG_INFO, "no QUIC on UDP %s:%" PRIu32 ", using TCP", hostname,
+		           qport);
+		return nullptr;
+	}
+
+	X509* cert = nullptr;
+	STACK_OF(X509)* chain = nullptr;
+	TlsHandshakeResult rc = TLS_HANDSHAKE_ERROR;
+	rdpTls* tls = freerdp_tls_new(context);
+	if (tls && quic_conn_get_certificate(conn, &cert, &chain))
+	{
+		tls->hostname = settings->ServerHostname;
+		tls->serverName = settings->UserSpecifiedServerName;
+		tls->port = (UINT16)qport;
+		tls->isGatewayTransport = FALSE;
+		rc = freerdp_tls_adopt_certificate(tls, cert, chain, TRUE);
+	}
+	X509_free(cert);
+	sk_X509_pop_free(chain, X509_free);
+
+	if (rc != TLS_HANDSHAKE_SUCCESS)
+	{
+		freerdp_set_last_error_if_not(context, (rc == TLS_HANDSHAKE_VERIFY_ERROR)
+		                                           ? FREERDP_ERROR_CONNECT_CANCELLED
+		                                           : FREERDP_ERROR_TLS_CONNECT_FAILED);
+		freerdp_tls_free(tls);
+		quic_conn_unref(conn);
+		*fatal = TRUE;
+		return nullptr;
+	}
+
+	rdpTransportLayer* layer = quic_conn_new_layer(conn, transport);
+	if (!layer)
+	{
+		freerdp_tls_free(tls);
+		quic_conn_unref(conn);
+		*fatal = TRUE;
+		return nullptr;
+	}
+
+	/* RDP's own (RC4) security has no place inside QUIC's TLS, and RDP's UDP tunnel none beside
+	 * QUIC: decline it as /multitransport:tcp-only does (no Soft-Sync, so no offer either) */
+	const UINT32 mtflags = freerdp_settings_get_uint32(settings, FreeRDP_MultitransportFlags);
+	if (!freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, FALSE) ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, FALSE) ||
+	    !freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags,
+	                                 mtflags & ~(UINT32)SOFTSYNC_TCP_TO_UDP))
+	{
+		freerdp_tls_free(tls);
+		transport_layer_free(layer);
+		*fatal = TRUE;
+		return nullptr;
+	}
+
+	freerdp_tls_free(transport->quicTls);
+	transport->quicTls = tls;
+	transport->quic = TRUE;
+	return layer;
+}
+
+BOOL transport_attach_quic(rdpTransport* transport, rdpQuicConn* conn)
+{
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(conn);
+
+	rdpTransportLayer* layer = quic_conn_new_layer(conn, transport);
+	if (!layer)
+	{
+		quic_conn_unref(conn);
+		return FALSE;
+	}
+	if (!transport_attach_layer(transport, layer))
+	{
+		transport_layer_free(layer);
+		return FALSE;
+	}
+	transport->quic = TRUE;
+	return TRUE;
+}
+#endif
+
 BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 port, DWORD timeout)
 {
 	BOOL status = FALSE;
@@ -638,10 +761,22 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 		    proxy_prepare(settings, &proxyHostname, &peerPort, &proxyUsername, &proxyPassword);
 
 		rdpTransportLayer* layer = nullptr;
-		if (isProxyConnection)
-			layer = transport_connect_layer(transport, proxyHostname, peerPort, timeout);
-		else
-			layer = transport_connect_layer(transport, hostname, port, timeout);
+#if defined(WITH_QUIC)
+		if (!isProxyConnection && freerdp_settings_get_bool(settings, FreeRDP_QuicTransport))
+		{
+			BOOL fatal = FALSE;
+			layer = transport_connect_quic(transport, hostname, timeout, &fatal);
+			if (fatal)
+				return FALSE; /* QUIC answered, but its certificate was refused: no TCP retry */
+		}
+		if (!layer)
+#endif
+		{
+			if (isProxyConnection)
+				layer = transport_connect_layer(transport, proxyHostname, peerPort, timeout);
+			else
+				layer = transport_connect_layer(transport, hostname, port, timeout);
+		}
 
 		if (!layer)
 			return FALSE;
@@ -699,6 +834,30 @@ static BOOL transport_default_accept_tls(rdpTransport* transport)
 
 	settings = context->settings;
 	WINPR_ASSERT(settings);
+
+#if defined(WITH_QUIC)
+	if (transport->quic)
+	{
+		/* QUIC's handshake was the TLS handshake: keep our certificate's public key for NLA */
+		rdpCertificate* cert =
+		    freerdp_settings_get_pointer_writable(settings, FreeRDP_RdpServerCertificate);
+		X509* x509 = cert ? freerdp_certificate_get_x509(cert) : nullptr;
+		rdpTls* tls = freerdp_tls_new(context);
+		const BOOL ok =
+		    x509 && tls &&
+		    (freerdp_tls_adopt_certificate(tls, x509, nullptr, FALSE) == TLS_HANDSHAKE_SUCCESS);
+		X509_free(x509);
+		if (!ok)
+		{
+			freerdp_tls_free(tls);
+			return FALSE;
+		}
+		freerdp_tls_free(transport->tls);
+		transport->tls = tls;
+		transport->layer = TRANSPORT_LAYER_TLS;
+		return TRUE;
+	}
+#endif
 
 	if (!transport->tls)
 		transport->tls = freerdp_tls_new(context);
@@ -1904,6 +2063,7 @@ void transport_free(rdpTransport* transport)
 		EnterCriticalSection(&(transport->WriteLock));
 
 	nla_free(transport->nla);
+	freerdp_tls_free(transport->quicTls);
 	StreamPool_Free(transport->ReceivePool);
 	(void)CloseHandle(transport->connectedEvent);
 	(void)CloseHandle(transport->rereadEvent);

@@ -51,6 +51,9 @@
 
 #include "listener.h"
 #include "utils.h"
+#if defined(WITH_QUIC)
+#include "quic.h"
+#endif
 
 #define TAG FREERDP_TAG("core.listener")
 
@@ -408,6 +411,29 @@ static BOOL freerdp_listener_open_from_socket(freerdp_listener* instance, int fd
 #endif
 }
 
+static BOOL freerdp_listener_open_quic(freerdp_listener* instance, const char* bind_address,
+                                       UINT16 port, const rdpSettings* settings)
+{
+	WINPR_ASSERT(instance);
+#if defined(WITH_QUIC)
+	rdpListener* listener = (rdpListener*)instance->listener;
+	WINPR_ASSERT(listener);
+	if (listener->quic)
+	{
+		WLog_ERR(TAG, "already listening for QUIC");
+		return FALSE;
+	}
+	listener->quic = quic_listener_new(bind_address, port, settings);
+	return listener->quic != nullptr;
+#else
+	WINPR_UNUSED(bind_address);
+	WINPR_UNUSED(port);
+	WINPR_UNUSED(settings);
+	WLog_ERR(TAG, "QUIC: libfreerdp was built without WITH_QUIC");
+	return FALSE;
+#endif
+}
+
 static void freerdp_listener_close(freerdp_listener* instance)
 {
 	rdpListener* listener = (rdpListener*)instance->listener;
@@ -419,6 +445,10 @@ static void freerdp_listener_close(freerdp_listener* instance)
 	}
 
 	listener->num_sockfds = 0;
+#if defined(WITH_QUIC)
+	quic_listener_free(listener->quic);
+	listener->quic = nullptr;
+#endif
 }
 
 #if defined(WITH_FREERDP_DEPRECATED)
@@ -447,6 +477,17 @@ static DWORD freerdp_listener_get_event_handles(freerdp_listener* instance, HAND
 	if (listener->num_sockfds < 1)
 		return 0;
 
+#if defined(WITH_QUIC)
+	if (listener->quic)
+	{
+		if (listener->num_sockfds + 1 > (INT64)nCount)
+			return 0;
+		for (DWORD index = 0; index < (DWORD)listener->num_sockfds; index++)
+			events[index] = listener->events[index];
+		events[listener->num_sockfds] = quic_listener_get_event(listener->quic);
+		return WINPR_ASSERTING_INT_CAST(uint32_t, listener->num_sockfds + 1);
+	}
+#endif
 	if (listener->num_sockfds > (INT64)nCount)
 		return 0;
 
@@ -536,10 +577,58 @@ static BOOL freerdp_check_and_create_client(freerdp_listener* instance, int peer
 	return TRUE;
 }
 
+#if defined(WITH_QUIC)
+static BOOL freerdp_listener_check_quic(freerdp_listener* instance, rdpListener* listener)
+{
+	rdpQuicConn* conn = nullptr;
+	while ((conn = quic_listener_accept(listener->quic)))
+	{
+		const BOOL check = IFCALLRESULT(TRUE, instance->CheckPeerAcceptRestrictions, instance);
+		if (!check)
+		{
+			quic_conn_unref(conn);
+			continue;
+		}
+
+		freerdp_peer* client = freerdp_peer_new(-1);
+		if (!client)
+		{
+			quic_conn_unref(conn);
+			return FALSE;
+		}
+		client->QuicConnection = conn; /* freerdp_peer_transport_setup() takes it over */
+
+		struct sockaddr_storage peer_addr = WINPR_C_ARRAY_INIT;
+		size_t len = 0;
+		if (!quic_conn_get_peer_address(conn, &peer_addr, &len) ||
+		    !freerdp_peer_set_local_and_hostname(client, &peer_addr))
+		{
+			freerdp_peer_free(client);
+			return FALSE;
+		}
+
+		WLog_INFO(TAG, "RDP over QUIC from %s", client->hostname);
+		const BOOL peer_accepted = IFCALLRESULT(FALSE, instance->PeerAccepted, instance, client);
+		if (!peer_accepted)
+		{
+			WLog_ERR(TAG, "PeerAccepted callback failed");
+			freerdp_peer_free(client);
+		}
+	}
+	return TRUE;
+}
+#endif
+
 static BOOL freerdp_listener_check_fds(freerdp_listener* instance)
 {
 	rdpListener* listener = (rdpListener*)instance->listener;
 
+#if defined(WITH_QUIC)
+	if (listener->quic && !freerdp_listener_check_quic(instance, listener))
+		return FALSE;
+	if ((listener->num_sockfds < 1) && listener->quic)
+		return TRUE;
+#endif
 	if (listener->num_sockfds < 1)
 		return FALSE;
 
@@ -592,6 +681,7 @@ freerdp_listener* freerdp_listener_new(void)
 	instance->Open = freerdp_listener_open;
 	instance->OpenLocal = freerdp_listener_open_local;
 	instance->OpenFromSocket = freerdp_listener_open_from_socket;
+	instance->OpenQuic = freerdp_listener_open_quic;
 #if defined(WITH_FREERDP_DEPRECATED)
 	instance->GetFileDescriptor = freerdp_listener_get_fds;
 #endif
@@ -615,6 +705,11 @@ void freerdp_listener_free(freerdp_listener* instance)
 {
 	if (instance)
 	{
+#if defined(WITH_QUIC)
+		rdpListener* listener = (rdpListener*)instance->listener;
+		if (listener)
+			quic_listener_free(listener->quic);
+#endif
 		free(instance->listener);
 		free(instance);
 	}
