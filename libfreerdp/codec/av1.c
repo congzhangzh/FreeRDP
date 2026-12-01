@@ -309,6 +309,43 @@ static BOOL av1_aom_damage(const FREERDP_AV1_CONTEXT* av1, const RECTANGLE_16* r
 
 #endif
 
+/* A running encoder's target bit rate, changed in place: libaom takes it through
+ * aom_codec_enc_config_set() (the way real-time senders follow their link), Media Foundation as
+ * a new mean bit rate; neither starts a new key frame, as freerdp_av1_context_reset() would.
+ * VA-API's encoder and FREERDP_AV1_Q (a quality, no target) keep what they have. */
+WINPR_ATTR_NODISCARD
+static BOOL av1_set_bitrate_live(FREERDP_AV1_CONTEXT* av1, UINT32 kbps)
+{
+	WINPR_ASSERT(av1);
+	if (!av1->encoder || !av1->initialized || (kbps == 0))
+		return FALSE;
+#if defined(WITH_LIBAOM)
+#if defined(WITH_AV1_MF)
+	if (av1->mf)
+		return av1_mf_set_kbps(av1->mf, kbps);
+#endif
+#if defined(WITH_AV1_VAAPI_ENCODE)
+	if (av1->vaapiEnc)
+		return FALSE;
+#endif
+	if (av1->ecfg.rc_end_usage == AOM_Q)
+		return FALSE;
+	const unsigned int old = av1->ecfg.rc_target_bitrate;
+	av1->ecfg.rc_target_bitrate = kbps;
+	const aom_codec_err_t rc = aom_codec_enc_config_set(&av1->ctx, &av1->ecfg);
+	if (rc != AOM_CODEC_OK)
+	{
+		WLog_Print(av1->log, WLOG_WARN, "aom_codec_enc_config_set: %s",
+		           aom_codec_err_to_string(rc));
+		av1->ecfg.rc_target_bitrate = old;
+		return FALSE;
+	}
+	return TRUE;
+#else
+	return FALSE;
+#endif
+}
+
 BOOL freerdp_av1_context_set_option(FREERDP_AV1_CONTEXT* av1, FREERDP_AV1_CONTEXT_OPTION option,
                                     UINT32 value)
 {
@@ -324,6 +361,8 @@ BOOL freerdp_av1_context_set_option(FREERDP_AV1_CONTEXT* av1, FREERDP_AV1_CONTEX
 		av1->backend = value;
 		return TRUE;
 	}
+	if (option == FREERDP_AV1_CONTEXT_OPTION_BITRATE_LIVE)
+		return av1_set_bitrate_live(av1, value);
 
 #if defined(WITH_LIBAOM)
 	switch (option)
