@@ -32,6 +32,10 @@
 #include <libswscale/swscale.h>
 
 #include "h264.h"
+#if defined(H264_WITH_D3D11VA)
+#include <libavutil/hwcontext_d3d11va.h>
+#include "h264_d3d11va.h"
+#endif
 
 #ifdef WITH_FFMPEG_HWACCEL
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(55, 9, 0)
@@ -357,6 +361,7 @@ typedef struct
 	char* device;
 	BOOL useHwDecoder;
 	BOOL useHwEncoder;
+	BOOL requireHw; /* the D3D11VA subsystem: the GPU's decoder or none (the next takes over) */
 #endif
 } H264_CONTEXT_LIBAVCODEC;
 
@@ -1305,7 +1310,8 @@ static BOOL load_config(H264_CONTEXT_LIBAVCODEC* sys, BOOL enabled, wLog* log)
 #elif defined(__ANDROID__)
 	sys->type = AV_HWDEVICE_TYPE_MEDIACODEC;
 #elif defined(_WIN32)
-	sys->type = AV_HWDEVICE_TYPE_DXVA2;
+	/* Boss Cong: D3D11VA only on Windows (one API for every GPU vendor; NVDEC parked) */
+	sys->type = AV_HWDEVICE_TYPE_D3D11VA;
 #elif defined(__linux__)
 	sys->type = AV_HWDEVICE_TYPE_VAAPI;
 	sys->device = _strdup("/dev/dri/renderD128");
@@ -1378,7 +1384,60 @@ static const char* bool_to_string(BOOL val)
 }
 #endif
 
-static BOOL libavcodec_init(H264_CONTEXT* h264)
+#if defined(H264_WITH_D3D11VA)
+/* Why the D3D11VA subsystem passed a stream to the next one: said once per process, at INFO (a
+ * GPU without HEVC is no error: Media Foundation or software decode it) */
+static void d3d11va_declined(wLog* log, const char* why)
+{
+	static LONG said = 0;
+	if (InterlockedCompareExchange(&said, 1, 0) == 0)
+		WLog_Print(log, WLOG_INFO, "HEVC decoder: D3D11VA not used: %s; the next decoder takes over",
+		           why);
+}
+
+/* The decoder's name for the log and the client's overlay, "D3D11VA (<adapter>)": one GPU per
+ * process (FFmpeg's default adapter), set once, valid for the process's lifetime */
+static char d3d11vaName[192] = "D3D11VA";
+static INIT_ONCE d3d11vaNamed = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK d3d11va_name(WINPR_ATTR_UNUSED PINIT_ONCE once, PVOID param,
+                                  WINPR_ATTR_UNUSED PVOID* context)
+{
+	const char* adapter = (const char*)param;
+	if (adapter && adapter[0])
+		(void)_snprintf(d3d11vaName, sizeof(d3d11vaName), "D3D11VA (%s)", adapter);
+	return TRUE;
+}
+
+/* the GPU behind FFmpeg's device decodes this stream's HEVC profile (Main, Main 10): else the
+ * D3D11VA subsystem declines, naming what the GPU has */
+static BOOL d3d11va_usable(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys)
+{
+	const AVHWDeviceContext* dc = (const AVHWDeviceContext*)sys->hwctx->data;
+	const AVD3D11VADeviceContext* d = dc ? (const AVD3D11VADeviceContext*)dc->hwctx : nullptr;
+	char adapter[128] = WINPR_C_ARRAY_INIT;
+	char profiles[160] = WINPR_C_ARRAY_INIT;
+	const UINT32 bitDepth = (h264->hevcBitDepth > 8) ? 10 : 8;
+	if (!d || !h264_d3d11va_probe(d->device, d->video_device, bitDepth, adapter, sizeof(adapter),
+	                               profiles, sizeof(profiles)))
+	{
+		char why[384] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(why, sizeof(why), "%s has no DXVA HEVC %s decoder (it has: %s)",
+		                adapter[0] ? adapter : "the GPU", (bitDepth > 8) ? "Main 10" : "Main",
+		                profiles);
+		d3d11va_declined(h264->log, why);
+		return FALSE;
+	}
+	if (!InitOnceExecuteOnce(&d3d11vaNamed, d3d11va_name, adapter, nullptr))
+		return FALSE;
+	h264->decoderName = d3d11vaName;
+	WLog_Print(h264->log, WLOG_DEBUG, "HEVC decoder: %s, DXVA HEVC profiles: %s", d3d11vaName,
+	           profiles);
+	return TRUE;
+}
+#endif
+
+static BOOL libavcodec_init_ex(H264_CONTEXT* h264, BOOL d3d11va)
 {
 	WINPR_ASSERT(h264);
 
@@ -1391,8 +1450,18 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
 	if (!sys)
 		goto EXCEPTION;
 
-	if (!load_config(sys, h264->hwAccel > 0, h264->log))
+	if (!load_config(sys, d3d11va || (h264->hwAccel > 0), h264->log))
 		goto EXCEPTION;
+#if defined(H264_WITH_D3D11VA)
+	if (d3d11va)
+	{
+		sys->type = AV_HWDEVICE_TYPE_D3D11VA;
+		sys->useHwDecoder = TRUE;
+		sys->requireHw = TRUE;
+	}
+#else
+	WINPR_UNUSED(d3d11va);
+#endif
 
 	h264->pSystemData = (void*)sys;
 
@@ -1458,15 +1527,30 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
 
 				if (ret < 0)
 				{
+					sys->hwctx = nullptr;
+					if (sys->requireHw)
+					{
+#if defined(H264_WITH_D3D11VA)
+						char why[160] = WINPR_C_ARRAY_INIT;
+						(void)_snprintf(why, sizeof(why), "no D3D11 device (%s)", av_err2str(ret));
+						d3d11va_declined(h264->log, why);
+#endif
+						goto EXCEPTION;
+					}
 					WLog_Print(h264->log, WLOG_ERROR,
 					           "Could not initialize hardware decoder for %s, falling back to "
 					           "software: %s",
 					           get_hwctx_device(sys), av_err2str(ret));
-					sys->hwctx = nullptr;
 					goto fail_hwdevice_create;
 				}
 			}
-			WLog_Print(h264->log, WLOG_INFO, "Using %s [%s|%s] for accelerated %s decoding",
+#if defined(H264_WITH_D3D11VA)
+			if (sys->requireHw && !d3d11va_usable(h264, sys))
+				goto EXCEPTION;
+#endif
+			/* the D3D11VA subsystem names itself in the decoder line (h264.c) */
+			WLog_Print(h264->log, sys->requireHw ? WLOG_DEBUG : WLOG_INFO,
+			           "Using %s [%s|%s] for accelerated %s decoding",
 			           av_hwdevice_get_type_name(type), get_hwctx_device(sys), vaapi_vendor(sys),
 			           h264->hevc ? "HEVC" : "H264");
 
@@ -1587,6 +1671,29 @@ EXCEPTION:
 	libavcodec_uninit(h264);
 	return FALSE;
 }
+
+static BOOL libavcodec_init(H264_CONTEXT* h264)
+{
+	return libavcodec_init_ex(h264, FALSE);
+}
+
+#if defined(H264_WITH_D3D11VA)
+/* HEVC 4:2:0 decoded on the GPU through FFmpeg's D3D11VA, before Media Foundation (the RM,
+ * 2026-12-01: hardware first, no Store extension needed, and it says which GPU). Decoding only,
+ * HEVC 4:2:0 only: FFmpeg 8.1's DXVA HEVC has Main and Main 10, no 4:4:4 (RExt), which stays in
+ * software; H.264 keeps Media Foundation first. Anything else, or a GPU without the profile: the
+ * next subsystem. */
+static BOOL d3d11va_init(H264_CONTEXT* h264)
+{
+	WINPR_ASSERT(h264);
+	if (h264->Compressor || !h264->hevc || h264->hevc444)
+		return FALSE;
+	return libavcodec_init_ex(h264, TRUE);
+}
+
+const H264_CONTEXT_SUBSYSTEM g_Subsystem_D3D11VA = { "D3D11VA", d3d11va_init, libavcodec_uninit,
+	                                                 libavcodec_decompress, nullptr };
+#endif
 
 const H264_CONTEXT_SUBSYSTEM g_Subsystem_libavcodec = { "libavcodec", libavcodec_init,
 	                                                    libavcodec_uninit, libavcodec_decompress,

@@ -390,6 +390,11 @@ if(WITH_VIDEO_FFMPEG)
   endif()
 
   set(CODEC_SRCS ${CODEC_SRCS} h264_ffmpeg.c)
+  if(WIN32 AND WITH_FFMPEG_HWACCEL AND WITH_GFX_AZURE)
+    # HEVC 4:2:0 on the GPU through FFmpeg's D3D11VA: the probe of the GPU's DXVA profiles
+    list(APPEND CODEC_SRCS h264_d3d11va.c h264_d3d11va.h)
+    list(APPEND CODEC_LIBS dxguid)
+  endif()
   include_directories(SYSTEM ${FFMPEG_INCLUDE_DIRS})
   list(APPEND CODEC_LIBS ${FFMPEG_LIBRARIES})
   freerdp_pc_add_requires_private("libavfilter;libavformat;libavcodec;libavutil")
