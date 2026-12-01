@@ -1712,6 +1712,182 @@ fail:
 	return rc;
 }
 
+/* The integer conversion as release-20261201.3 computed it (prim_YUV.c then): every pixel through
+ * FreeRDPReadColor, each sample's total divided by its pixel count. Frozen here: the faster code
+ * must give the very same samples, every one (a shift for the division, the BGRX/BGRA bytes read
+ * straight, SIMD later). Same coefficients: the BT.709 full range weights of rgb16_coeffs_init. */
+#define REF16_SHIFT 24
+static BOOL ref16_coeffs(UINT32 bitDepth, INT64 k[9], INT64* half, INT64* max)
+{
+	if ((bitDepth < 8) || (bitDepth > 16))
+		return FALSE;
+	const double kr = 0.2126;
+	const double kb = 0.0722;
+	const double kg = 1.0 - kr - kb;
+	const double m = (double)((1u << bitDepth) - 1u);
+	const double s = m / 255.0 * (double)(1LL << REF16_SHIFT);
+	const double cb = 2.0 * (1.0 - kb);
+	const double cr = 2.0 * (1.0 - kr);
+	const double d[9] = { kr * s,  kg * s,  kb * s,       -kr / cb * s, -kg / cb * s,
+		                  0.5 * s, 0.5 * s, -kg / cr * s, -kb / cr * s };
+	for (size_t x = 0; x < 9; x++)
+		k[x] = (d[x] < 0.0) ? -(INT64)(-d[x] + 0.5) : (INT64)(d[x] + 0.5);
+	*half = 1LL << (bitDepth - 1u);
+	*max = (1LL << bitDepth) - 1;
+	return TRUE;
+}
+
+static UINT16 ref16_sample(INT64 weighted, INT64 n, INT64 offset, INT64 max)
+{
+	const INT64 one = n << REF16_SHIFT;
+	INT64 total = weighted + offset * one + one / 2;
+	if (total < 0)
+		total = 0;
+	const INT64 v = total / one;
+	return (UINT16)((v > max) ? max : v);
+}
+
+static void ref16_read(const BYTE* src, UINT32 format, size_t bpp, UINT32 step, size_t x, size_t y,
+                       INT64 p[3])
+{
+	BYTE r = 0;
+	BYTE g = 0;
+	BYTE b = 0;
+	FreeRDPSplitColor(FreeRDPReadColor(&src[y * step + x * bpp], format), format, &r, &g, &b,
+	                  nullptr, nullptr);
+	p[0] = r;
+	p[1] = g;
+	p[2] = b;
+}
+
+/* one sample of the frozen conversion: plane 0 luma at (x, y), planes 1 and 2 the chroma sample
+ * (x, y) of the chroma grid */
+static UINT16 ref16_at(const BYTE* src, UINT32 format, UINT32 step, UINT32 width, UINT32 height,
+                       UINT32 bitDepth, UINT32 shift, size_t plane, size_t x, size_t y)
+{
+	INT64 k[9] = WINPR_C_ARRAY_INIT;
+	INT64 half = 0;
+	INT64 max = 0;
+	(void)ref16_coeffs(bitDepth, k, &half, &max);
+	const size_t bpp = FreeRDPGetBytesPerPixel(format);
+	if (plane == 0)
+	{
+		INT64 p[3] = WINPR_C_ARRAY_INIT;
+		ref16_read(src, format, bpp, step, x, y, p);
+		return ref16_sample(k[0] * p[0] + k[1] * p[1] + k[2] * p[2], 1, 0, max);
+	}
+	INT64 sum[3] = WINPR_C_ARRAY_INIT;
+	INT64 n = 0;
+	for (size_t dy = 0; (dy < (1u << shift)) && ((y << shift) + dy < height); dy++)
+	{
+		for (size_t dx = 0; (dx < (1u << shift)) && ((x << shift) + dx < width); dx++)
+		{
+			INT64 p[3] = WINPR_C_ARRAY_INIT;
+			ref16_read(src, format, bpp, step, (x << shift) + dx, (y << shift) + dy, p);
+			sum[0] += p[0];
+			sum[1] += p[1];
+			sum[2] += p[2];
+			n++;
+		}
+	}
+	const INT64* c = (plane == 1) ? &k[3] : &k[6];
+	return ref16_sample(c[0] * sum[0] + c[1] * sum[1] + c[2] * sum[2], n, half, max);
+}
+
+/* Every sample equal to the frozen conversion's: sizes 1x1 to odd and wide ones (the SIMD's
+ * blocks and their remainders), 4:2:0 and 4:4:4, 8 to 16 bits, the server's BGRX32 and BGRA32
+ * (read straight) and RGBX32 (through FreeRDPReadColor), random colours and the extremes */
+static BOOL check_rgb16_exact(primitives_t* prims)
+{
+	const prim_size_t sizes[] = { { 1, 1 },  { 2, 1 },  { 1, 2 },  { 2, 2 },   { 3, 3 },
+		                          { 8, 2 },  { 9, 7 },  { 16, 4 }, { 17, 3 },  { 37, 21 },
+		                          { 64, 33 }, { 129, 5 } };
+	const UINT32 formats[] = { PIXEL_FORMAT_BGRX32, PIXEL_FORMAT_BGRA32, PIXEL_FORMAT_RGBX32 };
+	const UINT32 depths[] = { 8, 10, 12, 16 };
+	UINT32 seed = 0x13579bdfu;
+	for (size_t z = 0; z < ARRAYSIZE(sizes); z++)
+	{
+		const UINT32 width = sizes[z].width;
+		const UINT32 height = sizes[z].height;
+		for (size_t f = 0; f < ARRAYSIZE(formats); f++)
+		{
+			const UINT32 format = formats[f];
+			const size_t bpp = FreeRDPGetBytesPerPixel(format);
+			const UINT32 step = (UINT32)(width * bpp + 4);
+			BYTE* src = calloc(height, step);
+			if (!src)
+				return FALSE;
+			for (size_t y = 0; y < height; y++)
+			{
+				for (size_t x = 0; x < width; x++)
+				{
+					seed = seed * 1664525u + 1013904223u;
+					/* every eighth pixel an extreme: black, white or a pure primary */
+					const BYTE r = ((seed & 7) == 0) ? (BYTE)((seed >> 3) & 1 ? 255 : 0) : (BYTE)(seed >> 8);
+					const BYTE g = ((seed & 7) == 0) ? (BYTE)((seed >> 4) & 1 ? 255 : 0) : (BYTE)(seed >> 16);
+					const BYTE b = ((seed & 7) == 0) ? (BYTE)((seed >> 5) & 1 ? 255 : 0) : (BYTE)(seed >> 24);
+					if (!FreeRDPWriteColor(&src[y * step + x * bpp], format,
+					                       FreeRDPGetColor(format, r, g, b, (BYTE)seed)))
+					{
+						free(src);
+						return FALSE;
+					}
+				}
+			}
+			for (size_t d = 0; d < ARRAYSIZE(depths); d++)
+			{
+				for (UINT32 shift = 0; shift <= 1; shift++)
+				{
+					const UINT32 cw = (width + shift) >> shift;
+					const UINT32 ch = (height + shift) >> shift;
+					const UINT32 dstStep[3] = { width * 2 + 6, cw * 2 + 2, cw * 2 + 4 };
+					BYTE* planes[3] = { calloc(height, dstStep[0]), calloc(ch, dstStep[1]),
+						                calloc(ch, dstStep[2]) };
+					fn_RGBToYUV16_8u_t fn = shift ? prims->RGBToI420P16_8u : prims->RGBToI444P16_8u;
+					const prim_size_t roi = { width, height };
+					BOOL ok = planes[0] && planes[1] && planes[2] &&
+					          (fn(src, format, step, planes, dstStep, depths[d], &roi) ==
+					           PRIMITIVES_SUCCESS);
+					for (size_t p = 0; ok && (p < 3); p++)
+					{
+						const UINT32 pw = (p == 0) ? width : cw;
+						const UINT32 ph = (p == 0) ? height : ch;
+						for (size_t y = 0; ok && (y < ph); y++)
+						{
+							const UINT16* row = (const UINT16*)&planes[p][y * dstStep[p]];
+							for (size_t x = 0; ok && (x < pw); x++)
+							{
+								const UINT16 want = ref16_at(src, format, step, width, height,
+								                             depths[d], (p == 0) ? 0 : shift, p, x, y);
+								if (row[x] != want)
+								{
+									(void)fprintf(stderr,
+									              "[%s] %" PRIu32 "x%" PRIu32 " %s %" PRIu32
+									              "-bit %s plane %" PRIuz " (%" PRIuz ",%" PRIuz
+									              "): %" PRIu16 ", the frozen conversion %" PRIu16 "\n",
+									              __func__, width, height, FreeRDPGetColorFormatName(format),
+									              depths[d], shift ? "4:2:0" : "4:4:4", p, x, y, row[x],
+									              want);
+									ok = FALSE;
+								}
+							}
+						}
+					}
+					for (size_t p = 0; p < 3; p++)
+						free(planes[p]);
+					if (!ok)
+					{
+						free(src);
+						return FALSE;
+					}
+				}
+			}
+			free(src);
+		}
+	}
+	return TRUE;
+}
+
 /* RGBToI420P16_8u and RGBToI444P16_8u */
 static BOOL compare_rgb_to_yuv16(DWORD type)
 {
@@ -1748,7 +1924,7 @@ static BOOL compare_rgb_to_yuv16(DWORD type)
 				return FALSE;
 		}
 	}
-	return check_rgb16_all_colours(prims);
+	return check_rgb16_exact(prims) && check_rgb16_all_colours(prims);
 }
 
 /* A flat picture has one chroma everywhere: also in the chroma samples of an odd right column
