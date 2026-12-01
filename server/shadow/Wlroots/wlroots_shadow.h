@@ -53,6 +53,7 @@ typedef struct
 	struct wl_output* output;
 	uint32_t global;
 	wlrootsOutputInfo info;
+	BOOL left; /* MIRROR: its capture stopped while it stayed: not shared again */
 } wlrootsWlOutput;
 
 /* a head of wlr-output-management: what configures the output of the same name */
@@ -61,7 +62,23 @@ typedef struct
 	struct zwlr_output_head_v1* head;
 	char name[64];
 	BOOL enabled;
+	INT32 x; /* its place in the compositor's (logical) layout */
+	INT32 y;
+	double scale; /* 0: not known */
 } wlrootsHead;
+
+/* MIRROR: a monitor of the desktop in the compositor's layout, for the pointer: its pixels in the
+ * desktop and where they are in the logical layout */
+typedef struct
+{
+	INT32 x;
+	INT32 y;
+	UINT32 width;
+	UINT32 height;
+	double logicalX;
+	double logicalY;
+	double scale;
+} wlrootsPlace;
 
 /* An output shared: the compositor's first (outputs[0], the client's primary monitor), or one
  * the server made through sway's IPC for another monitor of the client; each captured in a
@@ -159,6 +176,18 @@ struct wlroots_shadow_subsystem
 	UINT32 primaryWidth; /* outputs[0]'s buffer */
 	UINT32 primaryHeight;
 	UINT32 liveOutputs; /* the outputs with a picture */
+
+	/* FREERDP_SHADOW_HEADLESS=1: a headless session of the session manager, whose outputs follow
+	 * the clients; else the user's own session, every output shared as it is (MIRROR) */
+	BOOL headless;
+	BOOL mirrorLogged; /* a client's size or layout was left alone, once said */
+	/* MIRROR: the monitors' places, the compositor's layout box (logical), under inputLock */
+	wlrootsPlace places[WLROOTS_SHADOW_MAX_OUTPUTS];
+	UINT32 placeCount;
+	INT32 boxX;
+	INT32 boxY;
+	UINT32 boxWidth;
+	UINT32 boxHeight;
 
 	/* the newest client decides the size, the monitors and the keymap; only ever compared */
 	void* volatile sizeClient;

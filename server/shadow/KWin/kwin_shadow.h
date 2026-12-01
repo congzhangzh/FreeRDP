@@ -35,7 +35,8 @@ typedef struct kwin_shadow_subsystem kwinShadowSubsystem;
 
 /* An output shared: KWin's own (outputs[0], the client's primary monitor), or one KWin made for
  * another monitor of the client (zkde_screencast_unstable_v1.stream_virtual_output); each cast to
- * a PipeWire stream of its own, copied to its place in the desktop */
+ * a PipeWire stream of its own, copied to its place in the desktop. In a session of the user's own
+ * (MIRROR) every output KWin has, the primary first, each at its place in KWin's layout. */
 typedef struct
 {
 	kwinShadowSubsystem* kwin;
@@ -58,7 +59,37 @@ typedef struct
 	UINT32 format;
 	BOOL haveFormat;
 	BOOL fullPaint;
+	UINT32 wlIndex; /* MIRROR: its wl_output, kwin->wlOutputs[wlIndex]; UINT32_MAX: gone */
 } kwinOutput;
+
+/* MIRROR: a wl_output KWin announced; a free entry has no output, entries stay where they are
+ * (the listener's data points into them) */
+typedef struct
+{
+	kwinShadowSubsystem* kwin;
+	struct wl_output* output;
+	uint32_t global;
+	char name[64];
+	INT32 x; /* its place in KWin's layout (wl_output.geometry) */
+	INT32 y;
+	INT32 modeWidth; /* its current mode, pixels before the transform; 0: not known */
+	INT32 modeHeight;
+	INT32 transform;
+	INT32 scale; /* wl_output's, a whole number */
+} kwinWlOutput;
+
+/* MIRROR: a monitor of the desktop in KWin's layout, for the pointer: its pixels in the desktop
+ * and where they are in KWin's logical space */
+typedef struct
+{
+	INT32 x;
+	INT32 y;
+	UINT32 width;
+	UINT32 height;
+	double logicalX;
+	double logicalY;
+	double scale;
+} kwinPlace;
 
 #define KWIN_SHADOW_MAX_MODES 64
 #define KWIN_SHADOW_MAX_DEVICES 16
@@ -107,6 +138,16 @@ struct kwin_shadow_subsystem
 	UINT32 wantHeight;
 	UINT32 deviceRegistryOffered;
 	UINT32 managementOffered;
+	/* FREERDP_SHADOW_HEADLESS=1: a headless session of the session manager, whose outputs follow
+	 * the clients; else the user's own session, shared as it is (MIRROR) */
+	BOOL headless;
+	BOOL mirrorStarted; /* MIRROR: the outputs are streamed: changes of the user's follow */
+	BOOL mirrorLogged;  /* a client's size or layout was left alone, once said */
+	kwinWlOutput wlOutputs[KWIN_SHADOW_MAX_OUTPUTS];
+	UINT32 devicePriorities[KWIN_SHADOW_MAX_DEVICES]; /* of devices[]: 1 the primary, 0 not known */
+	double deviceScales[KWIN_SHADOW_MAX_DEVICES];     /* of devices[]: 0 not known */
+	kwinPlace places[KWIN_SHADOW_MAX_OUTPUTS];        /* MIRROR, under inputLock */
+	UINT32 placeCount;
 	/* the newest client decides the size (as Mutter's), only ever compared */
 	void* volatile sizeClient;
 	kwinOutput outputs[KWIN_SHADOW_MAX_OUTPUTS];

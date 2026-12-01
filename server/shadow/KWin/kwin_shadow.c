@@ -131,6 +131,12 @@
 #define KWIN_WHEEL_DEGREES 15
 #define KWIN_WHEEL_NOTCH 120
 
+/* "1": a headless session of the session manager, whose outputs follow the clients; else MIRROR */
+#define KWIN_HEADLESS_ENV "FREERDP_SHADOW_HEADLESS"
+
+/* MIRROR: wl_output has its name from version 4 */
+#define KWIN_OUTPUT_VERSION 4u
+
 /* ------------------------------------------------------------------------ */
 /* the cursor                                                                */
 /* ------------------------------------------------------------------------ */
@@ -419,6 +425,13 @@ static void kwin_set_monitor_size(kwinShadowSubsystem* kwin)
 	virtualScreen->flags = 1;
 }
 
+/* MIRROR: an output's wl_output and scale (below) */
+WINPR_ATTR_NODISCARD
+static const kwinWlOutput* kwin_output_entry(const kwinShadowSubsystem* kwin,
+                                             const kwinOutput* output);
+WINPR_ATTR_NODISCARD
+static double kwin_wl_output_scale(const kwinShadowSubsystem* kwin, const kwinWlOutput* entry);
+
 /* the desktop is the box around the outputs with a picture; TRUE when its size changed */
 static BOOL kwin_update_desktop(kwinShadowSubsystem* kwin)
 {
@@ -435,10 +448,29 @@ static BOOL kwin_update_desktop(kwinShadowSubsystem* kwin)
 		height = MAX(height, (UINT32)output->y + output->height);
 	}
 	const BOOL changed = (width != kwin->width) || (height != kwin->height);
+	/* MIRROR: each monitor's pixels and its place in KWin's logical space */
+	kwinPlace places[KWIN_SHADOW_MAX_OUTPUTS] = WINPR_C_ARRAY_INIT;
+	UINT32 placeCount = 0;
+	for (UINT32 i = 0; !kwin->headless && (i < kwin->outputCount); i++)
+	{
+		const kwinOutput* output = &kwin->outputs[i];
+		const kwinWlOutput* entry = kwin_output_entry(kwin, output);
+		if (!entry || !output->haveFormat)
+			continue;
+		places[placeCount++] = (kwinPlace){ .x = output->x,
+			                                .y = output->y,
+			                                .width = output->width,
+			                                .height = output->height,
+			                                .logicalX = entry->x,
+			                                .logicalY = entry->y,
+			                                .scale = kwin_wl_output_scale(kwin, entry) };
+	}
 	/* the client threads map the pointer with it */
 	EnterCriticalSection(&kwin->inputLock);
 	kwin->width = width;
 	kwin->height = height;
+	memcpy(kwin->places, places, sizeof(places));
+	kwin->placeCount = placeCount;
 	LeaveCriticalSection(&kwin->inputLock);
 	return changed;
 }
@@ -1104,10 +1136,17 @@ kwin_device_geometry(WINPR_ATTR_UNUSED void* data,
 {
 }
 
-static void kwin_device_scale(WINPR_ATTR_UNUSED void* data,
-                              WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
-                              WINPR_ATTR_UNUSED wl_fixed_t factor)
+/* MIRROR: a device's scale (fractional), for the pointer over its output */
+static void kwin_device_scale(void* data, struct kde_output_device_v2* kde_output_device_v2,
+                              wl_fixed_t factor)
 {
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	for (UINT32 i = 0; i < kwin->deviceCount; i++)
+	{
+		if (kwin->devices[i] == kde_output_device_v2)
+			kwin->deviceScales[i] = wl_fixed_to_double(factor);
+	}
 }
 
 static void kwin_device_edid(WINPR_ATTR_UNUSED void* data,
@@ -1298,11 +1337,17 @@ kwin_device_sharpness(WINPR_ATTR_UNUSED void* data,
 {
 }
 
-static void
-kwin_device_priority(WINPR_ATTR_UNUSED void* data,
-                     WINPR_ATTR_UNUSED struct kde_output_device_v2* kde_output_device_v2,
-                     WINPR_ATTR_UNUSED uint32_t priority)
+static void kwin_device_priority(void* data, struct kde_output_device_v2* kde_output_device_v2,
+                                 uint32_t priority)
 {
+	/* MIRROR: the primary (1) is the first monitor */
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	for (UINT32 i = 0; i < kwin->deviceCount; i++)
+	{
+		if (kwin->devices[i] == kde_output_device_v2)
+			kwin->devicePriorities[i] = priority;
+	}
 }
 
 static void
@@ -1402,7 +1447,9 @@ static void kwin_device_done(void* data, struct kde_output_device_v2* device)
 		          height, kwin->modeCount);
 		kwin->outputWidth = width;
 		kwin->outputHeight = height;
-		kwin_stream_size(&kwin->outputs[0], width, height);
+		/* MIRROR: each stream follows its wl_output (kwin_mirror_follow) */
+		if (kwin->headless)
+			kwin_stream_size(&kwin->outputs[0], width, height);
 	}
 
 	if (kwin->wantWidth == 0)
@@ -1437,6 +1484,8 @@ static void kwin_device_removed(void* data, struct kde_output_device_v2* device)
 		{
 			kwin->deviceCount--;
 			kwin->devices[i] = kwin->devices[kwin->deviceCount];
+			kwin->devicePriorities[i] = kwin->devicePriorities[kwin->deviceCount];
+			kwin->deviceScales[i] = kwin->deviceScales[kwin->deviceCount];
 			(void)_snprintf(kwin->deviceNames[i], sizeof(kwin->deviceNames[i]), "%s",
 			                kwin->deviceNames[kwin->deviceCount]);
 			break;
@@ -1505,6 +1554,8 @@ static void kwin_registry_device(void* data,
 	if (kwin->deviceCount < ARRAYSIZE(kwin->devices))
 	{
 		kwin->deviceNames[kwin->deviceCount][0] = '\0';
+		kwin->devicePriorities[kwin->deviceCount] = 0;
+		kwin->deviceScales[kwin->deviceCount] = 0.0;
 		kwin->devices[kwin->deviceCount++] = device;
 	}
 	(void)kde_output_device_v2_add_listener(device, &kwin_device_listener, kwin);
@@ -1583,6 +1634,228 @@ static const struct zkde_screencast_stream_unstable_v1_listener kwin_stream_list
 	.serial = kwin_stream_serial,
 };
 
+/* ------------------------------------------------------------------------ */
+/* MIRROR: the user's own outputs, shared as they are                        */
+/* ------------------------------------------------------------------------ */
+
+/* FREERDP_SHADOW_HEADLESS=1: a headless session the session manager made, whose outputs are the
+ * server's to size and to add (as FREERDP_SHADOW_MUTTER_VIRTUAL for Mutter); else a session the
+ * user started (a local login): its outputs are shared as they are */
+WINPR_ATTR_NODISCARD
+static BOOL kwin_headless_session(void)
+{
+	const char* env = getenv(KWIN_HEADLESS_ENV);
+	return env && (strcmp(env, "1") == 0);
+}
+
+/* the device of the same name as a wl_output (both are the connector's: DP-1, Virtual-1) */
+WINPR_ATTR_NODISCARD
+static INT64 kwin_wl_output_device(const kwinShadowSubsystem* kwin, const kwinWlOutput* entry)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(entry);
+	if (entry->name[0] == '\0')
+		return -1;
+	for (UINT32 i = 0; i < kwin->deviceCount; i++)
+	{
+		if (strcmp(kwin->deviceNames[i], entry->name) == 0)
+			return i;
+	}
+	return -1;
+}
+
+/* an output's scale: its device's (fractional) when KWin named it, else wl_output's */
+WINPR_ATTR_NODISCARD
+static double kwin_wl_output_scale(const kwinShadowSubsystem* kwin, const kwinWlOutput* entry)
+{
+	const INT64 device = kwin_wl_output_device(kwin, entry);
+	if ((device >= 0) && (kwin->deviceScales[device] > 0.0))
+		return kwin->deviceScales[device];
+	return (entry->scale > 1) ? (double)entry->scale : 1.0;
+}
+
+/* an output's priority: 1 the primary, then the others; UINT32_MAX: not known */
+WINPR_ATTR_NODISCARD
+static UINT32 kwin_wl_output_priority(const kwinShadowSubsystem* kwin, const kwinWlOutput* entry)
+{
+	const INT64 device = kwin_wl_output_device(kwin, entry);
+	if ((device >= 0) && (kwin->devicePriorities[device] > 0))
+		return kwin->devicePriorities[device];
+	return UINT32_MAX;
+}
+
+/* an output's size in pixels as its stream has it: its mode, turned (a quarter turn swaps the
+ * sides: the odd transforms) */
+static void kwin_wl_output_size(const kwinWlOutput* entry, UINT32* width, UINT32* height)
+{
+	WINPR_ASSERT(entry);
+	WINPR_ASSERT(width);
+	WINPR_ASSERT(height);
+	const UINT32 w = (UINT32)MAX(entry->modeWidth, 0);
+	const UINT32 h = (UINT32)MAX(entry->modeHeight, 0);
+	const BOOL turned = (entry->transform & 1) != 0;
+	*width = turned ? h : w;
+	*height = turned ? w : h;
+}
+
+/* the wl_output of an output shared, nullptr: gone */
+WINPR_ATTR_NODISCARD
+static const kwinWlOutput* kwin_output_entry(const kwinShadowSubsystem* kwin,
+                                             const kwinOutput* output)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(output);
+	if (!output->used || (output->wlIndex >= ARRAYSIZE(kwin->wlOutputs)) ||
+	    !kwin->wlOutputs[output->wlIndex].output)
+		return nullptr;
+	return &kwin->wlOutputs[output->wlIndex];
+}
+
+/* subsystem thread: each output's place in the desktop: KWin's layout times the largest scale
+ * (no two overlap; an output of a smaller scale leaves a gap), moved to 0,0. TRUE when one moved */
+static BOOL kwin_mirror_place(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+
+	double factor = 1.0;
+	INT32 minX = INT32_MAX;
+	INT32 minY = INT32_MAX;
+	for (UINT32 i = 0; i < kwin->outputCount; i++)
+	{
+		const kwinWlOutput* entry = kwin_output_entry(kwin, &kwin->outputs[i]);
+		if (!entry)
+			continue;
+		factor = MAX(factor, kwin_wl_output_scale(kwin, entry));
+		minX = MIN(minX, entry->x);
+		minY = MIN(minY, entry->y);
+	}
+	BOOL moved = FALSE;
+	for (UINT32 i = 0; i < kwin->outputCount; i++)
+	{
+		kwinOutput* output = &kwin->outputs[i];
+		const kwinWlOutput* entry = kwin_output_entry(kwin, output);
+		if (!entry)
+			continue;
+		const INT32 x = (INT32)(((double)entry->x - minX) * factor + 0.5);
+		const INT32 y = (INT32)(((double)entry->y - minY) * factor + 0.5);
+		moved |= (x != output->x) || (y != output->y);
+		output->x = x;
+		output->y = y;
+	}
+	return moved;
+}
+
+/* subsystem thread, MIRROR: the user changed an output (its mode, its place, its scale): each
+ * stream at its output's size, the desktop at the outputs' places */
+static void kwin_mirror_follow(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+	if (!kwin->mirrorStarted)
+		return;
+	for (UINT32 i = 0; i < kwin->outputCount; i++)
+	{
+		kwinOutput* output = &kwin->outputs[i];
+		const kwinWlOutput* entry = kwin_output_entry(kwin, output);
+		if (!entry)
+			continue;
+		UINT32 width = 0;
+		UINT32 height = 0;
+		kwin_wl_output_size(entry, &width, &height);
+		/* a new size comes as the stream's new format: kwin_on_param_changed */
+		if ((width > 0) && (height > 0))
+			kwin_stream_size(output, width, height);
+	}
+	if (kwin_mirror_place(kwin))
+		kwin_desktop_changed(kwin);
+}
+
+static void kwin_wl_output_geometry(void* data, WINPR_ATTR_UNUSED struct wl_output* output,
+                                    int32_t x, int32_t y, WINPR_ATTR_UNUSED int32_t physicalWidth,
+                                    WINPR_ATTR_UNUSED int32_t physicalHeight,
+                                    WINPR_ATTR_UNUSED int32_t subpixel,
+                                    WINPR_ATTR_UNUSED const char* make,
+                                    WINPR_ATTR_UNUSED const char* model, int32_t transform)
+{
+	kwinWlOutput* entry = (kwinWlOutput*)data;
+	WINPR_ASSERT(entry);
+	entry->x = x;
+	entry->y = y;
+	entry->transform = transform;
+}
+
+static void kwin_wl_output_mode(void* data, WINPR_ATTR_UNUSED struct wl_output* output,
+                                uint32_t flags, int32_t width, int32_t height,
+                                WINPR_ATTR_UNUSED int32_t refresh)
+{
+	kwinWlOutput* entry = (kwinWlOutput*)data;
+	WINPR_ASSERT(entry);
+	if ((flags & WL_OUTPUT_MODE_CURRENT) == 0)
+		return;
+	entry->modeWidth = width;
+	entry->modeHeight = height;
+}
+
+static void kwin_wl_output_done(void* data, WINPR_ATTR_UNUSED struct wl_output* output)
+{
+	kwinWlOutput* entry = (kwinWlOutput*)data;
+	WINPR_ASSERT(entry);
+	kwin_mirror_follow(entry->kwin);
+}
+
+static void kwin_wl_output_scale_event(void* data, WINPR_ATTR_UNUSED struct wl_output* output,
+                                       int32_t factor)
+{
+	kwinWlOutput* entry = (kwinWlOutput*)data;
+	WINPR_ASSERT(entry);
+	entry->scale = factor;
+}
+
+static void kwin_wl_output_name(void* data, WINPR_ATTR_UNUSED struct wl_output* output,
+                                const char* name)
+{
+	kwinWlOutput* entry = (kwinWlOutput*)data;
+	WINPR_ASSERT(entry);
+	(void)_snprintf(entry->name, sizeof(entry->name), "%s", name ? name : "");
+}
+
+static void kwin_wl_output_description(WINPR_ATTR_UNUSED void* data,
+                                       WINPR_ATTR_UNUSED struct wl_output* output,
+                                       WINPR_ATTR_UNUSED const char* description)
+{
+}
+
+static const struct wl_output_listener kwin_wl_output_listener = {
+	.geometry = kwin_wl_output_geometry,
+	.mode = kwin_wl_output_mode,
+	.done = kwin_wl_output_done,
+	.scale = kwin_wl_output_scale_event,
+	.name = kwin_wl_output_name,
+	.description = kwin_wl_output_description,
+};
+
+/* MIRROR: every wl_output, version 4 for its name (its device's) */
+static void kwin_mirror_bind_output(kwinShadowSubsystem* kwin, struct wl_registry* registry,
+                                    uint32_t name, uint32_t version)
+{
+	WINPR_ASSERT(kwin);
+	for (size_t i = 0; i < ARRAYSIZE(kwin->wlOutputs); i++)
+	{
+		kwinWlOutput* entry = &kwin->wlOutputs[i];
+		if (entry->output)
+			continue;
+		*entry = (kwinWlOutput){ .kwin = kwin, .global = name, .scale = 1 };
+		entry->output = wl_registry_bind(registry, name, &wl_output_interface,
+		                                 MIN(version, KWIN_OUTPUT_VERSION));
+		if (!entry->output)
+			return;
+		(void)wl_output_add_listener(entry->output, &kwin_wl_output_listener, entry);
+		/* the first one stands for KWin's output in the checks of the init */
+		if (!kwin->output)
+			kwin->output = entry->output;
+		return;
+	}
+}
+
 static void kwin_registry_global(void* data, struct wl_registry* registry, uint32_t name,
                                  const char* interface, uint32_t version)
 {
@@ -1597,7 +1870,10 @@ static void kwin_registry_global(void* data, struct wl_registry* registry, uint3
 	/* KWin's protocols change between releases: what is bound depends on what is offered */
 	if (strcmp(interface, wl_output_interface.name) == 0)
 	{
-		if (!kwin->output)
+		/* MIRROR: every output is shared */
+		if (!kwin->headless)
+			kwin_mirror_bind_output(kwin, registry, name, version);
+		else if (!kwin->output)
 			kwin->output = wl_registry_bind(registry, name, &wl_output_interface, 1);
 	}
 	else if (strcmp(interface, zkde_screencast_unstable_v1_interface.name) == 0)
@@ -1638,10 +1914,28 @@ static void kwin_registry_global(void* data, struct wl_registry* registry, uint3
 	}
 }
 
-static void kwin_registry_global_remove(WINPR_ATTR_UNUSED void* data,
-                                        WINPR_ATTR_UNUSED struct wl_registry* registry,
-                                        WINPR_ATTR_UNUSED uint32_t name)
+/* MIRROR: an output the user took away; its stream closes (kwin_stream_closed) */
+static void kwin_registry_global_remove(void* data, WINPR_ATTR_UNUSED struct wl_registry* registry,
+                                        uint32_t name)
 {
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)data;
+	WINPR_ASSERT(kwin);
+	for (UINT32 i = 0; i < ARRAYSIZE(kwin->wlOutputs); i++)
+	{
+		kwinWlOutput* entry = &kwin->wlOutputs[i];
+		if (!entry->output || (entry->global != name))
+			continue;
+		for (UINT32 k = 0; k < kwin->outputCount; k++)
+		{
+			if (kwin->outputs[k].used && (kwin->outputs[k].wlIndex == i))
+				kwin->outputs[k].wlIndex = UINT32_MAX;
+		}
+		WLog_INFO(TAG, "the user's output %s went away", entry->name[0] ? entry->name : "?");
+		/* the first stands for KWin's output until the subsystem goes (uninit) */
+		if (entry->output != kwin->output)
+			wl_output_destroy(entry->output);
+		*entry = (kwinWlOutput){ .kwin = kwin };
+	}
 }
 
 static const struct wl_registry_listener kwin_registry_listener = {
@@ -1695,6 +1989,98 @@ static BOOL kwin_wait_for_node(kwinShadowSubsystem* kwin, const kwinOutput* outp
 			return FALSE;
 	}
 	return output->haveNode && !output->streamFailed && !kwin->closed;
+}
+
+/* Init: a stream of every output KWin has, the primary first (its devices' priority), then left
+ * to right; each at its own size, in its place in KWin's layout. No output is sized or made. */
+WINPR_ATTR_NODISCARD
+static BOOL kwin_mirror_start(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+
+	UINT32 order[KWIN_SHADOW_MAX_OUTPUTS] = WINPR_C_ARRAY_INIT;
+	UINT32 count = 0;
+	for (UINT32 i = 0; i < ARRAYSIZE(kwin->wlOutputs); i++)
+	{
+		const kwinWlOutput* entry = &kwin->wlOutputs[i];
+		if (!entry->output || (count >= ARRAYSIZE(order)))
+			continue;
+		const UINT32 priority = kwin_wl_output_priority(kwin, entry);
+		UINT32 j = count++;
+		for (; j > 0; j--)
+		{
+			const kwinWlOutput* before = &kwin->wlOutputs[order[j - 1]];
+			const UINT32 p = kwin_wl_output_priority(kwin, before);
+			const BOOL after =
+			    (p < priority) ||
+			    ((p == priority) &&
+			     ((before->x < entry->x) || ((before->x == entry->x) && (before->y <= entry->y))));
+			if (after)
+				break;
+			order[j] = order[j - 1];
+		}
+		order[j] = i;
+	}
+	if (count == 0)
+		return FALSE;
+
+	for (UINT32 i = 0; i < count; i++)
+	{
+		kwinOutput* output = &kwin->outputs[i];
+		const kwinWlOutput* entry = &kwin->wlOutputs[order[i]];
+		output->used = TRUE;
+		output->primary = (i == 0);
+		output->wlIndex = order[i];
+		(void)_snprintf(output->name, sizeof(output->name), "%.31s", entry->name);
+		output->stream = zkde_screencast_unstable_v1_stream_output(kwin->screencast, entry->output,
+		                                                           KWIN_POINTER_METADATA);
+		if (!output->stream || (zkde_screencast_stream_unstable_v1_add_listener(
+		                            output->stream, &kwin_stream_listener, output) != 0))
+		{
+			WLog_ERR(TAG, "cannot ask KWin to cast its output %s", entry->name);
+			return FALSE;
+		}
+	}
+	kwin->outputCount = count;
+	kwin_mirror_place(kwin);
+
+	for (UINT32 i = 0; i < count; i++)
+	{
+		kwinOutput* output = &kwin->outputs[i];
+		if (kwin_wait_for_node(kwin, output))
+			continue;
+		if (i == 0)
+			return FALSE;
+		/* another output: the desktop goes on without it */
+		WLog_WARN(TAG, "KWin does not cast its output %s: left out", output->name);
+		kwin_output_close(output);
+	}
+	if (!kwin_pipewire_connect(kwin))
+		return FALSE;
+	for (UINT32 i = 0; i < count; i++)
+	{
+		kwinOutput* output = &kwin->outputs[i];
+		const kwinWlOutput* entry = kwin_output_entry(kwin, output);
+		if (!entry)
+			continue;
+		UINT32 width = 0;
+		UINT32 height = 0;
+		kwin_wl_output_size(entry, &width, &height);
+		output->wantWidth =
+		    (width > 0) ? width : ((kwin->outputWidth > 0) ? kwin->outputWidth : 1920);
+		output->wantHeight =
+		    (height > 0) ? height : ((kwin->outputHeight > 0) ? kwin->outputHeight : 1080);
+		WLog_INFO(TAG, "the user's output %s: %" PRIu32 "x%" PRIu32 " at %" PRId32 ",%" PRId32 "%s",
+		          entry->name[0] ? entry->name : "?", output->wantWidth, output->wantHeight,
+		          output->x, output->y, output->primary ? ", the primary" : "");
+		if (!kwin_output_connect(kwin, output, output->wantWidth, output->wantHeight))
+		{
+			if (i == 0)
+				return FALSE;
+			kwin_output_close(output);
+		}
+	}
+	return TRUE;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1779,6 +2165,37 @@ static BOOL kwin_shadow_input_unicode_keyboard_event(rdpShadowSubsystem* subsyst
 static void kwin_pointer_move(kwinShadowSubsystem* kwin, UINT16 x, UINT16 y)
 {
 	WINPR_ASSERT(kwin);
+
+	/* MIRROR: the monitor under the pointer, its pixels to its place in KWin's logical space */
+	if (!kwin->headless && (kwin->placeCount > 0))
+	{
+		const kwinPlace* place = &kwin->places[0];
+		INT64 best = INT64_MAX;
+		for (UINT32 i = 0; i < kwin->placeCount; i++)
+		{
+			const kwinPlace* p = &kwin->places[i];
+			const INT64 dx =
+			    (x < p->x)
+			        ? (INT64)p->x - x
+			        : (((INT64)x >= (INT64)p->x + p->width) ? (INT64)x - p->x - p->width + 1 : 0);
+			const INT64 dy =
+			    (y < p->y)
+			        ? (INT64)p->y - y
+			        : (((INT64)y >= (INT64)p->y + p->height) ? (INT64)y - p->y - p->height + 1 : 0);
+			if (dx + dy < best)
+			{
+				best = dx + dy;
+				place = p;
+			}
+		}
+		const INT64 lx = MIN(MAX((INT64)x - place->x, 0), (INT64)place->width - 1);
+		const INT64 ly = MIN(MAX((INT64)y - place->y, 0), (INT64)place->height - 1);
+		kwin->pointerInput = GetTickCount64();
+		org_kde_kwin_fake_input_pointer_motion_absolute(
+		    kwin->fakeInput, wl_fixed_from_double(place->logicalX + (double)lx / place->scale),
+		    wl_fixed_from_double(place->logicalY + (double)ly / place->scale));
+		return;
+	}
 
 	const UINT32 px = MIN((UINT32)x, (kwin->width > 0) ? kwin->width - 1 : 0);
 	const UINT32 py = MIN((UINT32)y, (kwin->height > 0) ? kwin->height - 1 : 0);
@@ -2105,6 +2522,9 @@ static const struct kde_output_configuration_v2_listener kwin_layout_listener = 
 static void kwin_send_layout(kwinShadowSubsystem* kwin)
 {
 	WINPR_ASSERT(kwin);
+	/* MIRROR: the user's outputs stay where they are */
+	if (!kwin->headless)
+		return;
 	if ((kwin->layoutState != 0) || !kwin->management || (kwin->outputCount < 2))
 		return;
 	for (UINT32 i = 0; i < kwin->outputCount; i++)
@@ -2388,6 +2808,8 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		WLog_INFO(TAG, "no Wayland display to connect to: not a KDE Plasma session");
 		return -1;
 	}
+	/* a headless session of the session manager, or the user's own (MIRROR) */
+	kwin->headless = kwin_headless_session();
 	/* the clipboard's globals come with the registry's (wayland_clipboard_global) */
 	kwin->clipboard = wayland_clipboard_new(subsystem, kwin->display, "KWin");
 	kwin->registry = wl_display_get_registry(kwin->display);
@@ -2430,28 +2852,37 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		WLog_WARN(TAG, "no org_kde_kwin_fake_input v%" PRIu32 ": no input",
 		          KWIN_FAKE_INPUT_VERSION);
 
-	/* the shared output: KWin's own, the client's primary monitor */
 	kwinOutput* output = &kwin->outputs[0];
-	output->used = TRUE;
-	output->primary = TRUE;
-	kwin->outputCount = 1;
-	output->stream = zkde_screencast_unstable_v1_stream_output(kwin->screencast, kwin->output,
-	                                                           KWIN_POINTER_METADATA);
-	if (!output->stream || (zkde_screencast_stream_unstable_v1_add_listener(
-	                            output->stream, &kwin_stream_listener, output) != 0))
+	if (!kwin->headless)
 	{
-		WLog_ERR(TAG, "cannot ask KWin to cast its output");
-		return -1;
+		/* the user's own session: every output as it is */
+		if (!kwin_mirror_start(kwin))
+			return -1;
 	}
-	if (!kwin_wait_for_node(kwin, output))
-		return -1;
-	if (!kwin_pipewire_connect(kwin))
-		return -1;
-	/* the output's own size when KWin named it (kde_output_device_v2), else a usual one */
-	output->wantWidth = (kwin->outputWidth > 0) ? kwin->outputWidth : 1920;
-	output->wantHeight = (kwin->outputHeight > 0) ? kwin->outputHeight : 1080;
-	if (!kwin_output_connect(kwin, output, output->wantWidth, output->wantHeight))
-		return -1;
+	else
+	{
+		/* the shared output: KWin's own, the client's primary monitor */
+		output->used = TRUE;
+		output->primary = TRUE;
+		kwin->outputCount = 1;
+		output->stream = zkde_screencast_unstable_v1_stream_output(kwin->screencast, kwin->output,
+		                                                           KWIN_POINTER_METADATA);
+		if (!output->stream || (zkde_screencast_stream_unstable_v1_add_listener(
+		                            output->stream, &kwin_stream_listener, output) != 0))
+		{
+			WLog_ERR(TAG, "cannot ask KWin to cast its output");
+			return -1;
+		}
+		if (!kwin_wait_for_node(kwin, output))
+			return -1;
+		if (!kwin_pipewire_connect(kwin))
+			return -1;
+		/* the output's own size when KWin named it (kde_output_device_v2), else a usual one */
+		output->wantWidth = (kwin->outputWidth > 0) ? kwin->outputWidth : 1920;
+		output->wantHeight = (kwin->outputHeight > 0) ? kwin->outputHeight : 1080;
+		if (!kwin_output_connect(kwin, output, output->wantWidth, output->wantHeight))
+			return -1;
+	}
 	/* the surface needs the stream's size before the server starts */
 	const UINT64 start = GetTickCount64();
 	while (!output->haveFormat)
@@ -2465,6 +2896,9 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		(void)pw_loop_iterate(kwin->loop, 100);
 		pw_loop_leave(kwin->loop);
 	}
+
+	/* MIRROR: the user's changes of the outputs follow from now on (kwin_mirror_follow) */
+	kwin->mirrorStarted = !kwin->headless;
 
 	const BOOL clipboard = wayland_clipboard_start(kwin->clipboard);
 	if (clipboard)
@@ -2486,10 +2920,12 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 
 	WLog_INFO(TAG,
 	          "sharing KWin's output: %" PRIu32 "x%" PRIu32 ", PipeWire node %" PRIu32
-	          ", input %s, its size %s, clipboard %s",
+	          ", input %s, %s, clipboard %s",
 	          kwin->width, kwin->height, output->nodeId,
 	          kwin->fakeInput ? "through fake_input" : "off",
-	          (kwin->device && kwin->management) ? "follows the client" : "fixed",
+	          !kwin->headless                      ? "its outputs as the user's (mirrored)"
+	          : (kwin->device && kwin->management) ? "its size follows the client"
+	                                               : "its size fixed",
 	          clipboard ? "through ext_data_control_v1" : "off");
 	return 1;
 }
@@ -2548,6 +2984,15 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	if (kwin->fakeInput)
 		org_kde_kwin_fake_input_destroy(kwin->fakeInput);
 	kwin->fakeInput = nullptr;
+	for (UINT32 i = 0; i < ARRAYSIZE(kwin->wlOutputs); i++)
+	{
+		kwinWlOutput* entry = &kwin->wlOutputs[i];
+		if (entry->output && (entry->output != kwin->output))
+			wl_output_destroy(entry->output);
+		*entry = (kwinWlOutput){ .kwin = kwin };
+	}
+	kwin->placeCount = 0;
+	kwin->mirrorStarted = FALSE;
 	if (kwin->output)
 		wl_output_destroy(kwin->output);
 	kwin->output = nullptr;
@@ -2723,8 +3168,21 @@ static BOOL kwin_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowC
 	{
 		older = kwin->sizeClient;
 	} while (InterlockedCompareExchangePointer(&kwin->sizeClient, client, older) != older);
-	kwin_follow_client(kwin, client);
+	/* MIRROR: the outputs stay the user's */
+	if (kwin->headless)
+		kwin_follow_client(kwin, client);
 	return TRUE;
+}
+
+/* MIRROR: a client's size or monitors are not taken, said once */
+static void kwin_mirror_ignore(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+	if (kwin->mirrorLogged)
+		return;
+	kwin->mirrorLogged = TRUE;
+	WLog_INFO(TAG, "the session is the user's own (" KWIN_HEADLESS_ENV " is not 1): its outputs "
+	               "stay as they are, a client's size and monitors are not taken");
 }
 
 /* The newest connection decides: an older one may be a laptop that was closed, and nothing tells
@@ -2736,6 +3194,11 @@ static BOOL kwin_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShadowCl
 	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
 	WINPR_ASSERT(kwin);
 
+	if (!kwin->headless)
+	{
+		kwin_mirror_ignore(kwin);
+		return TRUE;
+	}
 	const void* newest = InterlockedCompareExchangePointer(&kwin->sizeClient, nullptr, nullptr);
 	if (newest && (newest != client))
 		return TRUE;
@@ -2752,6 +3215,11 @@ static BOOL kwin_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShadowCl
 	WINPR_ASSERT(kwin);
 	WINPR_ASSERT(monitors || (count == 0));
 
+	if (!kwin->headless)
+	{
+		kwin_mirror_ignore(kwin);
+		return TRUE;
+	}
 	const void* newest = InterlockedCompareExchangePointer(&kwin->sizeClient, nullptr, nullptr);
 	if ((newest && (newest != client)) || (count == 0))
 		return TRUE;
@@ -2847,6 +3315,8 @@ static rdpShadowSubsystem* kwin_shadow_subsystem_new(void)
 		kwin->outputs[i].kwin = kwin;
 		kwin->outputs[i].index = i;
 	}
+	for (UINT32 i = 0; i < KWIN_SHADOW_MAX_OUTPUTS; i++)
+		kwin->wlOutputs[i].kwin = kwin;
 	kwin->common.AudinServerReceiveSamples = kwin_shadow_microphone;
 #ifdef WITH_PAM
 	kwin->common.Authenticate = kwin_shadow_pam_authenticate;
