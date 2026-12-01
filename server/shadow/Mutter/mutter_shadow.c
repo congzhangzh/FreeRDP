@@ -4409,8 +4409,12 @@ static void mutter_shadow_client_disconnect(rdpShadowSubsystem* subsystem, rdpSh
 	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
 	WINPR_ASSERT(mutter);
 
-	(void)InterlockedCompareExchangePointer(&mutter->sizeClient, nullptr, client);
-	(void)InterlockedCompareExchangePointer(&mutter->pamClient, nullptr, client);
+	/* each pointer is cleared only when it names this client: what it named is not needed (a
+	 * (void) cast does not quiet gcc's warn_unused_result) */
+	const void* sizeWas = InterlockedCompareExchangePointer(&mutter->sizeClient, nullptr, client);
+	const void* pamWas = InterlockedCompareExchangePointer(&mutter->pamClient, nullptr, client);
+	WINPR_UNUSED(sizeWas);
+	WINPR_UNUSED(pamWas);
 	const LONG clients = InterlockedDecrement(&mutter->clients);
 	shadow_pipewire_audio_clients(mutter->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
 	/* the last one: a real screen its login unlocked is locked again (mutter_relock_screen) */
