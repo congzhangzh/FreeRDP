@@ -87,6 +87,10 @@ static void statsRead(rdpContext* context, sdl::overlay::Reading& reading)
 		{ "AVC420", RDPGFX_CODECID_AVC420 },
 		{ "AVC444", RDPGFX_CODECID_AVC444 },
 		{ "AVC444v2", RDPGFX_CODECID_AVC444v2 },
+#if defined(WITH_GFX_AZURE)
+		{ "HEVC420", RDPGFX_CODECID_HEVC420 },
+		{ "HEVC444", RDPGFX_CODECID_HEVC444 },
+#endif
 	};
 	for (const auto& [label, codecId] : ids)
 	{
@@ -113,7 +117,7 @@ static std::string decodersSupported(rdpContext* context)
 		{ FREERDP_CODEC_AV2_I420, "AV2 4:2:0" },    { FREERDP_CODEC_AV2_I444, "AV2 4:4:4" },
 #endif
 #if defined(WITH_GFX_AZURE)
-		{ FREERDP_CODEC_HEVC_I420, "HEVC" },
+		{ FREERDP_CODEC_HEVC_I420, "HEVC 4:2:0" },  { FREERDP_CODEC_HEVC_I444, "HEVC 4:4:4" },
 #endif
 		{ FREERDP_CODEC_REMOTEFX, "RemoteFX" },     { FREERDP_CODEC_PROGRESSIVE, "Progressive" },
 		{ FREERDP_CODEC_CLEARCODEC, "ClearCodec" }, { FREERDP_CODEC_PLANAR, "Planar" },

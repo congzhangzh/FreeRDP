@@ -65,12 +65,15 @@ namespace sdl::overlay
 			{ "RDPGFX_CMDID_CACHETOSURFACE", "CacheToSurface" },
 		} };
 
-		/* the decoders that report results, as the Info card names them */
-		constexpr std::array<Label, 4> decoders = { {
+		/* the decoders that report results, as the Info card names them (HEVC's codec IDs
+		 * exist in a build with WITH_GFX_AZURE only: without, their names never come) */
+		constexpr std::array<Label, 6> decoders = { {
 			{ "AV1", "AV1" },
 			{ "AVC420", "H.264 4:2:0" },
 			{ "AVC444", "H.264 4:4:4" },
 			{ "AVC444v2", "H.264 4:4:4 v2" },
+			{ "HEVC420", "HEVC 4:2:0" },
+			{ "HEVC444", "HEVC 4:4:4" },
 		} };
 
 		constexpr const char* codecPrefix = "RDPGFX_CODECID_";
@@ -148,11 +151,19 @@ namespace sdl::overlay
 		}
 	}
 
+	/* " 10-bit" when the decoder's last picture had more than 8 bits per sample */
+	static std::string bitDepth(uint64_t bits)
+	{
+		return (bits > 8) ? " " + std::to_string(bits) + "-bit" : "";
+	}
+
 	static std::string decoderLabel(const Names& names, const Reading& now, const Label& d)
 	{
+		const std::string depth =
+		    bitDepth(names.get(now, std::string(codecPrefix) + d.id + "_BIT_DEPTH").value_or(0));
 		if (strcmp(d.id, "AV1") == 0)
-			return av1Label(names, now);
-		return d.label;
+			return std::string(av1Label(names, now)) + av1Chroma(names, now) + depth;
+		return d.label + depth;
 	}
 
 	/* a decoder's _HARDWARE counter: 0 unknown, 1 no, 2 yes */
@@ -249,8 +260,7 @@ namespace sdl::overlay
 			if (const auto fallbacks = get("_FALLBACKS"); fallbacks != 0)
 				second += ", " + std::to_string(fallbacks) + " fallbacks";
 
-			const std::string chroma = (strcmp(d.id, "AV1") == 0) ? av1Chroma(names, now) : "";
-			rows.push_back({ decoderLabel(names, now, d) + chroma + " results",
+			rows.push_back({ decoderLabel(names, now, d) + " results",
 			                 "pictures: " + std::to_string(pictures) + " (" +
 			                     per(rate(names, now, prev, p + "_PICTURES")) +
 			                     " /s), failed: " + std::to_string(failed) +
@@ -502,6 +512,22 @@ namespace sdl::overlay
 			rows.push_back({ "Host", host + ":" + std::to_string(port) });
 		if (const auto cn = info("SERVER_CERT_CN"); !cn.empty())
 			rows.push_back({ "Certificate", cn });
+
+		/* What a FreeRDP server encodes with (/astats): "HEVC 4:4:4 10-bit: Kvazaar, software",
+		 * nothing from servers that do not say */
+		if (const auto codec = info("SERVER_ENCODER_CODEC"); !codec.empty())
+		{
+			std::string v = codec;
+			if (value("SERVER_ENCODER_CHROMA") == 444)
+				v += " 4:4:4";
+			v += bitDepth(value("SERVER_ENCODER_BIT_DEPTH"));
+			const auto backend = info("SERVER_ENCODER");
+			v += ": " + (backend.empty() ? std::string("unknown") : backend);
+			const std::string hw = hardwareText(value("SERVER_ENCODER_HARDWARE"));
+			if (!hw.empty())
+				v += ", " + hw;
+			rows.push_back({ "Server encoder", v });
+		}
 
 		/* What a FreeRDP server measured in its last period and sent over its statistics channel
 		 * (/astats): nothing before its first report, and nothing from servers that send none. A

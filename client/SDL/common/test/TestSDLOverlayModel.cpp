@@ -575,10 +575,55 @@ static int checkServerStats()
 	return 0;
 }
 
+/* Boss's ask: the codec and where it runs, on both ends. HEVC's decoder rows (with its bit depth)
+ * and the server's encoder (ASTATS_PDU_ENCODER), and nothing from a server that does not say */
+static int checkEncoderDecoder()
+{
+	const std::vector<std::string> names = {
+		"RDPGFX_CODECID_HEVC444_PICTURES",       "RDPGFX_CODECID_HEVC444_FAILED",
+		"RDPGFX_CODECID_HEVC444_NO_PICTURE",     "RDPGFX_CODECID_HEVC444_DECODE_NS_SUM",
+		"RDPGFX_CODECID_HEVC444_DECODE_NS_MAX",  "RDPGFX_CODECID_HEVC444_HARDWARE",
+		"RDPGFX_CODECID_HEVC444_BIT_DEPTH",      "SERVER_ENCODER_CHROMA",
+		"SERVER_ENCODER_BIT_DEPTH",              "SERVER_ENCODER_HARDWARE",
+	};
+	const Names n(names);
+	Reading r;
+	r.values.assign(names.size(), 0);
+
+	/* an old server (no ASTATS_PDU_ENCODER) and no HEVC picture: no rows */
+	CHECK(sdl::overlay::serverRows(n, r).empty());
+	CHECK(sdl::overlay::decoderRows(n, r).empty());
+
+	/* his host's session: HEVC 4:4:4 10-bit, software at both ends */
+	r.values = { 120, 0, 0, 1200000000, 20000000, 1, 10, 444, 10, 1 };
+	r.backends.emplace_back("HEVC444", "libavcodec");
+	r.strings = { { "SERVER_ENCODER_CODEC", "HEVC" }, { "SERVER_ENCODER", "Kvazaar" } };
+	auto rows = sdl::overlay::decoderRows(n, r);
+	EXPECT(find(rows, "HEVC 4:4:4 10-bit decoder"), "libavcodec, software");
+	rows = sdl::overlay::serverRows(n, r);
+	EXPECT(find(rows, "Server encoder"), "HEVC 4:4:4 10-bit: Kvazaar, software");
+
+	/* 8 bits in hardware on both ends: no bit depth named */
+	r.values = { 120, 0, 0, 1200000000, 20000000, 2, 8, 420, 8, 2 };
+	r.backends = { { "HEVC444", "D3D11VA" } };
+	r.strings = { { "SERVER_ENCODER_CODEC", "HEVC" }, { "SERVER_ENCODER", "VideoToolbox" } };
+	rows = sdl::overlay::decoderRows(n, r);
+	EXPECT(find(rows, "HEVC 4:4:4 decoder"), "D3D11VA, hardware");
+	rows = sdl::overlay::serverRows(n, r);
+	EXPECT(find(rows, "Server encoder"), "HEVC: VideoToolbox, hardware");
+
+	/* a server that does not know where its encoder runs */
+	r.values.at(9) = 0;
+	rows = sdl::overlay::serverRows(n, r);
+	EXPECT(find(rows, "Server encoder"), "HEVC: VideoToolbox");
+	return 0;
+}
+
 int TestSDLOverlayModel([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
 {
 	for (auto* check : { checkNames, checkRates, checkLabels, checkNetworkAndAudio, checkClient,
-	                     checkAverages, checkLayout, checkServer, checkServerStats })
+	                     checkAverages, checkLayout, checkServer, checkServerStats,
+	                     checkEncoderDecoder })
 	{
 		const int rc = check();
 		if (rc != 0)
