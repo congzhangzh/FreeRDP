@@ -414,6 +414,9 @@ extern "C"
 #else
 	    BOOL reservedHevcChroma[2];
 #endif
+		/** the QUIC listener is open (/quic, FreeRDP_QuicTransport): one, on the first bind
+		 *  address  @since version 3.35.0 */
+		BOOL quicOpen;
 	};
 
 	struct rdp_shadow_surface
