@@ -25,6 +25,12 @@
 #include <freerdp/config.h>
 #include <freerdp/codec/h264.h>
 
+/* HEVC 4:2:0 decoded on the GPU through FFmpeg's D3D11VA (h264_ffmpeg.c g_Subsystem_D3D11VA) */
+#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL) && defined(WITH_VIDEO_FFMPEG) && \
+    defined(WITH_GFX_AZURE)
+#define H264_WITH_D3D11VA
+#endif
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -100,6 +106,8 @@ extern "C"
 		FREERDP_DECODE_HARDWARE decoderHardware; /* set by the subsystem that says */
 		FREERDP_DECODE_RESULT lastDecode;
 		BOOL decoderNamed; /**< the log has named the decoder since it was selected */
+		const char* decoderName; /**< the decoder's name when the subsystem's is not enough
+		                          *   ("D3D11VA (<adapter>)"), process lifetime; nullptr: its */
 		FREERDP_DECODE_HARDWARE encoderHardware; /* set by the subsystem that says */
 		UINT64 framesEncoded; /**< pictures the subsystem encoded (h264_subsystem_compress) */
 		BOOL encoded444;      /**< the last H.264 picture was AVC444's (avc444_compress) */
@@ -135,6 +143,9 @@ extern "C"
 #endif
 #ifdef WITH_VIDEO_FFMPEG
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_libavcodec;
+#endif
+#if defined(H264_WITH_D3D11VA)
+	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_D3D11VA;
 #endif
 #ifdef WITH_H264_WEBCODECS
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_WebCodecs;

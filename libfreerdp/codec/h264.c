@@ -293,8 +293,9 @@ static void h264_last_decode_begin(H264_CONTEXT* h264, BOOL keyFrame)
 		                                   .keyFrame = keyFrame,
 		                                   .fellBack = FALSE,
 		                                   .hardware = h264->decoderHardware,
-		                                   .backend =
-		                                       h264->subsystem ? h264->subsystem->name : nullptr };
+		                                   .backend = h264->decoderName ? h264->decoderName
+		                                              : h264->subsystem ? h264->subsystem->name
+		                                                                : nullptr };
 	h264->lastDecode = result;
 }
 
@@ -1122,6 +1123,13 @@ static BOOL CALLBACK h264_register_subsystems(WINPR_ATTR_UNUSED PINIT_ONCE once,
 		i++;
 	}
 #endif
+#if defined(H264_WITH_D3D11VA)
+	/* HEVC 4:2:0 on the GPU first, Media Foundation the fallback (the RM, 2026-12-01) */
+	{
+		subSystems[i] = &g_Subsystem_D3D11VA;
+		i++;
+	}
+#endif
 #if defined(_WIN32) && defined(WITH_MEDIA_FOUNDATION)
 	{
 		subSystems[i] = &g_Subsystem_MF;
@@ -1181,6 +1189,7 @@ static BOOL h264_context_init(H264_CONTEXT* h264)
 	h264->bitDepth = 8;
 	h264->decoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
 	h264->decoderNamed = FALSE;
+	h264->decoderName = nullptr;
 	h264->encoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
 	if (!InitOnceExecuteOnce(&subsystems_once, h264_register_subsystems, nullptr, nullptr))
 		return FALSE;
