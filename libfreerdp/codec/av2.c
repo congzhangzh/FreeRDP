@@ -167,10 +167,36 @@ static unsigned long av2_avm_frame_duration(FREERDP_AV2_CONTEXT* av2)
 }
 #endif
 
+#if defined(AV2_ENCODER_LIBAVM)
+/* A running encoder's target bit rate, changed in place through avm_codec_enc_config_set(), as
+ * libaom's real-time senders do: no new key frame, which freerdp_av2_context_reset() would make.
+ * FREERDP_AV2_Q (fixed qp included) has no target and keeps what it has. */
+WINPR_ATTR_NODISCARD
+static BOOL av2_set_bitrate_live(FREERDP_AV2_CONTEXT* av2, UINT32 kbps)
+{
+	WINPR_ASSERT(av2);
+	if (!av2->encoder || !av2->initialized || (kbps == 0) || (av2->ecfg.rc_end_usage == AVM_Q))
+		return FALSE;
+	const unsigned int old = av2->ecfg.rc_target_bitrate;
+	av2->ecfg.rc_target_bitrate = kbps;
+	const avm_codec_err_t rc = avm_codec_enc_config_set(&av2->ctx, &av2->ecfg);
+	if (rc != AVM_CODEC_OK)
+	{
+		WLog_Print(av2->log, WLOG_WARN, "avm_codec_enc_config_set: %s",
+		           avm_codec_err_to_string(rc));
+		av2->ecfg.rc_target_bitrate = old;
+		return FALSE;
+	}
+	return TRUE;
+}
+#endif
+
 BOOL freerdp_av2_context_set_option(FREERDP_AV2_CONTEXT* av2, FREERDP_AV2_CONTEXT_OPTION option,
                                     UINT32 value)
 {
 #if defined(AV2_ENCODER_LIBAVM)
+	if (option == FREERDP_AV2_CONTEXT_OPTION_BITRATE_LIVE)
+		return av2_set_bitrate_live(av2, value);
 	switch (option)
 	{
 		case FREERDP_AV2_CONTEXT_OPTION_PROFILE:

@@ -60,8 +60,13 @@ extern "C"
 		                                              fixed qp offsets, all 0; libavm still codes
 		                                              those 2 steps coarser at 8 bits); 0, the
 		                                              default: libavm codes them finer */
-		FREERDP_AV2_CONTEXT_OPTION_LAST_QP       /**< read only: the quantizer (base qindex) of
+		FREERDP_AV2_CONTEXT_OPTION_LAST_QP,      /**< read only: the quantizer (base qindex) of
 		                                              the last frame encoded */
+		/** the target bit rate (kbit/s) of an encoder that runs, changed in place: no reset and
+		 *  no key frame. FALSE for FREERDP_AV2_Q (a quality, no target; fixed qp too), and
+		 *  nothing changes. Before the encoder runs, use FREERDP_AV2_CONTEXT_OPTION_BITRATE.
+		 *  @since version 3.35.0 */
+		FREERDP_AV2_CONTEXT_OPTION_BITRATE_LIVE
 	} FREERDP_AV2_CONTEXT_OPTION;
 
 	/** @brief Set a codec option
