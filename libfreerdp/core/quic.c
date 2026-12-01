@@ -25,6 +25,7 @@
 #include <winpr/assert.h>
 #include <winpr/cast.h>
 #include <winpr/crt.h>
+#include <winpr/environment.h>
 #include <winpr/synch.h>
 #include <winpr/sysinfo.h>
 #include <winpr/thread.h>
@@ -706,11 +707,43 @@ static void quic_callbacks(ngtcp2_callbacks* cb, BOOL server)
 	cb->extend_max_stream_data = quic_cb_extend_max_stream_data;
 }
 
+/* the congestion controller: BBR (it follows the measured bandwidth, not loss);
+ * FREERDP_QUIC_CC=cubic or reno for comparisons (the kit's QUIC/TCP tables split "QUIC" from "BBR"
+ * that way) */
+static ngtcp2_cc_algo quic_cc_algo(void)
+{
+	char value[16] = WINPR_C_ARRAY_INIT;
+	const DWORD n = GetEnvironmentVariableA("FREERDP_QUIC_CC", value, sizeof(value));
+	if ((n > 0) && (n < sizeof(value)))
+	{
+		if (_stricmp(value, "cubic") == 0)
+			return NGTCP2_CC_ALGO_CUBIC;
+		if (_stricmp(value, "reno") == 0)
+			return NGTCP2_CC_ALGO_RENO;
+		if (_stricmp(value, "bbr") != 0)
+			WLog_WARN(TAG, "FREERDP_QUIC_CC=%s: unknown, BBR it is", value);
+	}
+	return NGTCP2_CC_ALGO_BBR;
+}
+
+static const char* quic_cc_name(ngtcp2_cc_algo algo)
+{
+	switch (algo)
+	{
+		case NGTCP2_CC_ALGO_CUBIC:
+			return "CUBIC";
+		case NGTCP2_CC_ALGO_RENO:
+			return "Reno";
+		default:
+			return "BBR";
+	}
+}
+
 static void quic_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, DWORD handshakeTimeout)
 {
 	ngtcp2_settings_default(st);
 	st->initial_ts = quic_now();
-	st->cc_algo = NGTCP2_CC_ALGO_BBR;
+	st->cc_algo = quic_cc_algo();
 	if (handshakeTimeout > 0)
 		st->handshake_timeout = (UINT64)handshakeTimeout * NGTCP2_MILLISECONDS;
 
@@ -1410,8 +1443,8 @@ rdpQuicConn* quic_client_connect(WINPR_ATTR_UNUSED rdpContext* context, const ch
 	freeaddrinfo(result);
 
 	if (c)
-		WLog_INFO(TAG, "QUIC connection to %s:%" PRIu16 " (ALPN %s)", hostname, port,
-		          QUIC_ALPN_NAME);
+		WLog_INFO(TAG, "QUIC connection to %s:%" PRIu16 " (ALPN %s, congestion control %s)",
+		          hostname, port, QUIC_ALPN_NAME, quic_cc_name(quic_cc_algo()));
 	else
 		WLog_INFO(TAG, "QUIC: no answer from %s:%" PRIu16, hostname, port);
 	return c;
@@ -1524,8 +1557,9 @@ rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
 	if (!quic_engine_start(e))
 		goto fail;
 
-	WLog_INFO(TAG, "listening for RDP over QUIC on UDP %s:%" PRIu16 " (ALPN %s)",
-	          bind_address ? bind_address : "*", port, QUIC_ALPN_NAME);
+	WLog_INFO(
+	    TAG, "listening for RDP over QUIC on UDP %s:%" PRIu16 " (ALPN %s, congestion control %s)",
+	    bind_address ? bind_address : "*", port, QUIC_ALPN_NAME, quic_cc_name(quic_cc_algo()));
 	return listener;
 
 fail:
