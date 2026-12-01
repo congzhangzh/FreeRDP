@@ -1322,7 +1322,17 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		status = x11_shadow_screen_grab_disp_locked(subsystem, &image, &invalidRect, &grabbed);
 		compared = winpr_GetTickCount64NS();
 		if (status < 0)
+		{
+			/* No picture (XGetImage gave none: the BadMatch of a screen made smaller outside,
+			 * before x11_shadow_check_resize() saw it). The display is unlocked and the default
+			 * handler back as on success, or the input injection and the next capture would wait
+			 * on the lock for good; this round is skipped, the next one is at the new size. Its
+			 * errors are read with the capture's handler still in place, which ignores BadMatch. */
+			XSync(subsystem->display, False);
+			XSetErrorHandler(nullptr);
+			XUnlockDisplay(subsystem->display);
 			goto fail_capture;
+		}
 
 		/* Restore the default error handler */
 		XSetErrorHandler(nullptr);
