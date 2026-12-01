@@ -435,6 +435,9 @@ extern "C"
 		/** with SHADOW_MONITORS_CHOICE_SOME the monitors shared, bit N the subsystem's
 		 *  monitors[N] @since version 3.35.0 */
 		UINT32 monitorsMask;
+		/** the QUIC listener is open (/quic, FreeRDP_QuicTransport): one, on the first bind
+		 *  address  @since version 3.35.0 */
+		BOOL quicOpen;
 	};
 
 	struct rdp_shadow_surface
