@@ -409,6 +409,11 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	{ "multitransport", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 	  "Support multitransport protocol" },
 #endif
+#if defined(WITH_QUIC)
+	{ "quic", COMMAND_LINE_VALUE_OPTIONAL, "[<port>]", nullptr, nullptr, -1, nullptr,
+	  "[experimental] RDP over QUIC on UDP <port> (default 3387), our own transport: the server "
+	  "must offer it. TCP when nothing answers there" },
+#endif
 	{ "nego", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 	  "protocol security negotiation" },
 	{ "network", COMMAND_LINE_VALUE_REQUIRED,
