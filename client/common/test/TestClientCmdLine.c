@@ -1097,10 +1097,13 @@ static const test tests[] = {
 	  check_settings_no_codec_order,
 	  { "testfreerdp", "/gfx:nocodec", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
+	/* check_default_order knows the AV codecs' bits: built with one of them only */
 	{ 0,
 	  check_settings_gfx_default_order,
 	  { "testfreerdp", "/gfx", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
+#endif
 #if defined(WITH_GFX_AV1)
 	{ 0,
 	  check_settings_codec_first_hardware,
