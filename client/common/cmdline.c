@@ -1437,6 +1437,21 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 		if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags, flags))
 			return fail_at(arg, COMMAND_LINE_ERROR);
 	}
+#if defined(WITH_QUIC)
+	CommandLineSwitchCase(arg, "quic")
+	{
+		if (!freerdp_settings_set_bool(settings, FreeRDP_QuicTransport, TRUE))
+			return fail_at(arg, COMMAND_LINE_ERROR);
+		if (arg->Value)
+		{
+			ULONGLONG val = 0;
+			if (!value_to_uint(arg->Value, &val, 1, UINT16_MAX))
+				return fail_at(arg, COMMAND_LINE_ERROR_UNEXPECTED_VALUE);
+			if (!freerdp_settings_set_uint32(settings, FreeRDP_QuicPort, (UINT32)val))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
+	}
+#endif
 	CommandLineSwitchEnd(arg)
 
 	    return status;
