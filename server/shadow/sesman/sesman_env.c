@@ -25,7 +25,7 @@
 #define SHADOW_PREFIX "FREERDP_SHADOW_"
 
 /* set by sesman for each user: an admin's value would only fight with it */
-static const char* const own[] = { "FREERDP_SHADOW_MUTTER_VIRTUAL=" };
+static const char* const own[] = { "FREERDP_SHADOW_MUTTER_VIRTUAL=", "FREERDP_SHADOW_HEADLESS=" };
 
 size_t sesman_shadow_env(char* const* envp, char out[][SESMAN_ENV_LEN], size_t max,
                          sesman_env_dropped_fn dropped)
