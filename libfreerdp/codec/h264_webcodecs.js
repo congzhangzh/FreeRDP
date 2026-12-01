@@ -353,8 +353,10 @@ function h264_wc_js_copy(ctx, handle, y, u, v, ys, cs, gbr, rc)
 
 addToLibrary({
 	$h264_wc_copy_rgb: h264_wc_copy_rgb,
+	$h264_wc_copy_converted: h264_wc_copy_converted,
+	$h264_wc_copy_converted__deps: ["$h264_wc_copy_rgb"],
 	$h264_wc_copy: h264_wc_copy,
-	$h264_wc_copy__deps: ["$h264_wc_copy_rgb"],
+	$h264_wc_copy__deps: ["$h264_wc_copy_rgb", "$h264_wc_copy_converted"],
 	h264_wc_js_open,
 	h264_wc_js_open__sig: "vppp",
 	h264_wc_js_open__deps: ["$UTF8ToString", "freerdp_h264_wc_finish"],
