@@ -41,6 +41,9 @@
 #include "peer.h"
 #include "multitransport.h"
 #include "multitransport_internal.h"
+#if defined(WITH_QUIC)
+#include "quic.h"
+#endif
 
 #define TAG FREERDP_TAG("core.peer")
 
@@ -1550,6 +1553,9 @@ void freerdp_peer_free(freerdp_peer* client)
 	sspi_FreeAuthIdentity(&client->identity);
 	if (client->sockfd >= 0)
 		closesocket((SOCKET)client->sockfd);
+#if defined(WITH_QUIC)
+	quic_conn_unref(client->QuicConnection);
+#endif
 	free(client);
 }
 
@@ -1563,9 +1569,21 @@ static BOOL freerdp_peer_transport_setup(freerdp_peer* client)
 	rdp = client->context->rdp;
 	WINPR_ASSERT(rdp);
 
-	if (!transport_attach(rdp->transport, client->sockfd))
-		return FALSE;
-	client->sockfd = -1;
+#if defined(WITH_QUIC)
+	if (client->QuicConnection)
+	{
+		rdpQuicConn* conn = client->QuicConnection;
+		client->QuicConnection = nullptr;
+		if (!transport_attach_quic(rdp->transport, conn))
+			return FALSE;
+	}
+	else
+#endif
+	{
+		if (!transport_attach(rdp->transport, client->sockfd))
+			return FALSE;
+		client->sockfd = -1;
+	}
 
 	if (!transport_set_recv_callbacks(rdp->transport, peer_recv_callback, client))
 		return FALSE;

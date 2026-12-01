@@ -46,6 +46,8 @@ extern "C"
 	typedef BOOL (*psListenerCheckFileDescriptor)(freerdp_listener* instance);
 	typedef void (*psListenerClose)(freerdp_listener* instance);
 	typedef BOOL (*psPeerAccepted)(freerdp_listener* instance, freerdp_peer* client);
+	typedef BOOL (*psListenerOpenQuic)(freerdp_listener* instance, const char* bind_address,
+	                                   UINT16 port, const rdpSettings* settings);
 
 	struct rdp_freerdp_listener
 	{
@@ -72,6 +74,14 @@ extern "C"
 		WINPR_ATTR_NODISCARD psListenerOpenFromSocket OpenFromSocket;
 
 		WINPR_ATTR_NODISCARD psListenerCheckFileDescriptor CheckPeerAcceptRestrictions;
+
+		/** @brief also listen for RDP over QUIC on UDP bind_address:port (our own transport, not
+		 * part of MS-RDP*), with the server certificate and key of settings. Accepted connections
+		 * reach PeerAccepted like TCP ones. FALSE when libfreerdp was built without WITH_QUIC.
+		 *
+		 * @since version 3.35.0
+		 */
+		WINPR_ATTR_NODISCARD psListenerOpenQuic OpenQuic;
 	};
 
 	FREERDP_API void freerdp_listener_free(freerdp_listener* instance);
