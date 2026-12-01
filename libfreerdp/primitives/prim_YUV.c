@@ -572,6 +572,7 @@ static pstatus_t general_YUV444ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3
  * The coefficients take the samples straight to 8-bit colours (the factor 255 / (2^n - 1) is in
  * them), in fixed point with YUV16_SHIFT fraction bits, so each colour is rounded once. */
 #define YUV16_SHIFT 24
+WINPR_STATIC_ASSERT(YUV16_SHIFT == PRIM_YUV16_SHIFT);
 
 typedef struct
 {
@@ -722,6 +723,19 @@ static BOOL rgb16_coeffs_init(UINT32 bitDepth, rgb16_coeffs* WINPR_RESTRICT c)
 	c->vb = r[8];
 	c->half = 1LL << (bitDepth - 1u);
 	c->max = (1LL << bitDepth) - 1;
+	return TRUE;
+}
+
+BOOL primitives_rgb16_coeffs(UINT32 bitDepth, INT64 k[9], INT64* half, INT64* max)
+{
+	rgb16_coeffs c = WINPR_C_ARRAY_INIT;
+	if (!k || !half || !max || !rgb16_coeffs_init(bitDepth, &c))
+		return FALSE;
+	const INT64 v[9] = { c.yr, c.yg, c.yb, c.ur, c.ug, c.ub, c.vr, c.vg, c.vb };
+	for (size_t x = 0; x < 9; x++)
+		k[x] = v[x];
+	*half = c.half;
+	*max = c.max;
 	return TRUE;
 }
 

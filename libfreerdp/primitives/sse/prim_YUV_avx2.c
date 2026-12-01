@@ -180,6 +180,192 @@ static pstatus_t avx2_RGBToI444_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFo
 			return generic->RGBToI444_8u(pSrc, SrcFormat, srcStep, pDst, dstStep, roi);
 	}
 }
+
+/* RGBToI420P16_8u / RGBToI444P16_8u (HEVC's 10-bit frames): the exact integer math of
+ * general_RGBToYUV16_8u, its weights (primitives_rgb16_coeffs, 24 fraction bits) times the 8-bit
+ * colours in 64-bit lanes (vpmuldq), so every sample is the C one. Each total is positive for these
+ * BT.709 weights (the chroma offset outweighs the most negative sum), so the C code's clamp at 0
+ * never acts and a logical shift is its division: 24 bits for a pixel, 26 for a 2x2 block. The
+ * weights fit 32 bits up to 12-bit samples; above that, other pixel formats, and the right and
+ * bottom strips this does not cover in whole 8 pixel steps go to the C function. */
+typedef struct
+{
+	__m256i k[9];  /* Y from R, G, B, then U, then V */
+	__m256i round; /* a pixel: half of 2^24 */
+	__m256i chroma1; /* the chroma offset of a pixel, and its rounding */
+	__m256i chroma4; /* of a 2x2 block */
+	__m256i max;   /* the largest sample, in each 32 bit element */
+} avx2_rgb16;
+
+static BOOL avx2_rgb16_init(UINT32 bitDepth, avx2_rgb16* c)
+{
+	INT64 k[9] = { 0 };
+	INT64 half = 0;
+	INT64 max = 0;
+	if ((bitDepth > 12) || !primitives_rgb16_coeffs(bitDepth, k, &half, &max))
+		return FALSE;
+	for (size_t x = 0; x < 9; x++)
+	{
+		if ((k[x] > INT32_MAX) || (k[x] < INT32_MIN))
+			return FALSE;
+		c->k[x] = _mm256_set1_epi64x(k[x]);
+	}
+	const INT64 one1 = 1LL << PRIM_YUV16_SHIFT;
+	const INT64 one4 = 4LL << PRIM_YUV16_SHIFT;
+	c->round = _mm256_set1_epi64x(one1 / 2);
+	c->chroma1 = _mm256_set1_epi64x(half * one1 + one1 / 2);
+	c->chroma4 = _mm256_set1_epi64x(half * one4 + one4 / 2);
+	c->max = _mm256_set1_epi32((int)max);
+	return TRUE;
+}
+
+/* kr * r + kg * g + kb * b + add, each in a 64 bit lane (the colours in the low 32 bits) */
+static inline __m256i avx2_rgb16_dot(__m256i r, __m256i g, __m256i b, const __m256i* k,
+                                     __m256i add)
+{
+	const __m256i a = _mm256_add_epi64(_mm256_mul_epi32(r, k[0]), _mm256_mul_epi32(g, k[1]));
+	return _mm256_add_epi64(a, _mm256_add_epi64(_mm256_mul_epi32(b, k[2]), add));
+}
+
+/* four totals to four samples: shifted, clipped to max, in the low 128 bits as 32 bit values */
+static inline __m128i avx2_rgb16_samples(__m256i total, __m128i shift, __m256i max)
+{
+	const __m256i v = _mm256_min_epi32(_mm256_srl_epi64(total, shift), max);
+	const __m256i even = _mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+	return _mm256_castsi256_si128(even);
+}
+
+/* the 4 colours of one channel of 4 pixels (16 bytes) at byte offset off, as 64 bit lanes */
+static inline __m256i avx2_rgb16_channel(__m128i px, int off)
+{
+	const __m128i mask = _mm_setr_epi8((char)off, (char)(off + 4), (char)(off + 8), (char)(off + 12),
+	                                   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+	return _mm256_cvtepu8_epi64(_mm_shuffle_epi8(px, mask));
+}
+
+/* the 8 colours of one channel of 8 pixels, as 16 bit values */
+static inline __m128i avx2_rgb16_channel8(__m128i lo, __m128i hi, int off)
+{
+	const __m128i mask = _mm_setr_epi8((char)off, (char)(off + 4), (char)(off + 8), (char)(off + 12),
+	                                   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+	return _mm_cvtepu8_epi16(_mm_unpacklo_epi32(_mm_shuffle_epi8(lo, mask), _mm_shuffle_epi8(hi, mask)));
+}
+
+static pstatus_t avx2_RGBToYUV16_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat,
+                                    UINT32 srcStep, BYTE* WINPR_RESTRICT pDst[3],
+                                    const UINT32 dstStep[3], UINT32 bitDepth,
+                                    const prim_size_t* WINPR_RESTRICT roi, UINT32 chromaShift)
+{
+	fn_RGBToYUV16_8u_t c = chromaShift ? generic->RGBToI420P16_8u : generic->RGBToI444P16_8u;
+	avx2_rgb16 k;
+	if (!pSrc || !pDst || !dstStep || !roi || !avx2_rgb16_init(bitDepth, &k))
+		return c(pSrc, SrcFormat, srcStep, pDst, dstStep, bitDepth, roi);
+	int ro = 0;
+	int go = 0;
+	int bo = 0;
+	switch (SrcFormat)
+	{
+		case PIXEL_FORMAT_BGRA32:
+		case PIXEL_FORMAT_BGRX32:
+			ro = 2;
+			go = 1;
+			bo = 0;
+			break;
+		default:
+			return c(pSrc, SrcFormat, srcStep, pDst, dstStep, bitDepth, roi);
+	}
+
+	const UINT32 width = roi->width & ~7u;           /* whole 8 pixel steps */
+	const UINT32 rows = roi->height & ~chromaShift; /* whole 2 row blocks for 4:2:0 */
+	const __m128i shift1 = _mm_cvtsi32_si128(PRIM_YUV16_SHIFT);
+	const __m128i shift4 = _mm_cvtsi32_si128(PRIM_YUV16_SHIFT + 2);
+
+	for (UINT32 y = 0; (width > 0) && (y < rows); y++)
+	{
+		const BYTE* src = &pSrc[1ull * y * srcStep];
+		UINT16* pY = (UINT16*)&pDst[0][1ull * y * dstStep[0]];
+		UINT16* pU = (UINT16*)&pDst[1][1ull * (y >> chromaShift) * dstStep[1]];
+		UINT16* pV = (UINT16*)&pDst[2][1ull * (y >> chromaShift) * dstStep[2]];
+		for (UINT32 x = 0; x < width; x += 8)
+		{
+			const __m128i lo = _mm_loadu_si128((const __m128i*)&src[4ull * x]);
+			const __m128i hi = _mm_loadu_si128((const __m128i*)&src[4ull * x + 16]);
+			const __m256i r0 = avx2_rgb16_channel(lo, ro);
+			const __m256i g0 = avx2_rgb16_channel(lo, go);
+			const __m256i b0 = avx2_rgb16_channel(lo, bo);
+			const __m256i r1 = avx2_rgb16_channel(hi, ro);
+			const __m256i g1 = avx2_rgb16_channel(hi, go);
+			const __m256i b1 = avx2_rgb16_channel(hi, bo);
+			const __m128i y0 = avx2_rgb16_samples(avx2_rgb16_dot(r0, g0, b0, &k.k[0], k.round), shift1, k.max);
+			const __m128i y1 = avx2_rgb16_samples(avx2_rgb16_dot(r1, g1, b1, &k.k[0], k.round), shift1, k.max);
+			_mm_storeu_si128((__m128i*)&pY[x], _mm_packus_epi32(y0, y1));
+			if (chromaShift == 0)
+			{
+				const __m128i u0 = avx2_rgb16_samples(avx2_rgb16_dot(r0, g0, b0, &k.k[3], k.chroma1), shift1, k.max);
+				const __m128i u1 = avx2_rgb16_samples(avx2_rgb16_dot(r1, g1, b1, &k.k[3], k.chroma1), shift1, k.max);
+				const __m128i v0 = avx2_rgb16_samples(avx2_rgb16_dot(r0, g0, b0, &k.k[6], k.chroma1), shift1, k.max);
+				const __m128i v1 = avx2_rgb16_samples(avx2_rgb16_dot(r1, g1, b1, &k.k[6], k.chroma1), shift1, k.max);
+				_mm_storeu_si128((__m128i*)&pU[x], _mm_packus_epi32(u0, u1));
+				_mm_storeu_si128((__m128i*)&pV[x], _mm_packus_epi32(v0, v1));
+			}
+			else if ((y & 1) == 1)
+			{
+				/* the 2x2 blocks of this row and the one above: each channel summed in 16 bits
+				 * (at most 4 x 255), then in 64 bit lanes */
+				const BYTE* up = &pSrc[1ull * (y - 1) * srcStep];
+				const __m128i ulo = _mm_loadu_si128((const __m128i*)&up[4ull * x]);
+				const __m128i uhi = _mm_loadu_si128((const __m128i*)&up[4ull * x + 16]);
+				const __m128i rs = _mm_add_epi16(avx2_rgb16_channel8(lo, hi, ro), avx2_rgb16_channel8(ulo, uhi, ro));
+				const __m128i gs = _mm_add_epi16(avx2_rgb16_channel8(lo, hi, go), avx2_rgb16_channel8(ulo, uhi, go));
+				const __m128i bs = _mm_add_epi16(avx2_rgb16_channel8(lo, hi, bo), avx2_rgb16_channel8(ulo, uhi, bo));
+				const __m256i r4 = _mm256_cvtepu16_epi64(_mm_hadd_epi16(rs, rs));
+				const __m256i g4 = _mm256_cvtepu16_epi64(_mm_hadd_epi16(gs, gs));
+				const __m256i b4 = _mm256_cvtepu16_epi64(_mm_hadd_epi16(bs, bs));
+				const __m128i u = avx2_rgb16_samples(avx2_rgb16_dot(r4, g4, b4, &k.k[3], k.chroma4), shift4, k.max);
+				const __m128i v = avx2_rgb16_samples(avx2_rgb16_dot(r4, g4, b4, &k.k[6], k.chroma4), shift4, k.max);
+				_mm_storel_epi64((__m128i*)&pU[x / 2], _mm_packus_epi32(u, u));
+				_mm_storel_epi64((__m128i*)&pV[x / 2], _mm_packus_epi32(v, v));
+			}
+		}
+	}
+
+	/* the rest through the C function, which gives these strips the samples it gives a whole
+	 * picture: the right strip from a whole block's column, the bottom row of an odd 4:2:0 height */
+	if (width < roi->width)
+	{
+		const prim_size_t rest = { roi->width - width, roi->height };
+		BYTE* dst[3] = { &pDst[0][2ull * width], &pDst[1][2ull * (width >> chromaShift)],
+			             &pDst[2][2ull * (width >> chromaShift)] };
+		const pstatus_t rc = c(&pSrc[4ull * width], SrcFormat, srcStep, dst, dstStep, bitDepth, &rest);
+		if (rc != PRIMITIVES_SUCCESS)
+			return rc;
+	}
+	if ((rows < roi->height) && (width > 0))
+	{
+		const UINT32 y = rows;
+		const prim_size_t rest = { width, roi->height - rows };
+		BYTE* dst[3] = { &pDst[0][1ull * y * dstStep[0]], &pDst[1][1ull * (y >> chromaShift) * dstStep[1]],
+			             &pDst[2][1ull * (y >> chromaShift) * dstStep[2]] };
+		return c(&pSrc[1ull * y * srcStep], SrcFormat, srcStep, dst, dstStep, bitDepth, &rest);
+	}
+	return PRIMITIVES_SUCCESS;
+}
+
+static pstatus_t avx2_RGBToI420P16_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat,
+                                      UINT32 srcStep, BYTE* WINPR_RESTRICT pDst[3],
+                                      const UINT32 dstStep[3], UINT32 bitDepth,
+                                      const prim_size_t* WINPR_RESTRICT roi)
+{
+	return avx2_RGBToYUV16_8u(pSrc, SrcFormat, srcStep, pDst, dstStep, bitDepth, roi, 1);
+}
+
+static pstatus_t avx2_RGBToI444P16_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat,
+                                      UINT32 srcStep, BYTE* WINPR_RESTRICT pDst[3],
+                                      const UINT32 dstStep[3], UINT32 bitDepth,
+                                      const prim_size_t* WINPR_RESTRICT roi)
+{
+	return avx2_RGBToYUV16_8u(pSrc, SrcFormat, srcStep, pDst, dstStep, bitDepth, roi, 0);
+}
 #endif
 
 void primitives_init_YUV_avx2_int(primitives_t* WINPR_RESTRICT prims)
@@ -189,6 +375,8 @@ void primitives_init_YUV_avx2_int(primitives_t* WINPR_RESTRICT prims)
 
 	WLog_VRB(PRIM_TAG, "AVX2 optimizations");
 	prims->RGBToI444_8u = avx2_RGBToI444_8u;
+	prims->RGBToI420P16_8u = avx2_RGBToI420P16_8u;
+	prims->RGBToI444P16_8u = avx2_RGBToI444P16_8u;
 #else
 	WLog_VRB(PRIM_TAG, "undefined WITH_SIMD or WITH_AVX2 or AVX2 intrinsics not available");
 	WINPR_UNUSED(prims);
