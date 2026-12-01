@@ -5,11 +5,11 @@ disable_warnings_for_directory(${CMAKE_CURRENT_BINARY_DIR})
 
 set(${MODULE_PREFIX}_DRIVER ${MODULE_NAME}.c)
 
-set(${MODULE_PREFIX}_TESTS TestSesmanEnv.c TestSesmanUdp.c)
+set(${MODULE_PREFIX}_TESTS TestSesmanEnv.c TestSesmanUdp.c TestSesmanTcp.c)
 
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
 
-add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../sesman_env.c ../sesman_udp.c)
+add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../sesman_env.c ../sesman_udp.c ../sesman_tcp.c)
 find_package(Threads REQUIRED)
 target_link_libraries(${MODULE_NAME} PRIVATE Threads::Threads)
 

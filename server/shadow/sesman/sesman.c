@@ -64,6 +64,7 @@
 #include <unistd.h>
 
 #include "sesman_env.h"
+#include "sesman_tcp.h"
 
 #if defined(WITH_SHADOW_SESMAN_UDP)
 #include "sesman_udp.h"
@@ -123,6 +124,7 @@ typedef struct
 	char** shadowArgs;       /* after "--" */
 	int shadowArgCount;
 	bool udp; /* --udp: RDP's UDP on --bind/--port, relayed to each user's shadow server */
+	const char* tcpCongestion; /* --tcp-congestion: bbr, cubic or system (the kernel's, default) */
 } Config;
 
 static void logmsg(const char* fmt, ...)
@@ -1168,6 +1170,14 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 	const struct timeval tv = { .tv_sec = CR_TIMEOUT_S };
 	(void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	keep_alive(client);
+	/* the client's connection sends the picture: its congestion control is set here, as root,
+	 * before the privilege drop below (no tcp_allowed_congestion_control entry needed) */
+	if (strcmp(cfg->tcpCongestion, "system") != 0)
+	{
+		char got[16] = { 0 };
+		if (sesman_tcp_cc_set(client, cfg->tcpCongestion, got, sizeof(got)))
+			logmsg("%s: TCP congestion control %s (asked for %s)", peer, got, cfg->tcpCongestion);
+	}
 
 	uint8_t cr[CR_MAX];
 	const size_t len = read_connection_request(client, cr, sizeof(cr));
@@ -1505,13 +1515,19 @@ static void usage(const char* self)
 	    "                           ~/" DESKTOP_FILE ": gnome (the default),\n"
 	    "                           plasma (kde; KWin 6.8 or newer) or sway (1.12 or newer)\n"
 	    "  --headless-size <WxH>    that desktop's monitor (1920x1080)\n"
+	    "  --tcp-congestion <cc>    the clients' TCP congestion control: bbr, cubic or system\n"
+	    "                           (the kernel's, the default); one without its module: the\n"
+	    "                           kernel's, and the log says which\n"
 	    "%s",
 	    self, UDP_USAGE);
 }
 
 int main(int argc, char** argv)
 {
-	Config cfg = { .port = "3389", .shadow = SESMAN_SHADOW, .headlessSize = "1920x1080" };
+	Config cfg = { .port = "3389",
+		           .shadow = SESMAN_SHADOW,
+		           .headlessSize = "1920x1080",
+		           .tcpCongestion = "system" };
 	static const struct option options[] = { { "port", required_argument, NULL, 'p' },
 		                                     { "bind", required_argument, NULL, 'b' },
 		                                     { "socket", required_argument, NULL, 'u' },
@@ -1521,6 +1537,7 @@ int main(int argc, char** argv)
 		                                     { "headless-size", required_argument, NULL, 'z' },
 		                                     { "headless-desktop", required_argument, NULL, 'D' },
 		                                     { "udp", no_argument, NULL, 'U' },
+		                                     { "tcp-congestion", required_argument, NULL, 'C' },
 		                                     { "help", no_argument, NULL, 'h' },
 		                                     { NULL, 0, NULL, 0 } };
 	bool tcpAsked = false;
@@ -1558,6 +1575,14 @@ int main(int argc, char** argv)
 					logmsg("--headless-desktop '%s': gnome, plasma (kde) or sway", optarg);
 					return 2;
 				}
+				break;
+			case 'C':
+				if (!sesman_tcp_cc_valid(optarg))
+				{
+					logmsg("bad --tcp-congestion '%s': bbr, cubic or system", optarg);
+					return 2;
+				}
+				cfg.tcpCongestion = optarg;
 				break;
 			case 'U':
 				cfg.udp = true;
