@@ -120,6 +120,18 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL TlsHandshakeResult freerdp_tls_handshake(rdpTls* tls);
 
+	/** @brief finishes a handshake that another stack did (QUIC): takes the certificate the peer
+	 *  sent (client) or our own (server), fills PublicKey and Bindings and, as a client, verifies
+	 *  the certificate exactly as after a TLS handshake (known hosts, the VerifyCertificate
+	 *  callbacks). tls->ssl stays nullptr: there is no TLS record layer to alert on.
+	 *
+	 *  @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL TlsHandshakeResult freerdp_tls_adopt_certificate(rdpTls* tls, const X509* cert,
+	                                                               const STACK_OF(X509) * chain,
+	                                                               BOOL client);
+
 	FREERDP_LOCAL BOOL freerdp_tls_send_alert(rdpTls* tls);
 
 	WINPR_ATTR_NODISCARD

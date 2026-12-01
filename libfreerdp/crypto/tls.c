@@ -149,6 +149,9 @@ static void tls_print_new_certificate_warn(rdpCertificateStore* store, const cha
 static void tls_print_certificate_error(rdpCertificateStore* store, rdpCertificateData* stored_data,
                                         const char* hostname, UINT16 port, const char* fingerprint);
 
+WINPR_ATTR_NODISCARD
+static TlsHandshakeResult tls_finish_handshake(rdpTls* tls, rdpCertificate* cert);
+
 static void free_tls_public_key(rdpTls* tls)
 {
 	WINPR_ASSERT(tls);
@@ -1087,8 +1090,6 @@ static int bio_err_print(const char* str, size_t len, void* u)
 
 TlsHandshakeResult freerdp_tls_handshake(rdpTls* tls)
 {
-	TlsHandshakeResult ret = TLS_HANDSHAKE_ERROR;
-
 	WINPR_ASSERT(tls);
 	const long status = BIO_do_handshake(tls->bio);
 	if (status != 1)
@@ -1104,7 +1105,6 @@ TlsHandshakeResult freerdp_tls_handshake(rdpTls* tls)
 		return TLS_HANDSHAKE_CONTINUE;
 	}
 
-	int verify_status = 0;
 	rdpCertificate* cert = tls_get_certificate(tls, tls->isClientMode);
 
 	if (!cert)
@@ -1112,6 +1112,35 @@ TlsHandshakeResult freerdp_tls_handshake(rdpTls* tls)
 		WLog_ERR(TAG, "tls_get_certificate failed to return the server certificate.");
 		return TLS_HANDSHAKE_ERROR;
 	}
+
+	return tls_finish_handshake(tls, cert);
+}
+
+TlsHandshakeResult freerdp_tls_adopt_certificate(rdpTls* tls, const X509* xcert,
+                                                 const STACK_OF(X509) * chain, BOOL client)
+{
+	WINPR_ASSERT(tls);
+
+	if (!xcert)
+		return TLS_HANDSHAKE_ERROR;
+
+	tls->isClientMode = client;
+	rdpCertificate* cert = freerdp_certificate_new_from_x509(xcert, chain);
+	if (!cert)
+	{
+		WLog_ERR(TAG, "freerdp_certificate_new_from_x509 failed");
+		return TLS_HANDSHAKE_ERROR;
+	}
+	return tls_finish_handshake(tls, cert);
+}
+
+static TlsHandshakeResult tls_finish_handshake(rdpTls* tls, rdpCertificate* cert)
+{
+	TlsHandshakeResult ret = TLS_HANDSHAKE_ERROR;
+	int verify_status = 0;
+
+	WINPR_ASSERT(tls);
+	WINPR_ASSERT(cert);
 
 	do
 	{
