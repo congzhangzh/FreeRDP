@@ -475,10 +475,10 @@ if(MBEDTLS_FOUND)
 endif()
 
 # Kvazaar (BSD-3-Clause): HEVC in software, 4:2:0 and 4:4:4, 8 and 10 bit, an encoder only
-option(WITH_KVAZAAR "Encode HEVC in software with Kvazaar (pkg-config kvazaar)" OFF)
+option(WITH_KVAZAAR "Encode HEVC in software with Kvazaar" OFF)
 if(WITH_KVAZAAR)
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(KVAZAAR REQUIRED kvazaar)
+  # cmake/Findkvazaar.cmake: pkg-config, else find_path/find_library (a Windows cross build)
+  find_package(kvazaar REQUIRED)
 endif()
 
 # x265 (GPL-2.0-or-later): HEVC in software, an encoder only. A FreeRDP linked with it can only
