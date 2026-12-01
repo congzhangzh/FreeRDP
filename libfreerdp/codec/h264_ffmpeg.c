@@ -1395,17 +1395,26 @@ static void d3d11va_declined(wLog* log, const char* why)
 		           why);
 }
 
-/* The decoder's name for the log and the client's overlay, "D3D11VA (<adapter>)": one GPU per
- * process (FFmpeg's default adapter), set once, valid for the process's lifetime */
+/* The decoder's name for the log and the client's overlay, "D3D11VA (<adapter>)", and the GPU's
+ * DXVA HEVC profiles for the decoder line: one GPU per process (FFmpeg's default adapter), set
+ * once, valid for the process's lifetime */
 static char d3d11vaName[192] = "D3D11VA";
+static char d3d11vaProfiles[160] = WINPR_C_ARRAY_INIT;
 static INIT_ONCE d3d11vaNamed = INIT_ONCE_STATIC_INIT;
+
+typedef struct
+{
+	const char* adapter;
+	const char* profiles;
+} D3D11VA_FOUND;
 
 static BOOL CALLBACK d3d11va_name(WINPR_ATTR_UNUSED PINIT_ONCE once, PVOID param,
                                   WINPR_ATTR_UNUSED PVOID* context)
 {
-	const char* adapter = (const char*)param;
-	if (adapter && adapter[0])
-		(void)_snprintf(d3d11vaName, sizeof(d3d11vaName), "D3D11VA (%s)", adapter);
+	const D3D11VA_FOUND* found = (const D3D11VA_FOUND*)param;
+	if (found->adapter[0])
+		(void)_snprintf(d3d11vaName, sizeof(d3d11vaName), "D3D11VA (%s)", found->adapter);
+	(void)_snprintf(d3d11vaProfiles, sizeof(d3d11vaProfiles), "%s", found->profiles);
 	return TRUE;
 }
 
@@ -1428,11 +1437,11 @@ static BOOL d3d11va_usable(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys)
 		d3d11va_declined(h264->log, why);
 		return FALSE;
 	}
-	if (!InitOnceExecuteOnce(&d3d11vaNamed, d3d11va_name, adapter, nullptr))
+	D3D11VA_FOUND found = { .adapter = adapter, .profiles = profiles };
+	if (!InitOnceExecuteOnce(&d3d11vaNamed, d3d11va_name, &found, nullptr))
 		return FALSE;
 	h264->decoderName = d3d11vaName;
-	WLog_Print(h264->log, WLOG_DEBUG, "HEVC decoder: %s, DXVA HEVC profiles: %s", d3d11vaName,
-	           profiles);
+	h264->decoderProfiles = d3d11vaProfiles;
 	return TRUE;
 }
 #endif

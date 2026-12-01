@@ -108,6 +108,9 @@ extern "C"
 		BOOL decoderNamed; /**< the log has named the decoder since it was selected */
 		const char* decoderName; /**< the decoder's name when the subsystem's is not enough
 		                          *   ("D3D11VA (<adapter>)"), process lifetime; nullptr: its */
+		const char* decoderProfiles; /**< what the decoder's hardware has, for the decoder line
+		                              *   ("Main, Main 10, ..."), process lifetime; nullptr: no
+		                              *   list */
 		FREERDP_DECODE_HARDWARE encoderHardware; /* set by the subsystem that says */
 		UINT64 framesEncoded; /**< pictures the subsystem encoded (h264_subsystem_compress) */
 		BOOL encoded444;      /**< the last H.264 picture was AVC444's (avc444_compress) */
