@@ -131,10 +131,14 @@ static BOOL kvazaar_open(H264_CONTEXT* h264, H264_CONTEXT_KVAZAAR* sys)
 	    !kvazaar_set(h264, sys, "colormatrix", "bt709"))
 		return FALSE;
 
-	/* constant quality by default; a bit rate keeps the encoder from looking ahead */
+	/* constant quality by default. A bit rate alone picks Kvazaar's ABR rate control, which
+	 * sets --lookahead 20 whatever we ask (kvazaar 9657b0ba, encoder.c: "explicit_tools"): 20
+	 * pictures held back, none out with --owf 0. The lambda rate control works picture by
+	 * picture. */
 	if (h264->RateControlMode == H264_RATECONTROL_VBR)
 	{
 		if (!kvazaar_set_uint(h264, sys, "bitrate", h264->BitRate) ||
+		    !kvazaar_set(h264, sys, "rc-algorithm", "lambda") ||
 		    !kvazaar_set(h264, sys, "lookahead", "0"))
 			return FALSE;
 	}

@@ -108,9 +108,23 @@ static int sps_chroma_format(const BYTE* data, size_t size)
 		if (!read_bits(&br, 4, &v) || !read_bits(&br, 3, &maxSubLayersMinus1) ||
 		    !read_bits(&br, 1, &v))
 			return -1;
-		if (maxSubLayersMinus1 != 0)
-			return -1; /* sub layer profile/level not parsed here */
-		br.bit += 96;  /* general profile_tier_level: 88 bits + general_level_idc */
+		br.bit += 96; /* general profile_tier_level: 88 bits + general_level_idc */
+		/* the sub layers' (H.265 7.3.3): Kvazaar 2.3+ writes them */
+		BOOL profilePresent[8] = WINPR_C_ARRAY_INIT;
+		BOOL levelPresent[8] = WINPR_C_ARRAY_INIT;
+		for (UINT32 x = 0; x < maxSubLayersMinus1; x++)
+		{
+			UINT32 p = 0;
+			UINT32 l = 0;
+			if (!read_bits(&br, 1, &p) || !read_bits(&br, 1, &l))
+				return -1;
+			profilePresent[x] = p != 0;
+			levelPresent[x] = l != 0;
+		}
+		if (maxSubLayersMinus1 > 0)
+			br.bit += 2ull * (8u - maxSubLayersMinus1); /* reserved_zero_2bits */
+		for (UINT32 x = 0; x < maxSubLayersMinus1; x++)
+			br.bit += (profilePresent[x] ? 88u : 0u) + (levelPresent[x] ? 8u : 0u);
 		if (!read_ue(&br, &v) || !read_ue(&br, &v))
 			return -1;
 		return (int)v;
