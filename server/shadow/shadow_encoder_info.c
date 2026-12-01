@@ -72,8 +72,10 @@ static void shadow_encoder_info_line(const ASTATS_ENCODER* named, char* line, si
 		hardware = "hardware";
 	else if (named->hardware == FREERDP_DECODE_HARDWARE_NO)
 		hardware = "software";
+	/* HEVC always names its depth, as Kvazaar's and x265's own lines did ("HEVC 8-bit encoder:
+	 * Kvazaar (software)", which the kit's checks look for); the others only above 8 bits */
 	char depth[16] = WINPR_C_ARRAY_INIT;
-	if (named->bitDepth > 8)
+	if ((named->bitDepth > 8) || ((strcmp(named->codec, "HEVC") == 0) && (named->bitDepth > 0)))
 		(void)_snprintf(depth, sizeof(depth), " %" PRIu8 "-bit", named->bitDepth);
 	/* the same words as the codecs' own lines: "HEVC 4:4:4 10-bit encoder: Kvazaar (software)" */
 	(void)_snprintf(line, size, "%s%s%s encoder: %s (%s)", named->codec,

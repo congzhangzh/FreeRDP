@@ -61,8 +61,9 @@ extern "C"
 	                                              const BOOL valid[SHADOW_ENCODER_KINDS],
 	                                              char* line, size_t size);
 
-	/** Once a period (shadow_client_gfx_stats): names the encoder in the log when it is new or
-	 *  changed, and tells the client over FreeRDP::Advanced::Stats once its channel is open. */
+	/** At each pass of the client's loop (shadow_client_gfx_stats), cheap: names the encoder in
+	 *  the log when it is new or changed (at its first picture), and tells the client over
+	 *  FreeRDP::Advanced::Stats once its channel is open. */
 	FREERDP_LOCAL void shadow_encoder_info_check(rdpShadowClient* client);
 
 #ifdef __cplusplus

@@ -4292,9 +4292,11 @@ static void shadow_client_gfx_stats(rdpShadowClient* client)
 	const UINT32 seconds = client->server ? client->server->statsPeriod : 0;
 	const UINT64 periodMs = 1000ull * ((seconds > 0) ? seconds : SHADOW_GFX_STATS_DEFAULT_SECONDS);
 	const UINT64 now = GetTickCount64();
+	/* every pass, not once a period: the encoder is named at its first picture, as the codecs'
+	 * own lines were (a short session may end before its first period) */
+	shadow_encoder_info_check(client);
 	if (now - encoder->statsLogged < periodMs)
 		return;
-	shadow_encoder_info_check(client);
 	if ((encoder->statsLogged != 0) && ((seconds > 0) || shadow_gfx_stats_debug()))
 		shadow_gfx_stats_write(&encoder->gfxStats, encoder->maxInFlight,
 		                       encoder->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT,

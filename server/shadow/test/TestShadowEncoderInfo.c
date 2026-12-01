@@ -81,6 +81,23 @@ int TestShadowEncoderInfo(int argc, char* argv[])
 	/* a period without pictures: nothing */
 	CHECK(!shadow_encoder_info_update(&state, infos, valid, line, sizeof(line)));
 
+	/* 8-bit HEVC names its depth too: the kit's checks look for Kvazaar's own words
+	 * (test/linux-host/inside.sh, kit.yml: "HEVC 8-bit encoder: Kvazaar (software)") */
+	infos[SHADOW_ENCODER_HEVC].chroma = 420;
+	infos[SHADOW_ENCODER_HEVC].bitDepth = 8;
+	infos[SHADOW_ENCODER_HEVC].frames = 20;
+	CHECK(shadow_encoder_info_update(&state, infos, valid, line, sizeof(line)));
+	CHECK(strcmp(line, "HEVC 8-bit encoder: Kvazaar (software)") == 0);
+	infos[SHADOW_ENCODER_HEVC].chroma = 444;
+	infos[SHADOW_ENCODER_HEVC].frames = 21;
+	CHECK(shadow_encoder_info_update(&state, infos, valid, line, sizeof(line)));
+	CHECK(strcmp(line, "HEVC 4:4:4 8-bit encoder: Kvazaar (software)") == 0);
+	infos[SHADOW_ENCODER_HEVC].chroma = 420;
+	infos[SHADOW_ENCODER_HEVC].bitDepth = 10;
+	infos[SHADOW_ENCODER_HEVC].frames = 22;
+	CHECK(shadow_encoder_info_update(&state, infos, valid, line, sizeof(line)));
+	CHECK(strcmp(line, "HEVC 10-bit encoder: Kvazaar (software)") == 0);
+
 	/* the server goes over to H.264 (AVC444): a new line, and the client is told again */
 	infos[SHADOW_ENCODER_H264].chroma = 444;
 	infos[SHADOW_ENCODER_H264].frames = 2;
