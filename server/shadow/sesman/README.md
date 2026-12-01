@@ -30,20 +30,20 @@ redirected).
 
 ## Build
 
-`-DWITH_SHADOW_MUTTER=ON -DWITH_SHADOW_SESMAN=ON` (Linux), and `-DWITH_SHADOW_KWIN=ON` for
-KDE Plasma (either backend is enough to build it). Headless GNOME sessions use the Mutter
-backend's virtual monitor (`FREERDP_SHADOW_MUTTER_VIRTUAL`), so the clients draw the cursor.
-Needs Mutter >= 45 for GNOME, KWin >= 6.8 for Plasma, systemd (logind, user managers,
-`systemd-run --machine=<user>@.host`) and PAM.
+`-DWITH_SHADOW_MUTTER=ON -DWITH_SHADOW_SESMAN=ON` (Linux), `-DWITH_SHADOW_KWIN=ON` for KDE
+Plasma and `-DWITH_SHADOW_WLROOTS=ON` for sway (any one backend is enough to build it). Headless
+GNOME sessions use the Mutter backend's virtual monitor (`FREERDP_SHADOW_MUTTER_VIRTUAL`), so
+the clients draw the cursor. Needs Mutter >= 45 for GNOME, KWin >= 6.8 for Plasma, sway >= 1.12
+for sway, systemd (logind, user managers, `systemd-run --machine=<user>@.host`) and PAM.
 
 ## Choosing the desktop
 
 A headless session the session manager starts is `--headless-desktop` (`gnome` by default),
 unless the user chose another in `~/.config/freerdp/sesman/desktop`, one word: `gnome`,
-`plasma` (`kde` means the same) or `sway` (not supported yet). The file is read as the user,
+`plasma` (`kde` means the same) or `sway`. The file is read as the user,
 at each new session; a missing file means `--headless-desktop`, and an unknown word means
 `--headless-desktop` plus one log line. The choice is only for a new session: a user who
-already runs GNOME Shell, or a Plasma of the session manager's, gets that one.
+already runs GNOME Shell, or a Plasma or sway of the session manager's, gets that one.
 
 A Plasma session is KWin on its virtual backend at `--headless-size`, with Plasma's classic
 boot (`/run/freerdp-sesman/plasma/startkderc`, first in `XDG_CONFIG_DIRS`), as the system
@@ -52,11 +52,18 @@ OpenGL: KWin 6.8 and newer render in software through `/dev/udmabuf` (the user m
 to open it), older ones need a DRM render node. A Plasma the user started (a local login) is
 refused for now: only the session manager's own Plasma sessions are shared.
 
+A sway session is sway on wlroots' headless backend with its pixman renderer (no GPU, no
+device) and no input devices but the shadow server's virtual ones, as the system unit
+`freerdp-sesman-sway-<user>`; the user's own sway configuration applies, else the system's.
+Its output follows the client's size and monitors (the shadow server's wlroots subsystem,
+through sway's IPC for extra monitors). A sway the user started is refused for now, as Plasma.
+
 ## Headless sessions
 
 A headless desktop started by the session manager keeps running after the client leaves,
 so the next connection finds the same desktop. It ends when the user logs out
-in it, or with `systemctl stop freerdp-sesman-gnome-<user>` (`freerdp-sesman-plasma-<user>`).
+in it, or with `systemctl stop freerdp-sesman-gnome-<user>` (`freerdp-sesman-plasma-<user>`,
+`freerdp-sesman-sway-<user>`).
 
 An update of the shadow server takes effect at the next connection: the session manager
 sees that the running program is gone from disk and restarts it. The desktop stays; a client
