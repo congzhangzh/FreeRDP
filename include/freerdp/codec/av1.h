@@ -55,8 +55,14 @@ extern "C"
 		FREERDP_AV1_CONTEXT_OPTION_TILE_COLUMNS, /**< log2 of the tile columns, 0 (one) to 6;
 		                                             the threads write the tiles' bitstreams
 		                                             side by side */
-		FREERDP_AV1_CONTEXT_OPTION_BACKEND       /**< FREERDP_AV1_BACKEND_*, encoder and decoder;
+		FREERDP_AV1_CONTEXT_OPTION_BACKEND,      /**< FREERDP_AV1_BACKEND_*, encoder and decoder;
 		                                              from the next freerdp_av1_context_reset() */
+		/** the target bit rate (kbit/s) of an encoder that runs, changed in place: no reset and
+		 *  no key frame. FALSE when this encoder can't (a hardware encoder without it, or
+		 *  FREERDP_AV1_Q, which has no target), and nothing changes. Before the encoder runs,
+		 *  use FREERDP_AV1_CONTEXT_OPTION_BITRATE.
+		 *  @since version 3.35.0 */
+		FREERDP_AV1_CONTEXT_OPTION_BITRATE_LIVE
 	} FREERDP_AV1_CONTEXT_OPTION;
 
 	/** Which AV1 implementation goes first (FREERDP_AV1_CONTEXT_OPTION_BACKEND). */

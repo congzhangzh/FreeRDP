@@ -733,6 +733,24 @@ fail:
 	return rc;
 }
 
+BOOL av1_mf_set_kbps(AV1_MF* enc, UINT32 kbps)
+{
+	WINPR_ASSERT(enc);
+	if (!enc->rateFollows || (kbps == 0))
+		return FALSE;
+	/* the same scaling by the real frame rate as follow_frame_rate() */
+	const double want = kbps * 1000.0 * AV1_MF_FRAME_RATE * enc->frameMs / 1000.0;
+	if ((want < 1000.0) || (want > (double)UINT32_MAX))
+		return FALSE;
+	const HRESULT hr =
+	    set_ui4(enc, &sCODECAPI_AVEncCommonMeanBitRate, (UINT32)want, "AVEncCommonMeanBitRate");
+	if (FAILED(hr))
+		return FALSE;
+	enc->kbps = kbps;
+	enc->meanBitRate = (UINT32)want;
+	return TRUE;
+}
+
 /* the mean bit rate for the real frame rate: target x nominal rate x mean frame duration */
 static void follow_frame_rate(AV1_MF* enc, UINT32 durationMs)
 {

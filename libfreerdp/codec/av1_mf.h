@@ -49,6 +49,10 @@ AV1_MF* av1_mf_new(wLog* log, UINT32 width, UINT32 height, AV1_MF_RATE rate, UIN
 INT32 av1_mf_device(const AV1_MF* enc);
 void av1_mf_free(AV1_MF* enc);
 
+/** A new target bit rate while encoding, no new key frame (a rate mode only).
+ *  @return FALSE when the encoder takes no new mean bit rate (or is in its quality mode) */
+BOOL av1_mf_set_kbps(AV1_MF* enc, UINT32 kbps);
+
 /** The encoder's name (UTF-8), for the log. */
 const char* av1_mf_name(const AV1_MF* enc);
 
