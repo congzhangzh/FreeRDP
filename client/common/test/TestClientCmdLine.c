@@ -430,7 +430,15 @@ static BOOL check_gfx_hevc(const rdpSettings* settings, BOOL hevc444, UINT32 ord
 
 static BOOL check_settings_gfx_hevc_i444(rdpSettings* settings)
 {
-	return check_gfx_hevc(settings, TRUE, RDPGFX_CODEC_ORDER_HEVC, FALSE, FALSE);
+	return check_gfx_hevc(settings, TRUE, RDPGFX_CODEC_ORDER_HEVC, FALSE, FALSE) &&
+	       (freerdp_settings_get_uint32(settings, FreeRDP_GfxHEVCBitDepth) == 0);
+}
+
+/* HEVC:i444:8: 8-bit asked for (the client says nothing of 10-bit) */
+static BOOL check_settings_gfx_hevc_i444_8(rdpSettings* settings)
+{
+	return check_gfx_hevc(settings, TRUE, RDPGFX_CODEC_ORDER_HEVC, FALSE, FALSE) &&
+	       (freerdp_settings_get_uint32(settings, FreeRDP_GfxHEVCBitDepth) == 8);
 }
 
 /* HEVC alone: the others not offered (like /gfx:AV1) */
@@ -1166,6 +1174,14 @@ static const test tests[] = {
 	  check_settings_gfx_av1_i420,
 	  { "testfreerdp", "/gfx:AV1:i420", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_av1_i420,
+	  { "testfreerdp", "/gfx:AV1:i420:8", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/gfx:AV1:i444:10", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
 	/* a default set before (an .rdp file) goes when the command line picks a codec */
 	{ 0,
 	  check_settings_gfx_av1,
@@ -1195,6 +1211,14 @@ static const test tests[] = {
 	{ 0,
 	  check_settings_gfx_hevc_i420,
 	  { "testfreerdp", "/gfx:HEVC:i420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_hevc_i444_8,
+	  { "testfreerdp", "/gfx:HEVC:i444:8", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/gfx:HEVC:i444:9", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #if defined(WITH_GFX_AV1) && defined(WITH_GFX_H264)
 	{ 0,

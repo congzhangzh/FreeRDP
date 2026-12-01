@@ -38,6 +38,7 @@
 #include <freerdp/addin.h>
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/settings.h>
+#include <freerdp/codecs.h>
 #include <freerdp/client.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/channels/drdynvc.h>
@@ -2587,6 +2588,85 @@ static int parse_tls_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_
 	return 0;
 }
 
+/* <codec>:<i420|i444>[:<8|10>], the codec's name given ("hevc", "av1", "av2"): TRUE when val is one
+ * of them, with its chroma and its bit depth (0 when not named: the best the client decodes) */
+static BOOL parse_gfx_codec_mode(const char* val, const char* codec, BOOL* i444, UINT32* depth)
+{
+	WINPR_ASSERT(val);
+	WINPR_ASSERT(codec);
+	WINPR_ASSERT(i444);
+	WINPR_ASSERT(depth);
+
+	const size_t n = strlen(codec);
+	if ((_strnicmp(val, codec, n) != 0) || (val[n] != ':'))
+		return FALSE;
+	const char* mode = &val[n + 1];
+	if (_strnicmp(mode, "i420", 4) == 0)
+		*i444 = FALSE;
+	else if (_strnicmp(mode, "i444", 4) == 0)
+		*i444 = TRUE;
+	else
+		return FALSE;
+	const char* bits = &mode[4];
+	if (*bits == '\0')
+		*depth = 0;
+	else if (strcmp(bits, ":8") == 0)
+		*depth = 8;
+	else if (strcmp(bits, ":10") == 0)
+		*depth = 10;
+	else
+		return FALSE;
+	return TRUE;
+}
+
+/* HEVC:<chroma>:10 needs a 10-bit decoder here, or the client does not start: it says which modes
+ * this computer can decode instead (its own probe) */
+static BOOL hevc_10bit_decodable(BOOL i444)
+{
+	const FreeRDP_CodecFlags want =
+	    i444 ? FREERDP_CODEC_HEVC_I444_10BIT : FREERDP_CODEC_HEVC_I420_10BIT;
+	if (freerdp_codec_supported(nullptr, want, FALSE))
+		return TRUE;
+
+	const struct
+	{
+		FreeRDP_CodecFlags codec;
+		const char* name;
+	} modes[] = { { FREERDP_CODEC_HEVC_I444, "HEVC:i444:8" },
+		          { FREERDP_CODEC_HEVC_I420_10BIT, "HEVC:i420:10" },
+		          { FREERDP_CODEC_HEVC_I420, "HEVC:i420:8" } };
+	const char* alt[ARRAYSIZE(modes)] = WINPR_C_ARRAY_INIT;
+	size_t count = 0;
+	for (size_t x = 0; x < ARRAYSIZE(modes); x++)
+	{
+		if ((modes[x].codec != want) && freerdp_codec_supported(nullptr, modes[x].codec, FALSE))
+			alt[count++] = modes[x].name;
+	}
+
+	char ask[128] = WINPR_C_ARRAY_INIT;
+	size_t used = 0;
+	for (size_t x = 0; x < count; x++)
+	{
+		const char* sep = (x == 0) ? "Ask for " : ((x + 1 == count) ? " or " : ", ");
+		const int rc = _snprintf(&ask[used], sizeof(ask) - used, "%s%s", sep, alt[x]);
+		if ((rc < 0) || ((size_t)rc >= sizeof(ask) - used))
+			break;
+		used += (size_t)rc;
+	}
+	if (count > 0)
+		WLog_ERR(TAG,
+		         "This computer can't decode HEVC %s 10-bit, so the client did not start. %s, or "
+		         "leave the bit depth out to get the best this computer can decode.",
+		         i444 ? "4:4:4" : "4:2:0", ask);
+	else
+		WLog_ERR(
+		    TAG,
+		    "This computer can't decode HEVC %s 10-bit, so the client did not start. Leave the "
+		    "bit depth out to get the best this computer can decode.",
+		    i444 ? "4:4:4" : "4:2:0");
+	return FALSE;
+}
+
 int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg, BOOL* codecNamed)
 {
 	WINPR_ASSERT(settings);
@@ -2739,18 +2819,21 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 					const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
 					if (bval == PARSE_FAIL)
 					{
-						if (_stricmp("av1:i420", val) == 0)
+						BOOL i444 = FALSE;
+						UINT32 depth = 0;
+						if (!parse_gfx_codec_mode(val, "av1", &i444, &depth))
+							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+						else if (depth == 10)
 						{
-							enabled = TRUE;
-							profile = 0;
-						}
-						else if (_stricmp("av1:i444", val) == 0)
-						{
-							enabled = TRUE;
-							profile = 1;
+							WLog_ERR(TAG, "AV1 10-bit is not supported yet. Ask for AV1:i444 or "
+							              "AV1:i420 (8-bit).");
+							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 						}
 						else
-							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+						{
+							enabled = TRUE;
+							profile = i444 ? 1 : 0;
+						}
 					}
 					else
 						enabled = bval != PARSE_OFF;
@@ -2781,18 +2864,21 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 					const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
 					if (bval == PARSE_FAIL)
 					{
-						if (_stricmp("av2:i420", val) == 0)
+						BOOL i444 = FALSE;
+						UINT32 depth = 0;
+						if (!parse_gfx_codec_mode(val, "av2", &i444, &depth))
+							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+						else if (depth == 10)
 						{
-							enabled = TRUE;
-							profile = 0;
-						}
-						else if (_stricmp("av2:i444", val) == 0)
-						{
-							enabled = TRUE;
-							profile = 1;
+							WLog_ERR(TAG, "AV2 10-bit is not supported yet. Ask for AV2:i444 or "
+							              "AV2:i420 (8-bit).");
+							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 						}
 						else
-							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+						{
+							enabled = TRUE;
+							profile = i444 ? 1 : 0;
+						}
 					}
 					else
 						enabled = bval != PARSE_OFF; /* a bare AV2 turns it on */
@@ -2821,32 +2907,32 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 					const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
 					if (bval == PARSE_FAIL)
 					{
-						if (_stricmp("hevc:i420", val) == 0)
-						{
-							GfxHEVC = TRUE;
-							if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, TRUE))
-								rc = COMMAND_LINE_ERROR;
-							else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
-							                                    FALSE))
-								rc = COMMAND_LINE_ERROR;
-						}
-						else if (_stricmp("hevc:i444", val) == 0)
-						{
-							GfxHEVC = TRUE;
-							if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, TRUE))
-								rc = COMMAND_LINE_ERROR;
-							else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
-							                                    TRUE))
-								rc = COMMAND_LINE_ERROR;
-						}
-						else
+						BOOL i444 = FALSE;
+						UINT32 depth = 0;
+						if (!parse_gfx_codec_mode(val, "hevc", &i444, &depth))
 							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+						else
+						{
+							/* :8 the client does not say it decodes 10-bit (no FRDP_3), :10 it
+							 * must be able to; none, the best it decodes */
+							GfxHEVC = TRUE;
+							if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, TRUE) ||
+							    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
+							                               i444) ||
+							    !freerdp_settings_set_uint32(settings, FreeRDP_GfxHEVCBitDepth,
+							                                 depth))
+								rc = COMMAND_LINE_ERROR;
+							else if ((depth == 10) && !hevc_10bit_decodable(i444))
+								rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+						}
 					}
 					else
 					{
 						GfxHEVC = bval != PARSE_OFF;
 						if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, GfxHEVC) ||
-						    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444, GfxHEVC))
+						    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
+						                               GfxHEVC) ||
+						    !freerdp_settings_set_uint32(settings, FreeRDP_GfxHEVCBitDepth, 0))
 							rc = COMMAND_LINE_ERROR;
 					}
 					/* HEVC named and on is a pick too: the codecs not named are not offered */

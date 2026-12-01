@@ -297,6 +297,9 @@ BOOL freerdp_settings_get_bool(WINPR_ATTR_UNUSED const rdpSettings* settings,
 		case FreeRDP_GfxCodecHEVC444:
 			return settings->GfxCodecHEVC444;
 
+		case FreeRDP_GfxCodecStrict:
+			return settings->GfxCodecStrict;
+
 		case FreeRDP_GfxH264:
 			return settings->GfxH264;
 
@@ -1010,6 +1013,10 @@ BOOL freerdp_settings_set_bool(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_GfxCodecHEVC444:
 			settings->GfxCodecHEVC444 = cnv.c;
+			break;
+
+		case FreeRDP_GfxCodecStrict:
+			settings->GfxCodecStrict = cnv.c;
 			break;
 
 		case FreeRDP_GfxH264:
@@ -1849,6 +1856,9 @@ UINT32 freerdp_settings_get_uint32(WINPR_ATTR_UNUSED const rdpSettings* settings
 		case FreeRDP_GfxCodecOrder:
 			return settings->GfxCodecOrder;
 
+		case FreeRDP_GfxHEVCBitDepth:
+			return settings->GfxHEVCBitDepth;
+
 		case FreeRDP_GlyphSupportLevel:
 			return settings->GlyphSupportLevel;
 
@@ -2328,6 +2338,10 @@ BOOL freerdp_settings_set_uint32(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_GfxCodecOrder:
 			settings->GfxCodecOrder = cnv.c;
+			break;
+
+		case FreeRDP_GfxHEVCBitDepth:
+			settings->GfxHEVCBitDepth = cnv.c;
 			break;
 
 		case FreeRDP_GlyphSupportLevel:

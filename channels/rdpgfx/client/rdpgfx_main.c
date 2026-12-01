@@ -653,7 +653,8 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 	    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I444, FALSE);
 
 	/* FreeRDP's HEVC information, first in the list: info only, a server never confirms it */
-	if (hevc && !rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_3))
+	if (hevc && !rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_3) &&
+	    (freerdp_settings_get_uint32(gfx->rdpcontext->settings, FreeRDP_GfxHEVCBitDepth) != 8))
 	{
 		const BOOL tenBit =
 		    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I420_10BIT, FALSE) &&

@@ -238,19 +238,20 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "],mask:<value>,small-cache[:on|off],thin-client[:on|off],progressive[:on|"
 	  "off],frame-ack[:on|off]"
 #if defined(WITH_GFX_AV1)
-	  ",AV1[:on|off|i444|i420]"
+	  ",AV1[:on|off|i444|i420][:8]"
 #endif
 #if defined(WITH_GFX_AV2)
-	  ",AV2[:on|off|i444|i420]"
+	  ",AV2[:on|off|i444|i420][:8]"
 #endif
 #if defined(WITH_GFX_AZURE)
-	  ",HEVC[:on|off|i420|i444]"
+	  ",HEVC[:on|off|i420|i444][:8|10]"
 #endif
 	  "]",
 	  nullptr, nullptr, -1, nullptr,
 	  "RDP8 graphics pipeline. The codecs named are the ones offered, the first one preferred "
 	  "(/gfx:HEVC:i420,AV1,AVC420); naming none offers the build's own order, HEVC, AV1, AV2, "
-	  "then the others" },
+	  "then the others. A chroma may name a bit depth: HEVC:i444:10, HEVC:i420:8 (no 10-bit asked "
+	  "for); without one, the best this client decodes. AV1 and AV2 are 8-bit" },
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "gfx-h264", COMMAND_LINE_VALUE_OPTIONAL, "[[AVC420|AVC444],mask:<value>]", nullptr, nullptr,
 	  -1, nullptr, "[DEPRECATED, use /gfx:avc420] RDP8.1 graphics pipeline using H264 codec" },

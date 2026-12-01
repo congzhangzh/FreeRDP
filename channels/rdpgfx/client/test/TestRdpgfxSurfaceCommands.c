@@ -81,6 +81,8 @@ static UINT32 testAvProfile = 1;
 /* FreeRDP_GfxCodecHEVC and FreeRDP_GfxCodecHEVC444 for the next test_open() */
 static BOOL testHevc = FALSE;
 static BOOL testHevc444 = FALSE;
+/* FreeRDP_GfxHEVCBitDepth for the next test_open(): 0 the best, 8 (HEVC:...:8) */
+static UINT32 testHevcDepth = 0;
 
 static test_seen seen = WINPR_C_ARRAY_INIT;
 
@@ -383,6 +385,8 @@ static BOOL test_open(test_session* session, UINT32 version, wStream* s)
 	    freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxCodecHEVC, testHevc));
 	TEST_CHECK(freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxCodecHEVC444,
 	                                     testHevc444));
+	TEST_CHECK(freerdp_settings_set_uint32(session->context->settings, FreeRDP_GfxHEVCBitDepth,
+	                                       testHevcDepth));
 #endif
 
 	PDVC_PLUGIN_ENTRY pluginEntry = WINPR_FUNC_PTR_CAST(
@@ -748,47 +752,53 @@ static BOOL test_hevc_10bit_offer(wStream* s)
 {
 	const UINT32 orders[] = { 0, RDPGFX_CODEC_ORDER_HEVC | (RDPGFX_CODEC_ORDER_AVC444 << 4),
 		                      RDPGFX_CODEC_ORDER_AVC444 | (RDPGFX_CODEC_ORDER_HEVC << 4) };
-	for (UINT32 hevc = 0; hevc <= 1; hevc++)
-	{
-		for (UINT32 i444 = 0; i444 <= 1; i444++)
+	const UINT32 depths[] = { 0, 8 }; /* the best, or 8-bit asked for: then never FRDP_3 */
+	for (size_t dd = 0; dd < ARRAYSIZE(depths); dd++)
+		for (UINT32 hevc = 0; hevc <= 1; hevc++)
 		{
-			for (size_t o = 0; o < ARRAYSIZE(orders); o++)
+			for (UINT32 i444 = 0; i444 <= 1; i444++)
 			{
-				test_session session = WINPR_C_ARRAY_INIT;
-				testHevc = hevc ? TRUE : FALSE;
-				testHevc444 = i444 ? TRUE : FALSE;
-				testCodecOrder = orders[o];
-				TEST_CHECK(test_open(&session, RDPGFX_CAPVERSION_107, s));
-				rdpContext* ctx = session.context;
-				const BOOL offered444 =
-				    i444 && freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I444, FALSE);
-				const BOOL want =
-				    hevc && freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I420, FALSE) &&
-				    freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I420_10BIT, FALSE) &&
-				    (!offered444 ||
-				     freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I444_10BIT, FALSE));
-				test_close(&session);
-
-				UINT32 flags = 0;
-				const BOOL has = offered_flags(RDPGFX_CAPVERSION_FRDP_3, &flags);
-				(void)fprintf(stderr,
-				              "HEVC %s, 4:4:4 %s, order 0x%" PRIx32 ": FRDP_3 %s at %" PRIu32
-				              " of %" PRIu32 ", flags 0x%08" PRIx32 "\n",
-				              hevc ? "on" : "off", i444 ? "on" : "off", orders[o],
-				              has ? "offered" : "not offered",
-				              caps_position(RDPGFX_CAPVERSION_FRDP_3), seen.capsCount, flags);
-				TEST_CHECK(has == want);
-				if (has)
+				for (size_t o = 0; o < ARRAYSIZE(orders); o++)
 				{
-					TEST_CHECK(caps_position(RDPGFX_CAPVERSION_FRDP_3) == 0);
-					TEST_CHECK(flags == RDPGFX_CAPS_FLAG_HEVC_10BIT);
+					test_session session = WINPR_C_ARRAY_INIT;
+					testHevc = hevc ? TRUE : FALSE;
+					testHevc444 = i444 ? TRUE : FALSE;
+					testHevcDepth = depths[dd];
+					testCodecOrder = orders[o];
+					TEST_CHECK(test_open(&session, RDPGFX_CAPVERSION_107, s));
+					rdpContext* ctx = session.context;
+					const BOOL offered444 =
+					    i444 && freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I444, FALSE);
+					const BOOL want =
+					    (depths[dd] != 8) && hevc &&
+					    freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I420, FALSE) &&
+					    freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I420_10BIT, FALSE) &&
+					    (!offered444 ||
+					     freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I444_10BIT, FALSE));
+					test_close(&session);
+
+					UINT32 flags = 0;
+					const BOOL has = offered_flags(RDPGFX_CAPVERSION_FRDP_3, &flags);
+					(void)fprintf(stderr,
+					              "HEVC %s, 4:4:4 %s, depth %" PRIu32 ", order 0x%" PRIx32
+					              ": FRDP_3 %s at %" PRIu32 " of %" PRIu32 ", flags 0x%08" PRIx32
+					              "\n",
+					              hevc ? "on" : "off", i444 ? "on" : "off", depths[dd], orders[o],
+					              has ? "offered" : "not offered",
+					              caps_position(RDPGFX_CAPVERSION_FRDP_3), seen.capsCount, flags);
+					TEST_CHECK(has == want);
+					if (has)
+					{
+						TEST_CHECK(caps_position(RDPGFX_CAPVERSION_FRDP_3) == 0);
+						TEST_CHECK(flags == RDPGFX_CAPS_FLAG_HEVC_10BIT);
+					}
+					TEST_CHECK(classic_ascending());
 				}
-				TEST_CHECK(classic_ascending());
 			}
 		}
-	}
 	testHevc = FALSE;
 	testHevc444 = FALSE;
+	testHevcDepth = 0;
 	testCodecOrder = 0;
 	return TRUE;
 }

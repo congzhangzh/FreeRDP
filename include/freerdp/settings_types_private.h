@@ -813,7 +813,11 @@ struct rdp_settings
 		                                                     * @since version 3.34.0 */
 	SETTINGS_DEPRECATED(ALIGN64 char* GfxCodecFirst);       /** 3859
 		                                                     * @since version 3.34.0 */
-	UINT64 padding3904[3904 - 3860];                        /* 3860 */
+	SETTINGS_DEPRECATED(ALIGN64 UINT32 GfxHEVCBitDepth);    /** 3860
+		                                                     * @since version 3.35.0 */
+	SETTINGS_DEPRECATED(ALIGN64 BOOL GfxCodecStrict);       /** 3861
+		                                                     * @since version 3.35.0 */
+	UINT64 padding3904[3904 - 3862];                        /* 3862 */
 
 	/**
 	 * Caches
