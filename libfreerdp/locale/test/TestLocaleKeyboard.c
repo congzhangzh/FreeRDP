@@ -390,6 +390,51 @@ static BOOL test_init(void)
 	return TRUE;
 }
 
+/* freerdp_keyboard_get_xkb_layout_from_id: an RDP layout id to its xkb layout and variant */
+static BOOL test_xkb_layout(DWORD id, const char* wantLayout, const char* wantVariant)
+{
+	const char* layout = nullptr;
+	const char* variant = nullptr;
+	const BOOL found = freerdp_keyboard_get_xkb_layout_from_id(id, &layout, &variant);
+	if (!wantLayout)
+	{
+		if (found)
+		{
+			(void)fprintf(stderr, "[%s] 0x%08" PRIx32 ": no layout expected, got %s\n", __func__,
+			              id, layout);
+			return FALSE;
+		}
+		return TRUE;
+	}
+	if (!found || !layout || (strcmp(layout, wantLayout) != 0) ||
+	    ((wantVariant == nullptr) != (variant == nullptr)) ||
+	    (wantVariant && (strcmp(variant, wantVariant) != 0)))
+	{
+		(void)fprintf(stderr, "[%s] 0x%08" PRIx32 ": want %s(%s), got %s(%s)\n", __func__, id,
+		              wantLayout, wantVariant ? wantVariant : "", layout ? layout : "-",
+		              variant ? variant : "");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL test_xkb_layouts(void)
+{
+	/* several xkb layouts share an id (fr and ma, de and at): the id's country first */
+	return test_xkb_layout(0x00000409, "us", nullptr) &&
+	       test_xkb_layout(0x0000040C, "fr", nullptr) &&
+	       test_xkb_layout(0x00000407, "de", nullptr) &&
+	       test_xkb_layout(0x00000809, "gb", nullptr) &&
+	       test_xkb_layout(0x00020409, "us", "intl") &&
+	       test_xkb_layout(0x00000411, "jp", nullptr) &&
+	       test_xkb_layout(0x00000807, "ch", nullptr) &&
+	       test_xkb_layout(0x0000040A, "es", nullptr) &&
+	       test_xkb_layout(0x00000410, "it", nullptr) &&
+	       test_xkb_layout(0x00000419, "ru", nullptr) &&
+	       test_xkb_layout(0x0000080C, "be", nullptr) && test_xkb_layout(0, nullptr, nullptr) &&
+	       test_xkb_layout(0x12345678, nullptr, nullptr);
+}
+
 int TestLocaleKeyboard(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -414,6 +459,8 @@ int TestLocaleKeyboard(int argc, char* argv[])
 	                  RDP_KEYBOARD_LAYOUT_TYPE_IME))
 		return -1;
 	if (!test_layout_ids())
+		return -1;
+	if (!test_xkb_layouts())
 		return -1;
 	if (test_layouts(UINT32_MAX &
 	                 ~(RDP_KEYBOARD_LAYOUT_TYPE_STANDARD | RDP_KEYBOARD_LAYOUT_TYPE_VARIANT |
