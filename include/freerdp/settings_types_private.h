@@ -188,7 +188,13 @@ struct rdp_settings
 	SETTINGS_DEPRECATED(ALIGN64 BOOL SupportMultitransportUdp); /** 514
 		                                                         * @since version 3.33.0
 		                                                         */
-	UINT64 padding0576[576 - 515];                              /* 515 */
+	SETTINGS_DEPRECATED(ALIGN64 BOOL QuicTransport);            /** 515
+		                                                         * @since version 3.35.0
+		                                                         */
+	SETTINGS_DEPRECATED(ALIGN64 UINT32 QuicPort);               /** 516
+		                                                         * @since version 3.35.0
+		                                                         */
+	UINT64 padding0576[576 - 517];                              /* 517 */
 	UINT64 padding0640[640 - 576];                              /* 576 */
 
 	/*
