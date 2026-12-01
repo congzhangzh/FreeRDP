@@ -5,6 +5,10 @@ After=network.target systemd-logind.service
 [Service]
 ExecStart=@CMAKE_INSTALL_FULL_SBINDIR@/freerdp-shadow-sesman --port 3389
 Restart=on-failure
+# A stop or restart (an update) ends only the session manager: each client's relay is a child
+# of its own and keeps its connection until the client leaves. To end them too:
+# systemctl kill --kill-whom=all freerdp-shadow-sesman
+KillMode=process
 
 [Install]
 WantedBy=multi-user.target

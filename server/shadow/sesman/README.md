@@ -119,6 +119,17 @@ socket that something still answers on, or a path that is not a socket, is left 
 session manager exits. A clean stop (SIGTERM, SIGINT, SIGHUP) removes the socket.
 
 `freerdp-shadow-sesman.service` (installed with the server component) runs it as a system service.
+Each client's connection is relayed by a child process of its own, and the service has
+`KillMode=process`: a stop or a restart, an update's too, ends only the session manager, and the
+connected clients keep their sessions. A relay keeps running the program it started with until
+its client leaves, so an update (a security fix too) reaches a connected client at its next
+connection. New connections are refused only while the session manager restarts. To end the
+relays as well (before removing the program, say):
+
+```
+systemctl stop freerdp-shadow-sesman
+systemctl kill --kill-whom=all freerdp-shadow-sesman
+```
 
 The shadow servers it starts get every `FREERDP_SHADOW_*` variable of its own environment
 (`Environment=` in a drop-in for the service), up to 32, but `FREERDP_SHADOW_MUTTER_VIRTUAL`,
