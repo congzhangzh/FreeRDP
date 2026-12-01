@@ -99,6 +99,19 @@ FREERDP_LOCAL BOOL transport_attach(rdpTransport* transport, int sockfd);
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_attach_layer(rdpTransport* transport, rdpTransportLayer* layer);
 
+typedef struct rdp_quic_conn rdpQuicConn;
+
+/**
+ * \brief Attach a server-side QUIC connection (stream 0) to the transport (WITH_QUIC only)
+ *
+ * The transport takes over the caller's reference. QUIC's TLS handshake stands for RDP's outer
+ * TLS: transport_accept_tls() then only keeps our certificate's public key for NLA.
+ *
+ * \since version 3.35.0
+ */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_attach_quic(rdpTransport* transport, rdpQuicConn* conn);
+
 FREERDP_LOCAL BOOL transport_disconnect(rdpTransport* transport);
 
 WINPR_ATTR_NODISCARD

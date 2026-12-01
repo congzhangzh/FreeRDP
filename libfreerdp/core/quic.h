@@ -1,0 +1,105 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * RDP over QUIC on UDP (our own transport, not part of MS-RDP*)
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef FREERDP_LIB_CORE_QUIC_H
+#define FREERDP_LIB_CORE_QUIC_H
+
+/* One QUIC connection (RFC 9000, TLS 1.3 inside, ALPN "rdp-quic/1") on UDP, port 3387 by default.
+ *
+ * Batch 1: the whole RDP connection rides ONE bidirectional stream, the client's first (id 0),
+ * byte for byte as on TCP: X.224, the login, MCS, everything. QUIC's TLS replaces RDP's outer TLS:
+ * neither side runs a second TLS handshake, and the certificate the QUIC handshake carried is what
+ * NLA binds to (transport.c adopts it through freerdp_tls_adopt_certificate()).
+ *
+ * The library is ngtcp2 with its OpenSSL backend (crypto_ossl, OpenSSL 3.5+; upstream marks that
+ * backend experimental). ngtcp2 does no I/O and is not thread safe: one I/O thread per engine (a
+ * client connection, or a server listener with all its connections) owns the UDP socket and every
+ * ngtcp2 call. The RDP side only touches the stream's buffers, under the connection's lock, and
+ * wakes the I/O thread with an event. */
+
+#include <winpr/wtypes.h>
+#include <winpr/synch.h>
+
+#include <openssl/x509.h>
+
+#include <freerdp/api.h>
+#include <freerdp/settings.h>
+#include <freerdp/transport_io.h>
+
+#define QUIC_ALPN_NAME "rdp-quic/1"
+
+typedef struct rdp_quic_conn rdpQuicConn;
+typedef struct rdp_quic_listener rdpQuicListener;
+
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+
+	FREERDP_LOCAL void quic_conn_unref(rdpQuicConn* conn);
+
+	/** @brief the certificate the handshake carried: the server's on a client connection, our own
+	 * on a server connection. Both are new references (X509_free, sk_X509_pop_free). */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_conn_get_certificate(rdpQuicConn* conn, X509** cert,
+	                                             STACK_OF(X509) * *chain);
+
+	/** @brief the peer's address (the client's, on a server connection) */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_conn_get_peer_address(rdpQuicConn* conn,
+	                                              struct sockaddr_storage* address, size_t* length);
+
+	/** @brief stream 0 as a transport layer. The layer takes over the caller's reference. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL rdpTransportLayer* quic_conn_new_layer(rdpQuicConn* conn,
+	                                                     rdpTransport* transport);
+
+	/** @brief client: resolve, QUIC handshake (ALPN rdp-quic/1, SNI = hostname unless an address),
+	 * open stream 0. Blocks up to timeout ms. nullptr if nothing answered: the caller falls back to
+	 * TCP. The certificate is NOT verified here: the caller does that before any RDP byte. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL rdpQuicConn* quic_client_connect(rdpContext* context, const char* hostname,
+	                                               UINT16 port, DWORD timeout);
+
+	FREERDP_LOCAL void quic_listener_free(rdpQuicListener* listener);
+
+	/** @brief server: listen on UDP bind_address:port with the server certificate and key of
+	 * settings (FreeRDP_RdpServerCertificate, FreeRDP_RdpServerRsaKey) */
+	WINPR_ATTR_MALLOC(quic_listener_free, 1)
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
+	                                                 const rdpSettings* settings);
+
+	/** @brief set while a connection waits in quic_listener_accept() */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL HANDLE quic_listener_get_event(rdpQuicListener* listener);
+
+	/** @brief the next connection whose handshake is done and whose client opened stream 0, with a
+	 * reference for the caller, or nullptr */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL rdpQuicConn* quic_listener_accept(rdpQuicListener* listener);
+
+	/** @brief tests: drop this percentage (0-100) of the datagrams the engine sends and receives */
+	FREERDP_LOCAL void quic_set_test_loss(double percent);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FREERDP_LIB_CORE_QUIC_H */
