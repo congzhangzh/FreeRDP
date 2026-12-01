@@ -846,7 +846,11 @@ static void quic_conn_send_close(quicEngine* e, rdpQuicConn* c, int liberr)
 		ngtcp2_ccerr_set_liberr(&ccerr, liberr, nullptr, 0);
 	const ngtcp2_ssize n = ngtcp2_conn_write_connection_close(c->conn, &ps.path, &pi, buf,
 	                                                          sizeof(buf), &ccerr, quic_now());
-	if (n > 0)
+	/* nothing retransmits a CONNECTION_CLOSE, and the sender goes away: one lost datagram would
+	 * leave the peer waiting for its idle timeout (30 s; TestQuic at 3 % loss, kit run
+	 * 46720120884). Three copies of the same packet: the first to arrive closes, the others are
+	 * duplicates. */
+	for (int x = 0; (n > 0) && (x < 3); x++)
 		quic_engine_send(e, &ps.path, buf, (size_t)n);
 }
 
