@@ -682,6 +682,15 @@ extern "C"
 	 *  then the subsystem may write the surface again. @since version 3.34.0 */
 	FREERDP_API void shadow_subsystem_frame_wait(rdpShadowSubsystem* subsystem);
 
+	/** Whether a capture now would be a frame some client takes: TRUE when a client is not
+	 *  encoding, or the encode it is in should end (by the length of its last one) within
+	 *  \b leadNs; FALSE when every client is busy for longer, so the picture would be replaced
+	 *  before any took it. A subsystem that captures on a timer (X11) skips those captures:
+	 *  with \b leadNs one timer period plus its capture time, the frame a client takes at the
+	 *  end of its encode is as recent as without the skipping. @since version 3.34.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL shadow_subsystem_capture_due(rdpShadowSubsystem* subsystem, UINT64 leadNs);
+
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL shadow_client_post_msg(rdpShadowClient* client, void* context, UINT32 type,
 	                                        SHADOW_MSG_OUT* msg, void* lParam);
