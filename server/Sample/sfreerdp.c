@@ -1426,12 +1426,14 @@ static const struct
 	const char slocal_only[13];
 	const char scert[7];
 	const char skey[6];
+	const char squic[7];
 } options = { { '-', '-', 'p', 'c', 'a', 'p', '=' },
 	          { '-', '-', 'f', 'a', 's', 't' },
 	          { '-', '-', 'p', 'o', 'r', 't', '=' },
 	          { '-', '-', 'l', 'o', 'c', 'a', 'l', '-', 'o', 'n', 'l', 'y' },
 	          { '-', '-', 'c', 'e', 'r', 't', '=' },
-	          { '-', '-', 'k', 'e', 'y', '=' } };
+	          { '-', '-', 'k', 'e', 'y', '=' },
+	          { '-', '-', 'q', 'u', 'i', 'c', '=' } };
 
 WINPR_PRAGMA_DIAG_PUSH
 WINPR_PRAGMA_DIAG_IGNORED_FORMAT_NONLITERAL
@@ -1443,6 +1445,38 @@ static void print_entry(FILE* fp, WINPR_FORMAT_ARG const char* fmt, const char* 
 	(void)fprintf(fp, fmt, buffer);
 }
 WINPR_PRAGMA_DIAG_POP
+
+/* QUIC's TLS handshake runs in the listener, so it needs the certificate and key up front */
+WINPR_ATTR_NODISCARD
+static BOOL sf_open_quic(freerdp_listener* instance, const struct server_info* info, UINT16 port)
+{
+	BOOL rc = FALSE;
+	rdpSettings* settings = freerdp_settings_new(FREERDP_SETTINGS_SERVER_MODE);
+	if (!settings)
+		return FALSE;
+
+	rdpPrivateKey* key = freerdp_key_new_from_file_enc(info->key, nullptr);
+	if (!key || !freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerRsaKey, key, 1))
+	{
+		WLog_ERR(TAG, "QUIC: failed to load private key '%s'", info->key);
+		goto out;
+	}
+	rdpCertificate* cert = freerdp_certificate_new_from_file(info->cert);
+	if (!cert || !freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerCertificate, cert, 1))
+	{
+		WLog_ERR(TAG, "QUIC: failed to load certificate '%s'", info->cert);
+		goto out;
+	}
+	if (!instance->OpenQuic || !instance->OpenQuic(instance, nullptr, port, settings))
+	{
+		WLog_ERR(TAG, "QUIC: cannot listen on UDP port %" PRIu16, port);
+		goto out;
+	}
+	rc = TRUE;
+out:
+	freerdp_settings_free(settings);
+	return rc;
+}
 
 WINPR_ATTR_NODISCARD
 static int usage(const char* app, const char* invalid)
@@ -1458,6 +1492,8 @@ static int usage(const char* app, const char* invalid)
 	print_entry(fp, "\t%s\n", options.sfast, sizeof(options.sfast));
 	print_entry(fp, "\t%s<port>\n", options.sport, sizeof(options.sport));
 	print_entry(fp, "\t%s\n", options.slocal_only, sizeof(options.slocal_only));
+	print_entry(fp, "\t%s<udp port>  also RDP over QUIC (needs WITH_QUIC)\n", options.squic,
+	            sizeof(options.squic));
 #if defined(WITH_RDPEUDP_SERVER)
 	sf_udp_usage(fp);
 #endif
@@ -1473,6 +1509,7 @@ int main(int argc, char* argv[])
 	char* file = nullptr;
 	char name[MAX_PATH] = WINPR_C_ARRAY_INIT;
 	long port = 3389;
+	long quicPort = 0;
 	BOOL localOnly = FALSE;
 	struct server_info info = WINPR_C_ARRAY_INIT;
 	const char* app = argv[0];
@@ -1511,6 +1548,12 @@ int main(int argc, char* argv[])
 		}
 		else if (strncmp(arg, options.slocal_only, sizeof(options.slocal_only)) == 0)
 			localOnly = TRUE;
+		else if (strncmp(arg, options.squic, sizeof(options.squic)) == 0)
+		{
+			quicPort = strtol(&arg[sizeof(options.squic)], nullptr, 10);
+			if ((quicPort < 1) || (quicPort > UINT16_MAX) || (errno != 0))
+				return usage(app, arg);
+		}
 #if defined(WITH_RDPEUDP_SERVER)
 		else if (sf_udp_parse_option(arg, &info.udp))
 		{
@@ -1577,6 +1620,9 @@ int main(int argc, char* argv[])
 		WINPR_ASSERT(instance->Open);
 		started = instance->Open(instance, nullptr, (UINT16)port);
 	}
+
+	if (started && (quicPort > 0))
+		started = sf_open_quic(instance, &info, (UINT16)quicPort);
 
 	if (started)
 	{
