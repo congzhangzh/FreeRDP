@@ -2039,6 +2039,89 @@ static BOOL mutter_output_start(mutterShadowSubsystem* mutter, mutterOutput* out
 	return TRUE;
 }
 
+/* ------------------------------------------------------------------------ */
+/* the last layout, for the next server                                      */
+/* ------------------------------------------------------------------------ */
+
+/* A server started again (an update replaced it, GNOME restarted) would begin on one monitor of
+ * the default size until a client sends its own, ~5 s later, and GNOME moves every window onto
+ * that one monitor and back. The last client's layout stays in the user's runtime directory (it
+ * goes with the user's last session), and the next server begins with it. */
+#define MUTTER_LAYOUT_FILE "freerdp-shadow-mutter-layout"
+#define MUTTER_LAYOUT_FILE_SIZE 2048
+
+WINPR_ATTR_NODISCARD
+static BOOL mutter_layout_file(char* path, size_t size, const char* suffix)
+{
+	WINPR_ASSERT(path);
+	WINPR_ASSERT(suffix);
+
+	// NOLINTNEXTLINE(concurrency-mt-unsafe)
+	const char* dir = getenv("XDG_RUNTIME_DIR");
+	if (!dir || (dir[0] != '/'))
+		return FALSE;
+	const int n = snprintf(path, size, "%s/" MUTTER_LAYOUT_FILE "%s", dir, suffix);
+	return (n > 0) && ((size_t)n < size);
+}
+
+/* Subsystem thread: the layout GNOME was given, for the next server (no file, no harm) */
+static void mutter_layout_save(const rdpMonitor* monitors, UINT32 count)
+{
+	char text[MUTTER_LAYOUT_FILE_SIZE] = WINPR_C_ARRAY_INIT;
+	char path[PATH_MAX] = WINPR_C_ARRAY_INIT;
+	char temp[PATH_MAX] = WINPR_C_ARRAY_INIT;
+	if (!shadow_layout_format(monitors, count, text, sizeof(text)) ||
+	    !mutter_layout_file(path, sizeof(path), "") ||
+	    !mutter_layout_file(temp, sizeof(temp), ".new"))
+		return;
+
+	const int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0)
+	{
+		WLog_DBG(TAG, "the layout for the next server: %s: %s", temp, strerror(errno));
+		return;
+	}
+	const size_t length = strlen(text);
+	const ssize_t written = write(fd, text, length);
+	const BOOL closed = (close(fd) == 0);
+	if ((written < 0) || ((size_t)written != length) || !closed || (rename(temp, path) != 0))
+	{
+		WLog_DBG(TAG, "the layout for the next server: cannot write %s", path);
+		(void)unlink(temp);
+	}
+}
+
+/* The last client's layout, when there is one and it is whole */
+WINPR_ATTR_NODISCARD
+static BOOL mutter_layout_load(MUTTER_LAYOUT* layout)
+{
+	WINPR_ASSERT(layout);
+
+	char path[PATH_MAX] = WINPR_C_ARRAY_INIT;
+	if (!mutter_layout_file(path, sizeof(path), ""))
+		return FALSE;
+	const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return FALSE;
+	char text[MUTTER_LAYOUT_FILE_SIZE] = WINPR_C_ARRAY_INIT;
+	const ssize_t got = read(fd, text, sizeof(text) - 1);
+	(void)close(fd);
+	if (got <= 0)
+		return FALSE;
+	text[got] = '\0';
+
+	UINT32 count = 0;
+	if (!shadow_layout_parse(text, layout->monitors,
+	                         MIN(MUTTER_SHADOW_MAX_MONITORS, SHADOW_LAYOUT_FILE_MAX_MONITORS),
+	                         &count))
+	{
+		WLog_WARN(TAG, "%s is not a layout: the server begins with its default size", path);
+		return FALSE;
+	}
+	layout->count = count;
+	return TRUE;
+}
+
 /* Subsystem thread: a virtual monitor per client monitor. A new layout keeps the output of each
  * monitor that stays (by size and place), resizes one that changed, stops the ones that went
  * away and starts one for each new monitor; any output may hold the client's primary (in a
@@ -2190,6 +2273,7 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 	mutter->layoutAt = GetTickCount64();
 	WLog_INFO(TAG, "the client's layout: %" PRIu32 " monitor(s), its primary is output %" PRIu32,
 	          count, slotOf[primary]);
+	mutter_layout_save(layout->monitors, count);
 }
 
 /* the number in Meta-<n>, or a large one */
@@ -2413,6 +2497,19 @@ static void mutter_apply_monitors_config(mutterShadowSubsystem* mutter)
 	{
 		WLog_WARN(TAG, "GNOME's layout: nothing to give");
 		return;
+	}
+	/* GNOME takes only the scales that give its monitor a whole logical size (150 % of 2560x1600
+	 * is not one): say so, or the client's 150 % and GNOME's 1.33 look like a mistake */
+	for (UINT32 n = 0; n < config.count; n++)
+	{
+		const mutterOutput* output = config.outputs[n];
+		const double want = shadow_layout_client_scale(output->scaleFactor);
+		const double diff = (scales[n] > want) ? (scales[n] - want) : (want - scales[n]);
+		if (diff > 0.005)
+			WLog_INFO(TAG,
+			          "output %" PRIu32 ": the client asks for scale %.2f; GNOME has none for "
+			          "%" PRIu32 "x%" PRIu32 ", its nearest is %.2f",
+			          output->index, want, output->width, output->height, scales[n]);
 	}
 	switch (shadow_layout_apply_config(mutter_monitors_config_call, &config, rects, scales,
 	                                   config.count))
@@ -3746,9 +3843,22 @@ static void mutter_shadow_process_message(mutterShadowSubsystem* mutter, wMessag
 			break;
 
 		case MUTTER_MSG_VIRTUAL_SIZE:
-			mutter_virtual_resize(mutter, (UINT32)(size_t)message->wParam,
-			                      (UINT32)(size_t)message->lParam);
-			break;
+		{
+			const UINT32 width = (UINT32)(size_t)message->wParam;
+			const UINT32 height = (UINT32)(size_t)message->lParam;
+			mutter_virtual_resize(mutter, width, height);
+			/* one monitor for the next server too (with several, only output 0 changed) */
+			if (mutter->outputCount <= 1)
+			{
+				const rdpMonitor one = { .width = (INT32)width,
+					                     .height = (INT32)height,
+					                     .is_primary = 1,
+					                     .attributes = { .desktopScaleFactor =
+					                                         mutter->outputs[0].scaleFactor } };
+				mutter_layout_save(&one, 1);
+			}
+		}
+		break;
 
 		case MUTTER_MSG_LAYOUT:
 			mutter_apply_layout(mutter, (const MUTTER_LAYOUT*)message->context);
@@ -4007,6 +4117,8 @@ static BOOL mutter_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShadow
 WINPR_ATTR_NODISCARD
 static BOOL mutter_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
                                         const rdpMonitor* monitors, UINT32 count);
+WINPR_ATTR_NODISCARD
+static BOOL mutter_layout_request(mutterShadowSubsystem* mutter, MUTTER_LAYOUT* layout);
 
 WINPR_ATTR_NODISCARD
 static int mutter_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
@@ -4041,6 +4153,18 @@ static int mutter_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 
 	UINT32 count = 0;
 	mutter->virtualMonitor = mutter_virtual_size(&mutter->virtualWidth, &mutter->virtualHeight);
+	/* the last client's layout wins over the default size: the monitors come back as they were */
+	MUTTER_LAYOUT last = WINPR_C_ARRAY_INIT;
+	const BOOL haveLast = mutter->virtualMonitor && mutter_layout_load(&last);
+	for (UINT32 i = 0; haveLast && (i < last.count); i++)
+	{
+		const rdpMonitor* m = &last.monitors[i];
+		if (!m->is_primary)
+			continue;
+		mutter->virtualWidth = mutter_virtual_side((UINT32)m->width, 320);
+		mutter->virtualHeight = mutter_virtual_side((UINT32)m->height, 200);
+		mutter->outputs[0].scaleFactor = m->attributes.desktopScaleFactor;
+	}
 	mutter->outputs[0].wantWidth = mutter->virtualWidth;
 	mutter->outputs[0].wantHeight = mutter->virtualHeight;
 	{
@@ -4100,8 +4224,25 @@ static int mutter_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		subsystem->server->ShowMouseCursor = TRUE;
 
 	if (mutter->virtualMonitor)
-		WLog_INFO(TAG, "sharing a virtual monitor of its own: %" PRIu32 "x%" PRIu32 ", input %s",
-		          mutter->width, mutter->height, mutter->ei ? "through libei" : "off");
+	{
+		WLog_INFO(TAG, "sharing a virtual monitor of its own: %" PRIu32 "x%" PRIu32 ", input %s%s",
+		          mutter->width, mutter->height, mutter->ei ? "through libei" : "off",
+		          haveLast ? ", the last client's layout" : "");
+		/* the other monitors of that layout, and GNOME's places and scales, before any client */
+		if (haveLast)
+		{
+			MUTTER_LAYOUT* layout = calloc(1, sizeof(MUTTER_LAYOUT));
+			if (layout)
+				*layout = last;
+			if (!layout || !mutter_layout_request(mutter, layout))
+			{
+				free(layout);
+				WLog_WARN(TAG, "the last client's layout: only its primary monitor");
+			}
+			else
+				WLog_INFO(TAG, "the last client's layout: %" PRIu32 " monitor(s)", last.count);
+		}
+	}
 	else
 		WLog_INFO(TAG,
 		          "sharing monitor %s (%" PRIu32 " of %" PRIu32 "): %" PRIu32 "x%" PRIu32
