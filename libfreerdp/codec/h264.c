@@ -320,6 +320,7 @@ static void h264_last_decode_picture(H264_CONTEXT* h264)
 {
 	WINPR_ASSERT(h264);
 	h264->lastDecode.status = FREERDP_DECODE_PICTURE;
+	h264->lastDecode.bitDepth = h264->bitDepth;
 	if (h264->decoderNamed)
 		return;
 	h264->decoderNamed = TRUE;

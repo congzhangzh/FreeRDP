@@ -222,8 +222,9 @@ extern "C"
 	 *  the longest one (_DECODE_NS_MAX), the nanoseconds since the last picture, 0 before the
 	 *  first one (_LAST_PICTURE_AGE_NS), the last FREERDP_DECODE_HARDWARE value (_HARDWARE), the
 	 *  decoders given up on (_FALLBACKS) and the chroma subsampling the decoder last learnt from
-	 *  the stream, 420, 422 or 444, 0 unknown (_CHROMA, AV1 and AV2). A renderer that reports no
-	 *  decode results leaves them at 0.
+	 *  the stream, 420, 422 or 444, 0 unknown (_CHROMA, AV1 and AV2), and the bits per sample of
+	 *  the last picture, 8 or 10, 0 unknown (_BIT_DEPTH, since 3.34.0). A renderer that reports
+	 *  no decode results leaves them at 0.
 	 *
 	 *  @return The number of GFX stats indices that will return a value
 	 *  @since version 3.27.0

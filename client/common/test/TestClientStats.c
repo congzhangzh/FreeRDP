@@ -803,6 +803,14 @@ static BOOL check_decoder_chroma(const rdpContext* context, RdpgfxClientContext*
 	TEST_CHECK(stat_value(context, "RDPGFX_CODECID_AV1_CHROMA") == 420);
 	TEST_CHECK(stat_value(context, "RDPGFX_CODECID_AVC420_CHROMA") == 0);
 
+	/* the bit depth the same way: kept while a decode does not say */
+	TEST_CHECK(stat_value(context, "RDPGFX_CODECID_AVC420_BIT_DEPTH") == 0);
+	result.bitDepth = 10;
+	gfx->DecodeResult(gfx, RDPGFX_CODECID_AVC420, &result, 1000);
+	TEST_CHECK(stat_value(context, "RDPGFX_CODECID_AVC420_BIT_DEPTH") == 10);
+	result.bitDepth = 0;
+	gfx->DecodeResult(gfx, RDPGFX_CODECID_AVC420, &result, 1000);
+	TEST_CHECK(stat_value(context, "RDPGFX_CODECID_AVC420_BIT_DEPTH") == 10);
 	return TRUE;
 }
 #endif

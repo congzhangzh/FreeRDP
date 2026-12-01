@@ -64,6 +64,9 @@ extern "C"
 		 * from the sequence header, AV2 from the decoded picture); 0 when unknown and for the
 		 * codecs whose ID tells it. @since version 3.34.0 */
 		UINT32 chroma;
+		/** bits per sample of the last picture, 8 or 10; 0 when unknown (H.264 and HEVC say)
+		 *  @since version 3.34.0 */
+		UINT32 bitDepth;
 	} FREERDP_DECODE_RESULT;
 
 	/** @brief What a video encoder context encodes with, for the logs and a client's overlay
