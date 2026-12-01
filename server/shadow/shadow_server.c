@@ -960,6 +960,21 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 		}
 #endif
 
+#if defined(WITH_QUIC)
+		CommandLineSwitchCase(arg, "quic")
+		{
+			if (!freerdp_settings_set_bool(settings, FreeRDP_QuicTransport, TRUE))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+			if (arg->Value)
+			{
+				const long val = strtol(arg->Value, nullptr, 0);
+				if ((errno != 0) || (val <= 0) || (val > UINT16_MAX) ||
+				    !freerdp_settings_set_uint32(settings, FreeRDP_QuicPort, (UINT32)val))
+					return fail_at(arg, COMMAND_LINE_ERROR);
+			}
+		}
+#endif
+
 		CommandLineSwitchCase(arg, "config-file")
 		{
 			/* read before the other options: shadow_server_load_config() */
@@ -1419,6 +1434,22 @@ static BOOL open_port(rdpShadowServer* server, char* address)
 		WLog_ERR(TAG,
 		         "Problem creating TCP listener. (Port already used or insufficient permissions?)");
 	}
+
+#if defined(WITH_QUIC)
+	/* one QUIC socket, on the first address TCP listens on (all of them without /bind-address) */
+	if (status && freerdp_settings_get_bool(server->settings, FreeRDP_QuicTransport) &&
+	    !server->quicOpen)
+	{
+		const UINT32 qport = freerdp_settings_get_uint32(server->settings, FreeRDP_QuicPort);
+		if (!server->listener->OpenQuic ||
+		    !server->listener->OpenQuic(server->listener, modaddr, (UINT16)qport, server->settings))
+		{
+			WLog_ERR(TAG, "Problem creating the QUIC listener on UDP port %" PRIu32, qport);
+			return FALSE;
+		}
+		server->quicOpen = TRUE;
+	}
+#endif
 
 	return status;
 }
