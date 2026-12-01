@@ -5,6 +5,8 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
+# logind (sd-bus): a session of the user's own locked when a client came is locked again after
+pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
 find_program(WAYLAND_SCANNER_EXECUTABLE NAMES wayland-scanner REQUIRED)
 
 # KDE's protocol files (plasma-wayland-protocols: fake-input and zkde-screencast LGPL-2.1-or-later,
@@ -37,7 +39,7 @@ foreach(protocol ${KWIN_PROTOCOLS})
 endforeach()
 
 # the clipboard is the Wayland module's (../Wayland), shared with the wlroots subsystem
-set(LIBS PkgConfig::WAYLAND_CLIENT PkgConfig::PIPEWIRE freerdp-shadow-pipewire freerdp-shadow-wayland)
+set(LIBS PkgConfig::WAYLAND_CLIENT PkgConfig::PIPEWIRE PkgConfig::SYSTEMD freerdp-shadow-pipewire freerdp-shadow-wayland)
 
 find_package(PAM)
 if(PAM_FOUND)
