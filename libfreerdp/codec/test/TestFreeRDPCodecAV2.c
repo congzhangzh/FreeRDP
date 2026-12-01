@@ -508,6 +508,98 @@ static BOOL testFixedQp(uint32_t width, uint32_t height)
 	return ok;
 }
 
+/* A running encoder's bit rate changed in place (FREERDP_AV2_CONTEXT_OPTION_BITRATE_LIVE), down
+ * at frame 8 and up at 16: it is taken, and no frame after the first is a key frame (libavm's
+ * frame flag, as the decoder reads it), where a reset would have started one. In FREERDP_AV2_Q,
+ * which has no target, the change is refused. */
+static BOOL testLiveBitrate(uint32_t width, uint32_t height)
+{
+	const uint32_t format = PIXEL_FORMAT_BGRX32;
+	const uint32_t bpp = FreeRDPGetBytesPerPixel(format);
+	const uint32_t stride = width * bpp;
+	BOOL rc = FALSE;
+	uint8_t* src = calloc(stride, height);
+	uint8_t* out = calloc(stride, height);
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	FREERDP_AV2_CONTEXT* enc = freerdp_av2_context_new(TRUE);
+	FREERDP_AV2_CONTEXT* dec = freerdp_av2_context_new(FALSE);
+	FREERDP_AV2_CONTEXT* quality = freerdp_av2_context_new(TRUE);
+	if (!src || !out || !enc || !dec || !quality)
+		goto fail;
+	if (!freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_RATECONTROL,
+	                                    FREERDP_AV2_VBR) ||
+	    !freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_BITRATE, 1000))
+		goto fail;
+	/* not running yet: refused, BITRATE is the way then */
+	if (freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_BITRATE_LIVE, 300))
+		goto fail;
+	if (!freerdp_av2_context_reset(enc, width, height) ||
+	    !freerdp_av2_context_reset(dec, width, height))
+		goto fail;
+
+	const RECTANGLE_16 rect = {
+		.left = 0, .top = 0, .right = (UINT16)width, .bottom = (UINT16)height
+	};
+	for (uint32_t frame = 0; frame < 24; frame++)
+	{
+		const uint32_t barLeft = (frame * 4) % width;
+		for (uint32_t y = 0; y < height; y++)
+		{
+			for (uint32_t x = 0; x < width; x++)
+			{
+				const BOOL bar = (x >= barLeft) && (x < barLeft + 12);
+				if (!FreeRDPWriteColor(&src[y * stride + x * bpp], format,
+				                       FreeRDPGetColor(format, bar ? 0xE0 : (BYTE)(x * 255 / width),
+				                                       bar ? 0x30 : (BYTE)(y * 255 / height), 0x80,
+				                                       0xFF)))
+					goto fail;
+			}
+		}
+		const UINT32 kbps = (frame == 8) ? 300 : ((frame == 16) ? 2000 : 0);
+		if ((kbps > 0) &&
+		    !freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_BITRATE_LIVE, kbps))
+		{
+			(void)fprintf(stderr, "[%s] frame %" PRIu32 ": %" PRIu32 " kbit/s not taken live\n",
+			              __func__, frame, kbps);
+			goto fail;
+		}
+
+		uint8_t* dst = nullptr;
+		uint32_t dstsize = 0;
+		if (freerdp_av2_compress(enc, src, format, stride, width, height, &rect, &dst, &dstsize,
+		                         &meta) < 0)
+			goto fail;
+		if (freerdp_av2_decompress(dec, dst, dstsize, out, format, stride, width, height, &rect,
+		                           1) < 0)
+			goto fail;
+		FREERDP_DECODE_RESULT result = WINPR_C_ARRAY_INIT;
+		if (!freerdp_av2_context_get_last_decode(dec, &result))
+			goto fail;
+		(void)fprintf(stderr, "[%s] frame %" PRIu32 ": %" PRIu32 " bytes%s\n", __func__, frame,
+		              dstsize, result.keyFrame ? ", key frame" : "");
+		if (result.keyFrame != (frame == 0))
+			goto fail;
+	}
+
+	/* FREERDP_AV2_Q: no target, the change refused */
+	if (!freerdp_av2_context_set_option(quality, FREERDP_AV2_CONTEXT_OPTION_RATECONTROL,
+	                                    FREERDP_AV2_Q) ||
+	    !freerdp_av2_context_reset(quality, width, height))
+		goto fail;
+	if (freerdp_av2_context_set_option(quality, FREERDP_AV2_CONTEXT_OPTION_BITRATE_LIVE, 300))
+		goto fail;
+	rc = TRUE;
+
+fail:
+	freerdp_av2_context_free(enc);
+	freerdp_av2_context_free(dec);
+	freerdp_av2_context_free(quality);
+	free_h264_metablock(&meta);
+	free(src);
+	free(out);
+	return rc;
+}
+
 /* A build that decodes in these tests must say so, the client offers AV2 only then */
 static BOOL testSupported(void)
 {
@@ -556,6 +648,8 @@ int TestFreeRDPCodecAV2(int argc, char* argv[])
 	if (!testSequence(64, 64, 4))
 		return -1;
 	if (!testTuning(128, 64))
+		return -1;
+	if (!testLiveBitrate(128, 64))
 		return -1;
 	if (!testFixedQp(128, 64))
 		return -1;
