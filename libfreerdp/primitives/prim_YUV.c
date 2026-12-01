@@ -726,20 +726,38 @@ static BOOL rgb16_coeffs_init(UINT32 bitDepth, rgb16_coeffs* WINPR_RESTRICT c)
 }
 
 /* sum of n pixels' weighted colours (each weight with YUV16_SHIFT fraction bits) to one sample:
- * the average, offset, rounded once and clipped */
+ * the average, offset, rounded once and clipped. n is 1, 2 or 4 (a 2x2 block, cut at the edges):
+ * a power of two, so the division of the non-negative total is a shift (a 64-bit division per
+ * sample was most of this conversion's time) */
 static inline UINT16 rgb16_sample(INT64 weighted, INT64 n, INT64 offset, INT64 max)
 {
-	const INT64 one = n << YUV16_SHIFT;
+	const unsigned shift = YUV16_SHIFT + ((n == 4) ? 2u : (n == 2) ? 1u : 0u);
+	const INT64 one = 1LL << shift;
 	INT64 total = weighted + offset * one + one / 2;
 	if (total < 0)
 		total = 0;
-	const INT64 v = total / one;
+	const INT64 v = total >> shift;
 	return (UINT16)((v > max) ? max : v);
+}
+
+/* the shadow server's capture (BGRX32, BGRA32: the bytes B, G, R, X/A), read straight; every other
+ * format through FreeRDPReadColor */
+static inline BOOL rgb16_bgr32(UINT32 SrcFormat)
+{
+	return (SrcFormat == PIXEL_FORMAT_BGRX32) || (SrcFormat == PIXEL_FORMAT_BGRA32);
 }
 
 static inline void rgb16_read(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat, size_t bpp,
                               UINT32 srcStep, size_t x, size_t y, INT64* WINPR_RESTRICT rgb)
 {
+	if (rgb16_bgr32(SrcFormat))
+	{
+		const BYTE* WINPR_RESTRICT px = &pSrc[y * srcStep + x * 4];
+		rgb[0] = px[2];
+		rgb[1] = px[1];
+		rgb[2] = px[0];
+		return;
+	}
 	BYTE r = 0;
 	BYTE g = 0;
 	BYTE b = 0;
