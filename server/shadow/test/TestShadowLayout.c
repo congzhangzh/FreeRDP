@@ -18,6 +18,9 @@
  */
 
 #include <stdio.h>
+#include <string.h>
+
+#include <winpr/wtypes.h>
 
 #include <freerdp/settings_types.h>
 
@@ -157,6 +160,89 @@ static BOOL test_versions(void)
 	return rc;
 }
 
+/* a remembered layout: written, read back the same; a damaged one refused whole */
+static BOOL test_layout_file(void)
+{
+	BOOL rc = TRUE;
+	/* his PC: 2560x1440 primary at 0,0 and 2560x1600 at 150 % on its left */
+	const rdpMonitor two[2] = { { .x = 0,
+		                          .y = 0,
+		                          .width = 2560,
+		                          .height = 1440,
+		                          .is_primary = 1,
+		                          .attributes = { .desktopScaleFactor = 100 } },
+		                        { .x = -2560,
+		                          .y = 0,
+		                          .width = 2560,
+		                          .height = 1600,
+		                          .is_primary = 0,
+		                          .attributes = { .desktopScaleFactor = 150 } } };
+	char text[512] = { 0 };
+	rc &= expect("format two", shadow_layout_format(two, 2, text, sizeof(text)), TRUE);
+	rc &= expect("format text",
+	             strcmp(text, "freerdp-shadow-layout 1\n0 0 2560 1440 100 1\n"
+	                          "-2560 0 2560 1600 150 0\n") == 0,
+	             TRUE);
+
+	rdpMonitor back[SHADOW_LAYOUT_FILE_MAX_MONITORS] = { 0 };
+	UINT32 count = 0;
+	rc &= expect("parse two", shadow_layout_parse(text, back, ARRAYSIZE(back), &count), TRUE);
+	rc &= expect("parse count", count == 2, TRUE);
+	rc &= expect("parse same",
+	             (memcmp(&back[0], &two[0], sizeof(rdpMonitor)) == 0) &&
+	                 (memcmp(&back[1], &two[1], sizeof(rdpMonitor)) == 0),
+	             TRUE);
+
+	/* too small a buffer, no monitor, too many */
+	rc &= expect("format short", shadow_layout_format(two, 2, text, 30), FALSE);
+	rc &= expect("format none", shadow_layout_format(two, 0, text, sizeof(text)), FALSE);
+	rdpMonitor many[SHADOW_LAYOUT_FILE_MAX_MONITORS + 1] = { 0 };
+	rc &= expect("format many", shadow_layout_format(many, ARRAYSIZE(many), text, sizeof(text)),
+	             FALSE);
+
+	/* each damage refuses the whole text */
+	const char* bad[] = {
+		"",
+		"freerdp-shadow-layout 2\n0 0 1920 1080 100 1\n", /* another version */
+		"freerdp-shadow-layout 1\n",                      /* no monitor */
+		"freerdp-shadow-layout 1\n0 0 1920 1080 100 1",   /* cut short */
+		"freerdp-shadow-layout 1\n0 0 1920 1080 100 0\n", /* no primary */
+		"freerdp-shadow-layout 1\n0 0 1920 1080 100 1\n1920 0 1920 1080 100 1\n", /* two */
+		"freerdp-shadow-layout 1\n0 0 32 1080 100 1\n",                           /* too narrow */
+		"freerdp-shadow-layout 1\n0 0 1920 9000 100 1\n",                         /* too tall */
+		"freerdp-shadow-layout 1\n0 0 1920 1080 50 1\n",         /* scale below 100 */
+		"freerdp-shadow-layout 1\n0 0 1920 1080 600 1\n",        /* scale above 500 */
+		"freerdp-shadow-layout 1\n99999999 0 1920 1080 100 1\n", /* far away */
+		"freerdp-shadow-layout 1\n0 0 1920 1080 100 1 7\n",      /* a seventh number */
+		"freerdp-shadow-layout 1\n0 0 1920x1080 100 1\n",        /* not a number */
+		"freerdp-shadow-layout 1\n- 0 1920 1080 100 1\n",        /* a lone sign */
+	};
+	for (size_t i = 0; i < ARRAYSIZE(bad); i++)
+	{
+		count = 7;
+		const BOOL parsed = shadow_layout_parse(bad[i], back, ARRAYSIZE(back), &count);
+		if (parsed || (count != 0))
+		{
+			(void)fprintf(stderr, "bad layout %" PRIuz " taken\n", i);
+			rc = FALSE;
+		}
+	}
+
+	/* more monitors than room (the short format above left the text cut) */
+	rc &= expect("format again", shadow_layout_format(two, 2, text, sizeof(text)), TRUE);
+	rc &= expect("parse room", shadow_layout_parse(text, back, 1, &count), FALSE);
+	/* one monitor, no scale */
+	rc &= expect("parse one",
+	             shadow_layout_parse("freerdp-shadow-layout 1\n0 0 1024 768 0 1\n", back,
+	                                 ARRAYSIZE(back), &count),
+	             TRUE);
+	rc &= expect("parse one size",
+	             (count == 1) && (back[0].width == 1024) && (back[0].height == 768) &&
+	                 (back[0].attributes.desktopScaleFactor == 0) && back[0].is_primary,
+	             TRUE);
+	return rc;
+}
+
 int TestShadowLayout(int argc, char* argv[])
 {
 	(void)argc;
@@ -165,6 +251,8 @@ int TestShadowLayout(int argc, char* argv[])
 	if (!test_same_size_changes())
 		return -1;
 	if (!test_versions())
+		return -1;
+	if (!test_layout_file())
 		return -1;
 	return 0;
 }

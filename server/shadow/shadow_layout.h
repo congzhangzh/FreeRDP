@@ -20,7 +20,10 @@
 #ifndef FREERDP_SERVER_SHADOW_LAYOUT_H
 #define FREERDP_SERVER_SHADOW_LAYOUT_H
 
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <winpr/assert.h>
 #include <winpr/wtypes.h>
@@ -426,6 +429,116 @@ extern "C"
 		if (!fn(context, 1, x, y, ones, count))
 			return SHADOW_LAYOUT_CONFIG_FAILED;
 		return scaled ? SHADOW_LAYOUT_CONFIG_FALLBACK : SHADOW_LAYOUT_CONFIG_PLAIN;
+	}
+
+/** The first line of a remembered layout (shadow_layout_format) */
+#define SHADOW_LAYOUT_FILE_MAGIC "freerdp-shadow-layout 1\n"
+/** A remembered layout's monitors at most */
+#define SHADOW_LAYOUT_FILE_MAX_MONITORS 16
+
+	/** A client's monitors as text, for a server started later to begin with them: the magic
+	 *  line, then one line per monitor, "x y width height scale primary" (scale in percent, 0 for
+	 *  none). FALSE when @a count is 0 or above SHADOW_LAYOUT_FILE_MAX_MONITORS, or the text does
+	 *  not fit @a size. */
+	WINPR_ATTR_NODISCARD static inline BOOL
+	shadow_layout_format(const rdpMonitor* monitors, UINT32 count, char* text, size_t size)
+	{
+		WINPR_ASSERT(monitors || (count == 0));
+		WINPR_ASSERT(text);
+		if ((count == 0) || (count > SHADOW_LAYOUT_FILE_MAX_MONITORS) || (size == 0))
+			return FALSE;
+		int n = snprintf(text, size, "%s", SHADOW_LAYOUT_FILE_MAGIC);
+		if ((n < 0) || ((size_t)n >= size))
+			return FALSE;
+		size_t used = (size_t)n;
+		for (UINT32 i = 0; i < count; i++)
+		{
+			const rdpMonitor* m = &monitors[i];
+			n = snprintf(&text[used], size - used,
+			             "%" PRId32 " %" PRId32 " %" PRId32 " %" PRId32 " %" PRIu32 " %d\n", m->x,
+			             m->y, m->width, m->height, m->attributes.desktopScaleFactor,
+			             m->is_primary ? 1 : 0);
+			if ((n < 0) || ((size_t)n >= size - used))
+				return FALSE;
+			used += (size_t)n;
+		}
+		return TRUE;
+	}
+
+	/* one decimal number of a remembered layout's line (after spaces), within [min, max] */
+	WINPR_ATTR_NODISCARD static inline BOOL
+	shadow_layout_parse_number(const char** cursor, long min, long max, long* value)
+	{
+		WINPR_ASSERT(cursor);
+		WINPR_ASSERT(*cursor);
+		WINPR_ASSERT(value);
+		const char* p = *cursor;
+		while (*p == ' ')
+			p++;
+		const BOOL negative = (*p == '-');
+		if (negative)
+			p++;
+		if ((*p < '0') || (*p > '9'))
+			return FALSE;
+		long v = 0;
+		while ((*p >= '0') && (*p <= '9'))
+		{
+			if (v > 1000000)
+				return FALSE;
+			v = v * 10 + (*p - '0');
+			p++;
+		}
+		if (negative)
+			v = -v;
+		if ((v < min) || (v > max))
+			return FALSE;
+		*cursor = p;
+		*value = v;
+		return TRUE;
+	}
+
+	/** A layout shadow_layout_format wrote. Every line is checked (sizes 64 to 8192, places
+	 *  within +-65536, scale 0 or 100 to 500, exactly one primary, at most @a max monitors);
+	 *  anything else refuses the whole text (FALSE), so a damaged file is never half used. */
+	WINPR_ATTR_NODISCARD static inline BOOL
+	shadow_layout_parse(const char* text, rdpMonitor* monitors, UINT32 max, UINT32* count)
+	{
+		WINPR_ASSERT(text);
+		WINPR_ASSERT(monitors || (max == 0));
+		WINPR_ASSERT(count);
+		*count = 0;
+		const size_t magic = strlen(SHADOW_LAYOUT_FILE_MAGIC);
+		if (strncmp(text, SHADOW_LAYOUT_FILE_MAGIC, magic) != 0)
+			return FALSE;
+		const char* p = &text[magic];
+		UINT32 n = 0;
+		UINT32 primaries = 0;
+		while (*p != '\0')
+		{
+			static const long lo[6] = { -65536, -65536, 64, 64, 0, 0 };
+			static const long hi[6] = { 65536, 65536, 8192, 8192, 500, 1 };
+			long v[6] = { 0 };
+			for (size_t k = 0; k < 6; k++)
+			{
+				if (!shadow_layout_parse_number(&p, lo[k], hi[k], &v[k]))
+					return FALSE;
+			}
+			if ((*p != '\n') || (n >= max) || ((v[4] != 0) && (v[4] < 100)))
+				return FALSE;
+			p++;
+			monitors[n] = (rdpMonitor){ .x = (INT32)v[0],
+				                        .y = (INT32)v[1],
+				                        .width = (INT32)v[2],
+				                        .height = (INT32)v[3],
+				                        .is_primary = (UINT32)v[5],
+				                        .attributes = { .desktopScaleFactor = (UINT32)v[4] } };
+			primaries += (UINT32)v[5];
+			n++;
+		}
+		if ((n == 0) || (primaries != 1))
+			return FALSE;
+		*count = n;
+		return TRUE;
 	}
 
 #ifdef __cplusplus
