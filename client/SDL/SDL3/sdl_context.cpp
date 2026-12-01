@@ -33,6 +33,7 @@
 #include "sdl_touch.hpp"
 #include "sdl_prefs.hpp"
 #include "sdl_refused_login.hpp"
+#include "sdl_session_end.hpp"
 
 #include <sdl_common_utils.hpp>
 #include <scoped_guard.hpp>
@@ -44,6 +45,9 @@
 #include <freerdp/client/geometry.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/client/monitor.h>
+
+static_assert(sdl::session_end::STRICT_EXIT == sdl::error::CONNECT_GFX_CODEC_STRICT,
+              "the strict exit code of sdl_session_end.hpp is sdl_utils.hpp's");
 
 static constexpr auto sdl_allow_screensaver = "sdl-allow-screensaver";
 static constexpr auto sdl_connection_dialog = "sdl-connection-dialog";
@@ -1268,6 +1272,23 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 			char* emsg = nullptr;
 			size_t elen = 0;
 			exit_code = error_info_to_error(&code, &emsg, &elen);
+			if (emsg)
+				error_msg = emsg;
+			free(emsg);
+		}
+
+		/* /gfx-codec-strict tripped after the connection completed: the server said nothing, the
+		 * reason is the client's own last error (sdl_session_end.hpp) */
+		const UINT32 last = freerdp_get_last_error(context());
+		const int ended = sdl::session_end::exitCode(code, last, exit_code);
+		if (ended != exit_code)
+		{
+			exit_code = ended;
+			char* emsg = nullptr;
+			size_t elen = 0;
+			winpr_asprintf(&emsg, &elen, "%s [0x%08" PRIx32 "]\n%s",
+			               freerdp_get_last_error_name(last), last,
+			               freerdp_get_last_error_string(last));
 			if (emsg)
 				error_msg = emsg;
 			free(emsg);
