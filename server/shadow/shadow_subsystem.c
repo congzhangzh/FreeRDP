@@ -25,6 +25,11 @@
 #include "shadow.h"
 
 #include "shadow_subsystem.h"
+#include <winpr/sysinfo.h>
+#include <winpr/interlocked.h>
+#include <winpr/collections.h>
+
+#include "shadow_frame_pace.h"
 
 #define TAG SERVER_TAG("shadow")
 
@@ -546,4 +551,33 @@ void shadow_subsystem_frame_publish(rdpShadowSubsystem* subsystem)
 void shadow_subsystem_frame_wait(rdpShadowSubsystem* subsystem)
 {
 	shadow_multiclient_wait(subsystem->updateEvent);
+}
+
+BOOL shadow_subsystem_capture_due(rdpShadowSubsystem* subsystem, UINT64 leadNs)
+{
+	if (!subsystem || !subsystem->server || !subsystem->server->clients)
+		return TRUE;
+
+	rdpShadowServer* server = subsystem->server;
+	const UINT64 now = winpr_GetTickCount64NS();
+	BOOL due = FALSE;
+	ArrayList_Lock(server->clients);
+	const size_t count = ArrayList_Count(server->clients);
+	for (size_t index = 0; (index < count) && !due; index++)
+	{
+		const rdpShadowClient* client =
+		    (const rdpShadowClient*)ArrayList_GetItem(server->clients, index);
+		rdpShadowEncoder* encoder = client ? client->encoder : nullptr;
+		if (!encoder)
+		{
+			due = TRUE;
+			break;
+		}
+		const LONGLONG began = InterlockedCompareExchange64(&encoder->encodeBeganNs, 0, 0);
+		const LONGLONG last = InterlockedCompareExchange64(&encoder->encodeLastNs, 0, 0);
+		due = shadow_frame_pace_due((UINT64)began, (UINT64)last, now, leadNs);
+	}
+	ArrayList_Unlock(server->clients);
+	/* no client: as before, the capture finds out nothing changed or keeps the picture current */
+	return due || (count == 0);
 }

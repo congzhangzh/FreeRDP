@@ -3362,6 +3362,16 @@ static wLog* shadow_client_frames_log(void)
 	return frames;
 }
 
+/* a 64-bit value another thread reads (WinPR has only the compare-and-exchange for 64 bits) */
+static void shadow_client_store64(volatile LONGLONG* target, LONGLONG value)
+{
+	LONGLONG old = 0;
+	do
+	{
+		old = InterlockedCompareExchange64(target, 0, 0);
+	} while (InterlockedCompareExchange64(target, value, old) != old);
+}
+
 /* the connection goes to the input thread for an encode */
 static void shadow_client_input_begin(SHADOW_INPUT_THREAD* input)
 {
@@ -3713,6 +3723,9 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 
 	/* before the input thread takes the connection: a key it reads comes after this line */
 	WLog_Print(shadow_client_frames_log(), WLOG_DEBUG, "encode begins");
+	/* for a subsystem that captures on a timer: none is due until this encode nears its end */
+	const UINT64 encodeBegan = winpr_GetTickCount64NS();
+	shadow_client_store64(&client->encoder->encodeBeganNs, (LONGLONG)encodeBegan);
 	shadow_client_input_begin(input);
 	ret = shadow_client_send_copy(client, pStatus, copy, &invalidRegion, pSrcData, nSrcStep,
 	                              SrcFormat, nXSrc, nYSrc, nWidth, nHeight);
@@ -3720,6 +3733,9 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 		ret = FALSE;
 	/* the input thread gave the connection back: no key it reads comes after this line */
 	WLog_Print(shadow_client_frames_log(), WLOG_DEBUG, "encode ends");
+	shadow_client_store64(&client->encoder->encodeLastNs,
+	                      (LONGLONG)(winpr_GetTickCount64NS() - encodeBegan));
+	shadow_client_store64(&client->encoder->encodeBeganNs, 0);
 
 out:
 	if (locked)

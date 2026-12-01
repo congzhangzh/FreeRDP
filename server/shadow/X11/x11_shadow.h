@@ -80,6 +80,7 @@ struct x11_shadow_subsystem
 	BOOL composite;
 
 	BOOL use_xshm;
+	UINT64 grabNs; /* how long a grab and its compare take, averaged (the capture's lead) */
 	BOOL use_xfixes;
 	BOOL use_xdamage;
 	BOOL use_xinerama;

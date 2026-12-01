@@ -40,6 +40,8 @@ set(SRCS
     shadow_encoder.h
     shadow_link_rate.c
     shadow_link_rate.h
+    shadow_frame_pace.c
+    shadow_frame_pace.h
     shadow_rfx_dirty.c
     shadow_rfx_dirty.h
     shadow_capture.c

@@ -129,6 +129,11 @@ struct rdp_shadow_encoder
 	astats_server_context* astats; /* FreeRDP::Advanced::Stats, nullptr without */
 	SHADOW_ENCODER_NAMED encoderNamed; /* the encoder named in the log and told the client */
 	BOOL gfxFrameOut;          /* the frame being encoded went out */
+	/* the encode under way (its start, 0: none) and the length of the one before, written by the
+	 * client thread and read by a subsystem that paces its capture (shadow_subsystem_capture_due)
+	 */
+	volatile LONGLONG encodeBeganNs;
+	volatile LONGLONG encodeLastNs;
 
 	/* GFX RFX dirty tile skipping (shadow_rfx_dirty.c): snapshot of the last
 	 * encoded content (BGRX copy sharing the surface geometry) plus per tile
