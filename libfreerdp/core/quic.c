@@ -727,6 +727,13 @@ static void quic_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, DWOR
 /* the engine: one UDP socket, one I/O thread                                                  */
 /* ------------------------------------------------------------------------------------------ */
 
+/* ICMP "port unreachable" for an earlier datagram: Linux and macOS say ECONNREFUSED, Windows
+ * says WSAECONNRESET (and reports it on a later recvfrom, also on a server socket) */
+static BOOL quic_is_refused(int err)
+{
+	return (err == WSAECONNREFUSED) || (err == WSAECONNRESET);
+}
+
 static void quic_engine_send(quicEngine* e, const ngtcp2_path* path, const uint8_t* buf, size_t len)
 {
 	if (quic_lose())
@@ -744,7 +751,7 @@ static void quic_engine_send(quicEngine* e, const ngtcp2_path* path, const uint8
 	/* a connected client socket reports the ICMP "port unreachable" of an earlier datagram on
 	 * the next send or receive: nothing listens there, so give up now (the caller falls back to
 	 * TCP) instead of after the handshake timeout */
-	if (!e->server && (rc < 0) && (err == WSAECONNREFUSED) && (e->nconns > 0))
+	if (!e->server && (rc < 0) && quic_is_refused(err) && (e->nconns > 0))
 	{
 		WLog_DBG(TAG, "UDP: connection refused (ICMP port unreachable)");
 		quic_conn_set_closed(e->conns[0]);
@@ -1020,9 +1027,12 @@ static void quic_engine_receive(quicEngine* e)
 		    _recvfrom(e->sock, (char*)buf, sizeof(buf), 0, (struct sockaddr*)&from, &fromLen);
 		if (n <= 0)
 		{
+			const int err = (n < 0) ? WSAGetLastError() : 0;
+			/* a server socket hears of a client that went away: skip it, read on */
+			if (e->server && quic_is_refused(err))
+				continue;
 			if ((n < 0) && !e->server)
 			{
-				const int err = WSAGetLastError();
 				if ((err != WSAEWOULDBLOCK) && (err != WSAEINTR) && (e->nconns > 0))
 				{
 					/* nothing listens there (ICMP port unreachable on a connected socket) */
