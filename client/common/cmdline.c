@@ -2634,55 +2634,6 @@ static BOOL parse_gfx_codec_mode(const char* val, const char* codec, BOOL* i444,
 
 #endif
 
-#if defined(WITH_GFX_AZURE)
-/* HEVC:<chroma>:10 needs a 10-bit decoder here, or the client does not start: it says which modes
- * this computer can decode instead (its own probe) */
-static BOOL hevc_10bit_decodable(BOOL i444)
-{
-	const FreeRDP_CodecFlags want =
-	    i444 ? FREERDP_CODEC_HEVC_I444_10BIT : FREERDP_CODEC_HEVC_I420_10BIT;
-	if (freerdp_codec_supported(nullptr, want, FALSE))
-		return TRUE;
-
-	const struct
-	{
-		FreeRDP_CodecFlags codec;
-		const char* name;
-	} modes[] = { { FREERDP_CODEC_HEVC_I444, "HEVC:i444:8" },
-		          { FREERDP_CODEC_HEVC_I420_10BIT, "HEVC:i420:10" },
-		          { FREERDP_CODEC_HEVC_I420, "HEVC:i420:8" } };
-	const char* alt[ARRAYSIZE(modes)] = WINPR_C_ARRAY_INIT;
-	size_t count = 0;
-	for (size_t x = 0; x < ARRAYSIZE(modes); x++)
-	{
-		if ((modes[x].codec != want) && freerdp_codec_supported(nullptr, modes[x].codec, FALSE))
-			alt[count++] = modes[x].name;
-	}
-
-	char ask[128] = WINPR_C_ARRAY_INIT;
-	size_t used = 0;
-	for (size_t x = 0; x < count; x++)
-	{
-		const char* sep = (x == 0) ? "Ask for " : ((x + 1 == count) ? " or " : ", ");
-		const int rc = _snprintf(&ask[used], sizeof(ask) - used, "%s%s", sep, alt[x]);
-		if ((rc < 0) || ((size_t)rc >= sizeof(ask) - used))
-			break;
-		used += (size_t)rc;
-	}
-	if (count > 0)
-		WLog_ERR(TAG,
-		         "This computer can't decode HEVC %s 10-bit, so the client did not start. %s, or "
-		         "leave the bit depth out to get the best this computer can decode.",
-		         i444 ? "4:4:4" : "4:2:0", ask);
-	else
-		WLog_ERR(
-		    TAG,
-		    "This computer can't decode HEVC %s 10-bit, so the client did not start. Leave the "
-		    "bit depth out to get the best this computer can decode.",
-		    i444 ? "4:4:4" : "4:2:0");
-	return FALSE;
-}
-#endif
 
 int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg, BOOL* codecNamed)
 {
@@ -2939,8 +2890,8 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 							    !freerdp_settings_set_uint32(settings, FreeRDP_GfxHEVCBitDepth,
 							                                 depth))
 								rc = COMMAND_LINE_ERROR;
-							else if ((depth == 10) && !hevc_10bit_decodable(i444))
-								rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+							/* whether :10 is decodable here is the GFX channel's question, on
+							 * its own thread (no-decoder-probe.cmake) */
 						}
 					}
 					else

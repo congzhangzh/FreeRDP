@@ -624,6 +624,50 @@ static BOOL rdpgfx_hevc_enabled(RDPGFX_PLUGIN* gfx)
 	           "HEVC mode enabled, but decoder does not support it. Disabling.");
 	return FALSE;
 }
+
+/* HEVC:<chroma>:10 asked (GfxHEVCBitDepth 10) and this computer can't decode it: the session does
+ * not start, and the log says which modes it can decode instead. Asked here, on the channel's
+ * thread, not while parsing (client/common/test/no-decoder-probe.cmake says why). */
+static void rdpgfx_hevc_10bit_refuse(RDPGFX_PLUGIN* gfx, BOOL i444)
+{
+	WINPR_ASSERT(gfx);
+	const FreeRDP_CodecFlags want =
+	    i444 ? FREERDP_CODEC_HEVC_I444_10BIT : FREERDP_CODEC_HEVC_I420_10BIT;
+	const struct
+	{
+		FreeRDP_CodecFlags codec;
+		const char* name;
+	} modes[] = { { FREERDP_CODEC_HEVC_I444, "HEVC:i444:8" },
+		          { FREERDP_CODEC_HEVC_I420_10BIT, "HEVC:i420:10" },
+		          { FREERDP_CODEC_HEVC_I420, "HEVC:i420:8" } };
+	char ask[128] = WINPR_C_ARRAY_INIT;
+	size_t used = 0;
+	size_t count = 0;
+	for (size_t x = 0; x < ARRAYSIZE(modes); x++)
+	{
+		if ((modes[x].codec == want) ||
+		    !freerdp_codec_supported(gfx->rdpcontext, modes[x].codec, FALSE))
+			continue;
+		const char* sep = (count == 0) ? "Ask for " : ", or ";
+		const int rc = _snprintf(&ask[used], sizeof(ask) - used, "%s%s", sep, modes[x].name);
+		if ((rc < 0) || ((size_t)rc >= sizeof(ask) - used))
+			break;
+		used += (size_t)rc;
+		count++;
+	}
+	if (count > 0)
+		WLog_Print(gfx->base.log, WLOG_ERROR,
+		           "This computer can't decode HEVC %s 10-bit, so the client did not start. %s, "
+		           "or leave the bit depth out to get the best this computer can decode.",
+		           i444 ? "4:4:4" : "4:2:0", ask);
+	else
+		WLog_Print(gfx->base.log, WLOG_ERROR,
+		           "This computer can't decode HEVC %s 10-bit, so the client did not start. Leave "
+		           "the bit depth out to get the best this computer can decode.",
+		           i444 ? "4:4:4" : "4:2:0");
+	freerdp_set_last_error_if_not(gfx->rdpcontext, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
+	(void)freerdp_abort_connect_context(gfx->rdpcontext);
+}
 #endif
 
 /**
@@ -657,8 +701,23 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 	    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I444, FALSE);
 
 	/* FreeRDP's HEVC information, first in the list: info only, a server never confirms it */
-	if (hevc && !rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_3) &&
-	    (freerdp_settings_get_uint32(gfx->rdpcontext->settings, FreeRDP_GfxHEVCBitDepth) != 8))
+	const UINT32 hevcDepth =
+	    freerdp_settings_get_uint32(gfx->rdpcontext->settings, FreeRDP_GfxHEVCBitDepth);
+	if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxCodecHEVC) &&
+	    (hevcDepth == 10))
+	{
+		const BOOL i444 =
+		    freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxCodecHEVC444);
+		if (!freerdp_codec_supported(gfx->rdpcontext,
+		                             i444 ? FREERDP_CODEC_HEVC_I444_10BIT
+		                                  : FREERDP_CODEC_HEVC_I420_10BIT,
+		                             FALSE))
+		{
+			rdpgfx_hevc_10bit_refuse(gfx, i444);
+			return ERROR_CANCELLED;
+		}
+	}
+	if (hevc && !rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_3) && (hevcDepth != 8))
 	{
 		const BOOL tenBit =
 		    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I420_10BIT, FALSE) &&

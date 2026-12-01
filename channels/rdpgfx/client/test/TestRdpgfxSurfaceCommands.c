@@ -803,6 +803,38 @@ static BOOL test_hevc_10bit_offer(wStream* s)
 	return TRUE;
 }
 
+/* HEVC:<chroma>:10 where this computer can't decode 10 bits: the channel refuses to start the
+ * session (the strict error), rather than the command line asking while parsing; where it can,
+ * the session opens with FRDP_3 offered */
+static BOOL test_hevc_10bit_asked(wStream* s)
+{
+	for (UINT32 i444 = 0; i444 <= 1; i444++)
+	{
+		test_session session = WINPR_C_ARRAY_INIT;
+		testHevc = TRUE;
+		testHevc444 = i444 ? TRUE : FALSE;
+		testHevcDepth = 10;
+		const BOOL opened = test_open(&session, RDPGFX_CAPVERSION_107, s);
+		const BOOL decodable =
+		    freerdp_codec_supported(session.context,
+		                            i444 ? FREERDP_CODEC_HEVC_I444_10BIT
+		                                 : FREERDP_CODEC_HEVC_I420_10BIT,
+		                            FALSE);
+		const UINT32 error = session.context ? freerdp_get_last_error(session.context) : 0;
+		test_close(&session);
+		(void)fprintf(stderr, "HEVC %s 10-bit asked: decodable %s, opened %s, error 0x%08" PRIx32 "\n",
+		              i444 ? "4:4:4" : "4:2:0", decodable ? "yes" : "no", opened ? "yes" : "no",
+		              error);
+		TEST_CHECK(opened == decodable);
+		if (!decodable)
+			TEST_CHECK(error == FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
+	}
+	testHevc = FALSE;
+	testHevc444 = FALSE;
+	testHevcDepth = 0;
+	return TRUE;
+}
+
 /* A server that confirms the information only set is refused */
 static BOOL test_frdp3_confirm_refused(wStream* s)
 {
@@ -832,7 +864,8 @@ int TestRdpgfxSurfaceCommands(int argc, char* argv[])
 	if (!test_codec_order(s))
 		goto out;
 #if defined(WITH_GFX_AZURE)
-	if (!test_hevc_offer(s) || !test_hevc_10bit_offer(s) || !test_frdp3_confirm_refused(s))
+	if (!test_hevc_offer(s) || !test_hevc_10bit_offer(s) || !test_hevc_10bit_asked(s) ||
+	    !test_frdp3_confirm_refused(s))
 		goto out;
 #endif
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
