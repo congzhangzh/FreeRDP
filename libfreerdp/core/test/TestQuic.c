@@ -71,10 +71,10 @@ static BOOL make_cert(char** certPem, char** keyPem)
 	(void)X509_gmtime_adj(X509_getm_notBefore(x), -60);
 	(void)X509_gmtime_adj(X509_getm_notAfter(x), 3600);
 	(void)X509_set_pubkey(x, pkey);
-	X509_NAME* name = X509_get_subject_name(x);
-	(void)X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char*)"127.0.0.1",
-	                                 -1, -1, 0);
-	(void)X509_set_issuer_name(x, name);
+	/* no X509_NAME variable: wincrypt.h defines X509_NAME as a macro (kit run 46725462011) */
+	(void)X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC,
+	                                 (const unsigned char*)"127.0.0.1", -1, -1, 0);
+	(void)X509_set_issuer_name(x, X509_get_subject_name(x));
 	if (X509_sign(x, pkey, EVP_sha256()) <= 0)
 		goto out;
 	if ((PEM_write_bio_X509(cb, x) != 1) ||
