@@ -1614,6 +1614,9 @@ static void mutter_on_process(void* data)
 		BYTE* dst = mutter->back;
 		REGION16* changed = &mutter->backPending;
 		struct spa_meta* dm = spa_buffer_find_meta(buf, SPA_META_VideoDamage);
+		const UINT64 tCopy0 = winpr_GetTickCount64NS();
+		UINT64 tCmp0 = 0;
+		UINT64 tCmp1 = 0;
 		if (!dm || output->fullPaint)
 		{
 			mutter_copy_rect(output, surface, dst, changed, src, stride, 0, 0, (INT32)output->width,
@@ -1634,11 +1637,22 @@ static void mutter_on_process(void* data)
 			}
 			/* a whole picture after lost frames: what they changed is found by comparing (on
 			 * by default; after a gap also when the check is off) */
+			tCmp0 = winpr_GetTickCount64NS();
 			if (mutter->damageCheck || output->gapPending)
 				mutter_damage_stats(output,
 				                    mutter_repair_missed_damage(output, surface, surface->data, dst,
 				                                                changed, src, stride));
+			tCmp1 = winpr_GetTickCount64NS();
 			output->gapPending = FALSE;
+		}
+		{
+			const UINT64 tEnd = winpr_GetTickCount64NS();
+			const UINT64 copyNs = (tCmp0 ? tCmp0 : tEnd) - tCopy0;
+			const UINT64 cmpNs = tCmp0 ? (tCmp1 - tCmp0) : 0;
+			WLog_Print(trace459(), WLOG_DEBUG,
+			           "t=%.1f capture seq=%" PRIu64 " copy=%.2fms compare=%.2fms whole=%d",
+			           trace459_ms(), h ? h->seq : 0, (double)copyNs / 1000000.0,
+			           (double)cmpNs / 1000000.0, tCmp0 ? 0 : 1);
 		}
 		painted = TRUE;
 		(void)pw_stream_queue_buffer(output->stream, pb);
@@ -2697,6 +2711,8 @@ static void mutter_key(mutterShadowSubsystem* mutter, uint32_t code, BOOL down)
 
 	if (!mutter->keyboard || !mutter->keyboardReady)
 		return;
+	WLog_Print(trace459(), WLOG_DEBUG, "t=%.1f key code=%" PRIu32 " down=%d", trace459_ms(), code,
+	           down ? 1 : 0);
 	/* Mutter keeps the modifier state itself, as for a real keyboard */
 	ei_device_keyboard_key(mutter->keyboard, code, down);
 	ei_device_frame(mutter->keyboard, ei_now(mutter->ei));

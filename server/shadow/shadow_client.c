@@ -65,6 +65,15 @@
 
 #define TAG CLIENT_TAG("shadow")
 
+/* trace (DEBUG only): the encodes, for the per-keystroke stages */
+static wLog* trace_typing(void)
+{
+	static wLog* log = nullptr;
+	if (!log)
+		log = WLog_Get(SERVER_TAG("shadow.trace459"));
+	return log;
+}
+
 #define SHADOW_CLIENT_MAX_INVALID_RECTS 256
 #define SHADOW_CLIENT_THREAD_STACK_SIZE (8ull * 1024ull * 1024ull)
 
@@ -1852,8 +1861,15 @@ static BOOL shadow_client_send_av1(rdpShadowClient* client, const BYTE* pSrcData
 
 	/* The whole surface is encoded, but only the damaged part needs converting to YUV. */
 	WINPR_ASSERT(damage);
+	const UINT64 tEnc0 = winpr_GetTickCount64NS();
 	rc = freerdp_av1_compress(encoder->av1, pSrcData, SrcFormat, nSrcStep, nWidth, nHeight, damage,
 	                          &avc420.data, &avc420.length, &avc420.meta);
+	WLog_Print(trace_typing(), WLOG_DEBUG,
+	           "t=%.1f encode av1 %" PRIu32 "x%" PRIu32 " box=%" PRIu32 ",%" PRIu32 "-%" PRIu32
+	           ",%" PRIu32 " %.2fms bytes=%" PRIu32 " rc=%" PRId32,
+	           (double)winpr_GetTickCount64NS() / 1000000.0, nWidth, nHeight, cmd->left, cmd->top,
+	           cmd->right, cmd->bottom, (double)(winpr_GetTickCount64NS() - tEnc0) / 1000000.0,
+	           (rc > 0) ? avc420.length : 0, rc);
 	if (rc < 0)
 	{
 		WLog_ERR(TAG, "freerdp_av1_compress failed");
@@ -1916,8 +1932,15 @@ static BOOL shadow_client_send_av2(rdpShadowClient* client, const BYTE* pSrcData
 	regionRect.top = (UINT16)cmd->top;
 	regionRect.right = (UINT16)cmd->right;
 	regionRect.bottom = (UINT16)cmd->bottom;
+	const UINT64 tEnc0 = winpr_GetTickCount64NS();
 	rc = freerdp_av2_compress(encoder->av2, pSrcData, SrcFormat, nSrcStep, nWidth, nHeight,
 	                          &regionRect, &avc420.data, &avc420.length, &avc420.meta);
+	WLog_Print(trace_typing(), WLOG_DEBUG,
+	           "t=%.1f encode av2 %" PRIu32 "x%" PRIu32 " box=%" PRIu32 ",%" PRIu32 "-%" PRIu32
+	           ",%" PRIu32 " %.2fms bytes=%" PRIu32 " rc=%" PRId32,
+	           (double)winpr_GetTickCount64NS() / 1000000.0, nWidth, nHeight, cmd->left, cmd->top,
+	           cmd->right, cmd->bottom, (double)(winpr_GetTickCount64NS() - tEnc0) / 1000000.0,
+	           (rc > 0) ? avc420.length : 0, rc);
 	if (rc < 0)
 	{
 		WLog_ERR(TAG, "freerdp_av2_compress failed");
