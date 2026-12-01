@@ -39,6 +39,10 @@
 #include <winpr/string.h>
 #include <freerdp/log.h>
 
+/* a static Kvazaar on Windows: without it kvazaar.h declares its functions __declspec(dllimport) */
+#if defined(WITH_KVAZAAR_STATIC) && !defined(KVZ_STATIC_LIB)
+#define KVZ_STATIC_LIB
+#endif
 #include <kvazaar.h>
 
 #include "h264.h"

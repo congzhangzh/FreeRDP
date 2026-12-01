@@ -479,6 +479,8 @@ option(WITH_KVAZAAR "Encode HEVC in software with Kvazaar" OFF)
 if(WITH_KVAZAAR)
   # cmake/Findkvazaar.cmake: pkg-config, else find_path/find_library (a Windows cross build)
   find_package(kvazaar REQUIRED)
+  # a static Kvazaar on Windows: h264_kvazaar.c defines KVZ_STATIC_LIB (config.h)
+  set(WITH_KVAZAAR_STATIC ${KVAZAAR_STATIC_LIB})
 endif()
 
 # x265 (GPL-2.0-or-later): HEVC in software, an encoder only. A FreeRDP linked with it can only

@@ -37,6 +37,17 @@ if(NOT KVAZAAR_FOUND)
   endif()
 endif()
 
+# kvazaar.h marks its functions __declspec(dllimport) on Windows unless KVZ_STATIC_LIB is defined: with a
+# static library the link then wants __imp_kvz_api_get, which no static library has. KVAZAAR_STATIC_LIB
+# says so: MinGW's .a, or -DKVAZAAR_STATIC=ON (an MSVC .lib may be either kind)
+set(KVAZAAR_STATIC_LIB OFF)
+if(KVAZAAR_FOUND AND WIN32)
+  list(GET KVAZAAR_LINK_LIBRARIES 0 _kvazaar_lib)
+  if(KVAZAAR_STATIC OR _kvazaar_lib MATCHES "\\.a$")
+    set(KVAZAAR_STATIC_LIB ON)
+  endif()
+endif()
+
 if(kvazaar_FIND_REQUIRED AND NOT KVAZAAR_FOUND)
   message(FATAL_ERROR "WITH_KVAZAAR: Kvazaar not found (pkg-config kvazaar, or KVAZAAR_ROOT)")
 endif()
