@@ -1205,6 +1205,8 @@ fail:
 	return rc;
 }
 
+static wLog* shadow_client_frames_log(void);
+
 static inline void shadow_client_common_frame_acknowledge(rdpShadowClient* client, UINT32 frameId)
 {
 	/*
@@ -1220,9 +1222,15 @@ static inline void shadow_client_common_frame_acknowledge(rdpShadowClient* clien
 	client->encoder->lastAckframeId = frameId;
 	client->encoder->lastAckTick = GetTickCount64();
 	client->encoder->everAcked = TRUE;
-	shadow_encoder_ack_delay(client->encoder,
-	                         shadow_gfx_stats_frame_acked(&client->encoder->gfxStats, frameId,
-	                                                      winpr_GetTickCount64NS()));
+	const UINT64 delayNs =
+	    shadow_gfx_stats_frame_acked(&client->encoder->gfxStats, frameId, winpr_GetTickCount64NS());
+	shadow_encoder_ack_delay(client->encoder, delayNs);
+	/* each frame's acknowledgement delay (0: a frame id never sent, or acknowledged twice), for
+	 * counting the frames a client waited long for (the QUIC/TCP comparison's "frozen moments") */
+	if (delayNs > 0)
+		WLog_Print(shadow_client_frames_log(), WLOG_DEBUG,
+		           "frame %" PRIu32 " acknowledged after %" PRIu64 " ms", frameId,
+		           delayNs / 1000000ULL);
 }
 
 WINPR_ATTR_NODISCARD
