@@ -2093,7 +2093,7 @@ static int evaluate_result(int argc, char* argv[], int rc, rdpSettings* settings
 		return COMMAND_LINE_STATUS_PRINT;
 	}
 #endif
-	    return COMMAND_LINE_STATUS_PRINT;
+	return COMMAND_LINE_STATUS_PRINT;
 }
 
 int freerdp_client_settings_command_line_status_print_ex(rdpSettings* settings, int status,
@@ -2600,6 +2600,7 @@ static int parse_tls_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_
 	return 0;
 }
 
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2) || defined(WITH_GFX_AZURE)
 /* <codec>:<i420|i444>[:<8|10>], the codec's name given ("hevc", "av1", "av2"): TRUE when val is one
  * of them, with its chroma and its bit depth (0 when not named: the best the client decodes) */
 static BOOL parse_gfx_codec_mode(const char* val, const char* codec, BOOL* i444, UINT32* depth)
@@ -2631,6 +2632,9 @@ static BOOL parse_gfx_codec_mode(const char* val, const char* codec, BOOL* i444,
 	return TRUE;
 }
 
+#endif
+
+#if defined(WITH_GFX_AZURE)
 /* HEVC:<chroma>:10 needs a 10-bit decoder here, or the client does not start: it says which modes
  * this computer can decode instead (its own probe) */
 static BOOL hevc_10bit_decodable(BOOL i444)
@@ -2678,6 +2682,7 @@ static BOOL hevc_10bit_decodable(BOOL i444)
 		    i444 ? "4:4:4" : "4:2:0");
 	return FALSE;
 }
+#endif
 
 int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg, BOOL* codecNamed)
 {

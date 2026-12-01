@@ -42,6 +42,7 @@ static int failures = 0;
 #define SURFACE (1920ull * 1080ull)
 #define HALF (SURFACE / 2)
 
+#if defined(WITH_GFX_AZURE)
 /* /gfx:HEVC:i444:10,AV1:i420 with /gfx-codec-strict */
 static BOOL setup(GFX_STRICT* strict, BOOL on, UINT32 order, BOOL hevc444, UINT32 depth)
 {
@@ -192,15 +193,22 @@ static void test_other_codec(void)
 #endif
 }
 
+#endif
+
 int TestGdiGfxStrict(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
+#if defined(WITH_GFX_AZURE)
 	test_init();
 	test_caps();
 	test_lossless_fallback();
 	test_windows_mix();
 	test_other_codec();
+#else
+	(void)fprintf(stderr,
+	              "TestGdiGfxStrict: built without HEVC (WITH_GFX_AZURE), its cases skipped\n");
+#endif
 	(void)fprintf(stderr, "TestGdiGfxStrict: %s (%d failed)\n", failures ? "FAILURE" : "SUCCESS",
 	              failures);
 	return failures ? -1 : 0;

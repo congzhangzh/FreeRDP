@@ -40,7 +40,11 @@
 
 static BOOL classic_version(UINT32 version)
 {
+#if defined(WITH_GFX_AZURE)
 	return (version >= RDPGFX_CAPVERSION_8) && (version <= RDPGFX_CAPVERSION_115);
+#else
+	return (version >= RDPGFX_CAPVERSION_8) && (version <= RDPGFX_CAPVERSION_107);
+#endif
 }
 
 static void join(char* buffer, size_t size, const char* separator, const char* what)
@@ -119,11 +123,15 @@ static BOOL caps_carry(const GFX_STRICT* strict, UINT32 codec, UINT32 version, U
 	switch (codec)
 	{
 		case RDPGFX_CODEC_ORDER_HEVC:
+#if !defined(WITH_GFX_AZURE)
+			return FALSE;
+#else
 			if (!classic || (version < RDPGFX_CAPVERSION_112) ||
 			    ((flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE) == 0))
 				return FALSE;
 			return !strict->hevc444 || ((version == RDPGFX_CAPVERSION_115) &&
 			                            ((flags & RDPGFX_CAPS_FLAG_HEVC_I444) != 0));
+#endif
 		case RDPGFX_CODEC_ORDER_AV1:
 #if defined(WITH_GFX_AV1)
 			return (version == RDPGFX_CAPVERSION_FRDP_1) &&
@@ -179,12 +187,14 @@ static void describe_caps(UINT32 version, UINT32 flags, char* offers, size_t siz
 #endif
 	if (classic_version(version))
 	{
+#if defined(WITH_GFX_AZURE)
 		if ((version >= RDPGFX_CAPVERSION_112) && ((flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE) != 0))
 		{
 			join(offers, size, ", ", "HEVC 4:2:0");
 			if ((version == RDPGFX_CAPVERSION_115) && ((flags & RDPGFX_CAPS_FLAG_HEVC_I444) != 0))
 				join(offers, size, ", ", "HEVC 4:4:4");
 		}
+#endif
 		if ((version >= RDPGFX_CAPVERSION_10) && ((flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0))
 		{
 			join(offers, size, ", ", "AVC420");
@@ -245,12 +255,14 @@ static UINT32 frame_codec(UINT32 codecId, UINT32 version, const char** name)
 {
 	switch (codecId)
 	{
+#if defined(WITH_GFX_AZURE)
 		case RDPGFX_CODECID_HEVC420:
 			*name = "HEVC 4:2:0";
 			return RDPGFX_CODEC_ORDER_HEVC;
 		case RDPGFX_CODECID_HEVC444:
 			*name = "HEVC 4:4:4";
 			return RDPGFX_CODEC_ORDER_HEVC;
+#endif
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
 		case RDPGFX_CODECID_AV1:
 		{
@@ -314,8 +326,10 @@ GFX_STRICT_VERDICT gfx_strict_frame(GFX_STRICT* strict, UINT32 codecId, UINT64 a
 	if (codec == 0)
 		return GFX_STRICT_OK;
 	BOOL ok = (strict->codecs & (1u << codec)) != 0;
+#if defined(WITH_GFX_AZURE)
 	if (ok && (codec == RDPGFX_CODEC_ORDER_HEVC))
 		ok = (codecId == RDPGFX_CODECID_HEVC444) == strict->hevc444;
+#endif
 	if (ok)
 		return GFX_STRICT_OK;
 	if (size > 0)
