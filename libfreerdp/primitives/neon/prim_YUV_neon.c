@@ -1408,6 +1408,166 @@ static pstatus_t neon_RGBToI444_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFo
 			return generic->RGBToI444_8u(pSrc, SrcFormat, srcStep, pDst, dstStep, roi);
 	}
 }
+
+/* RGBToI420P16_8u / RGBToI444P16_8u (HEVC's 10-bit frames): the exact integer math of
+ * general_RGBToYUV16_8u, its weights (primitives_rgb16_coeffs, 24 fraction bits) times the 8-bit
+ * colours in 64-bit lanes (vmull_s32/vmlal_s32), so every sample is the C one. Each total is
+ * positive for these BT.709 weights (the chroma offset outweighs the most negative sum), so the C
+ * code's clamp at 0 never acts and a logical shift is its division: 24 bits for a pixel, 26 for a
+ * 2x2 block. The weights fit 32 bits up to 12-bit samples; above that, other pixel formats, and
+ * the right and bottom strips this does not cover in whole 8 pixel steps go to the C function. */
+typedef struct
+{
+	int32x2_t k[9]; /* Y from R, G, B, then U, then V */
+	int64x2_t round;
+	int64x2_t chroma1;
+	int64x2_t chroma4;
+	uint32x4_t max;
+} neon_rgb16;
+
+static BOOL neon_rgb16_init(UINT32 bitDepth, neon_rgb16* c)
+{
+	INT64 k[9] = { 0 };
+	INT64 half = 0;
+	INT64 max = 0;
+	if ((bitDepth > 12) || !primitives_rgb16_coeffs(bitDepth, k, &half, &max))
+		return FALSE;
+	for (size_t x = 0; x < 9; x++)
+	{
+		if ((k[x] > INT32_MAX) || (k[x] < INT32_MIN))
+			return FALSE;
+		c->k[x] = vdup_n_s32((int32_t)k[x]);
+	}
+	const INT64 one1 = 1LL << PRIM_YUV16_SHIFT;
+	const INT64 one4 = 4LL << PRIM_YUV16_SHIFT;
+	c->round = vdupq_n_s64(one1 / 2);
+	c->chroma1 = vdupq_n_s64(half * one1 + one1 / 2);
+	c->chroma4 = vdupq_n_s64(half * one4 + one4 / 2);
+	c->max = vdupq_n_u32((uint32_t)max);
+	return TRUE;
+}
+
+/* kr * r + kg * g + kb * b + add for two values of each channel */
+static inline int64x2_t neon_rgb16_dot(int32x2_t r, int32x2_t g, int32x2_t b, const int32x2_t* k,
+                                       int64x2_t add)
+{
+	int64x2_t t = vmlal_s32(add, r, k[0]);
+	t = vmlal_s32(t, g, k[1]);
+	return vmlal_s32(t, b, k[2]);
+}
+
+/* four colours (32 bit) of each channel to four samples */
+#define NEON_RGB16_SAMPLES(r, g, b, k, add, shift, max)                                            \
+	vminq_u32(vcombine_u32(                                                                     \
+	              vmovn_u64(vshrq_n_u64(vreinterpretq_u64_s64(neon_rgb16_dot(                       \
+	                                        vget_low_s32(r), vget_low_s32(g), vget_low_s32(b), k, add)), \
+	                                    shift)),                                                \
+	              vmovn_u64(vshrq_n_u64(vreinterpretq_u64_s64(neon_rgb16_dot(                       \
+	                                        vget_high_s32(r), vget_high_s32(g), vget_high_s32(b), k, add)), \
+	                                    shift))),                                               \
+	          max)
+
+static inline int32x4_t neon_rgb16_s32(uint16x4_t v)
+{
+	return vreinterpretq_s32_u32(vmovl_u16(v));
+}
+
+static pstatus_t neon_RGBToYUV16_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat,
+                                    UINT32 srcStep, BYTE* WINPR_RESTRICT pDst[3],
+                                    const UINT32 dstStep[3], UINT32 bitDepth,
+                                    const prim_size_t* WINPR_RESTRICT roi, UINT32 chromaShift)
+{
+	fn_RGBToYUV16_8u_t c = chromaShift ? generic->RGBToI420P16_8u : generic->RGBToI444P16_8u;
+	neon_rgb16 k;
+	if (!pSrc || !pDst || !dstStep || !roi || !neon_rgb16_init(bitDepth, &k))
+		return c(pSrc, SrcFormat, srcStep, pDst, dstStep, bitDepth, roi);
+	/* vld4_u8 lanes of BGRX32/BGRA32: 0 B, 1 G, 2 R */
+	if ((SrcFormat != PIXEL_FORMAT_BGRA32) && (SrcFormat != PIXEL_FORMAT_BGRX32))
+		return c(pSrc, SrcFormat, srcStep, pDst, dstStep, bitDepth, roi);
+
+	const UINT32 width = roi->width & ~7u;
+	const UINT32 rows = roi->height & ~chromaShift;
+	for (UINT32 y = 0; (width > 0) && (y < rows); y++)
+	{
+		const BYTE* src = &pSrc[1ull * y * srcStep];
+		UINT16* pY = (UINT16*)&pDst[0][1ull * y * dstStep[0]];
+		UINT16* pU = (UINT16*)&pDst[1][1ull * (y >> chromaShift) * dstStep[1]];
+		UINT16* pV = (UINT16*)&pDst[2][1ull * (y >> chromaShift) * dstStep[2]];
+		for (UINT32 x = 0; x < width; x += 8)
+		{
+			const uint8x8x4_t px = vld4_u8(&src[4ull * x]);
+			const uint16x8_t r16 = vmovl_u8(px.val[2]);
+			const uint16x8_t g16 = vmovl_u8(px.val[1]);
+			const uint16x8_t b16 = vmovl_u8(px.val[0]);
+			const int32x4_t r0 = neon_rgb16_s32(vget_low_u16(r16));
+			const int32x4_t g0 = neon_rgb16_s32(vget_low_u16(g16));
+			const int32x4_t b0 = neon_rgb16_s32(vget_low_u16(b16));
+			const int32x4_t r1 = neon_rgb16_s32(vget_high_u16(r16));
+			const int32x4_t g1 = neon_rgb16_s32(vget_high_u16(g16));
+			const int32x4_t b1 = neon_rgb16_s32(vget_high_u16(b16));
+			const uint32x4_t y0 = NEON_RGB16_SAMPLES(r0, g0, b0, &k.k[0], k.round, 24, k.max);
+			const uint32x4_t y1 = NEON_RGB16_SAMPLES(r1, g1, b1, &k.k[0], k.round, 24, k.max);
+			vst1q_u16(&pY[x], vcombine_u16(vmovn_u32(y0), vmovn_u32(y1)));
+			if (chromaShift == 0)
+			{
+				const uint32x4_t u0 = NEON_RGB16_SAMPLES(r0, g0, b0, &k.k[3], k.chroma1, 24, k.max);
+				const uint32x4_t u1 = NEON_RGB16_SAMPLES(r1, g1, b1, &k.k[3], k.chroma1, 24, k.max);
+				const uint32x4_t v0 = NEON_RGB16_SAMPLES(r0, g0, b0, &k.k[6], k.chroma1, 24, k.max);
+				const uint32x4_t v1 = NEON_RGB16_SAMPLES(r1, g1, b1, &k.k[6], k.chroma1, 24, k.max);
+				vst1q_u16(&pU[x], vcombine_u16(vmovn_u32(u0), vmovn_u32(u1)));
+				vst1q_u16(&pV[x], vcombine_u16(vmovn_u32(v0), vmovn_u32(v1)));
+			}
+			else if ((y & 1) == 1)
+			{
+				/* the 2x2 blocks of this row and the one above: pairs summed (vpaddlq) */
+				const uint8x8x4_t up = vld4_u8(&pSrc[1ull * (y - 1) * srcStep + 4ull * x]);
+				const int32x4_t r4 = vreinterpretq_s32_u32(vpaddlq_u16(vaddq_u16(r16, vmovl_u8(up.val[2]))));
+				const int32x4_t g4 = vreinterpretq_s32_u32(vpaddlq_u16(vaddq_u16(g16, vmovl_u8(up.val[1]))));
+				const int32x4_t b4 = vreinterpretq_s32_u32(vpaddlq_u16(vaddq_u16(b16, vmovl_u8(up.val[0]))));
+				const uint32x4_t u = NEON_RGB16_SAMPLES(r4, g4, b4, &k.k[3], k.chroma4, 26, k.max);
+				const uint32x4_t v = NEON_RGB16_SAMPLES(r4, g4, b4, &k.k[6], k.chroma4, 26, k.max);
+				vst1_u16(&pU[x / 2], vmovn_u32(u));
+				vst1_u16(&pV[x / 2], vmovn_u32(v));
+			}
+		}
+	}
+
+	/* the rest through the C function (see the AVX2 version in prim_YUV_avx2.c) */
+	if (width < roi->width)
+	{
+		const prim_size_t rest = { roi->width - width, roi->height };
+		BYTE* dst[3] = { &pDst[0][2ull * width], &pDst[1][2ull * (width >> chromaShift)],
+			             &pDst[2][2ull * (width >> chromaShift)] };
+		const pstatus_t rc = c(&pSrc[4ull * width], SrcFormat, srcStep, dst, dstStep, bitDepth, &rest);
+		if (rc != PRIMITIVES_SUCCESS)
+			return rc;
+	}
+	if ((rows < roi->height) && (width > 0))
+	{
+		const UINT32 y = rows;
+		const prim_size_t rest = { width, roi->height - rows };
+		BYTE* dst[3] = { &pDst[0][1ull * y * dstStep[0]], &pDst[1][1ull * (y >> chromaShift) * dstStep[1]],
+			             &pDst[2][1ull * (y >> chromaShift) * dstStep[2]] };
+		return c(&pSrc[1ull * y * srcStep], SrcFormat, srcStep, dst, dstStep, bitDepth, &rest);
+	}
+	return PRIMITIVES_SUCCESS;
+}
+
+static pstatus_t neon_RGBToI420P16_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat,
+                                      UINT32 srcStep, BYTE* WINPR_RESTRICT pDst[3],
+                                      const UINT32 dstStep[3], UINT32 bitDepth,
+                                      const prim_size_t* WINPR_RESTRICT roi)
+{
+	return neon_RGBToYUV16_8u(pSrc, SrcFormat, srcStep, pDst, dstStep, bitDepth, roi, 1);
+}
+
+static pstatus_t neon_RGBToI444P16_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFormat,
+                                      UINT32 srcStep, BYTE* WINPR_RESTRICT pDst[3],
+                                      const UINT32 dstStep[3], UINT32 bitDepth,
+                                      const prim_size_t* WINPR_RESTRICT roi)
+{
+	return neon_RGBToYUV16_8u(pSrc, SrcFormat, srcStep, pDst, dstStep, bitDepth, roi, 0);
+}
 #endif
 
 void primitives_init_YUV_neon_int(primitives_t* WINPR_RESTRICT prims)
@@ -1423,6 +1583,8 @@ void primitives_init_YUV_neon_int(primitives_t* WINPR_RESTRICT prims)
 	prims->I444ToRGB_8u = neon_I444ToRGB_8u;
 	prims->RGBToI444_8u = neon_RGBToI444_8u;
 	prims->YUV420CombineToYUV444 = neon_YUV420CombineToYUV444;
+	prims->RGBToI420P16_8u = neon_RGBToI420P16_8u;
+	prims->RGBToI444P16_8u = neon_RGBToI444P16_8u;
 #else
 	WLog_VRB(PRIM_TAG, "undefined WITH_SIMD or neon intrinsics not available");
 	WINPR_UNUSED(prims);

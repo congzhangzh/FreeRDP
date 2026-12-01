@@ -29,6 +29,13 @@
 
 #include "prim_internal.h"
 
+/** RGBToI420P16_8u / RGBToI444P16_8u's weights for @p bitDepth, as prim_YUV.c computes them
+ *  (YUV16_SHIFT = 24 fraction bits): Y from R, G, B, then U, then V; the chroma offset and the
+ *  largest sample. The SIMD versions use these, so they give the very same samples. */
+#define PRIM_YUV16_SHIFT 24
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL primitives_rgb16_coeffs(UINT32 bitDepth, INT64 k[9], INT64* half, INT64* max);
+
 FREERDP_LOCAL void primitives_init_YUV_sse41_int(primitives_t* WINPR_RESTRICT prims);
 static inline void primitives_init_YUV_sse41(primitives_t* WINPR_RESTRICT prims)
 {
