@@ -170,6 +170,28 @@ if(WITH_OPUS)
   freerdp_pc_add_requires_private("opus")
 endif()
 
+# RDP over QUIC (core/quic.c): ngtcp2 and its OpenSSL backend, one pkg-config module each, found
+# here so that a static libfreerdp records them for its CMake config and freerdp3.pc
+if(WITH_QUIC)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(ngtcp2_crypto_ossl REQUIRED IMPORTED_TARGET GLOBAL libngtcp2_crypto_ossl)
+  pkg_check_modules(ngtcp2 REQUIRED IMPORTED_TARGET GLOBAL libngtcp2>=1.12)
+  freerdp_library_add(PkgConfig::ngtcp2_crypto_ossl PkgConfig::ngtcp2)
+  freerdp_pc_add_requires_private("libngtcp2_crypto_ossl" "libngtcp2")
+  # Windows: ngtcp2's headers import from a DLL unless NGTCP2_STATICLIB says the library is static
+  if(WIN32)
+    set(NGTCP2_IS_STATIC OFF)
+    foreach(dir ${ngtcp2_LIBRARY_DIRS})
+      if(EXISTS "${dir}/libngtcp2.a" AND NOT EXISTS "${dir}/libngtcp2.dll.a")
+        set(NGTCP2_IS_STATIC ON)
+      endif()
+    endforeach()
+    if(NGTCP2_IS_STATIC)
+      freerdp_definition_add(NGTCP2_STATICLIB)
+    endif()
+  endif()
+endif()
+
 if(WITH_SWSCALE)
   if(WITH_SWSCALE_LOADING)
     # Runtime loading - no need to find or link FFmpeg at build time
