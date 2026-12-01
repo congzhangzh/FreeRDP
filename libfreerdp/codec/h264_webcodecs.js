@@ -23,11 +23,11 @@
  * Windows servers label their Y'CbCr samples as GBR (matrix_coefficients 0), so with gbr set
  * the red, green and blue channels hold Cr, Y and Cb unchanged. Other streams were converted
  * to RGB: convert back to BT.709 full range, which h264.c converts to the surface again. */
-function h264_wc_copy_rgb(frame, t, order)
+function h264_wc_copy_rgb(frame, t, order, options)
 {
 	const w = frame.visibleRect.width, h = frame.visibleRect.height;
-	const tmp = new Uint8Array(frame.allocationSize());
-	return frame.copyTo(tmp).then((layout) => {
+	const tmp = new Uint8Array(frame.allocationSize(options));
+	return frame.copyTo(tmp, options).then((layout) => {
 		const heap = HEAPU8;
 		const [ri, gi, bi] = order;
 		for (let r = 0; r < h; r++)
@@ -58,10 +58,34 @@ function h264_wc_copy_rgb(frame, t, order)
 	});
 }
 
+/* A frame in a format copied as it is not: the browser converts it to RGB (copyTo's format
+ * option), and h264_wc_copy_rgb makes Y'CbCr of it again; -4 if the browser cannot either.
+ * Chrome's hardware HEVC Main 10 frames on macOS come in a format WebCodecs has no name for
+ * (next87 round 46556170419: every picture failed with -4). The format is logged once. */
+function h264_wc_copy_converted(frame, t)
+{
+	const reg = Module.freerdpH264;
+	reg.formats = reg.formats || new Set();
+	const name = String(frame.format);
+	if (!reg.formats.has(name))
+	{
+		reg.formats.add(name);
+		console.warn("WebCodecs: frames in format " + name + ", converted to RGB by the browser");
+	}
+	try
+	{
+		return h264_wc_copy_rgb(frame, t, [0, 1, 2], { format: "RGBX" }).catch(() => -4);
+	}
+	catch (e)
+	{
+		return Promise.resolve(-4);
+	}
+}
+
 /* Copies frame into the planes t (y, u, v, ys, cs, gbr), whose chroma planes have full
  * resolution; resolves with 1 for a 4:2:0 picture, 3 for a 4:4:4 one, 4 and 5 for the same with
  * 10-bit samples in 16-bit words (I420P10, I444P10: the planes then have 2 bytes per sample, the
- * strides are in bytes), or -4 for an unsupported pixel format. */
+ * strides are in bytes), or -4 when the browser can neither hand over nor convert it. */
 function h264_wc_copy(frame, t)
 {
 	const w = frame.visibleRect.width, h = frame.visibleRect.height;
@@ -69,7 +93,7 @@ function h264_wc_copy(frame, t)
 	if ((frame.format === "I444") || (frame.format === "I444P10"))
 	{
 		if ((frame.format === "I444P10") && (t.ys < 2 * w))
-			return Promise.resolve(-4);
+			return h264_wc_copy_converted(frame, t);
 		const view = HEAPU8.subarray(t.y, t.v + t.cs * h);
 		return frame
 		    .copyTo(view, {
@@ -83,7 +107,7 @@ function h264_wc_copy(frame, t)
 	if (frame.format === "I420P10")
 	{
 		if (t.ys < 2 * w)
-			return Promise.resolve(-4);
+			return h264_wc_copy_converted(frame, t);
 		const view = HEAPU8.subarray(t.y, t.v + t.cs * ch);
 		return frame
 		    .copyTo(view, {
@@ -112,7 +136,7 @@ function h264_wc_copy(frame, t)
 		    .then(() => 1);
 	}
 	if (frame.format !== "NV12")
-		return Promise.resolve(-4);
+		return h264_wc_copy_converted(frame, t);
 	/* hardware decoders return NV12: split the interleaved chroma plane */
 	const tmp = new Uint8Array(frame.allocationSize());
 	return frame.copyTo(tmp).then((layout) => {
