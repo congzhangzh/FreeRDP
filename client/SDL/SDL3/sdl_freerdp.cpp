@@ -268,6 +268,10 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 							return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
 						};
 						const auto total = ms(std::chrono::steady_clock::now() - passStart);
+						/* TRACE (typing): every pass, presented */
+						WLog_Print(sdl->getWLog(), WLOG_DEBUG,
+						           "trace presented: %" PRIuz " rects, %lld ms", rectangles.size(),
+						           static_cast<long long>(total));
 						if (total >= 50)
 							WLog_Print(sdl->getWLog(), WLOG_DEBUG,
 							           "update pass: %" PRIuz " rects, %lld ms (draw %lld ms, "
