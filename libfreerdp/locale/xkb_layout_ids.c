@@ -21,24 +21,26 @@
 
 #include "xkb_layout_ids.h"
 
+#include <ctype.h>
 #include <string.h>
 
 #include <winpr/crt.h>
 
 #include <freerdp/locale/keyboard.h>
+#include <freerdp/locale/locale.h>
 
 #include "liblocale.h"
 
 typedef struct
 {
-	const char* variant;     /* XKB Keyboard layout variant */
-	INT64 keyboardLayoutID;  /* Keyboard Layout ID */
+	const char* variant;    /* XKB Keyboard layout variant */
+	INT64 keyboardLayoutID; /* Keyboard Layout ID */
 } XKB_VARIANT;
 
 typedef struct
 {
-	const char* layout;      /* XKB Keyboard layout */
-	INT64 keyboardLayoutID;  /* Keyboard Layout ID */
+	const char* layout;     /* XKB Keyboard layout */
+	INT64 keyboardLayoutID; /* Keyboard Layout ID */
 	const XKB_VARIANT* variants;
 } XKB_LAYOUT;
 
@@ -826,6 +828,8 @@ static const XKB_LAYOUT xkbLayouts[] = {
 	{ "tm", KBD_TURKISH_Q, tm_variants },                        /* Turkmenistan */
 };
 
+/* the X11 client's lookup (deprecated API): an xkb layout and variant to an id */
+#if !defined(WITHOUT_FREERDP_3x_DEPRECATED)
 static uint32_t convert(int64_t val)
 {
 	WINPR_ASSERT(val <= UINT32_MAX);
@@ -868,4 +872,85 @@ UINT32 find_keyboard_layout_in_xorg_rules(const char* layout, const char* varian
 	}
 
 	return 0;
+}
+#endif
+
+/* the country of a layout id's language (its low word, a LANGID: 0x040C fr-FR), in lower case:
+ * the name of most xkb layouts */
+static void xkb_layout_country(DWORD keyboardLayoutId, char* country, size_t size)
+{
+	WINPR_ASSERT(country);
+	WINPR_ASSERT(size > 0);
+
+	country[0] = '\0';
+	size_t count = 0;
+	const SYSTEM_LOCALE* locales = freerdp_get_system_locale_list(&count);
+	for (size_t i = 0; locales && (i < count); i++)
+	{
+		if (locales[i].code != (keyboardLayoutId & 0xFFFF))
+			continue;
+		size_t n = 0;
+		for (; (n + 1 < size) && locales[i].country[n]; n++)
+			country[n] = (char)tolower((unsigned char)locales[i].country[n]);
+		country[n] = '\0';
+		return;
+	}
+}
+
+BOOL freerdp_keyboard_get_xkb_layout_from_id(DWORD keyboardLayoutId, const char** layout,
+                                             const char** variant)
+{
+	if (!layout || !variant)
+		return FALSE;
+	*layout = nullptr;
+	*variant = nullptr;
+	if (keyboardLayoutId == 0)
+		return FALSE;
+
+	char country[LOCALE_COUNTRY_LEN] = WINPR_C_ARRAY_INIT;
+	xkb_layout_country(keyboardLayoutId, country, sizeof(country));
+
+	/* the best: the country's own layout with the id, then a layout with it, then a variant with
+	 * it (the country's first), then the country's layout */
+	const char* bestLayout = nullptr;
+	const char* bestVariant = nullptr;
+	int bestRank = INT32_MAX;
+	for (size_t i = 0; i < ARRAYSIZE(xkbLayouts); i++)
+	{
+		const XKB_LAYOUT* cur = &xkbLayouts[i];
+		const BOOL own = (country[0] != '\0') && (strcmp(cur->layout, country) == 0);
+		if (cur->keyboardLayoutID == (INT64)keyboardLayoutId)
+		{
+			const int rank = own ? 0 : 2;
+			if (rank < bestRank)
+			{
+				bestRank = rank;
+				bestLayout = cur->layout;
+				bestVariant = nullptr;
+			}
+		}
+		for (const XKB_VARIANT* var = cur->variants; var && var->variant && var->variant[0]; var++)
+		{
+			if (var->keyboardLayoutID != (INT64)keyboardLayoutId)
+				continue;
+			const int rank = own ? 1 : 3;
+			if (rank < bestRank)
+			{
+				bestRank = rank;
+				bestLayout = cur->layout;
+				bestVariant = var->variant;
+			}
+		}
+		if (own && (bestRank > 4))
+		{
+			bestRank = 4;
+			bestLayout = cur->layout;
+			bestVariant = nullptr;
+		}
+	}
+	if (!bestLayout)
+		return FALSE;
+	*layout = bestLayout;
+	*variant = bestVariant;
+	return TRUE;
 }

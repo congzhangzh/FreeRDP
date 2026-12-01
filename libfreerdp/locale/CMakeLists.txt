@@ -18,10 +18,12 @@
 set(MODULE_NAME "freerdp-locale")
 set(MODULE_PREFIX "FREERDP_LOCALE")
 
-set(SRCS keyboard_layout.c keyboard.c locale.c liblocale.h)
+# xkb_layout_ids.c: FreeRDP's table of xkb layouts, plain data, always built (the reverse lookup
+# freerdp_keyboard_get_xkb_layout_from_id is public; the X11 client's lookup is deprecated API)
+set(SRCS keyboard_layout.c keyboard.c locale.c liblocale.h xkb_layout_ids.c xkb_layout_ids.h)
 
 if(NOT WITHOUT_FREERDP_3x_DEPRECATED)
-  set(X11_SRCS keyboard_x11.c keyboard_x11.h xkb_layout_ids.c xkb_layout_ids.h)
+  set(X11_SRCS keyboard_x11.c keyboard_x11.h)
 
   set(XKBFILE_SRCS keyboard_xkbfile.c keyboard_xkbfile.h)
 endif()
