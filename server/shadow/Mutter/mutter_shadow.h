@@ -67,6 +67,11 @@ struct mutter_output
 	UINT32 format; /* FreeRDP pixel format of the stream */
 	BOOL haveFormat;
 	BOOL fullPaint;
+	/* Mutter numbers each buffer it records a frame into (SPA_META_Header seq): a gap means
+	 * frames recorded and lost before mutter_on_process, their damage with them */
+	UINT64 lastSeq;
+	BOOL haveSeq;
+	BOOL gapPending; /* lost frames not repaired by a whole picture yet */
 
 	/* its place in the desktop, and the size asked for a virtual monitor */
 	INT32 x;

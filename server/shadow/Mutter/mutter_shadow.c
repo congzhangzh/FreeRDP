@@ -1473,6 +1473,14 @@ static void mutter_on_process(void* data)
 
 		const struct spa_meta_header* h =
 		    spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(struct spa_meta_header));
+		/* frames Mutter recorded and that never came here: their damage is lost */
+		if (h)
+		{
+			if (output->haveSeq && (h->seq > output->lastSeq + 1))
+				output->gapPending = TRUE;
+			output->lastSeq = h->seq;
+			output->haveSeq = TRUE;
+		}
 		if ((h && (h->flags & SPA_META_HEADER_FLAG_CORRUPTED)) || !d->data || !d->chunk ||
 		    (d->chunk->size == 0))
 		{
@@ -1516,6 +1524,7 @@ static void mutter_on_process(void* data)
 			mutter_copy_rect(output, surface, dst, changed, src, stride, 0, 0, (INT32)output->width,
 			                 (INT32)output->height);
 			output->fullPaint = FALSE;
+			output->gapPending = FALSE;
 		}
 		else
 		{
@@ -1528,10 +1537,13 @@ static void mutter_on_process(void* data)
 				                 r->region.position.y, (INT32)r->region.size.width,
 				                 (INT32)r->region.size.height);
 			}
-			if (mutter->damageCheck)
+			/* a whole picture after lost frames: what they changed is found by comparing (on
+			 * by default; after a gap also when the check is off) */
+			if (mutter->damageCheck || output->gapPending)
 				mutter_damage_stats(output,
 				                    mutter_repair_missed_damage(output, surface, surface->data, dst,
 				                                                changed, src, stride));
+			output->gapPending = FALSE;
 		}
 		painted = TRUE;
 		(void)pw_stream_queue_buffer(output->stream, pb);
