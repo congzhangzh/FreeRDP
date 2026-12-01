@@ -105,6 +105,12 @@ struct rdp_shadow_encoder
 	/* the held rounds' start (0: none held), and whether the last wait was the UDP tunnel's
 	 * queue (shadow_client_gfx_must_wait) */
 	UINT64 heldSince;
+	/* AV1's and AV2's bit rate following a UDP tunnel's rate (shadow_client_follow_link): the
+	 * targets now (0: the configured ones), the last step and the last wait for the tunnel */
+	UINT32 av1LiveKbps;
+	UINT32 av2LiveKbps;
+	UINT64 linkStepTick;
+	UINT64 udpHeldTick;
 	BOOL udpQueueHeld;
 	BOOL everAcked; /* the client acknowledged a frame at least once */
 	BOOL warnedNoAck;
