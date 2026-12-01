@@ -28,6 +28,7 @@
 #include <freerdp/server/shadow.h>
 
 #include "shadow_gfx_stats.h"
+#include "shadow_encoder_info.h"
 #include <freerdp/server/astats.h>
 
 /* the most frames per second a subsystem that paces its capture by
@@ -126,6 +127,7 @@ struct rdp_shadow_encoder
 	UINT64 roundStartNs;       /* this round's capture start (rdpShadowSubsystem::captureStartNs) */
 	UINT64 statsCpuNs;         /* the process's CPU time at the last period's end, 0: none yet */
 	astats_server_context* astats; /* FreeRDP::Advanced::Stats, nullptr without */
+	SHADOW_ENCODER_NAMED encoderNamed; /* the encoder named in the log and told the client */
 	BOOL gfxFrameOut;          /* the frame being encoded went out */
 
 	/* GFX RFX dirty tile skipping (shadow_rfx_dirty.c): snapshot of the last

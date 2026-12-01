@@ -56,6 +56,7 @@
 #include "shadow_caps_order.h"
 #if defined(WITH_GFX_AZURE)
 #include "shadow_gfx_caps.h"
+#include "shadow_encoder_info.h"
 #endif
 #if defined(WITH_SHADOW_CAMERA)
 #include "camera/shadow_camera.h"
@@ -4109,6 +4110,7 @@ static void shadow_client_gfx_stats(rdpShadowClient* client)
 	const UINT64 now = GetTickCount64();
 	if (now - encoder->statsLogged < periodMs)
 		return;
+	shadow_encoder_info_check(client);
 	if ((encoder->statsLogged != 0) && ((seconds > 0) || shadow_gfx_stats_debug()))
 		shadow_gfx_stats_write(&encoder->gfxStats, encoder->maxInFlight,
 		                       encoder->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT,

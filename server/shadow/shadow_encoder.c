@@ -959,3 +959,49 @@ void shadow_encoder_free(rdpShadowEncoder* encoder)
 	shadow_encoder_uninit(encoder);
 	free(encoder);
 }
+
+/* the encoder of this connection's frames, named in the log and told the client
+ * (shadow_encoder_info.h) */
+void shadow_encoder_info_check(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	rdpShadowEncoder* encoder = client->encoder;
+	if (!encoder)
+		return;
+
+	/* with a surface per monitor the codecs are the outputs'; they all choose alike */
+	const rdpShadowEncoder* codecs = encoder;
+	if ((encoder->outputCount > 1) && encoder->outputs[0].encoder)
+		codecs = encoder->outputs[0].encoder;
+
+	FREERDP_ENCODE_INFO infos[SHADOW_ENCODER_KINDS] = WINPR_C_ARRAY_INIT;
+	BOOL valid[SHADOW_ENCODER_KINDS] = WINPR_C_ARRAY_INIT;
+#if defined(WITH_GFX_AV2)
+	valid[SHADOW_ENCODER_AV2] =
+	    codecs->av2 && freerdp_av2_context_get_encode_info(codecs->av2, &infos[SHADOW_ENCODER_AV2]);
+#endif
+#if defined(WITH_GFX_AV1)
+	valid[SHADOW_ENCODER_AV1] =
+	    codecs->av1 && freerdp_av1_context_get_encode_info(codecs->av1, &infos[SHADOW_ENCODER_AV1]);
+#endif
+#if defined(WITH_GFX_AZURE)
+	valid[SHADOW_ENCODER_HEVC] = codecs->hevc && freerdp_hevc_context_get_encode_info(
+	                                                 codecs->hevc, &infos[SHADOW_ENCODER_HEVC]);
+#endif
+	valid[SHADOW_ENCODER_H264] =
+	    codecs->h264 && h264_context_get_encode_info(codecs->h264, &infos[SHADOW_ENCODER_H264]);
+
+	SHADOW_ENCODER_NAMED* state = &encoder->encoderNamed;
+	char line[192] = WINPR_C_ARRAY_INIT;
+	if (shadow_encoder_info_update(state, infos, valid, line, sizeof(line)))
+		WLog_INFO(TAG, "%s", line);
+
+#if defined(CHANNEL_ASTATS_SERVER)
+	if (state->known && !state->told && astats_server_context_is_open(encoder->astats))
+	{
+		EnterCriticalSection(&client->vcmLock);
+		state->told = astats_server_context_encoder(encoder->astats, &state->named);
+		LeaveCriticalSection(&client->vcmLock);
+	}
+#endif
+}
