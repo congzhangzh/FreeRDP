@@ -133,6 +133,11 @@ int main(int argc, char** argv)
 		{ "multitransport", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 		  "[experimental] Offer clients the UDP multitransport tunnel" },
 #endif
+#if defined(WITH_QUIC)
+		{ "quic", COMMAND_LINE_VALUE_OPTIONAL, "[<port>]", nullptr, nullptr, -1, nullptr,
+		  "[experimental] Also listen for RDP over QUIC on UDP <port> (default 3387; our own "
+		  "transport, clients ask with /quic)" },
+#endif
 #if defined(WITH_GFX_AV1)
 		{ "gfx-av1", COMMAND_LINE_VALUE_OPTIONAL, "[:profile:[low|high|0|1]|off]", BoolValueTrue,
 		  nullptr, -1, nullptr, "Allow GFX pipeline AV1 codec extension" },
