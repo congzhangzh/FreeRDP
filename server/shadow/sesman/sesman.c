@@ -95,6 +95,7 @@
 #define SHADOW_UNIT "freerdp-sesman-shadow"
 #define GNOME_UNIT "freerdp-sesman-gnome"
 #define PLASMA_UNIT "freerdp-sesman-plasma"
+#define SWAY_UNIT "freerdp-sesman-sway"
 /* each user's choice of desktop for the sessions started here, one word: gnome, plasma (kde) or
  * sway; read as the user, in the user's home */
 #define DESKTOP_FILE ".config/freerdp/sesman/desktop"
@@ -511,13 +512,6 @@ static Desktop user_desktop(const Config* cfg, const struct passwd* pw)
 		       pw->pw_name, word, desktop_word(cfg->headlessDesktop));
 		return cfg->headlessDesktop;
 	}
-	if (desktop == DESKTOP_SWAY)
-	{
-		logmsg("~%s/" DESKTOP_FILE " says \"sway\", which this session manager can't start yet: "
-		       "starting %s",
-		       pw->pw_name, desktop_word(cfg->headlessDesktop));
-		return cfg->headlessDesktop;
-	}
 	return desktop;
 }
 
@@ -659,10 +653,10 @@ static bool start_headless(const Config* cfg, const struct passwd* pw)
 
 static int connect_unix(const char* path);
 
-/* The Wayland socket of the user's KWin: the one in the user's runtime directory that answers.
- * A Plasma of ours is the user's only compositor (handle() shares no other), and KWin picks the
- * first free wayland-<n>. */
-static bool kwin_socket(const struct passwd* pw, char* name, size_t size)
+/* The Wayland socket of the user's compositor (KWin, sway): the one in the user's runtime
+ * directory that answers. A Plasma or sway of ours is the user's only compositor (handle() shares
+ * no other), and both take the first free wayland-<n>. */
+static bool wayland_socket(const struct passwd* pw, char* name, size_t size)
 {
 	char dir[64];
 	snprintf(dir, sizeof(dir), "/run/user/%u", (unsigned)pw->pw_uid);
@@ -781,7 +775,7 @@ static bool start_plasma(const Config* cfg, const struct passwd* pw)
 
 	char socketName[64];
 	const time_t end = time(NULL) + SHADOW_TIMEOUT_S;
-	while (!kwin_socket(pw, socketName, sizeof(socketName)))
+	while (!wayland_socket(pw, socketName, sizeof(socketName)))
 	{
 		if ((time(NULL) >= end) || !unit_is_active(PLASMA_UNIT, pw))
 		{
@@ -793,6 +787,75 @@ static bool start_plasma(const Config* cfg, const struct passwd* pw)
 		sleep(1);
 	}
 	logmsg("headless KDE Plasma of %s is up (%s)", pw->pw_name, socketName);
+	return true;
+}
+
+/* A headless sway, as start_plasma() a Plasma: a system unit with a PAM session (a session with no
+ * seat), wlroots' headless backend with its pixman renderer (no GPU, no device; the shadow
+ * server's capture is in memory anyway) and no input devices but the server's virtual ones. Its
+ * output starts at wlroots' default size; the shadow server sizes it to the client's. The user's
+ * own sway configuration applies, else the system's. */
+static bool start_sway(const Config* cfg, const struct passwd* pw)
+{
+	char unit[USER_MAX + 32];
+	char uid[32];
+	char runtime[64];
+	char bus[96];
+	char machine[USER_MAX + 16];
+	snprintf(unit, sizeof(unit), "--unit=" SWAY_UNIT "-%s", pw->pw_name);
+	snprintf(uid, sizeof(uid), "--uid=%u", (unsigned)pw->pw_uid);
+	snprintf(runtime, sizeof(runtime), "--setenv=XDG_RUNTIME_DIR=/run/user/%u",
+	         (unsigned)pw->pw_uid);
+	snprintf(bus, sizeof(bus), "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%u/bus",
+	         (unsigned)pw->pw_uid);
+	snprintf(machine, sizeof(machine), "--machine=%s@.host", pw->pw_name);
+
+	logmsg("%s has no sway session: starting a headless one (%s)", pw->pw_name, cfg->headlessSize);
+	char* startSway[] = { "systemd-run",
+		                  "--quiet",
+		                  "--collect",
+		                  unit,
+		                  uid,
+		                  "--property=PAMName=login",
+		                  "--setenv=XDG_SESSION_TYPE=wayland",
+		                  "--setenv=XDG_SESSION_CLASS=user",
+		                  runtime,
+		                  bus,
+		                  "--setenv=XDG_CURRENT_DESKTOP=sway",
+		                  "--setenv=XDG_SESSION_DESKTOP=sway",
+		                  "--setenv=WLR_BACKENDS=headless",
+		                  "--setenv=WLR_RENDERER=pixman",
+		                  "--setenv=WLR_LIBINPUT_NO_DEVICES=1",
+		                  "--setenv=WLR_HEADLESS_OUTPUTS=1",
+		                  "sway",
+		                  NULL };
+	char* startPipewire[] = {
+		"systemctl",           machine, "--user", "start", "pipewire.socket", "pipewire.service",
+		"wireplumber.service", NULL
+	};
+	if (!run(startSway))
+	{
+		logmsg("cannot start sway for %s", pw->pw_name);
+		return false;
+	}
+	if (!run(startPipewire))
+		logmsg("PipeWire did not start for %s: no sound", pw->pw_name);
+
+	char socketName[64];
+	const time_t end = time(NULL) + SHADOW_TIMEOUT_S;
+	while (!wayland_socket(pw, socketName, sizeof(socketName)))
+	{
+		if ((time(NULL) >= end) || !unit_is_active(SWAY_UNIT, pw))
+		{
+			logmsg(
+			    "sway of %s did not come up (it needs 1.12 or newer; see: journalctl -u " SWAY_UNIT
+			    "-%s)",
+			    pw->pw_name, pw->pw_name);
+			return false;
+		}
+		sleep(1);
+	}
+	logmsg("headless sway of %s is up (%s)", pw->pw_name, socketName);
 	return true;
 }
 
@@ -886,14 +949,15 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	 * which also lets the clients draw the cursor */
 	snprintf(virtualMonitor, sizeof(virtualMonitor), "--setenv=FREERDP_SHADOW_MUTTER_VIRTUAL=%s",
 	         ((desktop == DESKTOP_GNOME) && headless_is_ours(pw)) ? cfg->headlessSize : "");
-	/* KDE Plasma: the KWin subsystem finds KWin on its Wayland socket */
+	/* KDE Plasma, sway: the KWin and wlroots subsystems find the compositor on its Wayland
+	 * socket (wlroots finds sway's IPC socket in the same runtime directory) */
 	char wayland[96] = { 0 };
-	if (desktop == DESKTOP_PLASMA)
+	if ((desktop == DESKTOP_PLASMA) || (desktop == DESKTOP_SWAY))
 	{
 		char socketName[64];
-		if (!kwin_socket(pw, socketName, sizeof(socketName)))
+		if (!wayland_socket(pw, socketName, sizeof(socketName)))
 		{
-			logmsg("the KWin of %s has no Wayland socket", pw->pw_name);
+			logmsg("the %s of %s has no Wayland socket", desktop_name(desktop), pw->pw_name);
 			return -1;
 		}
 		snprintf(wayland, sizeof(wayland), "--setenv=WAYLAND_DISPLAY=%s", socketName);
@@ -1134,6 +1198,17 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 		}
 		desktop = DESKTOP_PLASMA;
 	}
+	else if (has_process(pw.pw_uid, "sway"))
+	{
+		if (!unit_is_active(SWAY_UNIT, &pw))
+		{
+			logmsg("%s: %s runs a sway this session manager did not start: refused (sharing it is "
+			       "not supported yet)",
+			       peer, pw.pw_name);
+			return;
+		}
+		desktop = DESKTOP_SWAY;
+	}
 	else
 	{
 		if (!in_group(&pw, cfg->headlessGroup))
@@ -1141,7 +1216,10 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 			logmsg("%s: %s has no %s session: refused", peer, pw.pw_name, desktop_name(chosen));
 			return;
 		}
-		if ((chosen == DESKTOP_PLASMA) ? !start_plasma(cfg, &pw) : !start_headless(cfg, &pw))
+		const bool started = (chosen == DESKTOP_PLASMA) ? start_plasma(cfg, &pw)
+		                     : (chosen == DESKTOP_SWAY) ? start_sway(cfg, &pw)
+		                                                : start_headless(cfg, &pw);
+		if (!started)
 			return;
 	}
 	if (desktop != chosen)
@@ -1423,8 +1501,8 @@ static void usage(const char* self)
 	    "  --shadow <path>          the shadow server (" SESMAN_SHADOW ")\n"
 	    "  --headless-group <group> its users get a headless desktop when they have none\n"
 	    "  --headless-desktop <word> that desktop, unless a user chose another in\n"
-	    "                           ~/" DESKTOP_FILE ": gnome (the default) or\n"
-	    "                           plasma (kde; KWin 6.8 or newer)\n"
+	    "                           ~/" DESKTOP_FILE ": gnome (the default),\n"
+	    "                           plasma (kde; KWin 6.8 or newer) or sway (1.12 or newer)\n"
 	    "  --headless-size <WxH>    that desktop's monitor (1920x1080)\n"
 	    "%s",
 	    self, UDP_USAGE);
@@ -1474,12 +1552,9 @@ int main(int argc, char** argv)
 				break;
 			case 'D':
 				cfg.headlessDesktop = desktop_parse(optarg);
-				if ((cfg.headlessDesktop != DESKTOP_GNOME) &&
-				    (cfg.headlessDesktop != DESKTOP_PLASMA))
+				if (cfg.headlessDesktop == DESKTOP_UNKNOWN)
 				{
-					logmsg("--headless-desktop '%s': gnome or plasma (kde)%s", optarg,
-					       (cfg.headlessDesktop == DESKTOP_SWAY) ? "; sway isn't supported yet"
-					                                             : "");
+					logmsg("--headless-desktop '%s': gnome, plasma (kde) or sway", optarg);
 					return 2;
 				}
 				break;
