@@ -3350,6 +3350,17 @@ static BOOL shadow_client_input_thread_start(SHADOW_INPUT_THREAD* input, rdpShad
 	return TRUE;
 }
 
+/* At DEBUG under its own tag: when each encode began and ended and when its frame went out, so a
+ * test can tell whether the input was read while a frame was encoded (the keys' own lines are
+ * shadow.input's) */
+static wLog* shadow_client_frames_log(void)
+{
+	static wLog* frames = nullptr;
+	if (!frames)
+		frames = WLog_Get(SERVER_TAG("shadow.frames"));
+	return frames;
+}
+
 /* the connection goes to the input thread for an encode */
 static void shadow_client_input_begin(SHADOW_INPUT_THREAD* input)
 {
@@ -3699,11 +3710,15 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 		*round = nullptr;
 	}
 
+	/* before the input thread takes the connection: a key it reads comes after this line */
+	WLog_Print(shadow_client_frames_log(), WLOG_DEBUG, "encode begins");
 	shadow_client_input_begin(input);
 	ret = shadow_client_send_copy(client, pStatus, copy, &invalidRegion, pSrcData, nSrcStep,
 	                              SrcFormat, nXSrc, nYSrc, nWidth, nHeight);
 	if (!shadow_client_input_end(input))
 		ret = FALSE;
+	/* the input thread gave the connection back: no key it reads comes after this line */
+	WLog_Print(shadow_client_frames_log(), WLOG_DEBUG, "encode ends");
 
 out:
 	if (locked)
@@ -4367,15 +4382,9 @@ static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS*
 	const UINT64 sent = encoder->gfxStats.sent;
 	if (!shadow_client_send_surface_update(client, status, copy, input, round))
 		return FALSE;
-	/* at DEBUG under its own tag: when each frame went out, so a test can tell whether the input
-	 * was read while it was encoded (the keys' own lines are shadow.input's) */
+	/* when the frame went out (shadow_client_frames_log) */
 	if (encoder->gfxStats.sent != sent)
-	{
-		static wLog* frames = nullptr;
-		if (!frames)
-			frames = WLog_Get(SERVER_TAG("shadow.frames"));
-		WLog_Print(frames, WLOG_DEBUG, "frame sent");
-	}
+		WLog_Print(shadow_client_frames_log(), WLOG_DEBUG, "frame sent");
 	if (encoder->gfxHeld && (encoder->gfxStats.sent != sent))
 	{
 		encoder->gfxStats.merged++;
