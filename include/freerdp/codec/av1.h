@@ -129,6 +129,20 @@ extern "C"
 	FREERDP_API BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width,
 	                                           UINT32 height);
 
+	/** @brief What an AV1 encoder context encodes with: its backend, hardware or
+	 *  software, its chroma and bit depth, and the pictures it encoded
+	 *
+	 *  @param av1 The encoder context
+	 *  @param info Where to store it
+	 *
+	 *  @return \b TRUE if stored, \b FALSE for invalid arguments, a decoder context or a build
+	 *  without the encoder
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_av1_context_get_encode_info(const FREERDP_AV1_CONTEXT* av1,
+	                                                     FREERDP_ENCODE_INFO* info);
+
 	/** @brief Get the result of the last freerdp_av1_decompress()
 	 *
 	 *  @param av1 The decoder context

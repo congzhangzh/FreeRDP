@@ -206,7 +206,7 @@ static INT32 hevc_compress16(FREERDP_HEVC_CONTEXT* hevc, const BYTE* pSrcData, D
 	const BYTE* planes[3] = { hevc->planes16[0], hevc->planes16[1], hevc->planes16[2] };
 	BYTE* coded = nullptr;
 	UINT32 codedSize = 0;
-	if (h264->subsystem->Compress(h264, planes, stride, &coded, &codedSize) < 0)
+	if (h264_subsystem_compress(h264, planes, stride, &coded, &codedSize) < 0)
 	{
 		free_h264_metablock(meta);
 		return -1;
@@ -275,7 +275,7 @@ INT32 freerdp_hevc_compress(FREERDP_HEVC_CONTEXT* hevc, const BYTE* pSrcData, DW
 	if (!detect_changes(!h264->firstLumaFrameDone, h264->QP, regionRect, h264->pYUV444Data,
 	                    h264->pOldYUV444Data, h264->iYUV444Stride, 0, meta))
 		goto fail;
-	if (h264->subsystem->Compress(h264, pcYUV444Data, h264->iYUV444Stride, &coded, &codedSize) < 0)
+	if (h264_subsystem_compress(h264, pcYUV444Data, h264->iYUV444Stride, &coded, &codedSize) < 0)
 		goto fail;
 	h264->firstLumaFrameDone = TRUE;
 
@@ -304,6 +304,14 @@ BOOL freerdp_hevc_context_get_last_decode(const FREERDP_HEVC_CONTEXT* hevc,
 	if (!hevc)
 		return FALSE;
 	return h264_context_get_last_decode(hevc->context, result);
+}
+
+BOOL freerdp_hevc_context_get_encode_info(const FREERDP_HEVC_CONTEXT* hevc,
+                                          FREERDP_ENCODE_INFO* info)
+{
+	if (!hevc)
+		return FALSE;
+	return h264_context_get_encode_info(hevc->context, info);
 }
 
 BOOL freerdp_hevc_context_reset(FREERDP_HEVC_CONTEXT* hevc, UINT32 width, UINT32 height)

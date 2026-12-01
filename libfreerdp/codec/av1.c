@@ -107,6 +107,7 @@ struct S_FREERDP_AV1_CONTEXT
 #if defined(WITH_AV1_VAAPI_ENCODE)
 	AV1_VAAPI_ENC* vaapiEnc; /* the GPU's encoder for this stream, nullptr: libaom */
 #endif
+	UINT64 framesEncoded; /* freerdp_av1_context_get_encode_info() */
 	/* encoder statistics, see av1_encoder_stats() */
 	struct
 	{
@@ -579,18 +580,18 @@ static void av1_mf_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 height)
 	if (av1->mf)
 	{
 		if (quality > 0)
-			WLog_Print(av1->log, WLOG_INFO,
+			WLog_Print(av1->log, WLOG_DEBUG,
 			           "AV1 encoder: Media Foundation %" PRId32 " %s (hardware, quality %" PRIu32
 			           " for cq-level %" PRIu32 "), libaom as fallback",
 			           av1_mf_device(av1->mf), av1_mf_name(av1->mf), quality, av1->cqLevel);
 		else
-			WLog_Print(av1->log, WLOG_INFO,
+			WLog_Print(av1->log, WLOG_DEBUG,
 			           "AV1 encoder: Media Foundation %" PRId32 " %s (hardware, %" PRIu32
 			           " kbit/s), libaom as fallback",
 			           av1_mf_device(av1->mf), av1_mf_name(av1->mf), av1->ecfg.rc_target_bitrate);
 	}
 	else
-		WLog_Print(av1->log, WLOG_INFO, "AV1 encoder: libaom (software; %s)", why);
+		WLog_Print(av1->log, WLOG_DEBUG, "AV1 encoder: libaom (software; %s)", why);
 }
 #endif
 
@@ -647,20 +648,20 @@ static void av1_vaapi_enc_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 h
 	if (av1->vaapiEnc)
 	{
 		if (rate == AV1_VAAPI_ENC_CQP)
-			WLog_Print(av1->log, WLOG_INFO,
+			WLog_Print(av1->log, WLOG_DEBUG,
 			           "AV1 encoder: VA-API %" PRId32 " %s (hardware, qindex %" PRIu32
 			           " for cq-level %" PRIu32 "), libaom as fallback",
 			           av1_vaapi_enc_device(av1->vaapiEnc), av1_vaapi_enc_name(av1->vaapiEnc),
 			           qindex, av1->cqLevel);
 		else
-			WLog_Print(av1->log, WLOG_INFO,
+			WLog_Print(av1->log, WLOG_DEBUG,
 			           "AV1 encoder: VA-API %" PRId32 " %s (hardware, %" PRIu32
 			           " kbit/s %s), libaom as fallback",
 			           av1_vaapi_enc_device(av1->vaapiEnc), av1_vaapi_enc_name(av1->vaapiEnc),
 			           av1->ecfg.rc_target_bitrate, (rate == AV1_VAAPI_ENC_CBR) ? "CBR" : "VBR");
 	}
 	else
-		WLog_Print(av1->log, WLOG_INFO, "AV1 encoder: libaom (software; %s)", why);
+		WLog_Print(av1->log, WLOG_DEBUG, "AV1 encoder: libaom (software; %s)", why);
 }
 #endif
 
@@ -892,6 +893,7 @@ INT32 freerdp_av1_compress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, DWORD
 encoded:
 #endif
 
+	av1->framesEncoded++;
 	av1_encoder_stats(av1, startNS, *pDstSize);
 
 	RECTANGLE_16* rect = calloc(1, sizeof(RECTANGLE_16));
@@ -1138,6 +1140,42 @@ static BOOL av1_is_key_frame(const BYTE* data, size_t size, UINT32* chroma)
 		pos += length;
 	}
 	return FALSE;
+}
+
+BOOL freerdp_av1_context_get_encode_info(const FREERDP_AV1_CONTEXT* av1, FREERDP_ENCODE_INFO* info)
+{
+	if (!av1 || !info || !av1->encoder)
+		return FALSE;
+	FREERDP_ENCODE_INFO i = { .backend = nullptr,
+		                      .hardware = FREERDP_DECODE_HARDWARE_UNKNOWN,
+		                      .chroma = 420,
+		                      .bitDepth = 8,
+		                      .frames = 0 };
+#if defined(WITH_LIBAOM)
+	if (av1->initialized)
+	{
+		i.backend = "libaom";
+		i.hardware = FREERDP_DECODE_HARDWARE_NO;
+#if defined(WITH_AV1_MF)
+		if (av1->mf)
+		{
+			i.backend = "Media Foundation";
+			i.hardware = FREERDP_DECODE_HARDWARE_YES;
+		}
+#endif
+#if defined(WITH_AV1_VAAPI_ENCODE)
+		if (av1->vaapiEnc)
+		{
+			i.backend = "VA-API";
+			i.hardware = FREERDP_DECODE_HARDWARE_YES;
+		}
+#endif
+	}
+	i.chroma = (av1->ecfg.g_profile == 1) ? 444 : 420;
+	i.frames = av1->framesEncoded;
+#endif
+	*info = i;
+	return TRUE;
 }
 
 BOOL freerdp_av1_context_get_last_decode(const FREERDP_AV1_CONTEXT* av1,
@@ -1833,6 +1871,12 @@ UINT32 freerdp_av1_context_get_option(WINPR_ATTR_UNUSED FREERDP_AV1_CONTEXT* av1
                                       WINPR_ATTR_UNUSED FREERDP_AV1_CONTEXT_OPTION option)
 {
 	return 0;
+}
+
+BOOL freerdp_av1_context_get_encode_info(WINPR_ATTR_UNUSED const FREERDP_AV1_CONTEXT* av1,
+                                         WINPR_ATTR_UNUSED FREERDP_ENCODE_INFO* info)
+{
+	return FALSE;
 }
 
 INT32 freerdp_av1_compress(WINPR_ATTR_UNUSED FREERDP_AV1_CONTEXT* av1,

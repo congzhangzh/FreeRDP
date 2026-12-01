@@ -599,6 +599,34 @@ INT32 h264_get_yuv_buffer(H264_CONTEXT* h264, UINT32 nSrcStride, UINT32 nSrcWidt
 	return 0;
 }
 
+INT32 h264_subsystem_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const UINT32* pStride,
+                              BYTE** ppDstData, UINT32* pDstSize)
+{
+	WINPR_ASSERT(h264);
+	WINPR_ASSERT(h264->subsystem);
+	WINPR_ASSERT(h264->subsystem->Compress);
+	const INT32 rc = h264->subsystem->Compress(h264, pSrcYuv, pStride, ppDstData, pDstSize);
+	if (rc > 0)
+		h264->framesEncoded++;
+	return rc;
+}
+
+BOOL h264_context_get_encode_info(const H264_CONTEXT* h264, FREERDP_ENCODE_INFO* info)
+{
+	if (!h264 || !info || !h264->Compressor)
+		return FALSE;
+	const BOOL i444 = h264->hevc ? h264->hevc444 : h264->encoded444;
+	const FREERDP_ENCODE_INFO i = { .backend = h264->subsystem ? h264->subsystem->name : nullptr,
+		                            .hardware = h264->encoderHardware,
+		                            .chroma = i444 ? 444 : 420,
+		                            .bitDepth = (h264->hevc && (h264->hevcBitDepth > 8))
+		                                            ? h264->hevcBitDepth
+		                                            : 8,
+		                            .frames = h264->framesEncoded };
+	*info = i;
+	return TRUE;
+}
+
 INT32 h264_compress(H264_CONTEXT* h264, BYTE** ppDstData, UINT32* pDstSize)
 {
 	if (!h264 || !h264->Compressor || !h264->subsystem || !h264->subsystem->Compress)
@@ -606,7 +634,7 @@ INT32 h264_compress(H264_CONTEXT* h264, BYTE** ppDstData, UINT32* pDstSize)
 
 	const BYTE* pcYUVData[3] = { h264->pYUVData[0], h264->pYUVData[1], h264->pYUVData[2] };
 
-	return h264->subsystem->Compress(h264, pcYUVData, h264->iStride, ppDstData, pDstSize);
+	return h264_subsystem_compress(h264, pcYUVData, h264->iStride, ppDstData, pDstSize);
 }
 
 /* The region to encode, rounded out to the 16 pixel macroblock grid inside the frame.
@@ -712,9 +740,12 @@ INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 	for (size_t x = 0; x < 3; x++)
 		pcYUVData[x] = pYUVData[x];
 
-	rc = h264->subsystem->Compress(h264, pcYUVData, h264->iStride, ppDstData, pDstSize);
+	rc = h264_subsystem_compress(h264, pcYUVData, h264->iStride, ppDstData, pDstSize);
 	if (rc >= 0)
+	{
 		h264->firstLumaFrameDone = TRUE;
+		h264->encoded444 = FALSE;
+	}
 
 fail:
 	if (rc < 0)
@@ -809,7 +840,7 @@ INT32 avc444_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 	{
 		const BYTE* pcYUV444Data[3] = { pYUV444Data[0], pYUV444Data[1], pYUV444Data[2] };
 
-		if (h264->subsystem->Compress(h264, pcYUV444Data, h264->iStride, &coded, &codedSize) < 0)
+		if (h264_subsystem_compress(h264, pcYUV444Data, h264->iStride, &coded, &codedSize) < 0)
 			goto fail;
 		h264->firstLumaFrameDone = TRUE;
 		memcpy(h264->lumaData, coded, codedSize);
@@ -821,13 +852,14 @@ INT32 avc444_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 	{
 		const BYTE* pcYUVData[3] = { pYUVData[0], pYUVData[1], pYUVData[2] };
 
-		if (h264->subsystem->Compress(h264, pcYUVData, h264->iStride, &coded, &codedSize) < 0)
+		if (h264_subsystem_compress(h264, pcYUVData, h264->iStride, &coded, &codedSize) < 0)
 			goto fail;
 		h264->firstChromaFrameDone = TRUE;
 		*ppAuxDstData = coded;
 		*pAuxDstSize = codedSize;
 	}
 
+	h264->encoded444 = TRUE;
 	rc = 1;
 fail:
 	if (rc < 0)
@@ -1148,6 +1180,7 @@ static BOOL h264_context_init(H264_CONTEXT* h264)
 	h264->bitDepth = 8;
 	h264->decoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
 	h264->decoderNamed = FALSE;
+	h264->encoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
 	if (!InitOnceExecuteOnce(&subsystems_once, h264_register_subsystems, nullptr, nullptr))
 		return FALSE;
 

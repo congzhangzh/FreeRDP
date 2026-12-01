@@ -148,6 +148,20 @@ extern "C"
 	FREERDP_API BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width,
 	                                           UINT32 height);
 
+	/** @brief What an AV2 encoder context encodes with: its backend, hardware or
+	 *  software, its chroma and bit depth, and the pictures it encoded
+	 *
+	 *  @param av2 The encoder context
+	 *  @param info Where to store it
+	 *
+	 *  @return \b TRUE if stored, \b FALSE for invalid arguments, a decoder context or a build
+	 *  without the encoder
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_av2_context_get_encode_info(const FREERDP_AV2_CONTEXT* av2,
+	                                                     FREERDP_ENCODE_INFO* info);
+
 	/** @brief Get the result of the last freerdp_av2_decompress()
 	 *
 	 *  The decoder tells if a frame was a key frame, so a decode that failed reports none.

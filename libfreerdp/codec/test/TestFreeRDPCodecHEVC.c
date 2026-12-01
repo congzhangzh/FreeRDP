@@ -200,6 +200,36 @@ static int round_trip(UINT32 profile)
 		goto fail;
 	}
 
+	/* what the server names in its log and sends to the client's overlay */
+	FREERDP_ENCODE_INFO info = WINPR_C_ARRAY_INIT;
+	if (!freerdp_hevc_context_get_encode_info(enc, &info))
+	{
+		(void)fprintf(stderr, "HEVC %s: no encode info\n", name);
+		goto fail;
+	}
+	(void)printf("HEVC %s encoder: %s, hardware %d, chroma %" PRIu32 ", %" PRIu32
+	             "-bit, %" PRIu64 " pictures\n",
+	             name, info.backend ? info.backend : "(none)", (int)info.hardware, info.chroma,
+	             info.bitDepth, info.frames);
+	if (!info.backend || (info.frames != 1) || (info.chroma != (profile ? 444u : 420u)) ||
+	    (info.bitDepth != 8))
+	{
+		(void)fprintf(stderr, "HEVC %s: the encode info is wrong\n", name);
+		goto fail;
+	}
+	if (((strcmp(info.backend, "Kvazaar") == 0) || (strcmp(info.backend, "x265") == 0)) &&
+	    (info.hardware != FREERDP_DECODE_HARDWARE_NO))
+	{
+		(void)fprintf(stderr, "HEVC %s: %s runs in software, the info says %d\n", name,
+		              info.backend, (int)info.hardware);
+		goto fail;
+	}
+	if (dec && freerdp_hevc_context_get_encode_info(dec, &info))
+	{
+		(void)fprintf(stderr, "HEVC %s: a decoder has no encode info\n", name);
+		goto fail;
+	}
+
 	rc = 1;
 	if (!dec)
 		goto fail;

@@ -93,6 +93,7 @@ struct S_FREERDP_AV2_CONTEXT
 	UINT32 tileColumns; /* FREERDP_AV2_CONTEXT_OPTION_TILE_COLUMNS, log2 */
 	UINT32 dpbSize;     /* FREERDP_AV2_CONTEXT_OPTION_DPB_SIZE, 0: libavm's */
 	BOOL fixedQp;       /* FREERDP_AV2_CONTEXT_OPTION_FIXED_QP */
+	UINT64 framesEncoded; /* freerdp_av2_context_get_encode_info() */
 #endif
 	avm_codec_flags_t flags;
 	avm_codec_iface_t* iface;
@@ -509,6 +510,7 @@ INT32 freerdp_av2_compress(FREERDP_AV2_CONTEXT* av2, const BYTE* pSrcData, DWORD
 	}
 	if (*pDstSize == 0)
 		return 0;
+	av2->framesEncoded++;
 
 	RECTANGLE_16* rect = calloc(1, sizeof(RECTANGLE_16));
 	if (rect)
@@ -892,6 +894,28 @@ static unsigned int av2_avm_decoder_threads(void)
 }
 #endif
 
+BOOL freerdp_av2_context_get_encode_info(const FREERDP_AV2_CONTEXT* av2, FREERDP_ENCODE_INFO* info)
+{
+	if (!av2 || !info || !av2->encoder)
+		return FALSE;
+	FREERDP_ENCODE_INFO i = { .backend = nullptr,
+		                      .hardware = FREERDP_DECODE_HARDWARE_UNKNOWN,
+		                      .chroma = 420,
+		                      .bitDepth = 8,
+		                      .frames = 0 };
+#if defined(AV2_ENCODER_LIBAVM)
+	if (av2->initialized)
+	{
+		i.backend = "libavm";
+		i.hardware = FREERDP_DECODE_HARDWARE_NO;
+	}
+	i.chroma = (av2->profile == 1) ? 444 : 420;
+	i.frames = av2->framesEncoded;
+#endif
+	*info = i;
+	return TRUE;
+}
+
 BOOL freerdp_av2_context_get_last_decode(const FREERDP_AV2_CONTEXT* av2,
                                          FREERDP_DECODE_RESULT* result)
 {
@@ -1224,6 +1248,12 @@ BOOL freerdp_av2_context_reset(WINPR_ATTR_UNUSED FREERDP_AV2_CONTEXT* av2,
 	WLog_Print(av2->log, WLOG_WARN,
 	           "This build does not support AV2 codec. Recompile with '-DWITH_AVM=ON' or "
 	           "'-DWITH_DAV2D=ON'");
+	return FALSE;
+}
+
+BOOL freerdp_av2_context_get_encode_info(WINPR_ATTR_UNUSED const FREERDP_AV2_CONTEXT* av2,
+                                         WINPR_ATTR_UNUSED FREERDP_ENCODE_INFO* info)
+{
 	return FALSE;
 }
 

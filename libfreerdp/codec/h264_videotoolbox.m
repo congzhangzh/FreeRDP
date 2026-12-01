@@ -1373,6 +1373,8 @@ static BOOL videotoolbox_encoder_create(H264_CONTEXT *h264, H264_CONTEXT_VT_ENCO
 		    usingHardware)
 		{
 			hardware = (usingHardware == kCFBooleanTrue) ? TRUE : FALSE;
+			h264->encoderHardware =
+			    hardware ? FREERDP_DECODE_HARDWARE_YES : FREERDP_DECODE_HARDWARE_NO;
 			CFRelease(usingHardware);
 		}
 	}

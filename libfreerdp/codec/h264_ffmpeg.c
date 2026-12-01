@@ -1408,8 +1408,10 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
 
 		if (!sys->codecDecoder)
 		{
-			WLog_Print(h264->log, WLOG_ERROR, "Failed to find libav %s codec",
-			           h264->hevc ? "HEVC" : "H.264");
+			/* not an error: h264.c's codec check asks for every decoder to learn what this
+			 * build supports, and the next subsystem may decode it */
+			WLog_Print(h264->log, WLOG_DEBUG, "libavcodec has no %s decoder",
+			           avcodec_get_name(codecId));
 			goto EXCEPTION;
 		}
 
@@ -1541,7 +1543,7 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
 		{
 			/* a decoders-only libavcodec (the LGPL build of release kits) has no encoder: not an
 			 * error, h264.c's codec check asks for one only to learn what this build supports */
-			WLog_Print(h264->log, WLOG_INFO, "libavcodec has no %s encoder",
+			WLog_Print(h264->log, WLOG_DEBUG, "libavcodec has no %s encoder",
 			           avcodec_get_name(codecId));
 			goto EXCEPTION;
 		}
@@ -1573,9 +1575,12 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
 #endif
 	sys->videoFrame->pts = 0;
 	h264->decoderHardware = FREERDP_DECODE_HARDWARE_NO;
+	h264->encoderHardware = FREERDP_DECODE_HARDWARE_NO;
 #if defined(WITH_FFMPEG_HWACCEL)
 	if (sys->useHwDecoder && sys->hwctx)
 		h264->decoderHardware = FREERDP_DECODE_HARDWARE_YES;
+	if (h264->Compressor && sys->hwctx)
+		h264->encoderHardware = FREERDP_DECODE_HARDWARE_YES;
 #endif
 	return TRUE;
 EXCEPTION:

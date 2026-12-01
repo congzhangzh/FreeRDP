@@ -141,6 +141,18 @@ extern "C"
 	FREERDP_API BOOL freerdp_hevc_context_get_last_decode(const FREERDP_HEVC_CONTEXT* hevc,
 	                                                      FREERDP_DECODE_RESULT* result);
 
+	/** @brief What a HEVC encoder context encodes with (h264_context_get_encode_info())
+	 *
+	 *  @param hevc The encoder context
+	 *  @param info Where to store it
+	 *
+	 *  @return \b TRUE if stored, \b FALSE for invalid arguments or a decoder context
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_hevc_context_get_encode_info(const FREERDP_HEVC_CONTEXT* hevc,
+	                                                      FREERDP_ENCODE_INFO* info);
+
 	/** @brief Reset a HEVC codec context
 	 *
 	 * @param hevc A pointer to a HEVC context to use, must not be NULL

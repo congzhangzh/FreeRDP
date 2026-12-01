@@ -100,7 +100,16 @@ extern "C"
 		FREERDP_DECODE_HARDWARE decoderHardware; /* set by the subsystem that says */
 		FREERDP_DECODE_RESULT lastDecode;
 		BOOL decoderNamed; /**< the log has named the decoder since it was selected */
+		FREERDP_DECODE_HARDWARE encoderHardware; /* set by the subsystem that says */
+		UINT64 framesEncoded; /**< pictures the subsystem encoded (h264_subsystem_compress) */
+		BOOL encoded444;      /**< the last H.264 picture was AVC444's (avc444_compress) */
 	};
+
+	/** the subsystem's Compress, counting the pictures for h264_context_get_encode_info() */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL INT32 h264_subsystem_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv,
+	                                            const UINT32* pStride, BYTE** ppDstData,
+	                                            UINT32* pDstSize);
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL BOOL avc420_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width,

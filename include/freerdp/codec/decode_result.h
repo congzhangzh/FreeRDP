@@ -1,6 +1,6 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * Result of the last call into a video decoder
+ * Result of the last call into a video decoder, and what a video encoder is
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -65,6 +65,23 @@ extern "C"
 		 * codecs whose ID tells it. @since version 3.34.0 */
 		UINT32 chroma;
 	} FREERDP_DECODE_RESULT;
+
+	/** @brief What a video encoder context encodes with, for the logs and a client's overlay
+	 *
+	 *  The name and where it runs are known once the context chose its backend; frames counts
+	 *  its pictures, so a caller holding several contexts sees which one is in use.
+	 *
+	 *  @since version 3.34.0
+	 */
+	typedef struct
+	{
+		const char* backend; /**< "Kvazaar", "libaom", "VideoToolbox", ...: valid for the
+		                          lifetime of the process, \b nullptr before one was chosen */
+		FREERDP_DECODE_HARDWARE hardware; /**< whether the backend runs in hardware */
+		UINT32 chroma;   /**< 420 or 444: what the stream carries */
+		UINT32 bitDepth; /**< 8 or 10 */
+		UINT64 frames;   /**< pictures encoded by this context so far */
+	} FREERDP_ENCODE_INFO;
 
 #ifdef __cplusplus
 }

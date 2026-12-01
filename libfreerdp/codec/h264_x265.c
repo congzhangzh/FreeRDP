@@ -253,7 +253,8 @@ static int x265_compress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE** WINPR_R
 	if (!sys->named)
 	{
 		sys->named = TRUE;
-		WLog_Print(h264->log, WLOG_INFO, "HEVC%s %" PRIu32 "-bit encoder: x265 (software)",
+		/* the server names the encoder of a connection once (one context per monitor) */
+		WLog_Print(h264->log, WLOG_DEBUG, "HEVC%s %" PRIu32 "-bit encoder: x265 (software)",
 		           sys->i444 ? " 4:4:4" : "", sys->bitDepth);
 	}
 	*ppDstData = sys->data;
@@ -295,6 +296,7 @@ static BOOL x265_init(H264_CONTEXT* h264)
 		return FALSE;
 	sys->api = api;
 	h264->pSystemData = sys;
+	h264->encoderHardware = FREERDP_DECODE_HARDWARE_NO;
 	return TRUE;
 }
 

@@ -162,6 +162,19 @@ extern "C"
 	FREERDP_API BOOL h264_context_get_last_decode(const H264_CONTEXT* h264,
 	                                              FREERDP_DECODE_RESULT* result);
 
+	/** @brief What an encoder context encodes with: its backend, hardware or software, its
+	 *  chroma and bit depth, and the pictures it encoded (AVC444 counts two per frame)
+	 *
+	 *  @param h264 The encoder context
+	 *  @param info Where to store it
+	 *
+	 *  @return \b TRUE if stored, \b FALSE for invalid arguments or a decoder context
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL h264_context_get_encode_info(const H264_CONTEXT* h264,
+	                                              FREERDP_ENCODE_INFO* info);
+
 	FREERDP_API void h264_context_free(H264_CONTEXT* h264);
 
 	WINPR_ATTR_MALLOC(h264_context_free, 1)
