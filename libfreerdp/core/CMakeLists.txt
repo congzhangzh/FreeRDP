@@ -191,6 +191,18 @@ if(WITH_RDPEUDP)
   endif()
 endif()
 
+if(WITH_QUIC)
+  if(WITH_LIBRESSL OR NOT OPENSSL_FOUND OR OPENSSL_VERSION VERSION_LESS 3.5)
+    message(FATAL_ERROR "-DWITH_QUIC=ON requires OpenSSL 3.5 or newer (ngtcp2's crypto_ossl), found '${OPENSSL_VERSION}'")
+  endif()
+  include(WarnExperimental)
+  warn_experimental("RDP over QUIC" "-DWITH_QUIC=OFF")
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(NGTCP2 REQUIRED IMPORTED_TARGET GLOBAL libngtcp2>=1.12 libngtcp2_crypto_ossl)
+  freerdp_library_add(PkgConfig::NGTCP2)
+  list(APPEND ${MODULE_PREFIX}_SRCS quic.c quic.h)
+endif()
+
 freerdp_module_add(${${MODULE_PREFIX}_SRCS})
 
 if(WIN32)

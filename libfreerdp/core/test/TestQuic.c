@@ -1,0 +1,353 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * RDP over QUIC: stream 0 as a transport layer, client and listener in one process
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <winpr/crt.h>
+#include <winpr/sysinfo.h>
+#include <winpr/thread.h>
+#include <winpr/winsock.h>
+
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+
+#include <freerdp/crypto/certificate.h>
+#include <freerdp/crypto/privatekey.h>
+#include <freerdp/settings.h>
+
+#include "../quic.h"
+
+#define PAYLOAD (4u * 1024u * 1024u)
+
+static BYTE pattern(size_t offset)
+{
+	return (BYTE)((offset * 31u) + (offset >> 13));
+}
+
+static char* bio_to_string(BIO* bio)
+{
+	char* data = nullptr;
+	const long len = BIO_get_mem_data(bio, &data);
+	if (len <= 0)
+		return nullptr;
+	char* str = calloc((size_t)len + 1, 1);
+	if (str)
+		memcpy(str, data, (size_t)len);
+	return str;
+}
+
+/* a throwaway RSA certificate for 127.0.0.1, as PEM */
+static BOOL make_cert(char** certPem, char** keyPem)
+{
+	BOOL rc = FALSE;
+	EVP_PKEY* pkey = EVP_RSA_gen(2048);
+	X509* x = X509_new();
+	BIO* cb = BIO_new(BIO_s_mem());
+	BIO* kb = BIO_new(BIO_s_mem());
+	if (!pkey || !x || !cb || !kb)
+		goto out;
+	(void)X509_set_version(x, 2);
+	(void)ASN1_INTEGER_set(X509_get_serialNumber(x), 1);
+	(void)X509_gmtime_adj(X509_getm_notBefore(x), -60);
+	(void)X509_gmtime_adj(X509_getm_notAfter(x), 3600);
+	(void)X509_set_pubkey(x, pkey);
+	X509_NAME* name = X509_get_subject_name(x);
+	(void)X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char*)"127.0.0.1",
+	                                 -1, -1, 0);
+	(void)X509_set_issuer_name(x, name);
+	if (X509_sign(x, pkey, EVP_sha256()) <= 0)
+		goto out;
+	if ((PEM_write_bio_X509(cb, x) != 1) ||
+	    (PEM_write_bio_PrivateKey(kb, pkey, nullptr, nullptr, 0, nullptr, nullptr) != 1))
+		goto out;
+	*certPem = bio_to_string(cb);
+	*keyPem = bio_to_string(kb);
+	rc = (*certPem && *keyPem);
+out:
+	BIO_free(cb);
+	BIO_free(kb);
+	X509_free(x);
+	EVP_PKEY_free(pkey);
+	return rc;
+}
+
+/* write all of it, waiting while the send buffer is full */
+static BOOL layer_write_all(rdpTransportLayer* layer, const BYTE* data, size_t len)
+{
+	size_t done = 0;
+	while (done < len)
+	{
+		const int chunk = (int)MIN(len - done, 60000u);
+		errno = 0;
+		const int n = layer->Write(layer->userContext, &data[done], chunk);
+		if (n > 0)
+			done += (size_t)n;
+		else if ((n < 0) && (errno == EAGAIN))
+		{
+			if (!layer->Wait(layer->userContext, TRUE, 10000))
+				return FALSE;
+		}
+		else
+			return FALSE;
+	}
+	return TRUE;
+}
+
+typedef struct
+{
+	rdpTransportLayer* layer;
+	size_t echoed;
+	BOOL eof;
+} echoArgs;
+
+/* the server side: echo stream 0 until the client closes it */
+static DWORD WINAPI echo_thread(LPVOID arg)
+{
+	echoArgs* a = arg;
+	BYTE buf[32768];
+	for (;;)
+	{
+		errno = 0;
+		const int n = a->layer->Read(a->layer->userContext, buf, sizeof(buf));
+		if (n > 0)
+		{
+			if (!layer_write_all(a->layer, buf, (size_t)n))
+				break;
+			a->echoed += (size_t)n;
+		}
+		else if ((n < 0) && (errno == EAGAIN))
+		{
+			if (!a->layer->Wait(a->layer->userContext, FALSE, 15000))
+				break;
+		}
+		else
+		{
+			a->eof = (n == 0);
+			break;
+		}
+	}
+	return 0;
+}
+
+static int run_echo(rdpQuicListener* listener, UINT16 port, X509* serverCert, double loss)
+{
+	int rc = -1;
+	rdpTransportLayer* client = nullptr;
+	rdpTransportLayer* server = nullptr;
+	HANDLE thread = nullptr;
+	echoArgs args = WINPR_C_ARRAY_INIT;
+	BYTE* buf = malloc(PAYLOAD);
+	BYTE* back = malloc(PAYLOAD);
+	if (!buf || !back)
+		goto out;
+	for (size_t x = 0; x < PAYLOAD; x++)
+		buf[x] = pattern(x);
+
+	quic_set_test_loss(loss);
+	const UINT64 t0 = GetTickCount64();
+	rdpQuicConn* cconn = quic_client_connect(nullptr, "127.0.0.1", port, 10000);
+	if (!cconn)
+	{
+		(void)fprintf(stderr, "loss %.1f%%: no QUIC connection\n", loss);
+		goto out;
+	}
+	const UINT64 tHandshake = GetTickCount64();
+
+	/* the certificate the client got is the server's */
+	X509* got = nullptr;
+	STACK_OF(X509)* chain = nullptr;
+	if (!quic_conn_get_certificate(cconn, &got, &chain) || (X509_cmp(got, serverCert) != 0))
+	{
+		(void)fprintf(stderr, "loss %.1f%%: the client did not get the server certificate\n", loss);
+		X509_free(got);
+		sk_X509_pop_free(chain, X509_free);
+		quic_conn_unref(cconn);
+		goto out;
+	}
+	X509_free(got);
+	sk_X509_pop_free(chain, X509_free);
+
+	client = quic_conn_new_layer(cconn, nullptr);
+	if (!client)
+	{
+		quic_conn_unref(cconn);
+		goto out;
+	}
+
+	/* the server sees the connection once the client sent on stream 0, as RDP's X.224 does */
+	if (!layer_write_all(client, buf, 1024))
+		goto out;
+	if (WaitForSingleObject(quic_listener_get_event(listener), 10000) != WAIT_OBJECT_0)
+	{
+		(void)fprintf(stderr, "loss %.1f%%: the listener accepted nothing\n", loss);
+		goto out;
+	}
+	rdpQuicConn* sconn = quic_listener_accept(listener);
+	if (!sconn)
+		goto out;
+	server = quic_conn_new_layer(sconn, nullptr);
+	if (!server)
+	{
+		quic_conn_unref(sconn);
+		goto out;
+	}
+	args.layer = server;
+	thread = CreateThread(nullptr, 0, echo_thread, &args, 0, nullptr);
+	if (!thread)
+		goto out;
+
+	if (!layer_write_all(client, &buf[1024], PAYLOAD - 1024))
+	{
+		(void)fprintf(stderr, "loss %.1f%%: client write failed\n", loss);
+		goto out;
+	}
+	size_t got_len = 0;
+	while (got_len < PAYLOAD)
+	{
+		errno = 0;
+		const int n = client->Read(client->userContext, &back[got_len], (int)(PAYLOAD - got_len));
+		if (n > 0)
+			got_len += (size_t)n;
+		else if ((n < 0) && (errno == EAGAIN))
+		{
+			if (!client->Wait(client->userContext, FALSE, 30000))
+				break;
+		}
+		else
+			break;
+	}
+	const UINT64 tEcho = GetTickCount64();
+	if ((got_len != PAYLOAD) || (memcmp(buf, back, PAYLOAD) != 0))
+	{
+		(void)fprintf(stderr, "loss %.1f%%: echo wrong: %" PRIuz " of %u bytes back\n", loss,
+		              got_len, PAYLOAD);
+		goto out;
+	}
+
+	/* the client closes: the server reads the end of the stream */
+	transport_layer_free(client);
+	client = nullptr;
+	if (WaitForSingleObject(thread, 10000) != WAIT_OBJECT_0)
+	{
+		(void)fprintf(stderr, "loss %.1f%%: the server did not see the close\n", loss);
+		goto out;
+	}
+	if (!args.eof || (args.echoed != PAYLOAD))
+	{
+		(void)fprintf(stderr, "loss %.1f%%: server eof %d echoed %" PRIuz "\n", loss, args.eof,
+		              args.echoed);
+		goto out;
+	}
+
+	printf("loss %.1f%%: handshake %" PRIu64 " ms, %u bytes echoed in %" PRIu64 " ms\n", loss,
+	       tHandshake - t0, PAYLOAD, tEcho - tHandshake);
+	rc = 0;
+out:
+	quic_set_test_loss(0.0);
+	transport_layer_free(client);
+	if (thread)
+	{
+		(void)WaitForSingleObject(thread, 15000);
+		(void)CloseHandle(thread);
+	}
+	transport_layer_free(server);
+	free(buf);
+	free(back);
+	return rc;
+}
+
+int TestQuic(int argc, char* argv[])
+{
+	WINPR_UNUSED(argc);
+	WINPR_UNUSED(argv);
+
+	int rc = -1;
+	WSADATA wsa = WINPR_C_ARRAY_INIT;
+	char* certPem = nullptr;
+	char* keyPem = nullptr;
+	X509* serverCert = nullptr;
+	rdpQuicListener* listener = nullptr;
+	rdpSettings* settings = freerdp_settings_new(FREERDP_SETTINGS_SERVER_MODE);
+
+	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+		goto out;
+	if (!settings || !make_cert(&certPem, &keyPem))
+		goto out;
+
+	{
+		rdpPrivateKey* key = freerdp_key_new_from_pem(keyPem);
+		rdpCertificate* cert = freerdp_certificate_new_from_pem(certPem);
+		if (!key || !cert ||
+		    !freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerRsaKey, key, 1) ||
+		    !freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerCertificate, cert, 1))
+			goto out;
+		BIO* b = BIO_new_mem_buf(certPem, -1);
+		serverCert = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
+		BIO_free(b);
+		if (!serverCert)
+			goto out;
+	}
+
+	UINT16 port = 0;
+	for (int attempt = 0; (attempt < 10) && !listener; attempt++)
+	{
+		UINT32 r = 0;
+		(void)winpr_RAND(&r, sizeof(r));
+		port = (UINT16)(40000u + (r % 20000u));
+		listener = quic_listener_new("127.0.0.1", port, settings);
+	}
+	if (!listener)
+	{
+		(void)fprintf(stderr, "no QUIC listener\n");
+		goto out;
+	}
+
+	/* nothing listens on the port below ours: the client must give up fast (TCP fallback) */
+	{
+		const UINT64 t0 = GetTickCount64();
+		rdpQuicConn* none = quic_client_connect(nullptr, "127.0.0.1", (UINT16)(port - 1), 5000);
+		const UINT64 dt = GetTickCount64() - t0;
+		if (none)
+		{
+			(void)fprintf(stderr, "a QUIC connection to a closed port?\n");
+			quic_conn_unref(none);
+			goto out;
+		}
+		printf("closed port: no QUIC after %" PRIu64 " ms\n", dt);
+	}
+
+	if (run_echo(listener, port, serverCert, 0.0) != 0)
+		goto out;
+	if (run_echo(listener, port, serverCert, 3.0) != 0)
+		goto out;
+
+	rc = 0;
+out:
+	quic_listener_free(listener);
+	X509_free(serverCert);
+	free(certPem);
+	free(keyPem);
+	freerdp_settings_free(settings);
+	WSACleanup();
+	return rc;
+}
