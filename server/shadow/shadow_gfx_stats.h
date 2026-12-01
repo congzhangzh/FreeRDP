@@ -164,6 +164,12 @@ extern "C"
 	 *  @return FALSE when the system does not tell */
 	WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL shadow_gfx_stats_process_cpu(UINT64* ns);
 
+	/** the calling thread's CPU time and, on Linux, its time waiting for a CPU (schedstat's
+	 *  run_delay; UINT64_MAX where it is not known), both in ns: an encode that took longer than
+	 *  its CPU time either waited for a CPU (the host is short of them) or was blocked */
+	WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL shadow_gfx_stats_thread_cpu(UINT64* cpuNs,
+	                                                                    UINT64* runqueueNs);
+
 	/** the host's 1-minute load average x 100 (Linux: /proc/loadavg)
 	 *  @return FALSE elsewhere, or when it cannot be read */
 	WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL shadow_gfx_stats_host_load(UINT64* loadX100);

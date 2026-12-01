@@ -1156,11 +1156,12 @@ static int x11_shadow_error_handler_for_capture(Display* display, XErrorEvent* e
 
 WINPR_ATTR_NODISCARD
 static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XImage** ppimage,
-                                              RECTANGLE_16* invalidRect)
+                                              RECTANGLE_16* invalidRect, UINT64* grabbedNs)
 {
 	WINPR_ASSERT(subsystem);
 	WINPR_ASSERT(ppimage);
 	WINPR_ASSERT(invalidRect);
+	WINPR_ASSERT(grabbedNs);
 
 	rdpShadowServer* server = subsystem->common.server;
 	WINPR_ASSERT(server);
@@ -1178,6 +1179,7 @@ static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XIm
 
 		XCopyArea(subsystem->display, subsystem->root_window, subsystem->fb_pixmap,
 		          subsystem->xshm_gc, 0, 0, subsystem->width, subsystem->height, 0, 0);
+		*grabbedNs = winpr_GetTickCount64NS();
 
 		/* no lock: see below */
 		status = shadow_capture_compare_with_format(
@@ -1194,6 +1196,7 @@ static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XIm
 		 * image is a buffer of its own, so the next frame is captured while they encode. */
 		XImage* image = XGetImage(subsystem->display, subsystem->root_window, surface->x,
 		                          surface->y, surface->width, surface->height, AllPlanes, ZPixmap);
+		*grabbedNs = winpr_GetTickCount64NS();
 
 		if (image)
 		{
@@ -1255,6 +1258,26 @@ static BOOL x11_shadow_surface_update_contents(rdpShadowSurface* surface, UINT32
 	return success;
 }
 
+/* A capture's cost at DEBUG under shadow.frames (where the client's "encode timing" is): the
+ * grab (XGetImage, or the XShm copy), the compare with the frame before, the wait for the clients
+ * to take that frame (not capture time), and the copy into the surface; and what changed. */
+static void x11_shadow_capture_timing(UINT64 start, UINT64 grabbed, UINT64 compared, UINT64 waited,
+                                      UINT64 copied, int status, const RECTANGLE_16* changed)
+{
+	static wLog* frames = nullptr;
+	if (!frames)
+		frames = WLog_Get(SERVER_TAG("shadow.frames"));
+	if (!WLog_IsLevelActive(frames, WLOG_DEBUG))
+		return;
+	WLog_Print(frames, WLOG_DEBUG,
+	           "capture timing: grab %.1f ms, compare %.1f ms, wait %.1f ms, copy %.1f ms, "
+	           "changed %" PRIu16 "x%" PRIu16,
+	           (double)(grabbed - start) / 1000000.0, (double)(compared - grabbed) / 1000000.0,
+	           (double)waited / 1000000.0, (double)copied / 1000000.0,
+	           (status > 0) ? (UINT16)(changed->right - changed->left) : 0,
+	           (status > 0) ? (UINT16)(changed->bottom - changed->top) : 0);
+}
+
 WINPR_ATTR_NODISCARD
 static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 {
@@ -1284,6 +1307,10 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 	XImage* image = nullptr;
 	RECTANGLE_16 invalidRect = WINPR_C_ARRAY_INIT;
 	int status = -1;
+	UINT64 grabbed = captureStart;
+	UINT64 compared = captureStart;
+	UINT64 waited = 0;
+	UINT64 copied = 0;
 	{
 		XLockDisplay(subsystem->display);
 		/*
@@ -1292,7 +1319,8 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		 */
 		XSetErrorHandler(x11_shadow_error_handler_for_capture);
 
-		status = x11_shadow_screen_grab_disp_locked(subsystem, &image, &invalidRect);
+		status = x11_shadow_screen_grab_disp_locked(subsystem, &image, &invalidRect, &grabbed);
+		compared = winpr_GetTickCount64NS();
 		if (status < 0)
 			goto fail_capture;
 
@@ -1308,7 +1336,7 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		 * its damage is in their regions now (the wait is not capture time) */
 		const UINT64 waitStart = winpr_GetTickCount64NS();
 		shadow_subsystem_frame_wait(&subsystem->common);
-		const UINT64 waited = winpr_GetTickCount64NS() - waitStart;
+		waited = winpr_GetTickCount64NS() - waitStart;
 		EnterCriticalSection(&surface->lock);
 		region16_clear(&(surface->invalidRegion));
 		LeaveCriticalSection(&surface->lock);
@@ -1326,6 +1354,7 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 			if (x11_shadow_blend_cursor(subsystem) < 0)
 				goto fail_capture;
 #endif
+			copied = winpr_GetTickCount64NS() - waitStart - waited;
 			count = ArrayList_Count(server->clients);
 			subsystem->common.captureStartNs = captureStart;
 			subsystem->common.captureNs = winpr_GetTickCount64NS() - captureStart - waited;
@@ -1344,6 +1373,8 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		}
 	}
 
+	x11_shadow_capture_timing(captureStart, grabbed, compared, waited, copied, status,
+	                          &invalidRect);
 	rc = 1;
 fail_capture:
 	if (!subsystem->use_xshm && image)
