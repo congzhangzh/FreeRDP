@@ -205,6 +205,7 @@ namespace sdl::error
 		CONNECT_NO_OR_MISSING_CREDENTIALS = 159,
 		CONNECT_TARGET_BOOTING = 160,
 		CONNECT_HYBRID_REQUIRED_BY_SERVER = 161,
+		CONNECT_GFX_CODEC_STRICT = 162, /* /gfx-codec-strict ended the session */
 
 		UNKNOWN = 255,
 	};

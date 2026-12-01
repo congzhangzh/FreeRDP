@@ -51,8 +51,11 @@ extern "C"
 		FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH, /**< bits per sample, 8 (default) or 10: the most
 		                                        *   a decoder takes, what an encoder makes;
 		                                        *   @since version 3.35.0 */
-		FREERDP_HEVC_CONTEXT_OPTION_QP         /**< the QP of FREERDP_HEVC_Q (constant quality),
+		FREERDP_HEVC_CONTEXT_OPTION_QP,        /**< the QP of FREERDP_HEVC_Q (constant quality),
 		                                        *   0 to 51; @since version 3.35.0 */
+		FREERDP_HEVC_CONTEXT_OPTION_DECODED_BIT_DEPTH /**< get only: bits per sample of the last
+		                                               *   decoded picture, 0 before the first;
+		                                               *   @since version 3.35.0 */
 	} FREERDP_HEVC_CONTEXT_OPTION;
 
 	/** @brief Set a codec option

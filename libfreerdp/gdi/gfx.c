@@ -32,9 +32,79 @@
 #include <freerdp/gdi/gfx.h>
 #include <freerdp/gdi/region.h>
 #include <freerdp/utils/gfx.h>
+
+#include "gfx_strict.h"
 #include <math.h>
 
 #define TAG FREERDP_TAG("gdi")
+
+/* /gfx-codec-strict ends the session: its own error code, so a script tells it from a network
+ * error (the SDL client's exit code 162) */
+static void gdi_strict_end(rdpGdi* gdi)
+{
+	WINPR_ASSERT(gdi);
+	freerdp_set_last_error_if_not(gdi->context, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
+	(void)freerdp_abort_connect_context(gdi->context);
+}
+
+/* the confirmed caps carry none of the codecs asked for: the session does not start */
+WINPR_ATTR_NODISCARD
+static UINT gdi_CapsConfirm(RdpgfxClientContext* context, const RDPGFX_CAPS_CONFIRM_PDU* confirm)
+{
+	WINPR_ASSERT(context);
+	rdpGdi* gdi = (rdpGdi*)context->custom;
+	GFX_STRICT* strict = gdi ? (GFX_STRICT*)gdi->gfxStrict : nullptr;
+	if (!strict || !confirm || !confirm->capsSet)
+		return CHANNEL_RC_OK;
+
+	char offers[160] = WINPR_C_ARRAY_INIT;
+	if (gfx_strict_caps(strict, confirm->capsSet->version, confirm->capsSet->flags,
+	                    GetTickCount64(), offers, sizeof(offers)) != GFX_STRICT_MISMATCH)
+		return CHANNEL_RC_OK;
+	WLog_ERR(TAG,
+	         "This server can't send %s (it offers %s), so the session was not started because "
+	         "/gfx-codec-strict is on. Ask for a codec it can send, or connect without "
+	         "/gfx-codec-strict.",
+	         strict->asked, offers);
+	gdi_strict_end(gdi);
+	return ERROR_CANCELLED;
+}
+
+/* a frame in another codec, or a lossless fallback: the session ends */
+WINPR_ATTR_NODISCARD
+static BOOL gdi_strict_frame(rdpGdi* gdi, const RDPGFX_SURFACE_COMMAND* cmd,
+                             const gdiGfxSurface* surface)
+{
+	GFX_STRICT* strict = (GFX_STRICT*)gdi->gfxStrict;
+	if (!strict)
+		return TRUE;
+	char came[64] = WINPR_C_ARRAY_INIT;
+	const UINT64 area = 1ull * cmd->width * cmd->height;
+	const UINT64 surfaceArea = surface ? 1ull * surface->width * surface->height : 0;
+	switch (gfx_strict_frame(strict, cmd->codecId, area, surfaceArea, GetTickCount64(), came,
+	                         sizeof(came)))
+	{
+		case GFX_STRICT_NEAR_MISS:
+			WLog_DBG(TAG,
+			         "/gfx-codec-strict: a lossless %s frame over %" PRIu64 " of %" PRIu64
+			         " pixels, %" PRIu32 " in a row: not a fallback yet",
+			         rdpgfx_get_codec_id_string(WINPR_ASSERTING_INT_CAST(UINT16, cmd->codecId)),
+			         area, surfaceArea, strict->losslessRun);
+			return TRUE;
+		case GFX_STRICT_MISMATCH:
+			WLog_ERR(
+			    TAG,
+			    "The server switched from %s to %s (for example after a resize or a slow "
+			    "moment), so the session was ended because /gfx-codec-strict is on. Reconnect, "
+			    "or connect without /gfx-codec-strict.",
+			    strict->asked, came);
+			gdi_strict_end(gdi);
+			return FALSE;
+		case GFX_STRICT_OK:
+		default:
+			return TRUE;
+	}
+}
 
 /* Maximum number of rectangles kept in gdiGfxSurface::invalidRegion before it is replaced by its
  * bounding box. */
@@ -174,6 +244,9 @@ static UINT gdi_ResetGraphics(RdpgfxClientContext* context,
 	WINPR_ASSERT(resetGraphics);
 
 	rdpGdi* gdi = (rdpGdi*)context->custom;
+
+	if (gdi && gdi->gfxStrict)
+		gfx_strict_reset((GFX_STRICT*)gdi->gfxStrict, GetTickCount64());
 	WINPR_ASSERT(gdi);
 
 	rdpUpdate* update = gdi->context->update;
@@ -1068,6 +1141,36 @@ static UINT gdi_SurfaceCommand_HEVC(rdpGdi* gdi, RdpgfxClientContext* context,
 		return CHANNEL_RC_OK;
 	}
 
+	/* /gfx-codec-strict with HEVC:...:8 or :10: the decoder knows what came (a server without a
+	 * 10-bit encoder sends 8-bit, FRDP_3 or not) */
+	const GFX_STRICT* strict = (const GFX_STRICT*)gdi->gfxStrict;
+	if (strict && (strict->hevcDepth != 0))
+	{
+		const UINT32 got = freerdp_hevc_context_get_option(
+		    surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_DECODED_BIT_DEPTH);
+		if ((got != 0) && (got != strict->hevcDepth))
+		{
+			const char* chroma = strict->hevc444 ? "i444" : "i420";
+			if (got < strict->hevcDepth)
+				WLog_ERR(TAG,
+				         "The server sent %" PRIu32 "-bit HEVC, but you asked for %" PRIu32
+				         "-bit (HEVC:%s:%" PRIu32 "), so the session was ended because "
+				         "/gfx-codec-strict is on. The server may be older or set to 8-bit "
+				         "(hevc:bit-depth:8), or connect with HEVC:%s:%" PRIu32
+				         " or without /gfx-codec-strict.",
+				         got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got);
+			else
+				WLog_ERR(TAG,
+				         "The server sent %" PRIu32 "-bit HEVC, but you asked for %" PRIu32
+				         "-bit (HEVC:%s:%" PRIu32 "), so the session was ended because "
+				         "/gfx-codec-strict is on. Connect with HEVC:%s:%" PRIu32
+				         " or without /gfx-codec-strict.",
+				         got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got);
+			gdi_strict_end(gdi);
+			return ERROR_CANCELLED;
+		}
+	}
+
 	for (UINT32 i = 0; i < meta->numRegionRects; i++)
 	{
 		if (!gdi_surface_invalidate_rect(surface, &(meta->regionRects[i])))
@@ -1529,6 +1632,11 @@ static UINT gdi_SurfaceCommand(RdpgfxClientContext* context, const RDPGFX_SURFAC
 		    context, (UINT16)MIN(UINT16_MAX, cmd->surfaceId));
 		if (surface)
 			surface->codecId = codecId;
+		if (!gdi_strict_frame(gdi, cmd, surface))
+		{
+			LeaveCriticalSection(&context->mux);
+			return ERROR_CANCELLED;
+		}
 	}
 
 	switch (codecId)
@@ -2453,6 +2561,17 @@ BOOL gdi_graphics_pipeline_init_ex(rdpGdi* gdi, RdpgfxClientContext* gfx,
 	gfx->ResetGraphics = gdi_ResetGraphics;
 	gfx->StartFrame = gdi_StartFrame;
 	gfx->EndFrame = gdi_EndFrame;
+	/* /gfx-codec-strict: what was asked for, kept for the session */
+	free(gdi->gfxStrict);
+	gdi->gfxStrict = nullptr;
+	{
+		GFX_STRICT* strict = calloc(1, sizeof(GFX_STRICT));
+		if (strict && gfx_strict_init(strict, gdi->context->settings))
+			gdi->gfxStrict = strict;
+		else
+			free(strict);
+	}
+	gfx->CapsConfirm = gdi_CapsConfirm;
 	gfx->SurfaceCommand = gdi_SurfaceCommand;
 	gfx->DeleteEncodingContext = gdi_DeleteEncodingContext;
 	gfx->CreateSurface = gdi_CreateSurface;
@@ -2511,6 +2630,12 @@ BOOL gdi_graphics_pipeline_init_ex(rdpGdi* gdi, RdpgfxClientContext* gfx,
 
 void gdi_graphics_pipeline_uninit(rdpGdi* gdi, RdpgfxClientContext* gfx)
 {
+	if (gdi)
+	{
+		free(gdi->gfxStrict);
+		gdi->gfxStrict = nullptr;
+	}
+
 	if (gdi)
 		gdi->gfx = nullptr;
 

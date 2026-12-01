@@ -1423,6 +1423,8 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
 			return h264->hevc444 ? 1 : 0;
 		case H264_CONTEXT_OPTION_HEVC_BIT_DEPTH:
 			return h264->hevcBitDepth;
+		case H264_CONTEXT_OPTION_DECODED_BIT_DEPTH:
+			return h264->bitDepth;
 		default:
 			WLog_Print(h264->log, WLOG_WARN, "Unknown H264_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);

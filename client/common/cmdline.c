@@ -2314,6 +2314,18 @@ static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT
 	if (!codecNamed && !freerdp_client_gfx_set_default_order(settings))
 		return -1;
 
+	/* /gfx-codec-strict keeps the codecs named in /gfx; with none named it has nothing to keep */
+	{
+		const COMMAND_LINE_ARGUMENT_A* strict = CommandLineFindArgumentA(args, "gfx-codec-strict");
+		const BOOL on = strict && ((strict->Flags & COMMAND_LINE_ARGUMENT_PRESENT) != 0) &&
+		                (strict->Value != nullptr);
+		if (on && !codecNamed)
+			WLog_WARN(TAG, "/gfx-codec-strict: no codec named with /gfx, nothing to keep: "
+			               "the check is off (name one, e.g. /gfx:HEVC:i444)");
+		if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecStrict, on && codecNamed))
+			return -1;
+	}
+
 	if (!garg)
 	{
 		/* Automatically activate GFX and RFX codec support; H.264 only when the build says so
@@ -5679,6 +5691,10 @@ static int parse_command_line(rdpSettings* settings, const COMMAND_LINE_ARGUMENT
 				return fail_at(arg, rc);
 		}
 		CommandLineSwitchCase(arg, "bpp")
+		{
+			/* applied before the other options: see prepare_default_settings */
+		}
+		CommandLineSwitchCase(arg, "gfx-codec-strict")
 		{
 			/* applied before the other options: see prepare_default_settings */
 		}

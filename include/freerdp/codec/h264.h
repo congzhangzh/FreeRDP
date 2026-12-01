@@ -72,11 +72,14 @@ extern "C"
 		H264_CONTEXT_OPTION_HEVC444,   /** with H264_CONTEXT_OPTION_HEVC: the stream is HEVC 4:4:4
 		                                  (Range Extensions), select a subsystem that can decode it,
 		                                  fails if none can, decoder only */
-		H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, /** with H264_CONTEXT_OPTION_HEVC: a decoder takes
-		                                       streams of up to this many bits per sample, an
-		                                       encoder makes them, 8 (default) or 10 (Main 10,
-		                                       RExt 4:4:4 10); selects a subsystem that can, fails
-		                                       if none can @since version 3.35.0 */
+		H264_CONTEXT_OPTION_HEVC_BIT_DEPTH,    /** with H264_CONTEXT_OPTION_HEVC: a decoder takes
+		                                          streams of up to this many bits per sample, an
+		                                          encoder makes them, 8 (default) or 10 (Main 10,
+		                                          RExt 4:4:4 10); selects a subsystem that can, fails
+		                                          if none can @since version 3.35.0 */
+		H264_CONTEXT_OPTION_DECODED_BIT_DEPTH, /** get only: bits per sample of the last decoded
+		                                          picture, 0 before the first @since version 3.35.0
+		                                        */
 	} H264_CONTEXT_OPTION;
 
 	FREERDP_API void free_h264_metablock(RDPGFX_H264_METABLOCK* meta);
