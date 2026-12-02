@@ -1434,7 +1434,8 @@ static BOOL open_port(rdpShadowServer* server, const char* address)
 	{
 		const UINT32 qport = freerdp_settings_get_uint32(server->settings, FreeRDP_QuicPort);
 		if (!server->listener->OpenQuic ||
-		    !server->listener->OpenQuic(server->listener, modaddr, (UINT16)qport, server->settings))
+		    !server->listener->OpenQuic(server->listener, address ? host : nullptr, (UINT16)qport,
+		                                server->settings))
 		{
 			WLog_ERR(TAG, "Problem creating the QUIC listener on UDP port %" PRIu32, qport);
 			return FALSE;
