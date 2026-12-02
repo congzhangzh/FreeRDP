@@ -86,6 +86,7 @@ FREERDP_LOCAL BOOL shadow_gfx_hevc_client_named_444(const RDPGFX_CAPSET* sets, s
  *  only for what is still open) */
 typedef enum
 {
+	SHADOW_HEVC_CHROMA_CLIENT_420,     /**< the client offers no 11.5 set with 4:4:4: 4:2:0 */
 	SHADOW_HEVC_CHROMA_SERVER_CEILING, /**< /gfx-hevc:i420, or 4:4:4 off: 4:2:0 */
 	SHADOW_HEVC_CHROMA_NO_ENCODER,     /**< no encoder in this build makes 4:4:4: 4:2:0 */
 	SHADOW_HEVC_CHROMA_SERVER_NAMED,   /**< /gfx-hevc:i444: 4:4:4 */
@@ -93,7 +94,13 @@ typedef enum
 	SHADOW_HEVC_CHROMA_RUNTIME         /**< open: the start's probe, hardware first */
 } SHADOW_HEVC_CHROMA_WHY;
 
+/** whether a client offers HEVC 4:4:4 at all: an 11.5 set with RDPGFX_CAPS_FLAG_HEVC_ENABLE and
+ *  RDPGFX_CAPS_FLAG_HEVC_I444 */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL shadow_gfx_hevc_client_offers_444(const RDPGFX_CAPSET* sets, size_t count);
+
 /** The HEVC chroma the server confirms to one client, and why.
+ *  @param clientOffers444 shadow_gfx_hevc_client_offers_444(): without it, 4:2:0
  *  @param ceiling444 the server takes 4:4:4 (FreeRDP_GfxCodecHEVC444, not /gfx-hevc:i420)
  *  @param serverNamed444 /gfx-hevc:i444
  *  @param any444 some encoder makes 4:4:4
@@ -101,9 +108,9 @@ typedef enum
  *  @param open444 the start's choice for an open chroma (shadow_gfx_hevc_open_444())
  *  @return TRUE for 4:4:4 */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL shadow_gfx_hevc_chroma(BOOL ceiling444, BOOL serverNamed444, BOOL any444,
-                                          BOOL clientNamed444, BOOL open444,
-                                          SHADOW_HEVC_CHROMA_WHY* why);
+FREERDP_LOCAL BOOL shadow_gfx_hevc_chroma(BOOL clientOffers444, BOOL ceiling444,
+                                          BOOL serverNamed444, BOOL any444, BOOL clientNamed444,
+                                          BOOL open444, SHADOW_HEVC_CHROMA_WHY* why);
 
 /** the log's words for a SHADOW_HEVC_CHROMA_WHY */
 WINPR_ATTR_NODISCARD

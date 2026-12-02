@@ -1658,6 +1658,7 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 		const BOOL named444 = shadow_gfx_hevc_client_named_444(
 		    capsAdvertise->capsSets, capsAdvertise->capsSetCount, &fromFrdp3);
 		const BOOL hevc444 = shadow_gfx_hevc_chroma(
+		    shadow_gfx_hevc_client_offers_444(capsAdvertise->capsSets, capsAdvertise->capsSetCount),
 		    wanted444, client->server->GfxHevc444Named,
 		    freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I444, TRUE), named444,
 		    client->server->GfxHevcOpen444, &why);

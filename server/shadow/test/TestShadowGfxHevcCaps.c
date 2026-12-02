@@ -59,6 +59,7 @@ static const hevc_case cases[] = {
 typedef struct
 {
 	const char* what;
+	BOOL offers444;      /* the client offers an 11.5 set with 4:4:4 */
 	BOOL ceiling444;     /* the server takes 4:4:4 (not /gfx-hevc:i420) */
 	BOOL serverNamed444; /* /gfx-hevc:i444 */
 	BOOL clientNamed444; /* the client offers HEVC only with 4:4:4 */
@@ -72,44 +73,50 @@ typedef struct
 #define RT SHADOW_HEVC_CHROMA_RUNTIME
 static const chroma_case chroma_cases[] = {
 	/* level 4, open */
-	{ "open, VideoToolbox passed the 4:4:4 probe", TRUE, FALSE, FALSE, TRUE, TRUE, TRUE,
+	{ "open, VideoToolbox passed the 4:4:4 probe", TRUE, TRUE, FALSE, FALSE, TRUE, TRUE, TRUE,
 	  HEVC | I444, RT },
 	/* before 2026-12-02 this one confirmed 4:4:4, made by Kvazaar in software */
-	{ "open, VideoToolbox makes only 4:2:0, Kvazaar makes 4:4:4", TRUE, FALSE, FALSE, TRUE, FALSE,
-	  TRUE, HEVC, RT },
+	{ "open, VideoToolbox makes only 4:2:0, Kvazaar makes 4:4:4", TRUE, TRUE, FALSE, FALSE, TRUE,
+	  FALSE, TRUE, HEVC, RT },
 	/* Linux, Windows: no HEVC encoder in hardware (the product owner chose 4:4:4, as before) */
-	{ "open, no hardware HEVC encoder, Kvazaar makes 4:4:4", TRUE, FALSE, FALSE, TRUE, FALSE, FALSE,
-	  HEVC | I444, RT },
+	{ "open, no hardware HEVC encoder, Kvazaar makes 4:4:4", TRUE, TRUE, FALSE, FALSE, TRUE, FALSE,
+	  FALSE, HEVC | I444, RT },
 	/* level 3 */
-	{ "open, no 4:4:4 encoder in the build", TRUE, FALSE, FALSE, FALSE, FALSE, TRUE, HEVC,
+	{ "open, no 4:4:4 encoder in the build", TRUE, TRUE, FALSE, FALSE, FALSE, FALSE, TRUE, HEVC,
 	  SHADOW_HEVC_CHROMA_NO_ENCODER },
-	{ "the client named 4:4:4, no 4:4:4 encoder in the build (it refuses)", TRUE, FALSE, TRUE,
+	{ "the client named 4:4:4, no 4:4:4 encoder in the build (it refuses)", TRUE, TRUE, FALSE, TRUE,
 	  FALSE, FALSE, TRUE, HEVC, SHADOW_HEVC_CHROMA_NO_ENCODER },
 	/* level 1 over level 4: VideoToolbox 4:2:0 only, the client still gets its 4:4:4 */
-	{ "the client named 4:4:4, VideoToolbox makes only 4:2:0", TRUE, FALSE, TRUE, TRUE, FALSE, TRUE,
-	  HEVC | I444, SHADOW_HEVC_CHROMA_CLIENT_NAMED },
+	{ "the client named 4:4:4, VideoToolbox makes only 4:2:0", TRUE, TRUE, FALSE, TRUE, TRUE, FALSE,
+	  TRUE, HEVC | I444, SHADOW_HEVC_CHROMA_CLIENT_NAMED },
 	/* level 2: /gfx-hevc:i420 caps whatever the client and the hardware say */
-	{ "/gfx-hevc:i420, the client named 4:4:4", FALSE, FALSE, TRUE, TRUE, TRUE, TRUE, HEVC,
+	{ "/gfx-hevc:i420, the client named 4:4:4", TRUE, FALSE, FALSE, TRUE, TRUE, TRUE, TRUE, HEVC,
 	  SHADOW_HEVC_CHROMA_SERVER_CEILING },
-	{ "/gfx-hevc:i420, open, VideoToolbox makes 4:4:4", FALSE, FALSE, FALSE, TRUE, TRUE, TRUE, HEVC,
-	  SHADOW_HEVC_CHROMA_SERVER_CEILING },
+	{ "/gfx-hevc:i420, open, VideoToolbox makes 4:4:4", TRUE, FALSE, FALSE, FALSE, TRUE, TRUE, TRUE,
+	  HEVC, SHADOW_HEVC_CHROMA_SERVER_CEILING },
 	/* level 2: /gfx-hevc:i444 insists, in software too */
-	{ "/gfx-hevc:i444, open, VideoToolbox makes only 4:2:0", TRUE, TRUE, FALSE, TRUE, FALSE, TRUE,
-	  HEVC | I444, SHADOW_HEVC_CHROMA_SERVER_NAMED },
+	{ "/gfx-hevc:i444, open, VideoToolbox makes only 4:2:0", TRUE, TRUE, TRUE, FALSE, TRUE, FALSE,
+	  TRUE, HEVC | I444, SHADOW_HEVC_CHROMA_SERVER_NAMED },
+	/* level 1: a client that offers no 4:4:4 gets 4:2:0, whatever the server could do */
+	{ "the client offers 4:2:0 only, VideoToolbox makes 4:4:4", FALSE, TRUE, FALSE, FALSE, TRUE,
+	  TRUE, TRUE, HEVC, SHADOW_HEVC_CHROMA_CLIENT_420 },
+	{ "the client offers 4:2:0 only, /gfx-hevc:i444", FALSE, TRUE, TRUE, FALSE, TRUE, FALSE, TRUE,
+	  HEVC, SHADOW_HEVC_CHROMA_CLIENT_420 },
 };
 #undef RT
 
 static int test_chroma(void)
 {
 	int rc = 0;
-	const UINT32 offered = AVC_OFF | HEVC | I444;
 	for (size_t x = 0; x < ARRAYSIZE(chroma_cases); x++)
 	{
 		const chroma_case* c = &chroma_cases[x];
 		SHADOW_HEVC_CHROMA_WHY why = SHADOW_HEVC_CHROMA_RUNTIME;
-		const BOOL i444 =
-		    shadow_gfx_hevc_chroma(c->ceiling444, c->serverNamed444, c->any444, c->clientNamed444,
-		                           shadow_gfx_hevc_open_444(c->any444, c->hw444, c->hw420), &why);
+		const UINT32 offered = AVC_OFF | HEVC | (c->offers444 ? I444 : 0);
+		const RDPGFX_CAPSET set = { RDPGFX_CAPVERSION_115, 4, offered };
+		const BOOL i444 = shadow_gfx_hevc_chroma(
+		    shadow_gfx_hevc_client_offers_444(&set, 1), c->ceiling444, c->serverNamed444, c->any444,
+		    c->clientNamed444, shadow_gfx_hevc_open_444(c->any444, c->hw444, c->hw420), &why);
 		const UINT32 got =
 		    shadow_gfx_hevc_confirm_flags(offered, offered, TRUE, i444) & (HEVC | I444);
 		const BOOL ok = (got == c->confirm) && (why == c->why);
