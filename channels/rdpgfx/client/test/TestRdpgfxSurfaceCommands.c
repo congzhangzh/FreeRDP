@@ -35,6 +35,7 @@
 #include <freerdp/client/channels.h>
 #include <freerdp/client/rdpgfx.h>
 #include <freerdp/channels/rdpgfx.h>
+#include <freerdp/utils/gfx.h>
 #include <freerdp/codec/zgfx.h>
 #include <freerdp/codec/color.h>
 #include <freerdp/codecs.h>
@@ -87,6 +88,10 @@ static UINT32 testHevcDepth = 0;
 /* FreeRDP_GfxCodecStrict and FreeRDP_GfxCodecChromaNamed for the next test_open() */
 static BOOL testStrict = FALSE;
 static UINT32 testChromaNamed = 0;
+
+/* FreeRDP_GfxH264 and FreeRDP_GfxAVC444 for the next test_open(), unless left at -1 */
+static int testH264 = -1;
+static int testAvc444 = -1;
 
 static test_seen seen = WINPR_C_ARRAY_INIT;
 
@@ -388,6 +393,12 @@ static BOOL test_open(test_session* session, UINT32 version, wStream* s)
 	    freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxCodecStrict, testStrict));
 	TEST_CHECK(freerdp_settings_set_uint32(session->context->settings, FreeRDP_GfxCodecChromaNamed,
 	                                       testChromaNamed));
+	if (testH264 >= 0)
+		TEST_CHECK(
+		    freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxH264, testH264 != 0));
+	if (testAvc444 >= 0)
+		TEST_CHECK(freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxAVC444,
+		                                     testAvc444 != 0));
 #if defined(WITH_GFX_AZURE)
 	TEST_CHECK(
 	    freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxCodecHEVC, testHevc));
@@ -688,6 +699,124 @@ static BOOL test_av_i444_offer(wStream* s)
 }
 #endif
 
+/* With the strict check on the client offers only sets that keep what /gfx named (the owner,
+ * 2026-12-02: "once specified, no fallback"): a server confirms one set and may send any codec it
+ * allows. AVC420 without AVC444 named: 8.1 with AVC420_ENABLED, and every 10.x and 11.x set has
+ * AVC_DISABLED (10.1, which has no flags, not offered), since there AVC420 comes with AVC444;
+ * next92's kit round 46839151397: /gfx:AVC420 offered 10.7 with AVC on, the shadow server sent
+ * AVC444v2 and the session ended. Each offered set carries a named codec. */
+static BOOL test_strict_offer(wStream* s)
+{
+	const struct
+	{
+		const char* gfx;
+		UINT32 order;
+		BOOL h264;
+		BOOL avc444;
+		BOOL hevc;
+		UINT32 chroma;
+	} cases[] = {
+		{ "AVC420", RDPGFX_CODEC_ORDER_AVC420, TRUE, FALSE, FALSE, 0 },
+		{ "AVC444,AVC420", RDPGFX_CODEC_ORDER_AVC444 | (RDPGFX_CODEC_ORDER_AVC420 << 4), TRUE, TRUE,
+		  FALSE, 0 },
+		{ "AVC444", RDPGFX_CODEC_ORDER_AVC444, TRUE, TRUE, FALSE, 0 },
+#if defined(WITH_GFX_AZURE)
+		{ "HEVC:i420,AVC420", RDPGFX_CODEC_ORDER_HEVC | (RDPGFX_CODEC_ORDER_AVC420 << 4), TRUE,
+		  FALSE, TRUE, 1u << RDPGFX_CODEC_ORDER_HEVC },
+#endif
+#if defined(WITH_GFX_AV1)
+		{ "AV1:i420,AVC420", RDPGFX_CODEC_ORDER_AV1 | (RDPGFX_CODEC_ORDER_AVC420 << 4), TRUE, FALSE,
+		  FALSE, 1u << RDPGFX_CODEC_ORDER_AV1 },
+#endif
+	};
+	for (size_t c = 0; c < ARRAYSIZE(cases); c++)
+	{
+		test_session session = WINPR_C_ARRAY_INIT;
+		testStrict = TRUE;
+		testCodecOrder = cases[c].order;
+		testChromaNamed = cases[c].chroma;
+		testAvProfile = (cases[c].chroma != 0) ? 0 : 1;
+		testH264 = cases[c].h264;
+		testAvc444 = cases[c].avc444;
+#if defined(WITH_GFX_AZURE)
+		testHevc = cases[c].hevc;
+		testHevc444 = FALSE;
+#endif
+		/* a build without an H.264 decoder refuses to open (the named refusal) */
+		const BOOL opened = test_open(&session, RDPGFX_CAPVERSION_107, s);
+		const BOOL avc420Decodable =
+		    session.context &&
+		    freerdp_codec_supported(session.context, FREERDP_CODEC_AVC420, FALSE);
+		const BOOL avc444Decodable =
+		    session.context &&
+		    freerdp_codec_supported(session.context, FREERDP_CODEC_AVC444, FALSE);
+		test_close(&session);
+		TEST_CHECK(opened || !avc420Decodable);
+
+		char offered[512] = WINPR_C_ARRAY_INIT;
+		for (UINT32 x = 0; x < seen.capsCount; x++)
+		{
+			char one[48] = WINPR_C_ARRAY_INIT;
+			(void)_snprintf(one, sizeof(one), " %s/0x%" PRIx32,
+			                rdpgfx_caps_version_str(seen.capsVersions[x]), seen.capsFlags[x]);
+			(void)strncat(offered, one, sizeof(offered) - strlen(offered) - 1);
+		}
+		(void)fprintf(stderr, "strict /gfx:%s (H.264 decodes %s, AVC444 %s): offers%s\n",
+		              cases[c].gfx, avc420Decodable ? "yes" : "no", avc444Decodable ? "yes" : "no",
+		              offered);
+		if (!avc420Decodable)
+			continue; /* this build decodes no H.264: the named refusal's case */
+
+		const BOOL named444 = cases[c].avc444;
+		BOOL has81 = FALSE;
+		for (UINT32 x = 0; x < seen.capsCount; x++)
+		{
+			const UINT32 v = seen.capsVersions[x];
+			const UINT32 f = seen.capsFlags[x];
+			if (v == RDPGFX_CAPVERSION_81)
+				has81 = (f & RDPGFX_CAPS_FLAG_AVC420_ENABLED) != 0;
+			const BOOL classic10 = (v >= RDPGFX_CAPVERSION_10) &&
+#if defined(WITH_GFX_AZURE)
+			                       (v <= RDPGFX_CAPVERSION_115);
+#else
+			                       (v <= RDPGFX_CAPVERSION_107);
+#endif
+			if (!named444 && classic10)
+			{
+				/* AVC there would let the server send AVC444 */
+				TEST_CHECK(v != RDPGFX_CAPVERSION_101);
+				TEST_CHECK((f & RDPGFX_CAPS_FLAG_AVC_DISABLED) != 0);
+			}
+			/* a set carrying no named codec: 8.0, and a 10.x one with AVC off and no HEVC */
+			TEST_CHECK(v != RDPGFX_CAPVERSION_8);
+			if (classic10 && ((f & RDPGFX_CAPS_FLAG_AVC_DISABLED) != 0))
+			{
+#if defined(WITH_GFX_AZURE)
+				TEST_CHECK(cases[c].hevc && (v >= RDPGFX_CAPVERSION_112) &&
+				           ((f & RDPGFX_CAPS_FLAG_HEVC_ENABLE) != 0));
+#else
+				TEST_CHECK(FALSE);
+#endif
+			}
+		}
+		/* AVC420 named: the 8.1 set says so, the one way to have AVC420 without AVC444 */
+		if (!named444)
+			TEST_CHECK(has81);
+		if (named444 && !(cases[c].order & 0xF0))
+			TEST_CHECK(!has81);
+	}
+	testStrict = FALSE;
+	testCodecOrder = 0;
+	testChromaNamed = 0;
+	testAvProfile = 1;
+	testH264 = -1;
+	testAvc444 = -1;
+#if defined(WITH_GFX_AZURE)
+	testHevc = FALSE;
+#endif
+	return TRUE;
+}
+
 #if defined(WITH_GFX_AZURE)
 /* The flags of a set in the last caps advertise: TRUE when it is there */
 static BOOL offered_flags(UINT32 version, UINT32* flags)
@@ -983,6 +1112,8 @@ int TestRdpgfxSurfaceCommands(int argc, char* argv[])
 	if (!test_undecodable_commands(s))
 		goto out;
 	if (!test_codec_order(s))
+		goto out;
+	if (!test_strict_offer(s))
 		goto out;
 	if (!test_named_refused(s))
 		goto out;

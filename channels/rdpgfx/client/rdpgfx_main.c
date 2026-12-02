@@ -812,6 +812,130 @@ static BOOL rdpgfx_named_refuse(RDPGFX_PLUGIN* gfx)
  *
  * @return 0 on success, otherwise a Win32 error code
  */
+/* An RDPGFX_CAPVERSION_8 to _115 set: one of Microsoft's, whose server may send AVC, RemoteFX and
+ * progressive in it (and HEVC from 11.2 on) */
+static BOOL rdpgfx_classic_version(UINT32 version)
+{
+#if defined(WITH_GFX_AZURE)
+	return (version >= RDPGFX_CAPVERSION_8) && (version <= RDPGFX_CAPVERSION_115);
+#else
+	return (version >= RDPGFX_CAPVERSION_8) && (version <= RDPGFX_CAPVERSION_107);
+#endif
+}
+
+/* whether a server that confirms this set can send one of the codecs /gfx named (the named
+ * chroma included), as the strict check in libfreerdp/gdi/gfx_strict.c reads a confirmed set */
+static BOOL rdpgfx_capset_carries_named(const rdpSettings* settings, const RDPGFX_CAPSET* set,
+                                        UINT32 named)
+{
+	const UINT32 chromaNamed = freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecChromaNamed);
+	const BOOL classic = rdpgfx_classic_version(set->version);
+	const BOOL avc = classic && (set->version >= RDPGFX_CAPVERSION_10) &&
+	                 ((set->flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0);
+	if (((named & (1u << RDPGFX_CODEC_ORDER_AVC444)) != 0) && avc)
+		return TRUE;
+	if (((named & (1u << RDPGFX_CODEC_ORDER_AVC420)) != 0) &&
+	    (avc || ((set->version == RDPGFX_CAPVERSION_81) &&
+	             ((set->flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED) != 0))))
+		return TRUE;
+	if (((named & ((1u << RDPGFX_CODEC_ORDER_RFX) | (1u << RDPGFX_CODEC_ORDER_PROGRESSIVE))) !=
+	     0) &&
+	    classic)
+		return TRUE;
+#if defined(WITH_GFX_AZURE)
+	if (((named & (1u << RDPGFX_CODEC_ORDER_HEVC)) != 0) && classic &&
+	    (set->version >= RDPGFX_CAPVERSION_112) &&
+	    ((set->flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE) != 0))
+	{
+		const BOOL i444 = ((chromaNamed & (1u << RDPGFX_CODEC_ORDER_HEVC)) != 0) &&
+		                  freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
+		if (!i444 || ((set->version == RDPGFX_CAPVERSION_115) &&
+		              ((set->flags & RDPGFX_CAPS_FLAG_HEVC_I444) != 0)))
+			return TRUE;
+	}
+#endif
+#if defined(WITH_GFX_AV1)
+	if (((named & (1u << RDPGFX_CODEC_ORDER_AV1)) != 0) &&
+	    (set->version == RDPGFX_CAPVERSION_FRDP_1))
+	{
+		const BOOL i444 = ((chromaNamed & (1u << RDPGFX_CODEC_ORDER_AV1)) != 0) &&
+		                  (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV1Profile) == 1);
+		if (!i444 || ((set->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0))
+			return TRUE;
+	}
+#endif
+#if defined(WITH_GFX_AV2)
+	if (((named & (1u << RDPGFX_CODEC_ORDER_AV2)) != 0) &&
+	    (set->version == RDPGFX_CAPVERSION_FRDP_2))
+	{
+		const BOOL i444 = ((chromaNamed & (1u << RDPGFX_CODEC_ORDER_AV2)) != 0) &&
+		                  (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile) == 1);
+		if (!i444 || ((set->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0))
+			return TRUE;
+	}
+#endif
+	return FALSE;
+}
+
+/* With the strict check on (a codec named with /gfx), the client offers only what it keeps (the
+ * owner, 2026-12-02: "once specified, no fallback"): a server confirms one set and may send any
+ * codec that set allows, so every set that would let it send a codec not named is changed or left
+ * out. MS-RDPEGFX has one way to allow AVC420 without AVC444: the 8.1 set with AVC420_ENABLED. In
+ * the 10.x and 11.x sets AVC is one switch (AVC_DISABLED; 10.1 has no flags at all), so without
+ * AVC444 named they go with AVC_DISABLED (10.1 not at all), and a set that then carries no named
+ * codec is left out: /gfx:AVC420 alone offers 8.1 only, /gfx:HEVC,AVC420 the 11.2+ sets with HEVC
+ * and 8.1, and a server without HEVC confirms 8.1 (one that knows no 11.x set can confirm nothing
+ * else; FreeRDP's shadow server tries the sets of the codecs it sends first). The 8.1 set allows
+ * AVC420 only when it is named. Nothing changes without a named codec, or when no set would be
+ * left (the strict check then ends the session with the reason). */
+static void rdpgfx_strict_capsets(const rdpSettings* settings, RDPGFX_CAPS_ADVERTISE_PDU* pdu)
+{
+	WINPR_ASSERT(settings);
+	WINPR_ASSERT(pdu);
+	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxCodecStrict))
+		return;
+	UINT32 named = 0;
+	UINT32 order = freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder);
+	for (size_t x = 0; x < RDPGFX_CODEC_ORDER_MAX_SLOTS; x++, order >>= 4)
+	{
+		const UINT32 codec = order & 0x0F;
+		if (codec == RDPGFX_CODEC_ORDER_END)
+			break;
+		named |= 1u << codec;
+	}
+	if (named == 0)
+		return;
+	const BOOL avc420 = (named & (1u << RDPGFX_CODEC_ORDER_AVC420)) != 0;
+	const BOOL avc444 = (named & (1u << RDPGFX_CODEC_ORDER_AVC444)) != 0;
+
+	RDPGFX_CAPSET kept[RDPGFX_NUMBER_CAPSETS] = WINPR_C_ARRAY_INIT;
+	UINT16 count = 0;
+	for (size_t x = 0; (x < pdu->capsSetCount) && (count < ARRAYSIZE(kept)); x++)
+	{
+		RDPGFX_CAPSET set = pdu->capsSets[x];
+		if ((set.version == RDPGFX_CAPVERSION_81) && !avc420)
+			set.flags &= ~RDPGFX_CAPS_FLAG_AVC420_ENABLED;
+		if (rdpgfx_classic_version(set.version) && (set.version >= RDPGFX_CAPVERSION_10) && !avc444)
+		{
+			if (set.version == RDPGFX_CAPVERSION_101)
+				continue;
+			set.flags |= RDPGFX_CAPS_FLAG_AVC_DISABLED;
+			set.flags &= ~RDPGFX_CAPS_FLAG_AVC_THINCLIENT;
+#if defined(WITH_GFX_AZURE)
+			set.flags &= ~RDPGFX_CAPS_FLAG_AVCMM_ENABLE;
+#endif
+		}
+		if (!rdpgfx_capset_carries_named(settings, &set, named))
+			continue;
+		kept[count++] = set;
+	}
+	if (count == 0)
+		return;
+	for (size_t x = 0; x < count; x++)
+		pdu->capsSets[x] = kept[x];
+	pdu->capsSetCount = count;
+}
+
 static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 {
 	RDPGFX_CAPSET capsSets[RDPGFX_NUMBER_CAPSETS] = WINPR_C_ARRAY_INIT;
@@ -1136,6 +1260,7 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 	}
 #endif
 
+	rdpgfx_strict_capsets(gfx->rdpcontext->settings, &pdu);
 	rdpgfx_order_capsets(
 	    &pdu, freerdp_settings_get_uint32(gfx->rdpcontext->settings, FreeRDP_GfxCodecOrder));
 	return IFCALLRESULT(ERROR_BAD_CONFIGURATION, context->CapsAdvertise, context, &pdu);
