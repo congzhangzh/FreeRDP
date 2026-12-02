@@ -684,23 +684,39 @@ static BOOL rdpgfx_named_decodable(RDPGFX_PLUGIN* gfx, UINT32 codec, char* name,
 	FreeRDP_CodecFlags flag = 0;
 	switch (codec)
 	{
+		/* a codec not built in: no flag for it, and nothing decodes it */
 		case RDPGFX_CODEC_ORDER_HEVC:
+#if defined(WITH_GFX_AZURE)
 			i444 = chroma && freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
 			what = "HEVC";
 			flag = i444 ? FREERDP_CODEC_HEVC_I444 : FREERDP_CODEC_HEVC_I420;
 			break;
+#else
+			(void)_snprintf(name, size, "HEVC");
+			return FALSE;
+#endif
 		case RDPGFX_CODEC_ORDER_AV1:
+#if defined(WITH_GFX_AV1)
 			i444 =
 			    chroma && (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV1Profile) == 1);
 			what = "AV1";
 			flag = i444 ? FREERDP_CODEC_AV1_I444 : FREERDP_CODEC_AV1_I420;
 			break;
+#else
+			(void)_snprintf(name, size, "AV1");
+			return FALSE;
+#endif
 		case RDPGFX_CODEC_ORDER_AV2:
+#if defined(WITH_GFX_AV2)
 			i444 =
 			    chroma && (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile) == 1);
 			what = "AV2";
 			flag = i444 ? FREERDP_CODEC_AV2_I444 : FREERDP_CODEC_AV2_I420;
 			break;
+#else
+			(void)_snprintf(name, size, "AV2");
+			return FALSE;
+#endif
 		case RDPGFX_CODEC_ORDER_AVC420:
 			(void)_snprintf(name, size, "AVC420");
 			return freerdp_codec_supported(ctx, FREERDP_CODEC_AVC420, FALSE);
@@ -760,9 +776,15 @@ static BOOL rdpgfx_named_refuse(RDPGFX_PLUGIN* gfx)
 		FreeRDP_CodecFlags codec;
 		const char* name;
 	} forms[] = {
+#if defined(WITH_GFX_AZURE)
 		{ FREERDP_CODEC_HEVC_I444, "HEVC:i444" }, { FREERDP_CODEC_HEVC_I420, "HEVC:i420" },
+#endif
+#if defined(WITH_GFX_AV1)
 		{ FREERDP_CODEC_AV1_I444, "AV1:i444" },   { FREERDP_CODEC_AV1_I420, "AV1:i420" },
+#endif
+#if defined(WITH_GFX_AV2)
 		{ FREERDP_CODEC_AV2_I444, "AV2:i444" },   { FREERDP_CODEC_AV2_I420, "AV2:i420" },
+#endif
 		{ FREERDP_CODEC_AVC444, "AVC444" },       { FREERDP_CODEC_AVC420, "AVC420" }
 	};
 	char decodes[160] = WINPR_C_ARRAY_INIT;

@@ -874,6 +874,7 @@ static BOOL test_named_refused(wStream* s)
 		UINT32 profile;
 		FreeRDP_CodecFlags either[2]; /* the session opens when one of these decodes */
 	} cases[] = {
+#if defined(WITH_GFX_AV2)
 		{ "AV2:i444",
 		  TRUE,
 		  RDPGFX_CODEC_ORDER_AV2,
@@ -888,6 +889,8 @@ static BOOL test_named_refused(wStream* s)
 		  FALSE,
 		  0,
 		  { FREERDP_CODEC_AV2_I420, 0 } },
+#endif
+#if defined(WITH_GFX_AV1)
 		{ "AV1:i444",
 		  TRUE,
 		  RDPGFX_CODEC_ORDER_AV1,
@@ -896,8 +899,10 @@ static BOOL test_named_refused(wStream* s)
 		  1,
 		  { FREERDP_CODEC_AV1_I444, 0 } },
 		{ "AV1", TRUE, RDPGFX_CODEC_ORDER_AV1, 0, FALSE, 1, { FREERDP_CODEC_AV1_I420, 0 } },
+#endif
 		{ "AVC420", TRUE, RDPGFX_CODEC_ORDER_AVC420, 0, FALSE, 1, { FREERDP_CODEC_AVC420, 0 } },
 		{ "AVC444", TRUE, RDPGFX_CODEC_ORDER_AVC444, 0, FALSE, 1, { FREERDP_CODEC_AVC444, 0 } },
+#if defined(WITH_GFX_AV2)
 		{ "AV2:i444,AVC420",
 		  TRUE,
 		  RDPGFX_CODEC_ORDER_AV2 | (RDPGFX_CODEC_ORDER_AVC420 << 4),
@@ -905,6 +910,7 @@ static BOOL test_named_refused(wStream* s)
 		  FALSE,
 		  1,
 		  { FREERDP_CODEC_AV2_I444, FREERDP_CODEC_AVC420 } },
+#endif
 #if defined(WITH_GFX_AZURE)
 		{ "HEVC:i444",
 		  TRUE,
