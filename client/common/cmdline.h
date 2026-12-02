@@ -253,9 +253,8 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "then the others. A chroma may name a bit depth: HEVC:i444:10, HEVC:i420:8 (no 10-bit asked "
 	  "for); without one, the best this client decodes. AV1 and AV2 are 8-bit" },
 	{ "gfx-codec-strict", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
-	  "End the session if the server doesn't send the video codec you named with /gfx (codec, "
-	  "chroma and bit depth): on whenever /gfx names a codec; -gfx-codec-strict lets the server "
-	  "send another" },
+	  "Ends the session rather than accept another video codec than the one /gfx names (codec, "
+	  "chroma, bit depth). Leave the codec out to let the server choose." },
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "gfx-h264", COMMAND_LINE_VALUE_OPTIONAL, "[[AVC420|AVC444],mask:<value>]", nullptr, nullptr,
 	  -1, nullptr, "[DEPRECATED, use /gfx:avc420] RDP8.1 graphics pipeline using H264 codec" },

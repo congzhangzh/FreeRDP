@@ -1500,6 +1500,11 @@ static void setCodecSupportStatus(FreeRDP_CodecFlags codec, BOOL decoder, BOOL e
 WINPR_ATTR_NODISCARD
 static BOOL test_av1(BOOL Compressor, UINT32 flags)
 {
+#if !defined(WITH_LIBAOM) && !defined(WITH_DAV1D)
+	/* no AV1 library: av1.c's context is a stub that decodes nothing, though it is made */
+	if (!Compressor)
+		return FALSE;
+#endif
 	FREERDP_AV1_CONTEXT* av1 = freerdp_av1_context_new(Compressor);
 	if (!av1)
 		return FALSE;
@@ -1518,6 +1523,21 @@ static BOOL test_av1(BOOL Compressor, UINT32 flags)
 WINPR_ATTR_NODISCARD
 static BOOL test_av2(BOOL Compressor, UINT32 flags)
 {
+	/* The decoders: libavm decodes 4:2:0 and 4:4:4, dav2d 4:2:0 only (no AV2 4:4:4, profile 4,
+	 * yet), and without either av2.c's context is a stub that decodes nothing, though it is made.
+	 * A client offers what this says, so it must not say yes for what can't be decoded. */
+	if (!Compressor)
+	{
+#if defined(WITH_LIBAVM)
+		WINPR_UNUSED(flags);
+#elif defined(WITH_DAV2D)
+		if (flags == FREERDP_CODEC_AV2_I444)
+			return FALSE;
+#else
+		WINPR_UNUSED(flags);
+		return FALSE;
+#endif
+	}
 	FREERDP_AV2_CONTEXT* av2 = freerdp_av2_context_new(Compressor);
 	if (!av2)
 		return FALSE;

@@ -721,7 +721,7 @@ static BOOL rdpgfx_named_decodable(RDPGFX_PLUGIN* gfx, UINT32 codec, char* name,
 	return freerdp_codec_supported(ctx, flag, FALSE);
 }
 
-/* The codecs /gfx named, with the strict check on (a codec named, no -gfx-codec-strict): when
+/* The codecs /gfx named, with the strict check on (a codec named): when
  * this computer decodes none of them in the form named, the session does not start and the log
  * says what was asked, what is missing and what it decodes instead. Offering what was not asked
  * for would be a fallback (Boss Cong, 2026-12-02: "once specified, no fallback"). The 10-bit
@@ -735,6 +735,7 @@ static BOOL rdpgfx_named_refuse(RDPGFX_PLUGIN* gfx)
 
 	char asked[160] = WINPR_C_ARRAY_INIT;
 	size_t used = 0;
+	size_t named = 0;
 	UINT32 order = freerdp_settings_get_uint32(ctx->settings, FreeRDP_GfxCodecOrder);
 	for (size_t x = 0; x < RDPGFX_CODEC_ORDER_MAX_SLOTS; x++, order >>= 4)
 	{
@@ -748,6 +749,7 @@ static BOOL rdpgfx_named_refuse(RDPGFX_PLUGIN* gfx)
 		    _snprintf(&asked[used], sizeof(asked) - used, "%s%s", (used > 0) ? " or " : "", name);
 		if ((rc > 0) && ((size_t)rc < sizeof(asked) - used))
 			used += (size_t)rc;
+		named++;
 	}
 	if (used == 0)
 		return FALSE; /* nothing named */
@@ -774,10 +776,10 @@ static BOOL rdpgfx_named_refuse(RDPGFX_PLUGIN* gfx)
 			have += (size_t)rc;
 	}
 	WLog_Print(gfx->base.log, WLOG_ERROR,
-	           "This computer can't decode %s, the codec you named with /gfx, so the client did "
-	           "not start. It decodes %sRFX: name one of those, leave the codec out to let the "
-	           "server choose, or add -gfx-codec-strict to take what the server sends.",
-	           asked, decodes);
+	           "This computer can't decode %s, the %s you named with /gfx, so the client did not "
+	           "start. It decodes: %sRFX. Name one of those, or leave the codec out to let the "
+	           "server choose.",
+	           asked, (named > 1) ? "codecs" : "codec", decodes);
 	freerdp_set_last_error_if_not(ctx, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
 	(void)freerdp_abort_connect_context(ctx);
 	return TRUE;

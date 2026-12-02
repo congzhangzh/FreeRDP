@@ -860,8 +860,8 @@ static BOOL test_frdp3_confirm_refused(wStream* s)
 /* What /gfx names is what the session gets, or it does not start (Boss Cong, 2026-12-02: "once
  * specified, no fallback"): with the strict check on, a named codec this computer can't decode in
  * the form named is not swapped for another one; the session opens when one of the named forms
- * decodes, and otherwise the channel refuses with the strict error. -gfx-codec-strict (the check
- * off) opens it as before. */
+ * decodes, and otherwise the channel refuses with the strict error. With the check off (the
+ * setting alone: the command line turns it on whenever a codec is named) it opens. */
 static BOOL test_named_refused(wStream* s)
 {
 	const struct
@@ -941,7 +941,7 @@ static BOOL test_named_refused(wStream* s)
 			TEST_CHECK(error == FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
 	}
 
-	/* -gfx-codec-strict: AV2:i444 opens whatever this computer decodes */
+	/* the check off: AV2:i444 opens whatever this computer decodes */
 	{
 		test_session session = WINPR_C_ARRAY_INIT;
 		testStrict = FALSE;
@@ -950,8 +950,7 @@ static BOOL test_named_refused(wStream* s)
 		testAvProfile = 1;
 		const BOOL opened = test_open(&session, RDPGFX_CAPVERSION_107, s);
 		test_close(&session);
-		(void)fprintf(stderr, "/gfx:AV2:i444 -gfx-codec-strict: opened %s\n",
-		              opened ? "yes" : "no");
+		(void)fprintf(stderr, "AV2:i444, the check off: opened %s\n", opened ? "yes" : "no");
 		TEST_CHECK(opened);
 	}
 	testStrict = FALSE;
