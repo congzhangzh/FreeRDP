@@ -940,6 +940,55 @@ static BOOL test_hevc_10bit_offer(wStream* s)
 	return TRUE;
 }
 
+/* /gfx:HEVC:<chroma>:10 with the strict check: the offer keeps FRDP_3 with HEVC_10BIT, first,
+ * beside the HEVC sets it is about (the kit's .6 round: the strict filter dropped it as a set
+ * without a named codec, the server sent 8-bit HEVC and the session ended) */
+static BOOL test_hevc_10bit_strict(wStream* s)
+{
+	for (UINT32 i444 = 0; i444 <= 1; i444++)
+	{
+		test_session session = WINPR_C_ARRAY_INIT;
+		testStrict = TRUE;
+		testHevc = TRUE;
+		testHevc444 = i444 ? TRUE : FALSE;
+		testHevcDepth = 10;
+		testChromaNamed = 1u << RDPGFX_CODEC_ORDER_HEVC;
+		testCodecOrder = RDPGFX_CODEC_ORDER_HEVC | (RDPGFX_CODEC_ORDER_AVC420 << 4);
+		/* a build that can't decode it refuses to start (test_hevc_10bit_asked) */
+		const BOOL opened = test_open(&session, RDPGFX_CAPVERSION_107, s);
+		const BOOL decodes =
+		    session.context &&
+		    freerdp_codec_supported(session.context, FREERDP_CODEC_HEVC_I420_10BIT, FALSE) &&
+		    (!i444 ||
+		     freerdp_codec_supported(session.context, FREERDP_CODEC_HEVC_I444_10BIT, FALSE));
+		test_close(&session);
+
+		UINT32 flags = 0;
+		const BOOL has = offered_flags(RDPGFX_CAPVERSION_FRDP_3, &flags);
+		(void)fprintf(stderr,
+		              "strict /gfx:HEVC:%s:10, 10-bit decoder %s: %s, FRDP_3 %s, flags 0x%08" PRIx32
+		              "\n",
+		              i444 ? "i444" : "i420", decodes ? "yes" : "no", opened ? "opened" : "refused",
+		              has ? "offered" : "not offered", flags);
+		if (!decodes)
+			continue;
+		TEST_CHECK(opened);
+		TEST_CHECK(has);
+		TEST_CHECK(caps_position(RDPGFX_CAPVERSION_FRDP_3) == 0);
+		TEST_CHECK(flags == RDPGFX_CAPS_FLAG_HEVC_10BIT);
+		UINT32 f = 0;
+		TEST_CHECK(offered_flags(i444 ? RDPGFX_CAPVERSION_115 : RDPGFX_CAPVERSION_112, &f));
+		TEST_CHECK((f & RDPGFX_CAPS_FLAG_HEVC_ENABLE) != 0);
+	}
+	testStrict = FALSE;
+	testHevc = FALSE;
+	testHevc444 = FALSE;
+	testHevcDepth = 0;
+	testChromaNamed = 0;
+	testCodecOrder = 0;
+	return TRUE;
+}
+
 /* HEVC:<chroma>:10 where this computer can't decode 10 bits: the channel refuses to start the
  * session (the strict error), rather than the command line asking while parsing; where it can,
  * the session opens with FRDP_3 offered */
@@ -1119,7 +1168,7 @@ int TestRdpgfxSurfaceCommands(int argc, char* argv[])
 		goto out;
 #if defined(WITH_GFX_AZURE)
 	if (!test_hevc_offer(s) || !test_hevc_10bit_offer(s) || !test_hevc_10bit_asked(s) ||
-	    !test_frdp3_confirm_refused(s))
+	    !test_hevc_10bit_strict(s) || !test_frdp3_confirm_refused(s))
 		goto out;
 #endif
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
