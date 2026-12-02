@@ -123,3 +123,12 @@ set(FUZZERS TestFuzzCodecs.c TestFuzzNSCodec.c TestFuzzClearCompress.c)
 
 include(AddFuzzerTest)
 add_fuzzer_test("${FUZZERS}" "freerdp winpr")
+
+# the JavaScript side of the WebCodecs H.264/HEVC decoder (h264_webcodecs.js), run in node
+find_program(NODE_EXECUTABLE node)
+if(NODE_EXECUTABLE)
+  add_test(NAME TestH264WebCodecsCopy
+           COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/TestH264WebCodecsCopy.mjs
+                   ${CMAKE_CURRENT_SOURCE_DIR}/../h264_webcodecs.js
+  )
+endif()
