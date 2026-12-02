@@ -49,6 +49,7 @@
 #include <freerdp/channels/rdp2tcp.h>
 #include <freerdp/channels/remdesk.h>
 #include <freerdp/channels/rdpsnd.h>
+#include <freerdp/channels/rdpecam.h>
 #if defined(WITH_GFX_AV1)
 #include <freerdp/codec/av1.h>
 #endif
@@ -778,6 +779,9 @@ BOOL freerdp_client_print_command_line_help_ex(int argc, char** argv,
 	printf("\n");
 #if defined(CHANNEL_RDPECAM_CLIENT)
 	printf("Camera Redirection: /dvc:rdpecam[,sys:<sys>]\n");
+	printf("Camera Redirection, only the cameras named (ids from /list:camera):\n");
+	printf("    /dvc:rdpecam,device:<id>[,device:<id>...]  (device:* every camera, "
+	       "device:-<id> all but that one)\n");
 	printf("Camera Redirection, playing a movie file as camera (requires FFmpeg):\n");
 	printf("    /dvc:rdpecam,sys:movie,file:<path>[,name:<camera name>]\n");
 	printf("Camera Redirection, GStreamer pipeline as camera (requires GStreamer):\n");
@@ -1128,6 +1132,40 @@ static int fail_at_(const COMMAND_LINE_ARGUMENT_A* arg, int rc, const char* file
 	return rc;
 }
 
+/** the arguments of /dvc:<name>,... the channel would refuse once connected, refused now: the
+ * camera channel's device: values (well formed, as rdpecam_device_arg_valid says) and its
+ * list argument, which only /list:camera gives */
+WINPR_ATTR_NODISCARD
+static BOOL dvc_args_valid(size_t count, const char* const* argv)
+{
+	if ((count == 0) || !argv || !argv[0] || !option_equals(argv[0], RDPECAM_CHANNEL_NAME))
+		return TRUE;
+
+	const size_t prefixLen = strlen(RDPECAM_DEVICE_ARG);
+	for (size_t x = 1; x < count; x++)
+	{
+		const char* arg = argv[x];
+		if (!arg)
+			continue;
+		if (option_equals(arg, RDPECAM_LIST_ARG))
+		{
+			WLog_ERR(TAG, "/dvc:" RDPECAM_CHANNEL_NAME ": use /list:camera to list the cameras");
+			return FALSE;
+		}
+		if ((strncmp(arg, RDPECAM_DEVICE_ARG, prefixLen) == 0) &&
+		    !rdpecam_device_arg_valid(&arg[prefixLen]))
+		{
+			WLog_ERR(TAG,
+			         "/dvc:" RDPECAM_CHANNEL_NAME ": \"%s\" is not valid: give " RDPECAM_DEVICE_ARG
+			         "<id> with an id from /list:camera, " RDPECAM_DEVICE_ARG
+			         "* or " RDPECAM_DEVICE_ARG "-<id>",
+			         arg);
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
 WINPR_ATTR_NODISCARD
 static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LINE_ARGUMENT_A* arg)
 {
@@ -1195,7 +1233,8 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 	{
 		size_t count = 0;
 		char** ptr = CommandLineParseCommaSeparatedValues(arg->Value, &count);
-		if (!freerdp_client_add_dynamic_channel(settings, count, (const char* const*)ptr))
+		if (!dvc_args_valid(count, (const char* const*)ptr) ||
+		    !freerdp_client_add_dynamic_channel(settings, count, (const char* const*)ptr))
 			status = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 		CommandLineParserFree(ptr);
 		if (status)
@@ -1928,6 +1967,89 @@ static void freerdp_client_print_tune_list(const rdpSettings* settings)
 	}
 }
 
+#if defined(CHANNEL_RDPECAM_CLIENT)
+typedef struct
+{
+	IDRDYNVC_ENTRY_POINTS iface;
+	const ADDIN_ARGV* args;
+} CameraListEntryPoints;
+
+static UINT camera_list_register_plugin(WINPR_ATTR_UNUSED IDRDYNVC_ENTRY_POINTS* pEntryPoints,
+                                        WINPR_ATTR_UNUSED const char* name,
+                                        WINPR_ATTR_UNUSED IWTSPlugin* pPlugin)
+{
+	return ERROR_INVALID_FUNCTION; /* listing registers no channel */
+}
+
+static IWTSPlugin* camera_list_get_plugin(WINPR_ATTR_UNUSED IDRDYNVC_ENTRY_POINTS* pEntryPoints,
+                                          WINPR_ATTR_UNUSED const char* name)
+{
+	return nullptr;
+}
+
+static const ADDIN_ARGV* camera_list_get_plugin_data(IDRDYNVC_ENTRY_POINTS* pEntryPoints)
+{
+	const CameraListEntryPoints* ep = (const CameraListEntryPoints*)pEntryPoints;
+	WINPR_ASSERT(ep);
+	return ep->args;
+}
+
+static rdpSettings*
+camera_list_get_rdp_settings(WINPR_ATTR_UNUSED IDRDYNVC_ENTRY_POINTS* pEntryPoints)
+{
+	return nullptr;
+}
+
+/* no context: the channel knows it runs for /list:camera, not on a connection */
+static rdpContext*
+camera_list_get_rdp_context(WINPR_ATTR_UNUSED IDRDYNVC_ENTRY_POINTS* pEntryPoints)
+{
+	return nullptr;
+}
+#endif
+
+/** /list:camera: the camera channel itself prints this computer's cameras with the ids its
+ * device:<id> argument takes, so that a list (a GUI's) and the channel always agree */
+WINPR_ATTR_NODISCARD
+static BOOL freerdp_client_print_camera_list(void)
+{
+#if defined(CHANNEL_RDPECAM_CLIENT)
+	PVIRTUALCHANNELENTRY pvce = freerdp_load_channel_addin_entry(
+	    RDPECAM_CHANNEL_NAME, nullptr, nullptr, FREERDP_ADDIN_CHANNEL_DYNAMIC);
+	PDVC_PLUGIN_ENTRY entry = WINPR_FUNC_PTR_CAST(pvce, PDVC_PLUGIN_ENTRY);
+	if (!entry)
+	{
+		WLog_ERR(TAG, "/list:camera: the camera channel could not be loaded");
+		return FALSE;
+	}
+
+	const char* argv[] = { RDPECAM_CHANNEL_NAME, RDPECAM_LIST_ARG };
+	ADDIN_ARGV* args = freerdp_addin_argv_new(ARRAYSIZE(argv), argv);
+	if (!args)
+		return FALSE;
+
+	CameraListEntryPoints ep = WINPR_C_ARRAY_INIT;
+	ep.iface.RegisterPlugin = camera_list_register_plugin;
+	ep.iface.GetPlugin = camera_list_get_plugin;
+	ep.iface.GetPluginData = camera_list_get_plugin_data;
+	ep.iface.GetRdpSettings = camera_list_get_rdp_settings;
+	ep.iface.GetRdpContext = camera_list_get_rdp_context;
+	ep.args = args;
+
+	const UINT rc = entry(&ep.iface);
+	freerdp_addin_argv_free(args);
+	if (rc != CHANNEL_RC_OK)
+	{
+		WLog_ERR(TAG, "/list:camera: listing the cameras failed with %" PRIu32, rc);
+		return FALSE;
+	}
+	return TRUE;
+#else
+	WLog_ERR(TAG, "/list:camera: this build has no camera channel (CHANNEL_RDPECAM_CLIENT)");
+	return FALSE;
+#endif
+}
+
 WINPR_ATTR_NODISCARD
 static int evaluate_result(int argc, char* argv[], int rc, rdpSettings* settings,
                            const COMMAND_LINE_ARGUMENT_A* largs)
@@ -1971,6 +2093,11 @@ static int evaluate_result(int argc, char* argv[], int rc, rdpSettings* settings
 		else if (option_equals("monitor", arg->Value))
 		{
 			if (!freerdp_settings_set_bool(settings, FreeRDP_ListMonitors, TRUE))
+				return COMMAND_LINE_ERROR;
+		}
+		else if (option_equals("camera", arg->Value))
+		{
+			if (!freerdp_client_print_camera_list())
 				return COMMAND_LINE_ERROR;
 		}
 		else if (option_starts_with("smartcard", arg->Value))

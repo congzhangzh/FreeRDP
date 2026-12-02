@@ -66,7 +66,7 @@ endif()
 
 set(${MODULE_PREFIX}_LIBS freerdp winpr)
 
-set(${MODULE_PREFIX}_SRCS camera_device_enum_main.c camera_device_main.c encoding.c)
+set(${MODULE_PREFIX}_SRCS camera_device_enum_main.c camera_device_filter.c camera_device_main.c encoding.c)
 
 # TRUE = build as static addin (linked into libfreerdp-client), not dynamic plugin (.so)
 add_channel_client_library(${MODULE_PREFIX} ${MODULE_NAME} ${CHANNEL_NAME} TRUE "DVCPluginEntry")

@@ -149,6 +149,14 @@ static UINT ecam_ihal_device_added_callback(CameraPlugin* ecam, GENERIC_CHANNEL_
 {
 	WLog_DBG(TAG, "deviceId=%s, deviceName=%s", deviceId, deviceName);
 
+	const char* reason = nullptr;
+	if (!ecam_device_filter_wants(ecam->filter, deviceId, &reason))
+	{
+		WLog_INFO(TAG, "camera %s \"%s\": not announced, %s", deviceId, deviceName, reason);
+		return CHANNEL_RC_OK;
+	}
+	WLog_INFO(TAG, "camera %s \"%s\": announced, %s", deviceId, deviceName, reason);
+
 	if (!HashTable_ContainsKey(ecam->devices, deviceId))
 	{
 		CameraDevice* dev = ecam_dev_create(ecam, deviceId, deviceName);
@@ -175,7 +183,11 @@ static UINT ecam_ihal_device_added_callback(CameraPlugin* ecam, GENERIC_CHANNEL_
  */
 static UINT ecam_enumerate_devices(CameraPlugin* ecam, GENERIC_CHANNEL_CALLBACK* hchannel)
 {
-	return ecam->ihal->Enumerate(ecam->ihal, ecam_ihal_device_added_callback, ecam, hchannel);
+	ecam_device_filter_begin(ecam->filter);
+	const UINT count =
+	    ecam->ihal->Enumerate(ecam->ihal, ecam_ihal_device_added_callback, ecam, hchannel);
+	(void)ecam_device_filter_end(ecam->filter);
+	return count;
 }
 
 /**
@@ -426,6 +438,7 @@ static UINT ecam_plugin_terminated(IWTSPlugin* pPlugin)
 	free(ecam->hlistener);
 
 	HashTable_Free(ecam->devices);
+	ecam_device_filter_free(ecam->filter);
 
 	UINT rc = CHANNEL_RC_OK;
 	if (ecam->ihal)
@@ -536,19 +549,32 @@ static UINT ecam_load_hal_plugin(CameraPlugin* ecam, const char* name, const ADD
 /**
  * Function description
  *
- * picks the subsystem given by sys:<name>, the other arguments are left to the subsystem
+ * picks the subsystem given by sys:<name> and the cameras given by device:<id> (malformed ones
+ * refuse the channel), sees whether /list:camera asked for the list; the other arguments are
+ * left to the subsystem
  *
  * @return TRUE on success
  */
 WINPR_ATTR_NODISCARD
-static BOOL ecam_process_addin_args(CameraPlugin* ecam, const ADDIN_ARGV* args)
+static BOOL ecam_process_addin_args(CameraPlugin* ecam, const ADDIN_ARGV* args, BOOL* list)
 {
 	WINPR_ASSERT(ecam);
+	WINPR_ASSERT(list);
 
-	COMMAND_LINE_ARGUMENT_A ecam_args[] = { { "sys", COMMAND_LINE_VALUE_REQUIRED, "<subsystem>",
-		                                      nullptr, nullptr, -1, nullptr, "subsystem" },
-		                                    { nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr,
-		                                      nullptr } };
+	COMMAND_LINE_ARGUMENT_A ecam_args[] = {
+		{ "sys", COMMAND_LINE_VALUE_REQUIRED, "<subsystem>", nullptr, nullptr, -1, nullptr,
+		  "subsystem" },
+		{ RDPECAM_LIST_ARG, COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, nullptr,
+		  "list the cameras (/list:camera)" },
+		{ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr }
+	};
+
+	*list = FALSE;
+
+	BOOL malformed = FALSE;
+	ecam->filter = ecam_device_filter_new(args, &malformed);
+	if (!ecam->filter)
+		return FALSE;
 
 	if (!args || (args->argc <= 1))
 		return TRUE;
@@ -566,7 +592,54 @@ static BOOL ecam_process_addin_args(CameraPlugin* ecam, const ADDIN_ARGV* args)
 		/* the value points into args, which outlive the plugin */
 		ecam->subsystem = arg->Value;
 	}
+
+	arg = CommandLineFindArgumentA(ecam_args, RDPECAM_LIST_ARG);
+	if (arg && (arg->Flags & COMMAND_LINE_ARGUMENT_PRESENT))
+		*list = TRUE;
 	return TRUE;
+}
+
+/** prints one camera of /list:camera: "  <id>\t<name>", a control character in the name
+ * (a tab, a line break) printed as a space so that each camera stays one line */
+static UINT ecam_list_device_callback(WINPR_ATTR_UNUSED CameraPlugin* ecam,
+                                      WINPR_ATTR_UNUSED GENERIC_CHANNEL_CALLBACK* hchannel,
+                                      const char* deviceId, const char* deviceName)
+{
+	if (!deviceId)
+		return CHANNEL_RC_OK;
+	printf("  %s\t", deviceId);
+	for (const char* cur = deviceName ? deviceName : ""; *cur; cur++)
+	{
+		const unsigned char c = (unsigned char)*cur;
+		(void)putchar(((c < 0x20) || (c == 0x7F)) ? ' ' : c);
+	}
+	printf("\n");
+	return CHANNEL_RC_OK;
+}
+
+/**
+ * Function description
+ *
+ * /list:camera: prints this computer's cameras, with the ids device:<id> takes, as the channel
+ * would announce them (a FreeRDP server's own camera left out)
+ *
+ * @return 0 on success, otherwise a Win32 error code
+ */
+static UINT ecam_list_devices(CameraPlugin* ecam)
+{
+	WINPR_ASSERT(ecam);
+
+	if (!ecam->ihal)
+	{
+		WLog_ERR(TAG, "camera: no camera subsystem in this build, no camera to list");
+		return ERROR_NOT_SUPPORTED;
+	}
+	printf("Cameras for /dvc:rdpecam," RDPECAM_DEVICE_ARG "<id> (subsystem %s):\n",
+	       ecam->subsystem);
+	const UINT count = ecam->ihal->Enumerate(ecam->ihal, ecam_list_device_callback, ecam, nullptr);
+	(void)fflush(stdout);
+	WLog_DBG(TAG, "camera: %" PRIu32 " listed", count);
+	return CHANNEL_RC_OK;
 }
 
 /**
@@ -617,10 +690,20 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE rdpecam_DVCPluginEntry(IDRDYNVC_ENTRY_POINTS*
 	ecam->subsystem = nullptr;
 #endif
 
+	BOOL list = FALSE;
 	const ADDIN_ARGV* args = pEntryPoints->GetPluginData(pEntryPoints);
-	if (!ecam_process_addin_args(ecam, args))
+	if (!ecam_process_addin_args(ecam, args, &list))
 	{
 		WLog_ERR(TAG, "Invalid rdpecam arguments");
+		error = ERROR_INVALID_PARAMETER;
+		goto out;
+	}
+
+	/* the list is for /list:camera, which runs without a connection: a connection given it
+	 * would silently share no camera */
+	if (list && pEntryPoints->GetRdpContext && pEntryPoints->GetRdpContext(pEntryPoints))
+	{
+		WLog_ERR(TAG, "camera: \"" RDPECAM_LIST_ARG "\" is for /list:camera, not for a connection");
 		error = ERROR_INVALID_PARAMETER;
 		goto out;
 	}
@@ -634,6 +717,12 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE rdpecam_DVCPluginEntry(IDRDYNVC_ENTRY_POINTS*
 			         ecam->subsystem, error);
 			goto out;
 		}
+	}
+
+	if (list)
+	{
+		error = ecam_list_devices(ecam);
+		goto out;
 	}
 
 	error = pEntryPoints->RegisterPlugin(pEntryPoints, RDPECAM_CHANNEL_NAME, &ecam->iface);

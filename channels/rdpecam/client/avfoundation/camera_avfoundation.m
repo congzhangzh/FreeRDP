@@ -417,6 +417,22 @@ static FreeRDPCameraAVFoundation *cam_avfoundation_context(ICamHal *hal)
 	return (FreeRDPCameraAVFoundation *)((CamAVFoundationHal *)hal)->context;
 }
 
+/** @return the channel id of a camera: "avf-" and the FNV-1a hash of its uniqueID (Apple's
+ *  id, the same across sessions and restarts), "-<n>" added for n > 0 */
+WINPR_ATTR_NODISCARD
+static NSString *cam_avfoundation_device_id(NSString *uniqueID, unsigned long n)
+{
+	UINT32 hash = 2166136261u;
+	for (const char *cur = uniqueID.UTF8String; cur && *cur; cur++)
+	{
+		hash ^= (UINT32)(unsigned char)*cur;
+		hash *= 16777619u;
+	}
+	if (n == 0)
+		return [NSString stringWithFormat:@"avf-%08X", (unsigned)hash];
+	return [NSString stringWithFormat:@"avf-%08X-%lu", (unsigned)hash, n];
+}
+
 WINPR_ATTR_NODISCARD
 static UINT cam_avfoundation_enumerate(ICamHal *hal, ICamHalEnumCallback callback,
                                        CameraPlugin *ecam, GENERIC_CHANNEL_CALLBACK *channel)
@@ -424,11 +440,12 @@ static UINT cam_avfoundation_enumerate(ICamHal *hal, ICamHalEnumCallback callbac
 	WINPR_ASSERT(hal);
 	WINPR_ASSERT(callback);
 	WINPR_ASSERT(ecam);
-	WINPR_ASSERT(channel);
+	/* channel is nullptr for /list:camera, which only names the cameras: listing them needs
+	 * no camera access, so it asks for none (nothing captures) */
 	@autoreleasepool
 	{
 		/* Request permission when the server first enumerates cameras. */
-		if (!cam_avfoundation_request_access())
+		if (channel && !cam_avfoundation_request_access())
 			return 0;
 		NSMutableArray<AVCaptureDeviceType> *types =
 		    [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
@@ -474,10 +491,16 @@ static UINT cam_avfoundation_enumerate(ICamHal *hal, ICamHalEnumCallback callbac
 						break;
 					}
 				}
-				/* Apple's uniqueID can exceed the channel's 32-byte device ID buffer. */
+				/* Apple's uniqueID can exceed the channel's 32-byte device ID buffer: the id
+				 * is a hash of it, the same for this camera in every session (device:<id>,
+				 * /list:camera), where the order of discovery is not */
 				if (!deviceId)
-					deviceId = [NSString
-					    stringWithFormat:@"avfoundation-%lu", (unsigned long)context.cameras.count];
+				{
+					deviceId = cam_avfoundation_device_id(camera.uniqueID, 0);
+					/* two uniqueIDs with one hash: the later one gets a suffix */
+					for (unsigned long n = 1; context.cameras[deviceId] != nil; n++)
+						deviceId = cam_avfoundation_device_id(camera.uniqueID, n);
+				}
 				context.cameras[deviceId] = camera;
 				/* A new device enumeration refreshes the native mode snapshot. */
 				[context.modes removeObjectForKey:deviceId];

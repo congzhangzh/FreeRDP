@@ -41,6 +41,19 @@
  *  @since version 3.34.0 */
 #define RDPECAM_FREERDP_CAMERA_NAME "FreeRDP Camera"
 
+/** @brief the channel argument that picks the cameras a client announces, as
+ *  /dvc:rdpecam,device:<id>[,device:<id>...]: only the cameras listed; device:* every camera
+ *  (as without any device: argument); device:-<id> every camera but that one. The ids are the
+ *  ones /list:camera prints. A value may hold several ids separated by ';', as the .rdp key
+ *  camerastoredirect does (which FreeRDP turns into device: arguments).
+ *  @since version 3.34.0 */
+#define RDPECAM_DEVICE_ARG "device:"
+
+/** @brief the channel argument /list:camera gives the channel: list this computer's cameras
+ *  and stop. Refused on a connection.
+ *  @since version 3.34.0 */
+#define RDPECAM_LIST_ARG "list"
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -59,6 +72,46 @@ extern "C"
 		if (strncmp(name, RDPECAM_FREERDP_CAMERA_NAME, len) != 0)
 			return FALSE;
 		return (name[len] == '\0') || (strncmp(&name[len], " (", 2) == 0);
+	}
+
+	/** @brief TRUE when the value of a device: argument (RDPECAM_DEVICE_ARG, the text after
+	 *  "device:") is well formed: one or more ids separated by ';', each "*", "<id>" or
+	 *  "-<id>", with no space or control character; empty pieces (a trailing ';') are allowed
+	 *  as long as one id is there. The command line and the channel both refuse anything else,
+	 *  rather than announcing cameras the user did not mean to share.
+	 *  @since version 3.34.0 */
+	static inline BOOL rdpecam_device_arg_valid(const char* value)
+	{
+		if (!value)
+			return FALSE;
+		size_t ids = 0;
+		const char* cur = value;
+		while (*cur)
+		{
+			const char* end = strchr(cur, ';');
+			const size_t len = end ? (size_t)(end - cur) : strlen(cur);
+			if (len > 0)
+			{
+				const BOOL excluded = (cur[0] == '-');
+				const char* id = excluded ? &cur[1] : cur;
+				const size_t idLen = excluded ? len - 1 : len;
+				if (idLen == 0)
+					return FALSE; /* a bare "-" */
+				if (excluded && (idLen == 1) && (id[0] == '*'))
+					return FALSE; /* "-*" excludes every camera: leave the channel out instead */
+				for (size_t x = 0; x < idLen; x++)
+				{
+					const unsigned char c = (unsigned char)id[x];
+					if ((c <= 0x20) || (c == 0x7F))
+						return FALSE;
+				}
+				ids++;
+			}
+			if (!end)
+				break;
+			cur = end + 1;
+		}
+		return ids > 0;
 	}
 
 	typedef enum

@@ -349,7 +349,11 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "[kbd|kbd-scancode|kbd-lang[:<value>]|clouds|smartcard[:[pkinit-anchors:<path>][,pkcs11-"
 	  "module:<"
 	  "name>]]|"
-	  "monitor|tune|timezones]",
+	  "monitor|tune|timezones"
+#if defined(CHANNEL_RDPECAM_CLIENT)
+	  "|camera"
+#endif
+	  "]",
 	  "List available options for subcommand", nullptr, -1, nullptr,
 	  "List available options for subcommand" },
 	{ "log-filters", COMMAND_LINE_VALUE_REQUIRED, "<tag>:<level>[,<tag>:<level>[,...]]", nullptr,

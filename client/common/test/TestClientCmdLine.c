@@ -924,6 +924,18 @@ static BOOL check_settings_no_codec_order(rdpSettings* settings)
 	return TRUE;
 }
 
+#if defined(CHANNEL_RDPECAM_CLIENT)
+/* /dvc:rdpecam,device:<id>,device:<id>: the channel gets both ids, as given */
+static BOOL check_settings_rdpecam_devices(rdpSettings* settings)
+{
+	const ADDIN_ARGV* args = freerdp_dynamic_channel_collection_find(settings, "rdpecam");
+	if (!args || (args->argc != 3))
+		return FALSE;
+	return (strcmp(args->argv[1], "device:usb-0000:00:14.0-1") == 0) &&
+	       (strcmp(args->argv[2], "device:avf-1A2B3C4D") == 0);
+}
+#endif
+
 static const test tests[] = {
 	{ COMMAND_LINE_STATUS_PRINT_HELP,
 	  check_settings_smartcard_no_redirection,
@@ -1188,6 +1200,31 @@ static const test tests[] = {
 	{ COMMAND_LINE_STATUS_PRINT,
 	  check_settings_codec_first_hardware,
 	  { "testfreerdp", "/codec-list", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
+#if defined(CHANNEL_RDPECAM_CLIENT)
+	{ 0,
+	  check_settings_rdpecam_devices,
+	  { "testfreerdp", "/dvc:rdpecam,device:usb-0000:00:14.0-1,device:avf-1A2B3C4D",
+	    "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	/* a malformed device: or the list argument: refused here (the /dvc post filter), not
+	 * once connected */
+	{ COMMAND_LINE_ERROR,
+	  nullptr,
+	  { "testfreerdp", "/dvc:rdpecam,device:", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR,
+	  nullptr,
+	  { "testfreerdp", "/dvc:rdpecam,device:-", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR,
+	  nullptr,
+	  { "testfreerdp", "/dvc:rdpecam,device:-*", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR,
+	  nullptr,
+	  { "testfreerdp", "/dvc:rdpecam,list", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #endif
 #if defined(WITH_GFX_AV1) && defined(WITH_GFX_AV2)

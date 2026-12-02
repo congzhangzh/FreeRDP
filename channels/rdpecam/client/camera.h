@@ -38,6 +38,8 @@
 #include <freerdp/codec/video.h>
 #include <freerdp/primitives.h>
 
+#include "camera_device_filter.h"
+
 #define ECAM_PROTO_VERSION 0x02
 /* currently supporting 1 stream per device */
 #define ECAM_DEVICE_MAX_STREAMS 1
@@ -72,6 +74,7 @@ typedef struct
 
 	UINT32 version;
 	wHashTable* devices;
+	ECAM_DEVICE_FILTER* filter; /* the device: arguments: which cameras are announced */
 
 	BOOL connected;
 } CameraPlugin;
