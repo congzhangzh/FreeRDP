@@ -910,9 +910,20 @@ static void rdpgfx_strict_capsets(const rdpSettings* settings, RDPGFX_CAPS_ADVER
 
 	RDPGFX_CAPSET kept[RDPGFX_NUMBER_CAPSETS] = WINPR_C_ARRAY_INIT;
 	UINT16 count = 0;
+	UINT16 confirmable = 0;
 	for (size_t x = 0; (x < pdu->capsSetCount) && (count < ARRAYSIZE(kept)); x++)
 	{
 		RDPGFX_CAPSET set = pdu->capsSets[x];
+#if defined(WITH_GFX_AZURE)
+		/* information only, never confirmed: HEVC 10-bit for the HEVC sets that are kept (the
+		 * kit's .6 round: dropped, a server sent 8-bit HEVC to /gfx:HEVC:i444:10 and the
+		 * strict check ended the session) */
+		if (set.version == RDPGFX_CAPVERSION_FRDP_3)
+		{
+			kept[count++] = set;
+			continue;
+		}
+#endif
 		if ((set.version == RDPGFX_CAPVERSION_81) && !avc420)
 			set.flags &= ~RDPGFX_CAPS_FLAG_AVC420_ENABLED;
 		if (rdpgfx_classic_version(set.version) && (set.version >= RDPGFX_CAPVERSION_10) && !avc444)
@@ -928,8 +939,9 @@ static void rdpgfx_strict_capsets(const rdpSettings* settings, RDPGFX_CAPS_ADVER
 		if (!rdpgfx_capset_carries_named(settings, &set, named))
 			continue;
 		kept[count++] = set;
+		confirmable++;
 	}
-	if (count == 0)
+	if (confirmable == 0)
 		return;
 	for (size_t x = 0; x < count; x++)
 		pdu->capsSets[x] = kept[x];
