@@ -1649,8 +1649,14 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 	{
 		BOOL hevc = freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I420, TRUE) &&
 		            freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC);
-		BOOL hevc444 = freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I444, TRUE) &&
-		               freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC444);
+		const BOOL wanted444 = freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC444);
+		BOOL hevc444 =
+		    freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I444, TRUE) && wanted444;
+		/* /gfx-hevc (on): 4:4:4 where the server can, the server's choice; say when it can't (a
+		 * client that named 4:4:4 then ends its session with the reason, as it must) */
+		if (hevc && wanted444 && !hevc444)
+			WLog_INFO(TAG, "HEVC: no 4:4:4 encoder here (Kvazaar and x265 are not built in), "
+			               "offering HEVC 4:2:0 only");
 		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC, hevc))
 			return ERROR_INTERNAL_ERROR;
 		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC444, hevc444))

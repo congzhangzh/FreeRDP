@@ -432,6 +432,19 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 
 	if (!ok)
 		return FALSE;
+#if defined(WITH_GFX_AZURE)
+	/* a bit depth named is kept or the server does not start (the owner, 2026-12-02: "once
+	 * specified, no fallback"); left out, 10-bit is a ceiling and an 8-bit encoder sends 8-bit */
+	if (hevcDepthGiven && (hevcBitDepth == 10) &&
+	    !freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I420_10BIT, TRUE))
+	{
+		WLog_ERR(TAG, "hevc:bit-depth:10: this server has no 10-bit HEVC encoder (VideoToolbox and "
+		              "Media Foundation are 8-bit here; Kvazaar and x265 are not built in), so it "
+		              "does not start: a bit depth you name is never swapped for another. Use "
+		              "hevc:bit-depth:8, or leave the bit depth out to let the server choose.");
+		return FALSE;
+	}
+#endif
 	server->h264RateControlMode = h264Mode;
 	server->h264BitRate = h264BitRate;
 	server->h264QP = h264QP;
@@ -1132,6 +1145,7 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 			BOOL parseFailed = FALSE;
 			BOOL enabled = TRUE;
 			BOOL enabled444 = TRUE;
+			BOOL named444 = FALSE;
 
 			if (arg->Value)
 			{
@@ -1150,6 +1164,7 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 					{
 						enabled = TRUE;
 						enabled444 = TRUE;
+						named444 = TRUE;
 					}
 					else if (_stricmp("i420", cur) == 0)
 					{
@@ -1171,6 +1186,17 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 			}
 			if (parseFailed)
 				return fail_at(arg, COMMAND_LINE_ERROR);
+			/* 4:4:4 named is kept or the server does not start; /gfx-hevc (on) sends 4:4:4
+			 * where it can, the server's choice */
+			if (named444 && enabled444 &&
+			    !freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I444, TRUE))
+			{
+				WLog_ERR(TAG, "/gfx-hevc:i444: this server has no HEVC 4:4:4 encoder (Kvazaar and "
+				              "x265 are not built in), so it does not start: a chroma you name is "
+				              "never swapped for another. Use /gfx-hevc:i420, or /gfx-hevc to let "
+				              "the server choose.");
+				return fail_at(arg, COMMAND_LINE_ERROR);
+			}
 			if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, enabled))
 				return fail_at(arg, COMMAND_LINE_ERROR);
 			if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444, enabled444))
