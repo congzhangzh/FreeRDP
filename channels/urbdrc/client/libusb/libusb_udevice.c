@@ -661,8 +661,15 @@ static int libusb_udev_select_interface(IUDEVICE* idev, BYTE InterfaceNumber, BY
 
 	URBDRC_PLUGIN* urbdrc = pdev->urbdrc;
 
+	/* PROBE ONLY: timed, as the select configuration steps below (STALL_STEP) */
+	const UINT64 stall_t0 = GetTickCount64();
+	WLog_Print(urbdrc->log, WLOG_INFO, "select_configuration step set_interface_alt_setting(%u,%u): begin",
+	           InterfaceNumber, AlternateSetting);
 	const int error =
 	    libusb_set_interface_alt_setting(pdev->libusb_handle, InterfaceNumber, AlternateSetting);
+	WLog_Print(urbdrc->log, WLOG_INFO,
+	           "select_configuration step set_interface_alt_setting: end, %" PRIu64 " ms",
+	           GetTickCount64() - stall_t0);
 
 	log_libusb_result(urbdrc->log, WLOG_ERROR, "libusb_set_interface_alt_setting", error);
 
@@ -842,6 +849,20 @@ libusb_udev_complete_msconfig_setup(IUDEVICE* idev, MSUSB_CONFIG_DESCRIPTOR* MsC
 WINPR_ATTR_NODISCARD
 static BOOL libusb_udev_detach_kernel_driver(IUDEVICE* idev);
 
+/* PROBE ONLY (kit probe-web-usb-stall, never a release): each step of a select configuration or
+ * interface, timed. In the browser every libusb call is proxied to the main thread and waits for
+ * its event loop; run 46350940352 answered SELECT_CONFIGURATION after 5.35 s. Begin and end lines,
+ * so WLog's own time stamps show which call waited and from when. */
+#define STALL_STEP(urbdrc, what, call)                                                       \
+	do                                                                                       \
+	{                                                                                        \
+		const UINT64 stall_t0 = GetTickCount64();                                            \
+		WLog_Print((urbdrc)->log, WLOG_INFO, "select_configuration step %s: begin", (what)); \
+		call;                                                                                \
+		WLog_Print((urbdrc)->log, WLOG_INFO, "select_configuration step %s: end, %" PRIu64 " ms", \
+		           (what), GetTickCount64() - stall_t0);                                     \
+	} while (0)
+
 WINPR_ATTR_NODISCARD
 static int libusb_udev_select_configuration(IUDEVICE* idev, UINT32 bConfigurationValue)
 {
@@ -864,7 +885,8 @@ static int libusb_udev_select_configuration(IUDEVICE* idev, UINT32 bConfiguratio
 
 	if (MsConfig->InitCompleted)
 	{
-		func_config_release_all_interface(pdev->urbdrc, libusb_handle, *LibusbConfig);
+		STALL_STEP(urbdrc, "release_all_interface",
+		           func_config_release_all_interface(pdev->urbdrc, libusb_handle, *LibusbConfig));
 	}
 
 	/* A kernel driver may have bound after the one-time detach done when the device was
@@ -873,15 +895,18 @@ static int libusb_udev_select_configuration(IUDEVICE* idev, UINT32 bConfiguratio
 	 * with EBUSY ("interface claimed by usb-storage while 'xfreerdp3' sets config") and the
 	 * device stays with the local driver. Detach again before changing the configuration. */
 	pdev->status &= (UINT16)~URBDRC_DEVICE_DETACH_KERNEL;
-	if (!libusb_udev_detach_kernel_driver(idev))
+	BOOL detached = FALSE;
+	STALL_STEP(urbdrc, "detach_kernel_driver", detached = libusb_udev_detach_kernel_driver(idev));
+	if (!detached)
 		WLog_Print(urbdrc->log, WLOG_WARN, "libusb_udev_detach_kernel_driver failed, ignoring");
 
 	/* The configuration value -1 is mean to put the device in unconfigured state. */
 	if (bConfigurationValue == 0)
-		ret = libusb_set_configuration(libusb_handle, -1);
+		STALL_STEP(urbdrc, "set_configuration(-1)", ret = libusb_set_configuration(libusb_handle, -1));
 	else
-		ret = libusb_set_configuration(libusb_handle,
-		                               WINPR_ASSERTING_INT_CAST(int, bConfigurationValue));
+		STALL_STEP(urbdrc, "set_configuration",
+		           ret = libusb_set_configuration(
+		               libusb_handle, WINPR_ASSERTING_INT_CAST(int, bConfigurationValue)));
 
 	if (log_libusb_result(urbdrc->log, WLOG_ERROR, "libusb_set_configuration", ret))
 	{
@@ -890,7 +915,8 @@ static int libusb_udev_select_configuration(IUDEVICE* idev, UINT32 bConfiguratio
 	}
 	else
 	{
-		ret = libusb_get_active_config_descriptor(libusb_dev, LibusbConfig);
+		STALL_STEP(urbdrc, "get_active_config_descriptor",
+		           ret = libusb_get_active_config_descriptor(libusb_dev, LibusbConfig));
 
 		if (log_libusb_result(urbdrc->log, WLOG_ERROR, "libusb_set_configuration", ret))
 		{
@@ -899,7 +925,9 @@ static int libusb_udev_select_configuration(IUDEVICE* idev, UINT32 bConfiguratio
 		}
 	}
 
-	return func_claim_all_interface(urbdrc, libusb_handle, *LibusbConfig);
+	STALL_STEP(urbdrc, "claim_all_interface",
+	           ret = func_claim_all_interface(urbdrc, libusb_handle, *LibusbConfig));
+	return ret;
 }
 
 WINPR_ATTR_NODISCARD
