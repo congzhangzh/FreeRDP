@@ -323,6 +323,14 @@ bool SdlWindow::resizeToScale()
 {
 	if (!_window || _initialW <= 0 || _initialH <= 0)
 		return false;
+	/* In a browser the page sizes the canvas (CSS) and SDL's window is what it gives. The page
+	 * connects with /size in device pixels, and SDL there has content scale 1 with
+	 * devicePixelRatio as the density, which isHighDPIWindowsMode() takes for a Mac: the size
+	 * was kept "in points", SDL_SetWindowSize(/size) made the canvas's backing store /size times
+	 * devicePixelRatio (5444x3156 for a canvas of 1361x789 CSS pixels at 2), and each layout
+	 * asked for twice the canvas, at the connect and on each pixel size change. */
+	if constexpr (sdl::hidpi::inBrowser)
+		return true;
 	if ((SDL_GetWindowFlags(_window) & SDL_WINDOW_FULLSCREEN) != 0)
 		return true;
 
