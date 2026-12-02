@@ -127,6 +127,24 @@ namespace sdl::hidpi
 		int32_t offsetY = 0;
 	};
 
+	/** Where the whole session goes in a window that shows it scaled (/smart-sizing, or a
+	 * session that keeps its size in a window of another size): the scale per axis, and the
+	 * session's top left corner in window pixels. */
+	struct Fit
+	{
+		float scaleX = 1.0f;
+		float scaleY = 1.0f;
+		float offsetX = 0.0f;
+		float offsetY = 0.0f;
+	};
+
+	/** @return the session fitted to the window. keepAspect: one scale, the smaller of the two,
+	 * the session centred on whole pixels with bars beside it, nothing cut; else stretched to
+	 * the window. The browser keeps the aspect: there the page gives the canvas its shape, not
+	 * the user, and a desktop drawn stretched to it was distorted. Sizes of 0 or less: 1:1. */
+	[[nodiscard]] Fit fit(int32_t sessionWidth, int32_t sessionHeight, int32_t windowWidth,
+	                      int32_t windowHeight, bool keepAspect);
+
 	/** @return the window pixel of a session pixel */
 	[[nodiscard]] std::pair<float, float> toWindow(float x, float y, const Mapping& m);
 

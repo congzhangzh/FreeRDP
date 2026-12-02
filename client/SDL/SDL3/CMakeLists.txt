@@ -221,6 +221,12 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   add_test(NAME TestSDLDisplayOffsets COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLDisplayOffsets)
   set_property(TARGET TestSDLDisplayOffsets PROPERTY FOLDER "FreeRDP/Client/Test")
 
+  add_executable(TestSDLLocalFit test/TestSDLLocalFit.cpp sdl_hidpi.cpp)
+  target_link_libraries(TestSDLLocalFit PRIVATE freerdp SDL3::Headers)
+  set_target_properties(TestSDLLocalFit PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLLocalFit COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLLocalFit)
+  set_property(TARGET TestSDLLocalFit PROPERTY FOLDER "FreeRDP/Client/Test")
+
   add_executable(TestSDLMonitorRefresh test/TestSDLMonitorRefresh.cpp sdl_hidpi.cpp)
   target_link_libraries(TestSDLMonitorRefresh PRIVATE freerdp SDL3::Headers)
   set_target_properties(TestSDLMonitorRefresh PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")

@@ -166,6 +166,31 @@ namespace sdl::hidpi
 		return 100;
 	}
 
+	Fit fit(int32_t sessionWidth, int32_t sessionHeight, int32_t windowWidth, int32_t windowHeight,
+	        bool keepAspect)
+	{
+		Fit f;
+		if ((sessionWidth <= 0) || (sessionHeight <= 0) || (windowWidth <= 0) ||
+		    (windowHeight <= 0))
+			return f;
+		f.scaleX = static_cast<float>(windowWidth) / static_cast<float>(sessionWidth);
+		f.scaleY = static_cast<float>(windowHeight) / static_cast<float>(sessionHeight);
+		if (!keepAspect)
+			return f;
+		const float s = std::min(f.scaleX, f.scaleY);
+		f.scaleX = s;
+		f.scaleY = s;
+		/* in whole pixels, no larger than the window: the float product of the axis that fills
+		 * can pass it by a hair (1472 x 1552/1472 = 1552.0001), which floored to -1 cut a row */
+		const auto w = std::min(
+		    windowWidth, static_cast<int32_t>(std::lround(static_cast<float>(sessionWidth) * s)));
+		const auto h = std::min(
+		    windowHeight, static_cast<int32_t>(std::lround(static_cast<float>(sessionHeight) * s)));
+		f.offsetX = static_cast<float>((windowWidth - w) / 2);
+		f.offsetY = static_cast<float>((windowHeight - h) / 2);
+		return f;
+	}
+
 	std::pair<float, float> toWindow(float x, float y, const Mapping& m)
 	{
 		return { (x + static_cast<float>(m.offsetX)) * m.scaleX,

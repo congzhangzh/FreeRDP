@@ -262,9 +262,10 @@ class SdlContext
 	[[nodiscard]] bool eventToPixelCoordinates(SDL_WindowID id, SDL_Event& ev);
 
 	[[nodiscard]] SDL_FPoint applyLocalScaling(const SDL_FPoint& val) const;
-	void removeLocalScaling(float& x, float& y) const;
+	/** @a delta: a motion (xrel, dx), scaled only; else a place, the session's offset too */
+	void removeLocalScaling(float& x, float& y, bool delta = false) const;
 	/** window pixels of an event to session pixels: local scale or /sdl-hidpi:scale:N */
-	void removeScaling(SDL_WindowID id, float& x, float& y) const;
+	void removeScaling(SDL_WindowID id, float& x, float& y, bool delta = false) const;
 
 	[[nodiscard]] bool handleEvent(const SDL_WindowEvent& ev);
 	[[nodiscard]] bool handleEvent(const SDL_DisplayEvent& ev);
@@ -349,6 +350,7 @@ class SdlContext
 
 	SDLSurfacePtr _primary;
 	SDL_FPoint _localScale{ 1.0f, 1.0f };
+	SDL_FPoint _localOffset{ 0.0f, 0.0f }; /* the session's top left in the window, local scale */
 
 	sdlDispContext _disp;
 	sdlInput _input;
