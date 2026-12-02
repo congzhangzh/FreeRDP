@@ -225,12 +225,17 @@ static int round_trip(UINT32 profile)
 		goto fail;
 	}
 #if defined(__APPLE__) && defined(WITH_APPLE_VIDEOTOOLBOX)
-	/* the Mac encodes HEVC 4:2:0 and 4:4:4 8-bit in hardware (VideoToolbox), software encoders
-	 * only for what it can't */
-	if ((strcmp(info.backend, "VideoToolbox") != 0) ||
-	    (info.hardware != FREERDP_DECODE_HARDWARE_YES))
+	/* the Mac encodes HEVC 4:2:0 8-bit in hardware (VideoToolbox); 4:4:4 8-bit in hardware where
+	 * VideoToolbox's probe frame proves it, else Kvazaar in software (a Mac, or a virtual one,
+	 * whose VideoToolbox makes no 4:4:4). Any other backend is wrong. */
+	const BOOL vt = (strcmp(info.backend, "VideoToolbox") == 0) &&
+	                (info.hardware == FREERDP_DECODE_HARDWARE_YES);
+	const BOOL kvazaar =
+	    (strcmp(info.backend, "Kvazaar") == 0) && (info.hardware == FREERDP_DECODE_HARDWARE_NO);
+	if (!vt && (!profile || !kvazaar))
 	{
-		(void)fprintf(stderr, "HEVC %s: WRONG, want VideoToolbox in hardware\n", name);
+		(void)fprintf(stderr, "HEVC %s: WRONG, want VideoToolbox in hardware%s\n", name,
+		              profile ? " or Kvazaar in software" : "");
 		goto fail;
 	}
 #endif
