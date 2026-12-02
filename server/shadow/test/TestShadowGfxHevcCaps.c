@@ -122,19 +122,21 @@ static int test_chroma(void)
 	return rc;
 }
 
-/* a client names 4:4:4 when it offers HEVC only in 11.5 sets with 4:4:4: the offers of a FreeRDP
- * client, open (it offers every set) and strict /gfx:HEVC:i444 (rdpgfx_strict_capsets) */
+/* Whether a client named HEVC 4:4:4: with FRDP_3 its RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED says it,
+ * without FRDP_3 (a third-party client) it is inferred from the offer's shape. Every shape with
+ * FRDP_3 absent, present without the flag and present with it. */
+#define NAMED RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED
 static int test_client_named(void)
 {
-	const RDPGFX_CAPSET open[] = { { RDPGFX_CAPVERSION_FRDP_3, 4, 0 },
-		                           { RDPGFX_CAPVERSION_8, 4, 0 },
+	/* the HEVC sets of an open FreeRDP offer, a strict /gfx:HEVC:i444 and :i420 offer, and one
+	 * without HEVC */
+	const RDPGFX_CAPSET open[] = { { RDPGFX_CAPVERSION_8, 4, 0 },
 		                           { RDPGFX_CAPVERSION_81, 4, RDPGFX_CAPS_FLAG_AVC420_ENABLED },
 		                           { RDPGFX_CAPVERSION_107, 4, 0 },
 		                           { RDPGFX_CAPVERSION_112, 4, HEVC },
 		                           { RDPGFX_CAPVERSION_113, 4, HEVC },
 		                           { RDPGFX_CAPVERSION_115, 4, HEVC | I444 } };
-	const RDPGFX_CAPSET strict444[] = { { RDPGFX_CAPVERSION_FRDP_3, 4, 0 },
-		                                { RDPGFX_CAPVERSION_115, 4, AVC_OFF | HEVC | I444 } };
+	const RDPGFX_CAPSET strict444[] = { { RDPGFX_CAPVERSION_115, 4, AVC_OFF | HEVC | I444 } };
 	const RDPGFX_CAPSET strict420[] = { { RDPGFX_CAPVERSION_112, 4, AVC_OFF | HEVC },
 		                                { RDPGFX_CAPVERSION_115, 4, AVC_OFF | HEVC } };
 	const RDPGFX_CAPSET noHevc[] = { { RDPGFX_CAPVERSION_81, 4, RDPGFX_CAPS_FLAG_AVC420_ENABLED },
@@ -144,26 +146,55 @@ static int test_client_named(void)
 		const char* what;
 		const RDPGFX_CAPSET* sets;
 		size_t count;
-		BOOL named;
-	} cases[] = {
-		{ "open FreeRDP offer", open, ARRAYSIZE(open), FALSE },
-		{ "/gfx:HEVC:i444 strict offer", strict444, ARRAYSIZE(strict444), TRUE },
-		{ "/gfx:HEVC:i420 strict offer", strict420, ARRAYSIZE(strict420), FALSE },
-		{ "no HEVC offered", noHevc, ARRAYSIZE(noHevc), FALSE },
-		{ "no sets", nullptr, 0, FALSE },
+		BOOL inferred; /* no FRDP_3: the shape */
+		BOOL withFlag; /* FRDP_3 with CHROMA_NAMED: an 11.5 4:4:4 set offered */
+	} shapes[] = {
+		{ "open offer", open, ARRAYSIZE(open), FALSE, TRUE },
+		{ "only 11.5 with 4:4:4", strict444, ARRAYSIZE(strict444), TRUE, TRUE },
+		{ "only 4:2:0 sets", strict420, ARRAYSIZE(strict420), FALSE, FALSE },
+		{ "no HEVC", noHevc, ARRAYSIZE(noHevc), FALSE, FALSE },
+		{ "no sets", nullptr, 0, FALSE, FALSE },
 	};
-	int rc = 0;
-	for (size_t x = 0; x < ARRAYSIZE(cases); x++)
+	/* FRDP_3 absent, without the flag (10-bit only, an open client), with it (and 10-bit) */
+	const struct
 	{
-		const BOOL named = shadow_gfx_hevc_client_named_444(cases[x].sets, cases[x].count);
-		const BOOL ok = (named == cases[x].named);
-		(void)fprintf(stderr, "%s: client named 4:4:4, %s: %s\n", ok ? "ok" : "WRONG",
-		              cases[x].what, named ? "yes" : "no");
-		if (!ok)
-			rc = -1;
+		const char* what;
+		BOOL present;
+		UINT32 flags;
+	} frdp3[] = { { "no FRDP_3", FALSE, 0 },
+		          { "FRDP_3 10-bit, chroma open", TRUE, RDPGFX_CAPS_FLAG_HEVC_10BIT },
+		          { "FRDP_3 depth named, chroma open", TRUE, RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED },
+		          { "FRDP_3 chroma named", TRUE, NAMED },
+		          { "FRDP_3 chroma + depth named, 10-bit", TRUE,
+		            NAMED | RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED | RDPGFX_CAPS_FLAG_HEVC_10BIT } };
+	int rc = 0;
+	for (size_t x = 0; x < ARRAYSIZE(shapes); x++)
+	{
+		for (size_t f = 0; f < ARRAYSIZE(frdp3); f++)
+		{
+			RDPGFX_CAPSET sets[8] = WINPR_C_ARRAY_INIT;
+			size_t count = 0;
+			if (frdp3[f].present) /* first, as a FreeRDP client sends it */
+				sets[count++] = (RDPGFX_CAPSET){ RDPGFX_CAPVERSION_FRDP_3, 4, frdp3[f].flags };
+			for (size_t y = 0; y < shapes[x].count; y++)
+				sets[count++] = shapes[x].sets[y];
+
+			BOOL fromFrdp3 = !frdp3[f].present;
+			const BOOL named = shadow_gfx_hevc_client_named_444(sets, count, &fromFrdp3);
+			BOOL want = shapes[x].inferred;
+			if (frdp3[f].present)
+				want = ((frdp3[f].flags & NAMED) != 0) && shapes[x].withFlag;
+			const BOOL ok = (named == want) && (fromFrdp3 == frdp3[f].present);
+			(void)fprintf(stderr, "%s: client named 4:4:4, %s, %s: %s (%s)\n", ok ? "ok" : "WRONG",
+			              shapes[x].what, frdp3[f].what, named ? "yes" : "no",
+			              fromFrdp3 ? "FRDP_3" : "inferred");
+			if (!ok)
+				rc = -1;
+		}
 	}
 	return rc;
 }
+#undef NAMED
 
 int TestShadowGfxHevcCaps(int argc, char* argv[])
 {

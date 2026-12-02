@@ -182,7 +182,18 @@ typedef enum WINPR_C23_ENUM_TYPE(uint32_t)
 	 * The client decodes 10-bit HEVC in every HEVC form it offers: Main 10, and RExt 4:4:4 10
 	 * when it offers HEVC 4:4:4. Without it a server sends 8-bit HEVC.
 	 * @since version 3.35.0 */
-	RDPGFX_CAPS_FLAG_HEVC_10BIT = 0x40000000U
+	RDPGFX_CAPS_FLAG_HEVC_10BIT = 0x40000000U,
+	/* Custom extension: only valid in RDPGFX_CAPVERSION_FRDP_3 (info only, never confirmed).
+	 * The client named the HEVC chroma (/gfx:HEVC:i444 or :i420): 4:4:4 when it offers
+	 * RDPGFX_CAPS_FLAG_HEVC_I444, 4:2:0 when not, and it ends the session on the other one.
+	 * Without it the chroma is the server's choice among the forms offered.
+	 * @since version 3.35.0 */
+	RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED = 0x08000000U,
+	/* Custom extension: only valid in RDPGFX_CAPVERSION_FRDP_3 (info only, never confirmed).
+	 * The client named the HEVC bit depth (/gfx:HEVC:<chroma>:10 or :8): 10 with
+	 * RDPGFX_CAPS_FLAG_HEVC_10BIT, 8 without, and it ends the session on the other one.
+	 * @since version 3.35.0 */
+	RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED = 0x04000000U
 #endif
 } RDPGFX_CAPS_FLAG;
 

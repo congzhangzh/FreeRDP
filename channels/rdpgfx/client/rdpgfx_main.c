@@ -990,20 +990,30 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 			return ERROR_CANCELLED;
 		}
 	}
-	if (hevc && !rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_3) && (hevcDepth != 8))
+	if (hevc && !rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_3))
 	{
 		const BOOL tenBit =
+		    (hevcDepth != 8) &&
 		    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I420_10BIT, FALSE) &&
 		    (!hevc444 ||
 		     freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I444_10BIT, FALSE));
-		if (tenBit)
+		/* what /gfx named, so a server never has to guess it from the sets offered: a named
+		 * form is honoured or the session ends, an open one is the server's choice */
+		const UINT32 chromaNamed =
+		    freerdp_settings_get_uint32(gfx->rdpcontext->settings, FreeRDP_GfxCodecChromaNamed);
+		UINT32 flags = tenBit ? RDPGFX_CAPS_FLAG_HEVC_10BIT : 0;
+		if ((chromaNamed & (1u << RDPGFX_CODEC_ORDER_HEVC)) != 0)
+			flags |= RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED;
+		if (hevcDepth != 0)
+			flags |= RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED;
+		if (flags != 0)
 		{
 			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
 			if (!capsSet)
 				return ERROR_BAD_CONFIGURATION;
 			capsSet->version = RDPGFX_CAPVERSION_FRDP_3;
 			capsSet->length = 0x4;
-			capsSet->flags = RDPGFX_CAPS_FLAG_HEVC_10BIT;
+			capsSet->flags = flags;
 		}
 	}
 #endif

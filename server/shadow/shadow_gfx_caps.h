@@ -65,12 +65,18 @@ FREERDP_LOCAL BOOL shadow_gfx_hevc_used(UINT32 version, UINT32 confirm, BOOL hev
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL shadow_gfx_hevc_open_444(BOOL any444, BOOL hw444, BOOL hw420);
 
-/** Whether a client named HEVC 4:4:4: it offers HEVC only in 11.5 sets that carry
- *  RDPGFX_CAPS_FLAG_HEVC_I444 (a FreeRDP client's /gfx:HEVC:i444 keeps only those, and its strict
- *  check ends the session on 4:2:0); a client that leaves the chroma open also offers HEVC in an
- *  11.2 or 11.3 set or an 11.5 set without 4:4:4 */
+/** Whether a client named HEVC 4:4:4.
+ *  With an RDPGFX_CAPVERSION_FRDP_3 set the client says it: RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED
+ *  and an 11.5 set with HEVC 4:4:4 offered; without the flag the chroma is open.
+ *  Without one (a client that does not know FRDP_3) it is inferred from the offer: HEVC only in
+ *  11.5 sets that carry RDPGFX_CAPS_FLAG_HEVC_I444 (a FreeRDP client's strict /gfx:HEVC:i444
+ *  keeps only those); a client that leaves the chroma open also offers HEVC in an 11.2 or 11.3
+ *  set or an 11.5 set without 4:4:4.
+ *  @param fromFrdp3 set to TRUE when the client said it (FRDP_3), FALSE when inferred; may be
+ *  nullptr */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL shadow_gfx_hevc_client_named_444(const RDPGFX_CAPSET* sets, size_t count);
+FREERDP_LOCAL BOOL shadow_gfx_hevc_client_named_444(const RDPGFX_CAPSET* sets, size_t count,
+                                                    BOOL* fromFrdp3);
 
 /** which level decided a client's HEVC chroma (the owner, 2026-12-02: the client's named form >
  *  the server's switches and ceilings > what the build has > the runtime probe, hardware first,
