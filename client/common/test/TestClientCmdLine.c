@@ -458,6 +458,7 @@ static BOOL check_settings_gfx_hevc_av1_avc420(rdpSettings* settings)
 }
 #endif
 #endif
+#endif /* WITH_GFX_AV1 || WITH_GFX_AV2: the strict checks are in every build */
 
 /* What /gfx names is kept (Boss Cong, 2026-12-02: "once specified, no fallback"): the strict
  * check is on whenever a codec is named and off with none named, whatever -gfx-codec-strict
@@ -485,6 +486,7 @@ static BOOL check_strict_none(rdpSettings* settings)
 	return check_strict(settings, FALSE, 0);
 }
 
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
 #if defined(WITH_GFX_AZURE)
 static BOOL check_strict_hevc_i444(rdpSettings* settings)
 {
