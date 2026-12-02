@@ -1262,7 +1262,8 @@ static const test tests[] = {
 	  { "testfreerdp", "/gfx:AV2:off", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #endif
-#if defined(WITH_GFX_AZURE)
+/* the HEVC checks are defined with the strict ones, in a build with AV1 or AV2 */
+#if defined(WITH_GFX_AZURE) && (defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2))
 	{ 0,
 	  check_settings_gfx_hevc_i444,
 	  { "testfreerdp", "/gfx:HEVC:i444", "/v:test.freerdp.com", nullptr },
