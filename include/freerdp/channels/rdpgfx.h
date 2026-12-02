@@ -193,7 +193,14 @@ typedef enum WINPR_C23_ENUM_TYPE(uint32_t)
 	 * The client named the HEVC bit depth (/gfx:HEVC:<chroma>:10 or :8): 10 with
 	 * RDPGFX_CAPS_FLAG_HEVC_10BIT, 8 without, and it ends the session on the other one.
 	 * @since version 3.35.0 */
-	RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED = 0x04000000U
+	RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED = 0x04000000U,
+	/* Custom extension: only valid in RDPGFX_CAPVERSION_FRDP_3 (info only, never confirmed).
+	 * RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED and RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED are meaningful:
+	 * without them the client left the chroma and the depth open. A client that sends it sends
+	 * FRDP_3 whenever it offers HEVC; an FRDP_3 without it (FreeRDP before 3.35.0, the set then
+	 * only said 10-bit) says nothing about what was named.
+	 * @since version 3.35.0 */
+	RDPGFX_CAPS_FLAG_HEVC_NAMING = 0x02000000U
 #endif
 } RDPGFX_CAPS_FLAG;
 

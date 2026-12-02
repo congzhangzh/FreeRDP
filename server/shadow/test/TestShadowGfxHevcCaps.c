@@ -122,10 +122,12 @@ static int test_chroma(void)
 	return rc;
 }
 
-/* Whether a client named HEVC 4:4:4: with FRDP_3 its RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED says it,
- * without FRDP_3 (a third-party client) it is inferred from the offer's shape. Every shape with
- * FRDP_3 absent, present without the flag and present with it. */
+/* Whether a client named HEVC 4:4:4: with an FRDP_3 carrying RDPGFX_CAPS_FLAG_HEVC_NAMING its
+ * RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED says it; without FRDP_3 (a third-party client) or with one
+ * of a client before 3.35.0 (10-bit only, no marker) it is inferred from the offer's shape.
+ * Every shape with every kind of FRDP_3. */
 #define NAMED RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED
+#define MARK RDPGFX_CAPS_FLAG_HEVC_NAMING
 static int test_client_named(void)
 {
 	/* the HEVC sets of an open FreeRDP offer, a strict /gfx:HEVC:i444 and :i420 offer, and one
@@ -155,18 +157,25 @@ static int test_client_named(void)
 		{ "no HEVC", noHevc, ARRAYSIZE(noHevc), FALSE, FALSE },
 		{ "no sets", nullptr, 0, FALSE, FALSE },
 	};
-	/* FRDP_3 absent, without the flag (10-bit only, an open client), with it (and 10-bit) */
+	/* FRDP_3 absent; of a client before 3.35.0 (10-bit only, no marker: inferred); of a new
+	 * client (the marker: trusted), open, depth named, chroma named, both */
 	const struct
 	{
 		const char* what;
 		BOOL present;
 		UINT32 flags;
-	} frdp3[] = { { "no FRDP_3", FALSE, 0 },
-		          { "FRDP_3 10-bit, chroma open", TRUE, RDPGFX_CAPS_FLAG_HEVC_10BIT },
-		          { "FRDP_3 depth named, chroma open", TRUE, RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED },
-		          { "FRDP_3 chroma named", TRUE, NAMED },
-		          { "FRDP_3 chroma + depth named, 10-bit", TRUE,
-		            NAMED | RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED | RDPGFX_CAPS_FLAG_HEVC_10BIT } };
+	} frdp3[] = {
+		{ "no FRDP_3", FALSE, 0 },
+		{ "old FRDP_3 10-bit (no marker)", TRUE, RDPGFX_CAPS_FLAG_HEVC_10BIT },
+		{ "new FRDP_3 open", TRUE, MARK },
+		{ "new FRDP_3 open, 10-bit", TRUE, MARK | RDPGFX_CAPS_FLAG_HEVC_10BIT },
+		{ "new FRDP_3 depth named, chroma open", TRUE, MARK | RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED },
+		{ "new FRDP_3 chroma named", TRUE, MARK | NAMED },
+		{ "new FRDP_3 chroma + depth named, 10-bit", TRUE,
+		  MARK | NAMED | RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED | RDPGFX_CAPS_FLAG_HEVC_10BIT },
+		/* the naming bits without the marker mean nothing */
+		{ "FRDP_3 chroma named without the marker", TRUE, NAMED }
+	};
 	int rc = 0;
 	for (size_t x = 0; x < ARRAYSIZE(shapes); x++)
 	{
@@ -179,12 +188,13 @@ static int test_client_named(void)
 			for (size_t y = 0; y < shapes[x].count; y++)
 				sets[count++] = shapes[x].sets[y];
 
-			BOOL fromFrdp3 = !frdp3[f].present;
+			const BOOL marked = frdp3[f].present && ((frdp3[f].flags & MARK) != 0);
+			BOOL fromFrdp3 = !marked;
 			const BOOL named = shadow_gfx_hevc_client_named_444(sets, count, &fromFrdp3);
 			BOOL want = shapes[x].inferred;
-			if (frdp3[f].present)
+			if (marked)
 				want = ((frdp3[f].flags & NAMED) != 0) && shapes[x].withFlag;
-			const BOOL ok = (named == want) && (fromFrdp3 == frdp3[f].present);
+			const BOOL ok = (named == want) && (fromFrdp3 == marked);
 			(void)fprintf(stderr, "%s: client named 4:4:4, %s, %s: %s (%s)\n", ok ? "ok" : "WRONG",
 			              shapes[x].what, frdp3[f].what, named ? "yes" : "no",
 			              fromFrdp3 ? "FRDP_3" : "inferred");
@@ -195,6 +205,7 @@ static int test_client_named(void)
 	return rc;
 }
 #undef NAMED
+#undef MARK
 
 int TestShadowGfxHevcCaps(int argc, char* argv[])
 {
