@@ -324,6 +324,31 @@ static void mixed(FIELDS* f)
 #endif
 }
 
+#if defined(WITH_GFX_AZURE)
+/* /gfx-hevc:i444 names 4:4:4: kept or refused, the server does not start without a 4:4:4 encoder
+ * (Kvazaar, x265); /gfx-hevc and /gfx-hevc:i420 name none or what every HEVC encoder makes */
+WINPR_ATTR_NODISCARD
+static BOOL expect_gfx_hevc(const char* option, BOOL accepted)
+{
+	COMMAND_LINE_ARGUMENT_A table[] = {
+		{ "gfx-hevc", COMMAND_LINE_VALUE_OPTIONAL, "[on|off|i420|i444]", nullptr, nullptr, -1,
+		  nullptr, "HEVC" },
+		{ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr }
+	};
+	char* argv[] = { "freerdp-shadow-cli", (char*)option, nullptr };
+	rdpShadowServer* server = shadow_server_new();
+	if (!server)
+		return FALSE;
+	const int status = shadow_server_parse_command_line(server, 2, argv, table);
+	const BOOL ok = (status >= 0) == accepted;
+	if (!ok)
+		(void)fprintf(stderr, "%s: status %d, expected it %s\n", option, status,
+		              accepted ? "accepted" : "refused");
+	shadow_server_free(server);
+	return ok;
+}
+#endif
+
 int TestShadowCodecOptions(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -431,7 +456,21 @@ int TestShadowCodecOptions(int argc, char* argv[])
 	ok &= expect("hevc cbr", "/codec:hevc:rate-control:cbr", FALSE, nullptr);
 	ok &= expect("hevc q 30 8-bit", "/codec:hevc:rate-control:q,hevc:qp:30,hevc:bit-depth:8", TRUE,
 	             hevc_q_30_8bit);
-	ok &= expect("hevc limits", "/codec:hevc:qp:51,hevc:bit-depth:10", TRUE, hevc_limits);
+	/* a bit depth named is kept or refused: 10-bit only with a 10-bit encoder (Kvazaar, x265); a
+	 * build with none (VideoToolbox, Media Foundation: 8-bit) refuses it rather than send 8-bit */
+	{
+		const BOOL ten = freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I420_10BIT, TRUE);
+		(void)printf("hevc 10-bit encoder in this build: %s\n", ten ? "yes" : "no");
+		ok &= expect("hevc limits", "/codec:hevc:qp:51,hevc:bit-depth:10", ten,
+		             ten ? hevc_limits : nullptr);
+	}
+	{
+		const BOOL i444 = freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I444, TRUE);
+		(void)printf("hevc 4:4:4 encoder in this build: %s\n", i444 ? "yes" : "no");
+		ok &= expect_gfx_hevc("/gfx-hevc:i444", i444);
+		ok &= expect_gfx_hevc("/gfx-hevc", TRUE);
+		ok &= expect_gfx_hevc("/gfx-hevc:i420", TRUE);
+	}
 	ok &= expect("hevc qp 52", "/codec:hevc:qp:52", FALSE, nullptr);
 	ok &= expect("hevc bit-depth 12", "/codec:hevc:bit-depth:12", FALSE, nullptr);
 	ok &= expect("hevc bit-depth 9", "/codec:hevc:bit-depth:9", FALSE, nullptr);
