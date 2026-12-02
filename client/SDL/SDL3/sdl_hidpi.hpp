@@ -42,10 +42,27 @@ namespace sdl::hidpi
 		Scale
 	};
 
+	/** The mode of a display no setting names. Points on a desktop: the system scales the
+	 * picture. Pixels in a browser: the page sizes the canvas and connects in device pixels at
+	 * devicePixelRatio (/size, /scale-desktop), and points there sent every later layout at half
+	 * that size with the page's scale (1446x730 at 200 % after a 2892x1460 start), which GNOME
+	 * cannot take (a 723x365 desktop): it used scale 1.00, and the desktop changed size between
+	 * the two on every window change. */
+	[[nodiscard]] constexpr Mode defaultMode(bool browser)
+	{
+		return browser ? Mode::Pixels : Mode::Points;
+	}
+
+#if defined(__EMSCRIPTEN__)
+	constexpr bool inBrowser = true;
+#else
+	constexpr bool inBrowser = false;
+#endif
+
 	/** A display's mode; percent only for Scale */
 	struct Setting
 	{
-		Mode mode = Mode::Points;
+		Mode mode = defaultMode(inBrowser);
 		uint32_t percent = 100;
 
 		Setting() = default;
