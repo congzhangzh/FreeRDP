@@ -870,9 +870,16 @@ static BOOL testDecodeHEVCModes(void)
 		    !h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC444, modes[m].i444) ||
 		    !h264_context_set_option(h264, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, modes[m].bitDepth))
 		{
+#if defined(WITH_APPLE_VIDEOTOOLBOX) && defined(WITH_GFX_AZURE)
+			/* VideoToolbox decodes every mode: a skip here hid that the macOS client, which has
+			 * no other HEVC decoder, never offered 4:4:4 */
+			(void)fprintf(stderr, "[%s] %s: VideoToolbox does not decode it\n", __func__,
+			              modes[m].name);
+#else
 			(void)fprintf(stderr, "[%s] %s: no HEVC decoder available, skipping\n", __func__,
 			              modes[m].name);
 			ok = TRUE;
+#endif
 			goto next;
 		}
 		if (!h264_context_reset(h264, size, size))

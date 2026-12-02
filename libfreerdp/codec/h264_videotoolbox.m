@@ -49,8 +49,11 @@ typedef struct
 	UINT32 ppsId;
 	OSType pixelFormat;
 	UINT32 bitDepth;   /**< of the session's stream: 8, or 10 (HEVC Main 10) */
+	BOOL i444;         /**< of the session's stream: HEVC 4:4:4 (RExt), else 4:2:0 */
 	UINT16 *planes[3]; /**< 10 bits: the picture as planar 16-bit samples, value in the low bits */
 	size_t planeSize[3];            /**< samples allocated in planes[] */
+	BYTE *planes8[2];               /**< 8-bit 4:4:4: Cb and Cr out of the interleaved plane */
+	size_t planeSize8[2];           /**< samples allocated in planes8[] */
 	H264_VT_PARAMETER_SET vps[16];  /**< HEVC only */
 	H264_VT_PARAMETER_SET sps[32];  /**< HEVC uses the first 16 */
 	H264_VT_PARAMETER_SET pps[256]; /**< HEVC uses the first 64 */
@@ -527,12 +530,15 @@ static void videotoolbox_output(WINPR_ATTR_UNUSED void *context, void *sourceFra
 }
 
 /* bit_depth_luma_minus8 and bit_depth_chroma_minus8 of an HEVC SPS ([H.265] 7.3.2.2.1); the
- * decoder takes 4:2:0 with the same depth for luma and chroma only */
+ * decoder takes 4:2:0 or 4:4:4 (RExt, one colour plane) with the same depth for luma and chroma
+ * only; i444 says which */
 WINPR_ATTR_NODISCARD
-static BOOL videotoolbox_hevc_bit_depth(const H264_VT_PARAMETER_SET *sps, UINT32 *bitDepth)
+static BOOL videotoolbox_hevc_bit_depth(const H264_VT_PARAMETER_SET *sps, UINT32 *bitDepth,
+                                        BOOL *i444)
 {
 	WINPR_ASSERT(sps);
 	WINPR_ASSERT(bitDepth);
+	WINPR_ASSERT(i444);
 
 	if (!sps->data || (sps->size < 3))
 		return FALSE;
@@ -548,8 +554,13 @@ static BOOL videotoolbox_hevc_bit_depth(const H264_VT_PARAMETER_SET *sps, UINT32
 	    !videotoolbox_skip_bits(&bits, 1) ||
 	    !videotoolbox_skip_profile_tier_level(&bits, maxSubLayersMinus1) ||
 	    !videotoolbox_read_ue(&bits, &value) || !videotoolbox_read_ue(&bits, &chroma) ||
-	    (chroma != 1) || !videotoolbox_read_ue(&bits, &value) ||
-	    !videotoolbox_read_ue(&bits, &value) || !videotoolbox_read_bits(&bits, 1, &conformance))
+	    ((chroma != 1) && (chroma != 3)))
+		return FALSE;
+	/* separate_colour_plane_flag: three monochrome pictures, not taken */
+	if ((chroma == 3) && (!videotoolbox_read_bits(&bits, 1, &value) || (value != 0)))
+		return FALSE;
+	if (!videotoolbox_read_ue(&bits, &value) || !videotoolbox_read_ue(&bits, &value) ||
+	    !videotoolbox_read_bits(&bits, 1, &conformance))
 		return FALSE;
 	for (size_t x = 0; (conformance != 0) && (x < 4); x++)
 	{
@@ -560,6 +571,7 @@ static BOOL videotoolbox_hevc_bit_depth(const H264_VT_PARAMETER_SET *sps, UINT32
 	    (luma != chromaDepth) || (luma > 2))
 		return FALSE;
 	*bitDepth = 8 + luma;
+	*i444 = (chroma == 3);
 	return (*bitDepth == 8) || (*bitDepth == 10);
 }
 
@@ -608,11 +620,14 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
 	}
 	/* Preserve sample values, including auxiliary AVC444 chroma encoded in luma.
 	 * Do not ask VideoToolbox to scale, convert to RGB, or change the video range or the bit
-	 * depth: Main 10 comes as 10 bits (biplanar, the only 10-bit 4:2:0 output), Main as 8. */
+	 * depth: Main 10 comes as 10 bits (biplanar, the only 10-bit 4:2:0 output), Main as 8.
+	 * HEVC 4:4:4 (RExt) comes biplanar too, Y and full resolution CbCr, at its own depth. */
 	UINT32 bitDepth = 8;
-	if (sys->hevc && !videotoolbox_hevc_bit_depth(sps, &bitDepth))
+	BOOL i444 = FALSE;
+	if (sys->hevc && !videotoolbox_hevc_bit_depth(sps, &bitDepth, &i444))
 	{
-		WLog_Print(h264->log, WLOG_WARN, "VideoToolbox: HEVC SPS not 4:2:0 at 8 or 10 bits");
+		WLog_Print(h264->log, WLOG_WARN,
+		           "VideoToolbox: HEVC SPS not 4:2:0 or 4:4:4 at 8 or 10 bits");
 		CFRelease(format);
 		return FALSE;
 	}
@@ -632,6 +647,15 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
 	if (bitDepth > 8)
 		pixelFormat = fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
 		                        : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+	if (i444)
+	{
+		if (bitDepth > 8)
+			pixelFormat = fullRange ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+			                        : kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
+		else
+			pixelFormat = fullRange ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+			                        : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
+	}
 	if (sys->session && (sys->pixelFormat == pixelFormat) &&
 	    VTDecompressionSessionCanAcceptFormatDescription(sys->session, format))
 	{
@@ -678,6 +702,7 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
 	sys->format = format;
 	sys->pixelFormat = pixelFormat;
 	sys->bitDepth = bitDepth;
+	sys->i444 = i444;
 	sys->ppsId = ppsId;
 	sys->parametersChanged = FALSE;
 	/* RealTime is a scheduling hint, not permission to drop RDP subframes. */
@@ -718,8 +743,9 @@ static BOOL videotoolbox_plane16(H264_CONTEXT_VIDEOTOOLBOX *sys, size_t x, size_
 	return TRUE;
 }
 
-/* A 10-bit picture (Y plane, interleaved CbCr plane, each sample 10 bits in the high bits of 16)
- * to planar 16-bit samples with the value in the low bits, as h26X_decompress takes them */
+/* A 10-bit picture (Y plane, interleaved CbCr plane at half resolution, or full for 4:4:4, each
+ * sample 10 bits in the high bits of 16) to planar 16-bit samples with the value in the low bits,
+ * as h26X_decompress takes them */
 WINPR_ATTR_NODISCARD
 static BOOL videotoolbox_map_image10(H264_CONTEXT *h264, CVPixelBufferRef image, size_t width,
                                      size_t height)
@@ -727,8 +753,8 @@ static BOOL videotoolbox_map_image10(H264_CONTEXT *h264, CVPixelBufferRef image,
 	H264_CONTEXT_VIDEOTOOLBOX *sys = h264->pSystemData;
 	WINPR_ASSERT(sys);
 
-	const size_t cw = (width + 1) / 2;
-	const size_t ch = (height + 1) / 2;
+	const size_t cw = sys->i444 ? width : (width + 1) / 2;
+	const size_t ch = sys->i444 ? height : (height + 1) / 2;
 	if ((CVPixelBufferGetPlaneCount(image) != 2) || !videotoolbox_plane16(sys, 0, width * height) ||
 	    !videotoolbox_plane16(sys, 1, cw * ch) || !videotoolbox_plane16(sys, 2, cw * ch))
 		return FALSE;
@@ -770,6 +796,58 @@ static BOOL videotoolbox_map_image10(H264_CONTEXT *h264, CVPixelBufferRef image,
 	return TRUE;
 }
 
+/* An 8-bit 4:4:4 picture (Y plane, interleaved CbCr plane at full resolution): Y as it is, Cb
+ * and Cr split into planes of their own */
+WINPR_ATTR_NODISCARD
+static BOOL videotoolbox_map_image444(H264_CONTEXT *h264, CVPixelBufferRef image, size_t width,
+                                      size_t height)
+{
+	H264_CONTEXT_VIDEOTOOLBOX *sys = h264->pSystemData;
+	WINPR_ASSERT(sys);
+
+	if (CVPixelBufferGetPlaneCount(image) != 2)
+		return FALSE;
+	for (size_t x = 0; x < 2; x++)
+	{
+		if (sys->planeSize8[x] >= width * height)
+			continue;
+		BYTE *plane = realloc(sys->planes8[x], width * height);
+		if (!plane)
+			return FALSE;
+		sys->planes8[x] = plane;
+		sys->planeSize8[x] = width * height;
+	}
+	const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+	const size_t cStride = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
+	BYTE *y = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+	const BYTE *c = CVPixelBufferGetBaseAddressOfPlane(image, 1);
+	if (!y || !c || (yStride < width) || (yStride > UINT32_MAX) || (cStride < width * 2) ||
+	    (CVPixelBufferGetWidthOfPlane(image, 0) < width) ||
+	    (CVPixelBufferGetHeightOfPlane(image, 0) < height) ||
+	    (CVPixelBufferGetWidthOfPlane(image, 1) < width) ||
+	    (CVPixelBufferGetHeightOfPlane(image, 1) < height))
+		return FALSE;
+
+	for (size_t row = 0; row < height; row++)
+	{
+		const BYTE *src = c + row * cStride;
+		BYTE *u = &sys->planes8[0][row * width];
+		BYTE *v = &sys->planes8[1][row * width];
+		for (size_t col = 0; col < width; col++)
+		{
+			u[col] = src[2 * col];
+			v[col] = src[2 * col + 1];
+		}
+	}
+	h264->pYUVData[0] = y;
+	h264->pYUVData[1] = sys->planes8[0];
+	h264->pYUVData[2] = sys->planes8[1];
+	h264->iStride[0] = (UINT32)yStride;
+	h264->iStride[1] = (UINT32)width;
+	h264->iStride[2] = (UINT32)width;
+	return TRUE;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL videotoolbox_map_image(H264_CONTEXT *h264)
 {
@@ -790,6 +868,15 @@ static BOOL videotoolbox_map_image(H264_CONTEXT *h264)
 		return FALSE;
 	sys->imageLocked = TRUE;
 	h264->bitDepth = 8;
+	h264->yuv444 = sys->i444;
+	if ((sys->bitDepth == 8) && sys->i444)
+	{
+		if (!videotoolbox_map_image444(h264, image, width, height))
+			return FALSE;
+		h264->YUVWidth = (UINT32)width;
+		h264->YUVHeight = (UINT32)height;
+		return TRUE;
+	}
 	if (sys->bitDepth > 8)
 	{
 		if (!videotoolbox_map_image10(h264, image, width, height))
@@ -1616,6 +1703,8 @@ static void videotoolbox_uninit(H264_CONTEXT *h264)
 		free(sys->pps[x].data);
 	for (size_t x = 0; x < ARRAYSIZE(sys->planes); x++)
 		free(sys->planes[x]);
+	for (size_t x = 0; x < ARRAYSIZE(sys->planes8); x++)
+		free(sys->planes8[x]);
 	free(sys);
 	h264->pSystemData = nullptr;
 }
@@ -1625,8 +1714,10 @@ static BOOL videotoolbox_init(H264_CONTEXT *h264)
 {
 	WINPR_ASSERT(h264);
 
-	/* HEVC: 4:2:0 only, in both directions; the decoder takes Main 10 too */
-	if (h264->hevc444 || (h264->Compressor && (h264->hevcBitDepth > 8)))
+	/* the encoder: HEVC 4:2:0 at 8 bits only. The decoder takes HEVC Main, Main 10 and 4:4:4
+	 * (RExt) at 8 and 10 bits, as macOS decodes them (a client without another HEVC 4:4:4
+	 * decoder, the static macOS build, would else never offer 4:4:4 and get 4:2:0). */
+	if (h264->Compressor && (h264->hevc444 || (h264->hevcBitDepth > 8)))
 		return FALSE;
 
 	if (h264->Compressor)
