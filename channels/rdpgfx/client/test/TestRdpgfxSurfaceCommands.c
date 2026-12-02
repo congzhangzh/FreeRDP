@@ -84,6 +84,10 @@ static BOOL testHevc444 = FALSE;
 /* FreeRDP_GfxHEVCBitDepth for the next test_open(): 0 the best, 8 (HEVC:...:8) */
 static UINT32 testHevcDepth = 0;
 
+/* FreeRDP_GfxCodecStrict and FreeRDP_GfxCodecChromaNamed for the next test_open() */
+static BOOL testStrict = FALSE;
+static UINT32 testChromaNamed = 0;
+
 static test_seen seen = WINPR_C_ARRAY_INIT;
 
 typedef struct
@@ -380,6 +384,10 @@ static BOOL test_open(test_session* session, UINT32 version, wStream* s)
 	                                       testAvProfile));
 	TEST_CHECK(freerdp_settings_set_uint32(session->context->settings, FreeRDP_GfxCodecAV2Profile,
 	                                       testAvProfile));
+	TEST_CHECK(
+	    freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxCodecStrict, testStrict));
+	TEST_CHECK(freerdp_settings_set_uint32(session->context->settings, FreeRDP_GfxCodecChromaNamed,
+	                                       testChromaNamed));
 #if defined(WITH_GFX_AZURE)
 	TEST_CHECK(
 	    freerdp_settings_set_bool(session->context->settings, FreeRDP_GfxCodecHEVC, testHevc));
@@ -849,6 +857,114 @@ static BOOL test_frdp3_confirm_refused(wStream* s)
 }
 #endif
 
+/* What /gfx names is what the session gets, or it does not start (Boss Cong, 2026-12-02: "once
+ * specified, no fallback"): with the strict check on, a named codec this computer can't decode in
+ * the form named is not swapped for another one; the session opens when one of the named forms
+ * decodes, and otherwise the channel refuses with the strict error. -gfx-codec-strict (the check
+ * off) opens it as before. */
+static BOOL test_named_refused(wStream* s)
+{
+	const struct
+	{
+		const char* gfx;
+		BOOL strict;
+		UINT32 order;
+		UINT32 named;
+		BOOL hevc444;
+		UINT32 profile;
+		FreeRDP_CodecFlags either[2]; /* the session opens when one of these decodes */
+	} cases[] = {
+		{ "AV2:i444",
+		  TRUE,
+		  RDPGFX_CODEC_ORDER_AV2,
+		  1u << RDPGFX_CODEC_ORDER_AV2,
+		  FALSE,
+		  1,
+		  { FREERDP_CODEC_AV2_I444, 0 } },
+		{ "AV2:i420",
+		  TRUE,
+		  RDPGFX_CODEC_ORDER_AV2,
+		  1u << RDPGFX_CODEC_ORDER_AV2,
+		  FALSE,
+		  0,
+		  { FREERDP_CODEC_AV2_I420, 0 } },
+		{ "AV1:i444",
+		  TRUE,
+		  RDPGFX_CODEC_ORDER_AV1,
+		  1u << RDPGFX_CODEC_ORDER_AV1,
+		  FALSE,
+		  1,
+		  { FREERDP_CODEC_AV1_I444, 0 } },
+		{ "AV1", TRUE, RDPGFX_CODEC_ORDER_AV1, 0, FALSE, 1, { FREERDP_CODEC_AV1_I420, 0 } },
+		{ "AVC420", TRUE, RDPGFX_CODEC_ORDER_AVC420, 0, FALSE, 1, { FREERDP_CODEC_AVC420, 0 } },
+		{ "AVC444", TRUE, RDPGFX_CODEC_ORDER_AVC444, 0, FALSE, 1, { FREERDP_CODEC_AVC444, 0 } },
+		{ "AV2:i444,AVC420",
+		  TRUE,
+		  RDPGFX_CODEC_ORDER_AV2 | (RDPGFX_CODEC_ORDER_AVC420 << 4),
+		  1u << RDPGFX_CODEC_ORDER_AV2,
+		  FALSE,
+		  1,
+		  { FREERDP_CODEC_AV2_I444, FREERDP_CODEC_AVC420 } },
+#if defined(WITH_GFX_AZURE)
+		{ "HEVC:i444",
+		  TRUE,
+		  RDPGFX_CODEC_ORDER_HEVC,
+		  1u << RDPGFX_CODEC_ORDER_HEVC,
+		  TRUE,
+		  1,
+		  { FREERDP_CODEC_HEVC_I444, 0 } },
+		{ "HEVC", TRUE, RDPGFX_CODEC_ORDER_HEVC, 0, TRUE, 1, { FREERDP_CODEC_HEVC_I420, 0 } },
+#endif
+	};
+	for (size_t x = 0; x < ARRAYSIZE(cases); x++)
+	{
+		test_session session = WINPR_C_ARRAY_INIT;
+		testStrict = cases[x].strict;
+		testCodecOrder = cases[x].order;
+		testChromaNamed = cases[x].named;
+		testAvProfile = cases[x].profile;
+#if defined(WITH_GFX_AZURE)
+		testHevc = (cases[x].order & 0x0F) == RDPGFX_CODEC_ORDER_HEVC;
+		testHevc444 = cases[x].hevc444;
+#endif
+		const BOOL opened = test_open(&session, RDPGFX_CAPVERSION_107, s);
+		BOOL decodable = FALSE;
+		for (size_t y = 0; y < ARRAYSIZE(cases[x].either); y++)
+			decodable |= (cases[x].either[y] != 0) && session.context &&
+			             freerdp_codec_supported(session.context, cases[x].either[y], FALSE);
+		const UINT32 error = session.context ? freerdp_get_last_error(session.context) : 0;
+		test_close(&session);
+		(void)fprintf(stderr, "/gfx:%s named: decodable %s, opened %s, error 0x%08" PRIx32 "\n",
+		              cases[x].gfx, decodable ? "yes" : "no", opened ? "yes" : "no", error);
+		TEST_CHECK(opened == decodable);
+		if (!decodable)
+			TEST_CHECK(error == FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
+	}
+
+	/* -gfx-codec-strict: AV2:i444 opens whatever this computer decodes */
+	{
+		test_session session = WINPR_C_ARRAY_INIT;
+		testStrict = FALSE;
+		testCodecOrder = RDPGFX_CODEC_ORDER_AV2;
+		testChromaNamed = 1u << RDPGFX_CODEC_ORDER_AV2;
+		testAvProfile = 1;
+		const BOOL opened = test_open(&session, RDPGFX_CAPVERSION_107, s);
+		test_close(&session);
+		(void)fprintf(stderr, "/gfx:AV2:i444 -gfx-codec-strict: opened %s\n",
+		              opened ? "yes" : "no");
+		TEST_CHECK(opened);
+	}
+	testStrict = FALSE;
+	testCodecOrder = 0;
+	testChromaNamed = 0;
+	testAvProfile = 1;
+#if defined(WITH_GFX_AZURE)
+	testHevc = FALSE;
+	testHevc444 = FALSE;
+#endif
+	return TRUE;
+}
+
 int TestRdpgfxSurfaceCommands(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -862,6 +978,8 @@ int TestRdpgfxSurfaceCommands(int argc, char* argv[])
 	if (!test_undecodable_commands(s))
 		goto out;
 	if (!test_codec_order(s))
+		goto out;
+	if (!test_named_refused(s))
 		goto out;
 #if defined(WITH_GFX_AZURE)
 	if (!test_hevc_offer(s) || !test_hevc_10bit_offer(s) || !test_hevc_10bit_asked(s) ||

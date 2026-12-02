@@ -36,8 +36,9 @@ typedef enum
 /* The decisions alone, no I/O: gdi/gfx.c calls them and ends the session */
 typedef struct
 {
-	UINT32 codecs; /**< 1u << RDPGFX_CODEC_ORDER_x for each codec named in /gfx */
-	BOOL hevc444;
+	UINT32 codecs;      /**< 1u << RDPGFX_CODEC_ORDER_x for each codec named in /gfx */
+	UINT32 chromaNamed; /**< and for each whose chroma was named too (HEVC:i444, AV1:i420) */
+	BOOL hevc444;       /**< 4:4:4 named: insisted on (a bare HEVC takes either chroma) */
 	BOOL av1444;
 	BOOL av2444;
 	UINT32 hevcDepth;   /**< 0 (none named), 8 or 10 */

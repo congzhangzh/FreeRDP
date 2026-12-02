@@ -363,6 +363,7 @@ static const struct settings_str_entry settings_map[] = {
 	{ FreeRDP_GfxCapsFilter, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxCapsFilter" },
 	{ FreeRDP_GfxCodecAV1Profile, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxCodecAV1Profile" },
 	{ FreeRDP_GfxCodecAV2Profile, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxCodecAV2Profile" },
+	{ FreeRDP_GfxCodecChromaNamed, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxCodecChromaNamed" },
 	{ FreeRDP_GfxCodecOrder, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxCodecOrder" },
 	{ FreeRDP_GfxHEVCBitDepth, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxHEVCBitDepth" },
 	{ FreeRDP_GlyphSupportLevel, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GlyphSupportLevel" },

@@ -55,18 +55,26 @@ static void join(char* buffer, size_t size, const char* separator, const char* w
 	(void)_snprintf(&buffer[used], size - used, "%s%s", (used > 0) ? separator : "", what);
 }
 
+/* " 4:4:4" or " 4:2:0" when the chroma was named, nothing when it was not (either one) */
+static const char* chroma_name(const GFX_STRICT* strict, UINT32 codec, BOOL i444)
+{
+	if ((strict->chromaNamed & (1u << codec)) == 0)
+		return "";
+	return i444 ? " 4:4:4" : " 4:2:0";
+}
+
 static void codec_name(const GFX_STRICT* strict, UINT32 codec, char* name, size_t size)
 {
 	switch (codec)
 	{
 		case RDPGFX_CODEC_ORDER_AV2:
-			(void)_snprintf(name, size, "AV2 %s", strict->av2444 ? "4:4:4" : "4:2:0");
+			(void)_snprintf(name, size, "AV2%s", chroma_name(strict, codec, strict->av2444));
 			break;
 		case RDPGFX_CODEC_ORDER_AV1:
-			(void)_snprintf(name, size, "AV1 %s", strict->av1444 ? "4:4:4" : "4:2:0");
+			(void)_snprintf(name, size, "AV1%s", chroma_name(strict, codec, strict->av1444));
 			break;
 		case RDPGFX_CODEC_ORDER_HEVC:
-			(void)_snprintf(name, size, "HEVC %s%s", strict->hevc444 ? "4:4:4" : "4:2:0",
+			(void)_snprintf(name, size, "HEVC%s%s", chroma_name(strict, codec, strict->hevc444),
 			                (strict->hevcDepth == 10) ? " 10-bit"
 			                                          : ((strict->hevcDepth == 8) ? " 8-bit" : ""));
 			break;
@@ -96,10 +104,18 @@ BOOL gfx_strict_init(GFX_STRICT* strict, const rdpSettings* settings)
 	memset(strict, 0, sizeof(*strict));
 	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxCodecStrict))
 		return FALSE;
-	strict->hevc444 = freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
+	/* a bare HEVC or AV1 (FreeRDP_GfxCodecHEVC444 on, profile 1: the best this client decodes)
+	 * names no chroma: either one keeps the session */
+	strict->chromaNamed = freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecChromaNamed);
+	const BOOL hevcNamed = (strict->chromaNamed & (1u << RDPGFX_CODEC_ORDER_HEVC)) != 0;
+	const BOOL av1Named = (strict->chromaNamed & (1u << RDPGFX_CODEC_ORDER_AV1)) != 0;
+	const BOOL av2Named = (strict->chromaNamed & (1u << RDPGFX_CODEC_ORDER_AV2)) != 0;
+	strict->hevc444 = hevcNamed && freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
 	strict->hevcDepth = freerdp_settings_get_uint32(settings, FreeRDP_GfxHEVCBitDepth);
-	strict->av1444 = freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV1Profile) == 1;
-	strict->av2444 = freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile) == 1;
+	strict->av1444 =
+	    av1Named && (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV1Profile) == 1);
+	strict->av2444 =
+	    av2Named && (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile) == 1);
 
 	UINT32 order = freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder);
 	for (size_t x = 0; x < RDPGFX_CODEC_ORDER_MAX_SLOTS; x++, order >>= 4)
@@ -327,7 +343,8 @@ GFX_STRICT_VERDICT gfx_strict_frame(GFX_STRICT* strict, UINT32 codecId, UINT64 a
 		return GFX_STRICT_OK;
 	BOOL ok = (strict->codecs & (1u << codec)) != 0;
 #if defined(WITH_GFX_AZURE)
-	if (ok && (codec == RDPGFX_CODEC_ORDER_HEVC))
+	if (ok && (codec == RDPGFX_CODEC_ORDER_HEVC) &&
+	    ((strict->chromaNamed & (1u << RDPGFX_CODEC_ORDER_HEVC)) != 0))
 		ok = (codecId == RDPGFX_CODECID_HEVC444) == strict->hevc444;
 #endif
 	if (ok)
