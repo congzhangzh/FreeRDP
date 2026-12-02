@@ -1042,8 +1042,10 @@ fail:
 /* The encoder: VideoToolbox compresses NV12 into AVCC/HVCC (length-prefixed NAL units, the
  * parameter sets kept in the format description); RDP's AVC420 and HEVC420 carry an Annex B
  * stream, so the lengths become start codes and the parameter sets (H.264 SPS/PPS, HEVC
- * VPS/SPS/PPS) go in front of every keyframe. HEVC is 4:2:0 only: VideoToolbox has no 4:4:4 HEVC
- * encoder. */
+ * VPS/SPS/PPS) go in front of every keyframe. HEVC 4:2:0 (Main) and 4:4:4 (RExt) at 8 bits; the
+ * SPS of every keyframe is checked against what was asked, as VideoToolbox answers a request it
+ * can't meet with another stream (a 4:4:4 10-bit picture comes out 4:4:4 8-bit; with the Main
+ * profile, a 4:4:4 picture comes out 4:2:0). */
 typedef struct
 {
 	VTCompressionSessionRef session;
@@ -1055,6 +1057,7 @@ typedef struct
 	H264_RATECONTROL_MODE rateControl;
 	BOOL fullRange;
 	BOOL hevc; /**< HEVC (H.265) instead of H.264 */
+	BOOL i444; /**< HEVC 4:4:4 (RExt) instead of 4:2:0 */
 	INT64 frameIndex;
 	BYTE *data;
 	size_t size;
@@ -1063,6 +1066,17 @@ typedef struct
 	BOOL failed;
 	wLog *log;
 } H264_CONTEXT_VT_ENCODER;
+
+/* the picture the encoder takes: NV12, or its 4:4:4 form (chroma at full size) */
+WINPR_ATTR_NODISCARD
+static OSType videotoolbox_encoder_pixel_format(BOOL i444, BOOL fullRange)
+{
+	if (i444)
+		return fullRange ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+		                 : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
+	return fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+	                 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+}
 
 /* full range: FreeRDP's RGB to YUV conversion uses the whole 0..255 range
  * video range: FreeRDP's camera path supplies video-range YUV */
@@ -1155,6 +1169,27 @@ static OSStatus videotoolbox_encoder_parameter_set(const H264_CONTEXT_VT_ENCODER
 	                                                          nalHeaderLength);
 }
 
+/* an HEVC SPS of the stream says what was asked: 8 bits, 4:4:4 or 4:2:0 (other NAL units pass) */
+WINPR_ATTR_NODISCARD
+static BOOL videotoolbox_encoder_sps_matches(const H264_CONTEXT_VT_ENCODER *enc, const uint8_t *nal,
+                                             size_t size)
+{
+	WINPR_ASSERT(enc);
+	if (!nal || (size < 2) || (((nal[0] >> 1) & 0x3f) != 33))
+		return TRUE;
+	const H264_VT_PARAMETER_SET sps = { .data = (BYTE *)nal, .size = size, .spsId = 0 };
+	UINT32 bitDepth = 0;
+	BOOL i444 = FALSE;
+	if (!videotoolbox_hevc_bit_depth(&sps, &bitDepth, &i444))
+		return FALSE;
+	if ((bitDepth == 8) && (i444 == enc->i444))
+		return TRUE;
+	WLog_Print(enc->log, WLOG_ERROR,
+	           "VideoToolbox HEVC encoder: asked for %s 8-bit, it made %s %" PRIu32 "-bit",
+	           enc->i444 ? "4:4:4" : "4:2:0", i444 ? "4:4:4" : "4:2:0", bitDepth);
+	return FALSE;
+}
+
 static void videotoolbox_encoder_fail(H264_CONTEXT_VT_ENCODER *enc, OSStatus status,
                                       const char *what)
 {
@@ -1212,6 +1247,13 @@ static void videotoolbox_encoder_output(void *refcon, WINPR_ATTR_UNUSED void *fr
 				{
 					videotoolbox_encoder_fail(enc, kVTAllocationFailedErr,
 					                          "copying a parameter set");
+					return;
+				}
+				if (enc->hevc && !videotoolbox_encoder_sps_matches(enc, set, setSize))
+				{
+					videotoolbox_encoder_fail(enc, kVTParameterErr,
+					                          enc->i444 ? "making HEVC 4:4:4 8-bit"
+					                                    : "making HEVC 4:2:0 8-bit");
 					return;
 				}
 			}
@@ -1365,16 +1407,14 @@ static BOOL videotoolbox_encoder_create(H264_CONTEXT *h264, H264_CONTEXT_VT_ENCO
 		return FALSE;
 	/* the output callback reads it: set before the session exists */
 	enc->hevc = h264->hevc;
-	if (enc->hevc && h264->hevc444)
-		return FALSE;
+	enc->i444 = h264->hevc && h264->hevc444;
 
 	source = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
 	                                   &kCFTypeDictionaryValueCallBacks);
 	surface = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
 	                                    &kCFTypeDictionaryValueCallBacks);
 	const BOOL fullRange = videotoolbox_encoder_full_range(h264);
-	const int32_t pixelFormat = fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-	                                      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	const int32_t pixelFormat = videotoolbox_encoder_pixel_format(enc->i444, fullRange);
 	number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat);
 	if (!source || !surface || !number)
 		goto fail;
@@ -1405,7 +1445,12 @@ static BOOL videotoolbox_encoder_create(H264_CONTEXT *h264, H264_CONTEXT_VT_ENCO
 	if (!videotoolbox_encoder_set(enc, kVTCompressionPropertyKey_AllowFrameReordering,
 	                              kCFBooleanFalse, "AllowFrameReordering"))
 		goto fail;
-	if (enc->hevc)
+	if (enc->i444)
+	{
+		/* no profile: VideoToolbox has no 4:4:4 one to name, and the encoder makes RExt 4:4:4
+		 * 8-bit from a 4:4:4 picture (Main would make it 4:2:0); the SPS check says so */
+	}
+	else if (enc->hevc)
 	{
 		/* Main (8 bit 4:2:0): what HEVC420 clients and WebCodecs "hvc1.1.6" decode */
 		if (__builtin_available(macOS 10.13, iOS 11.0, tvOS 11.0, *))
@@ -1502,7 +1547,8 @@ static BOOL videotoolbox_encoder_update(H264_CONTEXT *h264, H264_CONTEXT_VT_ENCO
 	WINPR_ASSERT(h264);
 	WINPR_ASSERT(enc);
 
-	if (!enc->session || (enc->hevc != h264->hevc) || (enc->width != width) ||
+	if (!enc->session || (enc->hevc != h264->hevc) ||
+	    (enc->i444 != (h264->hevc && h264->hevc444)) || (enc->width != width) ||
 	    (enc->height != height) || (enc->frameRate != frameRate) ||
 	    (enc->rateControl != h264->RateControlMode) ||
 	    (enc->fullRange != videotoolbox_encoder_full_range(h264)))
@@ -1525,12 +1571,15 @@ static BOOL videotoolbox_encoder_update(H264_CONTEXT *h264, H264_CONTEXT_VT_ENCO
 	return TRUE;
 }
 
-/* I420 planes (FreeRDP's YUV buffers) into the NV12 picture the encoder takes */
+/* I420 or I444 planes (FreeRDP's YUV buffers) into the NV12 picture, or its 4:4:4 form, the
+ * encoder takes */
 WINPR_ATTR_NODISCARD
 static BOOL videotoolbox_encoder_copy(CVPixelBufferRef image, const BYTE **WINPR_RESTRICT pSrcYuv,
                                       const UINT32 *WINPR_RESTRICT pStride, UINT32 width,
-                                      UINT32 height)
+                                      UINT32 height, BOOL i444)
 {
+	const UINT32 cw = i444 ? width : width / 2;
+	const UINT32 ch = i444 ? height : height / 2;
 	if (CVPixelBufferLockBaseAddress(image, 0) != kCVReturnSuccess)
 		return FALSE;
 
@@ -1539,19 +1588,19 @@ static BOOL videotoolbox_encoder_copy(CVPixelBufferRef image, const BYTE **WINPR
 	BYTE *chroma = CVPixelBufferGetBaseAddressOfPlane(image, 1);
 	const size_t lumaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
 	const size_t chromaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
-	if (!luma || !chroma || (lumaStride < width) || (chromaStride < width) ||
+	if (!luma || !chroma || (lumaStride < width) || (chromaStride < 2ull * cw) ||
 	    (CVPixelBufferGetHeightOfPlane(image, 0) < height) ||
-	    (CVPixelBufferGetHeightOfPlane(image, 1) < height / 2))
+	    (CVPixelBufferGetHeightOfPlane(image, 1) < ch))
 		goto out;
 
 	for (UINT32 y = 0; y < height; y++)
 		memcpy(&luma[y * lumaStride], &pSrcYuv[0][1ull * y * pStride[0]], width);
-	for (UINT32 y = 0; y < height / 2; y++)
+	for (UINT32 y = 0; y < ch; y++)
 	{
 		const BYTE *u = &pSrcYuv[1][1ull * y * pStride[1]];
 		const BYTE *v = &pSrcYuv[2][1ull * y * pStride[2]];
 		BYTE *uv = &chroma[y * chromaStride];
-		for (UINT32 x = 0; x < width / 2; x++)
+		for (UINT32 x = 0; x < cw; x++)
 		{
 			uv[2 * x] = u[x];
 			uv[2 * x + 1] = v[x];
@@ -1594,8 +1643,7 @@ static int videotoolbox_compress(H264_CONTEXT *WINPR_RESTRICT h264,
 
 	CVPixelBufferRef image = nullptr;
 	CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(enc->session);
-	const OSType pixelFormat = enc->fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-	                                          : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	const OSType pixelFormat = videotoolbox_encoder_pixel_format(enc->i444, enc->fullRange);
 	const CVReturn cv = pool ? CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &image)
 	                         : CVPixelBufferCreate(kCFAllocatorDefault, width, height, pixelFormat,
 	                                               nullptr, &image);
@@ -1605,7 +1653,7 @@ static int videotoolbox_compress(H264_CONTEXT *WINPR_RESTRICT h264,
 		           videotoolbox_encoder_name(enc), (int)cv);
 		return -1;
 	}
-	if (!videotoolbox_encoder_copy(image, pSrcYuv, pStride, width, height))
+	if (!videotoolbox_encoder_copy(image, pSrcYuv, pStride, width, height, enc->i444))
 	{
 		CVPixelBufferRelease(image);
 		return -1;
@@ -1656,6 +1704,54 @@ static void videotoolbox_encoder_uninit(H264_CONTEXT *h264)
 	h264->pSystemData = nullptr;
 }
 
+/* one grey frame through the probe session: HEVC 4:4:4 is taken only when the stream it makes is
+ * 4:4:4 8-bit (the output callback checks the SPS), so a system that makes another stream leaves
+ * 4:4:4 to another encoder instead of sending it */
+WINPR_ATTR_NODISCARD
+static BOOL videotoolbox_encoder_probe_frame(H264_CONTEXT_VT_ENCODER *enc, UINT32 width,
+                                             UINT32 height)
+{
+	WINPR_ASSERT(enc);
+	WINPR_ASSERT(enc->session);
+
+	CVPixelBufferRef image = nullptr;
+	CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(enc->session);
+	if (!pool ||
+	    (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &image) !=
+	     kCVReturnSuccess) ||
+	    !image)
+		return FALSE;
+	BOOL rc = FALSE;
+	if (CVPixelBufferLockBaseAddress(image, 0) == kCVReturnSuccess)
+	{
+		for (size_t p = 0; p < 2; p++)
+		{
+			BYTE *plane = CVPixelBufferGetBaseAddressOfPlane(image, p);
+			if (plane)
+				memset(plane, 128,
+				       CVPixelBufferGetBytesPerRowOfPlane(image, p) *
+				           CVPixelBufferGetHeightOfPlane(image, p));
+		}
+		(void)CVPixelBufferUnlockBaseAddress(image, 0);
+		enc->length = 0;
+		enc->failed = FALSE;
+		const CMTime pts = CMTimeMake(0, 30);
+		OSStatus status = VTCompressionSessionEncodeFrame(
+		    enc->session, image, pts, CMTimeMake(1, 30), nullptr, nullptr, nullptr);
+		if (status == noErr)
+			status = VTCompressionSessionCompleteFrames(enc->session, pts);
+		rc = (status == noErr) && !enc->failed && (enc->length > 0);
+		if (!rc)
+			WLog_Print(enc->log, WLOG_WARN,
+			           "VideoToolbox HEVC encoder: no HEVC 4:4:4 8-bit from it (%" PRIu32
+			           "x%" PRIu32 "), another encoder takes it",
+			           width, height);
+	}
+	CVPixelBufferRelease(image);
+	enc->length = 0;
+	return rc;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL videotoolbox_encoder_init(H264_CONTEXT *h264)
 {
@@ -1671,7 +1767,8 @@ static BOOL videotoolbox_encoder_init(H264_CONTEXT *h264)
 	 * whether this system has an H.264 (or HEVC) encoder at all, so that registration can go on
 	 * to another backend if not. HEVC hardware encoders may not take a tiny picture. */
 	const UINT32 probeSize = h264->hevc ? 256 : 64;
-	if (!videotoolbox_encoder_create(h264, enc, probeSize, probeSize, 30, 1000000))
+	if (!videotoolbox_encoder_create(h264, enc, probeSize, probeSize, 30, 1000000) ||
+	    (enc->i444 && !videotoolbox_encoder_probe_frame(enc, probeSize, probeSize)))
 	{
 		videotoolbox_encoder_uninit(h264);
 		return FALSE;
@@ -1714,10 +1811,12 @@ static BOOL videotoolbox_init(H264_CONTEXT *h264)
 {
 	WINPR_ASSERT(h264);
 
-	/* the encoder: HEVC 4:2:0 at 8 bits only. The decoder takes HEVC Main, Main 10 and 4:4:4
-	 * (RExt) at 8 and 10 bits, as macOS decodes them (a client without another HEVC 4:4:4
-	 * decoder, the static macOS build, would else never offer 4:4:4 and get 4:2:0). */
-	if (h264->Compressor && (h264->hevc444 || (h264->hevcBitDepth > 8)))
+	/* the encoder: HEVC 4:2:0 and 4:4:4 at 8 bits, in hardware. Not 10 bits: asked for 4:4:4
+	 * 10-bit VideoToolbox sends 8-bit, so another encoder (Kvazaar, x265) takes 10-bit. The
+	 * decoder takes HEVC Main, Main 10 and 4:4:4 (RExt) at 8 and 10 bits, as macOS decodes them
+	 * (a client without another HEVC 4:4:4 decoder, the static macOS build, would else never
+	 * offer 4:4:4 and get 4:2:0). */
+	if (h264->Compressor && (h264->hevcBitDepth > 8))
 		return FALSE;
 
 	if (h264->Compressor)
