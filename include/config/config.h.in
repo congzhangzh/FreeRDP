@@ -82,6 +82,7 @@
 #cmakedefine WITH_RDPEUDP_SERVER
 
 #cmakedefine WITH_FFMPEG_HWACCEL
+#cmakedefine WITH_FFMPEG_D3D11VA_HEVC444
 
 #cmakedefine WITH_CHANNELS
 #cmakedefine WITH_CLIENT_CHANNELS

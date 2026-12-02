@@ -25,7 +25,8 @@
 #include <freerdp/config.h>
 #include <freerdp/codec/h264.h>
 
-/* HEVC 4:2:0 decoded on the GPU through FFmpeg's D3D11VA (h264_ffmpeg.c g_Subsystem_D3D11VA) */
+/* HEVC decoded on the GPU through FFmpeg's D3D11VA (h264_ffmpeg.c g_Subsystem_D3D11VA): 4:2:0, and
+ * 4:4:4 with an FFmpeg that has D3D11VA HEVC RExt (WITH_FFMPEG_D3D11VA_HEVC444) */
 #if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL) && defined(WITH_VIDEO_FFMPEG) && \
     defined(WITH_GFX_AZURE)
 #define H264_WITH_D3D11VA
@@ -108,6 +109,9 @@ extern "C"
 		BOOL decoderNamed; /**< the log has named the decoder since it was selected */
 		const char* decoderName; /**< the decoder's name when the subsystem's is not enough
 		                          *   ("D3D11VA (<adapter>)"), process lifetime; nullptr: its */
+		char decoderLevel[256];  /**< which level of the codec choice chose the decoder, and why,
+		                          *   for the decoder line ("level 4: the GPU has DXVA HEVC Main
+		                          *   4:4:4 (it has: ...)"); "" when none said */
 		FREERDP_DECODE_HARDWARE encoderHardware; /* set by the subsystem that says */
 		UINT64 framesEncoded; /**< pictures the subsystem encoded (h264_subsystem_compress) */
 		BOOL encoded444;      /**< the last H.264 picture was AVC444's (avc444_compress) */

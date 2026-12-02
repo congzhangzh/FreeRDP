@@ -30,10 +30,10 @@
  *  and ID3D11VideoDevice (void* here, so this header needs no Windows one).
  *  @param adapter the adapter's name, UTF-8 ("" when it does not say)
  *  @param profiles its HEVC profiles by name ("Main, Main 10, Main 4:4:4"; "none")
- *  @return TRUE when it has the profile FFmpeg's D3D11VA decodes for @p bitDepth (Main for 8,
- *          Main 10 for 10) */
+ *  @return TRUE when it has the profile FFmpeg's D3D11VA decodes for @p bitDepth and @p i444
+ *          (dxva_hevc_wanted(): Main, Main 10, Main 4:4:4, Main 10 4:4:4) */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL h264_d3d11va_probe(void* device, void* videoDevice, UINT32 bitDepth,
+FREERDP_LOCAL BOOL h264_d3d11va_probe(void* device, void* videoDevice, UINT32 bitDepth, BOOL i444,
                                       char* adapter, size_t adapterSize, char* profiles,
                                       size_t profilesSize);
 

@@ -172,6 +172,13 @@ endif()
 cmake_dependent_option(
   WITH_FFMPEG_HWACCEL "[experimental] Use FFMPEG hardware acceleration" OFF "WITH_VIDEO_FFMPEG" OFF
 )
+# FFmpeg 8.1 decodes HEVC 4:4:4 (RExt) through D3D11VA only with a patch (rdp-release-kit carries
+# one): set this only when the FFmpeg linked has it, or every HEVC 4:4:4 picture falls to software
+# after a warning
+cmake_dependent_option(
+  WITH_FFMPEG_D3D11VA_HEVC444 "[experimental] FFmpeg decodes HEVC 4:4:4 through D3D11VA" OFF
+  "WIN32;WITH_FFMPEG_HWACCEL;WITH_GFX_AZURE" OFF
+)
 
 option(WITH_CAIRO "Use CAIRO image library for screen resizing" OFF)
 option(WITH_SWSCALE "Use SWScale image library for screen resizing" ON)

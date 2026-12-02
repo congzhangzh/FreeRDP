@@ -345,8 +345,12 @@ static void h264_last_decode_picture(H264_CONTEXT* h264)
 	char depth[16] = WINPR_C_ARRAY_INIT;
 	if (h264->bitDepth > 8)
 		(void)_snprintf(depth, sizeof(depth), " %" PRIu32 "-bit", h264->bitDepth);
-	WLog_Print(h264->log, WLOG_INFO, "%s%s decoder: %s (%s)", codec, depth,
-	           h264->lastDecode.backend ? h264->lastDecode.backend : "unknown", hardware);
+	/* and which level of the codec choice decided, when one said ("..., level 4: the GPU has
+	 * DXVA HEVC Main 4:4:4 (it has: Main, Main 10, ...)"; level 3: what this build has) */
+	const BOOL level = (h264->decoderLevel[0] != '\0');
+	WLog_Print(h264->log, WLOG_INFO, "%s%s decoder: %s (%s)%s%s", codec, depth,
+	           h264->lastDecode.backend ? h264->lastDecode.backend : "unknown", hardware,
+	           level ? ", " : "", level ? h264->decoderLevel : "");
 }
 
 INT32 h26X_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize, BYTE* pDstData,
@@ -1190,6 +1194,7 @@ static BOOL h264_context_init(H264_CONTEXT* h264)
 	h264->decoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
 	h264->decoderNamed = FALSE;
 	h264->decoderName = nullptr;
+	h264->decoderLevel[0] = '\0';
 	h264->encoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
 	if (!InitOnceExecuteOnce(&subsystems_once, h264_register_subsystems, nullptr, nullptr))
 		return FALSE;
@@ -1206,6 +1211,10 @@ static BOOL h264_context_init(H264_CONTEXT* h264)
 			h264->subsystem = subsystem;
 			return TRUE;
 		}
+		/* a subsystem may name itself before a later step fails (D3D11VA: the GPU has the
+		 * profile, then FFmpeg cannot open it): the next one names itself or keeps its own name.
+		 * decoderLevel stays: why the next one decodes (D3D11VA said it when it declined). */
+		h264->decoderName = nullptr;
 	}
 
 	return FALSE;

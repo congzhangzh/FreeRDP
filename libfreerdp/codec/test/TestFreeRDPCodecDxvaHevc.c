@@ -32,7 +32,8 @@
 		}                                                                    \
 	} while (0)
 
-/* dxva.h's DXVA_ModeHEVC_VLD_Main, _Main10, _Main_444, and H.264's DXVA_ModeH264_VLD_NoFGT */
+/* dxva.h's DXVA_ModeHEVC_VLD_Main, _Main10, _Main_444, _Main10_444, and H.264's
+ * DXVA_ModeH264_VLD_NoFGT */
 static const DXVA_HEVC_GUID main8 = { 0x5b11d51b,
 	                                  0x2f4c,
 	                                  0x4452,
@@ -45,6 +46,9 @@ static const DXVA_HEVC_GUID main444 = { 0x4008018f,
 	                                    0xf537,
 	                                    0x4b36,
 	                                    { 0x98, 0xcf, 0x61, 0xaf, 0x8a, 0x2c, 0x1a, 0x33 } };
+static const DXVA_HEVC_GUID main10_444 = {
+	0x0dabeffa, 0x4458, 0x4602, { 0xbc, 0x03, 0x07, 0x95, 0x65, 0x9d, 0x61, 0x7c }
+};
 static const DXVA_HEVC_GUID h264 = { 0x1b81be68,
 	                                 0xa0c7,
 	                                 0x11d3,
@@ -66,19 +70,37 @@ int TestFreeRDPCodecDxvaHevc(int argc, char* argv[])
 	const DXVA_HEVC_GUID gpu[] = { h264, main8, main444 };
 	CHECK(strcmp(dxva_hevc_profiles_text(gpu, ARRAYSIZE(gpu), text, sizeof(text)),
 	             "Main, Main 4:4:4") == 0);
-	CHECK(dxva_hevc_decodes(gpu, ARRAYSIZE(gpu), 8));
-	CHECK(!dxva_hevc_decodes(gpu, ARRAYSIZE(gpu), 10));
+	CHECK(dxva_hevc_decodes(gpu, ARRAYSIZE(gpu), 8, FALSE));
+	CHECK(!dxva_hevc_decodes(gpu, ARRAYSIZE(gpu), 10, FALSE));
+	/* ... and 4:4:4 8 bits (Main 4:4:4), not 10 (Main 10 4:4:4) */
+	CHECK(dxva_hevc_decodes(gpu, ARRAYSIZE(gpu), 8, TRUE));
+	CHECK(!dxva_hevc_decodes(gpu, ARRAYSIZE(gpu), 10, TRUE));
 
-	/* Main 10 alone: 10 bits only (FFmpeg asks Main for an 8-bit stream) */
+	/* Main 10 alone: 10 bits only (FFmpeg asks Main for an 8-bit stream), no 4:4:4 */
 	const DXVA_HEVC_GUID ten[] = { main10 };
-	CHECK(dxva_hevc_decodes(ten, ARRAYSIZE(ten), 10));
-	CHECK(!dxva_hevc_decodes(ten, ARRAYSIZE(ten), 8));
+	CHECK(dxva_hevc_decodes(ten, ARRAYSIZE(ten), 10, FALSE));
+	CHECK(!dxva_hevc_decodes(ten, ARRAYSIZE(ten), 8, FALSE));
+	CHECK(!dxva_hevc_decodes(ten, ARRAYSIZE(ten), 10, TRUE));
+
+	/* Main 10 4:4:4 alone (an RTX 5070 has it, with Main 4:4:4): 4:4:4 10 bits only */
+	const DXVA_HEVC_GUID ten444[] = { main10_444 };
+	CHECK(strcmp(dxva_hevc_profiles_text(ten444, ARRAYSIZE(ten444), text, sizeof(text)),
+	             "Main 10 4:4:4") == 0);
+	CHECK(dxva_hevc_decodes(ten444, ARRAYSIZE(ten444), 10, TRUE));
+	CHECK(!dxva_hevc_decodes(ten444, ARRAYSIZE(ten444), 8, TRUE));
+	CHECK(!dxva_hevc_decodes(ten444, ARRAYSIZE(ten444), 10, FALSE));
+
+	/* the profile each stream asks for, by name */
+	CHECK(strcmp(dxva_hevc_wanted(8, FALSE), "Main") == 0);
+	CHECK(strcmp(dxva_hevc_wanted(10, FALSE), "Main 10") == 0);
+	CHECK(strcmp(dxva_hevc_wanted(8, TRUE), "Main 4:4:4") == 0);
+	CHECK(strcmp(dxva_hevc_wanted(10, TRUE), "Main 10 4:4:4") == 0);
 
 	/* no HEVC at all, or nothing */
 	const DXVA_HEVC_GUID none[] = { h264 };
 	CHECK(strcmp(dxva_hevc_profiles_text(none, ARRAYSIZE(none), text, sizeof(text)), "none") == 0);
 	CHECK(strcmp(dxva_hevc_profiles_text(nullptr, 0, text, sizeof(text)), "none") == 0);
-	CHECK(!dxva_hevc_decodes(nullptr, 0, 8));
+	CHECK(!dxva_hevc_decodes(nullptr, 0, 8, FALSE));
 
 	/* a list longer than the text: cut at a whole name */
 	char small[12] = WINPR_C_ARRAY_INIT;

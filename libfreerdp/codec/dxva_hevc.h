@@ -44,9 +44,15 @@ FREERDP_LOCAL const char* dxva_hevc_profile_name(const DXVA_HEVC_GUID* guid);
 FREERDP_LOCAL const char* dxva_hevc_profiles_text(const DXVA_HEVC_GUID* guids, size_t count,
                                                   char* text, size_t size);
 
-/** Whether @p guids has the profile FFmpeg's D3D11VA decodes for a stream of @p bitDepth:
- * Main (8) or Main 10 (10). FFmpeg 8.1 has no RExt (4:4:4) on DXVA: 4:4:4 is never asked here. */
+/** The DXVA HEVC profile FFmpeg's D3D11VA asks for a stream of @p bitDepth (8, 10) and chroma
+ * (@p i444: 4:4:4, else 4:2:0): "Main", "Main 10", "Main 4:4:4" or "Main 10 4:4:4". The 4:4:4
+ * ones need an FFmpeg with D3D11VA HEVC RExt (WITH_FFMPEG_D3D11VA_HEVC444). */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL dxva_hevc_decodes(const DXVA_HEVC_GUID* guids, size_t count, UINT32 bitDepth);
+FREERDP_LOCAL const char* dxva_hevc_wanted(UINT32 bitDepth, BOOL i444);
+
+/** Whether @p guids has the profile dxva_hevc_wanted() names for @p bitDepth and @p i444. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL dxva_hevc_decodes(const DXVA_HEVC_GUID* guids, size_t count, UINT32 bitDepth,
+                                     BOOL i444);
 
 #endif /* FREERDP_LIB_CODEC_DXVA_HEVC_H */

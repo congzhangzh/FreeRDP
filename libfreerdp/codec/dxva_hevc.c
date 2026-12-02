@@ -100,9 +100,22 @@ const char* dxva_hevc_profiles_text(const DXVA_HEVC_GUID* guids, size_t count, c
 	return text;
 }
 
-BOOL dxva_hevc_decodes(const DXVA_HEVC_GUID* guids, size_t count, UINT32 bitDepth)
+/* profiles[]: Main, Main 10, Main 4:4:4, Main 10 4:4:4 (FFmpeg's dxva2.c asks for these) */
+static const DXVA_HEVC_GUID* wanted(UINT32 bitDepth, BOOL i444)
 {
-	const DXVA_HEVC_GUID* want = (bitDepth > 8) ? &profiles[1].guid : &profiles[0].guid;
+	if (i444)
+		return (bitDepth > 8) ? &profiles[9].guid : &profiles[7].guid;
+	return (bitDepth > 8) ? &profiles[1].guid : &profiles[0].guid;
+}
+
+const char* dxva_hevc_wanted(UINT32 bitDepth, BOOL i444)
+{
+	return dxva_hevc_profile_name(wanted(bitDepth, i444));
+}
+
+BOOL dxva_hevc_decodes(const DXVA_HEVC_GUID* guids, size_t count, UINT32 bitDepth, BOOL i444)
+{
+	const DXVA_HEVC_GUID* want = wanted(bitDepth, i444);
 	for (size_t x = 0; guids && (x < count); x++)
 	{
 		if (same(&guids[x], want))

@@ -57,7 +57,7 @@ static void adapter_name(ID3D11Device* device, char* adapter, size_t size)
 	IDXGIDevice_Release(dxgi);
 }
 
-BOOL h264_d3d11va_probe(void* device, void* videoDevice, UINT32 bitDepth, char* adapter,
+BOOL h264_d3d11va_probe(void* device, void* videoDevice, UINT32 bitDepth, BOOL i444, char* adapter,
                         size_t adapterSize, char* profiles, size_t profilesSize)
 {
 	WINPR_ASSERT(adapter && (adapterSize > 0));
@@ -80,5 +80,5 @@ BOOL h264_d3d11va_probe(void* device, void* videoDevice, UINT32 bitDepth, char* 
 			memcpy(&guids[count++], &g, sizeof(g));
 	}
 	(void)dxva_hevc_profiles_text(guids, count, profiles, profilesSize);
-	return dxva_hevc_decodes(guids, count, bitDepth);
+	return dxva_hevc_decodes(guids, count, bitDepth, i444);
 }
