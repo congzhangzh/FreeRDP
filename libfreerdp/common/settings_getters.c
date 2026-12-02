@@ -1853,6 +1853,9 @@ UINT32 freerdp_settings_get_uint32(WINPR_ATTR_UNUSED const rdpSettings* settings
 		case FreeRDP_GfxCodecAV2Profile:
 			return settings->GfxCodecAV2Profile;
 
+		case FreeRDP_GfxCodecChromaNamed:
+			return settings->GfxCodecChromaNamed;
+
 		case FreeRDP_GfxCodecOrder:
 			return settings->GfxCodecOrder;
 
@@ -2334,6 +2337,10 @@ BOOL freerdp_settings_set_uint32(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_GfxCodecAV2Profile:
 			settings->GfxCodecAV2Profile = cnv.c;
+			break;
+
+		case FreeRDP_GfxCodecChromaNamed:
+			settings->GfxCodecChromaNamed = cnv.c;
 			break;
 
 		case FreeRDP_GfxCodecOrder:

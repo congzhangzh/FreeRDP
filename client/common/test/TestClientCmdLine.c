@@ -459,6 +459,64 @@ static BOOL check_settings_gfx_hevc_av1_avc420(rdpSettings* settings)
 #endif
 #endif
 
+/* What /gfx names is kept (Boss Cong, 2026-12-02: "once specified, no fallback"): the strict
+ * check is on whenever a codec is named, off with -gfx-codec-strict or with none named; and the
+ * codecs whose chroma was named are known (a bare HEVC names none) */
+static BOOL check_strict(const rdpSettings* settings, BOOL strict, UINT32 chromaNamed)
+{
+	BOOL result = TRUE;
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecStrict) != strict)
+	{
+		TEST_FAILURE("Expected GfxCodecStrict = %d!\n", strict);
+		result = FALSE;
+	}
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecChromaNamed) != chromaNamed)
+	{
+		TEST_FAILURE("Expected GfxCodecChromaNamed = 0x%08" PRIx32 ", got 0x%08" PRIx32 "!\n",
+		             chromaNamed,
+		             freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecChromaNamed));
+		result = FALSE;
+	}
+	return result;
+}
+
+static BOOL check_strict_none(rdpSettings* settings)
+{
+	return check_strict(settings, FALSE, 0);
+}
+
+#if defined(WITH_GFX_AZURE)
+static BOOL check_strict_hevc_i444(rdpSettings* settings)
+{
+	return check_strict(settings, TRUE, 1u << RDPGFX_CODEC_ORDER_HEVC);
+}
+
+static BOOL check_strict_hevc_bare(rdpSettings* settings)
+{
+	return check_strict(settings, TRUE, 0) &&
+	       freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
+}
+
+static BOOL check_strict_hevc_i444_off(rdpSettings* settings)
+{
+	return check_strict(settings, FALSE, 1u << RDPGFX_CODEC_ORDER_HEVC);
+}
+#endif
+
+#if defined(WITH_GFX_AV1)
+static BOOL check_strict_av1_i420(rdpSettings* settings)
+{
+	return check_strict(settings, TRUE, 1u << RDPGFX_CODEC_ORDER_AV1);
+}
+#endif
+
+#if defined(WITH_GFX_H264)
+static BOOL check_strict_avc420(rdpSettings* settings)
+{
+	return check_strict(settings, TRUE, 0);
+}
+#endif
+
 /* the default: no codec picked, both AV codecs offered, in the clients' own order */
 static BOOL check_settings_gfx_av_default(rdpSettings* settings)
 {
@@ -1223,12 +1281,54 @@ static const test tests[] = {
 	  nullptr,
 	  { "testfreerdp", "/gfx:HEVC:i444:9", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_strict_hevc_i444,
+	  { "testfreerdp", "/gfx:HEVC:i444:10", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_strict_hevc_bare,
+	  { "testfreerdp", "/gfx:HEVC", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_strict_hevc_i444,
+	  { "testfreerdp", "/gfx:HEVC:i444", "+gfx-codec-strict", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_strict_hevc_i444_off,
+	  { "testfreerdp", "/gfx:HEVC:i444", "-gfx-codec-strict", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
 #if defined(WITH_GFX_AV1) && defined(WITH_GFX_H264)
 	{ 0,
 	  check_settings_gfx_hevc_av1_avc420,
 	  { "testfreerdp", "/gfx:HEVC:i420,AV1,AVC420", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #endif
+#endif
+	{ 0,
+	  check_strict_none,
+	  { "testfreerdp", "/gfx", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_strict_none,
+	  { "testfreerdp", "/gfx", "+gfx-codec-strict", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#if defined(WITH_GFX_AV2)
+	{ 0,
+	  check_strict_none,
+	  { "testfreerdp", "/gfx:AV2:off", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
+#if defined(WITH_GFX_AV1)
+	{ 0,
+	  check_strict_av1_i420,
+	  { "testfreerdp", "/gfx:AV1:i420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
+#if defined(WITH_GFX_H264)
+	{ 0,
+	  check_strict_avc420,
+	  { "testfreerdp", "/gfx:AVC420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
 #endif
 #if defined(WITH_GFX_AV1) && defined(WITH_GFX_AV2)
 	{ 0,

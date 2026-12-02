@@ -670,6 +670,119 @@ static void rdpgfx_hevc_10bit_refuse(RDPGFX_PLUGIN* gfx, BOOL i444)
 }
 #endif
 
+/* A codec /gfx named, in the form it was named (FreeRDP_GfxCodecChromaNamed: HEVC:i444 is 4:4:4,
+ * a bare HEVC either chroma): its name as people read it, and whether this computer decodes it */
+static BOOL rdpgfx_named_decodable(RDPGFX_PLUGIN* gfx, UINT32 codec, char* name, size_t size)
+{
+	WINPR_ASSERT(gfx);
+	rdpContext* ctx = gfx->rdpcontext;
+	const rdpSettings* settings = ctx->settings;
+	const UINT32 named = freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecChromaNamed);
+	const BOOL chroma = (named & (1u << codec)) != 0;
+	BOOL i444 = FALSE;
+	const char* what = "";
+	FreeRDP_CodecFlags flag = 0;
+	switch (codec)
+	{
+		case RDPGFX_CODEC_ORDER_HEVC:
+			i444 = chroma && freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
+			what = "HEVC";
+			flag = i444 ? FREERDP_CODEC_HEVC_I444 : FREERDP_CODEC_HEVC_I420;
+			break;
+		case RDPGFX_CODEC_ORDER_AV1:
+			i444 =
+			    chroma && (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV1Profile) == 1);
+			what = "AV1";
+			flag = i444 ? FREERDP_CODEC_AV1_I444 : FREERDP_CODEC_AV1_I420;
+			break;
+		case RDPGFX_CODEC_ORDER_AV2:
+			i444 =
+			    chroma && (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile) == 1);
+			what = "AV2";
+			flag = i444 ? FREERDP_CODEC_AV2_I444 : FREERDP_CODEC_AV2_I420;
+			break;
+		case RDPGFX_CODEC_ORDER_AVC420:
+			(void)_snprintf(name, size, "AVC420");
+			return freerdp_codec_supported(ctx, FREERDP_CODEC_AVC420, FALSE);
+		case RDPGFX_CODEC_ORDER_AVC444:
+			(void)_snprintf(name, size, "AVC444");
+			return freerdp_codec_supported(ctx, FREERDP_CODEC_AVC444, FALSE);
+		case RDPGFX_CODEC_ORDER_RFX:
+			(void)_snprintf(name, size, "RemoteFX");
+			return TRUE;
+		case RDPGFX_CODEC_ORDER_PROGRESSIVE:
+			(void)_snprintf(name, size, "progressive");
+			return TRUE;
+		default:
+			(void)_snprintf(name, size, "codec %" PRIu32, codec);
+			return TRUE;
+	}
+	(void)_snprintf(name, size, "%s%s", what, chroma ? (i444 ? " 4:4:4" : " 4:2:0") : "");
+	return freerdp_codec_supported(ctx, flag, FALSE);
+}
+
+/* The codecs /gfx named, with the strict check on (a codec named, no -gfx-codec-strict): when
+ * this computer decodes none of them in the form named, the session does not start and the log
+ * says what was asked, what is missing and what it decodes instead. Offering what was not asked
+ * for would be a fallback (Boss Cong, 2026-12-02: "once specified, no fallback"). The 10-bit
+ * HEVC case is rdpgfx_hevc_10bit_refuse's. TRUE: refused. */
+static BOOL rdpgfx_named_refuse(RDPGFX_PLUGIN* gfx)
+{
+	WINPR_ASSERT(gfx);
+	rdpContext* ctx = gfx->rdpcontext;
+	if (!freerdp_settings_get_bool(ctx->settings, FreeRDP_GfxCodecStrict))
+		return FALSE;
+
+	char asked[160] = WINPR_C_ARRAY_INIT;
+	size_t used = 0;
+	UINT32 order = freerdp_settings_get_uint32(ctx->settings, FreeRDP_GfxCodecOrder);
+	for (size_t x = 0; x < RDPGFX_CODEC_ORDER_MAX_SLOTS; x++, order >>= 4)
+	{
+		const UINT32 codec = order & 0x0F;
+		if (codec == RDPGFX_CODEC_ORDER_END)
+			break;
+		char name[32] = WINPR_C_ARRAY_INIT;
+		if (rdpgfx_named_decodable(gfx, codec, name, sizeof(name)))
+			return FALSE;
+		const int rc =
+		    _snprintf(&asked[used], sizeof(asked) - used, "%s%s", (used > 0) ? " or " : "", name);
+		if ((rc > 0) && ((size_t)rc < sizeof(asked) - used))
+			used += (size_t)rc;
+	}
+	if (used == 0)
+		return FALSE; /* nothing named */
+
+	/* what it decodes, as /gfx names it */
+	const struct
+	{
+		FreeRDP_CodecFlags codec;
+		const char* name;
+	} forms[] = {
+		{ FREERDP_CODEC_HEVC_I444, "HEVC:i444" }, { FREERDP_CODEC_HEVC_I420, "HEVC:i420" },
+		{ FREERDP_CODEC_AV1_I444, "AV1:i444" },   { FREERDP_CODEC_AV1_I420, "AV1:i420" },
+		{ FREERDP_CODEC_AV2_I444, "AV2:i444" },   { FREERDP_CODEC_AV2_I420, "AV2:i420" },
+		{ FREERDP_CODEC_AVC444, "AVC444" },       { FREERDP_CODEC_AVC420, "AVC420" }
+	};
+	char decodes[160] = WINPR_C_ARRAY_INIT;
+	size_t have = 0;
+	for (size_t x = 0; x < ARRAYSIZE(forms); x++)
+	{
+		if (!freerdp_codec_supported(ctx, forms[x].codec, FALSE))
+			continue;
+		const int rc = _snprintf(&decodes[have], sizeof(decodes) - have, "%s, ", forms[x].name);
+		if ((rc > 0) && ((size_t)rc < sizeof(decodes) - have))
+			have += (size_t)rc;
+	}
+	WLog_Print(gfx->base.log, WLOG_ERROR,
+	           "This computer can't decode %s, the codec you named with /gfx, so the client did "
+	           "not start. It decodes %sRFX: name one of those, leave the codec out to let the "
+	           "server choose, or add -gfx-codec-strict to take what the server sends.",
+	           asked, decodes);
+	freerdp_set_last_error_if_not(ctx, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
+	(void)freerdp_abort_connect_context(ctx);
+	return TRUE;
+}
+
 /**
  * Function description
  *
@@ -734,6 +847,8 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 		}
 	}
 #endif
+	if (rdpgfx_named_refuse(gfx))
+		return ERROR_CANCELLED;
 
 	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_8))
 	{

@@ -2314,15 +2314,19 @@ static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT
 	if (!codecNamed && !freerdp_client_gfx_set_default_order(settings))
 		return -1;
 
-	/* /gfx-codec-strict keeps the codecs named in /gfx; with none named it has nothing to keep */
+	/* What the user names in /gfx (a codec, its chroma, its bit depth) is what the session gets,
+	 * or it ends with the reason (Boss Cong, 2026-12-02: "once specified, no fallback"): the
+	 * strict check is on whenever a codec is named. -gfx-codec-strict lets the server choose
+	 * another; with no codec named (a bare /gfx, the clients' default order) the server decides
+	 * and there is nothing to keep. */
 	{
 		const COMMAND_LINE_ARGUMENT_A* strict = CommandLineFindArgumentA(args, "gfx-codec-strict");
-		const BOOL on = strict && ((strict->Flags & COMMAND_LINE_ARGUMENT_PRESENT) != 0) &&
-		                (strict->Value != nullptr);
-		if (on && !codecNamed)
+		const BOOL given = strict && ((strict->Flags & COMMAND_LINE_ARGUMENT_PRESENT) != 0);
+		const BOOL off = given && (strict->Value == nullptr);
+		if (given && !off && !codecNamed)
 			WLog_WARN(TAG, "/gfx-codec-strict: no codec named with /gfx, nothing to keep: "
 			               "the check is off (name one, e.g. /gfx:HEVC:i444)");
-		if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecStrict, on && codecNamed))
+		if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecStrict, codecNamed && !off))
 			return -1;
 	}
 
@@ -2672,6 +2676,9 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 			BOOL codecSelected = FALSE;
 			UINT32 order = 0;
 			size_t slots = 0;
+			/* the codecs whose chroma is named (HEVC:i444, AV1:i420): a bare HEVC or AV1 names
+			 * the codec only, the best chroma this client decodes (FreeRDP_GfxCodecChromaNamed) */
+			UINT32 chromaNamed = 0;
 
 			for (size_t x = 0; x < count; x++)
 			{
@@ -2801,6 +2808,7 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						{
 							enabled = TRUE;
 							profile = i444 ? 1 : 0;
+							chromaNamed |= 1u << RDPGFX_CODEC_ORDER_AV1;
 						}
 					}
 					else
@@ -2846,6 +2854,7 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						{
 							enabled = TRUE;
 							profile = i444 ? 1 : 0;
+							chromaNamed |= 1u << RDPGFX_CODEC_ORDER_AV2;
 						}
 					}
 					else
@@ -2884,6 +2893,7 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 							/* :8 the client does not say it decodes 10-bit (no FRDP_3), :10 it
 							 * must be able to; none, the best it decodes */
 							GfxHEVC = TRUE;
+							chromaNamed |= 1u << RDPGFX_CODEC_ORDER_HEVC;
 							if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, TRUE) ||
 							    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
 							                               i444) ||
@@ -2945,6 +2955,9 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 					rc = COMMAND_LINE_ERROR;
 #endif
 				if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecOrder, order))
+					rc = COMMAND_LINE_ERROR;
+				if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecChromaNamed,
+				                                 chromaNamed))
 					rc = COMMAND_LINE_ERROR;
 			}
 			if (codecNamed)

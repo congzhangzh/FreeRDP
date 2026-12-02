@@ -43,7 +43,10 @@ static int failures = 0;
 #define HALF (SURFACE / 2)
 
 #if defined(WITH_GFX_AZURE)
-/* /gfx:HEVC:i444:10,AV1:i420 with /gfx-codec-strict */
+/* the codecs whose chroma the next setup() names: HEVC:i444 and AV1:i420, not a bare HEVC */
+static UINT32 setupNamed = (1u << RDPGFX_CODEC_ORDER_HEVC) | (1u << RDPGFX_CODEC_ORDER_AV1);
+
+/* /gfx:HEVC:i444:10,AV1:i420, the strict check on */
 static BOOL setup(GFX_STRICT* strict, BOOL on, UINT32 order, BOOL hevc444, UINT32 depth)
 {
 	rdpSettings* settings = freerdp_settings_new(0);
@@ -53,6 +56,7 @@ static BOOL setup(GFX_STRICT* strict, BOOL on, UINT32 order, BOOL hevc444, UINT3
 	          freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444, hevc444) &&
 	          freerdp_settings_set_uint32(settings, FreeRDP_GfxHEVCBitDepth, depth) &&
 	          freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV1Profile, 0) &&
+	          freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecChromaNamed, setupNamed) &&
 	          freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecOrder, order);
 	if (rc)
 		rc = gfx_strict_init(strict, settings);
@@ -193,6 +197,30 @@ static void test_other_codec(void)
 #endif
 }
 
+/* a bare /gfx:HEVC names the codec, not its chroma (FreeRDP_GfxCodecHEVC444 on: the best this
+ * client decodes): HEVC 4:2:0 keeps the session, in the caps and in the frames; another codec
+ * still ends it */
+static void test_bare_hevc(void)
+{
+	GFX_STRICT strict = { 0 };
+	char came[160] = { 0 };
+	setupNamed = 0;
+	CHECK(setup(&strict, TRUE, RDPGFX_CODEC_ORDER_HEVC, TRUE, 0));
+	setupNamed = (1u << RDPGFX_CODEC_ORDER_HEVC) | (1u << RDPGFX_CODEC_ORDER_AV1);
+	CHECK(strcmp(strict.asked, "HEVC") == 0);
+	(void)fprintf(stderr, "bare HEVC asked: %s\n", strict.asked);
+	CHECK(gfx_strict_caps(&strict, RDPGFX_CAPVERSION_115, RDPGFX_CAPS_FLAG_HEVC_ENABLE, 0, came,
+	                      sizeof(came)) == GFX_STRICT_OK);
+	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_HEVC420, SURFACE, SURFACE, 3000, came,
+	                       sizeof(came)) == GFX_STRICT_OK);
+	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_HEVC444, SURFACE, SURFACE, 3100, came,
+	                       sizeof(came)) == GFX_STRICT_OK);
+	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_AVC420, SURFACE, SURFACE, 3200, came,
+	                       sizeof(came)) == GFX_STRICT_MISMATCH);
+	CHECK(gfx_strict_caps(&strict, RDPGFX_CAPVERSION_107, 0, 0, came, sizeof(came)) ==
+	      GFX_STRICT_MISMATCH);
+}
+
 #endif
 
 int TestGdiGfxStrict(int argc, char* argv[])
@@ -205,6 +233,7 @@ int TestGdiGfxStrict(int argc, char* argv[])
 	test_lossless_fallback();
 	test_windows_mix();
 	test_other_codec();
+	test_bare_hevc();
 #else
 	(void)fprintf(stderr,
 	              "TestGdiGfxStrict: built without HEVC (WITH_GFX_AZURE), its cases skipped\n");

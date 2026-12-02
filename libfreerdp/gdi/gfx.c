@@ -62,9 +62,10 @@ static UINT gdi_CapsConfirm(RdpgfxClientContext* context, const RDPGFX_CAPS_CONF
 	                    GetTickCount64(), offers, sizeof(offers)) != GFX_STRICT_MISMATCH)
 		return CHANNEL_RC_OK;
 	WLog_ERR(TAG,
-	         "This server can't send %s (it offers %s), so the session was not started because "
-	         "/gfx-codec-strict is on. Ask for a codec it can send, or connect without "
-	         "/gfx-codec-strict.",
+	         "This server can't send %s (it offers %s), so the session was not started: you "
+	         "named it with /gfx, and a codec you name is never swapped for another. Ask for a "
+	         "codec it can send, leave the codec out to let the server choose, or add "
+	         "-gfx-codec-strict to take what it sends.",
 	         strict->asked, offers);
 	gdi_strict_end(gdi);
 	return ERROR_CANCELLED;
@@ -92,12 +93,11 @@ static BOOL gdi_strict_frame(rdpGdi* gdi, const RDPGFX_SURFACE_COMMAND* cmd,
 			         area, surfaceArea, strict->losslessRun);
 			return TRUE;
 		case GFX_STRICT_MISMATCH:
-			WLog_ERR(
-			    TAG,
-			    "The server switched from %s to %s (for example after a resize or a slow "
-			    "moment), so the session was ended because /gfx-codec-strict is on. Reconnect, "
-			    "or connect without /gfx-codec-strict.",
-			    strict->asked, came);
+			WLog_ERR(TAG,
+			         "The server switched from %s to %s (for example after a resize or a slow "
+			         "moment), so the session was ended: you named %s with /gfx. Reconnect, or add "
+			         "-gfx-codec-strict to take what the server sends.",
+			         strict->asked, came, strict->asked);
 			gdi_strict_end(gdi);
 			return FALSE;
 		case GFX_STRICT_OK:
@@ -1154,18 +1154,18 @@ static UINT gdi_SurfaceCommand_HEVC(rdpGdi* gdi, RdpgfxClientContext* context,
 			if (got < strict->hevcDepth)
 				WLog_ERR(TAG,
 				         "The server sent %" PRIu32 "-bit HEVC, but you asked for %" PRIu32
-				         "-bit (HEVC:%s:%" PRIu32 "), so the session was ended because "
-				         "/gfx-codec-strict is on. The server may be older or set to 8-bit "
-				         "(hevc:bit-depth:8), or connect with HEVC:%s:%" PRIu32
-				         " or without /gfx-codec-strict.",
-				         got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got);
+				         "-bit (HEVC:%s:%" PRIu32 "): the server allows at most %" PRIu32
+				         "-bit, so the session was ended. Connect with HEVC:%s:%" PRIu32
+				         ", or leave the bit depth out (HEVC:%s) to take what the server sends.",
+				         got, strict->hevcDepth, chroma, strict->hevcDepth, got, chroma, got,
+				         chroma);
 			else
 				WLog_ERR(TAG,
 				         "The server sent %" PRIu32 "-bit HEVC, but you asked for %" PRIu32
-				         "-bit (HEVC:%s:%" PRIu32 "), so the session was ended because "
-				         "/gfx-codec-strict is on. Connect with HEVC:%s:%" PRIu32
-				         " or without /gfx-codec-strict.",
-				         got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got);
+				         "-bit (HEVC:%s:%" PRIu32 "), so the session was ended. Connect with "
+				         "HEVC:%s:%" PRIu32 ", or leave the bit depth out (HEVC:%s) to take what "
+				         "the server sends.",
+				         got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got, chroma);
 			gdi_strict_end(gdi);
 			return ERROR_CANCELLED;
 		}
