@@ -149,6 +149,34 @@ int TestShadowCapsOrder(int argc, char* argv[])
 		rc = -1;
 	}
 
+	/* a strict FreeRDP client with /gfx:HEVC:i420,AVC420 offers 8.1 with AVC420 and 11.2+ with
+	 * HEVC and AVC off: a server without HEVC takes 8.1 (AVC420), one with HEVC 11.x; with
+	 * /gfx:AVC444 (AVC on in 11.x) 8.1 never goes first */
+	SETS(strict, RDPGFX_CAPVERSION_81, RDPGFX_CAPVERSION_112, RDPGFX_CAPVERSION_115);
+	strict[0].flags = RDPGFX_CAPS_FLAG_AVC420_ENABLED | RDPGFX_CAPS_FLAG_SMALL_CACHE;
+	strict[1].flags = RDPGFX_CAPS_FLAG_AVC_DISABLED | RDPGFX_CAPS_FLAG_HEVC_ENABLE;
+	strict[2].flags = RDPGFX_CAPS_FLAG_AVC_DISABLED | RDPGFX_CAPS_FLAG_HEVC_ENABLE;
+	{
+		const BOOL noHevc =
+		    shadow_caps_81_first(strict, ARRAYSIZE(strict), RDPGFX_CAPVERSION_115, FALSE);
+		const BOOL hevc =
+		    shadow_caps_81_first(strict, ARRAYSIZE(strict), RDPGFX_CAPVERSION_115, TRUE);
+		strict[2].flags &= ~RDPGFX_CAPS_FLAG_AVC_DISABLED;
+		const BOOL avcOn =
+		    shadow_caps_81_first(strict, ARRAYSIZE(strict), RDPGFX_CAPVERSION_115, FALSE);
+		strict[2].flags |= RDPGFX_CAPS_FLAG_AVC_DISABLED;
+		strict[0].flags = 0;
+		const BOOL no81 =
+		    shadow_caps_81_first(strict, ARRAYSIZE(strict), RDPGFX_CAPVERSION_115, FALSE);
+		const BOOL ok = noHevc && !hevc && !avcOn && !no81;
+		(void)fprintf(stderr,
+		              "%s 8.1 first: HEVC off %d, HEVC on %d, 11.5 with AVC %d, 8.1 without "
+		              "AVC420 %d\n",
+		              ok ? "ok  " : "FAIL", noHevc, hevc, avcOn, no81);
+		if (!ok)
+			rc = -1;
+	}
+
 	return rc;
 }
 #else

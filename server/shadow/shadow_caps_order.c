@@ -97,6 +97,36 @@ size_t shadow_caps_client_order(const RDPGFX_CAPSET* sets, size_t setCount, cons
 	return n;
 }
 
+BOOL shadow_caps_81_first(const RDPGFX_CAPSET* sets, size_t setCount, UINT32 version, BOOL hevcOn)
+{
+	WINPR_ASSERT(sets || (setCount == 0));
+	WINPR_UNUSED(hevcOn);
+
+	BOOL avc81 = FALSE;
+	const RDPGFX_CAPSET* set = nullptr;
+	for (size_t x = 0; x < setCount; x++)
+	{
+		if ((sets[x].version == RDPGFX_CAPVERSION_81) &&
+		    ((sets[x].flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED) != 0))
+			avc81 = TRUE;
+		if (sets[x].version == version)
+			set = &sets[x];
+	}
+	if (!avc81 || !set || (version < RDPGFX_CAPVERSION_10))
+		return FALSE;
+#if defined(WITH_GFX_AZURE)
+	if (version > RDPGFX_CAPVERSION_115)
+		return FALSE;
+	if (hevcOn && (version >= RDPGFX_CAPVERSION_112) &&
+	    ((set->flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE) != 0))
+		return FALSE;
+#else
+	if (version > RDPGFX_CAPVERSION_107)
+		return FALSE;
+#endif
+	return (set->flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) != 0;
+}
+
 UINT32 shadow_caps_hevc_flags(const RDPGFX_CAPSET* sets, size_t setCount)
 {
 	WINPR_ASSERT(sets || (setCount == 0));
