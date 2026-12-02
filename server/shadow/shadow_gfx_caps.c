@@ -97,12 +97,28 @@ BOOL shadow_gfx_hevc_client_named_444(const RDPGFX_CAPSET* sets, size_t count, B
 	return offers444 && !offers420;
 }
 
-BOOL shadow_gfx_hevc_chroma(BOOL ceiling444, BOOL serverNamed444, BOOL any444, BOOL clientNamed444,
-                            BOOL open444, SHADOW_HEVC_CHROMA_WHY* why)
+BOOL shadow_gfx_hevc_client_offers_444(const RDPGFX_CAPSET* sets, size_t count)
+{
+	for (size_t x = 0; sets && (x < count); x++)
+	{
+		const UINT32 both = RDPGFX_CAPS_FLAG_HEVC_ENABLE | RDPGFX_CAPS_FLAG_HEVC_I444;
+		if ((sets[x].version == RDPGFX_CAPVERSION_115) && ((sets[x].flags & both) == both))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+BOOL shadow_gfx_hevc_chroma(BOOL clientOffers444, BOOL ceiling444, BOOL serverNamed444, BOOL any444,
+                            BOOL clientNamed444, BOOL open444, SHADOW_HEVC_CHROMA_WHY* why)
 {
 	SHADOW_HEVC_CHROMA_WHY w = SHADOW_HEVC_CHROMA_RUNTIME;
 	BOOL i444 = open444;
-	if (!ceiling444)
+	if (!clientOffers444)
+	{
+		w = SHADOW_HEVC_CHROMA_CLIENT_420;
+		i444 = FALSE;
+	}
+	else if (!ceiling444)
 	{
 		w = SHADOW_HEVC_CHROMA_SERVER_CEILING;
 		i444 = FALSE;
@@ -131,6 +147,8 @@ const char* shadow_gfx_hevc_chroma_why_str(SHADOW_HEVC_CHROMA_WHY why)
 {
 	switch (why)
 	{
+		case SHADOW_HEVC_CHROMA_CLIENT_420:
+			return "the client offers 4:2:0 only";
 		case SHADOW_HEVC_CHROMA_SERVER_CEILING:
 			return "the server's ceiling (/gfx-hevc:i420)";
 		case SHADOW_HEVC_CHROMA_NO_ENCODER:
