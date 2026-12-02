@@ -224,6 +224,16 @@ static int round_trip(UINT32 profile)
 		              info.backend, (int)info.hardware);
 		goto fail;
 	}
+#if defined(__APPLE__) && defined(WITH_APPLE_VIDEOTOOLBOX)
+	/* the Mac encodes HEVC 4:2:0 and 4:4:4 8-bit in hardware (VideoToolbox), software encoders
+	 * only for what it can't */
+	if ((strcmp(info.backend, "VideoToolbox") != 0) ||
+	    (info.hardware != FREERDP_DECODE_HARDWARE_YES))
+	{
+		(void)fprintf(stderr, "HEVC %s: WRONG, want VideoToolbox in hardware\n", name);
+		goto fail;
+	}
+#endif
 	if (dec && freerdp_hevc_context_get_encode_info(dec, &info))
 	{
 		(void)fprintf(stderr, "HEVC %s: a decoder has no encode info\n", name);
