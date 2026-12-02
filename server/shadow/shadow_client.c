@@ -1654,14 +1654,21 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 		 * an open chroma (shadow_server_hevc_open_chroma, said at the start); a client that
 		 * named 4:4:4 and gets 4:2:0 ends its session with the reason, as it must */
 		SHADOW_HEVC_CHROMA_WHY why = SHADOW_HEVC_CHROMA_RUNTIME;
+		BOOL fromFrdp3 = FALSE;
+		const BOOL named444 = shadow_gfx_hevc_client_named_444(
+		    capsAdvertise->capsSets, capsAdvertise->capsSetCount, &fromFrdp3);
 		const BOOL hevc444 = shadow_gfx_hevc_chroma(
 		    wanted444, client->server->GfxHevc444Named,
-		    freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I444, TRUE),
-		    shadow_gfx_hevc_client_named_444(capsAdvertise->capsSets, capsAdvertise->capsSetCount),
+		    freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I444, TRUE), named444,
 		    client->server->GfxHevcOpen444, &why);
 		if (hevc)
-			WLog_INFO(TAG, "HEVC chroma %s, %s", hevc444 ? "4:4:4" : "4:2:0",
-			          shadow_gfx_hevc_chroma_why_str(why));
+		{
+			const BOOL byClient =
+			    (why == SHADOW_HEVC_CHROMA_CLIENT_NAMED) || (why == SHADOW_HEVC_CHROMA_RUNTIME);
+			WLog_INFO(TAG, "HEVC chroma %s, %s%s", hevc444 ? "4:4:4" : "4:2:0",
+			          shadow_gfx_hevc_chroma_why_str(why),
+			          !byClient ? "" : (fromFrdp3 ? " (FRDP_3)" : " (inferred from its offer)"));
+		}
 		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC, hevc))
 			return ERROR_INTERNAL_ERROR;
 		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC444, hevc444))

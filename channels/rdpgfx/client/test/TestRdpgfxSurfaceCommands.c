@@ -882,14 +882,15 @@ static BOOL test_hevc_offer(wStream* s)
 	return TRUE;
 }
 
-/* RDPGFX_CAPVERSION_FRDP_3 says "HEVC 10-bit": sent when HEVC is offered and every HEVC form
- * offered decodes 10 bits, always first in the list (a server takes the last set it knows, and
- * no server confirms this one), whatever the codec order. */
+/* RDPGFX_CAPVERSION_FRDP_3 says "HEVC 10-bit" when HEVC is offered and every HEVC form offered
+ * decodes 10 bits, and "the depth was named" when a depth was set (8: then never 10-bit); it is
+ * sent when it says one of them, always first in the list (a server takes the last set it knows,
+ * and no server confirms this one), whatever the codec order. */
 static BOOL test_hevc_10bit_offer(wStream* s)
 {
 	const UINT32 orders[] = { 0, RDPGFX_CODEC_ORDER_HEVC | (RDPGFX_CODEC_ORDER_AVC444 << 4),
 		                      RDPGFX_CODEC_ORDER_AVC444 | (RDPGFX_CODEC_ORDER_HEVC << 4) };
-	const UINT32 depths[] = { 0, 8 }; /* the best, or 8-bit asked for: then never FRDP_3 */
+	const UINT32 depths[] = { 0, 8 }; /* the best, or 8-bit asked for: then never 10-bit */
 	for (size_t dd = 0; dd < ARRAYSIZE(depths); dd++)
 		for (UINT32 hevc = 0; hevc <= 1; hevc++)
 		{
@@ -906,12 +907,18 @@ static BOOL test_hevc_10bit_offer(wStream* s)
 					rdpContext* ctx = session.context;
 					const BOOL offered444 =
 					    i444 && freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I444, FALSE);
-					const BOOL want =
-					    (depths[dd] != 8) && hevc &&
-					    freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I420, FALSE) &&
+					const BOOL hevcOn =
+					    hevc && freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I420, FALSE);
+					const BOOL tenBit =
+					    (depths[dd] != 8) && hevcOn &&
 					    freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I420_10BIT, FALSE) &&
 					    (!offered444 ||
 					     freerdp_codec_supported(ctx, FREERDP_CODEC_HEVC_I444_10BIT, FALSE));
+					const UINT32 wantFlags =
+					    !hevcOn ? 0
+					            : ((tenBit ? RDPGFX_CAPS_FLAG_HEVC_10BIT : 0) |
+					               ((depths[dd] != 0) ? RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED : 0));
+					const BOOL want = (wantFlags != 0);
 					test_close(&session);
 
 					UINT32 flags = 0;
@@ -927,7 +934,7 @@ static BOOL test_hevc_10bit_offer(wStream* s)
 					if (has)
 					{
 						TEST_CHECK(caps_position(RDPGFX_CAPVERSION_FRDP_3) == 0);
-						TEST_CHECK(flags == RDPGFX_CAPS_FLAG_HEVC_10BIT);
+						TEST_CHECK(flags == wantFlags);
 					}
 					TEST_CHECK(classic_ascending());
 				}
@@ -975,10 +982,68 @@ static BOOL test_hevc_10bit_strict(wStream* s)
 		TEST_CHECK(opened);
 		TEST_CHECK(has);
 		TEST_CHECK(caps_position(RDPGFX_CAPVERSION_FRDP_3) == 0);
-		TEST_CHECK(flags == RDPGFX_CAPS_FLAG_HEVC_10BIT);
+		TEST_CHECK(flags == (RDPGFX_CAPS_FLAG_HEVC_10BIT | RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED |
+		                     RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED));
 		UINT32 f = 0;
 		TEST_CHECK(offered_flags(i444 ? RDPGFX_CAPVERSION_115 : RDPGFX_CAPVERSION_112, &f));
 		TEST_CHECK((f & RDPGFX_CAPS_FLAG_HEVC_ENABLE) != 0);
+	}
+	testStrict = FALSE;
+	testHevc = FALSE;
+	testHevc444 = FALSE;
+	testHevcDepth = 0;
+	testChromaNamed = 0;
+	testCodecOrder = 0;
+	return TRUE;
+}
+
+/* /gfx:HEVC:<chroma> with the strict check: FRDP_3 says the chroma was named, so a server never
+ * guesses it from the sets offered (a server that sent 4:2:0 to a client that named 4:4:4 would
+ * end its session); /gfx:HEVC alone leaves the chroma open: no such flag */
+static BOOL test_hevc_chroma_named(wStream* s)
+{
+	for (UINT32 mode = 0; mode < 3; mode++) /* HEVC (open), HEVC:i420, HEVC:i444 */
+	{
+		test_session session = WINPR_C_ARRAY_INIT;
+		testStrict = TRUE;
+		testHevc = TRUE;
+		testHevc444 = (mode != 1);
+		testHevcDepth = 0;
+		testChromaNamed = (mode == 0) ? 0 : (1u << RDPGFX_CODEC_ORDER_HEVC);
+		testCodecOrder = RDPGFX_CODEC_ORDER_HEVC | (RDPGFX_CODEC_ORDER_AVC420 << 4);
+		const BOOL opened = test_open(&session, RDPGFX_CAPVERSION_107, s);
+		const BOOL decodes =
+		    session.context &&
+		    freerdp_codec_supported(session.context, FREERDP_CODEC_HEVC_I420, FALSE) &&
+		    ((mode != 2) ||
+		     freerdp_codec_supported(session.context, FREERDP_CODEC_HEVC_I444, FALSE));
+		test_close(&session);
+
+		UINT32 flags = 0;
+		const BOOL has = offered_flags(RDPGFX_CAPVERSION_FRDP_3, &flags);
+		UINT32 f115 = 0;
+		const BOOL has115 = offered_flags(RDPGFX_CAPVERSION_115, &f115);
+		(void)fprintf(stderr,
+		              "strict /gfx:HEVC%s, decoder %s: %s, FRDP_3 %s, flags 0x%08" PRIx32
+		              ", 11.5 0x%08" PRIx32 "\n",
+		              (mode == 0) ? "" : ((mode == 1) ? ":i420" : ":i444"), decodes ? "yes" : "no",
+		              opened ? "opened" : "refused", has ? "offered" : "not offered", flags, f115);
+		if (!decodes)
+			continue;
+		TEST_CHECK(opened);
+		TEST_CHECK((flags & RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED) == 0);
+		if (mode == 0)
+			TEST_CHECK((flags & RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED) == 0);
+		else
+		{
+			TEST_CHECK(has);
+			TEST_CHECK(caps_position(RDPGFX_CAPVERSION_FRDP_3) == 0);
+			TEST_CHECK((flags & RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED) != 0);
+			/* the named chroma is in the HEVC sets: 4:4:4 offered in 11.5 only for :i444 */
+			TEST_CHECK(has115 || (mode == 1));
+			if (has115)
+				TEST_CHECK(((f115 & RDPGFX_CAPS_FLAG_HEVC_I444) != 0) == (mode == 2));
+		}
 	}
 	testStrict = FALSE;
 	testHevc = FALSE;
@@ -1168,7 +1233,7 @@ int TestRdpgfxSurfaceCommands(int argc, char* argv[])
 		goto out;
 #if defined(WITH_GFX_AZURE)
 	if (!test_hevc_offer(s) || !test_hevc_10bit_offer(s) || !test_hevc_10bit_asked(s) ||
-	    !test_hevc_10bit_strict(s) || !test_frdp3_confirm_refused(s))
+	    !test_hevc_10bit_strict(s) || !test_hevc_chroma_named(s) || !test_frdp3_confirm_refused(s))
 		goto out;
 #endif
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)

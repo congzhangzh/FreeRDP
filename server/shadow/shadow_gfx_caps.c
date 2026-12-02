@@ -63,21 +63,35 @@ BOOL shadow_gfx_hevc_open_444(BOOL any444, BOOL hw444, BOOL hw420)
 	return any444;
 }
 
-BOOL shadow_gfx_hevc_client_named_444(const RDPGFX_CAPSET* sets, size_t count)
+BOOL shadow_gfx_hevc_client_named_444(const RDPGFX_CAPSET* sets, size_t count, BOOL* fromFrdp3)
 {
-	BOOL hevc = FALSE;
+	BOOL frdp3 = FALSE;
+	UINT32 frdp3Flags = 0;
+	BOOL offers444 = FALSE; /* an 11.5 set with HEVC 4:4:4 */
+	BOOL offers420 = FALSE; /* a set that takes HEVC 4:2:0 only */
 	for (size_t x = 0; sets && (x < count); x++)
 	{
 		const RDPGFX_CAPSET* set = &sets[x];
+		if (set->version == RDPGFX_CAPVERSION_FRDP_3)
+		{
+			frdp3 = TRUE;
+			frdp3Flags = set->flags;
+			continue;
+		}
 		if ((set->version < RDPGFX_CAPVERSION_112) || (set->version > RDPGFX_CAPVERSION_115) ||
 		    ((set->flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE) == 0))
 			continue;
-		if ((set->version != RDPGFX_CAPVERSION_115) ||
-		    ((set->flags & RDPGFX_CAPS_FLAG_HEVC_I444) == 0))
-			return FALSE; /* it takes HEVC 4:2:0 too */
-		hevc = TRUE;
+		if ((set->version == RDPGFX_CAPVERSION_115) &&
+		    ((set->flags & RDPGFX_CAPS_FLAG_HEVC_I444) != 0))
+			offers444 = TRUE;
+		else
+			offers420 = TRUE;
 	}
-	return hevc;
+	if (fromFrdp3)
+		*fromFrdp3 = frdp3;
+	if (frdp3)
+		return ((frdp3Flags & RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED) != 0) && offers444;
+	return offers444 && !offers420;
 }
 
 BOOL shadow_gfx_hevc_chroma(BOOL ceiling444, BOOL serverNamed444, BOOL any444, BOOL clientNamed444,
