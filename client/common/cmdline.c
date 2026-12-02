@@ -2315,18 +2315,17 @@ static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT
 		return -1;
 
 	/* What the user names in /gfx (a codec, its chroma, its bit depth) is what the session gets,
-	 * or it ends with the reason (Boss Cong, 2026-12-02: "once specified, no fallback"): the
-	 * strict check is on whenever a codec is named. -gfx-codec-strict lets the server choose
-	 * another; with no codec named (a bare /gfx, the clients' default order) the server decides
-	 * and there is nothing to keep. */
+	 * or it ends with the reason (Boss Cong, 2026-12-02: "once specified, no fallback"). Two ways
+	 * only: name a codec, kept; or name none (a bare /gfx, the clients' default order), and the
+	 * server decides. /gfx-codec-strict, which once turned the check on, is the rule now and
+	 * changes nothing; its off form, a fallback switch, is ignored. */
 	{
 		const COMMAND_LINE_ARGUMENT_A* strict = CommandLineFindArgumentA(args, "gfx-codec-strict");
-		const BOOL given = strict && ((strict->Flags & COMMAND_LINE_ARGUMENT_PRESENT) != 0);
-		const BOOL off = given && (strict->Value == nullptr);
-		if (given && !off && !codecNamed)
-			WLog_WARN(TAG, "/gfx-codec-strict: no codec named with /gfx, nothing to keep: "
-			               "the check is off (name one, e.g. /gfx:HEVC:i444)");
-		if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecStrict, codecNamed && !off))
+		if (strict && ((strict->Flags & COMMAND_LINE_ARGUMENT_PRESENT) != 0) &&
+		    (strict->Value == nullptr))
+			WLog_WARN(TAG, "-gfx-codec-strict is gone: leave the codec out to let the server "
+			               "choose");
+		if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecStrict, codecNamed))
 			return -1;
 	}
 

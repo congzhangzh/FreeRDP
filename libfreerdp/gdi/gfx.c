@@ -62,10 +62,9 @@ static UINT gdi_CapsConfirm(RdpgfxClientContext* context, const RDPGFX_CAPS_CONF
 	                    GetTickCount64(), offers, sizeof(offers)) != GFX_STRICT_MISMATCH)
 		return CHANNEL_RC_OK;
 	WLog_ERR(TAG,
-	         "This server can't send %s (it offers %s), so the session was not started: you "
-	         "named it with /gfx, and a codec you name is never swapped for another. Ask for a "
-	         "codec it can send, leave the codec out to let the server choose, or add "
-	         "-gfx-codec-strict to take what it sends.",
+	         "This server can't send %s (it offers %s), so the session did not start: a codec "
+	         "you name is never swapped for another. Name one it offers, or leave the codec out "
+	         "to let the server choose.",
 	         strict->asked, offers);
 	gdi_strict_end(gdi);
 	return ERROR_CANCELLED;
@@ -87,16 +86,16 @@ static BOOL gdi_strict_frame(rdpGdi* gdi, const RDPGFX_SURFACE_COMMAND* cmd,
 	{
 		case GFX_STRICT_NEAR_MISS:
 			WLog_DBG(TAG,
-			         "/gfx-codec-strict: a lossless %s frame over %" PRIu64 " of %" PRIu64
+			         "the named codec: a lossless %s frame over %" PRIu64 " of %" PRIu64
 			         " pixels, %" PRIu32 " in a row: not a fallback yet",
 			         rdpgfx_get_codec_id_string(WINPR_ASSERTING_INT_CAST(UINT16, cmd->codecId)),
 			         area, surfaceArea, strict->losslessRun);
 			return TRUE;
 		case GFX_STRICT_MISMATCH:
 			WLog_ERR(TAG,
-			         "The server switched from %s to %s (for example after a resize or a slow "
-			         "moment), so the session was ended: you named %s with /gfx. Reconnect, or add "
-			         "-gfx-codec-strict to take what the server sends.",
+			         "The server switched from %s to %s (for example after a resize), so the "
+			         "session ended: you named %s with /gfx. Reconnect, or leave the codec out to "
+			         "let the server choose.",
 			         strict->asked, came, strict->asked);
 			gdi_strict_end(gdi);
 			return FALSE;
@@ -1153,18 +1152,17 @@ static UINT gdi_SurfaceCommand_HEVC(rdpGdi* gdi, RdpgfxClientContext* context,
 			const char* chroma = strict->hevc444 ? "i444" : "i420";
 			if (got < strict->hevcDepth)
 				WLog_ERR(TAG,
-				         "The server sent %" PRIu32 "-bit HEVC, but you asked for %" PRIu32
-				         "-bit (HEVC:%s:%" PRIu32 "): the server allows at most %" PRIu32
-				         "-bit, so the session was ended. Connect with HEVC:%s:%" PRIu32
-				         ", or leave the bit depth out (HEVC:%s) to take what the server sends.",
-				         got, strict->hevcDepth, chroma, strict->hevcDepth, got, chroma, got,
-				         chroma);
+				         "The server allows at most %" PRIu32 "-bit HEVC, but you asked for "
+				         "%" PRIu32 "-bit (HEVC:%s:%" PRIu32 "), so the session ended. Connect "
+				         "with HEVC:%s:%" PRIu32 ", or leave the bit depth out (HEVC:%s) to let "
+				         "the server choose.",
+				         got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got, chroma);
 			else
 				WLog_ERR(TAG,
 				         "The server sent %" PRIu32 "-bit HEVC, but you asked for %" PRIu32
-				         "-bit (HEVC:%s:%" PRIu32 "), so the session was ended. Connect with "
-				         "HEVC:%s:%" PRIu32 ", or leave the bit depth out (HEVC:%s) to take what "
-				         "the server sends.",
+				         "-bit (HEVC:%s:%" PRIu32 "), so the session ended. Connect with "
+				         "HEVC:%s:%" PRIu32 ", or leave the bit depth out (HEVC:%s) to let the "
+				         "server choose.",
 				         got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got, chroma);
 			gdi_strict_end(gdi);
 			return ERROR_CANCELLED;

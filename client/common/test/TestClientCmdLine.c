@@ -460,8 +460,8 @@ static BOOL check_settings_gfx_hevc_av1_avc420(rdpSettings* settings)
 #endif
 
 /* What /gfx names is kept (Boss Cong, 2026-12-02: "once specified, no fallback"): the strict
- * check is on whenever a codec is named, off with -gfx-codec-strict or with none named; and the
- * codecs whose chroma was named are known (a bare HEVC names none) */
+ * check is on whenever a codec is named and off with none named, whatever -gfx-codec-strict
+ * says; and the codecs whose chroma was named are known (a bare HEVC names none) */
 static BOOL check_strict(const rdpSettings* settings, BOOL strict, UINT32 chromaNamed)
 {
 	BOOL result = TRUE;
@@ -497,10 +497,6 @@ static BOOL check_strict_hevc_bare(rdpSettings* settings)
 	       freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
 }
 
-static BOOL check_strict_hevc_i444_off(rdpSettings* settings)
-{
-	return check_strict(settings, FALSE, 1u << RDPGFX_CODEC_ORDER_HEVC);
-}
 #endif
 
 #if defined(WITH_GFX_AV1)
@@ -1294,7 +1290,7 @@ static const test tests[] = {
 	  { "testfreerdp", "/gfx:HEVC:i444", "+gfx-codec-strict", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 	{ 0,
-	  check_strict_hevc_i444_off,
+	  check_strict_hevc_i444,
 	  { "testfreerdp", "/gfx:HEVC:i444", "-gfx-codec-strict", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #if defined(WITH_GFX_AV1) && defined(WITH_GFX_H264)
