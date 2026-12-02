@@ -1278,14 +1278,16 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 /* the listener                                                            */
 /* ---------------------------------------------------------------------- */
 
-/* one TCP listener on address (nullptr: any) and port; on a failure -1, and why says why */
-static int listen_on(const char* address, const char* port, char* why, size_t whySize)
+/* one TCP listener on address (nullptr: any) and port; on a failure -1, why says why and err is
+ * the errno of a failed bind() or listen() (0 for a name that does not resolve) */
+static int listen_on(const char* address, const char* port, char* why, size_t whySize, int* err)
 {
 	struct addrinfo hints = { .ai_family = AF_UNSPEC,
 		                      .ai_socktype = SOCK_STREAM,
 		                      .ai_flags = AI_PASSIVE };
 	struct addrinfo* res = NULL;
 	why[0] = '\0';
+	*err = 0;
 	const int rc = getaddrinfo(address, port, &hints, &res);
 	if (rc != 0)
 	{
@@ -1311,6 +1313,7 @@ static int listen_on(const char* address, const char* port, char* why, size_t wh
 				(void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
 			if ((bind(fd, ai->ai_addr, ai->ai_addrlen) < 0) || (listen(fd, 64) < 0))
 			{
+				*err = errno;
 				(void)snprintf(why, whySize, "%s", strerror(errno));
 				close(fd);
 				fd = -1;
@@ -1515,6 +1518,7 @@ typedef struct
 	int fd[SESMAN_BIND_MAX];            /* TCP; -1: not listening (yet) */
 	bool udpOpen[SESMAN_BIND_MAX];      /* --udp: RDP's UDP opened on it */
 	char why[SESMAN_BIND_MAX][WHY_MAX]; /* why it waits; "" once it listens */
+	int err[SESMAN_BIND_MAX];           /* and its errno (EADDRNOTAVAIL: not here yet) */
 #if defined(WITH_SHADOW_SESMAN_UDP)
 	freerdp_udp_listener* udp;
 	UINT16 udpPort;
@@ -1528,7 +1532,7 @@ static bool listeners_bind(const Config* cfg, Listeners* ls, size_t x)
 	const char* host = b->host[0] ? b->host : NULL;
 	if (ls->fd[x] < 0)
 	{
-		ls->fd[x] = listen_on(host, cfg->port, ls->why[x], sizeof(ls->why[x]));
+		ls->fd[x] = listen_on(host, cfg->port, ls->why[x], sizeof(ls->why[x]), &ls->err[x]);
 		if (ls->fd[x] < 0)
 			return false;
 	}
@@ -1539,6 +1543,7 @@ static bool listeners_bind(const Config* cfg, Listeners* ls, size_t x)
 		{
 			(void)snprintf(ls->why[x], sizeof(ls->why[x]),
 			               "TCP listens, RDP's UDP cannot be opened yet");
+			ls->err[x] = 0;
 			return false;
 		}
 		ls->udpOpen[x] = true;
@@ -1560,7 +1565,7 @@ static bool listeners_waiting(const Listeners* ls)
  * anything else (a name that does not resolve, the port taken) */
 static void listeners_log_wait(const Config* cfg, const Listeners* ls, size_t x)
 {
-	if (strcmp(ls->why[x], strerror(EADDRNOTAVAIL)) == 0)
+	if (ls->err[x] == EADDRNOTAVAIL)
 		logmsg("%s:%s: waiting for the address to appear; trying again every %d s",
 		       cfg->binds.entries[x].shown, cfg->port, SESMAN_BIND_RETRY_S);
 	else
