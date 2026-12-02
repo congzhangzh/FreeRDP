@@ -58,12 +58,14 @@ FREERDP_LOCAL UINT32 shadow_gfx_hevc_confirm_flags(UINT32 offered, UINT32 confir
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL shadow_gfx_hevc_used(UINT32 version, UINT32 confirm, BOOL hevc, BOOL hevc444);
 
-/** The chroma of /gfx-hevc (on) for a client that leaves it open: hardware first (the owner,
- *  2026-12-02). any444: some encoder makes HEVC 4:4:4; hw444, hw420: a hardware encoder makes it.
- *  @return TRUE for 4:4:4: in hardware where one makes it, 4:2:0 where only 4:2:0 is hardware,
- *  4:4:4 where software can when no HEVC encoder is hardware */
+/** The chroma of /gfx-hevc (on) for a client that leaves it open (the owner, 2026-12-02): 4:4:4
+ *  whenever some encoder makes it, under the server's ceiling (/gfx-hevc:i420, checked in
+ *  shadow_gfx_hevc_chroma()). Hardware first picks only the encoder (VideoToolbox when it makes
+ *  4:4:4, else Kvazaar), never a lower chroma: a hardware encoder of 4:2:0 alone changes nothing.
+ *  @param any444 some encoder makes HEVC 4:4:4
+ *  @return TRUE for 4:4:4 */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL shadow_gfx_hevc_open_444(BOOL any444, BOOL hw444, BOOL hw420);
+FREERDP_LOCAL BOOL shadow_gfx_hevc_open_444(BOOL any444);
 
 /** Whether a client named HEVC 4:4:4.
  *  With an RDPGFX_CAPVERSION_FRDP_3 set carrying RDPGFX_CAPS_FLAG_HEVC_NAMING the client says
@@ -91,7 +93,8 @@ typedef enum
 	SHADOW_HEVC_CHROMA_NO_ENCODER,     /**< no encoder in this build makes 4:4:4: 4:2:0 */
 	SHADOW_HEVC_CHROMA_SERVER_NAMED,   /**< /gfx-hevc:i444: 4:4:4 */
 	SHADOW_HEVC_CHROMA_CLIENT_NAMED,   /**< the client named 4:4:4: 4:4:4 */
-	SHADOW_HEVC_CHROMA_RUNTIME         /**< open: the start's probe, hardware first */
+	SHADOW_HEVC_CHROMA_RUNTIME         /**< open: 4:4:4 (shadow_gfx_hevc_open_444()), its encoder
+	                                    *   the start's probe, hardware first */
 } SHADOW_HEVC_CHROMA_WHY;
 
 /** whether a client offers HEVC 4:4:4 at all: an 11.5 set with RDPGFX_CAPS_FLAG_HEVC_ENABLE and

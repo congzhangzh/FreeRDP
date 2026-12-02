@@ -53,13 +53,11 @@ BOOL shadow_gfx_hevc_used(UINT32 version, UINT32 confirm, BOOL hevc, BOOL hevc44
 	return hevc;
 }
 
-BOOL shadow_gfx_hevc_open_444(BOOL any444, BOOL hw444, BOOL hw420)
+BOOL shadow_gfx_hevc_open_444(BOOL any444)
 {
-	if (hw444)
-		return TRUE;
-	if (hw420)
-		return FALSE;
-	/* no HEVC encoder in hardware: 4:4:4 where software can (the product owner, 2026-12-02) */
+	/* 4:4:4 whenever an encoder makes it (Boss Cong, 2026-12-02, through the product owner):
+	 * hardware first picks the encoder for it (VideoToolbox when it makes 4:4:4, else Kvazaar:
+	 * the HEVC subsystems' order), never a lower chroma; the admin caps it with /gfx-hevc:i420 */
 	return any444;
 }
 

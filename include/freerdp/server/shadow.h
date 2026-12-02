@@ -406,9 +406,9 @@ extern "C"
 		 *  /gfx-hevc (on), whose chroma is GfxHevcOpen444
 		 *  @since version 3.35.0 */
 		BOOL GfxHevc444Named;
-		/** /gfx-hevc (on), a client that leaves the chroma open: hardware first (the owner,
-		 *  2026-12-02): 4:4:4 where a hardware encoder makes it, else 4:2:0 where one makes that,
-		 *  else 4:4:4 where software can; set by shadow_server_start()
+		/** /gfx-hevc (on), a client that leaves the chroma open (the owner, 2026-12-02): 4:4:4
+		 *  whenever an encoder makes it, hardware first choosing only that encoder; set by
+		 *  shadow_server_start()
 		 *  @since version 3.35.0 */
 		BOOL GfxHevcOpen444;
 #else

@@ -1424,8 +1424,9 @@ static BOOL open_port(rdpShadowServer* server, char* address)
 }
 
 #if defined(WITH_GFX_AZURE)
-/* /gfx-hevc (on): the chroma of a client that leaves it open, hardware first (the owner,
- * 2026-12-02; shadow_gfx_hevc_open_444), said once, with why */
+/* /gfx-hevc (on): the chroma of a client that leaves it open, 4:4:4 whenever an encoder makes it,
+ * its encoder hardware first (the owner, 2026-12-02; shadow_gfx_hevc_open_444), said once, with
+ * why */
 static void shadow_server_hevc_open_chroma(rdpShadowServer* server)
 {
 	WINPR_ASSERT(server);
@@ -1451,7 +1452,7 @@ static void shadow_server_hevc_open_chroma(rdpShadowServer* server)
 		WLog_INFO(TAG, "HEVC open chroma: none, no HEVC encoder here");
 		return;
 	}
-	server->GfxHevcOpen444 = shadow_gfx_hevc_open_444(any444, hw444, hw420);
+	server->GfxHevcOpen444 = shadow_gfx_hevc_open_444(any444);
 	if (server->GfxHevc444Named)
 	{
 		WLog_INFO(TAG, "HEVC open chroma: 4:4:4, %s, %s %s",
@@ -1467,16 +1468,17 @@ static void shadow_server_hevc_open_chroma(rdpShadowServer* server)
 		return;
 	}
 
-	const char* why = "";
+	/* 4:4:4 here (any444): the runtime choice is its encoder, hardware first; a hardware encoder
+	 * of 4:2:0 alone does not lower the chroma ("HEVC open chroma: 4:4:4, runtime choice, Kvazaar
+	 * software (VideoToolbox hardware makes 4:2:0 only, not less than 4:4:4)") */
+	char why[160] = WINPR_C_ARRAY_INIT;
 	if (!hw444 && hw420)
-		why = " (4:4:4 probe: software only)";
+		(void)_snprintf(why, sizeof(why), " (%s hardware makes 4:2:0 only, not less than 4:4:4)",
+		                name420);
 	else if (!hw444)
-		why = " (no hardware HEVC encoder)";
-	const char* name = server->GfxHevcOpen444 ? name444 : name420;
-	const BOOL hardware = server->GfxHevcOpen444 ? hw444 : hw420;
-	WLog_INFO(TAG, "HEVC open chroma: %s, runtime choice, %s %s%s",
-	          server->GfxHevcOpen444 ? "4:4:4" : "4:2:0", name, hardware ? "hardware" : "software",
-	          why);
+		(void)_snprintf(why, sizeof(why), " (no hardware HEVC encoder)");
+	WLog_INFO(TAG, "HEVC open chroma: 4:4:4, runtime choice, %s %s%s", name444,
+	          hw444 ? "hardware" : "software", why);
 }
 #endif
 

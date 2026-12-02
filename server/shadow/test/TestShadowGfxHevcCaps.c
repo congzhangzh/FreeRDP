@@ -53,9 +53,10 @@ static const hevc_case cases[] = {
 };
 
 /* The HEVC chroma the server confirms, level by level (the owner, 2026-12-02): the client's named
- * form > the server's switches and ceilings > what the build has > the start's probe, hardware
- * first, only for what is still open. The encoders found at the start: some encoder makes 4:4:4
- * (any444), a hardware one makes 4:4:4 (hw444), a hardware one makes 4:2:0 (hw420). */
+ * form > the server's switches and ceilings > what the build has > for an open chroma, 4:4:4
+ * whenever an encoder makes it, hardware first picking only that encoder. The encoders found at
+ * the start: some encoder makes 4:4:4 (any444), a hardware one makes 4:4:4 (hw444), a hardware
+ * one makes 4:2:0 (hw420): the hardware ones must not change the chroma. */
 typedef struct
 {
 	const char* what;
@@ -75,9 +76,10 @@ static const chroma_case chroma_cases[] = {
 	/* level 4, open */
 	{ "open, VideoToolbox passed the 4:4:4 probe", TRUE, TRUE, FALSE, FALSE, TRUE, TRUE, TRUE,
 	  HEVC | I444, RT },
-	/* before 2026-12-02 this one confirmed 4:4:4, made by Kvazaar in software */
+	/* VideoToolbox makes 4:2:0 only: still 4:4:4, from Kvazaar (the owner, 2026-12-02, late: an
+	 * open chroma never gets a lower form; for a few hours that day this one was 4:2:0) */
 	{ "open, VideoToolbox makes only 4:2:0, Kvazaar makes 4:4:4", TRUE, TRUE, FALSE, FALSE, TRUE,
-	  FALSE, TRUE, HEVC, RT },
+	  FALSE, TRUE, HEVC | I444, RT },
 	/* Linux, Windows: no HEVC encoder in hardware (the product owner chose 4:4:4, as before) */
 	{ "open, no hardware HEVC encoder, Kvazaar makes 4:4:4", TRUE, TRUE, FALSE, FALSE, TRUE, FALSE,
 	  FALSE, HEVC | I444, RT },
@@ -116,7 +118,7 @@ static int test_chroma(void)
 		const RDPGFX_CAPSET set = { RDPGFX_CAPVERSION_115, 4, offered };
 		const BOOL i444 = shadow_gfx_hevc_chroma(
 		    shadow_gfx_hevc_client_offers_444(&set, 1), c->ceiling444, c->serverNamed444, c->any444,
-		    c->clientNamed444, shadow_gfx_hevc_open_444(c->any444, c->hw444, c->hw420), &why);
+		    c->clientNamed444, shadow_gfx_hevc_open_444(c->any444), &why);
 		const UINT32 got =
 		    shadow_gfx_hevc_confirm_flags(offered, offered, TRUE, i444) & (HEVC | I444);
 		const BOOL ok = (got == c->confirm) && (why == c->why);
