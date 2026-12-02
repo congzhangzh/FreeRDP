@@ -63,6 +63,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "sesman_bind.h"
 #include "sesman_env.h"
 #include "sesman_tcp.h"
 
@@ -125,6 +126,8 @@ typedef struct
 	int shadowArgCount;
 	bool udp; /* --udp: RDP's UDP on --bind/--port, relayed to each user's shadow server */
 	const char* tcpCongestion; /* --tcp-congestion: bbr, cubic or system (the kernel's, default) */
+	SesmanBindList binds;      /* --bind's addresses (one for any without it) */
+	SesmanMissing missing;     /* --missing-address: an address that cannot be bound yet */
 } Config;
 
 static void logmsg(const char* fmt, ...)
@@ -1275,16 +1278,18 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 /* the listener                                                            */
 /* ---------------------------------------------------------------------- */
 
-static int listen_on(const char* address, const char* port)
+/* one TCP listener on address (nullptr: any) and port; on a failure -1, and why says why */
+static int listen_on(const char* address, const char* port, char* why, size_t whySize)
 {
 	struct addrinfo hints = { .ai_family = AF_UNSPEC,
 		                      .ai_socktype = SOCK_STREAM,
 		                      .ai_flags = AI_PASSIVE };
 	struct addrinfo* res = NULL;
+	why[0] = '\0';
 	const int rc = getaddrinfo(address, port, &hints, &res);
 	if (rc != 0)
 	{
-		logmsg("cannot resolve %s:%s: %s", address ? address : "*", port, gai_strerror(rc));
+		(void)snprintf(why, whySize, "cannot resolve it: %s", gai_strerror(rc));
 		return -1;
 	}
 
@@ -1306,8 +1311,7 @@ static int listen_on(const char* address, const char* port)
 				(void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
 			if ((bind(fd, ai->ai_addr, ai->ai_addrlen) < 0) || (listen(fd, 64) < 0))
 			{
-				logmsg("cannot listen on %s:%s: %s", address ? address : "*", port,
-				       strerror(errno));
+				(void)snprintf(why, whySize, "%s", strerror(errno));
 				close(fd);
 				fd = -1;
 			}
@@ -1499,13 +1503,161 @@ static void on_stop(int sig)
 	raise(sig);
 }
 
+/* ---------------------------------------------------------------------- */
+/* the listeners: one per --bind address, and the ones still waiting       */
+/* ---------------------------------------------------------------------- */
+
+#define WHY_MAX 160
+
+typedef struct
+{
+	size_t count;
+	int fd[SESMAN_BIND_MAX];            /* TCP; -1: not listening (yet) */
+	bool udpOpen[SESMAN_BIND_MAX];      /* --udp: RDP's UDP opened on it */
+	char why[SESMAN_BIND_MAX][WHY_MAX]; /* why it waits; "" once it listens */
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	freerdp_udp_listener* udp;
+	UINT16 udpPort;
+#endif
+} Listeners;
+
+/* binds what is missing of address x: its TCP listener, then its UDP; true when both are there */
+static bool listeners_bind(const Config* cfg, Listeners* ls, size_t x)
+{
+	const SesmanBind* b = &cfg->binds.entries[x];
+	const char* host = b->host[0] ? b->host : NULL;
+	if (ls->fd[x] < 0)
+	{
+		ls->fd[x] = listen_on(host, cfg->port, ls->why[x], sizeof(ls->why[x]));
+		if (ls->fd[x] < 0)
+			return false;
+	}
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	if (ls->udp && !ls->udpOpen[x])
+	{
+		if (!freerdp_udp_listener_open(ls->udp, host, ls->udpPort))
+		{
+			(void)snprintf(ls->why[x], sizeof(ls->why[x]),
+			               "TCP listens, RDP's UDP cannot be opened yet");
+			return false;
+		}
+		ls->udpOpen[x] = true;
+	}
+#endif
+	ls->why[x][0] = '\0';
+	return true;
+}
+
+static bool listeners_waiting(const Listeners* ls)
+{
+	for (size_t x = 0; x < ls->count; x++)
+		if (ls->why[x][0])
+			return true;
+	return false;
+}
+
+/* "waiting for the address to appear" for an address not on this computer (yet), the reason for
+ * anything else (a name that does not resolve, the port taken) */
+static void listeners_log_wait(const Config* cfg, const Listeners* ls, size_t x)
+{
+	if (strcmp(ls->why[x], strerror(EADDRNOTAVAIL)) == 0)
+		logmsg("%s:%s: waiting for the address to appear; trying again every %d s",
+		       cfg->binds.entries[x].shown, cfg->port, SESMAN_BIND_RETRY_S);
+	else
+		logmsg("%s:%s: cannot listen yet (%s); trying again every %d s",
+		       cfg->binds.entries[x].shown, cfg->port, ls->why[x], SESMAN_BIND_RETRY_S);
+}
+
+/* "<a>:<port> and <b>:<port>": the addresses that listen (TCP), or with udp those with UDP */
+static void listeners_join(const Config* cfg, const Listeners* ls, bool udp, char* out, size_t size)
+{
+	out[0] = '\0';
+	size_t used = 0;
+	for (size_t x = 0; x < ls->count; x++)
+	{
+		if (udp ? !ls->udpOpen[x] : (ls->fd[x] < 0))
+			continue;
+		const int rc = snprintf(out + used, size - used, "%s%s:%s", used ? " and " : "",
+		                        cfg->binds.entries[x].shown, cfg->port);
+		if ((rc < 0) || ((size_t)rc >= size - used))
+			return;
+		used += (size_t)rc;
+	}
+}
+
+/* the start: one line for the addresses that listen, as with one --bind (a kit test reads it),
+ * one for UDP, one for each that waits */
+static void listeners_log_start(const Config* cfg, const Listeners* ls)
+{
+	char joined[SESMAN_BIND_MAX * (SESMAN_BIND_HOST_MAX + 16)];
+	listeners_join(cfg, ls, false, joined, sizeof(joined));
+	if (joined[0])
+		logmsg("listening on %s%s%s%s%s", joined, cfg->headlessGroup ? ", headless " : "",
+		       cfg->headlessGroup ? desktop_name(cfg->headlessDesktop) : "",
+		       cfg->headlessGroup ? " for group " : "",
+		       cfg->headlessGroup ? cfg->headlessGroup : "");
+	else
+		logmsg("no address to listen on yet; trying again every %d s", SESMAN_BIND_RETRY_S);
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	if (ls->udp)
+	{
+		listeners_join(cfg, ls, true, joined, sizeof(joined));
+		if (joined[0])
+			logmsg("UDP on %s, relayed to each user's shadow server", joined);
+	}
+#endif
+	for (size_t x = 0; x < ls->count; x++)
+		if (ls->why[x][0])
+			listeners_log_wait(cfg, ls, x);
+}
+
+/* the addresses still waiting, tried again: a line when one listens, and when the reason another
+ * waits for changes */
+static void listeners_retry(const Config* cfg, Listeners* ls)
+{
+	for (size_t x = 0; x < ls->count; x++)
+	{
+		if (!ls->why[x][0])
+			continue;
+		char before[WHY_MAX];
+		memcpy(before, ls->why[x], sizeof(before));
+		if (listeners_bind(cfg, ls, x))
+		{
+#if defined(WITH_SHADOW_SESMAN_UDP)
+			const bool udp = ls->udp != NULL;
+#else
+			const bool udp = false;
+#endif
+			logmsg("listening on %s:%s now%s", cfg->binds.entries[x].shown, cfg->port,
+			       udp ? " (TCP and UDP)" : "");
+		}
+		else if (strcmp(before, ls->why[x]) != 0)
+			listeners_log_wait(cfg, ls, x);
+	}
+}
+
+/* a child: none of the listeners is its own */
+static void listeners_close(Listeners* ls)
+{
+	for (size_t x = 0; x < ls->count; x++)
+	{
+		if (ls->fd[x] >= 0)
+			close(ls->fd[x]);
+		ls->fd[x] = -1;
+	}
+}
+
 static void usage(const char* self)
 {
 	fprintf(
 	    stderr,
 	    "usage: %s [options] [-- <shadow server options>]\n"
 	    "  --port <port>            listen here (3389)\n"
-	    "  --bind <address>         listen on this address only\n"
+	    "  --bind <address>[,...]   listen on these addresses only (at most 5; IPv6 in\n"
+	    "                           brackets: --bind 127.0.0.1,[::1],192.0.2.2)\n"
+	    "  --missing-address <what> an address not there yet (an interface that comes up\n"
+	    "                           later): retry (start on the others, try it again every\n"
+	    "                           5 s; the default) or error (do not start)\n"
 	    "  --socket <path>          listen on this Unix socket instead (mode 0660; not with\n"
 	    "                           --bind or --port)\n"
 	    "  --socket-group <group>   who may connect (without: its own group, root as a service)\n"
@@ -1538,6 +1690,7 @@ int main(int argc, char** argv)
 		                                     { "headless-desktop", required_argument, NULL, 'D' },
 		                                     { "udp", no_argument, NULL, 'U' },
 		                                     { "tcp-congestion", required_argument, NULL, 'C' },
+		                                     { "missing-address", required_argument, NULL, 'M' },
 		                                     { "help", no_argument, NULL, 'h' },
 		                                     { NULL, 0, NULL, 0 } };
 	bool tcpAsked = false;
@@ -1587,6 +1740,13 @@ int main(int argc, char** argv)
 			case 'U':
 				cfg.udp = true;
 				break;
+			case 'M':
+				if (!sesman_missing_parse(optarg, &cfg.missing))
+				{
+					logmsg("bad --missing-address '%s': retry or error", optarg);
+					return 2;
+				}
+				break;
 			default:
 				usage(argv[0]);
 				return (c == 'h') ? 0 : 2;
@@ -1594,6 +1754,13 @@ int main(int argc, char** argv)
 	}
 	cfg.shadowArgs = argv + optind;
 	cfg.shadowArgCount = argc - optind;
+
+	char bindWhy[SESMAN_BIND_HOST_MAX + 128];
+	if (!sesman_bind_parse(cfg.bind, &cfg.binds, bindWhy, sizeof(bindWhy)))
+	{
+		logmsg("%s", bindWhy);
+		return 2;
+	}
 
 	unsigned w = 0;
 	unsigned h = 0;
@@ -1634,10 +1801,11 @@ int main(int argc, char** argv)
 	if (geteuid() != 0)
 		logmsg("not root: only the own user's session can be reached");
 
-	const int listener = cfg.socketPath ? listen_unix(cfg.socketPath, cfg.socketGroup)
-	                                    : listen_on(cfg.bind, cfg.port);
-	if (listener < 0)
-		return 1;
+	/* the listeners: the Unix socket, or one per --bind address (any without it); an address that
+	 * cannot be bound yet waits (--missing-address=retry) and is tried again in the loop */
+	Listeners ls = { .count = cfg.socketPath ? 1 : cfg.binds.count };
+	for (size_t x = 0; x < SESMAN_BIND_MAX; x++)
+		ls.fd[x] = -1;
 #if defined(WITH_SHADOW_SESMAN_UDP)
 	freerdp_udp_listener* udp = NULL;
 	for (size_t x = 0; x < UDP_RELAYS_MAX; x++)
@@ -1649,16 +1817,36 @@ int main(int argc, char** argv)
 		udp = freerdp_udp_listener_new();
 		/* its own thread; a child closes its copy (freerdp_udp_listener_close_after_fork) */
 		if (!udp || !end || (*end != '\0') || (port < 1) || (port > 65535) ||
-		    !freerdp_udp_listener_open(udp, cfg.bind, (UINT16)port) ||
 		    !freerdp_udp_listener_start(udp))
 		{
-			logmsg("cannot listen for UDP on %s:%s", cfg.bind ? cfg.bind : "*", cfg.port);
+			logmsg("cannot listen for UDP on port %s", cfg.port);
 			return 1;
 		}
-		logmsg("UDP on %s:%s, relayed to each user's shadow server", cfg.bind ? cfg.bind : "*",
-		       cfg.port);
+		ls.udpPort = (UINT16)port;
+		ls.udp = udp;
 	}
 #endif
+	if (cfg.socketPath)
+	{
+		ls.fd[0] = listen_unix(cfg.socketPath, cfg.socketGroup);
+		if (ls.fd[0] < 0)
+			return 1;
+	}
+	else
+	{
+		size_t waiting = 0;
+		for (size_t x = 0; x < ls.count; x++)
+			if (!listeners_bind(&cfg, &ls, x))
+				waiting++;
+		if (waiting && (cfg.missing == SESMAN_MISSING_ERROR))
+		{
+			for (size_t x = 0; x < ls.count; x++)
+				if (ls.why[x][0])
+					logmsg("cannot listen on %s:%s: %s (--missing-address=error)",
+					       cfg.binds.entries[x].shown, cfg.port, ls.why[x]);
+			return 1;
+		}
+	}
 	signal(SIGCHLD, SIG_IGN); /* children are reaped by the kernel */
 	signal(SIGPIPE, SIG_IGN);
 	if (cfg.socketPath)
@@ -1679,18 +1867,23 @@ int main(int argc, char** argv)
 		       cfg.headlessGroup ? " for group " : "", cfg.headlessGroup ? cfg.headlessGroup : "");
 	}
 	else
-		logmsg("listening on %s:%s%s%s%s%s", cfg.bind ? cfg.bind : "*", cfg.port,
-		       cfg.headlessGroup ? ", headless " : "",
-		       cfg.headlessGroup ? desktop_name(cfg.headlessDesktop) : "",
-		       cfg.headlessGroup ? " for group " : "", cfg.headlessGroup ? cfg.headlessGroup : "");
+		listeners_log_start(&cfg, &ls);
 
+	uint64_t nextTry = now_ms() + SESMAN_BIND_RETRY_S * 1000u;
 	for (;;)
 	{
-		/* the listener, and with --udp the connections' control sockets */
-		struct pollfd fds[1 + UDP_POLL_MAX];
-		size_t slotOf[1 + UDP_POLL_MAX];
+		/* the listeners, and with --udp the connections' control sockets */
+		struct pollfd fds[SESMAN_BIND_MAX + UDP_POLL_MAX];
+		size_t slotOf[SESMAN_BIND_MAX + UDP_POLL_MAX];
 		nfds_t n = 0;
-		fds[n++] = (struct pollfd){ .fd = listener, .events = POLLIN };
+		for (size_t x = 0; x < ls.count; x++)
+		{
+			if (ls.fd[x] < 0)
+				continue;
+			slotOf[n] = x;
+			fds[n++] = (struct pollfd){ .fd = ls.fd[x], .events = POLLIN };
+		}
+		const nfds_t listening = n;
 #if defined(WITH_SHADOW_SESMAN_UDP)
 		for (size_t x = 0; x < UDP_RELAYS_MAX; x++)
 		{
@@ -1700,102 +1893,112 @@ int main(int argc, char** argv)
 			fds[n++] = (struct pollfd){ .fd = g_udpSlots[x].fd, .events = POLLIN };
 		}
 #endif
-		if (poll(fds, n, -1) < 0)
+		const bool waits = listeners_waiting(&ls);
+		const uint64_t now = now_ms();
+		const int timeout = !waits ? -1 : (now >= nextTry) ? 0 : (int)(nextTry - now);
+		if (poll(fds, n, timeout) < 0)
 		{
 			if (errno != EINTR)
 				logmsg("poll: %s", strerror(errno));
 			continue;
 		}
+		if (waits && (now_ms() >= nextTry))
+		{
+			listeners_retry(&cfg, &ls);
+			nextTry = now_ms() + SESMAN_BIND_RETRY_S * 1000u;
+		}
 #if defined(WITH_SHADOW_SESMAN_UDP)
-		for (nfds_t x = 1; x < n; x++)
+		for (nfds_t x = listening; x < n; x++)
 			if (fds[x].revents)
 				udp_slot_ready(udp, &g_udpSlots[slotOf[x]]);
-#else
-		(void)slotOf;
 #endif
-		if (!(fds[0].revents & POLLIN))
-			continue;
-
-		struct sockaddr_storage addr;
-		socklen_t alen = sizeof(addr);
-		const int client = accept4(listener, (struct sockaddr*)&addr, &alen, SOCK_CLOEXEC);
-		if (client < 0)
+		for (nfds_t k = 0; k < listening; k++)
 		{
-			if (errno == EINTR)
+			if (!(fds[k].revents & POLLIN))
 				continue;
-			logmsg("accept: %s", strerror(errno));
-			continue;
-		}
+			const int listener = fds[k].fd;
 
-		char peer[NI_MAXHOST + NI_MAXSERV + 2];
-		if (cfg.socketPath)
-		{
-			/* a Unix socket's peer has no address: name the process (often ssh) */
-			struct ucred cred = { 0 };
-			socklen_t clen = sizeof(cred);
-			if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0)
-				snprintf(peer, sizeof(peer), "unix uid %u pid %d", (unsigned)cred.uid,
-				         (int)cred.pid);
+			struct sockaddr_storage addr;
+			socklen_t alen = sizeof(addr);
+			const int client = accept4(listener, (struct sockaddr*)&addr, &alen, SOCK_CLOEXEC);
+			if (client < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				logmsg("accept: %s", strerror(errno));
+				continue;
+			}
+
+			char peer[NI_MAXHOST + NI_MAXSERV + 2];
+			if (cfg.socketPath)
+			{
+				/* a Unix socket's peer has no address: name the process (often ssh) */
+				struct ucred cred = { 0 };
+				socklen_t clen = sizeof(cred);
+				if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0)
+					snprintf(peer, sizeof(peer), "unix uid %u pid %d", (unsigned)cred.uid,
+					         (int)cred.pid);
+				else
+					snprintf(peer, sizeof(peer), "unix");
+			}
 			else
-				snprintf(peer, sizeof(peer), "unix");
-		}
-		else
-		{
-			char host[NI_MAXHOST] = "?";
-			char serv[NI_MAXSERV] = "?";
-			(void)getnameinfo((struct sockaddr*)&addr, alen, host, sizeof(host), serv, sizeof(serv),
-			                  NI_NUMERICHOST | NI_NUMERICSERV);
-			snprintf(peer, sizeof(peer), "%s:%s", host, serv);
-		}
+			{
+				char host[NI_MAXHOST] = "?";
+				char serv[NI_MAXSERV] = "?";
+				(void)getnameinfo((struct sockaddr*)&addr, alen, host, sizeof(host), serv,
+				                  sizeof(serv), NI_NUMERICHOST | NI_NUMERICSERV);
+				snprintf(peer, sizeof(peer), "%s:%s", host, serv);
+			}
 
-		/* --udp: the connection's control socket, made before the fork, so that only this
-		 * connection's child (and the shadow server it hands it to) has the other end */
-		int ctl[2] = { -1, -1 };
+			/* --udp: the connection's control socket, made before the fork, so that only this
+			 * connection's child (and the shadow server it hands it to) has the other end */
+			int ctl[2] = { -1, -1 };
 #if defined(WITH_SHADOW_SESMAN_UDP)
-		UdpSlot* slot = udp ? udp_free_slot() : NULL;
-		if (udp && !slot)
-			logmsg("%s: %d connections can relay UDP already: this one stays on TCP", peer,
-			       UDP_RELAYS_MAX);
-		if (slot && (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ctl) != 0))
-		{
-			logmsg("%s: no control socket for UDP (%s): TCP only", peer, strerror(errno));
-			ctl[0] = ctl[1] = -1;
-			slot = NULL;
-		}
+			UdpSlot* slot = udp ? udp_free_slot() : NULL;
+			if (udp && !slot)
+				logmsg("%s: %d connections can relay UDP already: this one stays on TCP", peer,
+				       UDP_RELAYS_MAX);
+			if (slot && (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ctl) != 0))
+			{
+				logmsg("%s: no control socket for UDP (%s): TCP only", peer, strerror(errno));
+				ctl[0] = ctl[1] = -1;
+				slot = NULL;
+			}
 #endif
 
-		const pid_t pid = fork();
-		if (pid == 0)
-		{
-			close(listener);
+			const pid_t pid = fork();
+			if (pid == 0)
+			{
+				listeners_close(&ls);
 #if defined(WITH_SHADOW_SESMAN_UDP)
-			/* none of the parent's UDP is the child's: the shared UDP socket (it runs as the
-			 * user soon) and the other connections' control sockets */
-			udp_slots_close_in_child();
-			if (udp)
-				freerdp_udp_listener_close_after_fork(udp);
-			if (ctl[0] >= 0)
+				/* none of the parent's UDP is the child's: the shared UDP socket (it runs as the
+				 * user soon) and the other connections' control sockets */
+				udp_slots_close_in_child();
+				if (udp)
+					freerdp_udp_listener_close_after_fork(udp);
+				if (ctl[0] >= 0)
+					close(ctl[0]);
+#endif
+				signal(SIGCHLD, SIG_DFL); /* run() waits for its own children */
+				handle(&cfg, client, peer, ctl[1]);
+				close(client);
+				_exit(0);
+			}
+			if (pid < 0)
+				logmsg("fork: %s", strerror(errno));
+			if (ctl[1] >= 0)
+				close(ctl[1]);
+#if defined(WITH_SHADOW_SESMAN_UDP)
+			if (slot && (pid > 0))
+			{
+				slot->fd = ctl[0];
+				slot->relayed = false;
+				snprintf(slot->peer, sizeof(slot->peer), "%s", peer);
+			}
+			else if (ctl[0] >= 0)
 				close(ctl[0]);
 #endif
-			signal(SIGCHLD, SIG_DFL); /* run() waits for its own children */
-			handle(&cfg, client, peer, ctl[1]);
 			close(client);
-			_exit(0);
 		}
-		if (pid < 0)
-			logmsg("fork: %s", strerror(errno));
-		if (ctl[1] >= 0)
-			close(ctl[1]);
-#if defined(WITH_SHADOW_SESMAN_UDP)
-		if (slot && (pid > 0))
-		{
-			slot->fd = ctl[0];
-			slot->relayed = false;
-			snprintf(slot->peer, sizeof(slot->peer), "%s", peer);
-		}
-		else if (ctl[0] >= 0)
-			close(ctl[0]);
-#endif
-		close(client);
 	}
 }

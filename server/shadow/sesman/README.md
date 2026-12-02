@@ -95,12 +95,29 @@ a terminal still starts it, and it then asks like any other program.
 ## Use
 
 ```
-freerdp-shadow-sesman [--port 3389] [--bind <address>] [--shadow <freerdp-shadow-cli>]
+freerdp-shadow-sesman [--port 3389] [--bind <address>[,<address>...]]
+           [--missing-address retry|error] [--shadow <freerdp-shadow-cli>]
            [--headless-group <group>] [--headless-desktop gnome|plasma]
            [--headless-size 1920x1080]
            [-- <shadow server options>]
 freerdp-shadow-sesman --socket <path> [--socket-group <group>] [the same other options]
 ```
+
+`--bind` takes up to 5 addresses, separated by commas, an IPv6 address in brackets:
+`--bind 127.0.0.1,[::1],192.0.2.2`. The session manager listens on each, on the one `--port`,
+TCP and (with `--udp`) RDP's UDP. Without `--bind` it listens on every address. An entry that is
+malformed (an empty one, a bracket left open, a number that is no IPv4 or IPv6 address such as
+`192.0.2.300`) or given twice stops the start, and the log names it. A host name is resolved when
+it is bound.
+
+An address that cannot be bound when the session manager starts (a VPN interface that comes up
+later, a name that does not resolve yet, the port still taken) does what `--missing-address`
+says. `retry` (the default): the session manager starts on the others and logs
+`192.0.2.2:3388: waiting for the address to appear; trying again every 5 s` (another reason in
+its place for anything else), tries again every 5 seconds, and logs
+`listening on 192.0.2.2:3388 now (TCP and UDP)` once it can; with none of them there it logs
+`no address to listen on yet` and keeps trying. `error`: it does not start, and logs each
+address it could not bind and why.
 
 `--socket <path>` listens on a Unix socket in place of a TCP port (not with `--bind` or
 `--port`). Then the file permissions decide who may connect, not whoever can reach a port:
