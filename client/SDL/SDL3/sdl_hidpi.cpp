@@ -191,6 +191,56 @@ namespace sdl::hidpi
 		return f;
 	}
 
+	std::optional<View> parseView(const std::string& value)
+	{
+		if (value == "fit")
+			return View::Fit;
+		if (value == "actual")
+			return View::Actual;
+		return std::nullopt;
+	}
+
+	const char* describe(View view)
+	{
+		return (view == View::Actual) ? "actual" : "fit";
+	}
+
+	Draw draw(const DrawInput& in)
+	{
+		/* the page sizes the canvas, and the session may not follow it: always fitted */
+		if (in.inBrowser)
+			return (in.smartSizing || !in.multimon) ? Draw::Fit : Draw::Mapped;
+		if (in.smartSizing)
+			return Draw::Stretch;
+		if (in.multimon)
+			return Draw::Mapped;
+		/* a window that does not ask the server to follow it: scaled to it, as before */
+		if (!in.dynamicResolution && !in.fullscreen)
+			return ((in.view == View::Actual) && !in.remoteApp) ? Draw::Mapped : Draw::Fit;
+		if (in.remoteApp || (in.view == View::Actual))
+			return Draw::Mapped;
+		if ((in.askedWidth <= 0) || (in.askedHeight <= 0))
+			return Draw::Mapped;
+		/* a server that rounds the size asked for down a little (to a multiple of 4, 8, 16)
+		 * stays 1:1: scaled by 0.99 it would be blurred for a few pixels' edge */
+		const auto dw = in.askedWidth - in.sessionWidth;
+		const auto dh = in.askedHeight - in.sessionHeight;
+		if ((dw >= 0) && (dh >= 0) && (dw <= roundingSlack) && (dh <= roundingSlack))
+			return Draw::Mapped;
+		return Draw::Fit;
+	}
+
+	int32_t pan(float pointer, int32_t windowSize, int32_t sessionSize)
+	{
+		if ((windowSize <= 1) || (sessionSize <= windowSize))
+			return 0;
+		const float last = static_cast<float>(windowSize - 1);
+		const float p = std::clamp(pointer, 0.0f, last);
+		const auto range = sessionSize - windowSize;
+		const auto v = static_cast<int32_t>(std::lround(p * static_cast<float>(range) / last));
+		return std::clamp(v, 0, range);
+	}
+
 	std::pair<float, float> toWindow(float x, float y, const Mapping& m)
 	{
 		return { (x + static_cast<float>(m.offsetX)) * m.scaleX,

@@ -17,6 +17,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <vector>
 #include <winpr/sysinfo.h>
 #include <winpr/assert.h>
@@ -338,6 +339,15 @@ bool sdlDispContext::sendLayout(const rdpMonitor* monitors, size_t nmonitors)
 	for (const auto& l : layouts)
 		sent.push_back(
 		    { l.Left, l.Top, static_cast<int32_t>(l.Width), static_cast<int32_t>(l.Height) });
+	/* the session this asks for: their box (/sdl-view fits a session of another size) */
+	int32_t right = 0;
+	int32_t bottom = 0;
+	for (const auto& r : sent)
+	{
+		right = std::max(right, r.x + r.w);
+		bottom = std::max(bottom, r.y + r.h);
+	}
+	_sdl->noteAskedSize(right, bottom);
 	_sdl->noteSentLayout(std::move(sent));
 	_last_sent_layout = std::move(layouts);
 	return true;

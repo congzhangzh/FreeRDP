@@ -204,6 +204,15 @@ void SdlPref::print_config_file_help(int version)
 	             "defined at "
 	          << url << "/SDLScancodeLookup" << std::endl;
 	std::cout << std::endl;
+	std::cout << "    SDL_View" << std::endl;
+	std::cout << "      Toggles the view of a session that is not the window's size:" << std::endl;
+	std::cout << "      fit (scaled, aspect kept) or actual (1:1, moving with the pointer)."
+	          << std::endl;
+	std::cout << "      Default SDL_SCANCODE_V." << std::endl;
+	std::cout << "      A string as "
+	             "defined at "
+	          << url << "/SDLScancodeLookup" << std::endl;
+	std::cout << std::endl;
 	std::cout << "    SDL_Grab" << std::endl;
 	std::cout << "      Toggles keyboard and mouse grab state." << std::endl;
 	std::cout << "      Default SDL_SCANCODE_G." << std::endl;

@@ -145,6 +145,59 @@ namespace sdl::hidpi
 	[[nodiscard]] Fit fit(int32_t sessionWidth, int32_t sessionHeight, int32_t windowWidth,
 	                      int32_t windowHeight, bool keepAspect);
 
+	/** How a session that is not the size the client asked for is shown (/sdl-view): a
+	 * server that keeps its own size (a Windows or Mac shadow server, one without Display
+	 * Control), or the moment between a layout sent and the server's answer. */
+	enum class View
+	{
+		Fit,   /**< the whole session, scaled with the aspect kept, bars beside it (default) */
+		Actual /**< 1:1; a session larger than the window pans with the pointer */
+	};
+
+	/** @return the view of "fit" or "actual", nothing for anything else */
+	[[nodiscard]] std::optional<View> parseView(const std::string& value);
+
+	/** @return "fit" or "actual" */
+	[[nodiscard]] const char* describe(View view);
+
+	/** How the one window of a session draws it */
+	enum class Draw
+	{
+		Mapped, /**< 1:1, or scale:N, or each monitor at its place (/multimon) */
+		Fit,    /**< scaled with the aspect kept, centred (fit()) */
+		Stretch /**< scaled to the window on both axes (/smart-sizing) */
+	};
+
+	struct DrawInput
+	{
+		bool smartSizing = false;
+		bool inBrowser = false;
+		bool multimon = false;
+		bool remoteApp = false;
+		bool dynamicResolution = false;
+		bool fullscreen = false;
+		View view = View::Fit;
+		int32_t sessionWidth = 0; /**< the session the server gave */
+		int32_t sessionHeight = 0;
+		int32_t askedWidth = 0; /**< what the client asked for last (core data, a layout) */
+		int32_t askedHeight = 0;
+	};
+
+	/** a session at most this many pixels smaller than asked for is shown 1:1 (draw()) */
+	constexpr int32_t roundingSlack = 16;
+
+	/** @return how the session is drawn. /smart-sizing stretches it; in a browser it is
+	 * fitted always; /multimon and RemoteApp map it as before. Otherwise the view decides:
+	 * fit in a window of a fixed size (one that does not ask the server to follow it), and
+	 * when the session is not the size asked for; 1:1 (Mapped) else. */
+	[[nodiscard]] Draw draw(const DrawInput& in);
+
+	/** @return the session pixel at a window's left (or top) edge when a session of
+	 * sessionSize is shown 1:1 in a window of windowSize with the pointer at pointer: the
+	 * pointer on the window's first pixel shows the session's first, on its last the
+	 * session's last; 0 when the session is not larger than the window */
+	[[nodiscard]] int32_t pan(float pointer, int32_t windowSize, int32_t sessionSize);
+
 	/** @return the window pixel of a session pixel */
 	[[nodiscard]] std::pair<float, float> toWindow(float x, float y, const Mapping& m);
 

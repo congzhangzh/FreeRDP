@@ -53,6 +53,7 @@ static constexpr auto sdl_allow_screensaver = "sdl-allow-screensaver";
 static constexpr auto sdl_connection_dialog = "sdl-connection-dialog";
 static constexpr auto sdl_info = "sdl-info";
 static constexpr auto sdl_hidpi = "sdl-hidpi";
+static constexpr auto sdl_view = "sdl-view";
 #if !defined(__EMSCRIPTEN__)
 static constexpr auto sdl_stats_ipc = "sdl-stats-ipc";
 #endif
@@ -117,6 +118,16 @@ SdlContext::SdlContext(rdpContext* context)
 	      "e.g. points,2:scale:150. A window keeps the setting of the display it was created "
 	      "on when it moves. Where a window has one pixel per point (Windows, X11), points "
 	      "and pixels are the same." });
+
+	_args.push_back(
+	    { sdl_view, COMMAND_LINE_VALUE_REQUIRED, "fit|actual", "fit", nullptr, -1, nullptr,
+	      "How a session that is not the size the window asked for is shown: a server that "
+	      "keeps its own size (a Windows or Mac shadow server: all its screens side by side), "
+	      "or one without /dynamic-resolution. fit (default): the whole session, scaled with "
+	      "its aspect kept, bars beside it. actual: 1:1, a session larger than the window "
+	      "moves with the pointer (the pointer at an edge shows that edge of the session). "
+	      "The hotkey SDL_View (default <modifier>+V) switches between the two. /smart-sizing "
+	      "stretches the session instead; /multimon and RemoteApp are not changed." });
 
 	/* Push a null element used as abort when iterating the array */
 	_args.push_back({ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr });
@@ -356,6 +367,11 @@ BOOL SdlContext::preConnect(freerdp* instance)
 					return FALSE;
 			}
 		}
+
+		/* the size the core data asks for: a session of another size is fitted (/sdl-view) */
+		sdl->noteAskedSize(
+		    static_cast<int32_t>(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth)),
+		    static_cast<int32_t>(freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight)));
 	}
 	else
 	{
@@ -724,6 +740,12 @@ void SdlContext::takeServerLayout()
 void SdlContext::noteSentLayout(std::vector<sdl_server_layout::Rect> sent)
 {
 	_sentLayout = std::move(sent);
+}
+
+void SdlContext::noteAskedSize(int32_t width, int32_t height)
+{
+	_askedWidth = width;
+	_askedHeight = height;
 }
 
 bool SdlContext::followsServer() const
@@ -1363,12 +1385,17 @@ int SdlContext::error_info_to_error(DWORD* pcode, char** msg, size_t* len) const
 
 void SdlContext::applyMonitorOffset(SDL_WindowID window, float& x, float& y) const
 {
-	if (!freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
-		return;
-
 	auto w = getWindowForId(window);
 	if (!w)
 		return;
+	if (!freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
+	{
+		/* /sdl-view:actual: the window shows the session from its pan on */
+		const auto p = panOf(*w);
+		x += static_cast<float>(p.x);
+		y += static_cast<float>(p.y);
+		return;
+	}
 	/* following the server: removeScaling divided by the window's scale, the letterbox and
 	 * the monitor's place in the session follow here */
 	if (w->serverSource())
@@ -1433,15 +1460,31 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 			window.setOffsetY((size.h - gdi->height) / 2);
 		}
 
-		/* the whole session in the window: in the browser the aspect kept and centred, the
-		 * canvas following the page (setResizeable); elsewhere stretched, as it was */
+		/* the whole session in the window, the aspect kept and centred (/sdl-view:fit; in the
+		 * browser the canvas following the page, setResizeable), or stretched (/smart-sizing).
+		 * On a desktop in the window's real pixels: under /sdl-hidpi:scale:N rect() is the
+		 * session's size the window asks for, not what it has. */
+		auto fitW = size.w;
+		auto fitH = size.h;
+		if (!sdl::hidpi::inBrowser)
+		{
+			int pw = 0;
+			int ph = 0;
+			if (SDL_GetWindowSizeInPixels(window.window(), &pw, &ph) && (pw > 0) && (ph > 0))
+			{
+				fitW = pw;
+				fitH = ph;
+			}
+		}
 		const auto f =
 		    sdl::hidpi::fit(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height),
-		                    size.w, size.h, sdl::hidpi::inBrowser);
+		                    fitW, fitH, drawMode() == sdl::hidpi::Draw::Fit);
 		/* a new fit (the session or the window changed size): clear the bars, which may hold
 		 * the last fit's picture, and draw the whole session at its new place */
-		const bool moved = (f.scaleX != _localScale.x) || (f.scaleY != _localScale.y) ||
-		                   (f.offsetX != _localOffset.x) || (f.offsetY != _localOffset.y);
+		const bool moved = _viewChanged || (f.scaleX != _localScale.x) ||
+		                   (f.scaleY != _localScale.y) || (f.offsetX != _localOffset.x) ||
+		                   (f.offsetY != _localOffset.y);
+		_viewChanged = false;
 		_localScale = { f.scaleX, f.scaleY };
 		_localOffset = { f.offsetX, f.offsetY };
 		if (moved && !window.fill())
@@ -1791,6 +1834,12 @@ bool SdlContext::handleEvent(const SDL_MouseMotionEvent& ev)
 		return true; /* Event for an untracked window (e.g. closed dialog) */
 	if (!eventToPixelCoordinates(ev.windowID, copy))
 		return true;
+	/* /sdl-view:actual: the window shows the part of a larger session under the pointer */
+	if (updatePan(ev.windowID, copy.motion.x, copy.motion.y))
+	{
+		if (!redrawView())
+			return false;
+	}
 	removeScaling(ev.windowID, copy.motion.x, copy.motion.y);
 	removeScaling(ev.windowID, copy.motion.xrel, copy.motion.yrel, true);
 	applyMonitorOffset(copy.motion.windowID, copy.motion.x, copy.motion.y);
@@ -2297,12 +2346,14 @@ SDL_FPoint SdlContext::screenToPixel(SDL_WindowID id, const SDL_FPoint& pos)
 		    sdl_server_layout::toSession(rpos.x, rpos.y, *w->serverSource(), target, scale);
 		return SDL_FPoint{ x, y };
 	}
-	/* scale:N; the monitor offset follows in applyMonitorOffset() */
+	/* scale:N; the monitor offset follows in applyMonitorOffset(), the pan here */
 	auto m = mapping(*w);
 	m.offsetX = 0;
 	m.offsetY = 0;
 	const auto [x, y] = sdl::hidpi::toSession(rpos.x, rpos.y, m);
-	return SDL_FPoint{ x, y };
+	const auto p = freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon) ? SDL_Point{}
+	                                                                                   : panOf(*w);
+	return SDL_FPoint{ x + static_cast<float>(p.x), y + static_cast<float>(p.y) };
 }
 
 SDL_FPoint SdlContext::pixelToScreen(SDL_WindowID id, const SDL_FPoint& pos)
@@ -2325,10 +2376,13 @@ SDL_FPoint SdlContext::pixelToScreen(SDL_WindowID id, const SDL_FPoint& pos)
 		return {};
 	if (useLocalScale())
 		return applyLocalScaling(rpos);
-	/* scale:N; sizes and positions alike, as before without an offset */
+	/* scale:N; sizes and positions alike, as before without an offset; the pan of
+	 * /sdl-view:actual moves positions (a size is the difference of two) */
 	auto m = mapping(*w);
-	m.offsetX = 0;
-	m.offsetY = 0;
+	const auto p = freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon) ? SDL_Point{}
+	                                                                                   : panOf(*w);
+	m.offsetX = -p.x;
+	m.offsetY = -p.y;
 	const auto [x, y] = sdl::hidpi::toWindow(rpos.x, rpos.y, m);
 	return SDL_FPoint{ x, y };
 }
@@ -2470,6 +2524,17 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 			}
 			SdlWindow::setHiDpi(*policy);
 		}
+		else if (strcmp(arg->Name, sdl_view) == 0)
+		{
+			const auto view = sdl::hidpi::parseView(arg->Value ? arg->Value : "");
+			if (!view)
+			{
+				WLog_Print(sdl->getWLog(), WLOG_ERROR, "/%s:%s: fit or actual", sdl_view,
+				           arg->Value ? arg->Value : "");
+				return -2;
+			}
+			sdl->_view = *view;
+		}
 #if !defined(__EMSCRIPTEN__)
 		else if (strcmp(arg->Name, sdl_stats_ipc) == 0)
 		{
@@ -2563,6 +2628,13 @@ sdl::hidpi::Mapping SdlContext::mapping(const SdlWindow& window) const
 		m.offsetX = window.offsetX();
 		m.offsetY = window.offsetY();
 	}
+	else
+	{
+		/* /sdl-view:actual: the part of a larger session under the pointer */
+		const auto p = panOf(window);
+		m.offsetX = -p.x;
+		m.offsetY = -p.y;
+	}
 	if (window.hiDpiSetting().mode != sdl::hidpi::Mode::Scale)
 		return m;
 
@@ -2593,21 +2665,33 @@ sdl::hidpi::Mapping SdlContext::mapping(const SdlWindow& window) const
 
 bool SdlContext::useLocalScale() const
 {
-	const auto ssize = freerdp_settings_get_bool(context()->settings, FreeRDP_SmartSizing);
-	if (ssize)
-		return true;
-	const auto dynResize =
-	    freerdp_settings_get_bool(context()->settings, FreeRDP_DynamicResolutionUpdate);
-	const auto fs = freerdp_settings_get_bool(context()->settings, FreeRDP_Fullscreen);
-	const auto multimon = freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon);
+	return drawMode() != sdl::hidpi::Draw::Mapped;
+}
+
+sdl::hidpi::Draw SdlContext::drawMode() const
+{
+	const auto settings = context()->settings;
+	sdl::hidpi::DrawInput in;
+	in.smartSizing = freerdp_settings_get_bool(settings, FreeRDP_SmartSizing);
 	/* In a browser the page sizes the canvas, and the session may not follow it: no
 	 * /dynamic-resolution, a server without display control (the Mac shadow server keeps its
 	 * screen's size), or the moment between a resize and the server's answer. The session is
 	 * fitted to the canvas whatever its size: 1:1 when the two agree, scaled with the aspect
 	 * kept when not, never cut. All screens (/multimon) places its parts as before. */
-	if (sdl::hidpi::inBrowser)
-		return !multimon;
-	return !dynResize && !fs && !multimon;
+	in.inBrowser = sdl::hidpi::inBrowser;
+	in.multimon = freerdp_settings_get_bool(settings, FreeRDP_UseMultimon);
+	in.remoteApp = freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode);
+	in.dynamicResolution = freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate);
+	in.fullscreen = freerdp_settings_get_bool(settings, FreeRDP_Fullscreen);
+	in.view = _view;
+	if (auto gdi = context()->gdi)
+	{
+		in.sessionWidth = static_cast<int32_t>(gdi->width);
+		in.sessionHeight = static_cast<int32_t>(gdi->height);
+	}
+	in.askedWidth = _askedWidth;
+	in.askedHeight = _askedHeight;
+	return sdl::hidpi::draw(in);
 }
 
 bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
@@ -2974,6 +3058,78 @@ bool SdlContext::resizeable() const
 bool SdlContext::toggleResizeable()
 {
 	return setResizeable(!resizeable());
+}
+
+bool SdlContext::toggleView()
+{
+	const auto view =
+	    (_view == sdl::hidpi::View::Fit) ? sdl::hidpi::View::Actual : sdl::hidpi::View::Fit;
+	_view = view;
+	_panX = 0;
+	_panY = 0;
+	WLog_Print(_log, WLOG_INFO, "view: %s", sdl::hidpi::describe(view));
+	return redrawView();
+}
+
+SDL_Point SdlContext::panOf(const SdlWindow& window) const
+{
+	if ((_view != sdl::hidpi::View::Actual) ||
+	    (window.hiDpiSetting().mode == sdl::hidpi::Mode::Scale))
+		return {};
+	auto gdi = context()->gdi;
+	if (!gdi)
+		return {};
+	int w = 0;
+	int h = 0;
+	if (!SDL_GetWindowSizeInPixels(window.window(), &w, &h))
+		return {};
+	/* the pan as it was last moved, inside what the session and the window allow now */
+	const auto maxX = std::max(0, static_cast<int>(gdi->width) - w);
+	const auto maxY = std::max(0, static_cast<int>(gdi->height) - h);
+	return { std::clamp(static_cast<int>(_panX), 0, maxX),
+		     std::clamp(static_cast<int>(_panY), 0, maxY) };
+}
+
+bool SdlContext::updatePan(SDL_WindowID id, float x, float y)
+{
+	auto w = getWindowForId(id);
+	auto gdi = context()->gdi;
+	if (!w || !gdi || (_view != sdl::hidpi::View::Actual) ||
+	    freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon) ||
+	    (drawMode() != sdl::hidpi::Draw::Mapped) ||
+	    (w->hiDpiSetting().mode == sdl::hidpi::Mode::Scale))
+		return false;
+	int pw = 0;
+	int ph = 0;
+	if (!SDL_GetWindowSizeInPixels(w->window(), &pw, &ph))
+		return false;
+	const auto nx = sdl::hidpi::pan(x, pw, static_cast<int32_t>(gdi->width));
+	const auto ny = sdl::hidpi::pan(y, ph, static_cast<int32_t>(gdi->height));
+	const auto old = panOf(*w);
+	_panX = nx;
+	_panY = ny;
+	return (nx != old.x) || (ny != old.y);
+}
+
+bool SdlContext::redrawView()
+{
+	/* the next fit counts as new (drawToWindow clears its bars), and a 1:1 picture at a new
+	 * place leaves nothing of the old one beside it */
+	_viewChanged = true;
+	for (auto& window : _windows)
+	{
+		if (!window.second.parked() && !window.second.fill())
+			return false;
+	}
+	/* the whole session: drawToWindows() draws nothing for no rect */
+	SDL_Rect all = {};
+	{
+		std::unique_lock lock(_critical);
+		if (!_primary)
+			return true;
+		all = { 0, 0, _primary->w, _primary->h };
+	}
+	return drawToWindows({ all });
 }
 
 bool SdlContext::fullscreen() const

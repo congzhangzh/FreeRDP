@@ -79,6 +79,8 @@ class SdlContext
 
 	[[nodiscard]] bool resizeable() const;
 	[[nodiscard]] bool toggleResizeable();
+	/** /sdl-view: fit <-> actual (hotkey SDL_View), the window redrawn */
+	[[nodiscard]] bool toggleView();
 	[[nodiscard]] bool setResizeable(bool enable);
 
 	[[nodiscard]] bool fullscreen() const;
@@ -143,6 +145,8 @@ class SdlContext
 	/** SDL's thread: the layout the server was last asked for (core data, then each Display
 	 * Control layout), to tell a server's echo from its own monitors */
 	void noteSentLayout(std::vector<sdl_server_layout::Rect> sent);
+	/** the session size the client asked for last: the core data's, then each layout sent */
+	void noteAskedSize(int32_t width, int32_t height);
 	/** @return true while the windows show the server's monitors (SDL's thread) */
 	[[nodiscard]] bool followsServer() const;
 
@@ -243,6 +247,15 @@ class SdlContext
 	[[nodiscard]] SdlWindow* overlayWindow();
 	[[nodiscard]] bool resizeToScale(SdlWindow* window);
 	[[nodiscard]] bool useLocalScale() const;
+	/** how the session is drawn now (sdl::hidpi::draw) */
+	[[nodiscard]] sdl::hidpi::Draw drawMode() const;
+	/** /sdl-view:actual: the pan that shows the session's part under the pointer (window
+	 * pixels), true when it moved (the window is then redrawn) */
+	[[nodiscard]] bool updatePan(SDL_WindowID id, float x, float y);
+	/** the pan of /sdl-view:actual in a window, inside what the session allows now */
+	[[nodiscard]] SDL_Point panOf(const SdlWindow& window) const;
+	/** clears every window and draws the whole session again (a new view or pan) */
+	[[nodiscard]] bool redrawView();
 	/** where the session is drawn in the window: its offset (/multimon) and scale (local scale,
 	 * /sdl-hidpi:scale:N) */
 	[[nodiscard]] sdl::hidpi::Mapping mapping(const SdlWindow& window) const;
@@ -351,6 +364,14 @@ class SdlContext
 	SDLSurfacePtr _primary;
 	SDL_FPoint _localScale{ 1.0f, 1.0f };
 	SDL_FPoint _localOffset{ 0.0f, 0.0f }; /* the session's top left in the window, local scale */
+	std::atomic<sdl::hidpi::View> _view{ sdl::hidpi::View::Fit };
+	std::atomic<int32_t> _askedWidth{ 0 };
+	std::atomic<int32_t> _askedHeight{ 0 };
+	/* /sdl-view:actual: the session pixel at the window's top left */
+	std::atomic<int32_t> _panX{ 0 };
+	std::atomic<int32_t> _panY{ 0 };
+	/* the view changed: the next fit clears its bars as a new one would */
+	bool _viewChanged = false;
 
 	sdlDispContext _disp;
 	sdlInput _input;

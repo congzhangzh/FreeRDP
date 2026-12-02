@@ -613,6 +613,14 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
 					return false;
 				return _sdl->toggleResizeable();
 			}
+			if (ev.scancode == _hotkeyView)
+			{
+				WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s+<%s> pressed, toggling the view",
+				           masktostr(_hotkeyModmask).c_str(), sdl_scancode_name(_hotkeyView));
+				if (!keyboard_sync_state())
+					return false;
+				return _sdl->toggleView();
+			}
 
 			if (ev.scancode == _hotkeyGrab)
 			{
@@ -747,6 +755,7 @@ sdlInput::sdlInput(SdlContext* sdl)
 {
 	_hotkeyFullscreen = prefKeyValue("SDL_Fullscreen", SDL_SCANCODE_RETURN);
 	_hotkeyResizable = prefKeyValue("SDL_Resizeable", SDL_SCANCODE_R);
+	_hotkeyView = prefKeyValue("SDL_View", SDL_SCANCODE_V);
 	_hotkeyGrab = prefKeyValue("SDL_Grab", SDL_SCANCODE_G);
 	_hotkeyDisconnect = prefKeyValue("SDL_Disconnect", SDL_SCANCODE_D);
 	_hotkeyMinimize = prefKeyValue("SDL_Minimize", SDL_SCANCODE_M);

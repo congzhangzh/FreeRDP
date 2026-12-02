@@ -92,6 +92,22 @@ A string as defined at
 .RE
 .RE
 .PP
+\fISDL_View\fR
+.RS 4
+.PP
+.RS 4
+Toggles the view of a session that is not the window\*(Aqs size: fit (scaled, the aspect kept, bars beside it) or actual (1:1, moving with the pointer)\&.
+.br
+
+Default
+\fISDL_SCANCODE_V\fR\&.
+.br
+
+A string as defined at
+\fI@SDL_WIKI_BASE_URL@/SDL_Scancode\fR
+.RE
+.RE
+.PP
 \fISDL_Grab\fR
 .RS 4
 .PP

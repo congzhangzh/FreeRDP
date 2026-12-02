@@ -77,6 +77,7 @@ class sdlInput
 	uint32_t _hotkeyModmask = 0; // modifier keys mask
 	uint32_t _hotkeyFullscreen = 0;
 	uint32_t _hotkeyResizable = 0;
+	uint32_t _hotkeyView = 0;
 	uint32_t _hotkeyGrab = 0;
 	uint32_t _hotkeyDisconnect = 0;
 	uint32_t _hotkeyMinimize = 0;
