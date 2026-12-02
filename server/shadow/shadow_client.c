@@ -1678,9 +1678,17 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 		memcpy(capsVersions, ordered, sizeof(ordered));
 	}
 
+	/* a set with AVC off and nothing else this server sends goes after the client's 8.1 set
+	 * with AVC420 (shadow_caps_81_first) */
+	const BOOL avc81 = h264 && freerdp_settings_get_bool(srvSettings, FreeRDP_GfxH264) &&
+	                   !shadow_are_caps_filtered(srvSettings, RDPGFX_CAPVERSION_81);
 	for (size_t x = 0; x < capsCount; x++)
 	{
 		const UINT32 cur = capsVersions[x];
+		if (avc81 &&
+		    shadow_caps_81_first(capsAdvertise->capsSets, capsAdvertise->capsSetCount, cur,
+		                         freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC)))
+			continue;
 		if (shadow_client_caps_test_version(context, client, h264, capsAdvertise->capsSets,
 		                                    capsAdvertise->capsSetCount, cur, &rc))
 			return rc;
