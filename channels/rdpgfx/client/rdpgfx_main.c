@@ -998,23 +998,24 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 		    (!hevc444 ||
 		     freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I444_10BIT, FALSE));
 		/* what /gfx named, so a server never has to guess it from the sets offered: a named
-		 * form is honoured or the session ends, an open one is the server's choice */
+		 * form is honoured or the session ends, an open one is the server's choice. Always
+		 * with HEVC on, RDPGFX_CAPS_FLAG_HEVC_NAMING saying the naming bits are meaningful
+		 * (an FRDP_3 of an older client only said 10-bit) */
 		const UINT32 chromaNamed =
 		    freerdp_settings_get_uint32(gfx->rdpcontext->settings, FreeRDP_GfxCodecChromaNamed);
-		UINT32 flags = tenBit ? RDPGFX_CAPS_FLAG_HEVC_10BIT : 0;
+		UINT32 flags = RDPGFX_CAPS_FLAG_HEVC_NAMING;
+		if (tenBit)
+			flags |= RDPGFX_CAPS_FLAG_HEVC_10BIT;
 		if ((chromaNamed & (1u << RDPGFX_CODEC_ORDER_HEVC)) != 0)
 			flags |= RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED;
 		if (hevcDepth != 0)
 			flags |= RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED;
-		if (flags != 0)
-		{
-			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
-			if (!capsSet)
-				return ERROR_BAD_CONFIGURATION;
-			capsSet->version = RDPGFX_CAPVERSION_FRDP_3;
-			capsSet->length = 0x4;
-			capsSet->flags = flags;
-		}
+		RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+		if (!capsSet)
+			return ERROR_BAD_CONFIGURATION;
+		capsSet->version = RDPGFX_CAPVERSION_FRDP_3;
+		capsSet->length = 0x4;
+		capsSet->flags = flags;
 	}
 #endif
 	if (rdpgfx_named_refuse(gfx))

@@ -87,9 +87,12 @@ BOOL shadow_gfx_hevc_client_named_444(const RDPGFX_CAPSET* sets, size_t count, B
 		else
 			offers420 = TRUE;
 	}
+	/* the naming bits mean something only with RDPGFX_CAPS_FLAG_HEVC_NAMING: an FRDP_3 without
+	 * it (a client before 3.35.0) is no FRDP_3 for this question */
+	const BOOL naming = frdp3 && ((frdp3Flags & RDPGFX_CAPS_FLAG_HEVC_NAMING) != 0);
 	if (fromFrdp3)
-		*fromFrdp3 = frdp3;
-	if (frdp3)
+		*fromFrdp3 = naming;
+	if (naming)
 		return ((frdp3Flags & RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED) != 0) && offers444;
 	return offers444 && !offers420;
 }
