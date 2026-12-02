@@ -188,7 +188,7 @@ fail:
 	return rc;
 }
 
-int TestUrbdrcServer(int argc, char* argv[])
+int TestUrbdrcServerRequests(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
 	WINPR_UNUSED(argv);
@@ -198,6 +198,6 @@ int TestUrbdrcServer(int argc, char* argv[])
 		return -1;
 	if (!test_transfers())
 		return -1;
-	printf("TestUrbdrcServer: PASS\n");
+	printf("TestUrbdrcServerRequests: PASS\n");
 	return 0;
 }
