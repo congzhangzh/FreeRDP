@@ -1650,13 +1650,18 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 		BOOL hevc = freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I420, TRUE) &&
 		            freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC);
 		const BOOL wanted444 = freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC444);
-		BOOL hevc444 =
-		    freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I444, TRUE) && wanted444;
-		/* /gfx-hevc (on): 4:4:4 where the server can, the server's choice; say when it can't (a
-		 * client that named 4:4:4 then ends its session with the reason, as it must) */
-		if (hevc && wanted444 && !hevc444)
-			WLog_INFO(TAG, "HEVC: no 4:4:4 encoder here (Kvazaar and x265 are not built in), "
-			               "offering HEVC 4:2:0 only");
+		/* the client's named form, the server's switches, the build, then hardware first for
+		 * an open chroma (shadow_server_hevc_open_chroma, said at the start); a client that
+		 * named 4:4:4 and gets 4:2:0 ends its session with the reason, as it must */
+		SHADOW_HEVC_CHROMA_WHY why = SHADOW_HEVC_CHROMA_RUNTIME;
+		const BOOL hevc444 = shadow_gfx_hevc_chroma(
+		    wanted444, client->server->GfxHevc444Named,
+		    freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I444, TRUE),
+		    shadow_gfx_hevc_client_named_444(capsAdvertise->capsSets, capsAdvertise->capsSetCount),
+		    client->server->GfxHevcOpen444, &why);
+		if (hevc)
+			WLog_INFO(TAG, "HEVC chroma %s, %s", hevc444 ? "4:4:4" : "4:2:0",
+			          shadow_gfx_hevc_chroma_why_str(why));
 		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC, hevc))
 			return ERROR_INTERNAL_ERROR;
 		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC444, hevc444))

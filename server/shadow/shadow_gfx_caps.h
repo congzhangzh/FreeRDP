@@ -23,6 +23,7 @@
 
 #include <winpr/wtypes.h>
 #include <freerdp/api.h>
+#include <freerdp/channels/rdpgfx.h>
 
 /* HEVC (RDPGFX_CAPVERSION_112 and later, the HEVC caps flags) exists only with WITH_GFX_AZURE */
 #if defined(WITH_GFX_AZURE)
@@ -56,6 +57,48 @@ FREERDP_LOCAL UINT32 shadow_gfx_hevc_confirm_flags(UINT32 offered, UINT32 confir
  */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL shadow_gfx_hevc_used(UINT32 version, UINT32 confirm, BOOL hevc, BOOL hevc444);
+
+/** The chroma of /gfx-hevc (on) for a client that leaves it open: hardware first (the owner,
+ *  2026-12-02). any444: some encoder makes HEVC 4:4:4; hw444, hw420: a hardware encoder makes it.
+ *  @return TRUE for 4:4:4: in hardware where one makes it, 4:2:0 where only 4:2:0 is hardware,
+ *  4:4:4 where software can when no HEVC encoder is hardware */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL shadow_gfx_hevc_open_444(BOOL any444, BOOL hw444, BOOL hw420);
+
+/** Whether a client named HEVC 4:4:4: it offers HEVC only in 11.5 sets that carry
+ *  RDPGFX_CAPS_FLAG_HEVC_I444 (a FreeRDP client's /gfx:HEVC:i444 keeps only those, and its strict
+ *  check ends the session on 4:2:0); a client that leaves the chroma open also offers HEVC in an
+ *  11.2 or 11.3 set or an 11.5 set without 4:4:4 */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL shadow_gfx_hevc_client_named_444(const RDPGFX_CAPSET* sets, size_t count);
+
+/** which level decided a client's HEVC chroma (the owner, 2026-12-02: the client's named form >
+ *  the server's switches and ceilings > what the build has > the runtime probe, hardware first,
+ *  only for what is still open) */
+typedef enum
+{
+	SHADOW_HEVC_CHROMA_SERVER_CEILING, /**< /gfx-hevc:i420, or 4:4:4 off: 4:2:0 */
+	SHADOW_HEVC_CHROMA_NO_ENCODER,     /**< no encoder in this build makes 4:4:4: 4:2:0 */
+	SHADOW_HEVC_CHROMA_SERVER_NAMED,   /**< /gfx-hevc:i444: 4:4:4 */
+	SHADOW_HEVC_CHROMA_CLIENT_NAMED,   /**< the client named 4:4:4: 4:4:4 */
+	SHADOW_HEVC_CHROMA_RUNTIME         /**< open: the start's probe, hardware first */
+} SHADOW_HEVC_CHROMA_WHY;
+
+/** The HEVC chroma the server confirms to one client, and why.
+ *  @param ceiling444 the server takes 4:4:4 (FreeRDP_GfxCodecHEVC444, not /gfx-hevc:i420)
+ *  @param serverNamed444 /gfx-hevc:i444
+ *  @param any444 some encoder makes 4:4:4
+ *  @param clientNamed444 shadow_gfx_hevc_client_named_444()
+ *  @param open444 the start's choice for an open chroma (shadow_gfx_hevc_open_444())
+ *  @return TRUE for 4:4:4 */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL shadow_gfx_hevc_chroma(BOOL ceiling444, BOOL serverNamed444, BOOL any444,
+                                          BOOL clientNamed444, BOOL open444,
+                                          SHADOW_HEVC_CHROMA_WHY* why);
+
+/** the log's words for a SHADOW_HEVC_CHROMA_WHY */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL const char* shadow_gfx_hevc_chroma_why_str(SHADOW_HEVC_CHROMA_WHY why);
 
 #endif /* WITH_GFX_AZURE */
 

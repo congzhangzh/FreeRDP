@@ -53,4 +53,79 @@ BOOL shadow_gfx_hevc_used(UINT32 version, UINT32 confirm, BOOL hevc, BOOL hevc44
 	return hevc;
 }
 
+BOOL shadow_gfx_hevc_open_444(BOOL any444, BOOL hw444, BOOL hw420)
+{
+	if (hw444)
+		return TRUE;
+	if (hw420)
+		return FALSE;
+	/* no HEVC encoder in hardware: 4:4:4 where software can (the product owner, 2026-12-02) */
+	return any444;
+}
+
+BOOL shadow_gfx_hevc_client_named_444(const RDPGFX_CAPSET* sets, size_t count)
+{
+	BOOL hevc = FALSE;
+	for (size_t x = 0; sets && (x < count); x++)
+	{
+		const RDPGFX_CAPSET* set = &sets[x];
+		if ((set->version < RDPGFX_CAPVERSION_112) || (set->version > RDPGFX_CAPVERSION_115) ||
+		    ((set->flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE) == 0))
+			continue;
+		if ((set->version != RDPGFX_CAPVERSION_115) ||
+		    ((set->flags & RDPGFX_CAPS_FLAG_HEVC_I444) == 0))
+			return FALSE; /* it takes HEVC 4:2:0 too */
+		hevc = TRUE;
+	}
+	return hevc;
+}
+
+BOOL shadow_gfx_hevc_chroma(BOOL ceiling444, BOOL serverNamed444, BOOL any444, BOOL clientNamed444,
+                            BOOL open444, SHADOW_HEVC_CHROMA_WHY* why)
+{
+	SHADOW_HEVC_CHROMA_WHY w = SHADOW_HEVC_CHROMA_RUNTIME;
+	BOOL i444 = open444;
+	if (!ceiling444)
+	{
+		w = SHADOW_HEVC_CHROMA_SERVER_CEILING;
+		i444 = FALSE;
+	}
+	else if (!any444)
+	{
+		w = SHADOW_HEVC_CHROMA_NO_ENCODER;
+		i444 = FALSE;
+	}
+	else if (serverNamed444)
+	{
+		w = SHADOW_HEVC_CHROMA_SERVER_NAMED;
+		i444 = TRUE;
+	}
+	else if (clientNamed444)
+	{
+		w = SHADOW_HEVC_CHROMA_CLIENT_NAMED;
+		i444 = TRUE;
+	}
+	if (why)
+		*why = w;
+	return i444;
+}
+
+const char* shadow_gfx_hevc_chroma_why_str(SHADOW_HEVC_CHROMA_WHY why)
+{
+	switch (why)
+	{
+		case SHADOW_HEVC_CHROMA_SERVER_CEILING:
+			return "the server's ceiling (/gfx-hevc:i420)";
+		case SHADOW_HEVC_CHROMA_NO_ENCODER:
+			return "no 4:4:4 encoder in this build";
+		case SHADOW_HEVC_CHROMA_SERVER_NAMED:
+			return "the server named it (/gfx-hevc:i444)";
+		case SHADOW_HEVC_CHROMA_CLIENT_NAMED:
+			return "the client named it";
+		case SHADOW_HEVC_CHROMA_RUNTIME:
+		default:
+			return "runtime choice, the client left it open";
+	}
+}
+
 #endif /* WITH_GFX_AZURE */

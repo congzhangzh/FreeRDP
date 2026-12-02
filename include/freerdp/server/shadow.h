@@ -401,6 +401,19 @@ extern "C"
 #else
 	    UINT32 reservedHEVCTune[2];
 #endif
+#if defined(WITH_GFX_AZURE)
+		/** /gfx-hevc:i444 named: 4:4:4 or the server does not start, in software too; FALSE for
+		 *  /gfx-hevc (on), whose chroma is GfxHevcOpen444
+		 *  @since version 3.35.0 */
+		BOOL GfxHevc444Named;
+		/** /gfx-hevc (on), a client that leaves the chroma open: hardware first (the owner,
+		 *  2026-12-02): 4:4:4 where a hardware encoder makes it, else 4:2:0 where one makes that,
+		 *  else 4:4:4 where software can; set by shadow_server_start()
+		 *  @since version 3.35.0 */
+		BOOL GfxHevcOpen444;
+#else
+	    BOOL reservedHevcChroma[2];
+#endif
 	};
 
 	struct rdp_shadow_surface
