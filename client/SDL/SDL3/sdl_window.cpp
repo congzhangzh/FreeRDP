@@ -323,14 +323,6 @@ bool SdlWindow::resizeToScale()
 {
 	if (!_window || _initialW <= 0 || _initialH <= 0)
 		return false;
-	/* In a browser the page sizes the canvas (CSS) and SDL's window is what it gives. The page
-	 * connects with /size in device pixels, and SDL there has content scale 1 with
-	 * devicePixelRatio as the density, which isHighDPIWindowsMode() takes for a Mac: the size
-	 * was kept "in points", SDL_SetWindowSize(/size) made the canvas's backing store /size times
-	 * devicePixelRatio (5444x3156 for a canvas of 1361x789 CSS pixels at 2), and each layout
-	 * asked for twice the canvas, at the connect and on each pixel size change. */
-	if constexpr (sdl::hidpi::inBrowser)
-		return true;
 	if ((SDL_GetWindowFlags(_window) & SDL_WINDOW_FULLSCREEN) != 0)
 		return true;
 
@@ -346,7 +338,15 @@ bool SdlWindow::resizeToScale()
 	 * per point. Keep the requested size in points, like the native mac client did, and let
 	 * local scaling fill the window. Dividing by the pixel density would make the window a
 	 * quarter of the expected area on a Retina display. */
-	if (isHighDPIWindowsMode(_window) == MODE_MACOS)
+	/* In a browser SDL's Emscripten backend has content scale 1 with devicePixelRatio as the
+	 * density, which isHighDPIWindowsMode() takes for a Mac, but its window size is in CSS
+	 * pixels and the canvas's backing store is that size times the density. The page connects
+	 * with /size in device pixels, each made even: divided by the density the backing store is
+	 * the session's size. Kept "in points" it was /size times devicePixelRatio (5444x3156 for a
+	 * canvas of 1361x789 CSS pixels at 2) and each layout asked for twice the canvas; not set at
+	 * all, it stayed the page's own size, one pixel more than the session when that is odd (kit
+	 * xrdp-xorg: canvas 1241x789, desktop 1240x789). */
+	if (!sdl::hidpi::inBrowser && (isHighDPIWindowsMode(_window) == MODE_MACOS))
 		pd = 1.0f;
 
 	const int targetW = static_cast<int>(std::ceil(static_cast<float>(_initialW) / pd));
