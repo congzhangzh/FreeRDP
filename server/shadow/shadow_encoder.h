@@ -167,6 +167,14 @@ extern "C"
 	WINPR_ATTR_NODISCARD int shadow_encoder_prepare(rdpShadowEncoder* encoder, UINT32 codecs);
 	WINPR_ATTR_NODISCARD UINT32 shadow_encoder_create_frame_id(rdpShadowEncoder* encoder);
 
+#if defined(WITH_GFX_AZURE)
+	/** Which encoder makes HEVC in this chroma (4:4:4 when i444), and whether in hardware: an
+	 *  encoder is opened at 640x480 and asked (freerdp_hevc_context_get_encode_info).
+	 *  @return FALSE when no encoder makes it; then *backend is nullptr */
+	WINPR_ATTR_NODISCARD BOOL shadow_encoder_hevc_probe(BOOL i444, const char** backend,
+	                                                    BOOL* hardware);
+#endif
+
 	/** an acknowledgement's delay (send to acknowledgement, ns): sizes the frames in flight */
 	void shadow_encoder_ack_delay(rdpShadowEncoder* encoder, UINT64 delayNs);
 

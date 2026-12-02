@@ -42,6 +42,7 @@
 #endif
 
 #include "shadow.h"
+#include "shadow_gfx_caps.h"
 #include "shadow_stats_ipc.h"
 #include "shadow_config.h"
 #include "shadow_cliprdr.h"
@@ -1201,6 +1202,7 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 				return fail_at(arg, COMMAND_LINE_ERROR);
 			if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444, enabled444))
 				return fail_at(arg, COMMAND_LINE_ERROR);
+			server->GfxHevc444Named = named444 && enabled444;
 		}
 #endif
 		CommandLineSwitchCase(arg, "keytab")
@@ -1421,6 +1423,63 @@ static BOOL open_port(rdpShadowServer* server, char* address)
 	return status;
 }
 
+#if defined(WITH_GFX_AZURE)
+/* /gfx-hevc (on): the chroma of a client that leaves it open, hardware first (the owner,
+ * 2026-12-02; shadow_gfx_hevc_open_444), said once, with why */
+static void shadow_server_hevc_open_chroma(rdpShadowServer* server)
+{
+	WINPR_ASSERT(server);
+	const rdpSettings* settings = server->settings;
+	server->GfxHevcOpen444 = FALSE;
+	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC))
+		return;
+	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444))
+	{
+		WLog_INFO(TAG, "HEVC open chroma: 4:2:0, %s",
+		          shadow_gfx_hevc_chroma_why_str(SHADOW_HEVC_CHROMA_SERVER_CEILING));
+		return;
+	}
+
+	const char* name444 = nullptr;
+	const char* name420 = nullptr;
+	BOOL hw444 = FALSE;
+	BOOL hw420 = FALSE;
+	const BOOL any444 = shadow_encoder_hevc_probe(TRUE, &name444, &hw444);
+	const BOOL any420 = shadow_encoder_hevc_probe(FALSE, &name420, &hw420);
+	if (!any420)
+	{
+		WLog_INFO(TAG, "HEVC open chroma: none, no HEVC encoder here");
+		return;
+	}
+	server->GfxHevcOpen444 = shadow_gfx_hevc_open_444(any444, hw444, hw420);
+	if (server->GfxHevc444Named)
+	{
+		WLog_INFO(TAG, "HEVC open chroma: 4:4:4, %s, %s %s",
+		          shadow_gfx_hevc_chroma_why_str(SHADOW_HEVC_CHROMA_SERVER_NAMED),
+		          name444 ? name444 : "no encoder", hw444 ? "hardware" : "software");
+		return;
+	}
+	if (!any444)
+	{
+		WLog_INFO(TAG, "HEVC open chroma: 4:2:0, %s, %s %s",
+		          shadow_gfx_hevc_chroma_why_str(SHADOW_HEVC_CHROMA_NO_ENCODER), name420,
+		          hw420 ? "hardware" : "software");
+		return;
+	}
+
+	const char* why = "";
+	if (!hw444 && hw420)
+		why = " (4:4:4 probe: software only)";
+	else if (!hw444)
+		why = " (no hardware HEVC encoder)";
+	const char* name = server->GfxHevcOpen444 ? name444 : name420;
+	const BOOL hardware = server->GfxHevcOpen444 ? hw444 : hw420;
+	WLog_INFO(TAG, "HEVC open chroma: %s, runtime choice, %s %s%s",
+	          server->GfxHevcOpen444 ? "4:4:4" : "4:2:0", name, hardware ? "hardware" : "software",
+	          why);
+}
+#endif
+
 int shadow_server_start(rdpShadowServer* server)
 {
 	BOOL ipc = 0;
@@ -1435,6 +1494,9 @@ int shadow_server_start(rdpShadowServer* server)
 
 #ifndef _WIN32
 	(void)signal(SIGPIPE, SIG_IGN);
+#endif
+#if defined(WITH_GFX_AZURE)
+	shadow_server_hevc_open_chroma(server);
 #endif
 	server->screen = shadow_screen_new(server);
 

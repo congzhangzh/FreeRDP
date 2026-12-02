@@ -474,6 +474,33 @@ fail:
 #endif
 
 #if defined(WITH_GFX_AZURE)
+BOOL shadow_encoder_hevc_probe(BOOL i444, const char** backend, BOOL* hardware)
+{
+	WINPR_ASSERT(backend);
+	WINPR_ASSERT(hardware);
+	*backend = nullptr;
+	*hardware = FALSE;
+
+	FREERDP_HEVC_CONTEXT* hevc = freerdp_hevc_context_new(TRUE);
+	if (!hevc)
+		return FALSE;
+	BOOL rc =
+	    freerdp_hevc_context_set_option(hevc, FREERDP_HEVC_CONTEXT_OPTION_PROFILE, i444 ? 1 : 0) &&
+	    freerdp_hevc_context_reset(hevc, 640, 480);
+	FREERDP_ENCODE_INFO info = WINPR_C_ARRAY_INIT;
+	if (rc)
+		rc = freerdp_hevc_context_get_encode_info(hevc, &info) && info.backend;
+	if (rc)
+	{
+		*backend = info.backend; /* a subsystem's static name */
+		*hardware = (info.hardware == FREERDP_DECODE_HARDWARE_YES);
+	}
+	freerdp_hevc_context_free(hevc);
+	return rc;
+}
+#endif
+
+#if defined(WITH_GFX_AZURE)
 WINPR_ATTR_NODISCARD
 static int shadow_encoder_init_hevc(rdpShadowEncoder* encoder, UINT32 codecs)
 {

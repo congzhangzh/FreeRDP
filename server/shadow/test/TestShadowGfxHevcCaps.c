@@ -52,12 +52,127 @@ static const hevc_case cases[] = {
 	  FALSE },
 };
 
+/* The HEVC chroma the server confirms, level by level (the owner, 2026-12-02): the client's named
+ * form > the server's switches and ceilings > what the build has > the start's probe, hardware
+ * first, only for what is still open. The encoders found at the start: some encoder makes 4:4:4
+ * (any444), a hardware one makes 4:4:4 (hw444), a hardware one makes 4:2:0 (hw420). */
+typedef struct
+{
+	const char* what;
+	BOOL ceiling444;     /* the server takes 4:4:4 (not /gfx-hevc:i420) */
+	BOOL serverNamed444; /* /gfx-hevc:i444 */
+	BOOL clientNamed444; /* the client offers HEVC only with 4:4:4 */
+	BOOL any444;
+	BOOL hw444;
+	BOOL hw420;
+	UINT32 confirm; /* the HEVC flags the confirm must carry */
+	SHADOW_HEVC_CHROMA_WHY why;
+} chroma_case;
+
+#define RT SHADOW_HEVC_CHROMA_RUNTIME
+static const chroma_case chroma_cases[] = {
+	/* level 4, open */
+	{ "open, VideoToolbox passed the 4:4:4 probe", TRUE, FALSE, FALSE, TRUE, TRUE, TRUE,
+	  HEVC | I444, RT },
+	/* before 2026-12-02 this one confirmed 4:4:4, made by Kvazaar in software */
+	{ "open, VideoToolbox makes only 4:2:0, Kvazaar makes 4:4:4", TRUE, FALSE, FALSE, TRUE, FALSE,
+	  TRUE, HEVC, RT },
+	/* Linux, Windows: no HEVC encoder in hardware (the product owner chose 4:4:4, as before) */
+	{ "open, no hardware HEVC encoder, Kvazaar makes 4:4:4", TRUE, FALSE, FALSE, TRUE, FALSE, FALSE,
+	  HEVC | I444, RT },
+	/* level 3 */
+	{ "open, no 4:4:4 encoder in the build", TRUE, FALSE, FALSE, FALSE, FALSE, TRUE, HEVC,
+	  SHADOW_HEVC_CHROMA_NO_ENCODER },
+	{ "the client named 4:4:4, no 4:4:4 encoder in the build (it refuses)", TRUE, FALSE, TRUE,
+	  FALSE, FALSE, TRUE, HEVC, SHADOW_HEVC_CHROMA_NO_ENCODER },
+	/* level 1 over level 4: VideoToolbox 4:2:0 only, the client still gets its 4:4:4 */
+	{ "the client named 4:4:4, VideoToolbox makes only 4:2:0", TRUE, FALSE, TRUE, TRUE, FALSE, TRUE,
+	  HEVC | I444, SHADOW_HEVC_CHROMA_CLIENT_NAMED },
+	/* level 2: /gfx-hevc:i420 caps whatever the client and the hardware say */
+	{ "/gfx-hevc:i420, the client named 4:4:4", FALSE, FALSE, TRUE, TRUE, TRUE, TRUE, HEVC,
+	  SHADOW_HEVC_CHROMA_SERVER_CEILING },
+	{ "/gfx-hevc:i420, open, VideoToolbox makes 4:4:4", FALSE, FALSE, FALSE, TRUE, TRUE, TRUE, HEVC,
+	  SHADOW_HEVC_CHROMA_SERVER_CEILING },
+	/* level 2: /gfx-hevc:i444 insists, in software too */
+	{ "/gfx-hevc:i444, open, VideoToolbox makes only 4:2:0", TRUE, TRUE, FALSE, TRUE, FALSE, TRUE,
+	  HEVC | I444, SHADOW_HEVC_CHROMA_SERVER_NAMED },
+};
+#undef RT
+
+static int test_chroma(void)
+{
+	int rc = 0;
+	const UINT32 offered = AVC_OFF | HEVC | I444;
+	for (size_t x = 0; x < ARRAYSIZE(chroma_cases); x++)
+	{
+		const chroma_case* c = &chroma_cases[x];
+		SHADOW_HEVC_CHROMA_WHY why = SHADOW_HEVC_CHROMA_RUNTIME;
+		const BOOL i444 =
+		    shadow_gfx_hevc_chroma(c->ceiling444, c->serverNamed444, c->any444, c->clientNamed444,
+		                           shadow_gfx_hevc_open_444(c->any444, c->hw444, c->hw420), &why);
+		const UINT32 got =
+		    shadow_gfx_hevc_confirm_flags(offered, offered, TRUE, i444) & (HEVC | I444);
+		const BOOL ok = (got == c->confirm) && (why == c->why);
+		(void)fprintf(
+		    stderr, "%s: chroma, %s: confirm 0x%04" PRIx32 " (want 0x%04" PRIx32 "), %s\n",
+		    ok ? "ok" : "WRONG", c->what, got, c->confirm, shadow_gfx_hevc_chroma_why_str(why));
+		if (!ok)
+			rc = -1;
+	}
+	return rc;
+}
+
+/* a client names 4:4:4 when it offers HEVC only in 11.5 sets with 4:4:4: the offers of a FreeRDP
+ * client, open (it offers every set) and strict /gfx:HEVC:i444 (rdpgfx_strict_capsets) */
+static int test_client_named(void)
+{
+	const RDPGFX_CAPSET open[] = { { RDPGFX_CAPVERSION_FRDP_3, 4, 0 },
+		                           { RDPGFX_CAPVERSION_8, 4, 0 },
+		                           { RDPGFX_CAPVERSION_81, 4, RDPGFX_CAPS_FLAG_AVC420_ENABLED },
+		                           { RDPGFX_CAPVERSION_107, 4, 0 },
+		                           { RDPGFX_CAPVERSION_112, 4, HEVC },
+		                           { RDPGFX_CAPVERSION_113, 4, HEVC },
+		                           { RDPGFX_CAPVERSION_115, 4, HEVC | I444 } };
+	const RDPGFX_CAPSET strict444[] = { { RDPGFX_CAPVERSION_FRDP_3, 4, 0 },
+		                                { RDPGFX_CAPVERSION_115, 4, AVC_OFF | HEVC | I444 } };
+	const RDPGFX_CAPSET strict420[] = { { RDPGFX_CAPVERSION_112, 4, AVC_OFF | HEVC },
+		                                { RDPGFX_CAPVERSION_115, 4, AVC_OFF | HEVC } };
+	const RDPGFX_CAPSET noHevc[] = { { RDPGFX_CAPVERSION_81, 4, RDPGFX_CAPS_FLAG_AVC420_ENABLED },
+		                             { RDPGFX_CAPVERSION_115, 4, I444 } };
+	const struct
+	{
+		const char* what;
+		const RDPGFX_CAPSET* sets;
+		size_t count;
+		BOOL named;
+	} cases[] = {
+		{ "open FreeRDP offer", open, ARRAYSIZE(open), FALSE },
+		{ "/gfx:HEVC:i444 strict offer", strict444, ARRAYSIZE(strict444), TRUE },
+		{ "/gfx:HEVC:i420 strict offer", strict420, ARRAYSIZE(strict420), FALSE },
+		{ "no HEVC offered", noHevc, ARRAYSIZE(noHevc), FALSE },
+		{ "no sets", nullptr, 0, FALSE },
+	};
+	int rc = 0;
+	for (size_t x = 0; x < ARRAYSIZE(cases); x++)
+	{
+		const BOOL named = shadow_gfx_hevc_client_named_444(cases[x].sets, cases[x].count);
+		const BOOL ok = (named == cases[x].named);
+		(void)fprintf(stderr, "%s: client named 4:4:4, %s: %s\n", ok ? "ok" : "WRONG",
+		              cases[x].what, named ? "yes" : "no");
+		if (!ok)
+			rc = -1;
+	}
+	return rc;
+}
+
 int TestShadowGfxHevcCaps(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
 	WINPR_UNUSED(argv);
 
-	int rc = 0;
+	int rc = test_chroma();
+	if (test_client_named() != 0)
+		rc = -1;
 	for (size_t x = 0; x < ARRAYSIZE(cases); x++)
 	{
 		const hevc_case* c = &cases[x];
