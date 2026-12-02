@@ -1433,9 +1433,21 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 			window.setOffsetY((size.h - gdi->height) / 2);
 		}
 
-		_localScale = { static_cast<float>(size.w) / static_cast<float>(gdi->width),
-			            static_cast<float>(size.h) / static_cast<float>(gdi->height) };
-		if (!window.drawScaledRects(surface, _localScale, rects))
+		/* the whole session in the window: in the browser the aspect kept and centred, the
+		 * canvas following the page (setResizeable); elsewhere stretched, as it was */
+		const auto f =
+		    sdl::hidpi::fit(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height),
+		                    size.w, size.h, sdl::hidpi::inBrowser);
+		/* a new fit (the session or the window changed size): clear the bars, which may hold
+		 * the last fit's picture, and draw the whole session at its new place */
+		const bool moved = (f.scaleX != _localScale.x) || (f.scaleY != _localScale.y) ||
+		                   (f.offsetX != _localOffset.x) || (f.offsetY != _localOffset.y);
+		_localScale = { f.scaleX, f.scaleY };
+		_localOffset = { f.offsetX, f.offsetY };
+		if (moved && !window.fill())
+			return false;
+		if (!window.drawScaledRects(surface, _localScale, _localOffset,
+		                            moved ? std::vector<SDL_Rect>{} : rects))
 			return false;
 	}
 	else
@@ -1780,7 +1792,7 @@ bool SdlContext::handleEvent(const SDL_MouseMotionEvent& ev)
 	if (!eventToPixelCoordinates(ev.windowID, copy))
 		return true;
 	removeScaling(ev.windowID, copy.motion.x, copy.motion.y);
-	removeScaling(ev.windowID, copy.motion.xrel, copy.motion.yrel);
+	removeScaling(ev.windowID, copy.motion.xrel, copy.motion.yrel, true);
 	applyMonitorOffset(copy.motion.windowID, copy.motion.x, copy.motion.y);
 
 	return SdlTouch::handleEvent(this, copy.motion);
@@ -2036,7 +2048,7 @@ bool SdlContext::handleEvent(const SDL_TouchFingerEvent& ev)
 	copy.tfinger = ev;
 	if (!eventToPixelCoordinates(ev.windowID, copy))
 		return true;
-	removeScaling(ev.windowID, copy.tfinger.dx, copy.tfinger.dy);
+	removeScaling(ev.windowID, copy.tfinger.dx, copy.tfinger.dy, true);
 	removeScaling(ev.windowID, copy.tfinger.x, copy.tfinger.y);
 	applyMonitorOffset(copy.tfinger.windowID, copy.tfinger.x, copy.tfinger.y);
 	return SdlTouch::handleEvent(this, copy.tfinger);
@@ -2217,24 +2229,29 @@ SDL_FPoint SdlContext::applyLocalScaling(const SDL_FPoint& val) const
 		return val;
 
 	auto rval = val;
-	rval.x *= _localScale.x;
-	rval.y *= _localScale.y;
+	rval.x = rval.x * _localScale.x + _localOffset.x;
+	rval.y = rval.y * _localScale.y + _localOffset.y;
 	return rval;
 }
 
-void SdlContext::removeLocalScaling(float& x, float& y) const
+void SdlContext::removeLocalScaling(float& x, float& y, bool delta) const
 {
 	if (!useLocalScale())
 		return;
+	if (!delta)
+	{
+		x -= _localOffset.x;
+		y -= _localOffset.y;
+	}
 	x /= _localScale.x;
 	y /= _localScale.y;
 }
 
-void SdlContext::removeScaling(SDL_WindowID id, float& x, float& y) const
+void SdlContext::removeScaling(SDL_WindowID id, float& x, float& y, bool delta) const
 {
 	if (useLocalScale())
 	{
-		removeLocalScaling(x, y);
+		removeLocalScaling(x, y, delta);
 		return;
 	}
 	/* scale:N: window pixels to session pixels; the monitor offset follows in
@@ -2319,8 +2336,10 @@ SDL_FPoint SdlContext::pixelToScreen(SDL_WindowID id, const SDL_FPoint& pos)
 SDL_FRect SdlContext::pixelToScreen(SDL_WindowID id, const SDL_FRect& pos, bool round)
 {
 	const auto fpos = pixelToScreen(id, SDL_FPoint{ pos.x, pos.y });
-	const auto size = pixelToScreen(id, SDL_FPoint{ pos.w, pos.h });
-	SDL_FRect r{ fpos.x, fpos.y, size.x, size.y };
+	/* a size: the far corner less the near one, so an offset (local scale) drops out */
+	const auto origin = pixelToScreen(id, SDL_FPoint{ 0.0f, 0.0f });
+	const auto corner = pixelToScreen(id, SDL_FPoint{ pos.w, pos.h });
+	SDL_FRect r{ fpos.x, fpos.y, corner.x - origin.x, corner.y - origin.y };
 	if (round)
 	{
 		r.w = std::ceil(r.w);
@@ -2504,6 +2523,9 @@ SdlWheelAxis& SdlContext::wheelAxis(bool horizontal)
 
 bool SdlContext::resizeToScale(SdlWindow* window)
 {
+	/* the page gives the canvas its size; SDL setting it would pin it with an inline CSS size */
+	if (sdl::hidpi::inBrowser)
+		return true;
 	if (freerdp_settings_get_bool(context()->settings, FreeRDP_SmartSizing))
 		return true;
 	if (!useLocalScale())
@@ -2518,9 +2540,12 @@ sdl::hidpi::Mapping SdlContext::mapping(const SdlWindow& window) const
 	sdl::hidpi::Mapping m;
 	if (useLocalScale())
 	{
-		/* smart-sizing and a fixed window: the whole session scaled, no offset */
+		/* smart-sizing and a fixed window: the whole session scaled, at its fit's offset (in
+		 * session pixels here: toWindow adds it before scaling) */
 		m.scaleX = _localScale.x;
 		m.scaleY = _localScale.y;
+		m.offsetX = static_cast<int32_t>(std::lround(_localOffset.x / _localScale.x));
+		m.offsetY = static_cast<int32_t>(std::lround(_localOffset.y / _localScale.y));
 		return m;
 	}
 	/* following the server: the letterbox's scale, its place in applyMonitorOffset() */
@@ -2575,6 +2600,13 @@ bool SdlContext::useLocalScale() const
 	    freerdp_settings_get_bool(context()->settings, FreeRDP_DynamicResolutionUpdate);
 	const auto fs = freerdp_settings_get_bool(context()->settings, FreeRDP_Fullscreen);
 	const auto multimon = freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon);
+	/* In a browser the page sizes the canvas, and the session may not follow it: no
+	 * /dynamic-resolution, a server without display control (the Mac shadow server keeps its
+	 * screen's size), or the moment between a resize and the server's answer. The session is
+	 * fitted to the canvas whatever its size: 1:1 when the two agree, scaled with the aspect
+	 * kept when not, never cut. All screens (/multimon) places its parts as before. */
+	if (sdl::hidpi::inBrowser)
+		return !multimon;
 	return !dynResize && !fs && !multimon;
 }
 
@@ -2916,7 +2948,13 @@ bool SdlContext::setResizeable(bool enable)
 	const auto settings = context()->settings;
 	const bool dyn = freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate);
 	const bool smart = freerdp_settings_get_bool(settings, FreeRDP_SmartSizing);
-	bool use = (dyn && enable) || smart;
+	/* In a browser the canvas always follows the page: SDL's Emscripten backend sizes its
+	 * backing store to the CSS size times devicePixelRatio only for a resizable window
+	 * (SDL_emscriptenevents.c Emscripten_HandleResize). Not resizable, a session that keeps its
+	 * size (no /dynamic-resolution, a server that refuses layouts) left the store at its first
+	 * size, and the browser scaled that stale picture to the canvas; now drawToWindow() fits
+	 * the session to the canvas's own pixels. */
+	bool use = (dyn && enable) || smart || sdl::hidpi::inBrowser;
 
 	for (const auto& window : _windows)
 	{

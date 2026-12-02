@@ -432,7 +432,8 @@ bool SdlWindow::drawRects(SDL_Surface* surface, SDL_Point offset,
 	return true;
 }
 
-static SDL_Rect scaledDstRect(const SDL_FPoint& scale, const SDL_Rect& srcRect)
+static SDL_Rect scaledDstRect(const SDL_FPoint& scale, const SDL_FPoint& offset,
+                              const SDL_Rect& srcRect)
 {
 	SDL_Rect dstRect = {};
 	float ix = 0.0f;
@@ -445,6 +446,9 @@ static SDL_Rect scaledDstRect(const SDL_FPoint& scale, const SDL_Rect& srcRect)
 	dstRect.w = static_cast<Sint32>(sw);
 	dstRect.y = static_cast<Sint32>(iy);
 	dstRect.h = static_cast<Sint32>(sh);
+	/* the session's place in the window (sdl::hidpi::fit: whole pixels) */
+	dstRect.x += static_cast<Sint32>(offset.x);
+	dstRect.y += static_cast<Sint32>(offset.y);
 	return dstRect;
 }
 
@@ -457,7 +461,7 @@ bool SdlWindow::drawMappedRects(SDL_Surface* surface, const sdl::hidpi::Mapping&
 	{
 		const SDL_Rect moved{ srcRect.x + mapping.offsetX, srcRect.y + mapping.offsetY, srcRect.w,
 			                  srcRect.h };
-		auto dstRect = scaledDstRect(scale, moved);
+		auto dstRect = scaledDstRect(scale, SDL_FPoint{ 0.0f, 0.0f }, moved);
 		return blit(surface, srcRect, dstRect);
 	};
 	if (rects.empty())
@@ -563,18 +567,18 @@ bool SdlWindow::parked() const
 }
 
 bool SdlWindow::drawScaledRect(SDL_Surface* surface, const SDL_FPoint& scale,
-                               const SDL_Rect& srcRect)
+                               const SDL_FPoint& offset, const SDL_Rect& srcRect)
 {
-	auto dstRect = scaledDstRect(scale, srcRect);
+	auto dstRect = scaledDstRect(scale, offset, srcRect);
 	return blit(surface, srcRect, dstRect);
 }
 
 bool SdlWindow::drawScaledRects(SDL_Surface* surface, const SDL_FPoint& scale,
-                                const std::vector<SDL_Rect>& rects)
+                                const SDL_FPoint& offset, const std::vector<SDL_Rect>& rects)
 {
 	if (rects.empty())
 	{
-		return drawScaledRect(surface, scale, { 0, 0, surface->w, surface->h });
+		return drawScaledRect(surface, scale, offset, { 0, 0, surface->w, surface->h });
 	}
 
 	/* Upload every dirty rect before drawing any of them: scaling filters linearly, so the
@@ -588,7 +592,7 @@ bool SdlWindow::drawScaledRects(SDL_Surface* surface, const SDL_FPoint& scale,
 	}
 	for (const auto& srcRect : rects)
 	{
-		if (!render(srcRect, scaledDstRect(scale, srcRect)))
+		if (!render(srcRect, scaledDstRect(scale, offset, srcRect)))
 			return false;
 	}
 	return true;

@@ -126,9 +126,11 @@ class SdlWindow
 	[[nodiscard]] bool drawRects(SDL_Surface* surface, SDL_Point offset,
 	                             const std::vector<SDL_Rect>& rects = {});
 	[[nodiscard]] bool drawScaledRect(SDL_Surface* surface, const SDL_FPoint& scale,
-	                                  const SDL_Rect& srcRect);
+	                                  const SDL_FPoint& offset, const SDL_Rect& srcRect);
 
+	/** the session scaled by @a scale, its top left corner at @a offset (window pixels) */
 	[[nodiscard]] bool drawScaledRects(SDL_Surface* surface, const SDL_FPoint& scale,
+	                                   const SDL_FPoint& offset,
 	                                   const std::vector<SDL_Rect>& rects = {});
 
 	[[nodiscard]] bool fill(Uint8 r = 0x00, Uint8 g = 0x00, Uint8 b = 0x00, Uint8 a = 0xff);
