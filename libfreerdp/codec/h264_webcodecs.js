@@ -19,14 +19,19 @@
  * thread. */
 
 /* Turns an RGB frame back into full resolution Y'CbCr planes. Browsers that return RGB
- * (Firefox) convert with the colour description of the stream. The HEVC 4:4:4 streams of
- * Windows servers label their Y'CbCr samples as GBR (matrix_coefficients 0), so with gbr set
- * the red, green and blue channels hold Cr, Y and Cb unchanged. Other streams were converted
- * to RGB: convert back to BT.709 full range, which h264.c converts to the surface again. */
+ * (Firefox, and Chrome for formats it has no name for) convert with the colour description
+ * they give in frame.colorSpace. Only when that matrix is "rgb" (GBR, matrix_coefficients 0)
+ * do the red, green and blue channels hold Cr, Y and Cb unchanged. Our servers label their
+ * 4:4:4 streams BT.709 full range, and Chrome on macOS converts even a stream labelled GBR
+ * (Windows servers) with BT.709, reporting "bt709": that is real RGB, converted back to BT.709
+ * full range here, which h264.c converts to the surface again. The hint t.gbr (an HEVC 4:4:4
+ * stream) decides only when the browser names no matrix. */
 function h264_wc_copy_rgb(frame, t, order, options)
 {
 	const w = frame.visibleRect.width, h = frame.visibleRect.height;
 	const tmp = new Uint8Array(frame.allocationSize(options));
+	const matrix = frame.colorSpace ? frame.colorSpace.matrix : null;
+	const gbr = matrix ? matrix === "rgb" : !!t.gbr;
 	return frame.copyTo(tmp, options).then((layout) => {
 		const heap = HEAPU8;
 		const [ri, gi, bi] = order;
@@ -38,7 +43,7 @@ function h264_wc_copy_rgb(frame, t, order, options)
 			{
 				const s = src + 4 * x;
 				const R = tmp[s + ri], G = tmp[s + gi], B = tmp[s + bi];
-				if (t.gbr)
+				if (gbr)
 				{
 					heap[py + x] = G;
 					heap[pu + x] = B;
