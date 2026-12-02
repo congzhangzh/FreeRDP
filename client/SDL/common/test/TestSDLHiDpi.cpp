@@ -64,10 +64,10 @@ static int checkPolicy()
 	p = sdl::hidpi::parsePolicy("points,2:pixels");
 	CHECK(p && (p->forDisplay(1) == Mode::Points) && (p->forDisplay(2) == Mode::Pixels));
 
-	/* the overrides alone keep the default, points */
+	/* the overrides alone keep the default: points, pixels in a browser */
 	p = sdl::hidpi::parsePolicy("1:pixels,3:points");
 	CHECK(p && (p->forDisplay(1) == Mode::Pixels) && (p->forDisplay(3) == Mode::Points) &&
-	      (p->forDisplay(9) == Mode::Points));
+	      (p->forDisplay(9) == sdl::hidpi::defaultMode(sdl::hidpi::inBrowser)));
 
 	/* scale:N as the default and as a display's own */
 	p = sdl::hidpi::parsePolicy("scale:150");
@@ -287,10 +287,27 @@ static int checkLayoutText()
 	return 0;
 }
 
+/* A browser window (the web client's canvas) of 1446x730 CSS pixels at devicePixelRatio 2: SDL's
+ * Emscripten backend gives the density 2 and no content scale (1). freerdp-web connects with
+ * /size:2892x1460 /scale-desktop:200 (app.js: the canvas times devicePixelRatio), so each later
+ * layout must ask for the same: in points it asked for 1446x730 at 200 %, GNOME took scale 1.00,
+ * and the remote desktop changed size between the two on every window change. */
+static int checkBrowser()
+{
+	CHECK(sdl::hidpi::defaultMode(true) == Mode::Pixels);
+	CHECK(sdl::hidpi::defaultMode(false) == Mode::Points);
+	CHECK(sdl::hidpi::Setting{}.mode == sdl::hidpi::defaultMode(sdl::hidpi::inBrowser));
+	CHECK(same(sdl::hidpi::monitorSize(1446, 730, 2.0f, 1.0f, sdl::hidpi::defaultMode(true)), 2892,
+	           1460, 200));
+	CHECK(same(sdl::hidpi::monitorSize(1470, 923, 2.0f, 1.0f, sdl::hidpi::defaultMode(true)), 2940,
+	           1846, 200));
+	return 0;
+}
+
 int TestSDLHiDpi([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
 {
 	for (auto* check : { checkParse, checkPolicy, checkMonitors, checkMixedMac, checkMapping,
-	                     checkOverlay, checkDeviceScale, checkLayoutText })
+	                     checkOverlay, checkDeviceScale, checkLayoutText, checkBrowser })
 	{
 		const int rc = check();
 		if (rc != 0)
