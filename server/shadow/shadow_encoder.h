@@ -128,6 +128,7 @@ struct rdp_shadow_encoder
 	UINT64 statsCpuNs;         /* the process's CPU time at the last period's end, 0: none yet */
 	astats_server_context* astats; /* FreeRDP::Advanced::Stats, nullptr without */
 	SHADOW_ENCODER_NAMED encoderNamed; /* the encoder named in the log and told the client */
+	UINT64 abilitiesTold;      /* the abilities generation told (shadow_abilities.c), 0 none */
 	BOOL gfxFrameOut;          /* the frame being encoded went out */
 	UINT64 gfxSendNs; /* this encode's time in its GFX sends (shadow_client_gfx_frame_command) */
 

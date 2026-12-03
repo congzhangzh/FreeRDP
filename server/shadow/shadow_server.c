@@ -41,6 +41,7 @@
 #include <signal.h>
 #endif
 
+#include "shadow_abilities.h"
 #include "shadow.h"
 #include "shadow_gfx_caps.h"
 #include "shadow_stats_ipc.h"
@@ -1492,6 +1493,10 @@ int shadow_server_start(rdpShadowServer* server)
 #if defined(WITH_GFX_AZURE)
 	shadow_server_hevc_open_chroma(server);
 #endif
+	/* what this server can encode, probed in the background: never on a client's path, never a
+	 * reason not to start */
+	if (!shadow_abilities_start(server))
+		WLog_WARN(TAG, "abilities: no probe thread, the server tells none");
 	server->screen = shadow_screen_new(server);
 
 	if (!server->screen)
@@ -1611,6 +1616,8 @@ int shadow_server_stop(rdpShadowServer* server)
 		if (server->listener && server->listener->Close)
 			server->listener->Close(server->listener);
 	}
+	/* after the clients (the server thread waited for them): none reads it any more */
+	shadow_abilities_stop(server);
 
 #if defined(WITH_SHADOW_CAMERA)
 	shadow_camera_server_stop(server);

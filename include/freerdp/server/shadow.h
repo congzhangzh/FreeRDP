@@ -65,6 +65,7 @@ extern "C"
 	typedef struct rdp_shadow_subsystem rdpShadowSubsystem;
 	typedef struct rdp_shadow_multiclient_event rdpShadowMultiClientEvent;
 	typedef struct rdp_shadow_clipboard rdpShadowClipboard; /** @since version 3.34.0 */
+	struct rdp_shadow_abilities; /** what the server can encode @since version 3.35.0 */
 
 	typedef struct S_RDP_SHADOW_ENTRY_POINTS RDP_SHADOW_ENTRY_POINTS;
 	typedef int (*pfnShadowSubsystemEntry)(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
@@ -414,6 +415,9 @@ extern "C"
 #else
 	    BOOL reservedHevcChroma[2];
 #endif
+		/** what the server can encode, probed in the background (shadow_abilities.c)
+		 *  @since version 3.35.0 */
+		struct rdp_shadow_abilities* abilities;
 	};
 
 	struct rdp_shadow_surface

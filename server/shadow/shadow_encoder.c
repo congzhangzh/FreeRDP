@@ -25,6 +25,7 @@
 #include <winpr/crypto.h>
 #include <winpr/sysinfo.h>
 
+#include "shadow_abilities.h"
 #include "shadow.h"
 
 #include "shadow_encoder.h"
@@ -1031,4 +1032,6 @@ void shadow_encoder_info_check(rdpShadowClient* client)
 		LeaveCriticalSection(&client->vcmLock);
 	}
 #endif
+	/* and what the server can encode, from the probe thread */
+	shadow_abilities_check(client);
 }
