@@ -362,6 +362,118 @@ namespace sdl_server_layout
 
 	/** @return the session pixel of a window pixel (the inverse of toWindow), kept inside the
 	 * source: a point on a bar goes to the source's nearest edge */
+	/** One window for one server monitor, in a session in windows (no /multimon):
+	 * /server-screens:<n>,...,windows */
+	struct ScreenWindow
+	{
+		size_t monitor = 0; /* its index in the server's list (Reset Graphics order) */
+		Rect source;        /* the part of the session it shows, session pixels */
+		int32_t width = 0;  /* the window's size: the monitor's, smaller to fit the client's */
+		int32_t height = 0; /* screen, the aspect kept */
+	};
+
+	struct WindowsPlan
+	{
+		std::vector<ScreenWindow> windows; /* empty: one window shows the whole session */
+		std::string reason;
+		bool warn = false;
+	};
+
+	/** @return a window for each of the server's monitors, in the order Reset Graphics lists
+	 * them (a FreeRDP server lists its shared screens in SCREENS order). Keyed off Reset
+	 * Graphics, not off the screen list: two quick picks may come as one Reset Graphics. Each
+	 * window is the monitor's size, smaller when that does not fit @a usable (the client
+	 * screen's usable area), never larger. A desktop part no monitor covers (a screen between
+	 * two picked ones) is in no window. */
+	[[nodiscard]] inline WindowsPlan planWindows(const std::optional<Layout>& server,
+	                                             const Rect& usable)
+	{
+		WindowsPlan p;
+		if (!server || server->monitors.empty())
+		{
+			p.reason = "no server list";
+			return p;
+		}
+		const auto& monitors = server->monitors;
+		int32_t minX = monitors.front().left;
+		int32_t minY = monitors.front().top;
+		for (const auto& m : monitors)
+		{
+			minX = std::min(minX, m.left);
+			minY = std::min(minY, m.top);
+		}
+		std::vector<ScreenWindow> windows;
+		for (size_t x = 0; x < monitors.size(); x++)
+		{
+			auto r = rectOf(monitors[x]);
+			r.x -= minX;
+			r.y -= minY;
+			if ((r.w <= 0) || (r.h <= 0) || (static_cast<int64_t>(r.x) + r.w > server->width) ||
+			    (static_cast<int64_t>(r.y) + r.h > server->height))
+			{
+				p.reason = "server monitor " + std::to_string(x) + " is not inside its " +
+				           std::to_string(server->width) + "x" + std::to_string(server->height) +
+				           " desktop";
+				p.warn = true;
+				return p;
+			}
+			ScreenWindow w;
+			w.monitor = x;
+			w.source = r;
+			float scale = 1.0f;
+			if ((usable.w > 0) && (usable.h > 0))
+				scale = std::min({ 1.0f, static_cast<float>(usable.w) / static_cast<float>(r.w),
+				                   static_cast<float>(usable.h) / static_cast<float>(r.h) });
+			w.width = std::max(1, static_cast<int32_t>(static_cast<float>(r.w) * scale));
+			w.height = std::max(1, static_cast<int32_t>(static_cast<float>(r.h) * scale));
+			windows.push_back(w);
+		}
+		p.windows = std::move(windows);
+		p.reason =
+		    "a window for each of the server's " + std::to_string(monitors.size()) + " monitors";
+		return p;
+	}
+
+	/** @return the screen number (as /server-screens names it) of each server monitor, matched
+	 * by place: a monitor's place in the session is its screen's place less the shared
+	 * screens' common top left. @a shared: the numbers and places of the screens the server
+	 * says it shares, in its own coordinates. 0 where none matches. */
+	[[nodiscard]] inline std::vector<uint32_t>
+	screenNumbers(const Layout& server, const std::vector<std::pair<uint32_t, Rect>>& shared)
+	{
+		std::vector<uint32_t> numbers(server.monitors.size(), 0);
+		if (server.monitors.empty() || shared.empty())
+			return numbers;
+		int32_t minX = server.monitors.front().left;
+		int32_t minY = server.monitors.front().top;
+		for (const auto& m : server.monitors)
+		{
+			minX = std::min(minX, m.left);
+			minY = std::min(minY, m.top);
+		}
+		int32_t sharedX = shared.front().second.x;
+		int32_t sharedY = shared.front().second.y;
+		for (const auto& s : shared)
+		{
+			sharedX = std::min(sharedX, s.second.x);
+			sharedY = std::min(sharedY, s.second.y);
+		}
+		for (size_t x = 0; x < server.monitors.size(); x++)
+		{
+			auto r = rectOf(server.monitors[x]);
+			r.x -= minX;
+			r.y -= minY;
+			for (const auto& s : shared)
+			{
+				const Rect place = { s.second.x - sharedX, s.second.y - sharedY, s.second.w,
+					                 s.second.h };
+				if (place == r)
+					numbers[x] = s.first;
+			}
+		}
+		return numbers;
+	}
+
 	[[nodiscard]] inline std::pair<float, float> toSession(float x, float y, const Rect& source,
 	                                                       const Rect& target, float scale)
 	{

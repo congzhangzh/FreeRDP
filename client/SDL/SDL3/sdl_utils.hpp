@@ -62,6 +62,9 @@ enum
 	SDL_EVENT_USER_WINDOW_INFO,
 	/* the top bar's timer: open, hide, the disconnect question, a refresh */
 	SDL_EVENT_USER_TOPBAR,
+	/* the server told a new screen list: the windows of /server-screens:...,windows take
+	 * their names from it */
+	SDL_EVENT_USER_SCREENS,
 	SDL_EVENT_USER_CERT_DIALOG,
 	SDL_EVENT_USER_SHOW_DIALOG,
 	SDL_EVENT_USER_AUTH_DIALOG,

@@ -182,6 +182,7 @@ class SdlOverlay
 	/* the ability timer writes it, SDL's thread reads it; the bar's request the other way */
 	mutable std::mutex _barLock;
 	BarInfo _barInfo;
+	std::string _barScreens; /* the list _barInfo was read from */
 	std::optional<std::vector<uint32_t>> _requested;
 
 	/* SDL's thread only */

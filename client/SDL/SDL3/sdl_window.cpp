@@ -366,6 +366,13 @@ bool SdlWindow::resizeToScale()
 	return resize({ targetW, targetH });
 }
 
+bool SdlWindow::resizeToPixels(int width, int height)
+{
+	_initialW = width;
+	_initialH = height;
+	return resizeToScale();
+}
+
 bool SdlWindow::resize(const SDL_Point& size)
 {
 	return SDL_SetWindowSize(_window, size.x, size.y);

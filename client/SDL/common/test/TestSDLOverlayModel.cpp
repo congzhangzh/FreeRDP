@@ -809,6 +809,19 @@ static int checkScreens()
 	for (const char* bad : { "", "0", "17", "1,,2", "1,1", "a", "1 ,2", "-1", "1,", "100" })
 		CHECK(!sdl::overlay::parseScreenNumbers(bad));
 
+	/* 4c: "windows", once, anywhere; alone: a window per shared screen, no pick */
+	auto choice = sdl::overlay::parseServerScreens("1,3,windows");
+	CHECK(choice && choice->windows && (choice->numbers == std::vector<uint32_t>({ 1, 3 })));
+	choice = sdl::overlay::parseServerScreens("windows,2");
+	CHECK(choice && choice->windows && (choice->numbers == std::vector<uint32_t>({ 2 })));
+	choice = sdl::overlay::parseServerScreens("windows");
+	CHECK(choice && choice->windows && choice->numbers.empty());
+	choice = sdl::overlay::parseServerScreens("1,2");
+	CHECK(choice && !choice->windows && (choice->numbers == std::vector<uint32_t>({ 1, 2 })));
+	for (const char* bad : { "", "windows,windows", ",windows", "windows,", "1,,windows", "window",
+	                         "Windows", "0,windows", "1,1,windows" })
+		CHECK(!sdl::overlay::parseServerScreens(bad));
+
 	/* rows: nothing before the server told, then one per screen */
 	const Names n({ "SERVER_SCREENS_UPDATES" });
 	Reading r;

@@ -338,9 +338,17 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 		if (key == "SERVER_SCREENS")
 			screens = v;
 	}
-	std::scoped_lock lock(_barLock);
-	_barInfo.screens = sdl::overlay::parseScreens(screens);
-	_barInfo.live = sdl::overlay::livePair(*_logNames, reading, "\xC2\xBB");
+	bool changed = false;
+	{
+		std::scoped_lock lock(_barLock);
+		changed = (screens != _barScreens);
+		_barScreens = screens;
+		_barInfo.screens = sdl::overlay::parseScreens(screens);
+		_barInfo.live = sdl::overlay::livePair(*_logNames, reading, "\xC2\xBB");
+	}
+	/* a window per screen takes its name from the list */
+	if (changed && !sdl_push_user_event(SDL_EVENT_USER_SCREENS))
+		WLog_Print(_sdl->getWLog(), WLOG_DEBUG, "the new screen list was not passed on");
 }
 
 void SdlOverlay::pickScreens(rdpContext* context, const sdl::overlay::Reading& reading)

@@ -144,13 +144,15 @@ SdlContext::SdlContext(rdpContext* context)
 	      "/server-screens; other servers ignore it" });
 
 	_args.push_back(
-	    { server_screens, COMMAND_LINE_VALUE_REQUIRED, "<n>[,<n>...]", nullptr, nullptr, -1,
-	      nullptr,
+	    { server_screens, COMMAND_LINE_VALUE_REQUIRED, "<n>[,<n>...][,windows]", nullptr, nullptr,
+	      -1, nullptr,
 	      "Show only these of the server's screens, numbered from 1 as the overlay's \"Server "
 	      "screens\" lists them, e.g. 2 or 1,3; the server changes its picture without a "
 	      "reconnect. A FreeRDP server only (the statistics channel, /sdl-astats); the "
 	      "server's /monitors stays the limit. The overlay and the log say what the server "
-	      "answered." });
+	      "answered. windows: a window for each screen (1,3,windows; windows alone: each screen "
+	      "the server shares); with /multimon each goes full screen on a client screen of its "
+	      "own when there are enough." });
 
 	_args.push_back(
 	    { sdl_topbar, COMMAND_LINE_VALUE_OPTIONAL, "[on|off|pin]", nullptr, nullptr, -1, nullptr,
@@ -808,11 +810,176 @@ bool SdlContext::followsServer() const
 	return _followsServer;
 }
 
+void SdlContext::applyScreenWindows()
+{
+	SdlWindow* main = nullptr;
+	for (auto& entry : _windows)
+	{
+		if (std::find(_extraWindows.begin(), _extraWindows.end(), entry.first) ==
+		    _extraWindows.end())
+		{
+			main = &entry.second;
+			break;
+		}
+	}
+	if (!main)
+		return;
+
+	const auto display = SDL_GetDisplayForWindow(main->window());
+	SDL_Rect usable = {};
+	if (!SDL_GetDisplayUsableBounds(display, &usable))
+		usable = {};
+	const auto plan =
+	    sdl_server_layout::planWindows(_serverLayout, { usable.x, usable.y, usable.w, usable.h });
+	WLog_Print(getWLog(), plan.warn ? WLOG_WARN : WLOG_INFO, "server layout: %s (%s)",
+	           plan.windows.empty() ? "one window" : "windows", plan.reason.c_str());
+
+	const auto title = windowTitle();
+	const bool was = _followsServer;
+	std::vector<SDL_WindowID> keep;
+	for (size_t x = 0; x < plan.windows.size(); x++)
+	{
+		const auto& w = plan.windows[x];
+		SdlWindow* window = main;
+		if (x > 0)
+		{
+			auto* found =
+			    (x - 1 < _extraWindows.size()) ? getWindowForId(_extraWindows[x - 1]) : nullptr;
+			if (!found)
+			{
+				auto made = SdlWindow::create(display, title, 0, static_cast<Uint32>(w.width),
+				                              static_cast<Uint32>(w.height));
+				if (!made.window())
+				{
+					WLog_Print(getWLog(), WLOG_WARN, "server layout: window %" PRIuz " not made",
+					           x);
+					continue;
+				}
+				const auto id = made.id();
+				std::unique_lock lock(_critical);
+				_windows.emplace(id, std::move(made));
+				found = getWindowForId(id);
+			}
+			if (!found)
+				continue;
+			keep.push_back(found->id());
+			window = found;
+		}
+		const bool changed = !window->serverSource() || !(*window->serverSource() == w.source);
+		window->setServerSource(w.source);
+		window->park(false);
+		if (changed && !fullscreen() && !window->resizeToPixels(w.width, w.height))
+			WLog_Print(getWLog(), WLOG_DEBUG, "server layout: window %" PRIuz " not resized", x);
+		WLog_Print(getWLog(), WLOG_INFO,
+		           "server layout: window %" PRIuz " <- monitor %" PRIuz " %" PRId32 ",%" PRId32
+		           " %" PRId32 "x%" PRId32 ", window %" PRId32 "x%" PRId32,
+		           x, w.monitor, w.source.x, w.source.y, w.source.w, w.source.h, w.width, w.height);
+	}
+
+	/* the windows no monitor needs any more */
+	for (const auto id : _extraWindows)
+	{
+		if (std::find(keep.begin(), keep.end(), id) != keep.end())
+			continue;
+		if (_topBarWindow == id)
+			_topBarWindow = 0;
+		std::unique_lock lock(_critical);
+		_windows.erase(id);
+	}
+	_extraWindows = keep;
+	if (_topBar && !topBarHost())
+		topBarAttach(main->id());
+
+	_followsServer = !plan.windows.empty();
+	if (!_followsServer)
+	{
+		main->setServerSource(std::nullopt);
+		std::ignore = SDL_SetWindowTitle(main->window(), title.c_str());
+		if (was && context()->gdi)
+		{
+			if (!main->fill())
+				WLog_Print(getWLog(), WLOG_WARN, "server layout: window not cleared");
+			push({ { 0, 0, static_cast<int>(context()->gdi->width),
+			         static_cast<int>(context()->gdi->height) } });
+			if (!requestUpdate())
+				WLog_Print(getWLog(), WLOG_WARN, "server layout: no redraw asked");
+		}
+		return;
+	}
+	nameScreenWindows();
+	/* all of each window now: a picture the server sent before this layout was taken comes
+	 * no second time (a still screen sends nothing more). The whole desktop, not an empty
+	 * list: drawToWindows draws nothing for that */
+	if (context()->gdi)
+		push({ { 0, 0, static_cast<int>(context()->gdi->width),
+		         static_cast<int>(context()->gdi->height) } });
+	if (!requestUpdate())
+		WLog_Print(getWLog(), WLOG_WARN, "server layout: no redraw asked");
+}
+
+std::vector<SdlWindow*> SdlContext::screenWindows()
+{
+	std::vector<SdlWindow*> list;
+	for (auto& entry : _windows)
+	{
+		if (std::find(_extraWindows.begin(), _extraWindows.end(), entry.first) ==
+		    _extraWindows.end())
+		{
+			list.push_back(&entry.second);
+			break;
+		}
+	}
+	for (const auto id : _extraWindows)
+	{
+		auto* w = getWindowForId(id);
+		if (w)
+			list.push_back(w);
+	}
+	return list;
+}
+
+void SdlContext::nameScreenWindows()
+{
+	if (!_screenWindows || !_serverLayout || !_followsServer)
+		return;
+	/* the screens the server says it shares, matched by place */
+	std::vector<std::pair<uint32_t, sdl_server_layout::Rect>> shared;
+	for (const auto& s : _overlay.barInfo().screens)
+	{
+		if (s.shared)
+			shared.push_back({ s.number,
+			                   { s.left, s.top, static_cast<int32_t>(s.width),
+			                     static_cast<int32_t>(s.height) } });
+	}
+	const auto numbers = sdl_server_layout::screenNumbers(*_serverLayout, shared);
+	const auto windows = screenWindows();
+	const auto title = windowTitle();
+	for (size_t x = 0; x < windows.size(); x++)
+	{
+		const auto number = (x < numbers.size()) ? numbers[x] : 0;
+		/* not told yet (the list comes after Reset Graphics): a plain title until it is */
+		const auto name = (number != 0) ? title + " - screen " + std::to_string(number) : title;
+		const char* now = SDL_GetWindowTitle(windows[x]->window());
+		if (now && (name == now))
+			continue;
+		std::ignore = SDL_SetWindowTitle(windows[x]->window(), name.c_str());
+		if (number != 0)
+			WLog_Print(getWLog(), WLOG_INFO, "server layout: window %" PRIuz " is screen %" PRIu32,
+			           x, number);
+	}
+}
+
 void SdlContext::applyServerLayout()
 {
 	/* RemoteApp windows are the server's own */
 	if (_rail.enabled())
 		return;
+	/* /server-screens:...,windows in a window: a window for each monitor */
+	if (_screenWindows && !freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
+	{
+		applyScreenWindows();
+		return;
+	}
 
 	std::vector<sdl_server_layout::Display> displays;
 	displays.reserve(_windows.size());
@@ -2820,15 +2987,17 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 		}
 		else if (strcmp(arg->Name, server_screens) == 0)
 		{
-			const auto numbers = sdl::overlay::parseScreenNumbers(arg->Value ? arg->Value : "");
-			if (!numbers)
+			const auto choice = sdl::overlay::parseServerScreens(arg->Value ? arg->Value : "");
+			if (!choice)
 			{
 				WLog_Print(sdl->getWLog(), WLOG_ERROR,
-				           "/%s:%s: screen numbers from 1 to 16, comma separated, none twice",
+				           "/%s:%s: screen numbers from 1 to 16, comma separated, none twice, "
+				           "and \"windows\" once for a window each",
 				           server_screens, arg->Value ? arg->Value : "");
 				return -2;
 			}
-			sdl->_overlay.setServerScreens(*numbers);
+			sdl->_overlay.setServerScreens(choice->numbers);
+			sdl->_screenWindows = choice->windows;
 		}
 		else if (strcmp(arg->Name, sdl_view) == 0)
 		{
@@ -3073,7 +3242,15 @@ BOOL SdlContext::desktopResize(rdpContext* context)
 	if (!gdi_resize(gdi, freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth),
 	                freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight)))
 		return FALSE;
-	return sdl->createPrimary();
+	if (!sdl->createPrimary())
+		return FALSE;
+	/* the picture starts black (createPrimary): the windows show all of it once, or a part
+	 * no surface covers any more (a screen no longer shared, at the same desktop size) keeps
+	 * its old pixels on screen */
+	sdl->push({ { 0, 0, gdi->width, gdi->height } });
+	if (!sdl->requestUpdate())
+		WLog_Print(sdl->getWLog(), WLOG_WARN, "desktop resize: no redraw asked");
+	return TRUE;
 }
 
 /* This function is called to output a System BEEP */

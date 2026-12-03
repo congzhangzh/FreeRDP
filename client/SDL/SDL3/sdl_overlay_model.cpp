@@ -926,6 +926,42 @@ namespace sdl::overlay
 		return numbers;
 	}
 
+	std::optional<ScreenChoice> parseServerScreens(const std::string& value)
+	{
+		ScreenChoice choice;
+		std::string numbers;
+		size_t start = 0;
+		while (start <= value.size())
+		{
+			auto end = value.find(',', start);
+			if (end == std::string::npos)
+				end = value.size();
+			const std::string item = value.substr(start, end - start);
+			start = end + 1;
+			if (item.empty())
+				return std::nullopt;
+			if (item == "windows")
+			{
+				if (choice.windows)
+					return std::nullopt;
+				choice.windows = true;
+				continue;
+			}
+			numbers += (numbers.empty() ? "" : ",") + item;
+		}
+		if (numbers.empty())
+		{
+			if (!choice.windows)
+				return std::nullopt;
+			return choice;
+		}
+		auto parsed = parseScreenNumbers(numbers);
+		if (!parsed)
+			return std::nullopt;
+		choice.numbers = std::move(*parsed);
+		return choice;
+	}
+
 	std::vector<Row> screenRows(const Names& names, const Reading& now)
 	{
 		std::vector<Row> rows;

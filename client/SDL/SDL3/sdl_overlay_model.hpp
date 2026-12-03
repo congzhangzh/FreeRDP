@@ -212,6 +212,16 @@ namespace sdl::overlay
 	 * other text */
 	[[nodiscard]] std::optional<std::vector<uint32_t>> parseScreenNumbers(const std::string& value);
 
+	/** /server-screens in full: numbers as parseScreenNumbers, and the word "windows" once,
+	 * anywhere: a window for each screen. "windows" alone: a window for each screen the server
+	 * shares, none asked for. */
+	struct ScreenChoice
+	{
+		std::vector<uint32_t> numbers;
+		bool windows = false;
+	};
+	[[nodiscard]] std::optional<ScreenChoice> parseServerScreens(const std::string& value);
+
 	/** What the server answered a pick (ASTATS_PDU_PICKED): 0 "done", 1 "the list changed,
 	 * asking again", 2 "no such screen", 3 "over the server's /monitors limit", 4 "this server
 	 * can't change its screens live", 5 "another session shares this picture", any other

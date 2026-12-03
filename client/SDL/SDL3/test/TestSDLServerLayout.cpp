@@ -481,12 +481,58 @@ static bool checkModesMatrix()
 	return true;
 }
 
+/* 4c: a window per server monitor, keyed off Reset Graphics; screens 1 and 3 of three picked:
+ * the desktop spans the gap of screen 2, no window shows it */
+static bool checkScreenWindows()
+{
+	const MONITOR_DEF picked[] = { { 0, 0, 1279, 799, MONITOR_PRIMARY },
+		                           { 2304, 0, 3327, 767, 0 } };
+	const auto layout = sdl_server_layout::copyOf(3328, 800, 2, picked);
+	auto plan = sdl_server_layout::planWindows(layout, { 0, 0, 1920, 1050 });
+	CHECK(!plan.warn);
+	CHECK(plan.windows.size() == 2);
+	CHECK(plan.windows[0].monitor == 0);
+	CHECK((plan.windows[0].source == Rect{ 0, 0, 1280, 800 }));
+	CHECK((plan.windows[0].width == 1280) && (plan.windows[0].height == 800));
+	CHECK((plan.windows[1].source == Rect{ 2304, 0, 1024, 768 }));
+	CHECK((plan.windows[1].width == 1024) && (plan.windows[1].height == 768));
+
+	/* a screen larger than the client's: smaller, the aspect kept, never larger */
+	plan = sdl_server_layout::planWindows(layout, { 0, 0, 1000, 1000 });
+	CHECK((plan.windows[0].width == 1000) && (plan.windows[0].height == 625));
+	CHECK((plan.windows[1].width == 1000) && (plan.windows[1].height == 750));
+
+	/* the order is Reset Graphics', not the places' */
+	const MONITOR_DEF swapped[] = { { 2304, 0, 3327, 767, 0 },
+		                            { 0, 0, 1279, 799, MONITOR_PRIMARY } };
+	plan = sdl_server_layout::planWindows(sdl_server_layout::copyOf(3328, 800, 2, swapped),
+	                                      { 0, 0, 1920, 1050 });
+	CHECK((plan.windows[0].source == Rect{ 2304, 0, 1024, 768 }));
+
+	/* no list, or a monitor outside its desktop: one window, said why */
+	plan = sdl_server_layout::planWindows(std::nullopt, { 0, 0, 1920, 1050 });
+	CHECK(plan.windows.empty() && !plan.warn && (plan.reason == "no server list"));
+	plan = sdl_server_layout::planWindows(sdl_server_layout::copyOf(2000, 800, 2, picked),
+	                                      { 0, 0, 1920, 1050 });
+	CHECK(plan.windows.empty() && plan.warn);
+
+	/* the names: by place, the shared screens' top left taken off (server coordinates may be
+	 * negative); a monitor no screen matches gets 0 */
+	const std::vector<std::pair<uint32_t, Rect>> shared = { { 1, { -1280, 0, 1280, 800 } },
+		                                                    { 3, { 1024, 0, 1024, 768 } } };
+	auto numbers = sdl_server_layout::screenNumbers(layout, shared);
+	CHECK((numbers == std::vector<uint32_t>{ 1, 3 }));
+	numbers = sdl_server_layout::screenNumbers(layout, { { 1, { 0, 0, 1280, 800 } } });
+	CHECK((numbers == std::vector<uint32_t>{ 1, 0 }));
+	return true;
+}
+
 int main()
 {
-	for (auto* check :
-	     { checkCopy, checkNewestWins, checkEndReplaces, checkThreads, checkEchoIsSame,
-	       checkOtherIsNotSame, checkShadowTwoMonitors, checkOrderByPlace, checkOneToOne,
-	       checkKeepToday, checkDrawInWindow, checkInputFromWindow, checkModesMatrix })
+	for (auto* check : { checkCopy, checkNewestWins, checkEndReplaces, checkThreads,
+	                     checkEchoIsSame, checkOtherIsNotSame, checkShadowTwoMonitors,
+	                     checkOrderByPlace, checkOneToOne, checkKeepToday, checkDrawInWindow,
+	                     checkInputFromWindow, checkModesMatrix, checkScreenWindows })
 	{
 		if (!check())
 			return -1;

@@ -94,6 +94,9 @@ class SdlContext
 	[[nodiscard]] bool toggleOverlay();
 	/** SDL's thread, on SDL_EVENT_USER_TOPBAR: the top bar's timers */
 	void topBarTick();
+	/** SDL's thread, on SDL_EVENT_USER_SCREENS: name the windows of
+	 * /server-screens:...,windows after the server's screens */
+	void nameScreenWindows();
 	[[nodiscard]] bool showOverlay(bool on);
 	[[nodiscard]] bool updateOverlay();
 
@@ -442,6 +445,13 @@ class SdlContext
 	std::unique_ptr<sdl::topbar::TopBar> _topBar;
 	SDL_WindowID _topBarWindow = 0;
 	uint64_t _topBarDue = 0;
+	/* /server-screens:...,windows: a window for each of the server's monitors (no /multimon);
+	 * the windows made for it beyond the first, SDL's thread only */
+	bool _screenWindows = false;
+	std::vector<SDL_WindowID> _extraWindows;
+	void applyScreenWindows();
+	/* the windows of applyScreenWindows, in the server's monitor order */
+	[[nodiscard]] std::vector<SdlWindow*> screenWindows();
 	/* the buttons pressed on the bar: their releases are the bar's too */
 	Uint32 _topBarButtons = 0;
 	SdlWindow* topBarHost();

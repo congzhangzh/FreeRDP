@@ -126,6 +126,9 @@ class SdlWindow
 
 	[[nodiscard]] bool resizeToScale();
 	[[nodiscard]] bool resize(const SDL_Point& size);
+	/** The window's size for @a width x @a height session pixels, the way it was created
+	 * (its display's density, scale:N) */
+	[[nodiscard]] bool resizeToPixels(int width, int height);
 
 	[[nodiscard]] bool drawRect(SDL_Surface* surface, SDL_Point offset, const SDL_Rect& srcRect);
 	[[nodiscard]] bool drawRects(SDL_Surface* surface, SDL_Point offset,
