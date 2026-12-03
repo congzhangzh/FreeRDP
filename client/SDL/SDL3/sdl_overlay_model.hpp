@@ -185,6 +185,98 @@ namespace sdl::overlay
 		std::string _live;
 	};
 
+	/** @return true once it is clear that the server tells nothing over the statistics channel
+	 * (abilityRows' rule) */
+	[[nodiscard]] bool serverSilent(const Names& names, const Reading& now,
+	                                uint64_t sessionSeconds);
+
+	/** One of the server's screens, as ASTATS_PDU_SCREENS tells it: in the pixels of the
+	 * picture the server sends, at its place on the server's desktop. */
+	struct ServerScreen
+	{
+		uint32_t number = 0; /**< from 1, as /server-screens names it (the server's id + 1) */
+		int32_t left = 0;
+		int32_t top = 0;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		bool primary = false;
+		bool shared = false; /**< in this session's picture */
+	};
+
+	/** The server's SERVER_SCREENS string, entries joined by "; ", each
+	 * "<n>: <w>x<h> at <left>,<top>[ (primary[, shared])]" ("(shared)" alone too). An entry that
+	 * does not read that way is left out. */
+	[[nodiscard]] std::vector<ServerScreen> parseScreens(const std::string& list);
+
+	/** /server-screens' value, "1,2": the numbers, each 1 to 16, none twice; nothing for any
+	 * other text */
+	[[nodiscard]] std::optional<std::vector<uint32_t>> parseScreenNumbers(const std::string& value);
+
+	/** What the server answered a pick (ASTATS_PDU_PICKED): 0 "done", 1 "the list changed,
+	 * asking again", 2 "no such screen", 3 "over the server's /monitors limit", 4 "this server
+	 * can't change its screens live", 5 "another session shares this picture", any other
+	 * "refused (<n>)". */
+	[[nodiscard]] std::string pickResultText(uint64_t result);
+
+	/** The server part's "Server screens" rows, one per screen: "1: 2560 × 1440 at 0,0 ·
+	 * primary · shown", and "Screen pick" with the server's answer to the last pick; nothing
+	 * before the server told its list. */
+	[[nodiscard]] std::vector<Row> screenRows(const Names& names, const Reading& now);
+
+	/** Which of the server's screens to ask for (/server-screens), list by list: the screens are
+	 * numbered within one list only (a screen unplugged renumbers the ones after it), so each
+	 * new list is looked at once, and a pick names the ids of that list. */
+	class ScreenPicker
+	{
+	  public:
+		/** after this many picks in a row that the server's next list did not show, stop */
+		static constexpr unsigned maxTries = 3;
+
+		struct Step
+		{
+			std::vector<uint8_t> ids;       /**< the ids (number - 1) to ask for, none: no pick */
+			std::vector<std::string> lines; /**< what to log at INFO */
+		};
+
+		explicit ScreenPicker(std::vector<uint32_t> wanted = {});
+
+		/** @param list the number of the newest list (0: none yet); a list already looked at
+		 * gives an empty step */
+		[[nodiscard]] Step onList(uint64_t list, const std::vector<ServerScreen>& screens);
+
+		/** The server's answer to the pick made on list (SERVER_PICK_LIST, SERVER_PICK_RESULT;
+		 * the statistics channel logs the answer itself), once per pick. "No such screen",
+		 * "over the limit" and "can't change live" stop the asking (the line says so);
+		 * "another session" waits for the next list; "the list changed" is followed by the new
+		 * list, asked again. */
+		[[nodiscard]] std::vector<std::string> onResult(uint64_t list, uint64_t result);
+
+		/** after this many seconds without an answer to a pick, say so (an older server never
+		 * answers) */
+		static constexpr uint64_t answerWaitSeconds = 10;
+
+		/** @return once, when /server-screens was asked and it is clear the server tells no
+		 * list (silent: the same rule as its abilities, abilityRows), a line saying so */
+		[[nodiscard]] std::vector<std::string> onNoList(bool silent);
+
+		/** a pick was sent at seconds, when the server had given answers answers */
+		void noteSent(uint64_t seconds, uint64_t answers);
+		/** @return once per pick, a line when answerWaitSeconds passed without a new answer */
+		[[nodiscard]] std::vector<std::string> onTick(uint64_t seconds, uint64_t answers);
+
+	  private:
+		std::vector<uint32_t> _wanted;
+		uint64_t _list = 0;
+		uint64_t _answered = 0;
+		unsigned _tries = 0;
+		bool _done = false;
+		bool _stopped = false;
+		bool _waiting = false;
+		bool _noList = false;
+		uint64_t _sentAt = 0;
+		uint64_t _answersAtSend = 0;
+	};
+
 	struct Box
 	{
 		float x = 0;

@@ -30,6 +30,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
 
+#include <freerdp/client/astats.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/timer.h>
 
@@ -72,6 +73,16 @@ class SdlOverlay
 
 	/** SDL's thread: show or hide. Shown before the session connects, it starts with it. */
 	[[nodiscard]] bool show(bool on);
+
+	/** Before the session starts (/server-screens): the server's screens to show, numbered
+	 * from 1. The same timer as the ability log asks the server for them, list by list
+	 * (sdl::overlay::ScreenPicker), over the statistics channel. */
+	void setServerScreens(std::vector<uint32_t> numbers);
+	[[nodiscard]] bool wantsServerScreens() const;
+
+	/** Any thread: the statistics channel's interface when it connects, nullptr when it goes;
+	 * the picks are sent over it. */
+	void setAstats(AstatsClientContext* astats);
 
 	/** The session thread, when a connection (or a reconnect) is up: rows start again. */
 	[[nodiscard]] bool connected();
@@ -142,7 +153,19 @@ class SdlOverlay
 	bool _abilityTimer = false;
 	std::optional<sdl::overlay::Names> _logNames;
 	sdl::overlay::AbilityLog _abilityLog;
+	sdl::overlay::ScreenPicker _picker;
+	void pickScreens(rdpContext* context, const sdl::overlay::Reading& reading);
+	/** seconds since the connection (or reconnect) came up */
+	[[nodiscard]] uint64_t sessionSeconds();
+	/** the session thread: send the pick over the statistics channel; false without one */
+	[[nodiscard]] bool sendPick(rdpContext* context, uint64_t list,
+	                            const std::vector<uint8_t>& ids);
 #endif
+	/* /server-screens, set before the session starts */
+	std::vector<uint32_t> _serverScreens;
+	/* the channel's thread sets it, the session thread sends with it */
+	std::mutex _astatsLock;
+	AstatsClientContext* _astats = nullptr;
 
 	/* SDL's thread only */
 	std::vector<std::string> _statNames;

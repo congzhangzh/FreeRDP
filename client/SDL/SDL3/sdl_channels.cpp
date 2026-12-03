@@ -173,6 +173,10 @@ void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
 		if (!sdl->getDisplayChannelContext().init(disp))
 			WLog_Print(sdl->getWLog(), WLOG_WARN, "Failed to initialize display channel");
 	}
+#if defined(CHANNEL_ASTATS_CLIENT)
+	else if (strcmp(e->name, ASTATS_DVC_CHANNEL_NAME) == 0)
+		sdl->getOverlay().setAstats(reinterpret_cast<AstatsClientContext*>(e->pInterface));
+#endif
 
 	freerdp_client_OnChannelConnectedEventHandler(context, e);
 	if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0)
@@ -226,6 +230,10 @@ void sdl_OnChannelDisconnectedEventHandler(void* context, const ChannelDisconnec
 			WLog_Print(sdl->getWLog(), WLOG_WARN, "Failed to uninitialize display channel");
 		disp->custom = nullptr;
 	}
+#if defined(CHANNEL_ASTATS_CLIENT)
+	else if (strcmp(e->name, ASTATS_DVC_CHANNEL_NAME) == 0)
+		sdl->getOverlay().setAstats(nullptr);
+#endif
 
 	freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }

@@ -290,6 +290,7 @@ bool SdlOverlay::connected()
 	/* the abilities are logged whether the overlay shows or not; a new connection logs them
 	 * again */
 	_abilityLog = {};
+	_picker = sdl::overlay::ScreenPicker(_serverScreens);
 	if (!_abilityTimer)
 	{
 		_abilityTimer =
@@ -325,19 +326,95 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 	reading.ns = timestamp;
 	statsRead(context, reading);
 
+	const auto seconds = sessionSeconds();
+	for (const auto& line :
+	     _abilityLog.lines(*_logNames, reading, clientAbilities(context), seconds))
+		WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s", line.c_str());
+	pickScreens(context, reading);
+}
+
+void SdlOverlay::pickScreens(rdpContext* context, const sdl::overlay::Reading& reading)
+{
+	const auto& names = *_logNames;
+	const auto value = [&](const char* name) { return names.get(reading, name).value_or(0); };
+
+	for (const auto& line :
+	     _picker.onResult(value("SERVER_PICK_LIST"), value("SERVER_PICK_RESULT")))
+		WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s", line.c_str());
+
+	/* the list's own number (SERVER_SCREENS_LIST); a client_stats without it: the count of
+	 * lists this client received, the same while the channel stays up */
+	const uint64_t list = names.has("SERVER_SCREENS_LIST") ? value("SERVER_SCREENS_LIST")
+	                                                       : value("SERVER_SCREENS_UPDATES");
+	std::string screens;
+	for (const auto& [key, v] : reading.strings)
+	{
+		if (key == "SERVER_SCREENS")
+			screens = v;
+	}
+	const auto seconds = sessionSeconds();
+	const auto answers = value("SERVER_PICK_ANSWERS");
+	const auto step = _picker.onList(list, sdl::overlay::parseScreens(screens));
+	for (const auto& line : step.lines)
+		WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s", line.c_str());
+	if (!step.ids.empty())
+	{
+		if (sendPick(context, list, step.ids))
+			_picker.noteSent(seconds, answers);
+		else
+			WLog_Print(_sdl->getWLog(), WLOG_WARN,
+			           "/server-screens: the pick could not be sent (no statistics channel)");
+	}
+	for (const auto& line : _picker.onTick(seconds, answers))
+		WLog_Print(_sdl->getWLog(), WLOG_WARN, "%s", line.c_str());
+	for (const auto& line : _picker.onNoList(sdl::overlay::serverSilent(names, reading, seconds)))
+		WLog_Print(_sdl->getWLog(), WLOG_WARN, "%s", line.c_str());
+}
+#endif
+
+void SdlOverlay::setAstats(AstatsClientContext* astats)
+{
+	std::scoped_lock lock(_astatsLock);
+	_astats = astats;
+}
+
+#if !defined(__EMSCRIPTEN__)
+bool SdlOverlay::sendPick(WINPR_ATTR_UNUSED rdpContext* context, uint64_t list,
+                          const std::vector<uint8_t>& ids)
+{
+	/* held while sending: the channel cannot go meanwhile (setAstats waits) */
+	std::scoped_lock lock(_astatsLock);
+	if (!_astats || !_astats->Pick || (list > UINT32_MAX))
+		return false;
+	const UINT rc = _astats->Pick(_astats, static_cast<UINT32>(list), ids.data(), ids.size());
+	if (rc != CHANNEL_RC_OK)
+		WLog_Print(_sdl->getWLog(), WLOG_WARN, "/server-screens: the pick failed: 0x%08" PRIx32,
+		           rc);
+	return rc == CHANNEL_RC_OK;
+}
+#endif
+
+uint64_t SdlOverlay::sessionSeconds()
+{
 	std::chrono::steady_clock::time_point since;
 	{
 		std::scoped_lock lock(_mutex);
 		since = _since;
 	}
-	const auto seconds = static_cast<uint64_t>(
+	return static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - since)
 	        .count());
-	for (const auto& line :
-	     _abilityLog.lines(*_logNames, reading, clientAbilities(context), seconds))
-		WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s", line.c_str());
 }
-#endif
+
+void SdlOverlay::setServerScreens(std::vector<uint32_t> numbers)
+{
+	_serverScreens = std::move(numbers);
+}
+
+bool SdlOverlay::wantsServerScreens() const
+{
+	return !_serverScreens.empty();
+}
 
 bool SdlOverlay::arm()
 {
@@ -484,6 +561,8 @@ bool SdlOverlay::update(int windowWidth, int windowHeight, const char* rendererN
 	const auto decoders = sdl::overlay::clientAbilityRows(names, *reading, can);
 	_left.insert(_left.end(), decoders.begin(), decoders.end());
 	_server = sdl::overlay::abilityRows(names, *reading, can, view.sessionSeconds);
+	const auto screens = sdl::overlay::screenRows(names, *reading);
+	_server.insert(_server.end(), screens.begin(), screens.end());
 	const auto server = sdl::overlay::serverRows(names, *reading);
 	_server.insert(_server.end(), server.begin(), server.end());
 	_right = sdl::overlay::realtimeRows(names, *reading, _history.latest(), view);

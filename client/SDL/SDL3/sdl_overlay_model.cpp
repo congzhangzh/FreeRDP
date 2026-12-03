@@ -864,6 +864,256 @@ namespace sdl::overlay
 		return out;
 	}
 
+	/* the highest screen number a list holds (ASTATS_PDU_SCREENS carries at most 16) */
+	static constexpr uint32_t maxScreens = 16;
+
+	std::vector<ServerScreen> parseScreens(const std::string& list)
+	{
+		std::vector<ServerScreen> screens;
+		size_t start = 0;
+		while (start <= list.size())
+		{
+			auto end = list.find(';', start);
+			if (end == std::string::npos)
+				end = list.size();
+			const std::string entry = trim(list.substr(start, end - start));
+			start = end + 1;
+			if (entry.empty())
+				continue;
+
+			ServerScreen s;
+			int used = 0;
+			if ((sscanf(entry.c_str(),
+			            "%" SCNu32 ": %" SCNu32 "x%" SCNu32 " at %" SCNd32 ",%" SCNd32 "%n",
+			            &s.number, &s.width, &s.height, &s.left, &s.top, &used) != 5) ||
+			    (used <= 0) || (s.number == 0) || (s.number > maxScreens))
+				continue;
+			const std::string flags = entry.substr(static_cast<size_t>(used));
+			if (flags == " (primary, shared)")
+				s.primary = s.shared = true;
+			else if (flags == " (primary)")
+				s.primary = true;
+			else if (flags == " (shared)")
+				s.shared = true;
+			else if (!flags.empty())
+				continue;
+			screens.push_back(s);
+		}
+		return screens;
+	}
+
+	std::optional<std::vector<uint32_t>> parseScreenNumbers(const std::string& value)
+	{
+		std::vector<uint32_t> numbers;
+		size_t start = 0;
+		while (start <= value.size())
+		{
+			auto end = value.find(',', start);
+			if (end == std::string::npos)
+				end = value.size();
+			const std::string item = value.substr(start, end - start);
+			start = end + 1;
+			if (item.empty() || (item.size() > 2) ||
+			    !std::all_of(item.begin(), item.end(),
+			                 [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }))
+				return std::nullopt;
+			const auto n = static_cast<uint32_t>(std::stoul(item));
+			if ((n == 0) || (n > maxScreens) ||
+			    (std::find(numbers.begin(), numbers.end(), n) != numbers.end()))
+				return std::nullopt;
+			numbers.push_back(n);
+		}
+		return numbers;
+	}
+
+	std::vector<Row> screenRows(const Names& names, const Reading& now)
+	{
+		std::vector<Row> rows;
+		if (names.get(now, "SERVER_SCREENS_UPDATES").value_or(0) == 0)
+			return rows;
+		for (const auto& s : parseScreens(infoOf(now, "SERVER_SCREENS")))
+		{
+			std::string v = std::to_string(s.number) + ": " + std::to_string(s.width) + " × " +
+			                std::to_string(s.height) + " at " + std::to_string(s.left) + "," +
+			                std::to_string(s.top);
+			if (s.primary)
+				v += " · primary";
+			v += s.shared ? " · shown" : " · not shown";
+			rows.push_back({ rows.empty() ? "Server screens" : "", v });
+		}
+		if (rows.empty())
+			rows.push_back({ "Server screens", "none told" });
+		if (const auto list = names.get(now, "SERVER_PICK_LIST").value_or(0); list != 0)
+			rows.push_back(
+			    { "Screen pick",
+			      "list " + std::to_string(list) + ": " +
+			          pickResultText(names.get(now, "SERVER_PICK_RESULT").value_or(0)) });
+		return rows;
+	}
+
+	std::string pickResultText(uint64_t result)
+	{
+		switch (result)
+		{
+			case 0:
+				return "done";
+			case 1:
+				return "the list changed, asking again";
+			case 2:
+				return "no such screen";
+			case 3:
+				return "over the server's /monitors limit";
+			case 4:
+				return "this server can't change its screens live";
+			case 5:
+				return "another session shares this picture";
+			default:
+				return "refused (" + std::to_string(result) + ")";
+		}
+	}
+
+	static std::string numbersText(const std::vector<uint32_t>& numbers)
+	{
+		std::string v;
+		for (const auto n : numbers)
+			v += (v.empty() ? "" : ",") + std::to_string(n);
+		return v;
+	}
+
+	ScreenPicker::ScreenPicker(std::vector<uint32_t> wanted) : _wanted(std::move(wanted))
+	{
+	}
+
+	ScreenPicker::Step ScreenPicker::onList(uint64_t list, const std::vector<ServerScreen>& screens)
+	{
+		Step step;
+		if (_wanted.empty() || (list == 0) || (list == _list))
+			return step;
+		_list = list;
+		if (_stopped)
+			return step;
+
+		std::vector<uint32_t> present;
+		std::vector<uint32_t> missing;
+		for (const auto n : _wanted)
+		{
+			const bool there = std::any_of(screens.begin(), screens.end(),
+			                               [&](const ServerScreen& s) { return s.number == n; });
+			(there ? present : missing).push_back(n);
+		}
+		if (!missing.empty())
+			step.lines.push_back("/server-screens: the server has no screen " +
+			                     numbersText(missing) + " (it has " +
+			                     std::to_string(screens.size()) + ")");
+		if (present.empty())
+		{
+			step.lines.push_back("/server-screens: nothing to show, the server's screens stay");
+			return step;
+		}
+
+		std::vector<uint32_t> shared;
+		for (const auto& s : screens)
+		{
+			if (s.shared)
+				shared.push_back(s.number);
+		}
+		std::vector<uint32_t> asked = present;
+		std::sort(asked.begin(), asked.end());
+		if (shared == asked)
+		{
+			if (!_done)
+				step.lines.push_back("/server-screens: showing the server's screens " +
+				                     numbersText(asked));
+			_done = true;
+			_tries = 0;
+			return step;
+		}
+
+		_done = false;
+		if (_tries >= maxTries)
+		{
+			if (_tries++ == maxTries)
+				step.lines.push_back("/server-screens: the server did not show " +
+				                     numbersText(asked) + " after " + std::to_string(maxTries) +
+				                     " asks, it shows " +
+				                     (shared.empty() ? std::string("none") : numbersText(shared)) +
+				                     "; not asking again");
+			return step;
+		}
+		_tries++;
+		for (const auto n : asked)
+			step.ids.push_back(static_cast<uint8_t>(n - 1));
+		step.lines.push_back("/server-screens: asking for the server's screens " +
+		                     numbersText(asked) + " of list " + std::to_string(list) +
+		                     " (it shows " +
+		                     (shared.empty() ? std::string("none") : numbersText(shared)) + ")");
+		return step;
+	}
+
+	std::vector<std::string> ScreenPicker::onResult(uint64_t list, uint64_t result)
+	{
+		std::vector<std::string> lines;
+		if (_wanted.empty() || (list == 0) || (list == _answered))
+			return lines;
+		_answered = list;
+		_waiting = false;
+		switch (result)
+		{
+			case 0: /* done: the next list shows it */
+			case 1: /* the new list comes, asked again */
+			case 5: /* may change with the next list */
+				break;
+			default:
+				_stopped = true;
+				lines.push_back("/server-screens: not asking again: " + pickResultText(result));
+				break;
+		}
+		return lines;
+	}
+
+	std::vector<std::string> ScreenPicker::onNoList(bool silent)
+	{
+		std::vector<std::string> lines;
+		if (_wanted.empty() || !silent || _noList || (_list != 0))
+			return lines;
+		_noList = true;
+		lines.push_back("/server-screens: this server doesn't tell its screens, they stay as "
+		                "they are");
+		return lines;
+	}
+
+	bool serverSilent(const Names& names, const Reading& now, uint64_t sessionSeconds)
+	{
+		return !silentServer(names, now, sessionSeconds).empty();
+	}
+
+	void ScreenPicker::noteSent(uint64_t seconds, uint64_t answers)
+	{
+		_waiting = true;
+		_sentAt = seconds;
+		_answersAtSend = answers;
+	}
+
+	std::vector<std::string> ScreenPicker::onTick(uint64_t seconds, uint64_t answers)
+	{
+		std::vector<std::string> lines;
+		if (!_waiting)
+			return lines;
+		if (answers != _answersAtSend)
+		{
+			_waiting = false;
+			return lines;
+		}
+		if (seconds >= _sentAt + answerWaitSeconds)
+		{
+			_waiting = false;
+			lines.push_back("/server-screens: the server did not answer the pick of list " +
+			                std::to_string(_list) + " in " + std::to_string(answerWaitSeconds) +
+			                " s (a server that does not take picks)");
+		}
+		return lines;
+	}
+
 	Layout layout(const Box& left, const Box& server, const Box& right, float width, float margin)
 	{
 		const auto empty = [](const Box& b) { return (b.w <= 0) || (b.h <= 0); };

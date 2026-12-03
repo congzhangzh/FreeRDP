@@ -207,6 +207,7 @@ class SdlContext
 	[[nodiscard]] sdlInput& getInputChannelContext();
 	[[nodiscard]] sdlClip& getClipboardChannelContext();
 	[[nodiscard]] SdlRail& getRailChannelContext();
+	[[nodiscard]] SdlOverlay& getOverlay();
 
 	[[nodiscard]] SdlConnectionDialogWrapper& getDialog();
 
@@ -419,6 +420,8 @@ class SdlContext
 	std::thread _thread;
 	std::vector<COMMAND_LINE_ARGUMENT_A> _args;
 	std::optional<bool> _connectionDialog;
+	/* /sdl-astats: the server's statistics channel, on unless -sdl-astats */
+	bool _astats = true;
 	std::optional<bool> _allowScreenSaver;
 	SdlOverlay _overlay{ this };
 	std::vector<rdpPointer*> _valid_pointers;

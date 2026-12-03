@@ -44,6 +44,8 @@
 #include <freerdp/client/aad_helper.h>
 #include <freerdp/client/geometry.h>
 #include <freerdp/gdi/gdi.h>
+#include <freerdp/channels/astats.h>
+#include <freerdp/client/cmdline.h>
 #include <freerdp/client/monitor.h>
 
 static_assert(sdl::session_end::STRICT_EXIT == sdl::error::CONNECT_GFX_CODEC_STRICT,
@@ -54,6 +56,8 @@ static constexpr auto sdl_connection_dialog = "sdl-connection-dialog";
 static constexpr auto sdl_info = "sdl-info";
 static constexpr auto sdl_hidpi = "sdl-hidpi";
 static constexpr auto sdl_view = "sdl-view";
+static constexpr auto sdl_astats = "sdl-astats";
+static constexpr auto server_screens = "server-screens";
 #if !defined(__EMSCRIPTEN__)
 static constexpr auto sdl_stats_ipc = "sdl-stats-ipc";
 #endif
@@ -128,6 +132,21 @@ SdlContext::SdlContext(rdpContext* context)
 	      "moves with the pointer (the pointer at an edge shows that edge of the session). "
 	      "The hotkey SDL_View (default <modifier>+V) switches between the two. /smart-sizing "
 	      "stretches the session instead; /multimon and RemoteApp are not changed." });
+
+	_args.push_back(
+	    { sdl_astats, COMMAND_LINE_VALUE_BOOL, nullptr, "on", nullptr, -1, nullptr,
+	      "the server's statistics channel (as /astats), over which a FreeRDP server tells "
+	      "what it can encode, the encoder in use, its screens and its frame times, and takes "
+	      "/server-screens; other servers ignore it" });
+
+	_args.push_back(
+	    { server_screens, COMMAND_LINE_VALUE_REQUIRED, "<n>[,<n>...]", nullptr, nullptr, -1,
+	      nullptr,
+	      "Show only these of the server's screens, numbered from 1 as the overlay's \"Server "
+	      "screens\" lists them, e.g. 2 or 1,3; the server changes its picture without a "
+	      "reconnect. A FreeRDP server only (the statistics channel, /sdl-astats); the "
+	      "server's /monitors stays the limit. The overlay and the log say what the server "
+	      "answered." });
 
 	/* Push a null element used as abort when iterating the array */
 	_args.push_back({ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr });
@@ -277,6 +296,22 @@ BOOL SdlContext::preConnect(freerdp* instance)
 	if (PubSub_SubscribeUserNotification(instance->context->pubSub,
 	                                     sdl_OnUserNotificationEventHandler) < 0)
 		return FALSE;
+
+	/* the server's statistics channel, on by default (/sdl-astats): before LoadChannels */
+#if defined(CHANNEL_ASTATS_CLIENT)
+	if (sdl->_astats)
+	{
+		const char* const p[] = { ASTATS_CHANNEL_NAME };
+		if (!freerdp_client_add_dynamic_channel(settings, ARRAYSIZE(p), p))
+			return FALSE;
+	}
+#endif
+	if (!freerdp_dynamic_channel_collection_find(settings, ASTATS_CHANNEL_NAME) &&
+	    sdl->_overlay.wantsServerScreens())
+		WLog_Print(sdl->getWLog(), WLOG_WARN,
+		           "/%s needs the server's statistics channel (/sdl-astats or /astats): the "
+		           "server's screens stay as they are",
+		           server_screens);
 
 	if (!freerdp_settings_get_bool(settings, FreeRDP_AuthenticationOnly))
 	{
@@ -2524,6 +2559,20 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 			}
 			SdlWindow::setHiDpi(*policy);
 		}
+		else if (strcmp(arg->Name, sdl_astats) == 0)
+			sdl->_astats = (arg->Value != nullptr);
+		else if (strcmp(arg->Name, server_screens) == 0)
+		{
+			const auto numbers = sdl::overlay::parseScreenNumbers(arg->Value ? arg->Value : "");
+			if (!numbers)
+			{
+				WLog_Print(sdl->getWLog(), WLOG_ERROR,
+				           "/%s:%s: screen numbers from 1 to 16, comma separated, none twice",
+				           server_screens, arg->Value ? arg->Value : "");
+				return -2;
+			}
+			sdl->_overlay.setServerScreens(*numbers);
+		}
 		else if (strcmp(arg->Name, sdl_view) == 0)
 		{
 			const auto view = sdl::hidpi::parseView(arg->Value ? arg->Value : "");
@@ -2549,6 +2598,11 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 void SdlContext::applyMonitorScaleOverride(rdpMonitor& monitor) const
 {
 	freerdp_client_apply_monitor_scale(context()->settings, &monitor);
+}
+
+SdlOverlay& SdlContext::getOverlay()
+{
+	return _overlay;
 }
 
 CriticalSection& SdlContext::lock()

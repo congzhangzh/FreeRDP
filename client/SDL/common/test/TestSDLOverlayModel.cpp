@@ -780,11 +780,171 @@ static int checkAbilityLog()
 	return 0;
 }
 
+/* The server's SERVER_SCREENS string (client_stats, from ASTATS_PDU_SCREENS) and the overlay's
+ * rows for it */
+static int checkScreens()
+{
+	const auto list = sdl::overlay::parseScreens(
+	    "1: 2560x1440 at 0,0 (primary, shared); 2: 1920x1080 at 2560,0 (shared); "
+	    "3: 1024x768 at -1024,0; 4: 800x600 at 0,1440 (primary)");
+	CHECK(list.size() == 4);
+	CHECK((list.at(0).number == 1) && (list.at(0).width == 2560) && (list.at(0).height == 1440) &&
+	      list.at(0).primary && list.at(0).shared);
+	CHECK((list.at(1).left == 2560) && !list.at(1).primary && list.at(1).shared);
+	CHECK((list.at(2).left == -1024) && !list.at(2).primary && !list.at(2).shared);
+	CHECK((list.at(3).top == 1440) && list.at(3).primary && !list.at(3).shared);
+
+	/* what does not read as an entry is left out */
+	const auto odd = sdl::overlay::parseScreens(
+	    "0: 1x1 at 0,0; 17: 1x1 at 0,0; 1: 1x1; 2: 640x480 at 0,0 (big); 3: 640x480 at 0,0 x; "
+	    "5: 640x480 at 0,0 (shared)");
+	CHECK(odd.size() == 1);
+	CHECK((odd.at(0).number == 5) && odd.at(0).shared);
+	CHECK(sdl::overlay::parseScreens("").empty());
+
+	/* /server-screens' value */
+	CHECK(sdl::overlay::parseScreenNumbers("1,2") == std::vector<uint32_t>({ 1, 2 }));
+	CHECK(sdl::overlay::parseScreenNumbers("2") == std::vector<uint32_t>({ 2 }));
+	CHECK(sdl::overlay::parseScreenNumbers("16,1") == std::vector<uint32_t>({ 16, 1 }));
+	for (const char* bad : { "", "0", "17", "1,,2", "1,1", "a", "1 ,2", "-1", "1,", "100" })
+		CHECK(!sdl::overlay::parseScreenNumbers(bad));
+
+	/* rows: nothing before the server told, then one per screen */
+	const Names n({ "SERVER_SCREENS_UPDATES" });
+	Reading r;
+	r.values = { 0 };
+	CHECK(sdl::overlay::screenRows(n, r).empty());
+	r.values = { 1 };
+	r.strings = { { "SERVER_SCREENS", "1: 2560x1440 at 0,0 (primary, shared); 2: 1920x1080 at "
+		                              "2560,0" } };
+	auto rows = sdl::overlay::screenRows(n, r);
+	CHECK(rows.size() == 2);
+	EXPECT(find(rows, "Server screens"), "1: 2560 × 1440 at 0,0 · primary · shown");
+	CHECK(rows.at(1).label.empty() && (rows.at(1).value == "2: 1920 × 1080 at 2560,0 · not shown"));
+	r.strings.clear();
+	rows = sdl::overlay::screenRows(n, r);
+	EXPECT(find(rows, "Server screens"), "none told");
+	return 0;
+}
+
+/* /server-screens, list by list: ask once per list, by the ids of that list, say why not */
+static int checkScreenPicker()
+{
+	const auto screens = [](const char* s) { return sdl::overlay::parseScreens(s); };
+	const auto two =
+	    screens("1: 1280x800 at 0,0 (primary, shared); 2: 1024x768 at 1280,0 (shared)");
+
+	/* no /server-screens: never a pick */
+	sdl::overlay::ScreenPicker none;
+	auto step = none.onList(1, two);
+	CHECK(step.ids.empty() && step.lines.empty());
+
+	/* screen 2 of 2: asked with id 1, once per list */
+	sdl::overlay::ScreenPicker picker({ 2 });
+	CHECK(picker.onList(0, two).ids.empty());
+	step = picker.onList(1, two);
+	CHECK(step.ids == std::vector<uint8_t>({ 1 }));
+	CHECK(step.lines.size() == 1);
+	CHECK(step.lines.at(0) ==
+	      "/server-screens: asking for the server's screens 2 of list 1 (it shows 1,2)");
+	step = picker.onList(1, two);
+	CHECK(step.ids.empty() && step.lines.empty());
+
+	/* the server's next list shows it: said once */
+	const auto picked = screens("1: 1280x800 at 0,0 (primary); 2: 1024x768 at 1280,0 (shared)");
+	step = picker.onList(2, picked);
+	CHECK(step.ids.empty());
+	CHECK(step.lines ==
+	      std::vector<std::string>({ "/server-screens: showing the server's screens 2" }));
+	CHECK(picker.onList(3, picked).lines.empty());
+
+	/* a screen unplugged and plugged again renumbers: the new list is asked again by number */
+	const auto replugged = screens("1: 1024x768 at 0,0 (shared); 2: 1280x800 at 1024,0 (primary)");
+	step = picker.onList(4, replugged);
+	CHECK(step.ids == std::vector<uint8_t>({ 1 }));
+
+	/* a screen that does not exist: said, the others asked for */
+	sdl::overlay::ScreenPicker some({ 3, 1 });
+	step = some.onList(1, two);
+	CHECK(step.ids == std::vector<uint8_t>({ 0 }));
+	CHECK(step.lines.at(0) == "/server-screens: the server has no screen 3 (it has 2)");
+	sdl::overlay::ScreenPicker gone({ 5 });
+	step = gone.onList(1, two);
+	CHECK(step.ids.empty() && (step.lines.size() == 2));
+	CHECK(step.lines.at(1) == "/server-screens: nothing to show, the server's screens stay");
+
+	/* a server that never shows the pick: asked maxTries times, then said once and left */
+	sdl::overlay::ScreenPicker stubborn({ 2 });
+	uint64_t list = 1;
+	for (unsigned x = 0; x < sdl::overlay::ScreenPicker::maxTries; x++)
+		CHECK(!stubborn.onList(list++, two).ids.empty());
+	step = stubborn.onList(list++, two);
+	CHECK(step.ids.empty() && (step.lines.size() == 1));
+	CHECK(step.lines.at(0) == "/server-screens: the server did not show 2 after 3 asks, it shows "
+	                          "1,2; not asking again");
+	step = stubborn.onList(list++, two);
+	CHECK(step.ids.empty() && step.lines.empty());
+
+	/* the server's answers (the channel logs them): one that cannot change stops the asking,
+	 * said once */
+	sdl::overlay::ScreenPicker answered({ 2 });
+	CHECK(!answered.onList(1, two).ids.empty());
+	CHECK(answered.onResult(1, 5).empty());
+	CHECK(answered.onResult(1, 4).empty());      /* one answer per pick */
+	CHECK(!answered.onList(2, two).ids.empty()); /* another session: asked again on a new list */
+	auto lines = answered.onResult(2, 4);
+	CHECK(lines == std::vector<std::string>({ "/server-screens: not asking again: this server "
+	                                          "can't change its screens live" }));
+	step = answered.onList(3, two);
+	CHECK(step.ids.empty() && step.lines.empty());
+
+	/* no answer at all (an older server): said once, after the wait */
+	sdl::overlay::ScreenPicker silent({ 2 });
+	CHECK(!silent.onList(1, two).ids.empty());
+	silent.noteSent(20, 0);
+	CHECK(silent.onTick(25, 0).empty());
+	lines = silent.onTick(30, 0);
+	CHECK(lines == std::vector<std::string>({ "/server-screens: the server did not answer the "
+	                                          "pick of list 1 in 10 s (a server that does not "
+	                                          "take picks)" }));
+	CHECK(silent.onTick(60, 0).empty());
+	/* an old server: no list ever; said once, when it is clear */
+	sdl::overlay::ScreenPicker old({ 2 });
+	CHECK(old.onNoList(false).empty());
+	CHECK(old.onNoList(true) == std::vector<std::string>({ "/server-screens: this server doesn't "
+	                                                       "tell its screens, they stay as they "
+	                                                       "are" }));
+	CHECK(old.onNoList(true).empty());
+	CHECK(sdl::overlay::ScreenPicker().onNoList(true).empty());
+	sdl::overlay::ScreenPicker hasList({ 2 });
+	CHECK(!hasList.onList(1, two).ids.empty());
+	CHECK(hasList.onNoList(true).empty());
+	/* an answer in time: nothing */
+	sdl::overlay::ScreenPicker quick({ 2 });
+	CHECK(!quick.onList(1, two).ids.empty());
+	quick.noteSent(20, 3);
+	CHECK(quick.onTick(21, 4).empty());
+	CHECK(quick.onTick(40, 4).empty());
+	CHECK(sdl::overlay::ScreenPicker().onResult(1, 0).empty()); /* no /server-screens */
+	CHECK(sdl::overlay::pickResultText(1) == "the list changed, asking again");
+	CHECK(sdl::overlay::pickResultText(9) == "refused (9)");
+
+	/* the overlay's row for the last answer */
+	const Names n({ "SERVER_SCREENS_UPDATES", "SERVER_PICK_LIST", "SERVER_PICK_RESULT" });
+	Reading r;
+	r.values = { 2, 1, 3 };
+	r.strings = { { "SERVER_SCREENS", "1: 1280x800 at 0,0 (primary, shared)" } };
+	const auto rows = sdl::overlay::screenRows(n, r);
+	EXPECT(find(rows, "Screen pick"), "list 1: over the server's /monitors limit");
+	return 0;
+}
+
 int TestSDLOverlayModel([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
 {
-	for (auto* check : { checkNames, checkRates, checkLabels, checkNetworkAndAudio, checkClient,
-	                     checkAverages, checkLayout, checkServer, checkServerStats,
-	                     checkParseAbilities, checkAbilities, checkAbilityLog })
+	for (auto* check :
+	     { checkNames, checkRates, checkLabels, checkNetworkAndAudio, checkClient, checkAverages,
+	       checkLayout, checkServer, checkServerStats, checkParseAbilities, checkAbilities,
+	       checkAbilityLog, checkScreens, checkScreenPicker })
 	{
 		const int rc = check();
 		if (rc != 0)
