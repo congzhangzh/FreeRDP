@@ -38,6 +38,13 @@ extern "C"
 	typedef UINT (*pcAstatsPick)(AstatsClientContext* context, UINT32 list, const BYTE* ids,
 	                             size_t count);
 
+	/** called on the channel's thread after a PDU from the server was read and rdpMetrics
+	 *  updated with it (pduType: ASTATS_PDU_*), for a reader that copies what it needs then
+	 *  rather than when its own data comes (the web client's, when no frame follows).
+	 *  nullptr for none; set it when the ChannelConnected event hands the context out.
+	 *  @since version 3.34.0 */
+	typedef void (*pcAstatsReceived)(AstatsClientContext* context, UINT16 pduType);
+
 	/** handed out as the ChannelConnected event's pInterface for ASTATS_DVC_CHANNEL_NAME
 	 *  @since version 3.34.0 */
 	struct s_astats_client_context
@@ -47,6 +54,7 @@ extern "C"
 		rdpContext* rdpcontext;
 
 		WINPR_ATTR_NODISCARD pcAstatsPick Pick;
+		pcAstatsReceived Received; /**< @since version 3.34.0 */
 	};
 
 #ifdef __cplusplus

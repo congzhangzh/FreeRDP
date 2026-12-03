@@ -45,6 +45,9 @@
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/gdi/gfx.h>
 
+#include <freerdp/client/astats.h>
+#include <freerdp/metrics.h>
+
 #include "../client_stats.h"
 #endif
 
@@ -831,6 +834,61 @@ static BOOL check_web_surfaces(rdpContext* context, RdpgfxClientContext* gfx)
 	TEST_CHECK(gfx->SetSurfaceData(gfx, 3, nullptr) == CHANNEL_RC_OK);
 	return rc;
 }
+
+/* What the server tells over the statistics channel (its abilities, its screens, its encoder)
+ * comes when it changes, often with no frame after it (a still desktop): the channel's thread
+ * copies the strings after such a PDU (AstatsClientContext::Received), not only a frame */
+static BOOL check_web_astats(rdpContext* context)
+{
+	size_t abilities = 0;
+	size_t codec = 0;
+	for (size_t x = 0; x < freerdp_client_stats_string_max_index(); x++)
+	{
+		if (strcmp(freerdp_client_stats_string_name_for_index(x), "SERVER_ABILITIES") == 0)
+			abilities = x;
+		if (strcmp(freerdp_client_stats_string_name_for_index(x), "SERVER_ENCODER_CODEC") == 0)
+			codec = x;
+	}
+	TEST_CHECK((abilities > 0) && (codec > 0));
+	rdpMetrics* metrics = context->metrics;
+	TEST_CHECK(metrics);
+	char text[128] = WINPR_C_ARRAY_INIT;
+
+	AstatsClientContext astats = WINPR_C_ARRAY_INIT;
+	client_stats_web_attach(context);
+	client_stats_web_astats_connected(&astats);
+	TEST_CHECK(astats.Received);
+
+	(void)strcpy(metrics->ServerAbilities, "AV1 4:4:4 8-bit: libaom (software)");
+	metrics->ServerAbilitiesCount = 1;
+	metrics->ServerAbilitiesUpdates = 1;
+	(void)strcpy(metrics->ServerEncoderCodec, "AV1");
+	/* read: not before the channel says so */
+	BOOL rc = (strcmp(client_stats_web_string(abilities, text, sizeof(text)), "") == 0);
+	astats.Received(&astats, ASTATS_PDU_ABILITIES);
+	rc = rc &&
+	     (strcmp(client_stats_web_string(abilities, text, sizeof(text)),
+	             "AV1 4:4:4 8-bit: libaom (software)") == 0) &&
+	     (strcmp(client_stats_web_string(codec, text, sizeof(text)), "AV1") == 0);
+
+	/* a report is numbers, read live: no copy for it */
+	(void)strcpy(metrics->ServerEncoderCodec, "AV2");
+	astats.Received(&astats, ASTATS_PDU_REPORT);
+	rc = rc && (strcmp(client_stats_web_string(codec, text, sizeof(text)), "AV1") == 0);
+	astats.Received(&astats, ASTATS_PDU_ENCODER);
+	rc = rc && (strcmp(client_stats_web_string(codec, text, sizeof(text)), "AV2") == 0);
+
+	/* the session goes: so do its copies, and a late PDU brings none back */
+	client_stats_web_detach(context);
+	astats.Received(&astats, ASTATS_PDU_SCREENS);
+	rc = rc && (strcmp(client_stats_web_string(abilities, text, sizeof(text)), "") == 0);
+
+	metrics->ServerAbilities[0] = '\0';
+	metrics->ServerAbilitiesCount = 0;
+	metrics->ServerAbilitiesUpdates = 0;
+	metrics->ServerEncoderCodec[0] = '\0';
+	return rc;
+}
 #endif
 
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
@@ -907,7 +965,7 @@ static BOOL check_gfx_channel(rdpContext* context, IWTSPlugin* plugin, test_chan
 		     check_decoder_chroma(context, gfx) &&
 #endif
 #if !defined(_WIN32) && defined(EXPORT_ALL_SYMBOLS)
-		     check_web_surfaces(context, gfx) &&
+		     check_web_surfaces(context, gfx) && check_web_astats(context) &&
 #endif
 		     (stat_value(context, "RDPGFX_CMDID_STARTFRAME") == 0) &&
 		     (send_start_frame(callback) == CHANNEL_RC_OK) &&

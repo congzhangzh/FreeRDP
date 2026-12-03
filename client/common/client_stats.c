@@ -786,6 +786,48 @@ static void web_clear(void)
 	memset(web_strings, 0, sizeof(web_strings));
 }
 
+/* The settings and the strings, copied from the thread of the channel whose data changed them:
+ * the graphics channel's after a frame, the statistics channel's after a PDU from the server
+ * (both run on the dynamic channels' thread). The channel closes, and its thread stops, before the
+ * session replaces the settings. The session the page reads is this one: attached at PostConnect,
+ * detached at PostDisconnect after the channels closed. web_copy_lock keeps the staging copy, the
+ * session's lock is taken only to swap it in: never while waiting for the graphics context's. */
+static pthread_mutex_t web_copy_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void web_copy_session(void)
+{
+	(void)pthread_mutex_lock(&web_lock);
+	const rdpContext* session = web_context;
+	(void)pthread_mutex_unlock(&web_lock);
+
+	(void)pthread_mutex_lock(&web_copy_lock);
+	static uint64_t server[WEB_SERVER_VALUES] = WINPR_C_ARRAY_INIT;
+	/* static, not on the stack (56 KiB), under web_copy_lock */
+	static char strings[STRINGS_MAX][WEB_STRING_SIZE] = WINPR_C_ARRAY_INIT;
+	memset(server, 0, sizeof(server));
+	memset(strings, 0, sizeof(strings));
+	if (session)
+	{
+		for (size_t x = 0; x < WEB_SERVER_VALUES; x++)
+			server[x] = server_value(session, STATS_RDP_VERSION + x);
+		for (size_t x = 0; x < STRINGS_MAX; x++)
+		{
+			const char* v = freerdp_client_stats_string_value_for_index(session, x);
+			(void)_snprintf(strings[x], sizeof(strings[x]), "%s", v ? v : "");
+		}
+	}
+
+	(void)pthread_mutex_lock(&web_lock);
+	/* a session that went (or changed) meanwhile keeps what its detach left */
+	if (session && (web_context == session))
+	{
+		memcpy(web_server, server, sizeof(web_server));
+		memcpy(web_strings, strings, sizeof(web_strings));
+	}
+	(void)pthread_mutex_unlock(&web_lock);
+	(void)pthread_mutex_unlock(&web_copy_lock);
+}
+
 #if defined(CHANNEL_RDPGFX_CLIENT)
 static pcRdpgfxEndFrame web_end_frame_next = nullptr;
 
@@ -802,37 +844,38 @@ static UINT web_end_frame(RdpgfxClientContext* context, const RDPGFX_END_FRAME_P
 	for (size_t x = 0; x < WEB_SURFACE_VALUES; x++)
 		values[x] = surface_value(context, STATS_GFX_SURFACES + x);
 
-	/* The settings, on this thread: the channel closes, and this thread stops, before the
-	 * session replaces them. The session the page reads is this one: attached at PostConnect,
-	 * detached at PostDisconnect after the channels closed. */
-	(void)pthread_mutex_lock(&web_lock);
-	const rdpContext* session = web_context;
-	(void)pthread_mutex_unlock(&web_lock);
-
-	uint64_t server[WEB_SERVER_VALUES] = WINPR_C_ARRAY_INIT;
-	/* static, not on the stack (12 KiB): only this thread (the graphics channel's) writes it */
-	static char strings[STRINGS_MAX][WEB_STRING_SIZE] = WINPR_C_ARRAY_INIT;
-	memset(strings, 0, sizeof(strings));
-	if (session)
-	{
-		for (size_t x = 0; x < WEB_SERVER_VALUES; x++)
-			server[x] = server_value(session, STATS_RDP_VERSION + x);
-		for (size_t x = 0; x < STRINGS_MAX; x++)
-		{
-			const char* v = freerdp_client_stats_string_value_for_index(session, x);
-			(void)_snprintf(strings[x], sizeof(strings[x]), "%s", v ? v : "");
-		}
-	}
-
 	/* the lock only to copy: never while waiting for the graphics context's */
 	(void)pthread_mutex_lock(&web_lock);
 	memcpy(web_surfaces, values, sizeof(web_surfaces));
-	memcpy(web_server, server, sizeof(web_server));
-	memcpy(web_strings, strings, sizeof(web_strings));
 	(void)pthread_mutex_unlock(&web_lock);
+	web_copy_session();
 	return rc;
 }
 #endif
+
+/* The statistics channel's thread, after a PDU: what the server tells comes when it changes (its
+ * abilities, its screens, its encoder), and often when no frame follows (a still desktop), so the
+ * strings are copied now. Its reports are numbers, read live (client_stats_web_value) */
+static void web_astats_received(WINPR_ATTR_UNUSED AstatsClientContext* context, UINT16 pduType)
+{
+	switch (pduType)
+	{
+		case ASTATS_PDU_HELLO:
+		case ASTATS_PDU_ENCODER:
+		case ASTATS_PDU_ABILITIES:
+		case ASTATS_PDU_SCREENS:
+			web_copy_session();
+			break;
+		default:
+			break;
+	}
+}
+
+void client_stats_web_astats_connected(AstatsClientContext* astats)
+{
+	if (astats)
+		astats->Received = web_astats_received;
+}
 
 void client_stats_web_gfx_connected(RdpgfxClientContext* gfx)
 {

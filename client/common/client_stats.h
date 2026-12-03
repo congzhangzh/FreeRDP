@@ -21,6 +21,7 @@
 #include <freerdp/api.h>
 #include <freerdp/freerdp.h>
 
+#include <freerdp/client/astats.h>
 #include <freerdp/client/rdpgfx.h>
 
 #if !defined(_WIN32)
@@ -30,6 +31,7 @@ FREERDP_LOCAL void client_stats_web_attach(const rdpContext* context);
 FREERDP_LOCAL void client_stats_web_detach(const rdpContext* context);
 FREERDP_LOCAL void client_stats_web_barrier(void);
 FREERDP_LOCAL void client_stats_web_gfx_connected(RdpgfxClientContext* gfx);
+FREERDP_LOCAL void client_stats_web_astats_connected(AstatsClientContext* astats);
 FREERDP_LOCAL uint64_t client_stats_web_value(size_t index);
 FREERDP_LOCAL const char* client_stats_web_string(size_t index, char* buffer, size_t size);
 #endif
@@ -39,11 +41,13 @@ FREERDP_LOCAL const char* client_stats_web_string(size_t index, char* buffer, si
 #define CLIENT_STATS_WEB_DETACH(context) client_stats_web_detach(context)
 #define CLIENT_STATS_WEB_BARRIER() client_stats_web_barrier()
 #define CLIENT_STATS_WEB_GFX_CONNECTED(gfx) client_stats_web_gfx_connected(gfx)
+#define CLIENT_STATS_WEB_ASTATS_CONNECTED(astats) client_stats_web_astats_connected(astats)
 #else
 #define CLIENT_STATS_WEB_ATTACH(context) WINPR_UNUSED(context)
 #define CLIENT_STATS_WEB_DETACH(context) WINPR_UNUSED(context)
 #define CLIENT_STATS_WEB_BARRIER() (void)0
 #define CLIENT_STATS_WEB_GFX_CONNECTED(gfx) WINPR_UNUSED(gfx)
+#define CLIENT_STATS_WEB_ASTATS_CONNECTED(astats) WINPR_UNUSED(astats)
 #endif
 
 #endif /* FREERDP_CLIENT_COMMON_CLIENT_STATS_H */

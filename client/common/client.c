@@ -52,6 +52,7 @@
 
 #if defined(CHANNEL_AINPUT_CLIENT)
 #include <freerdp/client/ainput.h>
+#include <freerdp/client/astats.h>
 #include <freerdp/channels/ainput.h>
 #endif
 
@@ -2034,6 +2035,13 @@ void freerdp_client_OnChannelConnectedEventHandler(void* context,
 		gdi_graphics_pipeline_init(cctx->context.gdi, (RdpgfxClientContext*)e->pInterface);
 		/* after gdi set EndFrame */
 		CLIENT_STATS_WEB_GFX_CONNECTED((RdpgfxClientContext*)e->pInterface);
+	}
+#endif
+#if defined(CHANNEL_ASTATS_CLIENT)
+	else if (strcmp(e->name, ASTATS_DVC_CHANNEL_NAME) == 0)
+	{
+		/* the web client's copy of what the server tells, when it tells it */
+		CLIENT_STATS_WEB_ASTATS_CONNECTED((AstatsClientContext*)e->pInterface);
 	}
 #endif
 #if defined(CHANNEL_GEOMETRY_CLIENT)

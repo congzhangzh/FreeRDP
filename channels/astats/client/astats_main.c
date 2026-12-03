@@ -148,6 +148,10 @@ static UINT astats_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 				break;
 		}
 	}
+	/* after rdpMetrics has it: a reader may copy it now */
+	AstatsClientContext* context = astats->context;
+	if (metrics && context && context->Received)
+		context->Received(context, pdu->pduType);
 	free(pdu);
 	return CHANNEL_RC_OK;
 }
