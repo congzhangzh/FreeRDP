@@ -571,7 +571,15 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 
 	/* a closed UDP port answers at once (ICMP); a dropped one costs this long before TCP */
 	const DWORD qtimeout = (timeout > 0) ? MIN(timeout, 5000) : 5000;
-	rdpQuicConn* conn = quic_client_connect(context, hostname, (UINT16)qport, qtimeout);
+	BOOL refused = FALSE;
+	rdpQuicConn* conn = quic_client_connect(context, hostname, (UINT16)qport, qtimeout, &refused);
+	if (!conn && refused)
+	{
+		/* the congestion control the user named was refused (logged): not replaced by TCP */
+		freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_FAILED);
+		*fatal = TRUE;
+		return nullptr;
+	}
 	if (!conn)
 	{
 		WLog_Print(transport->log, WLOG_INFO, "no QUIC on UDP %s:%" PRIu32 ", using TCP", hostname,
