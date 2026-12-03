@@ -176,10 +176,12 @@ struct rdp_quic_listener
  * clients that name none.
  * 3. the build: ngtcp2 always has Reno, CUBIC and BBR, so nothing is left to decide here.
  * 4. FREERDP_QUIC_CC in each end's environment, then the default.
- * CUBIC by default: fair to the other flows on the link. BBR follows the measured bandwidth, not
- * loss: 2-2.5 times the frames on a lossy or shared link, but behind a shallow queue it takes most
- * of the link from a CUBIC neighbour (the kit's fairness runs: the neighbour kept 14-29 % of a full
- * 8 Mbit/s link beside BBR, 36-44 % beside CUBIC). Reno for comparisons. */
+ * BBR by default (Boss Cong: user experience first): it follows the measured bandwidth, not loss.
+ * At 50 ms and 1 % / 3 % random loss the picture kept 20.6 frames/s with BBR against 10.9 / 4.9
+ * with CUBIC, its frames acknowledged after 138 / 144 ms on average against 562 / 1599 ms; on a
+ * clean or capped link the two are even. Its cost: behind a shallow queue (8 Mbit/s, 30 packets)
+ * it leaves a CUBIC download beside it 12 % of the link (36 % beside CUBIC); an admin who shares
+ * such a link sets /quic-cc:cubic. Reno for comparisons. */
 #define QUIC_CC_MARK "RQC" /* the last 4 bytes of those two connection IDs: the mark, a code */
 #define QUIC_CC_MARK_LEN 3
 enum
@@ -189,7 +191,7 @@ enum
 	QUIC_CC_CUBIC = 2,
 	QUIC_CC_BBR = 3
 };
-#define QUIC_CC_DEFAULT QUIC_CC_CUBIC
+#define QUIC_CC_DEFAULT QUIC_CC_BBR
 
 static const char* quic_cc_name(int code)
 {
