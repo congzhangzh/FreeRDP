@@ -268,6 +268,21 @@ void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem)
 		if (!shadow_screen_resize(server->screen))
 			WLog_ERR(TAG, "the screen did not take back what it shared before the pick");
 	}
+	/* The clients take a new size in a frame round, and a capture that sends only what changed
+	 * brings none while the desktop is idle: the whole new picture goes out now, with it the
+	 * Reset Graphics (kit round 47018339489: an idle Xvfb, "done" and no new size) */
+	if (ok && server->surface)
+	{
+		rdpShadowSurface* surface = server->surface;
+		const RECTANGLE_16 whole = { 0, 0, surface->width, surface->height };
+		EnterCriticalSection(&surface->lock);
+		const BOOL marked =
+		    region16_union_rect(&surface->invalidRegion, &surface->invalidRegion, &whole);
+		LeaveCriticalSection(&surface->lock);
+		if (marked)
+			shadow_subsystem_frame_publish(subsystem);
+	}
+
 	if (ok && all)
 		WLog_INFO(TAG, "a client picked the screens shared: all");
 	else if (ok)
