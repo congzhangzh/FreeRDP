@@ -1451,6 +1451,15 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
 	}
+	CommandLineSwitchCase(arg, "quic-cc")
+	{
+		/* the names quic.c knows (quic_cc_parse()): any other is refused here */
+		if ((_stricmp(arg->Value, "bbr") != 0) && (_stricmp(arg->Value, "cubic") != 0) &&
+		    (_stricmp(arg->Value, "reno") != 0))
+			return fail_at(arg, COMMAND_LINE_ERROR_UNEXPECTED_VALUE);
+		if (!freerdp_settings_set_string(settings, FreeRDP_QuicCongestionControl, arg->Value))
+			return fail_at(arg, COMMAND_LINE_ERROR);
+	}
 #endif
 	CommandLineSwitchEnd(arg)
 
