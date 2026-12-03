@@ -4058,8 +4058,9 @@ static void mutter_count_outputs(mutterShadowSubsystem* mutter)
 	mutter->outputCount = last;
 }
 
-/* A client picked GNOME's monitors (shadow_subsystem_apply_pick(): the server's selected
- * monitor, or monitorsMask with SHADOW_MONITORS_CHOICE_SOME): one stream per monitor in the
+/* A client picked GNOME's monitors, or the last client left and the monitors of the server's
+ * start come back (shadow_subsystem_apply_pick(): the server's selected monitor, or monitorsMask
+ * with SHADOW_MONITORS_CHOICE_SOME; the caller logs which): one stream per monitor in the
  * running session. A monitor newly picked gets an output of its own and its stream is started
  * first; only once every one started are the streams of the monitors left out stopped, so a
  * monitor that cannot be recorded leaves what was shared as it was. Each node comes with
@@ -4102,7 +4103,7 @@ static BOOL mutter_shadow_pick_screens(rdpShadowSubsystem* subsystem, UINT32 sel
 		const char* connector = mutter->connectors[m];
 		if (k == MUTTER_SHADOW_MAX_MONITORS)
 		{
-			WLog_WARN(TAG, "a client picked %s: no output left to record it", connector);
+			WLog_WARN(TAG, "no output left to record %s: kept what was shared", connector);
 			ok = FALSE;
 			break;
 		}
@@ -4116,15 +4117,15 @@ static BOOL mutter_shadow_pick_screens(rdpShadowSubsystem* subsystem, UINT32 sel
 		if (!mutter_output_start(mutter, output, (UINT32)(def->right - def->left + 1),
 		                         (UINT32)(def->bottom - def->top + 1)))
 		{
-			WLog_WARN(TAG, "a client picked %s, which cannot be recorded: kept what was shared",
+			WLog_WARN(TAG, "%s cannot be recorded: kept what was shared",
 			          connector[0] ? connector : "the primary monitor");
 			ok = FALSE;
 			break;
 		}
 		started[k] = TRUE;
 		mutter->outputCount = MAX(mutter->outputCount, k + 1);
-		WLog_INFO(TAG, "a client picked %s: recording it %s",
-		          connector[0] ? connector : "the primary monitor", one ? "instead" : "too");
+		WLog_INFO(TAG, "recording %s %s", connector[0] ? connector : "the primary monitor",
+		          one ? "instead" : "too");
 	}
 
 	for (UINT32 i = 0; i < MUTTER_SHADOW_MAX_MONITORS; i++)
