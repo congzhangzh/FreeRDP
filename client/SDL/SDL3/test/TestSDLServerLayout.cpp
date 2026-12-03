@@ -17,7 +17,9 @@
  * limitations under the License.
  */
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -527,12 +529,61 @@ static bool checkScreenWindows()
 	return true;
 }
 
+/* Closing one window of a window per screen (the product owner, 2026-12-03, Q1): the screen leaves
+ * the pick, the others go on, the last window ends the session; the bar brings it back */
+static bool checkCloseWindow()
+{
+	using sdl_server_layout::closeWindow;
+	/* screens 1 and 3 in two windows: closing 3's leaves 1 */
+	auto c = closeWindow({ 1, 3 }, 1);
+	CHECK(!c.end && (c.screen == 3) && (c.keep == std::vector<uint32_t>{ 1 }));
+	CHECK(c.line == "screen 3 closed: no longer shown (the bar's Screens brings it back)");
+	/* the first window (the session's own) is a screen like any */
+	c = closeWindow({ 2, 1, 3 }, 0);
+	CHECK(!c.end && (c.screen == 2) && (c.keep == std::vector<uint32_t>{ 1, 3 }));
+	/* the last window ends the session */
+	c = closeWindow({ 3 }, 0);
+	CHECK(c.end && (c.screen == 0) && c.keep.empty());
+	CHECK(c.line == "the last window closed: the session ends");
+	/* a screen not told yet cannot leave a pick: the session ends, said */
+	c = closeWindow({ 0, 0 }, 1);
+	CHECK(c.end && (c.line.find("before the server told") != std::string::npos));
+	/* out of range: as the last */
+	CHECK(closeWindow({ 1, 2 }, 5).end);
+
+	/* the windows that show the plan: open ones first, then closed ones again, then new */
+	using sdl_server_layout::pickWindows;
+	CHECK((pickWindows({ true, false, true }, 2) == std::vector<size_t>{ 0, 2 }));
+	CHECK((pickWindows({ false, true }, 2) == std::vector<size_t>{ 1, 0 }));
+	CHECK((pickWindows({ true }, 3) == std::vector<size_t>{ 0, SIZE_MAX, SIZE_MAX }));
+	CHECK(pickWindows({ true, true }, 0).empty());
+
+	/* the bar: a screen not shown is added, a shown one alone */
+	using sdl_server_layout::barPick;
+	CHECK((barPick({ 1 }, 3) == std::vector<uint32_t>{ 1, 3 }));
+	CHECK((barPick({ 3 }, 1) == std::vector<uint32_t>{ 1, 3 }));
+	CHECK((barPick({ 1, 3 }, 3) == std::vector<uint32_t>{ 3 }));
+	CHECK((barPick({}, 2) == std::vector<uint32_t>{ 2 }));
+
+	/* the server's answer to the pick that dropped a closed screen: never silent */
+	using sdl_server_layout::closedAnswer;
+	CHECK(closedAnswer(0, { 3 }, "done") == std::string());
+	CHECK(!closedAnswer(1, { 3 }, "the list changed, asking again"));
+	CHECK(closedAnswer(5, { 3 }, "another session shares this picture") ==
+	      std::string("the server still sends screen 3 (another session shares this picture)"));
+	CHECK(closedAnswer(4, { 2, 3 }, "this server can't change its screens live") ==
+	      std::string("the server still sends screen 2,3 (this server can't change its screens "
+	                  "live)"));
+	return true;
+}
+
 int main()
 {
-	for (auto* check : { checkCopy, checkNewestWins, checkEndReplaces, checkThreads,
-	                     checkEchoIsSame, checkOtherIsNotSame, checkShadowTwoMonitors,
-	                     checkOrderByPlace, checkOneToOne, checkKeepToday, checkDrawInWindow,
-	                     checkInputFromWindow, checkModesMatrix, checkScreenWindows })
+	for (auto* check :
+	     { checkCopy, checkNewestWins, checkEndReplaces, checkThreads, checkEchoIsSame,
+	       checkOtherIsNotSame, checkShadowTwoMonitors, checkOrderByPlace, checkOneToOne,
+	       checkKeepToday, checkDrawInWindow, checkInputFromWindow, checkModesMatrix,
+	       checkScreenWindows, checkCloseWindow })
 	{
 		if (!check())
 			return -1;

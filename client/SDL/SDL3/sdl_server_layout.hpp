@@ -474,6 +474,107 @@ namespace sdl_server_layout
 		return numbers;
 	}
 
+	/** Closing one window of a window per screen (/server-screens:...,windows; the product
+	 * owner, 2026-12-03): that screen leaves the pick, live, and the others go on; the last
+	 * window ends the session. */
+	struct Close
+	{
+		bool end = false;           /**< the session ends (the last window, or a window whose
+		                                 screen the server has not told yet) */
+		uint32_t screen = 0;        /**< the screen that leaves the pick */
+		std::vector<uint32_t> keep; /**< the new pick: the other windows' screens, in order */
+		std::string line;           /**< what to log */
+	};
+
+	/** @param shown the screen of each open window, in window order (0: not told yet)
+	 *  @param window the index of the window closed */
+	[[nodiscard]] inline Close closeWindow(const std::vector<uint32_t>& shown, size_t window)
+	{
+		Close c;
+		if ((window >= shown.size()) || (shown.size() <= 1))
+		{
+			c.end = true;
+			c.line = "the last window closed: the session ends";
+			return c;
+		}
+		c.screen = shown[window];
+		if (c.screen == 0)
+		{
+			c.end = true;
+			c.line = "a window closed before the server told its screens: the session ends";
+			return c;
+		}
+		for (size_t x = 0; x < shown.size(); x++)
+		{
+			const auto n = shown[x];
+			if ((x != window) && (n != 0) && (n != c.screen) &&
+			    (std::find(c.keep.begin(), c.keep.end(), n) == c.keep.end()))
+				c.keep.push_back(n);
+		}
+		std::sort(c.keep.begin(), c.keep.end());
+		if (c.keep.empty())
+		{
+			c.end = true;
+			c.line = "the last window closed: the session ends";
+			return c;
+		}
+		c.line = "screen " + std::to_string(c.screen) +
+		         " closed: no longer shown (the bar's Screens brings it back)";
+		return c;
+	}
+
+	/** Which windows show the plan's needed screens: the open ones first, in their order, then
+	 * closed ones opened again (a screen brought back), then new ones (SIZE_MAX each)
+	 * @param open per window, whether it is open */
+	[[nodiscard]] inline std::vector<size_t> pickWindows(const std::vector<bool>& open,
+	                                                     size_t needed)
+	{
+		std::vector<size_t> out;
+		for (size_t x = 0; (x < open.size()) && (out.size() < needed); x++)
+		{
+			if (open[x])
+				out.push_back(x);
+		}
+		for (size_t x = 0; (x < open.size()) && (out.size() < needed); x++)
+		{
+			if (!open[x])
+				out.push_back(x);
+		}
+		while (out.size() < needed)
+			out.push_back(SIZE_MAX);
+		return out;
+	}
+
+	/** The bar's Screens with a window per screen: a screen not shown is added to the ones
+	 * shown (its window comes back); a shown one is shown alone, as without windows */
+	[[nodiscard]] inline std::vector<uint32_t> barPick(const std::vector<uint32_t>& shown,
+	                                                   uint32_t screen)
+	{
+		if (std::find(shown.begin(), shown.end(), screen) != shown.end())
+			return { screen };
+		auto out = shown;
+		out.push_back(screen);
+		std::sort(out.begin(), out.end());
+		out.erase(std::unique(out.begin(), out.end()), out.end());
+		return out;
+	}
+
+	/** The server's answer to a pick that dropped closed screens: nothing yet while it asks
+	 * again (1: the list changed), "" when it was done, else the line saying the server still
+	 * sends them and why (never silent: the product owner) */
+	[[nodiscard]] inline std::optional<std::string>
+	closedAnswer(uint64_t result, const std::vector<uint32_t>& dropped, const std::string& why)
+	{
+		if (result == 1)
+			return std::nullopt;
+		if ((result == 0) || dropped.empty())
+			return std::string();
+		std::string list;
+		for (const auto n : dropped)
+			list += (list.empty() ? "" : ",") + std::to_string(n);
+		return "the server still sends screen " + list + " (" + why + ")";
+	}
+
 	[[nodiscard]] inline std::pair<float, float> toSession(float x, float y, const Rect& source,
 	                                                       const Rect& target, float scale)
 	{

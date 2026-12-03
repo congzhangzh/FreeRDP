@@ -89,6 +89,10 @@ class SdlWindow
 	/** A window with no server monitor: hidden while the client follows the server */
 	void park(bool parked);
 	[[nodiscard]] bool parked() const;
+	/** Closed by the user, one window of a window per screen: hidden and parked until its screen
+	 * is brought back */
+	void setClosed(bool closed);
+	[[nodiscard]] bool closed() const;
 
 	SdlWindow(SdlWindow&& other) noexcept;
 	SdlWindow(const SdlWindow& other) = delete;
@@ -232,4 +236,5 @@ class SdlWindow
 	std::optional<sdl_server_layout::Rect> _serverSource;
 	bool _serverClear = false;
 	bool _parked = false;
+	bool _closed = false;
 };

@@ -91,7 +91,7 @@ class SdlOverlay
 	[[nodiscard]] BarInfo barInfo() const;
 	/** Any thread, the top bar: show these screens from now on, as /server-screens would; the
 	 * ability timer asks the server at its next tick, and a reconnect keeps them */
-	void requestScreens(std::vector<uint32_t> numbers);
+	void requestScreens(std::vector<uint32_t> numbers, std::vector<uint32_t> dropped = {});
 
 	/** Any thread: the statistics channel's interface when it connects, nullptr when it goes;
 	 * the picks are sent over it. */
@@ -184,6 +184,12 @@ class SdlOverlay
 	BarInfo _barInfo;
 	std::string _barScreens; /* the list _barInfo was read from */
 	std::optional<std::vector<uint32_t>> _requested;
+	std::vector<uint32_t> _requestedDropped; /* screens whose window the user closed */
+	/* the ability timer's: the closed screens of the pick sent, and the server's answer count
+	 * when it was sent (0 list: not sent yet), to say when the server still sends them */
+	std::vector<uint32_t> _closedDropped;
+	uint64_t _closedList = 0;
+	uint64_t _closedAnswers = 0;
 
 	/* SDL's thread only */
 	std::vector<std::string> _statNames;

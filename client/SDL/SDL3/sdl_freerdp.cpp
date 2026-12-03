@@ -292,7 +292,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 						sdl->topBarTick();
 						break;
 					case SDL_EVENT_USER_SCREENS:
-						sdl->nameScreenWindows();
+						sdl->screenListChanged();
 						break;
 					case SDL_EVENT_USER_DISPLAY_LAYOUT:
 						/* a layout not sent is sent by the next check, as before */

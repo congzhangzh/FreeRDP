@@ -817,18 +817,10 @@ bool SdlContext::followsServer() const
 
 void SdlContext::applyScreenWindows()
 {
-	SdlWindow* main = nullptr;
-	for (auto& entry : _windows)
-	{
-		if (std::find(_extraWindows.begin(), _extraWindows.end(), entry.first) ==
-		    _extraWindows.end())
-		{
-			main = &entry.second;
-			break;
-		}
-	}
-	if (!main)
+	auto pool = screenWindows();
+	if (pool.empty())
 		return;
+	SdlWindow* main = pool.front();
 
 	const auto display = SDL_GetDisplayForWindow(main->window());
 	SDL_Rect usable = {};
@@ -839,37 +831,57 @@ void SdlContext::applyScreenWindows()
 	WLog_Print(getWLog(), plan.warn ? WLOG_WARN : WLOG_INFO, "server layout: %s (%s)",
 	           plan.windows.empty() ? "one window" : "windows", plan.reason.c_str());
 
+	/* the screens the user closed get no window, even while the server still sends them */
+	const auto numbers = monitorNumbers();
+	std::vector<sdl_server_layout::ScreenWindow> wanted;
+	for (const auto& w : plan.windows)
+	{
+		const auto n = (w.monitor < numbers.size()) ? numbers[w.monitor] : 0;
+		if ((n != 0) &&
+		    (std::find(_closedScreens.begin(), _closedScreens.end(), n) != _closedScreens.end()))
+		{
+			WLog_Print(getWLog(), WLOG_INFO,
+			           "server layout: monitor %" PRIuz " is screen %" PRIu32 ", closed: no window",
+			           w.monitor, n);
+			continue;
+		}
+		wanted.push_back(w);
+	}
+	if (wanted.empty() && !plan.windows.empty())
+		wanted = plan.windows; /* never no window at all */
+
 	const auto title = windowTitle();
 	const bool was = _followsServer;
-	std::vector<SDL_WindowID> keep;
-	for (size_t x = 0; x < plan.windows.size(); x++)
+	std::vector<bool> open;
+	for (const auto* w : pool)
+		open.push_back(!w->closed());
+	const auto picks = sdl_server_layout::pickWindows(open, std::max<size_t>(wanted.size(), 1));
+	std::vector<SDL_WindowID> used;
+	_screenMonitors.clear();
+	for (size_t x = 0; x < wanted.size(); x++)
 	{
-		const auto& w = plan.windows[x];
-		SdlWindow* window = main;
-		if (x > 0)
+		const auto& w = wanted[x];
+		SdlWindow* window = (picks[x] < pool.size()) ? pool[picks[x]] : nullptr;
+		if (!window)
 		{
-			auto* found =
-			    (x - 1 < _extraWindows.size()) ? getWindowForId(_extraWindows[x - 1]) : nullptr;
-			if (!found)
+			auto made = SdlWindow::create(display, title, 0, static_cast<Uint32>(w.width),
+			                              static_cast<Uint32>(w.height));
+			if (!made.window())
 			{
-				auto made = SdlWindow::create(display, title, 0, static_cast<Uint32>(w.width),
-				                              static_cast<Uint32>(w.height));
-				if (!made.window())
-				{
-					WLog_Print(getWLog(), WLOG_WARN, "server layout: window %" PRIuz " not made",
-					           x);
-					continue;
-				}
-				const auto id = made.id();
-				std::unique_lock lock(_critical);
-				_windows.emplace(id, std::move(made));
-				found = getWindowForId(id);
-			}
-			if (!found)
+				WLog_Print(getWLog(), WLOG_WARN, "server layout: window %" PRIuz " not made", x);
 				continue;
-			keep.push_back(found->id());
-			window = found;
+			}
+			const auto id = made.id();
+			std::unique_lock lock(_critical);
+			_windows.emplace(id, std::move(made));
+			window = getWindowForId(id);
+			if (!window)
+				continue;
 		}
+		if (window->closed())
+			window->setClosed(false); /* its screen is back */
+		used.push_back(window->id());
+		_screenMonitors.emplace_back(window->id(), w.monitor);
 		const bool changed = !window->serverSource() || !(*window->serverSource() == w.source);
 		window->setServerSource(w.source);
 		window->park(false);
@@ -880,23 +892,50 @@ void SdlContext::applyScreenWindows()
 		           " %" PRId32 "x%" PRId32 ", window %" PRId32 "x%" PRId32,
 		           x, w.monitor, w.source.x, w.source.y, w.source.w, w.source.h, w.width, w.height);
 	}
-
-	/* the windows no monitor needs any more */
-	for (const auto id : _extraWindows)
+	if (wanted.empty())
 	{
-		if (std::find(keep.begin(), keep.end(), id) != keep.end())
+		/* one window: the session's own, open again if it was closed */
+		if (main->closed())
+			main->setClosed(false);
+		used.push_back(main->id());
+	}
+
+	/* the windows no screen needs any more: the extras go, the session's own stays closed */
+	std::vector<SDL_WindowID> extras;
+	for (auto* w : pool)
+	{
+		const auto id = w->id();
+		const bool inUse = std::find(used.begin(), used.end(), id) != used.end();
+		if (w == main)
+		{
+			if (!inUse && !main->closed())
+				main->setClosed(true);
 			continue;
+		}
+		if (inUse)
+		{
+			extras.push_back(id);
+			continue;
+		}
 		if (_topBarWindow == id)
 			_topBarWindow = 0;
 		std::unique_lock lock(_critical);
 		_windows.erase(id);
 	}
-	_extraWindows = keep;
-	if (_topBar && !topBarHost())
-		topBarAttach(main->id());
+	for (const auto id : used)
+	{
+		if ((id != main->id()) && (std::find(extras.begin(), extras.end(), id) == extras.end()))
+			extras.push_back(id); /* made just now */
+	}
+	_extraWindows = extras;
+	if (_topBar && (!topBarHost() || topBarHost()->closed()))
+	{
+		_topBarWindow = 0;
+		topBarAttach(used.empty() ? main->id() : used.front());
+	}
 	topBarSpread(); /* a new window gets its handle */
 
-	_followsServer = !plan.windows.empty();
+	_followsServer = !wanted.empty();
 	if (!_followsServer)
 	{
 		main->setServerSource(std::nullopt);
@@ -944,10 +983,10 @@ std::vector<SdlWindow*> SdlContext::screenWindows()
 	return list;
 }
 
-void SdlContext::nameScreenWindows()
+std::vector<uint32_t> SdlContext::monitorNumbers()
 {
-	if (!_screenWindows || !_serverLayout || !_followsServer)
-		return;
+	if (!_serverLayout)
+		return {};
 	/* the screens the server says it shares, matched by place */
 	std::vector<std::pair<uint32_t, sdl_server_layout::Rect>> shared;
 	for (const auto& s : _overlay.barInfo().screens)
@@ -957,22 +996,97 @@ void SdlContext::nameScreenWindows()
 			                   { s.left, s.top, static_cast<int32_t>(s.width),
 			                     static_cast<int32_t>(s.height) } });
 	}
-	const auto numbers = sdl_server_layout::screenNumbers(*_serverLayout, shared);
-	const auto windows = screenWindows();
-	const auto title = windowTitle();
-	for (size_t x = 0; x < windows.size(); x++)
+	return sdl_server_layout::screenNumbers(*_serverLayout, shared);
+}
+
+std::vector<uint32_t> SdlContext::shownScreens()
+{
+	const auto numbers = monitorNumbers();
+	std::vector<uint32_t> shown;
+	for (const auto& [id, monitor] : _screenMonitors)
 	{
-		const auto number = (x < numbers.size()) ? numbers[x] : 0;
+		const auto* w = getWindowForId(id);
+		if (w && !w->closed())
+			shown.push_back((monitor < numbers.size()) ? numbers[monitor] : 0);
+	}
+	return shown;
+}
+
+void SdlContext::nameScreenWindows()
+{
+	if (!_screenWindows || !_serverLayout || !_followsServer)
+		return;
+	const auto numbers = monitorNumbers();
+	const auto title = windowTitle();
+	for (size_t x = 0; x < _screenMonitors.size(); x++)
+	{
+		auto* window = getWindowForId(_screenMonitors[x].first);
+		if (!window)
+			continue;
+		const auto monitor = _screenMonitors[x].second;
+		const auto number = (monitor < numbers.size()) ? numbers[monitor] : 0;
 		/* not told yet (the list comes after Reset Graphics): a plain title until it is */
 		const auto name = (number != 0) ? title + " - screen " + std::to_string(number) : title;
-		const char* now = SDL_GetWindowTitle(windows[x]->window());
+		const char* now = SDL_GetWindowTitle(window->window());
 		if (now && (name == now))
 			continue;
-		std::ignore = SDL_SetWindowTitle(windows[x]->window(), name.c_str());
+		std::ignore = SDL_SetWindowTitle(window->window(), name.c_str());
 		if (number != 0)
 			WLog_Print(getWLog(), WLOG_INFO, "server layout: window %" PRIuz " is screen %" PRIu32,
 			           x, number);
 	}
+}
+
+void SdlContext::screenListChanged()
+{
+	if (_screenWindows && _followsServer && !_closedScreens.empty())
+		applyScreenWindows();
+	else
+		nameScreenWindows();
+}
+
+bool SdlContext::closeScreenWindow(SDL_WindowID id)
+{
+	if (!_screenWindows || !_followsServer || _screenMonitors.empty())
+		return false;
+	const auto numbers = monitorNumbers();
+	std::vector<uint32_t> shown;
+	size_t index = SIZE_MAX;
+	for (const auto& [wid, monitor] : _screenMonitors)
+	{
+		const auto* w = getWindowForId(wid);
+		if (!w || w->closed())
+			continue;
+		if (wid == id)
+			index = shown.size();
+		shown.push_back((monitor < numbers.size()) ? numbers[monitor] : 0);
+	}
+	if (index == SIZE_MAX)
+		return false; /* not a screen's window */
+	const auto c = sdl_server_layout::closeWindow(shown, index);
+	WLog_Print(getWLog(), WLOG_INFO, "%s", c.line.c_str());
+	if (c.end)
+		return false;
+
+	auto* window = getWindowForId(id);
+	window->setClosed(true);
+	_closedScreens.push_back(c.screen);
+	if (_topBarWindow == id)
+	{
+		/* the bar goes to a window still open */
+		_topBarWindow = 0;
+		for (const auto& [wid, monitor] : _screenMonitors)
+		{
+			const auto* w = getWindowForId(wid);
+			if (w && !w->closed())
+			{
+				topBarAttach(wid);
+				break;
+			}
+		}
+	}
+	_overlay.requestScreens(c.keep, { c.screen });
+	return true;
 }
 
 void SdlContext::applyServerLayout()
@@ -1961,13 +2075,23 @@ bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
 		case Action::Screen:
 		{
 			std::vector<uint32_t> numbers;
-			if (click.screen != 0)
+			if ((click.screen != 0) && _screenWindows && _followsServer)
+				/* a window per screen: a closed or unshown screen comes back in its own
+				 * window beside the others; a shown one is shown alone */
+				numbers = sdl_server_layout::barPick(shownScreens(), click.screen);
+			else if (click.screen != 0)
 				numbers.push_back(click.screen);
 			else
 			{
 				for (const auto& screen : _overlay.barInfo().screens)
 					numbers.push_back(screen.number);
 			}
+			/* asked for again: no longer closed */
+			_closedScreens.erase(
+			    std::remove_if(
+			        _closedScreens.begin(), _closedScreens.end(), [&](uint32_t n)
+			        { return std::find(numbers.begin(), numbers.end(), n) != numbers.end(); }),
+			    _closedScreens.end());
 			std::string list;
 			for (const auto n : numbers)
 				list += (list.empty() ? "" : ",") + std::to_string(n);
@@ -2456,6 +2580,9 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 		break;
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 		{
+			/* a window per screen: closing one drops its screen, the others go on */
+			if (closeScreenWindow(ev.windowID))
+				break;
 			SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION, "Window closed, terminating RDP session...");
 			std::ignore = abortConnect();
 		}
@@ -3224,7 +3351,9 @@ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
 	bool firstShow = false;
 	for (auto& window : _windows)
 	{
-		if (SDL_GetWindowFlags(window.second.window()) & SDL_WINDOW_HIDDEN)
+		/* a parked window (no server monitor, or closed by the user) stays hidden */
+		if ((SDL_GetWindowFlags(window.second.window()) & SDL_WINDOW_HIDDEN) &&
+		    !window.second.parked())
 		{
 			SDL_ShowWindow(window.second.window());
 			SDL_RaiseWindow(window.second.window());

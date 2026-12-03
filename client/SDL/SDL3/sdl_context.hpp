@@ -97,6 +97,13 @@ class SdlContext
 	/** SDL's thread, on SDL_EVENT_USER_SCREENS: name the windows of
 	 * /server-screens:...,windows after the server's screens */
 	void nameScreenWindows();
+	/** SDL's thread, on SDL_EVENT_USER_SCREENS: with a closed screen, the windows are laid out
+	 * again (a new picture can come before its list, matched by place to the old one: a closed
+	 * screen's number on another monitor); else only named */
+	void screenListChanged();
+	/** A window per screen closed by the user: its screen leaves the pick (true), or the
+	 * session ends (false: the last window, or not a screen's window) */
+	[[nodiscard]] bool closeScreenWindow(SDL_WindowID id);
 	[[nodiscard]] bool showOverlay(bool on);
 	[[nodiscard]] bool updateOverlay();
 
@@ -451,8 +458,18 @@ class SdlContext
 	bool _screenWindows = false;
 	std::vector<SDL_WindowID> _extraWindows;
 	void applyScreenWindows();
-	/* the windows of applyScreenWindows, in the server's monitor order */
+	/* the windows of applyScreenWindows: the session's own first, then the extras */
 	[[nodiscard]] std::vector<SdlWindow*> screenWindows();
+	/* which window shows which of the server's monitors (an index of _serverLayout), in the
+	 * order of the windows plan */
+	std::vector<std::pair<SDL_WindowID, size_t>> _screenMonitors;
+	/* the screens whose window the user closed: no window for them, even when the server still
+	 * sends them (a refused pick); the bar's Screens brings one back */
+	std::vector<uint32_t> _closedScreens;
+	/* the server's screen number of each of _serverLayout's monitors, by place (0: not told) */
+	[[nodiscard]] std::vector<uint32_t> monitorNumbers();
+	/* the screens of the open windows, in their order (0: not told) */
+	[[nodiscard]] std::vector<uint32_t> shownScreens();
 	/* the buttons pressed on the bar: their releases are the bar's too */
 	Uint32 _topBarButtons = 0;
 	SdlWindow* topBarHost();

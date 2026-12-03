@@ -361,10 +361,31 @@ void SdlOverlay::pickScreens(rdpContext* context, const sdl::overlay::Reading& r
 			_serverScreens = *_requested;
 			_picker = sdl::overlay::ScreenPicker(_serverScreens);
 			_requested.reset();
+			_closedDropped = std::move(_requestedDropped);
+			_requestedDropped.clear();
+			_closedList = 0;
 		}
 	}
 	const auto& names = *_logNames;
 	const auto value = [&](const char* name) { return names.get(reading, name).value_or(0); };
+
+	/* the answer to a pick that left out screens whose window was closed: never silent */
+	if (!_closedDropped.empty() && (_closedList != 0) &&
+	    (value("SERVER_PICK_ANSWERS") != _closedAnswers) &&
+	    (value("SERVER_PICK_LIST") == _closedList))
+	{
+		const auto result = value("SERVER_PICK_RESULT");
+		const auto line = sdl_server_layout::closedAnswer(result, _closedDropped,
+		                                                  sdl::overlay::pickResultText(result));
+		if (!line)
+			_closedList = 0; /* the list changed: the pick on the next one is answered */
+		else
+		{
+			if (!line->empty())
+				WLog_Print(_sdl->getWLog(), WLOG_WARN, "%s", line->c_str());
+			_closedDropped.clear();
+		}
+	}
 
 	for (const auto& line :
 	     _picker.onResult(value("SERVER_PICK_LIST"), value("SERVER_PICK_RESULT")))
@@ -388,7 +409,14 @@ void SdlOverlay::pickScreens(rdpContext* context, const sdl::overlay::Reading& r
 	if (!step.ids.empty())
 	{
 		if (sendPick(context, list, step.ids))
+		{
 			_picker.noteSent(seconds, answers);
+			if (!_closedDropped.empty())
+			{
+				_closedList = list;
+				_closedAnswers = answers;
+			}
+		}
 		else
 			WLog_Print(_sdl->getWLog(), WLOG_WARN,
 			           "/server-screens: the pick could not be sent (no statistics channel)");
@@ -451,10 +479,11 @@ SdlOverlay::BarInfo SdlOverlay::barInfo() const
 	return _barInfo;
 }
 
-void SdlOverlay::requestScreens(std::vector<uint32_t> numbers)
+void SdlOverlay::requestScreens(std::vector<uint32_t> numbers, std::vector<uint32_t> dropped)
 {
 	std::scoped_lock lock(_barLock);
 	_requested = std::move(numbers);
+	_requestedDropped = std::move(dropped);
 }
 
 bool SdlOverlay::arm()

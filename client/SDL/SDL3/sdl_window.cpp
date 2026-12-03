@@ -149,7 +149,7 @@ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
       _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
       _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
       _monitor(other._monitor), _serverSource(other._serverSource),
-      _serverClear(other._serverClear), _parked(other._parked)
+      _serverClear(other._serverClear), _parked(other._parked), _closed(other._closed)
 {
 	other._videoOverlays.clear();
 	other._window = nullptr;
@@ -575,6 +575,17 @@ void SdlWindow::park(bool parked)
 bool SdlWindow::parked() const
 {
 	return _parked;
+}
+
+void SdlWindow::setClosed(bool closed)
+{
+	_closed = closed;
+	park(closed);
+}
+
+bool SdlWindow::closed() const
+{
+	return _closed;
 }
 
 bool SdlWindow::drawScaledRect(SDL_Surface* surface, const SDL_FPoint& scale,
