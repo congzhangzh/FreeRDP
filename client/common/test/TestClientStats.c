@@ -227,7 +227,7 @@ static const char* string_value(const rdpContext* context, const char* name)
 
 static BOOL check_string_names(void)
 {
-	TEST_CHECK(freerdp_client_stats_string_max_index() == 7);
+	TEST_CHECK(freerdp_client_stats_string_max_index() == 8);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(0), "SERVER_HOSTNAME") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(1), "SERVER_CERT_CN") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(2), "SERVER_CONNECTION_ID") == 0);
@@ -235,8 +235,9 @@ static BOOL check_string_names(void)
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(4), "SERVER_ENCODER") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(5), "SERVER_ABILITIES") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(6), "SERVER_SCREENS") == 0);
+	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(7), "TRANSPORT") == 0);
 	TEST_CHECK(
-	    strcmp(freerdp_client_stats_string_name_for_index(7), "FREERDP_CLIENT_STATS_UNUSED") == 0);
+	    strcmp(freerdp_client_stats_string_name_for_index(8), "FREERDP_CLIENT_STATS_UNUSED") == 0);
 	TEST_CHECK(!freerdp_client_stats_string_value_for_index(nullptr, 0));
 	return TRUE;
 }
@@ -380,6 +381,11 @@ static BOOL check_server_gfx(rdpContext* context)
 	                  "HEVC 4:4:4 10-bit: Kvazaar (software)") == 0);
 	TEST_CHECK(stat_value(context, "SERVER_ABILITIES_COUNT") == 1);
 	TEST_CHECK(stat_value(context, "SERVER_ABILITIES_UPDATES") == 2);
+
+	/* how the connection reaches the server: nothing before it connected */
+	TEST_CHECK(!string_value(context, "TRANSPORT"));
+	(void)strcpy(context->metrics->Transport, "QUIC (UDP 192.0.2.5:3387, BBRv3)");
+	TEST_CHECK(strcmp(string_value(context, "TRANSPORT"), "QUIC (UDP 192.0.2.5:3387, BBRv3)") == 0);
 
 	/* the server's screens (ASTATS_PDU_SCREENS): nothing until it told */
 	TEST_CHECK(!string_value(context, "SERVER_SCREENS"));

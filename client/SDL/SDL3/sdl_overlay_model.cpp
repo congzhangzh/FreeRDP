@@ -510,6 +510,9 @@ namespace sdl::overlay
 		const auto port = value("SERVER_PORT");
 		if (!host.empty() && (port != 0))
 			rows.push_back({ "Host", host + ":" + std::to_string(port) });
+		/* QUIC or TCP (and why TCP when QUIC was asked): never a silent fallback */
+		if (const auto transport = info("TRANSPORT"); !transport.empty())
+			rows.push_back({ "Transport", transport });
 		if (const auto cn = info("SERVER_CERT_CN"); !cn.empty())
 			rows.push_back({ "Certificate", cn });
 

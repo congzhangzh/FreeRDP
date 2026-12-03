@@ -94,6 +94,11 @@ extern "C"
 		UINT32 ServerPickList;
 		UINT32 ServerPickResult;
 		UINT32 ServerPickAnswers;
+		/** how this connection reaches the server, "" before it connected: "QUIC (UDP
+		 *  192.0.2.5:3387, BBRv3)", "TCP", "TCP (QUIC got no answer at 192.0.2.5:3387 in 5.0 s)",
+		 *  "TCP through a proxy", "RD Gateway". Written while connecting, before the channels
+		 *  run. @since version 3.34.0 */
+		char Transport[128];
 	};
 	typedef struct rdp_metrics rdpMetrics;
 

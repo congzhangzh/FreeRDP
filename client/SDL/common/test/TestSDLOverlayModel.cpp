@@ -531,6 +531,13 @@ static int checkServer()
 	EXPECT(find(rows, "Surfaces"), "+2 more");
 	EXPECT(find(rows, "Host"), "server.test:3390");
 	EXPECT(find(rows, "Certificate"), "cn.test");
+	CHECK(!find(rows, "Transport")); /* not connected yet: no row */
+
+	/* how the connection reaches the server, right under where */
+	r.strings.emplace_back("TRANSPORT", "TCP (QUIC got no answer at server.test:3387 in 5.0 s)");
+	const auto over = sdl::overlay::serverRows(n, r);
+	EXPECT(find(over, "Transport"), "TCP (QUIC got no answer at server.test:3387 in 5.0 s)");
+	EXPECT(next(over, "Host"), "TCP (QUIC got no answer at server.test:3387 in 5.0 s)");
 
 	/* the same version on both sides is named once; no certificate yet, no row */
 	r.values.at(1) = RDP_VERSION_10_7;

@@ -163,13 +163,14 @@ enum
 	STRINGS_SERVER_ENCODER,
 	STRINGS_SERVER_ABILITIES,
 	STRINGS_SERVER_SCREENS,
+	STRINGS_TRANSPORT,
 	STRINGS_MAX
 };
 
 static const char* const stringNames[] = { "SERVER_HOSTNAME",      "SERVER_CERT_CN",
 	                                       "SERVER_CONNECTION_ID", "SERVER_ENCODER_CODEC",
 	                                       "SERVER_ENCODER",       "SERVER_ABILITIES",
-	                                       "SERVER_SCREENS" };
+	                                       "SERVER_SCREENS",       "TRANSPORT" };
 
 static uint64_t network_value(const rdpContext* context, size_t index)
 {
@@ -478,6 +479,12 @@ const char* freerdp_client_stats_string_value_for_index(const rdpContext* contex
 			/* the server's screens (FreeRDP::Advanced::Stats), nullptr until it told */
 			return (context->metrics && (context->metrics->ServerScreensUpdates > 0))
 			           ? context->metrics->ServerScreens
+			           : nullptr;
+		case STRINGS_TRANSPORT:
+			/* how the connection reaches the server ("QUIC (UDP …, BBRv3)", "TCP"…), nullptr
+			 * before it connected */
+			return (context->metrics && (context->metrics->Transport[0] != '\0'))
+			           ? context->metrics->Transport
 			           : nullptr;
 		default:
 			return nullptr;

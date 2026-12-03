@@ -542,6 +542,34 @@ BOOL transport_connect_aad(rdpTransport* transport)
 	return rdp_client_transition_to_state(rdp, CONNECTION_STATE_AAD);
 }
 
+/* rdpMetrics::Transport: how this connection reaches the server, in words */
+WINPR_ATTR_FORMAT_ARG(2, 3)
+static void transport_set_name(rdpTransport* transport, WINPR_FORMAT_ARG const char* fmt, ...)
+{
+	rdpContext* context = transport_get_context(transport);
+	if (!context || !context->metrics)
+		return;
+	char* name = context->metrics->Transport;
+	const size_t size = sizeof(context->metrics->Transport);
+	va_list ap = WINPR_C_ARRAY_INIT;
+	va_start(ap, fmt);
+	(void)vsnprintf(name, size, fmt, ap);
+	va_end(ap);
+}
+
+static void transport_clear_name(rdpTransport* transport)
+{
+	rdpContext* context = transport_get_context(transport);
+	if (context && context->metrics)
+		context->metrics->Transport[0] = '\0';
+}
+
+static BOOL transport_has_name(rdpTransport* transport)
+{
+	rdpContext* context = transport_get_context(transport);
+	return context && context->metrics && (context->metrics->Transport[0] != '\0');
+}
+
 static BOOL transport_can_retry(const rdpContext* context, BOOL status)
 {
 	switch (freerdp_get_last_error(context))
@@ -572,6 +600,7 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	/* a closed UDP port answers at once (ICMP); a dropped one costs this long before TCP */
 	const DWORD qtimeout = (timeout > 0) ? MIN(timeout, 5000) : 5000;
 	BOOL refused = FALSE;
+	const UINT64 began = GetTickCount64();
 	rdpQuicConn* conn = quic_client_connect(context, hostname, (UINT16)qport, qtimeout, &refused);
 	if (!conn && refused)
 	{
@@ -582,8 +611,15 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	}
 	if (!conn)
 	{
-		WLog_Print(transport->log, WLOG_INFO, "no QUIC on UDP %s:%" PRIu32 ", using TCP", hostname,
-		           qport);
+		/* the user asked for QUIC: never a silent fallback. A server under a session manager
+		 * listens for QUIC once a first (TCP) connection started it. */
+		const double took = (double)(GetTickCount64() - began) / 1000.0;
+		WLog_Print(transport->log, WLOG_INFO,
+		           "over TCP: QUIC got no answer at %s:%" PRIu32 " in %.1f s (a first connection "
+		           "starts the server's QUIC: the next one can use it)",
+		           hostname, qport, took);
+		transport_set_name(transport, "TCP (QUIC got no answer at %s:%" PRIu32 " in %.1f s)",
+		                   hostname, qport, took);
 		return nullptr;
 	}
 
@@ -639,6 +675,17 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	freerdp_tls_free(transport->quicTls);
 	transport->quicTls = tls;
 	transport->quic = TRUE;
+
+	/* the congestion control that shapes the picture is the server's (it sends it) */
+	const char* here = nullptr;
+	const char* peer = nullptr;
+	if (!quic_conn_get_congestion_control(conn, &here, &peer))
+		here = peer = nullptr;
+	const char* cc = peer ? peer : here;
+	WLog_Print(transport->log, WLOG_INFO, "connected over QUIC (UDP %s:%" PRIu32 ", %s)", hostname,
+	           qport, cc ? cc : "congestion control unknown");
+	transport_set_name(transport, "QUIC (UDP %s:%" PRIu32 "%s%s)", hostname, qport, cc ? ", " : "",
+	                   cc ? cc : "");
 	return layer;
 }
 
@@ -675,9 +722,11 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 	WINPR_ASSERT(settings);
 
 	BOOL rpcFallback = !settings->GatewayHttpTransport;
+	transport_clear_name(transport);
 
 	if (transport->GatewayEnabled)
 	{
+		transport_set_name(transport, "RD Gateway");
 		if (settings->GatewayUrl)
 		{
 			WINPR_ASSERT(!transport->wst);
@@ -787,12 +836,27 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 		}
 
 		if (!layer)
+		{
+			transport_clear_name(transport);
 			return FALSE;
+		}
 
 		if (!transport_attach_layer(transport, layer))
 		{
 			transport_layer_free(layer);
+			transport_clear_name(transport);
 			return FALSE;
+		}
+
+		if (isProxyConnection)
+			transport_set_name(transport, "TCP through a proxy");
+		else if (!transport_has_name(transport)) /* QUIC, or TCP after QUIC got no answer */
+		{
+#if defined(__EMSCRIPTEN__)
+			transport_set_name(transport, "WebSocket"); /* the browser's socket */
+#else
+			transport_set_name(transport, "TCP");
+#endif
 		}
 
 		if (isProxyConnection)
