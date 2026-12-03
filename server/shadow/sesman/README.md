@@ -98,7 +98,7 @@ a terminal still starts it, and it then asks like any other program.
 freerdp-shadow-sesman [--port 3389] [--bind <address>[,<address>...]]
            [--missing-address retry|error] [--shadow <freerdp-shadow-cli>]
            [--headless-group <group>] [--headless-desktop gnome|plasma]
-           [--headless-size 1920x1080]
+           [--headless-size 1920x1080] [--quic[=<port>]]
            [-- <shadow server options>]
 freerdp-shadow-sesman --socket <path> [--socket-group <group>] [the same other options]
 ```
@@ -118,6 +118,16 @@ its place for anything else), tries again every 5 seconds, and logs
 `listening on 192.0.2.2:3388 now (TCP and UDP)` once it can; with none of them there it logs
 `no address to listen on yet` and keeps trying. `error`: it does not start, and logs each
 address it could not bind and why.
+
+`--quic[=<port>]` (a build with `WITH_QUIC`; port 3387 without one): each user's shadow server
+also listens for RDP over QUIC, our own transport (clients ask with `/quic`), on that UDP port and
+on `--bind`'s addresses (every address without `--bind`; not with `--socket`), passed to it as
+`/quic:<port> /quic-address:<addresses>`. The QUIC connection goes straight to the shadow server,
+which checks the login as it does over TCP. The session manager starts that server for a TCP
+connection, so a client's first connection is TCP (`/quic` falls back to it), the next ones may
+be QUIC. One user at a time: the first user's server holds the port; another's logs
+`QUIC: UDP <address>:<port> cannot be opened: held by pid <pid> (<name>, user <user>) ...` and
+takes TCP only. Open the UDP port in the firewall too.
 
 `--socket <path>` listens on a Unix socket in place of a TCP port (not with `--bind` or
 `--port`). Then the file permissions decide who may connect, not whoever can reach a port:

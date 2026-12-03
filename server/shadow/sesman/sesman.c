@@ -94,6 +94,7 @@
 #define SESMAN_SHADOW "freerdp-shadow-cli"
 #endif
 #define SOCKET_NAME "freerdp-sesman-shadow.sock"
+#define SESMAN_QUIC_PORT "3387" /* --quic without a port: QUIC's port in FreeRDP (/quic) */
 #define SHADOW_UNIT "freerdp-sesman-shadow"
 #define GNOME_UNIT "freerdp-sesman-gnome"
 #define PLASMA_UNIT "freerdp-sesman-plasma"
@@ -126,6 +127,9 @@ typedef struct
 	int shadowArgCount;
 	bool udp; /* --udp: RDP's UDP on --bind/--port, relayed to each user's shadow server */
 	const char* tcpCongestion; /* --tcp-congestion: bbr, cubic or system (the kernel's, default) */
+	char quic[24];             /* --quic: "/quic:<port>" for each user's shadow server, "" without */
+	/* with --quic and --bind: "/quic-address:<its addresses>", so QUIC listens where TCP does */
+	char quicAddress[16 + SESMAN_BIND_MAX * (SESMAN_BIND_HOST_MAX + 3)];
 	SesmanBindList binds;      /* --bind's addresses (one for any without it) */
 	SesmanMissing missing;     /* --missing-address: an address that cannot be bound yet */
 } Config;
@@ -1005,6 +1009,10 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	argv[argc++] = "/sec:tls";
 	if (cfg->udp)
 		argv[argc++] = "/multitransport";
+	if (cfg->quic[0])
+		argv[argc++] = (char*)cfg->quic;
+	if (cfg->quicAddress[0])
+		argv[argc++] = (char*)cfg->quicAddress;
 	for (int x = 0; (x < cfg->shadowArgCount) && (argc < (int)(sizeof(argv) / sizeof(argv[0])) - 1);
 	     x++)
 		argv[argc++] = cfg->shadowArgs[x];
@@ -1675,6 +1683,11 @@ static void usage(const char* self)
 	    "  --tcp-congestion <cc>    the clients' TCP congestion control: bbr, cubic or system\n"
 	    "                           (the kernel's, the default); one without its module: the\n"
 	    "                           kernel's, and the log says which\n"
+	    "  --quic[=<port>]          each user's shadow server also listens for RDP over QUIC\n"
+	    "                           on this UDP port (" SESMAN_QUIC_PORT "), on --bind's addresses (not\n"
+	    "                           with --socket). A TCP connection starts that server, so a\n"
+	    "                           client's first one is TCP. One user at a time: the first\n"
+	    "                           one's server holds the port, the others stay on TCP\n"
 	    "%s",
 	    self, UDP_USAGE);
 }
@@ -1695,6 +1708,7 @@ int main(int argc, char** argv)
 		                                     { "headless-desktop", required_argument, NULL, 'D' },
 		                                     { "udp", no_argument, NULL, 'U' },
 		                                     { "tcp-congestion", required_argument, NULL, 'C' },
+		                                     { "quic", optional_argument, NULL, 'Q' },
 		                                     { "missing-address", required_argument, NULL, 'M' },
 		                                     { "help", no_argument, NULL, 'h' },
 		                                     { NULL, 0, NULL, 0 } };
@@ -1745,6 +1759,21 @@ int main(int argc, char** argv)
 			case 'U':
 				cfg.udp = true;
 				break;
+			case 'Q':
+			{
+				const char* value = optarg ? optarg : SESMAN_QUIC_PORT;
+				char* end = NULL;
+				errno = 0;
+				const long port = strtol(value, &end, 10);
+				if ((errno != 0) || (end == value) || (*end != '\0') || (port < 1) ||
+				    (port > 65535))
+				{
+					logmsg("bad --quic '%s': a UDP port, 1-65535", value);
+					return 2;
+				}
+				snprintf(cfg.quic, sizeof(cfg.quic), "/quic:%ld", port);
+				break;
+			}
 			case 'M':
 				if (!sesman_missing_parse(optarg, &cfg.missing))
 				{
@@ -1789,6 +1818,28 @@ int main(int argc, char** argv)
 	{
 		logmsg("--socket %s: give an absolute path", cfg.socketPath);
 		return 2;
+	}
+	if (cfg.quic[0] && cfg.socketPath)
+	{
+		logmsg("--quic needs --bind/--port: QUIC listens where TCP does, a Unix socket has no "
+		       "address");
+		return 2;
+	}
+	if (cfg.quic[0] && cfg.bind)
+	{
+		/* the shadow server takes "[<IPv6>]" as --bind does (shadow_bind_address_host) */
+		size_t used = (size_t)snprintf(cfg.quicAddress, sizeof(cfg.quicAddress), "/quic-address:");
+		for (size_t x = 0; x < cfg.binds.count; x++)
+		{
+			const int n = snprintf(cfg.quicAddress + used, sizeof(cfg.quicAddress) - used, "%s%s",
+			                       x ? "," : "", cfg.binds.entries[x].shown);
+			if ((n < 0) || ((size_t)n >= sizeof(cfg.quicAddress) - used))
+			{
+				logmsg("--quic: --bind's addresses are too long to pass on");
+				return 2;
+			}
+			used += (size_t)n;
+		}
 	}
 	if (cfg.udp && cfg.socketPath)
 	{
@@ -1873,6 +1924,11 @@ int main(int argc, char** argv)
 	}
 	else
 		listeners_log_start(&cfg, &ls);
+	if (cfg.quic[0])
+		logmsg("QUIC: each user's shadow server also listens on UDP %s on %s (after a first TCP "
+		       "connection starts it)",
+		       cfg.quic + 6,
+		       cfg.quicAddress[0] ? cfg.quicAddress + 14 : "every address");
 
 	uint64_t nextTry = now_ms() + SESMAN_BIND_RETRY_S * 1000u;
 	for (;;)
