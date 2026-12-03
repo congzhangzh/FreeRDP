@@ -172,6 +172,37 @@ static inline BOOL astats_write_screens(wStream* s, UINT32 list, const ASTATS_SC
 	return TRUE;
 }
 
+/** a PICK PDU (client to server): count (1 to ASTATS_MAX_SCREENS) ids of list number list */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_write_pick(wStream* s, const ASTATS_PICK* pick)
+{
+	WINPR_ASSERT(s);
+	if (!pick || (pick->count == 0) || (pick->count > ASTATS_MAX_SCREENS))
+		return FALSE;
+	if (!Stream_EnsureRemainingCapacity(s, 9ull + pick->count))
+		return FALSE;
+	Stream_Write_UINT16(s, ASTATS_PDU_PICK);
+	Stream_Write_UINT16(s, ASTATS_VERSION);
+	Stream_Write_UINT32(s, pick->list);
+	Stream_Write_UINT8(s, pick->count);
+	Stream_Write(s, pick->ids, pick->count);
+	return TRUE;
+}
+
+/** a PICKED PDU (server to client): the answer to the PICK of list number list */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_write_picked(wStream* s, UINT32 list, BYTE result)
+{
+	WINPR_ASSERT(s);
+	if (!Stream_EnsureRemainingCapacity(s, 9))
+		return FALSE;
+	Stream_Write_UINT16(s, ASTATS_PDU_PICKED);
+	Stream_Write_UINT16(s, ASTATS_VERSION);
+	Stream_Write_UINT32(s, list);
+	Stream_Write_UINT8(s, result);
+	return TRUE;
+}
+
 /* a name for the client's overlay: up to ASTATS_NAME_MAX bytes kept, the rest skipped, control
  * characters shown as '?' */
 WINPR_ATTR_NODISCARD
@@ -211,6 +242,9 @@ typedef struct
 	ASTATS_SCREEN screens[ASTATS_MAX_SCREENS];
 	size_t screenCount;
 	UINT32 screenList; /* the SCREENS list's number */
+	ASTATS_PICK pick;
+	UINT32 pickedList; /* PICKED: the PICK's list, and its result */
+	BYTE pickedResult;
 } ASTATS_PDU;
 
 /* one SCREENS entry: its length byte, the fields this reader knows, the rest skipped */
@@ -347,6 +381,22 @@ static inline BOOL astats_read(wStream* s, ASTATS_PDU* pdu)
 			pdu->screenCount = count;
 			return TRUE;
 		}
+		case ASTATS_PDU_PICK:
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 5))
+				return FALSE;
+			Stream_Read_UINT32(s, pdu->pick.list);
+			Stream_Read_UINT8(s, pdu->pick.count);
+			if ((pdu->pick.count == 0) || (pdu->pick.count > ASTATS_MAX_SCREENS) ||
+			    !Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, pdu->pick.count))
+				return FALSE;
+			Stream_Read(s, pdu->pick.ids, pdu->pick.count);
+			return TRUE;
+		case ASTATS_PDU_PICKED:
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 5))
+				return FALSE;
+			Stream_Read_UINT32(s, pdu->pickedList);
+			Stream_Read_UINT8(s, pdu->pickedResult);
+			return TRUE;
 		default:
 			return TRUE;
 	}
@@ -440,6 +490,28 @@ static inline size_t astats_screens_text(const ASTATS_SCREEN* screens, size_t co
 		written++;
 	}
 	return written;
+}
+
+/** the word a client shows for a PICKED result */
+static inline const char* astats_pick_result_text(BYTE result)
+{
+	switch (result)
+	{
+		case ASTATS_PICK_DONE:
+			return "done";
+		case ASTATS_PICK_STALE:
+			return "the list changed, asking again";
+		case ASTATS_PICK_UNKNOWN_ID:
+			return "no such screen";
+		case ASTATS_PICK_OVER_LIMIT:
+			return "over the server's /monitors limit";
+		case ASTATS_PICK_NOT_LIVE:
+			return "this server can't change its screens live";
+		case ASTATS_PICK_OTHER_CLIENT:
+			return "another session shares this picture";
+		default:
+			return "refused (a reason this client does not know)";
+	}
 }
 
 #endif /* FREERDP_INT_ASTATS_COMMON_H */

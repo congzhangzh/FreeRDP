@@ -70,6 +70,10 @@ enum
 	STATS_SERVER_ABILITIES_UPDATES,
 	STATS_SERVER_SCREENS_COUNT, /* ASTATS_PDU_SCREENS */
 	STATS_SERVER_SCREENS_UPDATES,
+	STATS_SERVER_SCREENS_LIST,
+	STATS_SERVER_PICK_LIST, /* ASTATS_PDU_PICKED */
+	STATS_SERVER_PICK_RESULT,
+	STATS_SERVER_PICK_ANSWERS,
 	STATS_GFX_CAPS_VERSION,
 	STATS_GFX_CAPS_FLAGS,
 	STATS_GFX_SURFACES,
@@ -130,6 +134,10 @@ static const char* const sessionNames[] = { "NETWORK_BYTES_RECEIVED",
 	                                        "SERVER_ABILITIES_UPDATES",
 	                                        "SERVER_SCREENS_COUNT",
 	                                        "SERVER_SCREENS_UPDATES",
+	                                        "SERVER_SCREENS_LIST",
+	                                        "SERVER_PICK_LIST",
+	                                        "SERVER_PICK_RESULT",
+	                                        "SERVER_PICK_ANSWERS",
 	                                        "GFX_CAPS_VERSION",
 	                                        "GFX_CAPS_FLAGS",
 	                                        "RDPGFX_SURFACES",
@@ -256,6 +264,14 @@ static uint64_t server_encoder_value(const rdpContext* context, size_t index)
 			return metrics->ServerScreensCount;
 		case STATS_SERVER_SCREENS_UPDATES:
 			return metrics->ServerScreensUpdates;
+		case STATS_SERVER_SCREENS_LIST:
+			return metrics->ServerScreensList;
+		case STATS_SERVER_PICK_LIST:
+			return metrics->ServerPickList;
+		case STATS_SERVER_PICK_RESULT:
+			return metrics->ServerPickResult;
+		case STATS_SERVER_PICK_ANSWERS:
+			return metrics->ServerPickAnswers;
 		default:
 			return 0;
 	}
@@ -403,7 +419,7 @@ uint64_t freerdp_client_stats_value_for_index(const rdpContext* context, size_t 
 		return server_value(context, index);
 	if (index < STATS_SERVER_GFX_END)
 		return server_gfx_value(context, index);
-	if (index <= STATS_SERVER_SCREENS_UPDATES)
+	if (index <= STATS_SERVER_PICK_ANSWERS)
 		return server_encoder_value(context, index);
 
 #if defined(CHANNEL_RDPGFX_CLIENT)

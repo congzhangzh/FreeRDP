@@ -85,6 +85,13 @@ extern "C"
 		char ServerScreens[1024];
 		UINT32 ServerScreensCount;
 		UINT32 ServerScreensUpdates;
+		/** the SCREENS list's number (from 1): an ASTATS_PDU_PICK names it. @since 3.34.0 */
+		UINT32 ServerScreensList;
+		/** the server's answer to the last pick: the pick's list number and its result
+		 *  (ASTATS_PICK_*); ServerPickAnswers counts the answers, written last. @since 3.34.0 */
+		UINT32 ServerPickList;
+		UINT32 ServerPickResult;
+		UINT32 ServerPickAnswers;
 	};
 	typedef struct rdp_metrics rdpMetrics;
 

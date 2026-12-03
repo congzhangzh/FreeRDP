@@ -64,7 +64,7 @@
 #include <unistd.h>
 #endif
 
-#define SESSION_STATS 65
+#define SESSION_STATS 69
 
 /* The default settings need rdpdr, which brings rdpsnd along: without it no connection starts.
  * Emscripten has no plain TCP server sockets (setsockopt is not implemented, listen is a
@@ -173,6 +173,10 @@ static BOOL check_names(void)
 		"SERVER_ABILITIES_UPDATES",
 		"SERVER_SCREENS_COUNT",
 		"SERVER_SCREENS_UPDATES",
+		"SERVER_SCREENS_LIST",
+		"SERVER_PICK_LIST",
+		"SERVER_PICK_RESULT",
+		"SERVER_PICK_ANSWERS",
 	};
 
 	const size_t max = freerdp_client_stats_max_index();
@@ -383,6 +387,16 @@ static BOOL check_server_gfx(rdpContext* context)
 	                  "1: 1920x1080 at 0,0 (primary, shared)") == 0);
 	TEST_CHECK(stat_value(context, "SERVER_SCREENS_COUNT") == 1);
 	TEST_CHECK(stat_value(context, "SERVER_SCREENS_UPDATES") == 1);
+	context->metrics->ServerScreensList = 3;
+	TEST_CHECK(stat_value(context, "SERVER_SCREENS_LIST") == 3);
+
+	/* the server's answer to a pick (ASTATS_PDU_PICKED) */
+	context->metrics->ServerPickList = 3;
+	context->metrics->ServerPickResult = ASTATS_PICK_OTHER_CLIENT;
+	context->metrics->ServerPickAnswers = 1;
+	TEST_CHECK(stat_value(context, "SERVER_PICK_LIST") == 3);
+	TEST_CHECK(stat_value(context, "SERVER_PICK_RESULT") == ASTATS_PICK_OTHER_CLIENT);
+	TEST_CHECK(stat_value(context, "SERVER_PICK_ANSWERS") == 1);
 
 	memset(context->metrics->ServerStats, 0, sizeof(context->metrics->ServerStats));
 	context->metrics->ServerStatsReports = 0;
@@ -398,6 +412,10 @@ static BOOL check_server_gfx(rdpContext* context)
 	context->metrics->ServerScreens[0] = '\0';
 	context->metrics->ServerScreensCount = 0;
 	context->metrics->ServerScreensUpdates = 0;
+	context->metrics->ServerScreensList = 0;
+	context->metrics->ServerPickList = 0;
+	context->metrics->ServerPickResult = 0;
+	context->metrics->ServerPickAnswers = 0;
 	TEST_CHECK(check_all_zero(context));
 	return TRUE;
 }

@@ -191,6 +191,66 @@ BOOL astats_server_context_screens(astats_server_context* context, UINT32 list,
 	return astats_server_write(context);
 }
 
+BOOL astats_server_context_read_pick(astats_server_context* context, ASTATS_PICK* pick)
+{
+	if (!context || !pick || (context->state != ASTATS_SERVER_OPEN))
+		return FALSE;
+	/* every message the client sent, a PICK returned, the rest read and dropped */
+	for (size_t x = 0; x < 64; x++)
+	{
+		ULONG size = 0;
+		if (!WTSVirtualChannelRead(context->channel, 0, nullptr, 0, &size))
+			return FALSE; /* nothing (more) */
+		if ((size == 0) || (size > 4096))
+		{
+			/* empty or not one of ours: read it away */
+			char drop[256] = WINPR_C_ARRAY_INIT;
+			ULONG got = 0;
+			while ((size > 0) &&
+			       WTSVirtualChannelRead(context->channel, 0, drop, sizeof(drop), &got) &&
+			       (got > 0) && (got < size))
+				size -= got;
+			continue;
+		}
+		BYTE* data = malloc(size);
+		if (!data)
+			return FALSE;
+		ULONG got = 0;
+		const BOOL read = WTSVirtualChannelRead(context->channel, 0, (PCHAR)data, size, &got);
+		ASTATS_PDU* pdu = (read && (got == size)) ? calloc(1, sizeof(*pdu)) : nullptr;
+		BOOL found = FALSE;
+		if (pdu)
+		{
+			wStream sbuffer = WINPR_C_ARRAY_INIT;
+			wStream* s = Stream_StaticConstInit(&sbuffer, data, size);
+			if (s && astats_read(s, pdu) && (pdu->pduType == ASTATS_PDU_PICK))
+			{
+				*pick = pdu->pick;
+				found = TRUE;
+			}
+			else
+				WLog_DBG(TAG, "a client PDU of type %" PRIu16 " ignored", pdu->pduType);
+		}
+		free(pdu);
+		free(data);
+		if (found)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+BOOL astats_server_context_picked(astats_server_context* context, UINT32 list, BYTE result)
+{
+	if (!context)
+		return FALSE;
+	if (context->state != ASTATS_SERVER_OPEN)
+		return FALSE;
+	Stream_ResetPosition(context->s);
+	if (!astats_write_picked(context->s, list, result))
+		return FALSE;
+	return astats_server_write(context);
+}
+
 BOOL astats_server_context_is_open(const astats_server_context* context)
 {
 	return context && (context->state == ASTATS_SERVER_OPEN);

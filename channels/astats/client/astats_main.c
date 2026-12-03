@@ -29,6 +29,7 @@
 #include <freerdp/metrics.h>
 #include <freerdp/channels/log.h>
 #include <freerdp/client/channels.h>
+#include <freerdp/client/astats.h>
 
 #include "../common/astats_common.h"
 
@@ -40,7 +41,8 @@ typedef struct
 {
 	GENERIC_DYNVC_PLUGIN base;
 	rdpContext* rdpcontext;
-	UINT32 screenList; /* the number of the server's newest list of screens, 0 none */
+	AstatsClientContext* context;
+	CRITICAL_SECTION lock; /* the channel callback: Pick writes on it from any thread */
 } ASTATS_PLUGIN;
 
 /* The server's numbers go where the client's statistics are (rdpMetrics), so the overlay, the
@@ -125,12 +127,23 @@ static UINT astats_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 				    astats_screens_text(pdu->screens, pdu->screenCount, line, sizeof(line));
 				(void)_snprintf(metrics->ServerScreens, sizeof(metrics->ServerScreens), "%s", line);
 				metrics->ServerScreensCount = (UINT32)shown;
-				metrics->ServerScreensUpdates++;
 				/* the list's number: a choice of screens names it */
-				astats->screenList = pdu->screenList;
+				metrics->ServerScreensList = pdu->screenList;
+				metrics->ServerScreensUpdates++;
 				WLog_INFO(TAG, "server screens: %s", (shown > 0) ? line : "none");
 				break;
 			}
+			case ASTATS_PDU_PICKED:
+				metrics->ServerPickList = pdu->pickedList;
+				metrics->ServerPickResult = pdu->pickedResult;
+				metrics->ServerPickAnswers++;
+				if (pdu->pickedResult == ASTATS_PICK_DONE)
+					WLog_INFO(TAG, "server pick %" PRIu32 ": %s", pdu->pickedList,
+					          astats_pick_result_text(pdu->pickedResult));
+				else
+					WLog_WARN(TAG, "server pick %" PRIu32 ": %s (%" PRIu8 ")", pdu->pickedList,
+					          astats_pick_result_text(pdu->pickedResult), pdu->pickedResult);
+				break;
 			default:
 				break;
 		}
@@ -145,14 +158,49 @@ static UINT astats_on_close(IWTSVirtualChannelCallback* pChannelCallback)
 	if (callback)
 	{
 		ASTATS_PLUGIN* astats = (ASTATS_PLUGIN*)callback->plugin;
-		/* nothing writes on it (the client sends nothing): no lock needed, only no pointer
-		 * left to the freed callback */
+		/* Pick writes on it from any thread: no pointer left to the freed callback */
+		if (astats)
+			EnterCriticalSection(&astats->lock);
 		if (astats && astats->base.listener_callback &&
 		    (astats->base.listener_callback->channel_callback == callback))
 			astats->base.listener_callback->channel_callback = nullptr;
+		if (astats)
+			LeaveCriticalSection(&astats->lock);
 		free(callback);
 	}
 	return CHANNEL_RC_OK;
+}
+
+static UINT astats_pick(AstatsClientContext* context, UINT32 list, const BYTE* ids, size_t count)
+{
+	if (!context || !ids || (count == 0) || (count > ASTATS_MAX_SCREENS))
+		return ERROR_INVALID_PARAMETER;
+	ASTATS_PLUGIN* astats = (ASTATS_PLUGIN*)context->handle;
+	WINPR_ASSERT(astats);
+
+	ASTATS_PICK pick = WINPR_C_ARRAY_INIT;
+	pick.list = list;
+	pick.count = (BYTE)count;
+	memcpy(pick.ids, ids, count);
+	BYTE buffer[9 + ASTATS_MAX_SCREENS] = WINPR_C_ARRAY_INIT;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	wStream* s = Stream_StaticInit(&sbuffer, buffer, sizeof(buffer));
+	if (!astats_write_pick(s, &pick))
+		return ERROR_INVALID_PARAMETER;
+
+	UINT rc = ERROR_NOT_CONNECTED;
+	EnterCriticalSection(&astats->lock);
+	GENERIC_CHANNEL_CALLBACK* callback =
+	    astats->base.listener_callback ? astats->base.listener_callback->channel_callback : nullptr;
+	if (callback && callback->channel && callback->channel->Write)
+		rc = callback->channel->Write(callback->channel, (UINT32)Stream_GetPosition(s), buffer,
+		                              nullptr);
+	LeaveCriticalSection(&astats->lock);
+	if (rc == CHANNEL_RC_OK)
+		WLog_INFO(TAG, "picked %" PRIuz " screen(s) of server list %" PRIu32, count, list);
+	else
+		WLog_WARN(TAG, "pick of server list %" PRIu32 " not sent: 0x%08" PRIx32, list, rc);
+	return rc;
 }
 
 static UINT init_plugin_cb(GENERIC_DYNVC_PLUGIN* base, rdpContext* rcontext,
@@ -161,11 +209,32 @@ static UINT init_plugin_cb(GENERIC_DYNVC_PLUGIN* base, rdpContext* rcontext,
 	ASTATS_PLUGIN* astats = (ASTATS_PLUGIN*)base;
 	WINPR_ASSERT(astats);
 	astats->rdpcontext = rcontext;
+	if (!InitializeCriticalSectionAndSpinCount(&astats->lock, 0))
+		return ERROR_INTERNAL_ERROR;
+
+	AstatsClientContext* context = calloc(1, sizeof(*context));
+	if (!context)
+	{
+		DeleteCriticalSection(&astats->lock);
+		return CHANNEL_RC_NO_MEMORY;
+	}
+	context->handle = astats;
+	context->rdpcontext = rcontext;
+	context->Pick = astats_pick;
+	astats->context = context;
+	/* the ChannelConnected event hands it out */
+	astats->base.iface.pInterface = context;
 	return CHANNEL_RC_OK;
 }
 
-static void terminate_plugin_cb(WINPR_ATTR_UNUSED GENERIC_DYNVC_PLUGIN* base)
+static void terminate_plugin_cb(GENERIC_DYNVC_PLUGIN* base)
 {
+	ASTATS_PLUGIN* astats = (ASTATS_PLUGIN*)base;
+	if (!astats)
+		return;
+	free(astats->context);
+	astats->context = nullptr;
+	DeleteCriticalSection(&astats->lock);
 }
 
 static const IWTSVirtualChannelCallback astats_functions = { astats_on_data_received,

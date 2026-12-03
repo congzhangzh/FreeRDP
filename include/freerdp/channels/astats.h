@@ -68,6 +68,15 @@
  * in a new field, never by leaving this rule silently untrue. Entries come by id; an id is the
  *    server's index of the screen in this list: a new list (a screen plugged or unplugged) may
  *    number them again, so a reader matches by id within the newest list only.
+ *  - ASTATS_PDU_PICK, client to server, the only PDU a client sends: the screens the client
+ *    wants in its picture. UINT32 list (the SCREENS list the ids are from), UINT8 count (1 to
+ *    ASTATS_MAX_SCREENS), count UINT8 ids. The picture becomes their bounding box, for the
+ *    whole server (every client sees one picture), without a reconnect. An older server
+ *    ignores the type and never answers.
+ *  - ASTATS_PDU_PICKED, server to client, the answer to a PICK: UINT32 list (the PICK's),
+ *    UINT8 result (ASTATS_PICK_*). On ASTATS_PICK_DONE the picture's new size comes as a Reset
+ *    Graphics and a new SCREENS list follows with the shared screens flagged; on
+ *    ASTATS_PICK_STALE the current SCREENS list follows. Since 2026-12.
  * A reader skips PDU types and ids it does not know, so new ones are added without a new
  * version.
  * @{ */
@@ -82,6 +91,19 @@
 #define ASTATS_PDU_ENCODER 3u
 #define ASTATS_PDU_ABILITIES 4u
 #define ASTATS_PDU_SCREENS 5u
+#define ASTATS_PDU_PICK 6u
+#define ASTATS_PDU_PICKED 7u
+
+/* ASTATS_PDU_PICKED's result: never renumbered, new ones appended */
+typedef enum
+{
+	ASTATS_PICK_DONE = 0,        /**< the picture is the picked screens now */
+	ASTATS_PICK_STALE = 1,       /**< the list changed since; the new one follows */
+	ASTATS_PICK_UNKNOWN_ID = 2,  /**< an id that list does not have */
+	ASTATS_PICK_OVER_LIMIT = 3,  /**< a screen the server's /monitors leaves out */
+	ASTATS_PICK_NOT_LIVE = 4,    /**< this server cannot change its screens while connected */
+	ASTATS_PICK_OTHER_CLIENT = 5 /**< another client is connected: the picture is shared */
+} ASTATS_PICK_RESULT;
 
 /* the value ids of a report: never renumbered, new ones appended */
 typedef enum
@@ -166,6 +188,14 @@ typedef struct
 	BYTE flags;                     /**< ASTATS_SCREEN_* */
 	char name[ASTATS_NAME_MAX + 1]; /**< "DP-1", NUL-terminated, "" when unknown */
 } ASTATS_SCREEN;
+
+/** ASTATS_PDU_PICK: the screens a client wants, ids of SCREENS list number list */
+typedef struct
+{
+	UINT32 list;
+	BYTE count; /**< 1 to ASTATS_MAX_SCREENS */
+	BYTE ids[ASTATS_MAX_SCREENS];
+} ASTATS_PICK;
 
 /** @} */
 

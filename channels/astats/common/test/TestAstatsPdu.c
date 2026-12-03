@@ -332,6 +332,69 @@ int TestAstatsPdu(int argc, char* argv[])
 		CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, shortEntry, sizeof(shortEntry)), &pdu));
 	}
 
+	/* PICK (client to server) and PICKED (server to client) */
+	{
+		ASTATS_PICK pick = { 0 };
+		pick.list = 3;
+		pick.count = 2;
+		pick.ids[0] = 1;
+		pick.ids[1] = 0;
+		Stream_ResetPosition(s);
+		CHECK(astats_write_pick(s, &pick));
+		{
+			const BYTE bytes[] = { 6, 0, 1, 0, 3, 0, 0, 0, 2, 1, 0 };
+			CHECK(Stream_GetPosition(s) == sizeof(bytes));
+			CHECK(memcmp(Stream_Buffer(s), bytes, sizeof(bytes)) == 0);
+		}
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu));
+		CHECK((pdu.pduType == ASTATS_PDU_PICK) && (pdu.pick.list == 3));
+		CHECK((pdu.pick.count == 2) && (pdu.pick.ids[0] == 1) && (pdu.pick.ids[1] == 0));
+		for (size_t cut = 1; cut <= 11; cut++)
+		{
+			Stream_ResetPosition(s);
+			Stream_SetLength(s, 11 - cut);
+			CHECK(!astats_read(s, &pdu));
+		}
+
+		/* none, or more than a list may hold: not written, not read */
+		pick.count = 0;
+		Stream_ResetPosition(s);
+		CHECK(!astats_write_pick(s, &pick));
+		pick.count = ASTATS_MAX_SCREENS + 1;
+		CHECK(!astats_write_pick(s, &pick));
+		wStream sbuffer = { 0 };
+		const BYTE none[] = { 6, 0, 1, 0, 3, 0, 0, 0, 0 };
+		CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, none, sizeof(none)), &pdu));
+		BYTE many[9 + ASTATS_MAX_SCREENS + 1] = { 6, 0, 1, 0, 3, 0, 0, 0, ASTATS_MAX_SCREENS + 1 };
+		CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, many, sizeof(many)), &pdu));
+
+		Stream_ResetPosition(s);
+		CHECK(astats_write_picked(s, 3, ASTATS_PICK_OTHER_CLIENT));
+		{
+			const BYTE bytes[] = { 7, 0, 1, 0, 3, 0, 0, 0, 5 };
+			CHECK(Stream_GetPosition(s) == sizeof(bytes));
+			CHECK(memcmp(Stream_Buffer(s), bytes, sizeof(bytes)) == 0);
+		}
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu));
+		CHECK((pdu.pduType == ASTATS_PDU_PICKED) && (pdu.pickedList == 3));
+		CHECK(pdu.pickedResult == ASTATS_PICK_OTHER_CLIENT);
+		Stream_ResetPosition(s);
+		Stream_SetLength(s, 8);
+		CHECK(!astats_read(s, &pdu));
+
+		/* every result has its words; one from a newer server too */
+		CHECK(strcmp(astats_pick_result_text(ASTATS_PICK_DONE), "done") == 0);
+		CHECK(strcmp(astats_pick_result_text(ASTATS_PICK_NOT_LIVE),
+		             "this server can't change its screens live") == 0);
+		CHECK(strcmp(astats_pick_result_text(ASTATS_PICK_OTHER_CLIENT),
+		             "another session shares this picture") == 0);
+		CHECK(strstr(astats_pick_result_text(9), "does not know") != nullptr);
+	}
+
 	/* the writer refuses more than a report may carry */
 	{
 		ASTATS_VALUE values[ASTATS_MAX_VALUES + 1] = { 0 };

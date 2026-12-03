@@ -69,6 +69,19 @@ extern "C"
 	FREERDP_API BOOL astats_server_context_screens(astats_server_context* context, UINT32 list,
 	                                               const ASTATS_SCREEN* screens, size_t count);
 
+	/** reads what the client sent: TRUE with the first ASTATS_PDU_PICK found in pick (other
+	 *  PDUs are read and dropped), FALSE when there is none. Cheap when nothing came; call it
+	 *  where the channel is served (astats_server_context_check()'s thread).
+	 *  @since version 3.34.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL astats_server_context_read_pick(astats_server_context* context,
+	                                                 ASTATS_PICK* pick);
+
+	/** sends ASTATS_PDU_PICKED, the answer to the PICK of list number list (ASTATS_PICK_*).
+	 *  @since version 3.34.0 */
+	FREERDP_API BOOL astats_server_context_picked(astats_server_context* context, UINT32 list,
+	                                              BYTE result);
+
 	/** @return TRUE while the channel is open */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL astats_server_context_is_open(const astats_server_context* context);
