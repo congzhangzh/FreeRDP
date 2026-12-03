@@ -73,16 +73,18 @@ extern "C"
 		 *  libaom (software, off)" (", off": the server's settings do not offer it); names
 		 *  have no ';', '(' or ')'. ServerAbilitiesUpdates counts the lists received, written
 		 *  last: 0 while the server told none (an older server, or none yet), and an empty
-		 *  string with Updates above 0 is a server that can encode no video codec.
-		 *  @since version 3.34.0 */
-		char ServerAbilities[2048];
+		 *  string with Updates above 0 is a server that can encode no video codec. Holds any
+		 *  list a server may send: ASTATS_MAX_ABILITIES entries of 160 characters at most
+		 *  (names of ASTATS_NAME_MAX), at most 5121 with the NUL. @since version 3.34.0 */
+		char ServerAbilities[8192];
 		UINT32 ServerAbilitiesCount;
 		UINT32 ServerAbilitiesUpdates;
 		/** the server's screens (ASTATS_PDU_SCREENS), all of them, joined by "; ", numbered
 		 *  from 1 as /server-screens counts them: "1: 2560x1440 at 0,0 (primary, shared); 2:
 		 *  1920x1080 at 2560,0". ServerScreensUpdates counts the lists received, written last:
-		 *  0 while the server told none. @since version 3.34.0 */
-		char ServerScreens[1024];
+		 *  0 while the server told none. Holds any list a server may send: ASTATS_MAX_SCREENS
+		 *  entries of 72 characters at most, at most 1153 with the NUL. @since version 3.34.0 */
+		char ServerScreens[2048];
 		UINT32 ServerScreensCount;
 		UINT32 ServerScreensUpdates;
 		/** the SCREENS list's number (from 1): an ASTATS_PDU_PICK names it. @since 3.34.0 */

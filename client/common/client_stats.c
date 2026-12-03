@@ -775,7 +775,7 @@ static uint64_t web_surfaces_ns = 0;
 #define WEB_SERVER_VALUES (STATS_SERVER_PORT + 1 - STATS_RDP_VERSION)
 static uint64_t web_server[WEB_SERVER_VALUES] = WINPR_C_ARRAY_INIT;
 /* SERVER_ABILITIES is the longest: up to 32 entries (rdpMetrics::ServerAbilities) */
-#define WEB_STRING_SIZE 2048
+#define WEB_STRING_SIZE 8192
 static char web_strings[STRINGS_MAX][WEB_STRING_SIZE] = WINPR_C_ARRAY_INIT;
 
 /* with the lock held */
@@ -945,7 +945,7 @@ EMSCRIPTEN_KEEPALIVE const char* freerdp_web_info_name(size_t index)
 EMSCRIPTEN_KEEPALIVE const char* freerdp_web_info_value(size_t index);
 EMSCRIPTEN_KEEPALIVE const char* freerdp_web_info_value(size_t index)
 {
-	static char value[2048] = WINPR_C_ARRAY_INIT;
+	static char value[WEB_STRING_SIZE] = WINPR_C_ARRAY_INIT;
 	return client_stats_web_string(index, value, sizeof(value));
 }
 
