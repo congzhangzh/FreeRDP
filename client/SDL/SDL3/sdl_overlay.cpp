@@ -392,8 +392,8 @@ bool SdlOverlay::sendPick(WINPR_ATTR_UNUSED rdpContext* context, uint64_t list,
 		           rc);
 	return rc == CHANNEL_RC_OK;
 }
-#endif
 
+/* the ability timer's (the browser has none) */
 uint64_t SdlOverlay::sessionSeconds()
 {
 	std::chrono::steady_clock::time_point since;
@@ -405,6 +405,7 @@ uint64_t SdlOverlay::sessionSeconds()
 	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - since)
 	        .count());
 }
+#endif
 
 void SdlOverlay::setServerScreens(std::vector<uint32_t> numbers)
 {
