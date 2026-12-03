@@ -1,9 +1,12 @@
 /* FreeRDP::Advanced::Stats PDUs: written and read back, an unknown id kept for the reader to
  * skip, an unknown type read as nothing, and PDUs cut short or too large refused */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <winpr/stream.h>
+
+#include <freerdp/metrics.h>
 
 #include "../astats_common.h"
 
@@ -256,6 +259,64 @@ int TestAstatsPdu(int argc, char* argv[])
 		CHECK(strcmp(small, "HEVC 4:4:4 10-bit: Kvazaar (software)") == 0);
 		CHECK(astats_abilities_text(nullptr, 0, small, sizeof(small)) == 0);
 		CHECK(small[0] == '\0');
+	}
+
+	/* the longest lists a server may send fit the client's strings whole (rdpMetrics): every
+	 * ability with names of ASTATS_NAME_MAX, every screen at the extreme places and sizes */
+	{
+		ASTATS_ABILITY* a = calloc(ASTATS_MAX_ABILITIES, sizeof(ASTATS_ABILITY));
+		CHECK(a != nullptr);
+		for (size_t x = 0; x < ASTATS_MAX_ABILITIES; x++)
+		{
+			a[x].encoder.chroma = 444;
+			a[x].encoder.bitDepth = 255;
+			a[x].encoder.hardware = 1;
+			a[x].flags = 0; /* ", off": the longest */
+			memset(a[x].encoder.codec, 'C', ASTATS_NAME_MAX);
+			memset(a[x].encoder.backend, 'B', ASTATS_NAME_MAX);
+			a[x].encoder.codec[0] = (char)('A' + (x % 26)); /* each entry its own */
+		}
+		wStream* big = Stream_New(nullptr, 64);
+		CHECK(big != nullptr);
+		CHECK(astats_write_abilities(big, a, ASTATS_MAX_ABILITIES));
+		Stream_SealLength(big);
+		Stream_ResetPosition(big);
+		CHECK(astats_read(big, &pdu));
+		CHECK(pdu.abilityCount == ASTATS_MAX_ABILITIES);
+		Stream_Free(big, TRUE);
+
+		char line[sizeof(((rdpMetrics*)nullptr)->ServerAbilities)] = { 0 };
+		CHECK(astats_abilities_text(pdu.abilities, pdu.abilityCount, line, sizeof(line)) ==
+		      ASTATS_MAX_ABILITIES);
+		/* 158 characters each, "; " between: within the 5121 rdpMetrics documents */
+		CHECK(strlen(line) == 158 * ASTATS_MAX_ABILITIES + 2 * (ASTATS_MAX_ABILITIES - 1));
+		CHECK(strlen(line) + 1 <= 5121);
+		const char* last = strrchr(line, ';');
+		CHECK(last && (last[2] == (char)('A' + ((ASTATS_MAX_ABILITIES - 1) % 26))));
+		CHECK(strstr(last, " 4:4:4 255-bit: ") != nullptr);
+		CHECK(strcmp(&line[strlen(line) - 16], " (software, off)") == 0);
+		free(a);
+
+		ASTATS_SCREEN sc[ASTATS_MAX_SCREENS] = { 0 };
+		for (size_t x = 0; x < ASTATS_MAX_SCREENS; x++)
+		{
+			sc[x].id = (BYTE)x;
+			sc[x].left = INT32_MIN;
+			sc[x].top = INT32_MIN;
+			sc[x].width = UINT32_MAX;
+			sc[x].height = UINT32_MAX;
+			sc[x].flags = ASTATS_SCREEN_PRIMARY | ASTATS_SCREEN_SHARED;
+		}
+		char screens[sizeof(((rdpMetrics*)nullptr)->ServerScreens)] = { 0 };
+		CHECK(astats_screens_text(sc, ASTATS_MAX_SCREENS, screens, sizeof(screens)) ==
+		      ASTATS_MAX_SCREENS);
+		/* 70 characters each ("1: " to "9: " one less), "; " between: within the 1153
+		 * rdpMetrics documents */
+		CHECK(strlen(screens) == 70 * ASTATS_MAX_SCREENS - 9 + 2 * (ASTATS_MAX_SCREENS - 1));
+		CHECK(strlen(screens) + 1 <= 1153);
+		CHECK(strcmp(&screens[strlen(screens) - 70],
+		             "16: 4294967295x4294967295 at -2147483648,-2147483648 (primary, shared)") ==
+		      0);
 	}
 
 	/* SCREENS: written and read back byte for byte, a negative place, the line, an entry from a
