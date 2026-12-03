@@ -25,10 +25,14 @@
 #include <freerdp/codecs.h>
 
 static size_t g_loud = 0;
+static size_t g_encoderChecks = 0;
 static char g_first[512] = WINPR_C_ARRAY_INIT;
 
 static BOOL log_message(const wLogMessage* msg)
 {
+	if (msg && msg->TextString &&
+	    (strcmp(msg->TextString, "codec check: which codecs this build encodes") == 0))
+		g_encoderChecks++;
 	if (!msg || (msg->Level < WLOG_WARN) || (msg->Level > WLOG_FATAL))
 		return TRUE;
 	if (g_loud++ == 0)
@@ -41,7 +45,7 @@ static BOOL log_message(const wLogMessage* msg)
 static BOOL log_capture(void)
 {
 	wLog* root = WLog_GetRoot();
-	if (!WLog_SetLogLevel(root, WLOG_WARN) ||
+	if (!WLog_SetLogLevel(root, WLOG_DEBUG) ||
 	    !WLog_SetLogAppenderType(root, WLOG_APPENDER_CALLBACK))
 		return FALSE;
 	wLogAppender* appender = WLog_GetLogAppender(root);
@@ -52,7 +56,9 @@ static BOOL log_capture(void)
 
 /* A server asks at every connection which codecs this build encodes and decodes. A codec the
  * build has no backend for is an answer, not a failure: before, a host whose FFmpeg had no HEVC
- * decoder logged "Failed to find libav HEVC codec" four times as ERROR at every connection. */
+ * decoder logged "Failed to find libav HEVC codec" four times as ERROR at every connection.
+ * A client asks only which codecs it decodes: that makes no encoder (before, a client built with
+ * AV1 but not libaom logged "AV1 encoder requires libaom" twice as ERROR at every start). */
 int TestFreeRDPCodecProbe(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -65,34 +71,55 @@ int TestFreeRDPCodecProbe(int argc, char* argv[])
 	}
 
 	const FreeRDP_CodecFlags flags[] = {
-		FREERDP_CODEC_INTERLEAVED,      FREERDP_CODEC_PLANAR,
-		FREERDP_CODEC_NSCODEC,          FREERDP_CODEC_REMOTEFX,
-		FREERDP_CODEC_CLEARCODEC,       FREERDP_CODEC_ALPHACODEC,
-		FREERDP_CODEC_PROGRESSIVE,      FREERDP_CODEC_AVC420,
-		FREERDP_CODEC_AVC444,
+		FREERDP_CODEC_INTERLEAVED,     FREERDP_CODEC_PLANAR,     FREERDP_CODEC_NSCODEC,
+		FREERDP_CODEC_REMOTEFX,        FREERDP_CODEC_CLEARCODEC, FREERDP_CODEC_ALPHACODEC,
+		FREERDP_CODEC_PROGRESSIVE,     FREERDP_CODEC_AVC420,     FREERDP_CODEC_AVC444,
 #if defined(WITH_GFX_AV1)
-		FREERDP_CODEC_AV1_I420,         FREERDP_CODEC_AV1_I444,
+		FREERDP_CODEC_AV1_I420,        FREERDP_CODEC_AV1_I444,
 #endif
 #if defined(WITH_GFX_AV2)
-		FREERDP_CODEC_AV2_I420,         FREERDP_CODEC_AV2_I444,
+		FREERDP_CODEC_AV2_I420,        FREERDP_CODEC_AV2_I444,
 #endif
 #if defined(WITH_GFX_AZURE)
-		FREERDP_CODEC_HEVC_I420,        FREERDP_CODEC_HEVC_I444,
-		FREERDP_CODEC_HEVC_I420_10BIT,  FREERDP_CODEC_HEVC_I444_10BIT,
+		FREERDP_CODEC_HEVC_I420,       FREERDP_CODEC_HEVC_I444,  FREERDP_CODEC_HEVC_I420_10BIT,
+		FREERDP_CODEC_HEVC_I444_10BIT,
 #endif
 	};
 
+	/* a client's questions first: decoders only, no encoder made */
 	for (size_t x = 0; x < ARRAYSIZE(flags); x++)
 	{
 		const BOOL decoder = freerdp_codec_supported(nullptr, flags[x], FALSE);
+		(void)printf("codec 0x%08" PRIx32 ": decoder %s\n", (UINT32)flags[x],
+		             decoder ? "yes" : "no");
+	}
+	if (g_encoderChecks != 0)
+	{
+		(void)fprintf(stderr,
+		              "asking which codecs this build decodes made encoders (%" PRIuz
+		              " encoder checks)\n",
+		              g_encoderChecks);
+		return -1;
+	}
+
+	/* then a server's: the encoders, checked once */
+	for (size_t x = 0; x < ARRAYSIZE(flags); x++)
+	{
 		const BOOL encoder = freerdp_codec_supported(nullptr, flags[x], TRUE);
-		(void)printf("codec 0x%08" PRIx32 ": decoder %s, encoder %s\n", (UINT32)flags[x],
-		             decoder ? "yes" : "no", encoder ? "yes" : "no");
+		(void)printf("codec 0x%08" PRIx32 ": encoder %s\n", (UINT32)flags[x],
+		             encoder ? "yes" : "no");
+	}
+	if (g_encoderChecks != 1)
+	{
+		(void)fprintf(stderr, "the encoders were checked %" PRIuz " times, not once\n",
+		              g_encoderChecks);
+		return -1;
 	}
 
 	if (g_loud != 0)
 	{
-		(void)fprintf(stderr, "the codec check logged %" PRIuz " warnings or errors, the first: %s\n",
+		(void)fprintf(stderr,
+		              "the codec check logged %" PRIuz " warnings or errors, the first: %s\n",
 		              g_loud, g_first);
 		return -1;
 	}

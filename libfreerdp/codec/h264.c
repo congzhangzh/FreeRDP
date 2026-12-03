@@ -1484,8 +1484,12 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
 	}
 }
 
+/* [codec][0]: decodes, [codec][1]: encodes. Each side is found the first time it is asked, on its
+ * own: a client asks only which codecs it decodes, and making an encoder to answer would load an
+ * encoder library for nothing (and log, from AV1's stub, that the build has none). */
 static BOOL codecSupportStatus[33][2];
-static INIT_ONCE codecSupportStatusOnce = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE codecSupportStatusOnce[2] = { INIT_ONCE_STATIC_INIT, INIT_ONCE_STATIC_INIT };
+static BOOL codecSupportSide[2] = { FALSE, TRUE };
 
 static size_t codecFlagToIndex(FreeRDP_CodecFlags codec)
 {
@@ -1498,11 +1502,9 @@ static size_t codecFlagToIndex(FreeRDP_CodecFlags codec)
 	return ARRAYSIZE(codecSupportStatus) - 1;
 }
 
-static void setCodecSupportStatus(FreeRDP_CodecFlags codec, BOOL decoder, BOOL encoder)
+static void setCodecSupportStatus(FreeRDP_CodecFlags codec, BOOL encoder, BOOL supported)
 {
-	const size_t index = codecFlagToIndex(codec);
-	codecSupportStatus[index][0] = decoder;
-	codecSupportStatus[index][1] = encoder;
+	codecSupportStatus[codecFlagToIndex(codec)][encoder ? 1 : 0] = supported;
 }
 
 #if defined(WITH_GFX_AV1)
@@ -1512,6 +1514,12 @@ static BOOL test_av1(BOOL Compressor, UINT32 flags)
 #if !defined(WITH_LIBAOM) && !defined(WITH_DAV1D)
 	/* no AV1 library: av1.c's context is a stub that decodes nothing, though it is made */
 	if (!Compressor)
+		return FALSE;
+#endif
+#if !defined(WITH_LIBAOM)
+	/* no encoder library: av1.c's encoder is a stub that fails, logging that as an ERROR; that the
+	 * build has none is the answer, not an error */
+	if (Compressor)
 		return FALSE;
 #endif
 	FREERDP_AV1_CONTEXT* av1 = freerdp_av1_context_new(Compressor);
@@ -1584,61 +1592,52 @@ static BOOL test_hevc(BOOL Compressor, UINT32 flags)
 }
 #endif
 
-static BOOL CALLBACK codec_support_status_init(WINPR_ATTR_UNUSED PINIT_ONCE once,
-                                               WINPR_ATTR_UNUSED PVOID param,
+static BOOL CALLBACK codec_support_status_init(WINPR_ATTR_UNUSED PINIT_ONCE once, PVOID param,
                                                WINPR_ATTR_UNUSED PVOID* context)
 {
-	setCodecSupportStatus(FREERDP_CODEC_INTERLEAVED, TRUE, TRUE);
-	setCodecSupportStatus(FREERDP_CODEC_PLANAR, TRUE, TRUE);
-	setCodecSupportStatus(FREERDP_CODEC_NSCODEC, TRUE, TRUE);
-	setCodecSupportStatus(FREERDP_CODEC_REMOTEFX, TRUE, TRUE);
-	setCodecSupportStatus(FREERDP_CODEC_CLEARCODEC, TRUE, TRUE);
-	setCodecSupportStatus(FREERDP_CODEC_ALPHACODEC, TRUE, TRUE);
-	setCodecSupportStatus(FREERDP_CODEC_PROGRESSIVE, TRUE, TRUE);
+	WINPR_ASSERT(param);
+	const BOOL encoder = *(const BOOL*)param;
+	WLog_DBG(TAG, "codec check: which codecs this build %s", encoder ? "encodes" : "decodes");
+
+	setCodecSupportStatus(FREERDP_CODEC_INTERLEAVED, encoder, TRUE);
+	setCodecSupportStatus(FREERDP_CODEC_PLANAR, encoder, TRUE);
+	setCodecSupportStatus(FREERDP_CODEC_NSCODEC, encoder, TRUE);
+	setCodecSupportStatus(FREERDP_CODEC_REMOTEFX, encoder, TRUE);
+	setCodecSupportStatus(FREERDP_CODEC_CLEARCODEC, encoder, TRUE);
+	setCodecSupportStatus(FREERDP_CODEC_ALPHACODEC, encoder, TRUE);
+	setCodecSupportStatus(FREERDP_CODEC_PROGRESSIVE, encoder, TRUE);
 
 #if defined(WITH_GFX_H264)
 	{
-		H264_CONTEXT* h264 = h264_context_new(FALSE);
-		const BOOL decoder = h264 != nullptr;
+		H264_CONTEXT* h264 = h264_context_new(encoder);
+		const BOOL supported = h264 != nullptr;
 		h264_context_free(h264);
 
-		H264_CONTEXT* h264enc = h264_context_new(TRUE);
-		const BOOL encoder = h264enc != nullptr;
-		h264_context_free(h264enc);
-
-		setCodecSupportStatus(FREERDP_CODEC_AVC420, decoder, encoder);
-		setCodecSupportStatus(FREERDP_CODEC_AVC444, decoder, encoder);
+		setCodecSupportStatus(FREERDP_CODEC_AVC420, encoder, supported);
+		setCodecSupportStatus(FREERDP_CODEC_AVC444, encoder, supported);
 	}
 #endif
 #if defined(WITH_GFX_AV1)
-	{
-		setCodecSupportStatus(FREERDP_CODEC_AV1_I420, test_av1(FALSE, FREERDP_CODEC_AV1_I420),
-		                      test_av1(TRUE, FREERDP_CODEC_AV1_I420));
-		setCodecSupportStatus(FREERDP_CODEC_AV1_I444, test_av1(FALSE, FREERDP_CODEC_AV1_I444),
-		                      test_av1(TRUE, FREERDP_CODEC_AV1_I444));
-	}
+	setCodecSupportStatus(FREERDP_CODEC_AV1_I420, encoder,
+	                      test_av1(encoder, FREERDP_CODEC_AV1_I420));
+	setCodecSupportStatus(FREERDP_CODEC_AV1_I444, encoder,
+	                      test_av1(encoder, FREERDP_CODEC_AV1_I444));
 #endif
 #if defined(WITH_GFX_AV2)
-	{
-		setCodecSupportStatus(FREERDP_CODEC_AV2_I420, test_av2(FALSE, FREERDP_CODEC_AV2_I420),
-		                      test_av2(TRUE, FREERDP_CODEC_AV2_I420));
-		setCodecSupportStatus(FREERDP_CODEC_AV2_I444, test_av2(FALSE, FREERDP_CODEC_AV2_I444),
-		                      test_av2(TRUE, FREERDP_CODEC_AV2_I444));
-	}
+	setCodecSupportStatus(FREERDP_CODEC_AV2_I420, encoder,
+	                      test_av2(encoder, FREERDP_CODEC_AV2_I420));
+	setCodecSupportStatus(FREERDP_CODEC_AV2_I444, encoder,
+	                      test_av2(encoder, FREERDP_CODEC_AV2_I444));
 #endif
 #if defined(WITH_GFX_AZURE)
-	{
-		setCodecSupportStatus(FREERDP_CODEC_HEVC_I420, test_hevc(FALSE, FREERDP_CODEC_HEVC_I420),
-		                      test_hevc(TRUE, FREERDP_CODEC_HEVC_I420));
-		setCodecSupportStatus(FREERDP_CODEC_HEVC_I444, test_hevc(FALSE, FREERDP_CODEC_HEVC_I444),
-		                      test_hevc(TRUE, FREERDP_CODEC_HEVC_I444));
-		setCodecSupportStatus(FREERDP_CODEC_HEVC_I420_10BIT,
-		                      test_hevc(FALSE, FREERDP_CODEC_HEVC_I420_10BIT),
-		                      test_hevc(TRUE, FREERDP_CODEC_HEVC_I420_10BIT));
-		setCodecSupportStatus(FREERDP_CODEC_HEVC_I444_10BIT,
-		                      test_hevc(FALSE, FREERDP_CODEC_HEVC_I444_10BIT),
-		                      test_hevc(TRUE, FREERDP_CODEC_HEVC_I444_10BIT));
-	}
+	setCodecSupportStatus(FREERDP_CODEC_HEVC_I420, encoder,
+	                      test_hevc(encoder, FREERDP_CODEC_HEVC_I420));
+	setCodecSupportStatus(FREERDP_CODEC_HEVC_I444, encoder,
+	                      test_hevc(encoder, FREERDP_CODEC_HEVC_I444));
+	setCodecSupportStatus(FREERDP_CODEC_HEVC_I420_10BIT, encoder,
+	                      test_hevc(encoder, FREERDP_CODEC_HEVC_I420_10BIT));
+	setCodecSupportStatus(FREERDP_CODEC_HEVC_I444_10BIT, encoder,
+	                      test_hevc(encoder, FREERDP_CODEC_HEVC_I444_10BIT));
 #endif
 
 	return TRUE;
@@ -1647,8 +1646,9 @@ static BOOL CALLBACK codec_support_status_init(WINPR_ATTR_UNUSED PINIT_ONCE once
 BOOL freerdp_codec_supported(WINPR_ATTR_UNUSED rdpContext* context, FreeRDP_CodecFlags codec,
                              BOOL encoder)
 {
-	if (!InitOnceExecuteOnce(&codecSupportStatusOnce, codec_support_status_init, nullptr, nullptr))
-		FALSE;
-	size_t index = encoder ? 1 : 0;
-	return codecSupportStatus[codecFlagToIndex(codec)][index];
+	const size_t side = encoder ? 1 : 0;
+	if (!InitOnceExecuteOnce(&codecSupportStatusOnce[side], codec_support_status_init,
+	                         &codecSupportSide[side], nullptr))
+		return FALSE;
+	return codecSupportStatus[codecFlagToIndex(codec)][side];
 }
