@@ -46,6 +46,23 @@ namespace sdl::topbar
 		[[nodiscard]] bool contains(float px, float py) const;
 	};
 
+	/** Where the handle and the bar sit along the top edge (/sdl-topbar:...,left|right) */
+	enum class Place
+	{
+		Centre,
+		Left,
+		Right
+	};
+
+	/** /sdl-topbar's value: [on|off|pin][,left|right], empty = on, centred */
+	struct Option
+	{
+		bool on = true;
+		bool pinned = false;
+		Place place = Place::Centre;
+	};
+	[[nodiscard]] std::optional<Option> parseOption(const std::string& value);
+
 	enum class Action
 	{
 		None,
@@ -94,14 +111,19 @@ namespace sdl::topbar
 		static constexpr uint64_t hideMs = 1000;    /**< after the pointer left it */
 		static constexpr uint64_t confirmMs = 3000; /**< "Disconnect? yes" waits that long */
 
-		explicit TopBar(bool pinned = false);
+		explicit TopBar(bool pinned = false, Place place = Place::Centre);
+		/** The gap between a corner's handle and its edge, at scale 1: a pointer resting on the
+		 * closed handle stays the session's, and a corner of the remote desktop may do something
+		 * (GNOME's hot corner opens its overview) */
+		static constexpr float cornerGap = 64.0F;
 
 		/** The window's size in pixels and its display scale; places the handle */
 		void setFrame(float width, float scale);
 		/** Where the handle sits in a window of that width and scale: what setFrame places for
 		 * the window the bar is in, and what every other window draws without touching the
 		 * bar's own frame */
-		[[nodiscard]] static Rect handleRect(float width, float scale);
+		[[nodiscard]] static Rect handleRect(float width, float scale, Place place = Place::Centre);
+		[[nodiscard]] Place place() const;
 
 		/** What a window draws: the window the pointer is in (the bar's) draws the open bar
 		 * when it is open; every other window, and the bar's own while closed, its handle */
@@ -164,6 +186,7 @@ namespace sdl::topbar
 		float _scale = 1.0F;
 		bool _open = false;
 		bool _pinned = false;
+		Place _place = Place::Centre;
 		bool _menu = false;
 		std::optional<uint64_t> _restingSince; /**< on the closed handle */
 		std::optional<uint64_t> _leftAt;       /**< the open bar, unpinned */

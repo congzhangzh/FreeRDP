@@ -374,12 +374,81 @@ static int checkEachWindow()
 	return 0;
 }
 
+/* /sdl-topbar:...,left|right: the handle near that corner, the bar against that edge; the top
+ * centre stays the default (the product owner: the centred handle sits over GNOME's clock) */
+static int checkPlaces()
+{
+	using sdl::topbar::Option;
+	using sdl::topbar::parseOption;
+	using sdl::topbar::Place;
+	const auto is = [](const std::optional<Option>& o, bool on, bool pinned, Place place)
+	{ return o && (o->on == on) && (o->pinned == pinned) && (o->place == place); };
+	CHECK(is(parseOption(""), true, false, Place::Centre));
+	CHECK(is(parseOption("on"), true, false, Place::Centre));
+	CHECK(is(parseOption("off"), false, false, Place::Centre));
+	CHECK(is(parseOption("pin"), true, true, Place::Centre));
+	CHECK(is(parseOption("pin,right"), true, true, Place::Right));
+	CHECK(is(parseOption("on,left"), true, false, Place::Left));
+	CHECK(is(parseOption("left"), true, false, Place::Left));
+	CHECK(is(parseOption("right,pin"), true, true, Place::Right));
+	for (const char* bad : { "pin,", ",pin", "pin,on", "left,right", "centre", "Left", "pin,,left",
+	                         "top", "pin right" })
+		CHECK(!parseOption(bad));
+
+	/* the handle: a corner keeps cornerGap from its edge, in whole pixels, at any scale */
+	const float gap = TopBar::cornerGap;
+	CHECK(TopBar::handleRect(1280.0F, 1.0F, Place::Left).x == gap);
+	const auto right = TopBar::handleRect(1280.0F, 1.0F, Place::Right);
+	CHECK(right.x + right.w == 1280.0F - gap);
+	const auto right2 = TopBar::handleRect(2560.0F, 2.0F, Place::Right);
+	CHECK(right2.x + right2.w == 2560.0F - 2.0F * gap);
+	CHECK(midX(TopBar::handleRect(1280.0F, 1.0F, Place::Centre)) == 640.0F);
+	/* too narrow for a corner and its gap: centred */
+	CHECK(midX(TopBar::handleRect(150.0F, 1.0F, Place::Left)) == 75.0F);
+
+	/* the bar: against its edge; its own handle where handleRect puts it */
+	for (const auto place : { Place::Left, Place::Right, Place::Centre })
+	{
+		TopBar bar(true, place);
+		bar.setFrame(1280.0F, 1.0F);
+		bar.setState(twoScreens());
+		bar.layout(measure);
+		CHECK(bar.place() == place);
+		CHECK(bar.handle().x == TopBar::handleRect(1280.0F, 1.0F, place).x);
+		const auto b = bar.bar();
+		if (place == Place::Left)
+		{
+			CHECK(b.x == 0.0F);
+		}
+		else if (place == Place::Right)
+		{
+			CHECK(b.x + b.w == 1280.0F);
+		}
+		else
+		{
+			CHECK(std::abs((b.x + b.w / 2.0F) - 640.0F) <= 1.0F);
+		}
+		CHECK(b.x == std::floor(b.x)); /* whole pixels */
+		/* its items follow it: the first starts where the bar does */
+		CHECK(bar.items().front().rect.x == b.x);
+	}
+
+	/* a corner's handle opens the bar like the centre's */
+	TopBar bar(false, Place::Right);
+	bar.setFrame(1280.0F, 1.0F);
+	bar.setState(twoScreens());
+	bar.layout(measure);
+	std::ignore = bar.motion(midX(bar.handle()), 1.0F, 0);
+	CHECK(bar.tick(TopBar::openMs) && bar.open());
+	return 0;
+}
+
 int TestSDLTopBar(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
 	for (auto* check : { checkHandle, checkHide, checkItems, checkDisconnect, checkScreens,
-	                     checkShortPair, checkNarrow, checkEachWindow })
+	                     checkShortPair, checkNarrow, checkEachWindow, checkPlaces })
 	{
 		const int rc = check();
 		if (rc != 0)

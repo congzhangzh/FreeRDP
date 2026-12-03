@@ -155,12 +155,15 @@ SdlContext::SdlContext(rdpContext* context)
 	      "own when there are enough." });
 
 	_args.push_back(
-	    { sdl_topbar, COMMAND_LINE_VALUE_OPTIONAL, "[on|off|pin]", nullptr, nullptr, -1, nullptr,
+	    { sdl_topbar, COMMAND_LINE_VALUE_OPTIONAL, "[on|off|pin][,left|right]", nullptr, nullptr,
+	      -1, nullptr,
 	      "The bar at the top of the session window: a small handle in the top centre opens it "
 	      "(rest the pointer on it, or click it); it shows the server's screens to pick, fit or "
 	      "1:1, the codec pair in use (a click shows both ends' abilities), full screen, USB "
 	      "and camera, Ctrl+Alt+Del and disconnect (asked once). on (default): hidden until "
-	      "opened, pin keeps it open. pin: open and pinned from the start. off: none" });
+	      "opened, pin keeps it open. pin: open and pinned from the start. off: none. left or "
+	      "right puts the handle near that corner and the bar against that edge, e.g. pin,right; "
+	      "the top centre is the default" });
 
 	/* Push a null element used as abort when iterating the array */
 	_args.push_back({ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr });
@@ -689,7 +692,8 @@ bool SdlContext::createWindows()
 	if ((_topBarMode != TopBarMode::Off) && !_rail.enabled() && !_windows.empty())
 	{
 		if (!_topBar)
-			_topBar = std::make_unique<sdl::topbar::TopBar>(_topBarMode == TopBarMode::Pinned);
+			_topBar = std::make_unique<sdl::topbar::TopBar>(_topBarMode == TopBarMode::Pinned,
+			                                                _topBarPlace);
 		topBarAttach(_windows.begin()->first);
 		topBarSpread();
 	}
@@ -2992,19 +2996,20 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 			sdl->_astats = (arg->Value != nullptr);
 		else if (strcmp(arg->Name, sdl_topbar) == 0)
 		{
-			const std::string value = arg->Value ? arg->Value : "on";
-			if (value == "on")
-				sdl->_topBarMode = TopBarMode::On;
-			else if (value == "off")
-				sdl->_topBarMode = TopBarMode::Off;
-			else if (value == "pin")
-				sdl->_topBarMode = TopBarMode::Pinned;
-			else
+			const std::string value = arg->Value ? arg->Value : "";
+			const auto option = sdl::topbar::parseOption(value);
+			if (!option)
 			{
-				WLog_Print(sdl->getWLog(), WLOG_ERROR, "/%s:%s: on, off or pin", sdl_topbar,
-				           value.c_str());
+				WLog_Print(
+				    sdl->getWLog(), WLOG_ERROR,
+				    "/%s:%s: on, off or pin, then left or right if you like (e.g. pin,right)",
+				    sdl_topbar, value.c_str());
 				return -2;
 			}
+			sdl->_topBarMode = !option->on      ? TopBarMode::Off
+			                   : option->pinned ? TopBarMode::Pinned
+			                                    : TopBarMode::On;
+			sdl->_topBarPlace = option->place;
 		}
 		else if (strcmp(arg->Name, server_screens) == 0)
 		{

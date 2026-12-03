@@ -180,7 +180,7 @@ void SdlTopBarPainter::handle(const sdl::topbar::Rect& h, float scale)
 	     0xE0, 0xE0);
 }
 
-void SdlTopBarPainter::drawHandle(int width, int height, float scale)
+void SdlTopBarPainter::drawHandle(int width, int height, float scale, sdl::topbar::Place place)
 {
 	if ((scale <= 0.0F) || (width <= 0) || (height <= 0))
 		return;
@@ -192,7 +192,7 @@ void SdlTopBarPainter::drawHandle(int width, int height, float scale)
 	std::ignore = SDL_GetRenderDrawBlendMode(_renderer, &mode);
 	std::ignore = SDL_GetRenderDrawColor(_renderer, &r, &g, &b, &a);
 	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, SDL_BLENDMODE_BLEND);
-	handle(sdl::topbar::TopBar::handleRect(static_cast<float>(width), scale), scale);
+	handle(sdl::topbar::TopBar::handleRect(static_cast<float>(width), scale, place), scale);
 	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, mode);
 	std::ignore = SDL_SetRenderDrawColor(_renderer, r, g, b, a);
 }

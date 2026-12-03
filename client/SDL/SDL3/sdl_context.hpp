@@ -444,6 +444,7 @@ class SdlContext
 #endif
 	std::unique_ptr<sdl::topbar::TopBar> _topBar;
 	SDL_WindowID _topBarWindow = 0;
+	sdl::topbar::Place _topBarPlace = sdl::topbar::Place::Centre;
 	uint64_t _topBarDue = 0;
 	/* /server-screens:...,windows: a window for each of the server's monitors (no /multimon);
 	 * the windows made for it beyond the first, SDL's thread only */

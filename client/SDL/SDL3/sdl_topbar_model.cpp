@@ -78,23 +78,69 @@ namespace sdl::topbar
 		return pair;
 	}
 
-	TopBar::TopBar(bool pinned) : _open(pinned), _pinned(pinned)
+	std::optional<Option> parseOption(const std::string& value)
 	{
+		Option option;
+		bool mode = false;
+		bool place = false;
+		size_t start = 0;
+		while (start <= value.size())
+		{
+			const auto end = std::min(value.find(',', start), value.size());
+			const auto part = value.substr(start, end - start);
+			start = end + 1;
+			if (part.empty() && (value.empty()))
+				break;
+			if ((part == "on") || (part == "off") || (part == "pin"))
+			{
+				if (mode)
+					return std::nullopt;
+				mode = true;
+				option.on = (part != "off");
+				option.pinned = (part == "pin");
+			}
+			else if ((part == "left") || (part == "right"))
+			{
+				if (place)
+					return std::nullopt;
+				place = true;
+				option.place = (part == "left") ? Place::Left : Place::Right;
+			}
+			else
+				return std::nullopt;
+		}
+		return option;
+	}
+
+	TopBar::TopBar(bool pinned, Place place) : _open(pinned), _pinned(pinned), _place(place)
+	{
+	}
+
+	Place TopBar::place() const
+	{
+		return _place;
 	}
 
 	void TopBar::setFrame(float width, float scale)
 	{
 		_width = std::max(width, 0.0F);
 		_scale = (scale > 0.0F) ? scale : 1.0F;
-		_handle = handleRect(_width, _scale);
+		_handle = handleRect(_width, _scale, _place);
 	}
 
-	Rect TopBar::handleRect(float width, float scale)
+	Rect TopBar::handleRect(float width, float scale, Place place)
 	{
 		const float s = (scale > 0.0F) ? scale : 1.0F;
 		const float w = std::round(handleWidth * s);
-		return { std::floor((std::max(width, 0.0F) - w) / 2.0F), 0.0F, w,
-			     std::round(handleHeight * s) };
+		const float full = std::max(width, 0.0F);
+		/* a corner keeps its gap, unless the window is too narrow for it: then centred */
+		const float gap = std::round(cornerGap * s);
+		float x = std::floor((full - w) / 2.0F);
+		if ((place == Place::Left) && (full >= 2.0F * gap + w))
+			x = gap;
+		else if ((place == Place::Right) && (full >= 2.0F * gap + w))
+			x = full - gap - w;
+		return { x, 0.0F, w, std::round(handleHeight * s) };
 	}
 
 	TopBar::Draw TopBar::drawFor(bool barsWindow) const
@@ -142,7 +188,13 @@ namespace sdl::topbar
 			total += item.rect.w;
 		}
 		total += gap * static_cast<float>(list.size() - 1);
+		/* centred, or against its edge: the open bar takes the pointer, nothing reaches the
+		 * session's corner under it */
 		float x = std::floor(std::max(0.0F, (_width - total) / 2.0F));
+		if (_place == Place::Left)
+			x = 0.0F;
+		else if (_place == Place::Right)
+			x = std::floor(std::max(0.0F, _width - total));
 		const float x0 = x;
 		for (auto& item : list)
 		{

@@ -43,7 +43,8 @@ class SdlTopBarPainter
 	/** Draw onto the renderer's current target, whose size is width x height pixels. */
 	void draw(sdl::topbar::TopBar& bar, int width, int height, float scale);
 	/** Another window than the bar's: its own handle only, the bar's frame untouched */
-	void drawHandle(int width, int height, float scale);
+	void drawHandle(int width, int height, float scale,
+	                sdl::topbar::Place place = sdl::topbar::Place::Centre);
 
   private:
 	[[nodiscard]] bool ready(float scale);

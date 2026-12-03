@@ -1035,7 +1035,7 @@ void SdlWindow::drawTopBar()
 	if (_barsWindow)
 		_topBarPainter->draw(*_topBar, w, h, SDL_GetWindowDisplayScale(_window));
 	else
-		_topBarPainter->drawHandle(w, h, SDL_GetWindowDisplayScale(_window));
+		_topBarPainter->drawHandle(w, h, SDL_GetWindowDisplayScale(_window), _topBar->place());
 }
 
 void SdlWindow::drawOverlay(const SdlOverlay& overlay)
