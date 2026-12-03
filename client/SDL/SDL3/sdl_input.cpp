@@ -18,6 +18,7 @@
  */
 
 #include "sdl_input.hpp"
+#include "sdl_topbar_model.hpp"
 #include "sdl_disp.hpp"
 #include "sdl_context.hpp"
 #include "sdl_utils.hpp"
@@ -592,6 +593,29 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
 	 * event already queued, so a hotkey could be missed, or fire on a plain key typed just
 	 * before a modifier. */
 	const SDL_Keymod mods = ev.mod;
+
+	/* the top bar's Alt+Shift+Enter, before the hotkeys (their default mask, right Shift, would
+	 * take it for full screen): none of it reaches the server */
+	if ((_barKey != SDL_SCANCODE_UNKNOWN) && (ev.scancode == _barKey))
+	{
+		if (ev.type == SDL_EVENT_KEY_UP)
+			_barKey = SDL_SCANCODE_UNKNOWN;
+		return true;
+	}
+	if ((ev.type == SDL_EVENT_KEY_DOWN) && !ev.repeat &&
+	    sdl::topbar::TopBar::isKey((mods & SDL_KMOD_ALT) != 0, (mods & SDL_KMOD_SHIFT) != 0,
+	                               (mods & SDL_KMOD_CTRL) != 0, (mods & SDL_KMOD_GUI) != 0,
+	                               (ev.scancode == SDL_SCANCODE_RETURN) ||
+	                                   (ev.scancode == SDL_SCANCODE_KP_ENTER)))
+	{
+		if (!keyboard_sync_state())
+			return false;
+		if (_sdl->topBarKey())
+		{
+			_barKey = ev.scancode;
+			return true;
+		}
+	}
 
 	if (_hotkeysEnabled && (mods & _hotkeyModmask) == _hotkeyModmask)
 	{

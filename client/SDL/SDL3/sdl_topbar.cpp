@@ -171,35 +171,9 @@ void SdlTopBarPainter::logLayout(const sdl::topbar::TopBar& bar)
 	}
 }
 
-/* the handle: a small tab, a light line in it */
-void SdlTopBarPainter::handle(const sdl::topbar::Rect& h, float scale)
-{
-	fill(_renderer, h, 0x10, 0x14, 0x18, 0xC8);
-	const float line = std::max(1.0F, std::round(scale));
-	fill(_renderer, { h.x + h.w / 4.0F, h.y + (h.h - line) / 2.0F, h.w / 2.0F, line }, 0xE0, 0xE0,
-	     0xE0, 0xE0);
-}
-
-void SdlTopBarPainter::drawHandle(int width, int height, float scale, sdl::topbar::Place place)
-{
-	if ((scale <= 0.0F) || (width <= 0) || (height <= 0))
-		return;
-	SDL_BlendMode mode = SDL_BLENDMODE_NONE;
-	Uint8 r = 0;
-	Uint8 g = 0;
-	Uint8 b = 0;
-	Uint8 a = 0;
-	std::ignore = SDL_GetRenderDrawBlendMode(_renderer, &mode);
-	std::ignore = SDL_GetRenderDrawColor(_renderer, &r, &g, &b, &a);
-	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, SDL_BLENDMODE_BLEND);
-	handle(sdl::topbar::TopBar::handleRect(static_cast<float>(width), scale, place), scale);
-	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, mode);
-	std::ignore = SDL_SetRenderDrawColor(_renderer, r, g, b, a);
-}
-
 void SdlTopBarPainter::draw(sdl::topbar::TopBar& bar, int width, int height, float scale)
 {
-	if ((scale <= 0.0F) || (width <= 0) || (height <= 0) || !ready(scale))
+	if ((scale <= 0.0F) || (width <= 0) || (height <= 0) || !bar.drawsBar(true) || !ready(scale))
 		return;
 
 	bar.setFrame(static_cast<float>(width), scale);
@@ -214,18 +188,13 @@ void SdlTopBarPainter::draw(sdl::topbar::TopBar& bar, int width, int height, flo
 	std::ignore = SDL_GetRenderDrawColor(_renderer, &r, &g, &b, &a);
 	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, SDL_BLENDMODE_BLEND);
 
-	if (bar.drawFor(true) == sdl::topbar::TopBar::Draw::Handle)
-		handle(bar.handle(), scale);
-	else
+	logLayout(bar);
+	fill(_renderer, bar.bar(), 0x10, 0x14, 0x18, 0xE8);
+	drawItems(bar.items(), bar.hovered(), bar.asking());
+	if (bar.menuOpen())
 	{
-		logLayout(bar);
-		fill(_renderer, bar.bar(), 0x10, 0x14, 0x18, 0xE8);
-		drawItems(bar.items(), bar.hovered(), bar.asking());
-		if (bar.menuOpen())
-		{
-			fill(_renderer, bar.menu(), 0x10, 0x14, 0x18, 0xF0);
-			drawItems(bar.menuItems(), bar.menuHovered(), false);
-		}
+		fill(_renderer, bar.menu(), 0x10, 0x14, 0x18, 0xF0);
+		drawItems(bar.menuItems(), bar.menuHovered(), false);
 	}
 
 	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, mode);

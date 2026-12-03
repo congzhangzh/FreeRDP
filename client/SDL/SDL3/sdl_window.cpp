@@ -1043,10 +1043,9 @@ void SdlWindow::drawTopBar()
 	int h = 0;
 	if (!SDL_GetCurrentRenderOutputSize(_renderer, &w, &h))
 		return;
+	/* one bar for the client: shown in the pointer's window only, nothing in the others */
 	if (_barsWindow)
 		_topBarPainter->draw(*_topBar, w, h, SDL_GetWindowDisplayScale(_window));
-	else
-		_topBarPainter->drawHandle(w, h, SDL_GetWindowDisplayScale(_window), _topBar->place());
 }
 
 void SdlWindow::drawOverlay(const SdlOverlay& overlay)

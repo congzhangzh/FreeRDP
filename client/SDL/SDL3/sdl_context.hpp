@@ -86,6 +86,11 @@ class SdlContext
 
 	[[nodiscard]] bool fullscreen() const;
 	[[nodiscard]] bool toggleFullscreen();
+	/** SDL's thread, Alt+Shift+Enter: shows or hides the bar. @return false without a bar
+	 * (/sdl-topbar:off, RemoteApp): the key is not the client's then */
+	[[nodiscard]] bool topBarKey();
+	/** SDL's thread, entering full screen: a hidden bar shows for a while */
+	void topBarReveal();
 	[[nodiscard]] bool setFullscreen(bool enter, bool forceOriginalDisplay = false);
 
 	[[nodiscard]] bool setMinimized();

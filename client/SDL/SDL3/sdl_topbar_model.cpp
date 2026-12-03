@@ -27,8 +27,6 @@ namespace sdl::topbar
 {
 	namespace
 	{
-		constexpr float handleWidth = 56.0F;
-		constexpr float handleHeight = 6.0F;
 		constexpr float itemHeight = 26.0F;
 		constexpr float itemPad = 10.0F;
 		constexpr float itemGap = 2.0F;
@@ -125,27 +123,43 @@ namespace sdl::topbar
 	{
 		_width = std::max(width, 0.0F);
 		_scale = (scale > 0.0F) ? scale : 1.0F;
-		_handle = handleRect(_width, _scale, _place);
 	}
 
-	Rect TopBar::handleRect(float width, float scale, Place place)
+	bool TopBar::drawsBar(bool barsWindow) const
 	{
-		const float s = (scale > 0.0F) ? scale : 1.0F;
-		const float w = std::round(handleWidth * s);
-		const float full = std::max(width, 0.0F);
-		/* a corner keeps its gap, unless the window is too narrow for it: then centred */
-		const float gap = std::round(cornerGap * s);
-		float x = std::floor((full - w) / 2.0F);
-		if ((place == Place::Left) && (full >= 2.0F * gap + w))
-			x = gap;
-		else if ((place == Place::Right) && (full >= 2.0F * gap + w))
-			x = full - gap - w;
-		return { x, 0.0F, w, std::round(handleHeight * s) };
+		return barsWindow && _open;
 	}
 
-	TopBar::Draw TopBar::drawFor(bool barsWindow) const
+	bool TopBar::isKey(bool alt, bool shift, bool ctrl, bool gui, bool enter)
 	{
-		return (barsWindow && _open) ? Draw::Bar : Draw::Handle;
+		return alt && shift && !ctrl && !gui && enter;
+	}
+
+	void TopBar::show(uint64_t now)
+	{
+		_open = true;
+		/* the pointer is not on it yet: it hides hideMs later unless it comes */
+		_leftAt = now;
+	}
+
+	bool TopBar::toggle(uint64_t now)
+	{
+		if (_open)
+		{
+			_pinned = false;
+			close();
+		}
+		else
+			show(now);
+		return true;
+	}
+
+	bool TopBar::reveal(uint64_t now)
+	{
+		if (_open)
+			return false;
+		show(now);
+		return true;
 	}
 
 	void TopBar::setState(State state)
@@ -248,18 +262,9 @@ namespace sdl::topbar
 		const auto hover = _hover;
 		const auto menuHover = _menuHover;
 		if (!_open)
-		{
-			if (_handle.contains(x, y))
-			{
-				if (!_restingSince)
-					_restingSince = now;
-			}
-			else
-				_restingSince.reset();
 			return false;
-		}
 
-		const bool over = covers(x, y) || _handle.contains(x, y);
+		const bool over = covers(x, y);
 		if (over)
 			_leftAt.reset();
 		else if (!_pinned && !_leftAt)
@@ -271,7 +276,6 @@ namespace sdl::topbar
 
 	bool TopBar::leave(uint64_t now)
 	{
-		_restingSince.reset();
 		const bool redraw = _hover.has_value() || _menuHover.has_value();
 		_hover.reset();
 		_menuHover.reset();
@@ -286,7 +290,6 @@ namespace sdl::topbar
 		_menu = false;
 		_askedAt.reset();
 		_leftAt.reset();
-		_restingSince.reset();
 		_hover.reset();
 		_menuHover.reset();
 	}
@@ -295,16 +298,7 @@ namespace sdl::topbar
 	{
 		Click click;
 		if (!_open)
-		{
-			if (!_handle.contains(x, y))
-				return click;
-			_open = true;
-			_restingSince.reset();
-			_leftAt.reset();
-			click.taken = true;
-			click.redraw = true;
 			return click;
-		}
 
 		if (_menu && _menuRect.contains(x, y))
 		{
@@ -372,13 +366,6 @@ namespace sdl::topbar
 	bool TopBar::tick(uint64_t now)
 	{
 		bool redraw = false;
-		if (!_open && reached(_restingSince, now, openMs))
-		{
-			_open = true;
-			_restingSince.reset();
-			_leftAt.reset();
-			redraw = true;
-		}
 		if (_open && !_pinned && reached(_leftAt, now, hideMs))
 		{
 			close();
@@ -400,9 +387,7 @@ namespace sdl::topbar
 			if (since && (!next || (*since + wait < *next)))
 				next = *since + wait;
 		};
-		if (!_open)
-			earliest(_restingSince, openMs);
-		else if (!_pinned)
+		if (_open && !_pinned)
 			earliest(_leftAt, hideMs);
 		earliest(_askedAt, confirmMs);
 		return next;
@@ -410,7 +395,7 @@ namespace sdl::topbar
 
 	bool TopBar::takes(float x, float y) const
 	{
-		return _handle.contains(x, y) || covers(x, y);
+		return covers(x, y);
 	}
 
 	bool TopBar::covers(float x, float y) const
@@ -436,11 +421,6 @@ namespace sdl::topbar
 	bool TopBar::asking() const
 	{
 		return _askedAt.has_value();
-	}
-
-	Rect TopBar::handle() const
-	{
-		return _handle;
 	}
 
 	Rect TopBar::bar() const

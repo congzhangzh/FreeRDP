@@ -157,13 +157,14 @@ SdlContext::SdlContext(rdpContext* context)
 	_args.push_back(
 	    { sdl_topbar, COMMAND_LINE_VALUE_OPTIONAL, "[on|off|pin][,left|right]", nullptr, nullptr,
 	      -1, nullptr,
-	      "The bar at the top of the session window: a small handle in the top centre opens it "
-	      "(rest the pointer on it, or click it); it shows the server's screens to pick, fit or "
-	      "1:1, the codec pair in use (a click shows both ends' abilities), full screen, USB "
-	      "and camera, Ctrl+Alt+Del and disconnect (asked once). on (default): hidden until "
-	      "opened, pin keeps it open. pin: open and pinned from the start. off: none. left or "
-	      "right puts the handle near that corner and the bar against that edge, e.g. pin,right; "
-	      "the top centre is the default" });
+	      "The bar at the top of the session window: the server's screens to pick, fit or 1:1, "
+	      "the codec pair in use (a click shows both ends' abilities), full screen, USB and "
+	      "camera, Ctrl+Alt+Del and disconnect (asked once). Alt+Shift+Enter shows or hides it "
+	      "(that key never reaches the server); entering full screen shows it. Hidden, nothing of "
+	      "it is drawn. on (default): hidden, and once shown it hides 3 s after the pointer left "
+	      "it; its Pin keeps it shown. pin: shown and pinned from the start. off: no bar, "
+	      "Alt+Shift+Enter is the server's. left or right puts the bar against that edge, e.g. "
+	      "pin,right; the top centre is the default" });
 
 	/* Push a null element used as abort when iterating the array */
 	_args.push_back({ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr });
@@ -933,7 +934,7 @@ void SdlContext::applyScreenWindows()
 		_topBarWindow = 0;
 		topBarAttach(used.empty() ? main->id() : used.front());
 	}
-	topBarSpread(); /* a new window gets its handle */
+	topBarSpread(); /* a new window knows the bar */
 
 	_followsServer = !wanted.empty();
 	if (!_followsServer)
@@ -1890,7 +1891,7 @@ SdlWindow* SdlContext::topBarHost()
 	return getWindowForId(_topBarWindow);
 }
 
-/* the bar goes to the window the pointer is in; the others keep their handle */
+/* the bar goes to the window the pointer is in; the others draw nothing of it */
 void SdlContext::topBarAttach(SDL_WindowID id)
 {
 	if (!_topBar || (id == _topBarWindow) || !getWindowForId(id))
@@ -1899,9 +1900,9 @@ void SdlContext::topBarAttach(SDL_WindowID id)
 	topBarSpread();
 }
 
-/* every window has the bar: the pointer's draws it, each other one its own handle, so a window
- * of its own per server screen (/server-screens:...,windows) or per client screen (/multimon)
- * shows where the bar is. One bar state: it opens where the pointer rests. */
+/* every window knows the bar: the pointer's draws it, the others nothing, with a window of its own
+ * per server screen (/server-screens:...,windows) or per client screen (/multimon). One bar
+ * state for the whole client: shown or hidden, pinned or not. */
 void SdlContext::topBarSpread()
 {
 	if (!_topBar)
@@ -1961,6 +1962,32 @@ void SdlContext::topBarSchedule()
 	if (SDL_AddTimer(static_cast<Uint32>(std::min<uint64_t>(wait, UINT32_MAX)), topBarTimer,
 	                 nullptr) != 0)
 		_topBarDue = *due;
+}
+
+bool SdlContext::topBarKey()
+{
+	if (!_topBar)
+		return false;
+	if (_topBar->toggle(SDL_GetTicks()))
+	{
+		WLog_Print(_log, WLOG_INFO, "top bar: %s by Alt+Shift+Enter",
+		           _topBar->open() ? "shown" : "hidden");
+		topBarRedraw();
+	}
+	topBarSchedule();
+	return true;
+}
+
+void SdlContext::topBarReveal()
+{
+	if (!_topBar)
+		return;
+	if (_topBar->reveal(SDL_GetTicks()))
+	{
+		WLog_Print(_log, WLOG_INFO, "top bar: shown on entering full screen");
+		topBarRedraw();
+	}
+	topBarSchedule();
 }
 
 void SdlContext::topBarTick()

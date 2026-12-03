@@ -27,11 +27,12 @@
 
 #include "sdl_overlay_model.hpp"
 
-/* The thin bar at the top of a session window. A small handle sits in the top centre; the bar
- * opens on it (the pointer resting there, or a click), not on the whole top edge, which is
- * the remote desktop's own (GNOME's panel, the Mac menu bar, a maximized window's title). It
- * stays while the pointer is over it, hides a while after the pointer left, and stays for good
- * when pinned. Each item runs one of the client's actions; what is pressed on the bar never
+/* The bar at the top of a session window. One state for the whole client, whatever its windows:
+ * pinned, it is always shown; unpinned, it hides 3 s after the pointer left it; hidden, nothing
+ * of it is drawn (no handle, no strip: the top edge is the remote desktop's own, GNOME's panel,
+ * the Mac menu bar, a maximized window's title). Alt+Shift+Enter shows or hides it, and entering
+ * full screen shows it for those 3 s (Boss Cong, 2026-12-03). It is drawn in the window the
+ * pointer is in. Each item runs one of the client's actions; what is pressed on the bar never
  * reaches the server. Nothing here draws or knows SDL: the window's painter draws what this
  * lays out, the context runs the actions, so the unit tests drive it with plain numbers. */
 namespace sdl::topbar
@@ -46,7 +47,7 @@ namespace sdl::topbar
 		[[nodiscard]] bool contains(float px, float py) const;
 	};
 
-	/** Where the handle and the bar sit along the top edge (/sdl-topbar:...,left|right) */
+	/** Where the bar sits along the top edge (/sdl-topbar:...,left|right) */
 	enum class Place
 	{
 		Centre,
@@ -107,32 +108,27 @@ namespace sdl::topbar
 	class TopBar
 	{
 	  public:
-		static constexpr uint64_t openMs = 300;     /**< resting on the handle opens the bar */
-		static constexpr uint64_t hideMs = 1000;    /**< after the pointer left it */
+		static constexpr uint64_t hideMs = 3000;    /**< unpinned: after the pointer left it */
 		static constexpr uint64_t confirmMs = 3000; /**< "Disconnect? yes" waits that long */
 
 		explicit TopBar(bool pinned = false, Place place = Place::Centre);
-		/** The gap between a corner's handle and its edge, at scale 1: a pointer resting on the
-		 * closed handle stays the session's, and a corner of the remote desktop may do something
-		 * (GNOME's hot corner opens its overview) */
-		static constexpr float cornerGap = 64.0F;
-
-		/** The window's size in pixels and its display scale; places the handle */
+		/** The window's size in pixels and its display scale */
 		void setFrame(float width, float scale);
-		/** Where the handle sits in a window of that width and scale: what setFrame places for
-		 * the window the bar is in, and what every other window draws without touching the
-		 * bar's own frame */
-		[[nodiscard]] static Rect handleRect(float width, float scale, Place place = Place::Centre);
 		[[nodiscard]] Place place() const;
+		/** What a window draws: the window the pointer is in (the bar's) the bar when it is
+		 * shown; every other window, and a hidden bar, nothing */
+		[[nodiscard]] bool drawsBar(bool barsWindow) const;
 
-		/** What a window draws: the window the pointer is in (the bar's) draws the open bar
-		 * when it is open; every other window, and the bar's own while closed, its handle */
-		enum class Draw
-		{
-			Handle,
-			Bar
-		};
-		[[nodiscard]] Draw drawFor(bool barsWindow) const;
+		/** Alt+Shift+Enter (no Ctrl, no GUI key), either Enter: the bar's key, never the
+		 * server's */
+		[[nodiscard]] static bool isKey(bool alt, bool shift, bool ctrl, bool gui, bool enter);
+		/** The bar's key: shows a hidden bar (unpinned: it hides hideMs later unless the
+		 * pointer is on it), hides a shown one, pinned too (hidden is unpinned).
+		 * @return true to redraw */
+		[[nodiscard]] bool toggle(uint64_t now);
+		/** Entering full screen: a hidden bar shows, as by its key; a shown one stays */
+		[[nodiscard]] bool reveal(uint64_t now);
+
 		void setState(State state);
 		/** Lays the items out with the painter's font */
 		void layout(const Measure& measure);
@@ -157,17 +153,15 @@ namespace sdl::topbar
 		/** When tick() has something to do next */
 		[[nodiscard]] std::optional<uint64_t> deadline() const;
 
-		/** A press at x,y is the bar's (the handle, the open bar, its menu) */
+		/** A press at x,y is the bar's (the shown bar, its menu) */
 		[[nodiscard]] bool takes(float x, float y) const;
-		/** The pointer at x,y is over the open bar or its menu: its motion is not the server's.
-		 * The closed handle is not: the remote desktop under it keeps its hover. */
+		/** The pointer at x,y is over the shown bar or its menu: its motion is not the server's */
 		[[nodiscard]] bool covers(float x, float y) const;
 
 		[[nodiscard]] bool open() const;
 		[[nodiscard]] bool pinned() const;
 		[[nodiscard]] bool menuOpen() const;
 		[[nodiscard]] bool asking() const;
-		[[nodiscard]] Rect handle() const;
 		[[nodiscard]] Rect bar() const;
 		[[nodiscard]] Rect menu() const;
 		[[nodiscard]] const std::vector<Item>& items() const;
@@ -178,6 +172,7 @@ namespace sdl::topbar
 
 	  private:
 		void close();
+		void show(uint64_t now);
 		[[nodiscard]] std::optional<size_t> hit(const std::vector<Item>& list, float x,
 		                                        float y) const;
 
@@ -188,12 +183,10 @@ namespace sdl::topbar
 		bool _pinned = false;
 		Place _place = Place::Centre;
 		bool _menu = false;
-		std::optional<uint64_t> _restingSince; /**< on the closed handle */
-		std::optional<uint64_t> _leftAt;       /**< the open bar, unpinned */
-		std::optional<uint64_t> _askedAt;      /**< "Disconnect? yes" */
+		std::optional<uint64_t> _leftAt;  /**< the open bar, unpinned */
+		std::optional<uint64_t> _askedAt; /**< "Disconnect? yes" */
 		std::optional<size_t> _hover;
 		std::optional<size_t> _menuHover;
-		Rect _handle;
 		Rect _bar;
 		Rect _menuRect;
 		std::vector<Item> _items;

@@ -62,45 +62,77 @@ static float midY(const sdl::topbar::Rect& r)
 	return r.y + r.h / 2.0F;
 }
 
-/* The handle, not the edge: the remote desktop's own top bar stays reachable */
-static int checkHandle()
+/* Hidden: nothing of it, anywhere; the top edge stays the remote desktop's own (Boss Cong,
+ * 2026-12-03: no handle, no thin strip) */
+static int checkHidden()
 {
 	auto bar = laidOut();
-	const auto handle = bar.handle();
 	CHECK(!bar.open());
-	CHECK((handle.y == 0.0F) && (handle.w > 0.0F) && (handle.h > 0.0F));
-	CHECK(midX(handle) == 640.0F);
+	CHECK(!bar.drawsBar(true) && !bar.drawsBar(false));
+	for (const float x : { 10.0F, 640.0F, 1270.0F })
+	{
+		CHECK(!bar.motion(x, 1.0F, 0));
+		CHECK(!bar.takes(x, 1.0F) && !bar.covers(x, 1.0F));
+		CHECK(!bar.press(x, 1.0F, 0).taken);
+	}
+	/* resting on the top edge opens nothing, however long */
+	CHECK(!bar.deadline());
+	CHECK(!bar.tick(100000));
+	CHECK(!bar.open());
+	return 0;
+}
 
-	/* the top edge away from the handle: nothing, and the session keeps the pointer */
-	CHECK(!bar.motion(10.0F, 0.0F, 0));
-	CHECK(!bar.tick(5000));
-	CHECK(!bar.open());
-	CHECK(!bar.takes(10.0F, 0.0F));
-	CHECK(!bar.press(10.0F, 0.0F, 5000).taken);
+/* Alt+Shift+Enter shows and hides it; shown unpinned, it hides hideMs (3 s) later unless the
+ * pointer is on it; a pinned bar hidden by the key is unpinned */
+static int checkKey()
+{
+	CHECK(TopBar::hideMs == 3000);
+	CHECK(TopBar::isKey(true, true, false, false, true));
+	CHECK(!TopBar::isKey(true, false, false, false, true)); /* Alt+Enter: the server's */
+	CHECK(!TopBar::isKey(false, true, false, false, true)); /* Shift+Enter */
+	CHECK(!TopBar::isKey(true, true, true, false, true));   /* Ctrl too */
+	CHECK(!TopBar::isKey(true, true, false, true, true));   /* the GUI key too */
+	CHECK(!TopBar::isKey(true, true, false, false, false)); /* not Enter */
 
-	/* resting on the handle: opens after openMs, not before */
-	CHECK(!bar.motion(midX(handle), 1.0F, 10000));
-	CHECK(bar.deadline() == 10000 + TopBar::openMs);
-	CHECK(!bar.tick(10000 + TopBar::openMs - 1));
-	CHECK(!bar.open());
-	CHECK(bar.tick(10000 + TopBar::openMs));
+	auto bar = laidOut();
+	CHECK(bar.toggle(10000) && bar.open() && !bar.pinned());
+	CHECK(bar.drawsBar(true));
+	/* the pointer not on it: hides 3 s later, not before */
+	CHECK(bar.deadline() == 10000 + TopBar::hideMs);
+	CHECK(!bar.tick(10000 + TopBar::hideMs - 1));
 	CHECK(bar.open());
+	CHECK(bar.tick(10000 + TopBar::hideMs));
+	CHECK(!bar.open() && !bar.drawsBar(true));
 
-	/* passing over it is no rest */
-	auto passing = laidOut();
-	CHECK(!passing.motion(midX(handle), 1.0F, 0));
-	CHECK(!passing.motion(midX(handle), 40.0F, 100));
-	CHECK(!passing.deadline());
-	CHECK(!passing.tick(1000));
-	CHECK(!passing.open());
+	/* the pointer comes onto it: stays */
+	CHECK(bar.toggle(20000));
+	const auto box = bar.bar();
+	std::ignore = bar.motion(box.x + 1.0F, midY(box), 20500);
+	CHECK(!bar.deadline());
+	CHECK(!bar.tick(30000));
+	CHECK(bar.open());
+	/* the key again: hidden at once */
+	CHECK(bar.toggle(30001) && !bar.open());
 
-	/* the closed handle: its press is the bar's, its motion still the server's */
-	auto clicked = laidOut();
-	CHECK(clicked.takes(midX(handle), 1.0F));
-	CHECK(!clicked.covers(midX(handle), 1.0F));
-	const auto click = clicked.press(midX(handle), 1.0F, 0);
-	CHECK(click.taken && click.redraw && (click.action == Action::None));
-	CHECK(clicked.open());
+	/* pinned (/sdl-topbar:pin): the key hides it, unpinned; again shows it unpinned */
+	auto pinned = laidOut(true);
+	CHECK(pinned.toggle(0) && !pinned.open() && !pinned.pinned());
+	CHECK(pinned.toggle(100) && pinned.open() && !pinned.pinned());
+	CHECK(pinned.deadline() == 100 + TopBar::hideMs);
+	return 0;
+}
+
+/* Entering full screen shows a hidden bar, hidden again 3 s later; a shown one is left alone */
+static int checkFullscreenReveal()
+{
+	auto bar = laidOut();
+	CHECK(bar.reveal(500) && bar.open() && !bar.pinned());
+	CHECK(bar.deadline() == 500 + TopBar::hideMs);
+	CHECK(!bar.reveal(600)); /* already shown: no new 3 s */
+	CHECK(bar.deadline() == 500 + TopBar::hideMs);
+	CHECK(bar.tick(500 + TopBar::hideMs) && !bar.open());
+	auto pinned = laidOut(true);
+	CHECK(!pinned.reveal(0) && pinned.open() && pinned.pinned() && !pinned.deadline());
 	return 0;
 }
 
@@ -108,7 +140,7 @@ static int checkHandle()
 static int checkHide()
 {
 	auto bar = laidOut();
-	std::ignore = bar.press(midX(bar.handle()), 1.0F, 0);
+	std::ignore = bar.toggle(0);
 	const auto box = bar.bar();
 	CHECK(bar.covers(box.x + 1.0F, midY(box)));
 	CHECK(!bar.covers(box.x + 1.0F, box.y + box.h + 1.0F));
@@ -129,7 +161,7 @@ static int checkHide()
 
 	/* the pointer leaving the window counts as leaving the bar */
 	auto left = laidOut();
-	std::ignore = left.press(midX(left.handle()), 1.0F, 0);
+	std::ignore = left.toggle(0);
 	std::ignore = left.leave(50);
 	CHECK(left.tick(50 + TopBar::hideMs));
 	CHECK(!left.open());
@@ -322,7 +354,6 @@ static int checkNarrow()
 	bar.setState(twoScreens());
 	bar.layout(measure);
 	CHECK(bar.bar().x == 0.0F);
-	CHECK(bar.handle().w == 112.0F);
 	CHECK(bar.bar().h == 52.0F);
 
 	/* an odd width, a fractional scale: everything on whole pixels (text between two pixels
@@ -331,7 +362,7 @@ static int checkNarrow()
 	odd.setFrame(1281.0F, 1.25F);
 	odd.setState(twoScreens());
 	odd.layout([](const std::string& text) { return 7.3F * static_cast<float>(text.size()); });
-	std::vector<sdl::topbar::Rect> rects = { odd.handle(), odd.bar() };
+	std::vector<sdl::topbar::Rect> rects = { odd.bar() };
 	for (const auto& item : odd.items())
 		rects.push_back(item.rect);
 	for (const auto& r : rects)
@@ -339,43 +370,20 @@ static int checkNarrow()
 	return 0;
 }
 
-/* A window per screen (/server-screens:...,windows, /multimon): each window has its own handle,
- * placed for its own width; the open bar is drawn only in the window the pointer is in, and the
- * others' handles never move the bar's own frame (the product owner, 20261203.2: with a pin, only
- * the second window showed anything) */
+/* A window per screen (/server-screens:...,windows, /multimon): one bar state for all of them;
+ * the shown bar is drawn in the pointer's window only, the others draw nothing of it */
 static int checkEachWindow()
 {
-	/* the handle another window draws is where the bar's own window has it, for its width */
 	auto bar = laidOut();
-	CHECK(TopBar::handleRect(1280.0F, 1.0F).x == bar.handle().x);
-	CHECK(TopBar::handleRect(1280.0F, 1.0F).w == bar.handle().w);
-	const auto wide = TopBar::handleRect(1920.0F, 1.0F);
-	CHECK(midX(wide) == 960.0F);
-	CHECK(midX(bar.handle()) == 640.0F); /* untouched by another window's */
-	const auto hidpi = TopBar::handleRect(2560.0F, 2.0F);
-	CHECK((hidpi.w == 2.0F * bar.handle().w) && (hidpi.h == 2.0F * bar.handle().h));
-	CHECK(midX(hidpi) == 1280.0F);
-	CHECK((hidpi.x == std::floor(hidpi.x)) && (wide.x == std::floor(wide.x))); /* whole pixels */
-	CHECK(TopBar::handleRect(0.0F, 0.0F).w > 0.0F);
-
-	/* closed: every window draws its handle, the bar's own too */
-	CHECK(bar.drawFor(true) == TopBar::Draw::Handle);
-	CHECK(bar.drawFor(false) == TopBar::Draw::Handle);
-	/* open: the bar in the pointer's window only */
-	std::ignore = bar.motion(midX(bar.handle()), 1.0F, 0);
-	std::ignore = bar.tick(TopBar::openMs);
-	CHECK(bar.open());
-	CHECK(bar.drawFor(true) == TopBar::Draw::Bar);
-	CHECK(bar.drawFor(false) == TopBar::Draw::Handle);
-	/* pinned: open from the start, the same rule */
+	CHECK(!bar.drawsBar(true) && !bar.drawsBar(false));
+	std::ignore = bar.toggle(0);
+	CHECK(bar.drawsBar(true) && !bar.drawsBar(false));
 	auto pinned = laidOut(true);
-	CHECK(pinned.drawFor(true) == TopBar::Draw::Bar);
-	CHECK(pinned.drawFor(false) == TopBar::Draw::Handle);
+	CHECK(pinned.drawsBar(true) && !pinned.drawsBar(false));
 	return 0;
 }
 
-/* /sdl-topbar:...,left|right: the handle near that corner, the bar against that edge; the top
- * centre stays the default (the product owner: the centred handle sits over GNOME's clock) */
+/* /sdl-topbar:...,left|right: the bar against that edge; the top centre stays the default */
 static int checkPlaces()
 {
 	using sdl::topbar::Option;
@@ -395,18 +403,7 @@ static int checkPlaces()
 	                         "top", "pin right" })
 		CHECK(!parseOption(bad));
 
-	/* the handle: a corner keeps cornerGap from its edge, in whole pixels, at any scale */
-	const float gap = TopBar::cornerGap;
-	CHECK(TopBar::handleRect(1280.0F, 1.0F, Place::Left).x == gap);
-	const auto right = TopBar::handleRect(1280.0F, 1.0F, Place::Right);
-	CHECK(right.x + right.w == 1280.0F - gap);
-	const auto right2 = TopBar::handleRect(2560.0F, 2.0F, Place::Right);
-	CHECK(right2.x + right2.w == 2560.0F - 2.0F * gap);
-	CHECK(midX(TopBar::handleRect(1280.0F, 1.0F, Place::Centre)) == 640.0F);
-	/* too narrow for a corner and its gap: centred */
-	CHECK(midX(TopBar::handleRect(150.0F, 1.0F, Place::Left)) == 75.0F);
-
-	/* the bar: against its edge; its own handle where handleRect puts it */
+	/* the bar: against its edge */
 	for (const auto place : { Place::Left, Place::Right, Place::Centre })
 	{
 		TopBar bar(true, place);
@@ -414,7 +411,6 @@ static int checkPlaces()
 		bar.setState(twoScreens());
 		bar.layout(measure);
 		CHECK(bar.place() == place);
-		CHECK(bar.handle().x == TopBar::handleRect(1280.0F, 1.0F, place).x);
 		const auto b = bar.bar();
 		if (place == Place::Left)
 		{
@@ -433,13 +429,6 @@ static int checkPlaces()
 		CHECK(bar.items().front().rect.x == b.x);
 	}
 
-	/* a corner's handle opens the bar like the centre's */
-	TopBar bar(false, Place::Right);
-	bar.setFrame(1280.0F, 1.0F);
-	bar.setState(twoScreens());
-	bar.layout(measure);
-	std::ignore = bar.motion(midX(bar.handle()), 1.0F, 0);
-	CHECK(bar.tick(TopBar::openMs) && bar.open());
 	return 0;
 }
 
@@ -447,8 +436,9 @@ int TestSDLTopBar(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	for (auto* check : { checkHandle, checkHide, checkItems, checkDisconnect, checkScreens,
-	                     checkShortPair, checkNarrow, checkEachWindow, checkPlaces })
+	for (auto* check :
+	     { checkHidden, checkKey, checkFullscreenReveal, checkHide, checkItems, checkDisconnect,
+	       checkScreens, checkShortPair, checkNarrow, checkEachWindow, checkPlaces })
 	{
 		const int rc = check();
 		if (rc != 0)

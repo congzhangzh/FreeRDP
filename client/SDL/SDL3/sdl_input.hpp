@@ -82,5 +82,8 @@ class sdlInput
 	uint32_t _hotkeyDisconnect = 0;
 	uint32_t _hotkeyMinimize = 0;
 	uint32_t _hotkeyInfo = 0;
+	/* the Enter of the bar's Alt+Shift+Enter while it is down: its repeats and release are the
+	 * bar's too */
+	SDL_Scancode _barKey = SDL_SCANCODE_UNKNOWN;
 	FREERDP_REMAP_TABLE* _remapTable = nullptr;
 };
