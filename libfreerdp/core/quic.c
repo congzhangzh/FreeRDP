@@ -77,6 +77,13 @@ typedef struct quic_chunk
 
 typedef struct quic_engine quicEngine;
 
+typedef struct
+{
+	BYTE code;        /* QUIC_CC_* */
+	const char* from; /* the level that decided it, for the log */
+	BOOL named;       /* level 1: the client's /quic-cc, which the server must honour */
+} quicCc;
+
 struct rdp_quic_conn
 {
 	volatile LONG refs;
@@ -89,6 +96,7 @@ struct rdp_quic_conn
 	SSL* ssl;
 	ngtcp2_cid odcid; /* server: the DCID of the client's first Initial */
 	ngtcp2_cid scids[QUIC_MAX_SCIDS];
+	quicCc cc; /* what this end sends with */
 	size_t nscids;
 	BOOL blocked;
 	BOOL closeSent;
@@ -102,6 +110,7 @@ struct rdp_quic_conn
 	HANDLE doneEvent;  /* manual reset: client handshake finished or failed */
 	int64_t sid;       /* stream 0 once opened, else -1 */
 	BOOL handshakeDone;
+	int peerCc;  /* client: what the server sends with (its first SCID), -1: it does not say */
 	BOOL queued; /* server: handed to the accept queue */
 	BOOL closed;
 	BOOL appClosed;
@@ -127,6 +136,7 @@ struct rdp_quic_conn
 struct quic_engine
 {
 	BOOL server;
+	quicCc cc; /* server: for the clients that name none; client: its own */
 	SOCKET sock;
 	HANDLE sockEvent;
 	HANDLE wakeEvent;
@@ -153,6 +163,142 @@ struct rdp_quic_listener
 {
 	quicEngine* engine;
 };
+
+/* The congestion controller is the sender's: the server's decides the picture. Who chooses it (the
+ * owner's levels: each decides only what the one above left open; a name that is not known is
+ * refused at every level, never replaced):
+ * 1. the client's /quic-cc (FreeRDP_QuicCongestionControl in the client's settings): its own
+ * sending, and a request to the server. The request rides in the client's first DCID (QUIC_CC_MARK
+ * below): ngtcp2 fixes the controller when the server creates the connection, before any TLS is
+ * read. The server answers in its first SCID with what it sends with, and a client that named one
+ *    refuses a server that sends with another or does not say (an older server).
+ * 2. the server's /quic-cc (FreeRDP_QuicCongestionControl in the server's settings): for the
+ * clients that name none.
+ * 3. the build: ngtcp2 always has Reno, CUBIC and BBR, so nothing is left to decide here.
+ * 4. FREERDP_QUIC_CC in each end's environment, then the default.
+ * CUBIC by default: fair to the other flows on the link. BBR follows the measured bandwidth, not
+ * loss: 2-2.5 times the frames on a lossy or shared link, but behind a shallow queue it takes most
+ * of the link from a CUBIC neighbour (the kit's fairness runs: the neighbour kept 14-29 % of a full
+ * 8 Mbit/s link beside BBR, 36-44 % beside CUBIC). Reno for comparisons. */
+#define QUIC_CC_MARK "RQC" /* the last 4 bytes of those two connection IDs: the mark, a code */
+#define QUIC_CC_MARK_LEN 3
+enum
+{
+	QUIC_CC_OPEN = 0, /* the client leaves it to the server */
+	QUIC_CC_RENO = 1,
+	QUIC_CC_CUBIC = 2,
+	QUIC_CC_BBR = 3
+};
+#define QUIC_CC_DEFAULT QUIC_CC_CUBIC
+
+static const char* quic_cc_name(int code)
+{
+	switch (code)
+	{
+		case QUIC_CC_RENO:
+			return "Reno";
+		case QUIC_CC_CUBIC:
+			return "CUBIC";
+		case QUIC_CC_BBR:
+			return "BBR";
+		default:
+			return nullptr;
+	}
+}
+
+static ngtcp2_cc_algo quic_cc_algo(BYTE code)
+{
+	switch (code)
+	{
+		case QUIC_CC_RENO:
+			return NGTCP2_CC_ALGO_RENO;
+		case QUIC_CC_BBR:
+			return NGTCP2_CC_ALGO_BBR;
+		default:
+			return NGTCP2_CC_ALGO_CUBIC;
+	}
+}
+
+static BYTE quic_cc_parse(const char* name)
+{
+	if (_stricmp(name, "reno") == 0)
+		return QUIC_CC_RENO;
+	if (_stricmp(name, "cubic") == 0)
+		return QUIC_CC_CUBIC;
+	if (_stricmp(name, "bbr") == 0)
+		return QUIC_CC_BBR;
+	return QUIC_CC_OPEN;
+}
+
+/* levels 1 or 2 (settings, may be nullptr: /quic-cc), then 4; FALSE (logged) for a name not known
+ */
+static BOOL quic_cc_choose(const rdpSettings* settings, quicCc* cc)
+{
+	const char* named =
+	    settings ? freerdp_settings_get_string(settings, FreeRDP_QuicCongestionControl) : nullptr;
+	if (named && named[0])
+	{
+		cc->code = quic_cc_parse(named);
+		cc->from = "/quic-cc";
+		cc->named = TRUE;
+		if (cc->code == QUIC_CC_OPEN)
+		{
+			WLog_ERR(TAG, "/quic-cc:%s: not a congestion control (bbr, cubic or reno): refused",
+			         named);
+			return FALSE;
+		}
+		return TRUE;
+	}
+
+	char value[16] = WINPR_C_ARRAY_INIT;
+	const DWORD n = GetEnvironmentVariableA("FREERDP_QUIC_CC", value, sizeof(value));
+	if (n > 0)
+	{
+		cc->code = (n < sizeof(value)) ? quic_cc_parse(value) : QUIC_CC_OPEN;
+		cc->from = "FREERDP_QUIC_CC";
+		cc->named = FALSE;
+		if (cc->code == QUIC_CC_OPEN)
+		{
+			WLog_ERR(TAG,
+			         "FREERDP_QUIC_CC=%s: not a congestion control (bbr, cubic or reno): refused",
+			         (n < sizeof(value)) ? value : "(too long)");
+			return FALSE;
+		}
+		return TRUE;
+	}
+
+	cc->code = QUIC_CC_DEFAULT;
+	cc->from = "the default";
+	cc->named = FALSE;
+	return TRUE;
+}
+
+/* the code in one of our connection IDs, or -1 without the mark (an older peer) */
+static int quic_cid_cc(const uint8_t* data, size_t len)
+{
+	if ((len != QUIC_SCID_LEN) ||
+	    (memcmp(&data[len - QUIC_CC_MARK_LEN - 1], QUIC_CC_MARK, QUIC_CC_MARK_LEN) != 0))
+		return -1;
+	return data[len - 1];
+}
+
+static void quic_cid_set_cc(ngtcp2_cid* cid, BYTE code)
+{
+	WINPR_ASSERT(cid->datalen == QUIC_SCID_LEN);
+	memcpy(&cid->data[QUIC_SCID_LEN - QUIC_CC_MARK_LEN - 1], QUIC_CC_MARK, QUIC_CC_MARK_LEN);
+	cid->data[QUIC_SCID_LEN - 1] = code;
+}
+
+BOOL quic_conn_get_congestion_control(rdpQuicConn* conn, const char** here, const char** peer)
+{
+	if (!conn || !here || !peer)
+		return FALSE;
+	EnterCriticalSection(&conn->lock);
+	*here = quic_cc_name(conn->cc.code);
+	*peer = quic_cc_name(conn->peerCc);
+	LeaveCriticalSection(&conn->lock);
+	return TRUE;
+}
 
 static double quic_test_loss = 0.0;
 
@@ -194,6 +340,7 @@ static rdpQuicConn* quic_conn_new(quicEngine* engine)
 	c->refs = 1; /* the engine's */
 	c->engine = engine;
 	c->sid = -1;
+	c->peerCc = -1;
 	if (!InitializeCriticalSectionAndSpinCount(&c->lock, 4000))
 	{
 		free(c);
@@ -431,6 +578,7 @@ static HANDLE quic_layer_get_event(void* userContext)
 }
 
 static void quic_engine_free(quicEngine* engine);
+static void quic_conn_app_close(rdpQuicConn* c);
 
 static BOOL quic_layer_close(void* userContext)
 {
@@ -440,7 +588,14 @@ static BOOL quic_layer_close(void* userContext)
 
 	rdpQuicConn* c = layer->conn;
 	layer->conn = nullptr;
+	quic_conn_app_close(c);
+	quic_conn_unref(c);
+	return TRUE;
+}
 
+/* the application is done with c: a client engine flushes, closes and stops; a server's is woken */
+static void quic_conn_app_close(rdpQuicConn* c)
+{
 	EnterCriticalSection(&c->lock);
 	c->appClosed = TRUE;
 	quicEngine* engine = c->engine;
@@ -460,9 +615,6 @@ static BOOL quic_layer_close(void* userContext)
 	}
 	else
 		quic_wake(engine);
-
-	quic_conn_unref(c);
-	return TRUE;
 }
 
 rdpTransportLayer* quic_conn_new_layer(rdpQuicConn* conn, rdpTransport* transport)
@@ -564,7 +716,14 @@ static int quic_cb_handshake_completed(ngtcp2_conn* conn, void* user_data)
 		}
 	}
 
+	if (e->server)
+		WLog_INFO(TAG, "QUIC connection: congestion control %s (%s)", quic_cc_name(c->cc.code),
+		          c->cc.from);
+	const ngtcp2_cid* dcid = e->server ? nullptr : ngtcp2_conn_get_dcid2(conn);
+
 	EnterCriticalSection(&c->lock);
+	if (dcid)
+		c->peerCc = quic_cid_cc(dcid->data, dcid->datalen);
 	c->cert = cert;
 	c->chain = chain;
 	c->handshakeDone = TRUE;
@@ -707,45 +866,12 @@ static void quic_callbacks(ngtcp2_callbacks* cb, BOOL server)
 	cb->extend_max_stream_data = quic_cb_extend_max_stream_data;
 }
 
-/* the congestion controller: CUBIC by default, fair to the other flows on the link;
- * FREERDP_QUIC_CC=bbr opts in to BBR, which follows the measured bandwidth, not loss: 2-2.5 times
- * the frames on a lossy or shared link, but behind a shallow queue it takes most of the link from a
- * CUBIC neighbour (the kit's fairness runs: the neighbour kept 14-29 % of a full 8 Mbit/s link
- * beside BBR, 36-44 % beside CUBIC); reno for comparisons */
-static ngtcp2_cc_algo quic_cc_algo(void)
-{
-	char value[16] = WINPR_C_ARRAY_INIT;
-	const DWORD n = GetEnvironmentVariableA("FREERDP_QUIC_CC", value, sizeof(value));
-	if ((n > 0) && (n < sizeof(value)))
-	{
-		if (_stricmp(value, "bbr") == 0)
-			return NGTCP2_CC_ALGO_BBR;
-		if (_stricmp(value, "reno") == 0)
-			return NGTCP2_CC_ALGO_RENO;
-		if (_stricmp(value, "cubic") != 0)
-			WLog_WARN(TAG, "FREERDP_QUIC_CC=%s: unknown, CUBIC it is", value);
-	}
-	return NGTCP2_CC_ALGO_CUBIC;
-}
-
-static const char* quic_cc_name(ngtcp2_cc_algo algo)
-{
-	switch (algo)
-	{
-		case NGTCP2_CC_ALGO_BBR:
-			return "BBR";
-		case NGTCP2_CC_ALGO_RENO:
-			return "Reno";
-		default:
-			return "CUBIC";
-	}
-}
-
-static void quic_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, DWORD handshakeTimeout)
+static void quic_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, DWORD handshakeTimeout,
+                          BYTE cc)
 {
 	ngtcp2_settings_default(st);
 	st->initial_ts = quic_now();
-	st->cc_algo = quic_cc_algo();
+	st->cc_algo = quic_cc_algo(cc);
 	if (handshakeTimeout > 0)
 		st->handshake_timeout = (UINT64)handshakeTimeout * NGTCP2_MILLISECONDS;
 
@@ -1015,11 +1141,29 @@ static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, i
 	c->remoteLen = fromLen;
 	c->odcid = hd.dcid;
 
+	c->cc = e->cc;
+	const int asked = quic_cid_cc(hd.dcid.data, hd.dcid.datalen);
+	if (asked > QUIC_CC_OPEN)
+	{
+		if (quic_cc_name(asked))
+		{
+			c->cc.code = (BYTE)asked;
+			c->cc.from = "the client named it";
+		}
+		else
+			WLog_WARN(
+			    TAG,
+			    "a client named congestion control %d, not known here: this server sends with "
+			    "%s (%s), which it will refuse",
+			    asked, quic_cc_name(c->cc.code), c->cc.from);
+	}
+
 	ngtcp2_cid scid = WINPR_C_ARRAY_INIT;
 	scid.datalen = QUIC_SCID_LEN;
 	if (RAND_bytes(scid.data, QUIC_SCID_LEN) != 1)
 		goto fail;
 	scid.data[0] = e->serverId;
+	quic_cid_set_cc(&scid, c->cc.code); /* what we send with, for the client to check */
 	quic_remember_scid(c, &scid);
 
 	ngtcp2_path path = WINPR_C_ARRAY_INIT;
@@ -1032,7 +1176,7 @@ static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, i
 	ngtcp2_settings st;
 	ngtcp2_transport_params tp;
 	quic_callbacks(&cb, TRUE);
-	quic_settings(&st, &tp, 10000);
+	quic_settings(&st, &tp, 10000, c->cc.code);
 	tp.original_dcid = hd.dcid;
 	tp.original_dcid_present = 1;
 
@@ -1330,7 +1474,8 @@ static BOOL quic_is_address(const char* hostname)
 	       (inet_pton(AF_INET6, hostname, &a6.sin6_addr) == 1);
 }
 
-static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostname, DWORD timeout)
+static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostname, DWORD timeout,
+                                    const quicCc* cc, BOOL* refused)
 {
 	quicEngine* e = quic_engine_new(FALSE);
 	rdpQuicConn* c = nullptr;
@@ -1350,9 +1495,11 @@ static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostn
 	if (!e->sslCtx)
 		goto fail;
 
+	e->cc = *cc;
 	c = quic_conn_new(e);
 	if (!c)
 		goto fail;
+	c->cc = *cc;
 	memcpy(&c->remote, ai->ai_addr, ai->ai_addrlen);
 	c->remoteLen = WINPR_ASSERTING_INT_CAST(int, ai->ai_addrlen);
 
@@ -1364,6 +1511,8 @@ static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostn
 		if ((RAND_bytes(dcid.data, QUIC_SCID_LEN) != 1) ||
 		    (RAND_bytes(scid.data, QUIC_SCID_LEN) != 1))
 			goto fail;
+		/* level 1 for the server: what the user named, else open (the server's choice) */
+		quic_cid_set_cc(&dcid, cc->named ? cc->code : QUIC_CC_OPEN);
 
 		ngtcp2_path path = WINPR_C_ARRAY_INIT;
 		path.local.addr = (ngtcp2_sockaddr*)&e->local;
@@ -1375,7 +1524,7 @@ static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostn
 		ngtcp2_settings st;
 		ngtcp2_transport_params tp;
 		quic_callbacks(&cb, FALSE);
-		quic_settings(&st, &tp, timeout);
+		quic_settings(&st, &tp, timeout, cc->code);
 		if (ngtcp2_conn_client_new(&c->conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb, &st,
 		                           &tp, nullptr, c) != 0)
 			goto fail;
@@ -1403,6 +1552,31 @@ static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostn
 		quic_conn_unref(c);
 		return nullptr;
 	}
+
+	EnterCriticalSection(&c->lock);
+	const int peerCc = c->peerCc;
+	LeaveCriticalSection(&c->lock);
+	if (cc->named && (peerCc != cc->code))
+	{
+		/* the user's expectation is honoured or refused, never replaced: no TCP either */
+		if (peerCc < 0)
+			WLog_ERR(TAG,
+			         "the server does not say which congestion control it sends with (an older "
+			         "server): /quic-cc:%s refused",
+			         quic_cc_name(cc->code));
+		else if (quic_cc_name(peerCc))
+			WLog_ERR(TAG, "the server sends with %s, not %s as /quic-cc asked: refused",
+			         quic_cc_name(peerCc), quic_cc_name(cc->code));
+		else
+			WLog_ERR(TAG,
+			         "the server sends with congestion control code %d, not %s as /quic-cc "
+			         "asked: refused",
+			         peerCc, quic_cc_name(cc->code));
+		*refused = TRUE;
+		quic_conn_app_close(c); /* a CONNECTION_CLOSE, then the engine stops and is freed */
+		quic_conn_unref(c);
+		return nullptr;
+	}
 	return c; /* the caller's reference; the client engine is freed by the layer's Close */
 
 fail:
@@ -1415,10 +1589,19 @@ fail:
 	return nullptr;
 }
 
-rdpQuicConn* quic_client_connect(WINPR_ATTR_UNUSED rdpContext* context, const char* hostname,
-                                 UINT16 port, DWORD timeout)
+rdpQuicConn* quic_client_connect(rdpContext* context, const char* hostname, UINT16 port,
+                                 DWORD timeout, BOOL* refused)
 {
 	WINPR_ASSERT(hostname);
+	WINPR_ASSERT(refused);
+	*refused = FALSE;
+
+	quicCc cc = WINPR_C_ARRAY_INIT;
+	if (!quic_cc_choose(context ? context->settings : nullptr, &cc))
+	{
+		*refused = TRUE;
+		return nullptr;
+	}
 
 	char service[16] = WINPR_C_ARRAY_INIT;
 	(void)_snprintf(service, sizeof(service), "%" PRIu16, port);
@@ -1435,19 +1618,32 @@ rdpQuicConn* quic_client_connect(WINPR_ATTR_UNUSED rdpContext* context, const ch
 
 	rdpQuicConn* c = nullptr;
 	const UINT64 end = GetTickCount64() + timeout;
-	for (const struct addrinfo* ai = result; ai && !c; ai = ai->ai_next)
+	for (const struct addrinfo* ai = result; ai && !c && !*refused; ai = ai->ai_next)
 	{
 		const UINT64 now = GetTickCount64();
 		if (now >= end)
 			break;
-		c = quic_client_try(ai, hostname, (DWORD)(end - now));
+		c = quic_client_try(ai, hostname, (DWORD)(end - now), &cc, refused);
 	}
 	freeaddrinfo(result);
 
 	if (c)
-		WLog_INFO(TAG, "QUIC connection to %s:%" PRIu16 " (ALPN %s, congestion control %s)",
-		          hostname, port, QUIC_ALPN_NAME, quic_cc_name(quic_cc_algo()));
-	else
+	{
+		const int peerCc = c->peerCc; /* set before the handshake was done */
+		char server[64] = WINPR_C_ARRAY_INIT;
+		if (peerCc < 0)
+			(void)_snprintf(server, sizeof(server), "does not say (an older server)");
+		else if (!quic_cc_name(peerCc))
+			(void)_snprintf(server, sizeof(server), "sends with code %d (not known here)", peerCc);
+		else
+			(void)_snprintf(server, sizeof(server), "sends with %s (%s)", quic_cc_name(peerCc),
+			                cc.named ? "as asked" : "its choice");
+		WLog_INFO(TAG,
+		          "QUIC connection to %s:%" PRIu16 " (ALPN %s): congestion control %s here (%s), "
+		          "the server %s",
+		          hostname, port, QUIC_ALPN_NAME, quic_cc_name(cc.code), cc.from, server);
+	}
+	else if (!*refused)
 		WLog_INFO(TAG, "QUIC: no answer from %s:%" PRIu16, hostname, port);
 	return c;
 }
@@ -1513,8 +1709,9 @@ rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
 	if (!listener)
 		return nullptr;
 	quicEngine* e = listener->engine = quic_engine_new(TRUE);
-	if (!e || !quic_engine_server_tls(e, settings))
+	if (!e || !quic_cc_choose(settings, &e->cc) || !quic_engine_server_tls(e, settings))
 		goto fail;
+	e->cc.named = FALSE; /* the server's /quic-cc is level 2: a client's name comes first */
 
 	{
 		char service[16] = WINPR_C_ARRAY_INIT;
@@ -1559,9 +1756,11 @@ rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
 	if (!quic_engine_start(e))
 		goto fail;
 
-	WLog_INFO(
-	    TAG, "listening for RDP over QUIC on UDP %s:%" PRIu16 " (ALPN %s, congestion control %s)",
-	    bind_address ? bind_address : "*", port, QUIC_ALPN_NAME, quic_cc_name(quic_cc_algo()));
+	WLog_INFO(TAG,
+	          "listening for RDP over QUIC on UDP %s:%" PRIu16
+	          " (ALPN %s, congestion control %s (%s) unless a client names one)",
+	          bind_address ? bind_address : "*", port, QUIC_ALPN_NAME, quic_cc_name(e->cc.code),
+	          e->cc.from);
 	return listener;
 
 fail:

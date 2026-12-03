@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include <winpr/crt.h>
+#include <winpr/environment.h>
 #include <winpr/sysinfo.h>
 #include <winpr/thread.h>
 #include <winpr/winsock.h>
@@ -33,6 +34,7 @@
 
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
+#include <freerdp/freerdp.h>
 #include <freerdp/settings.h>
 
 #include "../quic.h"
@@ -165,7 +167,8 @@ static int run_echo(rdpQuicListener* listener, UINT16 port, X509* serverCert, do
 
 	quic_set_test_loss(loss);
 	const UINT64 t0 = GetTickCount64();
-	rdpQuicConn* cconn = quic_client_connect(nullptr, "127.0.0.1", port, 10000);
+	BOOL refused = FALSE;
+	rdpQuicConn* cconn = quic_client_connect(nullptr, "127.0.0.1", port, 10000, &refused);
 	if (!cconn)
 	{
 		(void)fprintf(stderr, "loss %.1f%%: no QUIC connection\n", loss);
@@ -276,6 +279,109 @@ out:
 	return rc;
 }
 
+static BOOL same(const char* a, const char* b)
+{
+	return (!a && !b) || (a && b && (strcmp(a, b) == 0));
+}
+
+/* congestion control: what the client names (level 1) is what the server sends with, else the
+ * server's /quic-cc (2), else FREERDP_QUIC_CC (4) or the default; a name not known is refused.
+ * named/env may be nullptr; wantHere nullptr = the client must refuse */
+static int run_cc(UINT16 port, const char* named, const char* env, const char* wantHere,
+                  const char* wantServer)
+{
+	int rc = -1;
+	rdpContext context = WINPR_C_ARRAY_INIT;
+	context.settings = freerdp_settings_new(0);
+	if (!context.settings ||
+	    !freerdp_settings_set_string(context.settings, FreeRDP_QuicCongestionControl, named) ||
+	    !SetEnvironmentVariableA("FREERDP_QUIC_CC", env))
+		goto out;
+
+	BOOL refused = FALSE;
+	rdpQuicConn* c = quic_client_connect(&context, "127.0.0.1", port, 10000, &refused);
+	const char* here = nullptr;
+	const char* server = nullptr;
+	if (c && !quic_conn_get_congestion_control(c, &here, &server))
+		here = server = "?";
+	printf("cc: named %s, FREERDP_QUIC_CC %s: %s here, the server %s%s\n", named ? named : "-",
+	       env ? env : "-", here ? here : "-", server ? server : "-", refused ? " (refused)" : "");
+	if (c)
+	{
+		rdpTransportLayer* layer = quic_conn_new_layer(c, nullptr);
+		if (layer)
+			transport_layer_free(layer); /* closes */
+		else
+			quic_conn_unref(c);
+	}
+	if (wantHere ? (c && same(here, wantHere) && same(server, wantServer)) : (!c && refused))
+		rc = 0;
+	else
+		(void)fprintf(stderr, "cc: want %s here, the server %s\n",
+		              wantHere ? wantHere : "a refusal", wantServer ? wantServer : "-");
+out:
+	(void)SetEnvironmentVariableA("FREERDP_QUIC_CC", nullptr);
+	freerdp_settings_free(context.settings);
+	return rc;
+}
+
+static rdpQuicListener* listen_any(rdpSettings* settings, UINT16* port)
+{
+	rdpQuicListener* listener = nullptr;
+	for (int attempt = 0; (attempt < 10) && !listener; attempt++)
+	{
+		UINT32 r = 0;
+		(void)winpr_RAND(&r, sizeof(r));
+		*port = (UINT16)(40000u + (r % 20000u));
+		listener = quic_listener_new("127.0.0.1", *port, settings);
+	}
+	return listener;
+}
+
+static int run_cc_levels(rdpQuicListener* listener, UINT16 port, rdpSettings* settings)
+{
+	int rc = -1;
+	rdpQuicListener* reno = nullptr;
+	UINT16 renoPort = 0;
+
+	/* the server's default (CUBIC) unless the client names one */
+	if ((run_cc(port, nullptr, nullptr, "CUBIC", "CUBIC") != 0) ||
+	    (run_cc(port, "bbr", nullptr, "BBR", "BBR") != 0) ||
+	    (run_cc(port, "Reno", nullptr, "Reno", "Reno") != 0) ||
+	    /* the environment is each end's own, the lowest level: not a request to the server */
+	    (run_cc(port, nullptr, "bbr", "BBR", "CUBIC") != 0) ||
+	    (run_cc(port, "cubic", "bbr", "CUBIC", "CUBIC") != 0) ||
+	    /* names not known: refused, never replaced */
+	    (run_cc(port, "vegas", nullptr, nullptr, nullptr) != 0) ||
+	    (run_cc(port, nullptr, "vegas", nullptr, nullptr) != 0))
+		goto out;
+
+	/* a server whose /quic-cc is reno: its choice for an open client; a client's name wins */
+	if (!freerdp_settings_set_string(settings, FreeRDP_QuicCongestionControl, "reno"))
+		goto out;
+	reno = listen_any(settings, &renoPort);
+	if (!reno || (run_cc(renoPort, nullptr, nullptr, "CUBIC", "Reno") != 0) ||
+	    (run_cc(renoPort, "bbr", nullptr, "BBR", "BBR") != 0))
+		goto out;
+
+	/* a server /quic-cc not known: no listener */
+	if (!freerdp_settings_set_string(settings, FreeRDP_QuicCongestionControl, "vegas"))
+		goto out;
+	rdpQuicListener* bad = quic_listener_new("127.0.0.1", 0, settings); /* refused before bind */
+	if (bad)
+	{
+		(void)fprintf(stderr, "cc: a listener with /quic-cc:vegas\n");
+		quic_listener_free(bad);
+		goto out;
+	}
+	rc = 0;
+out:
+	quic_listener_free(reno);
+	(void)freerdp_settings_set_string(settings, FreeRDP_QuicCongestionControl, nullptr);
+	WINPR_UNUSED(listener);
+	return rc;
+}
+
 int TestQuic(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -325,11 +431,13 @@ int TestQuic(int argc, char* argv[])
 	/* nothing listens on the port below ours: the client must give up fast (TCP fallback) */
 	{
 		const UINT64 t0 = GetTickCount64();
-		rdpQuicConn* none = quic_client_connect(nullptr, "127.0.0.1", (UINT16)(port - 1), 5000);
+		BOOL refused = FALSE;
+		rdpQuicConn* none =
+		    quic_client_connect(nullptr, "127.0.0.1", (UINT16)(port - 1), 5000, &refused);
 		const UINT64 dt = GetTickCount64() - t0;
-		if (none)
+		if (none || refused)
 		{
-			(void)fprintf(stderr, "a QUIC connection to a closed port?\n");
+			(void)fprintf(stderr, "a QUIC connection to a closed port, or a refusal?\n");
 			quic_conn_unref(none);
 			goto out;
 		}
@@ -339,6 +447,8 @@ int TestQuic(int argc, char* argv[])
 	if (run_echo(listener, port, serverCert, 0.0) != 0)
 		goto out;
 	if (run_echo(listener, port, serverCert, 3.0) != 0)
+		goto out;
+	if (run_cc_levels(listener, port, settings) != 0)
 		goto out;
 
 	rc = 0;

@@ -72,10 +72,12 @@ extern "C"
 
 	/** @brief client: resolve, QUIC handshake (ALPN rdp-quic/1, SNI = hostname unless an address),
 	 * open stream 0. Blocks up to timeout ms. nullptr if nothing answered: the caller falls back to
-	 * TCP. The certificate is NOT verified here: the caller does that before any RDP byte. */
+	 * TCP; nullptr with *refused set if the congestion control was refused (a name not known, or a
+	 * server that does not send with the one /quic-cc named): no TCP then. The certificate is NOT
+	 * verified here: the caller does that before any RDP byte. context may be nullptr (tests). */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL rdpQuicConn* quic_client_connect(rdpContext* context, const char* hostname,
-	                                               UINT16 port, DWORD timeout);
+	                                               UINT16 port, DWORD timeout, BOOL* refused);
 
 	FREERDP_LOCAL void quic_listener_free(rdpQuicListener* listener);
 
@@ -94,6 +96,12 @@ extern "C"
 	 * reference for the caller, or nullptr */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL rdpQuicConn* quic_listener_accept(rdpQuicListener* listener);
+
+	/** @brief the congestion control this end sends with, and (client) the one the server said it
+	 * sends with, nullptr if it did not say; names as logged ("BBR", "CUBIC", "Reno") */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_conn_get_congestion_control(rdpQuicConn* conn, const char** here,
+	                                                    const char** peer);
 
 	/** @brief tests: drop this percentage (0-100) of the datagrams the engine sends and receives */
 	FREERDP_LOCAL void quic_set_test_loss(double percent);
