@@ -1174,11 +1174,17 @@ static void mutter_set_monitor_size(mutterShadowSubsystem* mutter)
 	}
 	else
 	{
-		MONITOR_DEF* monitor = &subsystem->monitors[subsystem->selectedMonitor];
-
-		/* the surface has the size of the frames */
-		monitor->right = monitor->left + (INT32)mutter->width - 1;
-		monitor->bottom = monitor->top + (INT32)mutter->height - 1;
+		/* GNOME's monitors keep their places; each recorded one has the size of its frames */
+		for (UINT32 i = 0; i < mutter->outputCount; i++)
+		{
+			const mutterOutput* output = &mutter->outputs[i];
+			if (!output->used || !output->haveFormat ||
+			    (output->monitor >= MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors))))
+				continue;
+			MONITOR_DEF* monitor = &subsystem->monitors[output->monitor];
+			monitor->right = monitor->left + (INT32)output->width - 1;
+			monitor->bottom = monitor->top + (INT32)output->height - 1;
+		}
 	}
 
 	MONITOR_DEF* virtualScreen = &subsystem->virtualScreen;
@@ -1258,8 +1264,8 @@ static void mutter_on_param_changed(void* data, uint32_t id, const struct spa_po
 		WLog_INFO(TAG, "stream: %" PRIu32 "x%" PRIu32 " %s", output->width, output->height,
 		          (info.format == SPA_VIDEO_FORMAT_BGRA) ? "BGRA" : "BGRx");
 
-	/* with several virtual monitors one of them may change in a desktop of the same size */
-	if (sized && (changed || (mutter->virtualMonitor && (mutter->outputCount > 1))))
+	/* with several monitors one of them may change in a desktop of the same size */
+	if (sized && (changed || (mutter->outputCount > 1)))
 	{
 		/* the monitor changed its mode: the clients get the new size */
 		mutter_set_monitor_size(mutter);
@@ -2024,7 +2030,11 @@ static void mutter_output_stop(mutterShadowSubsystem* mutter, mutterOutput* outp
 	output->reconnect = FALSE;
 	output->streamGone = FALSE;
 	output->connector[0] = '\0';
-	WLog_INFO(TAG, "output %" PRIu32 ": its virtual monitor is gone", output->index);
+	if (mutter->virtualMonitor)
+		WLog_INFO(TAG, "output %" PRIu32 ": its virtual monitor is gone", output->index);
+	else
+		WLog_INFO(TAG, "output %" PRIu32 ": no longer records %s", output->index,
+		          mutter->connectors[MIN(output->monitor, MUTTER_SHADOW_MAX_MONITORS - 1)]);
 }
 
 /* A new virtual monitor in the running session; its PipeWire node comes later and the
@@ -2049,7 +2059,11 @@ static BOOL mutter_output_start(mutterShadowSubsystem* mutter, mutterOutput* out
 	output->haveFormat = FALSE;
 	LeaveCriticalSection(&mutter->eiLock);
 
-	if (!mutter_record_monitor(mutter, output, ""))
+	/* a virtual monitor of its own, or one of GNOME's by its connector */
+	const char* connector =
+	    mutter->virtualMonitor ? ""
+	                           : mutter->connectors[MIN(output->monitor, MUTTER_SHADOW_MAX_MONITORS - 1)];
+	if (!mutter_record_monitor(mutter, output, connector))
 	{
 		mutter_output_stop(mutter, output);
 		return FALSE;
@@ -2068,11 +2082,14 @@ static BOOL mutter_output_start(mutterShadowSubsystem* mutter, mutterOutput* out
 		return FALSE;
 	}
 	sd_bus_error_free(&err);
-	WLog_INFO(TAG,
-	          "output %" PRIu32 ": a virtual monitor of %" PRIu32 "x%" PRIu32 " at %" PRId32
-	          ",%" PRId32 "%s",
-	          output->index, width, height, output->x, output->y,
-	          output->primary ? ", primary" : "");
+	if (mutter->virtualMonitor)
+		WLog_INFO(TAG,
+		          "output %" PRIu32 ": a virtual monitor of %" PRIu32 "x%" PRIu32 " at %" PRId32
+		          ",%" PRId32 "%s",
+		          output->index, width, height, output->x, output->y,
+		          output->primary ? ", primary" : "");
+	else
+		WLog_INFO(TAG, "output %" PRIu32 ": records %s", output->index, connector);
 	return TRUE;
 }
 
@@ -3947,7 +3964,10 @@ static void mutter_record_again(mutterShadowSubsystem* mutter, mutterOutput* out
 	WINPR_ASSERT(output);
 
 	output->streamGone = FALSE;
-	const char* connector = mutter->connectors[mutter->common.selectedMonitor];
+	const char* connector =
+	    mutter->connectors[mutter->virtualMonitor
+	                           ? mutter->common.selectedMonitor
+	                           : MIN(output->monitor, MUTTER_SHADOW_MAX_MONITORS - 1)];
 	if (mutter->virtualMonitor)
 		WLog_INFO(TAG, "Mutter ended the stream of output %" PRIu32 ": recording it again",
 		          output->index);
@@ -3995,70 +4015,135 @@ static void mutter_record_again(mutterShadowSubsystem* mutter, mutterOutput* out
 	}
 }
 
-/* A client picked another of GNOME's monitors (shadow_subsystem_apply_pick(), the server's
- * selectedMonitor set to it): its stream in the running session instead. The new stream is
- * started first and the old one stopped after, so a monitor that cannot be recorded leaves the
- * one shared before as it was. Its node comes with PipeWireStreamAdded (mutter_reconnect),
- * then its size (mutter_on_param_changed resizes the screen if it differs). */
+/* The recorded outputs' places in the desktop: their monitors' places in GNOME's layout, from
+ * the top left of the box around them */
+static void mutter_place_outputs(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+	const rdpShadowSubsystem* subsystem = &mutter->common;
+	const UINT32 monitors = MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors));
+
+	INT32 left = INT32_MAX;
+	INT32 top = INT32_MAX;
+	for (UINT32 i = 0; i < mutter->outputCount; i++)
+	{
+		const mutterOutput* output = &mutter->outputs[i];
+		if (!output->used || (output->monitor >= monitors))
+			continue;
+		left = MIN(left, subsystem->monitors[output->monitor].left);
+		top = MIN(top, subsystem->monitors[output->monitor].top);
+	}
+	/* the client threads map the pointer with the outputs' places */
+	EnterCriticalSection(&mutter->eiLock);
+	for (UINT32 i = 0; i < mutter->outputCount; i++)
+	{
+		mutterOutput* output = &mutter->outputs[i];
+		if (!output->used || (output->monitor >= monitors))
+			continue;
+		output->x = subsystem->monitors[output->monitor].left - left;
+		output->y = subsystem->monitors[output->monitor].top - top;
+		output->fullPaint = TRUE;
+	}
+	LeaveCriticalSection(&mutter->eiLock);
+}
+
+static void mutter_count_outputs(mutterShadowSubsystem* mutter)
+{
+	UINT32 last = 0;
+	for (UINT32 i = 0; i < MUTTER_SHADOW_MAX_MONITORS; i++)
+	{
+		if (mutter->outputs[i].used)
+			last = i + 1;
+	}
+	mutter->outputCount = last;
+}
+
+/* A client picked GNOME's monitors (shadow_subsystem_apply_pick(): the server's selected
+ * monitor, or monitorsMask with SHADOW_MONITORS_CHOICE_SOME): one stream per monitor in the
+ * running session. A monitor newly picked gets an output of its own and its stream is started
+ * first; only once every one started are the streams of the monitors left out stopped, so a
+ * monitor that cannot be recorded leaves what was shared as it was. Each node comes with
+ * PipeWireStreamAdded (mutter_reconnect), then its size (mutter_on_param_changed sizes the
+ * monitor and resizes the screen if the picture differs). */
 WINPR_ATTR_NODISCARD
-static BOOL mutter_shadow_pick_screens(rdpShadowSubsystem* subsystem, UINT32 selected,
-                                       WINPR_ATTR_UNUSED BOOL all)
+static BOOL mutter_shadow_pick_screens(rdpShadowSubsystem* subsystem, UINT32 selected, BOOL all)
 {
 	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
 	WINPR_ASSERT(mutter);
-	if (mutter->virtualMonitor || mutter->closed || (selected >= subsystem->numMonitors) ||
-	    (selected >= MUTTER_SHADOW_MAX_MONITORS))
+	const UINT32 monitors = MIN(subsystem->numMonitors, MUTTER_SHADOW_MAX_MONITORS);
+	if (mutter->virtualMonitor || mutter->closed || all || (selected >= monitors))
 		return FALSE;
-	mutterOutput* output = &mutter->outputs[0];
-	const char* connector = mutter->connectors[selected];
-
-	char* oldPath = output->streamPath;
-	sd_bus_slot* oldSlot = output->streamAddedSlot;
-	const BOOL oldHaveNode = output->haveNode;
-	output->streamPath = nullptr;
-	output->streamAddedSlot = nullptr;
-	/* the old node's removal is no reason to record it again */
-	output->haveNode = FALSE;
-
-	sd_bus_error err = SD_BUS_ERROR_NULL;
-	int started = -1;
-	if (mutter_record_monitor(mutter, output, connector))
-	{
-		output->awaitNode = TRUE;
-		started = sd_bus_call_method(mutter->bus, SC_NAME, output->streamPath, SC_STREAM_IFACE,
-		                             "Start", &err, nullptr, "");
-	}
-	if (started < 0)
-	{
-		char buffer[128] = WINPR_C_ARRAY_INIT;
-		WLog_WARN(TAG, "a client picked %s, which cannot be recorded (%s): kept the one shared",
-		          connector[0] ? connector : "the primary monitor",
-		          err.message
-		              ? err.message
-		              : winpr_strerror((started < 0) ? -started : EINVAL, buffer, sizeof(buffer)));
-		sd_bus_error_free(&err);
-		output->awaitNode = FALSE;
-		output->streamAddedSlot = sd_bus_slot_unref(output->streamAddedSlot);
-		free(output->streamPath);
-		output->streamPath = oldPath;
-		output->streamAddedSlot = oldSlot;
-		output->haveNode = oldHaveNode;
+	const rdpShadowServer* server = subsystem->server;
+	const UINT32 valid = (monitors >= 32) ? UINT32_MAX : ((1u << monitors) - 1u);
+	const UINT32 wanted =
+	    ((server && (server->monitorsChoice == SHADOW_MONITORS_CHOICE_SOME)) ? server->monitorsMask
+	                                                                         : (1u << selected)) &
+	    valid;
+	if (wanted == 0)
 		return FALSE;
-	}
-	sd_bus_error_free(&err);
+	const BOOL one = (wanted & (wanted - 1)) == 0;
 
-	(void)sd_bus_call_method(mutter->bus, SC_NAME, oldPath, SC_STREAM_IFACE, "Stop", nullptr,
-	                         nullptr, "");
-	(void)sd_bus_slot_unref(oldSlot);
-	free(oldPath);
-	/* no frame of the old monitor after this: the stream connects to the new node */
-	if (output->stream)
-		(void)pw_stream_disconnect(output->stream);
-	output->streamGone = FALSE;
-	output->fullPaint = TRUE;
-	WLog_INFO(TAG, "a client picked %s: recording it instead",
-	          connector[0] ? connector : "the primary monitor");
-	return TRUE;
+	UINT32 have = 0;
+	for (UINT32 i = 0; i < mutter->outputCount; i++)
+	{
+		if (mutter->outputs[i].used && (mutter->outputs[i].monitor < 32))
+			have |= 1u << mutter->outputs[i].monitor;
+	}
+
+	BOOL started[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+	BOOL ok = TRUE;
+	for (UINT32 m = 0; ok && (m < monitors); m++)
+	{
+		if (((wanted & ~have) & (1u << m)) == 0)
+			continue;
+		UINT32 k = 0;
+		while ((k < MUTTER_SHADOW_MAX_MONITORS) && mutter->outputs[k].used)
+			k++;
+		const char* connector = mutter->connectors[m];
+		if (k == MUTTER_SHADOW_MAX_MONITORS)
+		{
+			WLog_WARN(TAG, "a client picked %s: no output left to record it", connector);
+			ok = FALSE;
+			break;
+		}
+		mutterOutput* output = &mutter->outputs[k];
+		output->monitor = m;
+		output->primary = FALSE;
+		/* a place in the desktop once its node and size are there (mutter_place_outputs) */
+		output->x = 0;
+		output->y = 0;
+		const MONITOR_DEF* def = &subsystem->monitors[m];
+		if (!mutter_output_start(mutter, output, (UINT32)(def->right - def->left + 1),
+		                         (UINT32)(def->bottom - def->top + 1)))
+		{
+			WLog_WARN(TAG, "a client picked %s, which cannot be recorded: kept what was shared",
+			          connector[0] ? connector : "the primary monitor");
+			ok = FALSE;
+			break;
+		}
+		started[k] = TRUE;
+		mutter->outputCount = MAX(mutter->outputCount, k + 1);
+		WLog_INFO(TAG, "a client picked %s: recording it %s",
+		          connector[0] ? connector : "the primary monitor", one ? "instead" : "too");
+	}
+
+	for (UINT32 i = 0; i < MUTTER_SHADOW_MAX_MONITORS; i++)
+	{
+		mutterOutput* output = &mutter->outputs[i];
+		if (!output->used)
+			continue;
+		/* a failed pick undoes what it started; a pick taken stops the monitors left out */
+		const BOOL drop = ok ? (!started[i] && ((output->monitor >= 32) ||
+		                                        ((wanted & (1u << output->monitor)) == 0)))
+		                     : started[i];
+		if (drop)
+			mutter_output_stop(mutter, output);
+	}
+	mutter_count_outputs(mutter);
+	mutter_place_outputs(mutter);
+	/* the desktop keeps its last size until the new streams have theirs: their first format
+	 * compares with it (mutter_on_param_changed) */
+	return ok;
 }
 
 /* The new node is there: the same PipeWire stream connects to it */
@@ -4300,10 +4385,9 @@ static int mutter_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		WLog_DBG(TAG, "DisplayConfig.GetCurrentState");
 		count = mutter_list_monitors(mutter->bus, subsystem->monitors, mutter->connectors,
 		                             MUTTER_SHADOW_MAX_MONITORS);
-		/* one of GNOME's monitors, recorded by its connector: a client may pick another one
-		 * while connected (mutter_shadow_pick_screens); all of them in one picture needs more
-		 * than one stream, to come */
-		subsystem->LivePick = SHADOW_LIVE_PICK_ONE;
+		/* one of GNOME's monitors, recorded by its connector: a client may pick others while
+		 * connected (mutter_shadow_pick_screens), one stream each */
+		subsystem->LivePick = SHADOW_LIVE_PICK_ONE | SHADOW_LIVE_PICK_SOME;
 		subsystem->PickScreens = mutter_shadow_pick_screens;
 	}
 	if (count == 0)
@@ -4317,6 +4401,7 @@ static int mutter_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	subsystem->numMonitors = count;
 	if (subsystem->selectedMonitor >= count)
 		subsystem->selectedMonitor = 0;
+	mutter->outputs[0].monitor = subsystem->selectedMonitor;
 
 	const char* connector = mutter->connectors[subsystem->selectedMonitor];
 	if (!mutter_setup_sessions(mutter, connector))

@@ -88,6 +88,9 @@ struct mutter_output
 	UINT32 scaleFactor;
 	/* its monitor in GNOME (Meta-<n>), and when it was made, to tell which one that is */
 	char connector[MUTTER_SHADOW_CONNECTOR_SIZE];
+	/* GNOME's own monitors (not virtual): the one it records, the subsystem's monitors[] and
+	 * the subsystem's connectors[] index */
+	UINT32 monitor;
 	UINT64 createdSeq;
 
 	/* the check for changes Mutter left out of its damage (mutter_repair_missed_damage) */
