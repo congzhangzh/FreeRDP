@@ -273,11 +273,13 @@ int TestAstatsPdu(int argc, char* argv[])
 		sc[1].width = 1920;
 		sc[1].height = 1080;
 		Stream_ResetPosition(s);
-		CHECK(astats_write_screens(s, sc, ARRAYSIZE(sc)));
-		const size_t full = 5 + (1 + 19 + 4) + (1 + 19);
+		CHECK(astats_write_screens(s, 7, sc, ARRAYSIZE(sc)));
+		const size_t full = 9 + (1 + 19 + 4) + (1 + 19);
 		CHECK(Stream_GetPosition(s) == full);
 		{
-			const BYTE head[] = { 5,    0,    1, 0, 2,    23,   0, 0, 0, 0, 0,   0,   0,   0,  0,
+			/* type, version, list 7, count 2, entry 0: length 23, id 0, left 0, top 0 */
+			const BYTE head[] = { 5, 0, 1, 0, 7, 0, 0, 0, 2, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				                  /* width 2560, height 1440, primary and shared, "DP-1" */
 				                  0x00, 0x0a, 0, 0, 0xa0, 0x05, 0, 0, 3, 4, 'D', 'P', '-', '1' };
 			CHECK(memcmp(Stream_Buffer(s), head, sizeof(head)) == 0);
 		}
@@ -285,6 +287,7 @@ int TestAstatsPdu(int argc, char* argv[])
 		Stream_ResetPosition(s);
 		CHECK(astats_read(s, &pdu));
 		CHECK((pdu.pduType == ASTATS_PDU_SCREENS) && (pdu.screenCount == 2));
+		CHECK(pdu.screenList == 7);
 		CHECK((pdu.screens[0].width == 2560) && (pdu.screens[0].height == 1440));
 		CHECK((pdu.screens[0].flags == 3) && (strcmp(pdu.screens[0].name, "DP-1") == 0));
 		CHECK((pdu.screens[1].id == 1) && (pdu.screens[1].left == -1920));
@@ -310,21 +313,22 @@ int TestAstatsPdu(int argc, char* argv[])
 
 		ASTATS_SCREEN many[ASTATS_MAX_SCREENS + 1] = { 0 };
 		Stream_ResetPosition(s);
-		CHECK(!astats_write_screens(s, many, ARRAYSIZE(many)));
-		CHECK(astats_write_screens(s, many, ASTATS_MAX_SCREENS));
+		CHECK(!astats_write_screens(s, 1, many, ARRAYSIZE(many)));
+		CHECK(astats_write_screens(s, 1, many, ASTATS_MAX_SCREENS));
 
 		/* a newer server's entry: 2 more bytes after the name, then the next entry */
-		const BYTE newer[] = { 5, 0, 1, 0, 2, 21, 0, 0, 0, 0,    0,    0,  0, 0, 0, 1,
-			                   0, 0, 0, 1, 0, 0,  0, 1, 0, 0xee, 0xee, 19, 1, 0, 0, 0,
-			                   0, 0, 0, 0, 0, 2,  0, 0, 0, 2,    0,    0,  0, 0, 0 };
+		const BYTE newer[] = { 5, 0, 1, 0, 2, 0, 0, 0, 2, 21, 0, 0, 0,    0,    0,  0, 0,
+			                   0, 0, 1, 0, 0, 0, 1, 0, 0, 0,  1, 0, 0xee, 0xee, 19, 1, 0,
+			                   0, 0, 0, 0, 0, 0, 0, 2, 0, 0,  0, 2, 0,    0,    0,  0, 0 };
 		wStream sbuffer = { 0 };
 		CHECK(astats_read(Stream_StaticConstInit(&sbuffer, newer, sizeof(newer)), &pdu));
-		CHECK((pdu.screenCount == 2) && (pdu.screens[0].width == 1) && (pdu.screens[1].id == 1));
+		CHECK((pdu.screenList == 2) && (pdu.screenCount == 2));
+		CHECK((pdu.screens[0].width == 1) && (pdu.screens[1].id == 1));
 		CHECK((pdu.screens[1].width == 2) && (pdu.screens[1].height == 2));
 
 		/* an entry shorter than the fields every reader knows: refused */
-		const BYTE shortEntry[] = { 5, 0, 1, 0, 1, 18, 0, 0, 0, 0, 0, 0,
-			                        0, 0, 0, 1, 0, 0,  0, 1, 0, 0, 0, 1 };
+		const BYTE shortEntry[] = { 5, 0, 1, 0, 1, 0, 0, 0, 1, 18, 0, 0, 0, 0,
+			                        0, 0, 0, 0, 0, 1, 0, 0, 0, 1,  0, 0, 0, 1 };
 		CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, shortEntry, sizeof(shortEntry)), &pdu));
 	}
 

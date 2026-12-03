@@ -137,20 +137,23 @@ static inline size_t astats_screen_length(const ASTATS_SCREEN* screen)
 	return 1 + 4 + 4 + 4 + 4 + 1 + 1 + astats_name_length(screen->name);
 }
 
-/** a SCREENS PDU with count entries (at most ASTATS_MAX_SCREENS) */
+/** a SCREENS PDU, this connection's list number list, with count entries (at most
+ *  ASTATS_MAX_SCREENS) */
 WINPR_ATTR_NODISCARD
-static inline BOOL astats_write_screens(wStream* s, const ASTATS_SCREEN* screens, size_t count)
+static inline BOOL astats_write_screens(wStream* s, UINT32 list, const ASTATS_SCREEN* screens,
+                                        size_t count)
 {
 	WINPR_ASSERT(s);
 	if ((count > ASTATS_MAX_SCREENS) || (!screens && (count > 0)))
 		return FALSE;
-	size_t total = 5;
+	size_t total = 9;
 	for (size_t x = 0; x < count; x++)
 		total += 1 + astats_screen_length(&screens[x]);
 	if (!Stream_EnsureRemainingCapacity(s, total))
 		return FALSE;
 	Stream_Write_UINT16(s, ASTATS_PDU_SCREENS);
 	Stream_Write_UINT16(s, ASTATS_VERSION);
+	Stream_Write_UINT32(s, list);
 	Stream_Write_UINT8(s, (UINT8)count);
 	for (size_t x = 0; x < count; x++)
 	{
@@ -207,6 +210,7 @@ typedef struct
 	size_t abilityCount;
 	ASTATS_SCREEN screens[ASTATS_MAX_SCREENS];
 	size_t screenCount;
+	UINT32 screenList; /* the SCREENS list's number */
 } ASTATS_PDU;
 
 /* one SCREENS entry: its length byte, the fields this reader knows, the rest skipped */
@@ -328,8 +332,9 @@ static inline BOOL astats_read(wStream* s, ASTATS_PDU* pdu)
 		}
 		case ASTATS_PDU_SCREENS:
 		{
-			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 1))
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 5))
 				return FALSE;
+			Stream_Read_UINT32(s, pdu->screenList);
 			UINT8 count = 0;
 			Stream_Read_UINT8(s, count);
 			if (count > ASTATS_MAX_SCREENS)

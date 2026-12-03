@@ -1062,14 +1062,16 @@ void shadow_screens_check(rdpShadowClient* client)
 		return;
 
 	EnterCriticalSection(&client->vcmLock);
-	const BOOL sent = astats_server_context_screens(encoder->astats, now, count);
+	const BOOL sent = astats_server_context_screens(encoder->astats, told->list + 1, now, count);
 	LeaveCriticalSection(&client->vcmLock);
 	if (!sent)
 		return;
+	told->list++;
 	told->told = TRUE;
 	told->count = count;
 	memcpy(told->screens, now, sizeof(now));
-	WLog_DBG(TAG, "screens told the client: %" PRIuz " screen(s)", count);
+	WLog_DBG(TAG, "screens told the client: list %" PRIu32 ", %" PRIuz " screen(s)", told->list,
+	         count);
 #else
 	WINPR_UNUSED(client);
 #endif

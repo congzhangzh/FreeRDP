@@ -40,6 +40,7 @@ typedef struct
 {
 	GENERIC_DYNVC_PLUGIN base;
 	rdpContext* rdpcontext;
+	UINT32 screenList; /* the number of the server's newest list of screens, 0 none */
 } ASTATS_PLUGIN;
 
 /* The server's numbers go where the client's statistics are (rdpMetrics), so the overlay, the
@@ -125,6 +126,8 @@ static UINT astats_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 				(void)_snprintf(metrics->ServerScreens, sizeof(metrics->ServerScreens), "%s", line);
 				metrics->ServerScreensCount = (UINT32)shown;
 				metrics->ServerScreensUpdates++;
+				/* the list's number: a choice of screens names it */
+				astats->screenList = pdu->screenList;
 				WLog_INFO(TAG, "server screens: %s", (shown > 0) ? line : "none");
 				break;
 			}

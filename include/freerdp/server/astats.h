@@ -63,9 +63,10 @@ extern "C"
 	                                                 const ASTATS_ABILITY* abilities, size_t count);
 
 	/** sends ASTATS_PDU_SCREENS: the server's screens (count entries, at most
-	 *  ASTATS_MAX_SCREENS), when the channel opens and when they change. FALSE while the
-	 *  channel is not open. @since version 3.34.0 */
-	FREERDP_API BOOL astats_server_context_screens(astats_server_context* context,
+	 *  ASTATS_MAX_SCREENS) as this connection's list number list (from 1, one more at each new
+	 *  list), when the channel opens and when they change. FALSE while the channel is not
+	 *  open. @since version 3.34.0 */
+	FREERDP_API BOOL astats_server_context_screens(astats_server_context* context, UINT32 list,
 	                                               const ASTATS_SCREEN* screens, size_t count);
 
 	/** @return TRUE while the channel is open */

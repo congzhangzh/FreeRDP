@@ -53,7 +53,9 @@
  *    the codec's and the backend's names as in ASTATS_PDU_ENCODER. A newer server appends
  *    fields to an entry; a reader skips what it does not know by the length. Since 2026-12.
  *  - ASTATS_PDU_SCREENS, after the HELLO and again when they change: the server's screens,
- *    all of them, shared with this session or not. UINT8 count (at most ASTATS_MAX_SCREENS),
+ *    all of them, shared with this session or not. UINT32 list (this connection's number of
+ *    the list, from 1, one more at each new list: a choice of screens names the list it was
+ *    made from), UINT8 count (at most ASTATS_MAX_SCREENS),
  *    then count entries, each UINT8 length (the bytes after it), UINT8 id (the server's index,
  *    0 first), INT32 left, INT32 top, UINT32 width, UINT32 height (pixels, on the server's
  *    desktop), UINT8 flags (ASTATS_SCREEN_*), UINT8 length + a name (UTF-8, may be empty). A

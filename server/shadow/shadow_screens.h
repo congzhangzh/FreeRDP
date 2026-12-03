@@ -30,7 +30,8 @@
 /* what was told, per connection (rdpShadowEncoder::screensTold) */
 typedef struct
 {
-	BOOL told; /* a list was told */
+	BOOL told;   /* a list was told */
+	UINT32 list; /* its number, from 1 */
 	ASTATS_SCREEN screens[ASTATS_MAX_SCREENS];
 	size_t count;
 } SHADOW_SCREENS_TOLD;
