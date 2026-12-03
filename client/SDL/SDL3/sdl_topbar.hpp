@@ -42,6 +42,8 @@ class SdlTopBarPainter
 
 	/** Draw onto the renderer's current target, whose size is width x height pixels. */
 	void draw(sdl::topbar::TopBar& bar, int width, int height, float scale);
+	/** Another window than the bar's: its own handle only, the bar's frame untouched */
+	void drawHandle(int width, int height, float scale);
 
   private:
 	[[nodiscard]] bool ready(float scale);
@@ -49,6 +51,7 @@ class SdlTopBarPainter
 	[[nodiscard]] float measure(const std::string& value);
 	void clear();
 	void logLayout(const sdl::topbar::TopBar& bar);
+	void handle(const sdl::topbar::Rect& h, float scale);
 	void drawItems(const std::vector<sdl::topbar::Item>& items,
 	               const std::optional<size_t>& hovered, bool asking);
 

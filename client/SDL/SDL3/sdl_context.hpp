@@ -456,6 +456,7 @@ class SdlContext
 	Uint32 _topBarButtons = 0;
 	SdlWindow* topBarHost();
 	void topBarAttach(SDL_WindowID id);
+	void topBarSpread();
 	void topBarState();
 	void topBarRedraw();
 	void topBarSchedule();

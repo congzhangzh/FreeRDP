@@ -86,8 +86,20 @@ namespace sdl::topbar
 	{
 		_width = std::max(width, 0.0F);
 		_scale = (scale > 0.0F) ? scale : 1.0F;
-		const float w = std::round(handleWidth * _scale);
-		_handle = { std::floor((_width - w) / 2.0F), 0.0F, w, std::round(handleHeight * _scale) };
+		_handle = handleRect(_width, _scale);
+	}
+
+	Rect TopBar::handleRect(float width, float scale)
+	{
+		const float s = (scale > 0.0F) ? scale : 1.0F;
+		const float w = std::round(handleWidth * s);
+		return { std::floor((std::max(width, 0.0F) - w) / 2.0F), 0.0F, w,
+			     std::round(handleHeight * s) };
+	}
+
+	TopBar::Draw TopBar::drawFor(bool barsWindow) const
+	{
+		return (barsWindow && _open) ? Draw::Bar : Draw::Handle;
 	}
 
 	void TopBar::setState(State state)

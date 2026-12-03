@@ -144,11 +144,12 @@ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
     : _window(other._window), _videoOverlays(std::move(other._videoOverlays)),
       _renderer(other._renderer), _renderTarget(other._renderTarget),
       _gdiTexture(other._gdiTexture), _overlayPainter(std::move(other._overlayPainter)),
-      _topBar(other._topBar), _topBarPainter(std::move(other._topBarPainter)),
-      _gdiTextureW(other._gdiTextureW), _gdiTextureH(other._gdiTextureH),
-      _initialW(other._initialW), _initialH(other._initialH), _displayID(other._displayID),
-      _offset_x(other._offset_x), _offset_y(other._offset_y), _monitor(other._monitor),
-      _serverSource(other._serverSource), _serverClear(other._serverClear), _parked(other._parked)
+      _topBar(other._topBar), _barsWindow(other._barsWindow),
+      _topBarPainter(std::move(other._topBarPainter)), _gdiTextureW(other._gdiTextureW),
+      _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
+      _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
+      _monitor(other._monitor), _serverSource(other._serverSource),
+      _serverClear(other._serverClear), _parked(other._parked)
 {
 	other._videoOverlays.clear();
 	other._window = nullptr;
@@ -1006,14 +1007,20 @@ const char* SdlWindow::rendererName() const
 	return _renderer ? SDL_GetRendererName(_renderer) : nullptr;
 }
 
-void SdlWindow::setTopBar(sdl::topbar::TopBar* bar)
+void SdlWindow::setTopBar(sdl::topbar::TopBar* bar, bool barsWindow)
 {
 	_topBar = bar;
+	_barsWindow = barsWindow && bar;
 }
 
 bool SdlWindow::hasTopBar() const
 {
 	return _topBar != nullptr;
+}
+
+bool SdlWindow::barsWindow() const
+{
+	return _barsWindow;
 }
 
 void SdlWindow::drawTopBar()
@@ -1025,7 +1032,10 @@ void SdlWindow::drawTopBar()
 	int h = 0;
 	if (!SDL_GetCurrentRenderOutputSize(_renderer, &w, &h))
 		return;
-	_topBarPainter->draw(*_topBar, w, h, SDL_GetWindowDisplayScale(_window));
+	if (_barsWindow)
+		_topBarPainter->draw(*_topBar, w, h, SDL_GetWindowDisplayScale(_window));
+	else
+		_topBarPainter->drawHandle(w, h, SDL_GetWindowDisplayScale(_window));
 }
 
 void SdlWindow::drawOverlay(const SdlOverlay& overlay)

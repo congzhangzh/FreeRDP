@@ -154,8 +154,11 @@ class SdlWindow
 	void updateSurface(const SdlOverlay* overlay = nullptr);
 	[[nodiscard]] const char* rendererName() const;
 	/** The top bar to draw over this window at each present, nullptr for none */
-	void setTopBar(sdl::topbar::TopBar* bar);
+	/** The top bar; barsWindow: the window the pointer is in, which draws the bar itself (every
+	 * other window draws its own handle) */
+	void setTopBar(sdl::topbar::TopBar* bar, bool barsWindow);
 	[[nodiscard]] bool hasTopBar() const;
+	[[nodiscard]] bool barsWindow() const;
 
 	/** @brief redirected video `id`, drawn over the session at each present at `dst`
 	 *  (render coordinates), only in `clip` (render coordinates) when not empty: what the page
@@ -216,6 +219,7 @@ class SdlWindow
 	std::unique_ptr<SdlOverlayPainter> _overlayPainter;
 	/* the context's, while the pointer is in this window; drawn over everything */
 	sdl::topbar::TopBar* _topBar = nullptr;
+	bool _barsWindow = false;
 	std::unique_ptr<SdlTopBarPainter> _topBarPainter;
 	int _gdiTextureW = 0;
 	int _gdiTextureH = 0;

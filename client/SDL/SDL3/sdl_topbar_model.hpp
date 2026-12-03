@@ -98,6 +98,19 @@ namespace sdl::topbar
 
 		/** The window's size in pixels and its display scale; places the handle */
 		void setFrame(float width, float scale);
+		/** Where the handle sits in a window of that width and scale: what setFrame places for
+		 * the window the bar is in, and what every other window draws without touching the
+		 * bar's own frame */
+		[[nodiscard]] static Rect handleRect(float width, float scale);
+
+		/** What a window draws: the window the pointer is in (the bar's) draws the open bar
+		 * when it is open; every other window, and the bar's own while closed, its handle */
+		enum class Draw
+		{
+			Handle,
+			Bar
+		};
+		[[nodiscard]] Draw drawFor(bool barsWindow) const;
 		void setState(State state);
 		/** Lays the items out with the painter's font */
 		void layout(const Measure& measure);

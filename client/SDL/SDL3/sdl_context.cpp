@@ -691,6 +691,7 @@ bool SdlContext::createWindows()
 		if (!_topBar)
 			_topBar = std::make_unique<sdl::topbar::TopBar>(_topBarMode == TopBarMode::Pinned);
 		topBarAttach(_windows.begin()->first);
+		topBarSpread();
 	}
 
 	/* /multimon on Wayland: a window stays fullscreen on its own display (keepFullscreenDisplay) */
@@ -889,6 +890,7 @@ void SdlContext::applyScreenWindows()
 	_extraWindows = keep;
 	if (_topBar && !topBarHost())
 		topBarAttach(main->id());
+	topBarSpread(); /* a new window gets its handle */
 
 	_followsServer = !plan.windows.empty();
 	if (!_followsServer)
@@ -1770,21 +1772,31 @@ SdlWindow* SdlContext::topBarHost()
 	return getWindowForId(_topBarWindow);
 }
 
+/* the bar goes to the window the pointer is in; the others keep their handle */
 void SdlContext::topBarAttach(SDL_WindowID id)
 {
-	if (!_topBar || (id == _topBarWindow))
-		return;
-	auto* old = topBarHost();
-	auto* next = getWindowForId(id);
-	if (!next)
+	if (!_topBar || (id == _topBarWindow) || !getWindowForId(id))
 		return;
 	_topBarWindow = id;
-	if (old)
+	topBarSpread();
+}
+
+/* every window has the bar: the pointer's draws it, each other one its own handle, so a window
+ * of its own per server screen (/server-screens:...,windows) or per client screen (/multimon)
+ * shows where the bar is. One bar state: it opens where the pointer rests. */
+void SdlContext::topBarSpread()
+{
+	if (!_topBar)
+		return;
+	for (auto& [id, window] : _windows)
 	{
-		old->setTopBar(nullptr);
-		old->updateSurface((old == overlayWindow()) ? &_overlay : nullptr);
+		const bool bars = (id == _topBarWindow);
+		if (window.hasTopBar() && (window.barsWindow() == bars))
+			continue;
+		window.setTopBar(_topBar.get(), bars);
+		if (!bars && isConnected())
+			window.updateSurface((&window == overlayWindow()) ? &_overlay : nullptr);
 	}
-	next->setTopBar(_topBar.get());
 	topBarRedraw();
 }
 

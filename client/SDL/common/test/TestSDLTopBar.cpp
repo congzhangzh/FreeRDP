@@ -339,12 +339,47 @@ static int checkNarrow()
 	return 0;
 }
 
+/* A window per screen (/server-screens:...,windows, /multimon): each window has its own handle,
+ * placed for its own width; the open bar is drawn only in the window the pointer is in, and the
+ * others' handles never move the bar's own frame (the product owner, 20261203.2: with a pin, only
+ * the second window showed anything) */
+static int checkEachWindow()
+{
+	/* the handle another window draws is where the bar's own window has it, for its width */
+	auto bar = laidOut();
+	CHECK(TopBar::handleRect(1280.0F, 1.0F).x == bar.handle().x);
+	CHECK(TopBar::handleRect(1280.0F, 1.0F).w == bar.handle().w);
+	const auto wide = TopBar::handleRect(1920.0F, 1.0F);
+	CHECK(midX(wide) == 960.0F);
+	CHECK(midX(bar.handle()) == 640.0F); /* untouched by another window's */
+	const auto hidpi = TopBar::handleRect(2560.0F, 2.0F);
+	CHECK((hidpi.w == 2.0F * bar.handle().w) && (hidpi.h == 2.0F * bar.handle().h));
+	CHECK(midX(hidpi) == 1280.0F);
+	CHECK((hidpi.x == std::floor(hidpi.x)) && (wide.x == std::floor(wide.x))); /* whole pixels */
+	CHECK(TopBar::handleRect(0.0F, 0.0F).w > 0.0F);
+
+	/* closed: every window draws its handle, the bar's own too */
+	CHECK(bar.drawFor(true) == TopBar::Draw::Handle);
+	CHECK(bar.drawFor(false) == TopBar::Draw::Handle);
+	/* open: the bar in the pointer's window only */
+	std::ignore = bar.motion(midX(bar.handle()), 1.0F, 0);
+	std::ignore = bar.tick(TopBar::openMs);
+	CHECK(bar.open());
+	CHECK(bar.drawFor(true) == TopBar::Draw::Bar);
+	CHECK(bar.drawFor(false) == TopBar::Draw::Handle);
+	/* pinned: open from the start, the same rule */
+	auto pinned = laidOut(true);
+	CHECK(pinned.drawFor(true) == TopBar::Draw::Bar);
+	CHECK(pinned.drawFor(false) == TopBar::Draw::Handle);
+	return 0;
+}
+
 int TestSDLTopBar(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
 	for (auto* check : { checkHandle, checkHide, checkItems, checkDisconnect, checkScreens,
-	                     checkShortPair, checkNarrow })
+	                     checkShortPair, checkNarrow, checkEachWindow })
 	{
 		const int rc = check();
 		if (rc != 0)
