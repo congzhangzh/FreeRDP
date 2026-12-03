@@ -138,8 +138,10 @@ int main(int argc, char** argv)
 		  "[experimental] Also listen for RDP over QUIC on UDP <port> (default 3387; our own "
 		  "transport, clients ask with /quic)" },
 		{ "quic-cc", COMMAND_LINE_VALUE_REQUIRED, "bbr|cubic|reno", nullptr, nullptr, -1, nullptr,
-		  "[experimental] QUIC congestion control the picture is sent with, for clients that "
-		  "name none: bbr unless named (a client's /quic-cc comes first)" },
+		  "[experimental] QUIC congestion control the picture is sent with, for clients that name "
+		  "none: bbr unless named (a client's /quic-cc comes first). bbr keeps the picture smooth "
+		  "on a lossy link (Wi-Fi, mobile, long distance); on a slow link shared with others' "
+		  "downloads it takes most of it, there cubic leaves them room" },
 #endif
 #if defined(WITH_GFX_AV1)
 		{ "gfx-av1", COMMAND_LINE_VALUE_OPTIONAL, "[:profile:[low|high|0|1]|off]", BoolValueTrue,

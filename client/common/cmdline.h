@@ -418,9 +418,11 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "[experimental] RDP over QUIC on UDP <port> (default 3387), our own transport: the server "
 	  "must offer it. TCP when nothing answers there" },
 	{ "quic-cc", COMMAND_LINE_VALUE_REQUIRED, "bbr|cubic|reno", nullptr, nullptr, -1, nullptr,
-	  "[experimental] QUIC congestion control: this client's, and the one the server must send "
-	  "the picture with, or the connection is refused (no TCP then). Without it the server "
-	  "chooses (its /quic-cc)" },
+	  "[experimental] QUIC congestion control, this client's and the picture's: the server sends "
+	  "with it or the connection is refused (no TCP then); without it the server chooses (bbr "
+	  "unless its admin set another). bbr keeps the picture smooth on a lossy link (Wi-Fi, mobile, "
+	  "long distance); on a slow link shared with others' downloads it takes most of it, there "
+	  "cubic leaves them room" },
 #endif
 	{ "nego", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 	  "protocol security negotiation" },

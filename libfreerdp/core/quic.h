@@ -103,6 +103,13 @@ extern "C"
 	FREERDP_LOCAL BOOL quic_conn_get_congestion_control(rdpQuicConn* conn, const char** here,
 	                                                    const char** peer);
 
+	/** @brief a client that named a congestion control (named, as logged: "BBRv3", "CUBIC", "Reno")
+	 * and a server that answered with answer (nullptr: an older server that does not say): TRUE and
+	 * why (what the user can do) if the client must refuse the connection */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_cc_refused(const char* named, const char* answer, char* why,
+	                                   size_t size);
+
 	/** @brief tests: drop this percentage (0-100) of the datagrams the engine sends and receives */
 	FREERDP_LOCAL void quic_set_test_loss(double percent);
 
