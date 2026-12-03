@@ -20,6 +20,7 @@
 #ifndef FREERDP_INT_ASTATS_COMMON_H
 #define FREERDP_INT_ASTATS_COMMON_H
 
+#include <stdio.h>
 #include <string.h>
 
 #include <winpr/assert.h>
@@ -90,6 +91,46 @@ static inline BOOL astats_write_encoder(wStream* s, const ASTATS_ENCODER* encode
 	return TRUE;
 }
 
+/* one ABILITIES entry's bytes after its length byte */
+static inline size_t astats_ability_length(const ASTATS_ABILITY* a)
+{
+	return 5 + 1 + astats_name_length(a->encoder.codec) + 1 +
+	       astats_name_length(a->encoder.backend);
+}
+
+/** an ABILITIES PDU with count entries (at most ASTATS_MAX_ABILITIES; 0 says "none") */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_write_abilities(wStream* s, const ASTATS_ABILITY* abilities, size_t count)
+{
+	WINPR_ASSERT(s);
+	if ((count > ASTATS_MAX_ABILITIES) || (!abilities && (count > 0)))
+		return FALSE;
+	size_t total = 5;
+	for (size_t x = 0; x < count; x++)
+		total += 1 + astats_ability_length(&abilities[x]);
+	if (!Stream_EnsureRemainingCapacity(s, total))
+		return FALSE;
+	Stream_Write_UINT16(s, ASTATS_PDU_ABILITIES);
+	Stream_Write_UINT16(s, ASTATS_VERSION);
+	Stream_Write_UINT8(s, (UINT8)count);
+	for (size_t x = 0; x < count; x++)
+	{
+		const ASTATS_ABILITY* a = &abilities[x];
+		const size_t codec = astats_name_length(a->encoder.codec);
+		const size_t backend = astats_name_length(a->encoder.backend);
+		Stream_Write_UINT8(s, (UINT8)astats_ability_length(a));
+		Stream_Write_UINT16(s, a->encoder.chroma);
+		Stream_Write_UINT8(s, a->encoder.bitDepth);
+		Stream_Write_UINT8(s, a->encoder.hardware);
+		Stream_Write_UINT8(s, a->flags);
+		Stream_Write_UINT8(s, (UINT8)codec);
+		Stream_Write(s, a->encoder.codec, codec);
+		Stream_Write_UINT8(s, (UINT8)backend);
+		Stream_Write(s, a->encoder.backend, backend);
+	}
+	return TRUE;
+}
+
 /* a name for the client's overlay: up to ASTATS_NAME_MAX bytes kept, the rest skipped, control
  * characters shown as '?' */
 WINPR_ATTR_NODISCARD
@@ -124,7 +165,35 @@ typedef struct
 	ASTATS_ENCODER encoder;
 	ASTATS_VALUE values[ASTATS_MAX_VALUES];
 	size_t count;
+	ASTATS_ABILITY abilities[ASTATS_MAX_ABILITIES];
+	size_t abilityCount;
 } ASTATS_PDU;
+
+/* one ABILITIES entry: its length byte, the fields this reader knows, the rest skipped */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_read_ability(wStream* s, ASTATS_ABILITY* a)
+{
+	WINPR_ASSERT(s);
+	WINPR_ASSERT(a);
+	if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 1))
+		return FALSE;
+	UINT8 len = 0;
+	Stream_Read_UINT8(s, len);
+	if ((len < 7) || !Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, len))
+		return FALSE;
+	/* the entry alone, so a name cannot run into the next entry */
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	wStream* e = Stream_StaticConstInit(&sbuffer, Stream_ConstPointer(s), len);
+	if (!e)
+		return FALSE;
+	Stream_Seek(s, len);
+	Stream_Read_UINT16(e, a->encoder.chroma);
+	Stream_Read_UINT8(e, a->encoder.bitDepth);
+	Stream_Read_UINT8(e, a->encoder.hardware);
+	Stream_Read_UINT8(e, a->flags);
+	return astats_read_name(e, a->encoder.codec, sizeof(a->encoder.codec)) &&
+	       astats_read_name(e, a->encoder.backend, sizeof(a->encoder.backend));
+}
 
 /** Reads one PDU. A type it does not know is read as that type with nothing in it; the ids
  *  are read as they come, known or not (the reader keeps the ones it knows).
@@ -175,9 +244,79 @@ static inline BOOL astats_read(wStream* s, ASTATS_PDU* pdu)
 			Stream_Read_UINT8(s, pdu->encoder.hardware);
 			return astats_read_name(s, pdu->encoder.codec, sizeof(pdu->encoder.codec)) &&
 			       astats_read_name(s, pdu->encoder.backend, sizeof(pdu->encoder.backend));
+		case ASTATS_PDU_ABILITIES:
+		{
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 1))
+				return FALSE;
+			UINT8 count = 0;
+			Stream_Read_UINT8(s, count);
+			if (count > ASTATS_MAX_ABILITIES)
+				return FALSE;
+			for (size_t x = 0; x < count; x++)
+			{
+				if (!astats_read_ability(s, &pdu->abilities[x]))
+					return FALSE;
+			}
+			pdu->abilityCount = count;
+			return TRUE;
+		}
 		default:
 			return TRUE;
 	}
+}
+
+/* a name in an abilities line: ';', '(' and ')' would break its split, shown as '_' */
+static inline void astats_abilities_name(char* dst, size_t size, const char* name)
+{
+	(void)_snprintf(dst, size, "%s", name ? name : "");
+	for (char* c = dst; *c; c++)
+	{
+		if ((*c == ';') || (*c == '(') || (*c == ')'))
+			*c = '_';
+	}
+}
+
+/** the abilities as one line for the client's statistics and log, entries joined by "; ":
+ *  "HEVC 4:4:4 10-bit: Kvazaar (software); AV1 4:2:0 8-bit: libaom (software, off)". A
+ *  line that does not fit is cut at an entry. @return the entries written */
+static inline size_t astats_abilities_text(const ASTATS_ABILITY* abilities, size_t count,
+                                           char* line, size_t size)
+{
+	WINPR_ASSERT(line);
+	WINPR_ASSERT(size > 0);
+	line[0] = '\0';
+	size_t used = 0;
+	size_t written = 0;
+	for (size_t x = 0; abilities && (x < count); x++)
+	{
+		const ASTATS_ABILITY* a = &abilities[x];
+		char codec[ASTATS_NAME_MAX + 1] = WINPR_C_ARRAY_INIT;
+		char backend[ASTATS_NAME_MAX + 1] = WINPR_C_ARRAY_INIT;
+		astats_abilities_name(codec, sizeof(codec), a->encoder.codec);
+		astats_abilities_name(backend, sizeof(backend), a->encoder.backend);
+		const char* chroma = "?";
+		if (a->encoder.chroma == 420)
+			chroma = "4:2:0";
+		else if (a->encoder.chroma == 444)
+			chroma = "4:4:4";
+		const char* hardware = "unknown";
+		if (a->encoder.hardware == 1)
+			hardware = "software";
+		else if (a->encoder.hardware == 2)
+			hardware = "hardware";
+		const int n =
+		    _snprintf(&line[used], size - used, "%s%s %s %" PRIu8 "-bit: %s (%s%s)",
+		              (written > 0) ? "; " : "", codec, chroma, a->encoder.bitDepth, backend,
+		              hardware, ((a->flags & ASTATS_ABILITY_ON) != 0) ? "" : ", off");
+		if ((n < 0) || ((size_t)n >= size - used))
+		{
+			line[used] = '\0';
+			break;
+		}
+		used += (size_t)n;
+		written++;
+	}
+	return written;
 }
 
 #endif /* FREERDP_INT_ASTATS_COMMON_H */

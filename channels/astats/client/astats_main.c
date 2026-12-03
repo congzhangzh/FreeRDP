@@ -103,6 +103,20 @@ static UINT astats_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 				         pdu->encoder.codec, pdu->encoder.chroma, pdu->encoder.bitDepth,
 				         pdu->encoder.backend, pdu->encoder.hardware);
 				break;
+			case ASTATS_PDU_ABILITIES:
+			{
+				char line[sizeof(metrics->ServerAbilities)] = WINPR_C_ARRAY_INIT;
+				const size_t shown =
+				    astats_abilities_text(pdu->abilities, pdu->abilityCount, line, sizeof(line));
+				/* the line and count first, the number of lists last: a reader that sees it
+				 * go up sees that list */
+				(void)_snprintf(metrics->ServerAbilities, sizeof(metrics->ServerAbilities), "%s",
+				                line);
+				metrics->ServerAbilitiesCount = (UINT32)shown;
+				metrics->ServerAbilitiesUpdates++;
+				WLog_INFO(TAG, "server can: %s", (shown > 0) ? line : "no video codec");
+				break;
+			}
 			default:
 				break;
 		}

@@ -66,6 +66,8 @@ enum
 	STATS_SERVER_ENCODER_CHROMA = STATS_SERVER_GFX_END, /* ASTATS_PDU_ENCODER */
 	STATS_SERVER_ENCODER_BIT_DEPTH,
 	STATS_SERVER_ENCODER_HARDWARE,
+	STATS_SERVER_ABILITIES_COUNT, /* ASTATS_PDU_ABILITIES */
+	STATS_SERVER_ABILITIES_UPDATES,
 	STATS_GFX_CAPS_VERSION,
 	STATS_GFX_CAPS_FLAGS,
 	STATS_GFX_SURFACES,
@@ -122,6 +124,8 @@ static const char* const sessionNames[] = { "NETWORK_BYTES_RECEIVED",
 	                                        "SERVER_ENCODER_CHROMA",
 	                                        "SERVER_ENCODER_BIT_DEPTH",
 	                                        "SERVER_ENCODER_HARDWARE",
+	                                        "SERVER_ABILITIES_COUNT",
+	                                        "SERVER_ABILITIES_UPDATES",
 	                                        "GFX_CAPS_VERSION",
 	                                        "GFX_CAPS_FLAGS",
 	                                        "RDPGFX_SURFACES",
@@ -145,12 +149,13 @@ enum
 	STRINGS_SERVER_CONNECTION_ID,
 	STRINGS_SERVER_ENCODER_CODEC,
 	STRINGS_SERVER_ENCODER,
+	STRINGS_SERVER_ABILITIES,
 	STRINGS_MAX
 };
 
-static const char* const stringNames[] = { "SERVER_HOSTNAME", "SERVER_CERT_CN",
+static const char* const stringNames[] = { "SERVER_HOSTNAME",      "SERVER_CERT_CN",
 	                                       "SERVER_CONNECTION_ID", "SERVER_ENCODER_CODEC",
-	                                       "SERVER_ENCODER" };
+	                                       "SERVER_ENCODER",       "SERVER_ABILITIES" };
 
 static uint64_t network_value(const rdpContext* context, size_t index)
 {
@@ -237,6 +242,10 @@ static uint64_t server_encoder_value(const rdpContext* context, size_t index)
 			return metrics->ServerEncoderBitDepth;
 		case STATS_SERVER_ENCODER_HARDWARE:
 			return metrics->ServerEncoderHardware;
+		case STATS_SERVER_ABILITIES_COUNT:
+			return metrics->ServerAbilitiesCount;
+		case STATS_SERVER_ABILITIES_UPDATES:
+			return metrics->ServerAbilitiesUpdates;
 		default:
 			return 0;
 	}
@@ -384,7 +393,7 @@ uint64_t freerdp_client_stats_value_for_index(const rdpContext* context, size_t 
 		return server_value(context, index);
 	if (index < STATS_SERVER_GFX_END)
 		return server_gfx_value(context, index);
-	if (index <= STATS_SERVER_ENCODER_HARDWARE)
+	if (index <= STATS_SERVER_ABILITIES_UPDATES)
 		return server_encoder_value(context, index);
 
 #if defined(CHANNEL_RDPGFX_CLIENT)
@@ -432,6 +441,12 @@ const char* freerdp_client_stats_string_value_for_index(const rdpContext* contex
 		case STRINGS_SERVER_ENCODER:
 			return (context->metrics && (context->metrics->ServerEncoderBackend[0] != '\0'))
 			           ? context->metrics->ServerEncoderBackend
+			           : nullptr;
+		case STRINGS_SERVER_ABILITIES:
+			/* what the server can encode (FreeRDP::Advanced::Stats): nullptr until it told
+			 * (SERVER_ABILITIES_UPDATES 0), "" when it told it can encode no video codec */
+			return (context->metrics && (context->metrics->ServerAbilitiesUpdates > 0))
+			           ? context->metrics->ServerAbilities
 			           : nullptr;
 		default:
 			return nullptr;
@@ -728,7 +743,9 @@ static uint64_t web_surfaces_ns = 0;
  * redirection) while the page stays attached, so the page never reads them itself. */
 #define WEB_SERVER_VALUES (STATS_SERVER_PORT + 1 - STATS_RDP_VERSION)
 static uint64_t web_server[WEB_SERVER_VALUES] = WINPR_C_ARRAY_INIT;
-static char web_strings[STRINGS_MAX][256] = WINPR_C_ARRAY_INIT;
+/* SERVER_ABILITIES is the longest: up to 32 entries (rdpMetrics::ServerAbilities) */
+#define WEB_STRING_SIZE 2048
+static char web_strings[STRINGS_MAX][WEB_STRING_SIZE] = WINPR_C_ARRAY_INIT;
 
 /* with the lock held */
 static void web_clear(void)
@@ -762,7 +779,9 @@ static UINT web_end_frame(RdpgfxClientContext* context, const RDPGFX_END_FRAME_P
 	(void)pthread_mutex_unlock(&web_lock);
 
 	uint64_t server[WEB_SERVER_VALUES] = WINPR_C_ARRAY_INIT;
-	char strings[STRINGS_MAX][256] = WINPR_C_ARRAY_INIT;
+	/* static, not on the stack (12 KiB): only this thread (the graphics channel's) writes it */
+	static char strings[STRINGS_MAX][WEB_STRING_SIZE] = WINPR_C_ARRAY_INIT;
+	memset(strings, 0, sizeof(strings));
 	if (session)
 	{
 		for (size_t x = 0; x < WEB_SERVER_VALUES; x++)
@@ -895,7 +914,7 @@ EMSCRIPTEN_KEEPALIVE const char* freerdp_web_info_name(size_t index)
 EMSCRIPTEN_KEEPALIVE const char* freerdp_web_info_value(size_t index);
 EMSCRIPTEN_KEEPALIVE const char* freerdp_web_info_value(size_t index)
 {
-	static char value[512] = WINPR_C_ARRAY_INIT;
+	static char value[2048] = WINPR_C_ARRAY_INIT;
 	return client_stats_web_string(index, value, sizeof(value));
 }
 

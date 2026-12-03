@@ -134,6 +134,130 @@ int TestAstatsPdu(int argc, char* argv[])
 		CHECK(Stream_GetPosition(s) == 10 + ASTATS_NAME_MAX);
 	}
 
+	/* ABILITIES: written and read back, an empty list, an entry a newer server made longer, an
+	 * old reader's view (an unknown type skipped), cut short and too many refused */
+	{
+		ASTATS_ABILITY a[2] = { 0 };
+		a[0].encoder.chroma = 444;
+		a[0].encoder.bitDepth = 10;
+		a[0].encoder.hardware = 1;
+		a[0].flags = ASTATS_ABILITY_ON;
+		(void)strcpy(a[0].encoder.codec, "HEVC");
+		(void)strcpy(a[0].encoder.backend, "Kvazaar");
+		a[1].encoder.chroma = 420;
+		a[1].encoder.bitDepth = 8;
+		a[1].encoder.hardware = 2;
+		(void)strcpy(a[1].encoder.codec, "AV1");
+		(void)strcpy(a[1].encoder.backend, "VA-API");
+		Stream_ResetPosition(s);
+		CHECK(astats_write_abilities(s, a, ARRAYSIZE(a)));
+		const size_t full = 5 + (1 + 5 + 1 + 4 + 1 + 7) + (1 + 5 + 1 + 3 + 1 + 6);
+		CHECK(Stream_GetPosition(s) == full);
+		{
+			const BYTE head[] = { 4, 0, 1, 0, 2, 18, 0xbc, 1, 10, 1, 1, 4, 'H', 'E', 'V', 'C' };
+			CHECK(memcmp(Stream_Buffer(s), head, sizeof(head)) == 0);
+		}
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu));
+		CHECK((pdu.pduType == ASTATS_PDU_ABILITIES) && (pdu.abilityCount == 2));
+		CHECK((pdu.abilities[0].encoder.chroma == 444) &&
+		      (pdu.abilities[0].encoder.bitDepth == 10));
+		CHECK((pdu.abilities[0].encoder.hardware == 1) && (pdu.abilities[0].flags == 1));
+		CHECK(strcmp(pdu.abilities[0].encoder.codec, "HEVC") == 0);
+		CHECK(strcmp(pdu.abilities[0].encoder.backend, "Kvazaar") == 0);
+		CHECK((pdu.abilities[1].encoder.hardware == 2) && (pdu.abilities[1].flags == 0));
+		CHECK(strcmp(pdu.abilities[1].encoder.backend, "VA-API") == 0);
+		CHECK(Stream_GetRemainingLength(s) == 0);
+
+		/* cut short anywhere: refused */
+		for (size_t cut = 1; cut < full; cut++)
+		{
+			Stream_ResetPosition(s);
+			Stream_SetLength(s, full - cut);
+			CHECK(!astats_read(s, &pdu));
+		}
+
+		/* an empty list is a list */
+		Stream_ResetPosition(s);
+		CHECK(astats_write_abilities(s, nullptr, 0));
+		CHECK(Stream_GetPosition(s) == 5);
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu));
+		CHECK((pdu.pduType == ASTATS_PDU_ABILITIES) && (pdu.abilityCount == 0));
+
+		/* more entries than allowed: refused, by the writer and the reader */
+		ASTATS_ABILITY many[ASTATS_MAX_ABILITIES + 1] = { 0 };
+		Stream_ResetPosition(s);
+		CHECK(!astats_write_abilities(s, many, ARRAYSIZE(many)));
+		{
+			const BYTE tooMany[] = { 4, 0, 1, 0, ASTATS_MAX_ABILITIES + 1 };
+			wStream sbuffer = { 0 };
+			CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, tooMany, sizeof(tooMany)), &pdu));
+		}
+	}
+
+	/* ABILITIES from a newer server: an entry with 3 more bytes after the names, then a second
+	 * entry; the reader keeps what it knows and finds the second entry */
+	{
+		const BYTE newer[] = { 4, 0, 1, 0, 2,
+			                   /* entry 1: 5 + 2 + 2 + 3 extra = 12 */
+			                   12, 0xa4, 1, 8, 1, 1, 1, 'X', 1, 'y', 0xee, 0xee, 0xee,
+			                   /* entry 2: 5 + 2 + 2 = 9 */
+			                   9, 0xbc, 1, 8, 2, 0, 1, 'Z', 1, 'w' };
+		wStream sbuffer = { 0 };
+		CHECK(astats_read(Stream_StaticConstInit(&sbuffer, newer, sizeof(newer)), &pdu));
+		CHECK(pdu.abilityCount == 2);
+		CHECK((pdu.abilities[0].encoder.chroma == 420) &&
+		      (strcmp(pdu.abilities[0].encoder.codec, "X") == 0));
+		CHECK(strcmp(pdu.abilities[0].encoder.backend, "y") == 0);
+		CHECK((pdu.abilities[1].encoder.chroma == 444) && (pdu.abilities[1].encoder.hardware == 2));
+		CHECK(strcmp(pdu.abilities[1].encoder.codec, "Z") == 0);
+
+		/* a name that claims more than its entry holds: refused, not read from the next entry */
+		const BYTE bad[] = { 4,   0, 1,    0, 2, 7, 0xa4, 1, 8,   1, 1,  9,
+			                 'X', 9, 0xbc, 1, 8, 2, 0,    1, 'Z', 1, 'w' };
+		CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, bad, sizeof(bad)), &pdu));
+	}
+
+	/* an old reader: type 4 is a type it does not know, read as nothing, and the next PDU
+	 * still reads (each PDU is its own channel message) */
+	{
+		const BYTE unknown[] = { 9, 0, 1, 0, 2, 12, 0xa4, 1, 8, 1, 1, 1, 'X', 1, 'y' };
+		wStream sbuffer = { 0 };
+		CHECK(astats_read(Stream_StaticConstInit(&sbuffer, unknown, sizeof(unknown)), &pdu));
+		CHECK((pdu.pduType == 9) && (pdu.abilityCount == 0) && (pdu.count == 0));
+	}
+
+	/* the abilities line: chroma and depth spelled, ", off" for what the settings do not
+	 * offer, names cleaned of the split characters, a line too small cut at an entry */
+	{
+		ASTATS_ABILITY a[3] = { 0 };
+		a[0].encoder.chroma = 444;
+		a[0].encoder.bitDepth = 10;
+		a[0].encoder.hardware = 1;
+		a[0].flags = ASTATS_ABILITY_ON;
+		(void)strcpy(a[0].encoder.codec, "HEVC");
+		(void)strcpy(a[0].encoder.backend, "Kvazaar");
+		a[1].encoder.chroma = 420;
+		a[1].encoder.bitDepth = 8;
+		a[1].encoder.hardware = 2;
+		(void)strcpy(a[1].encoder.codec, "AV1");
+		(void)strcpy(a[1].encoder.backend, "VA-API (i;x)");
+		a[2].encoder.bitDepth = 8;
+		(void)strcpy(a[2].encoder.codec, "X");
+		char line[256] = { 0 };
+		CHECK(astats_abilities_text(a, 3, line, sizeof(line)) == 3);
+		CHECK(strcmp(line, "HEVC 4:4:4 10-bit: Kvazaar (software); AV1 4:2:0 8-bit: VA-API "
+		                   "_i_x_ (hardware, off); X ? 8-bit:  (unknown, off)") == 0);
+		char small[48] = { 0 };
+		CHECK(astats_abilities_text(a, 3, small, sizeof(small)) == 1);
+		CHECK(strcmp(small, "HEVC 4:4:4 10-bit: Kvazaar (software)") == 0);
+		CHECK(astats_abilities_text(nullptr, 0, small, sizeof(small)) == 0);
+		CHECK(small[0] == '\0');
+	}
+
 	/* the writer refuses more than a report may carry */
 	{
 		ASTATS_VALUE values[ASTATS_MAX_VALUES + 1] = { 0 };

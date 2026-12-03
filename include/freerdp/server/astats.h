@@ -56,6 +56,12 @@ extern "C"
 	FREERDP_API BOOL astats_server_context_encoder(astats_server_context* context,
 	                                               const ASTATS_ENCODER* encoder);
 
+	/** sends ASTATS_PDU_ABILITIES: what the server can encode (count entries, at most
+	 *  ASTATS_MAX_ABILITIES), when it is first known and when it changes. FALSE while the
+	 *  channel is not open. @since version 3.34.0 */
+	FREERDP_API BOOL astats_server_context_abilities(astats_server_context* context,
+	                                                 const ASTATS_ABILITY* abilities, size_t count);
+
 	/** @return TRUE while the channel is open */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL astats_server_context_is_open(const astats_server_context* context);

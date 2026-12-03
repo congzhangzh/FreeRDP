@@ -68,6 +68,16 @@ extern "C"
 		UINT32 ServerEncoderChroma;
 		UINT32 ServerEncoderBitDepth;
 		UINT32 ServerEncoderHardware;
+		/** what the server can encode (ASTATS_PDU_ABILITIES), one entry per codec x chroma x
+		 *  bit depth, joined by "; ": "HEVC 4:4:4 10-bit: Kvazaar (software); AV1 4:2:0 8-bit:
+		 *  libaom (software, off)" (", off": the server's settings do not offer it); names
+		 *  have no ';', '(' or ')'. ServerAbilitiesUpdates counts the lists received, written
+		 *  last: 0 while the server told none (an older server, or none yet), and an empty
+		 *  string with Updates above 0 is a server that can encode no video codec.
+		 *  @since version 3.34.0 */
+		char ServerAbilities[2048];
+		UINT32 ServerAbilitiesCount;
+		UINT32 ServerAbilitiesUpdates;
 	};
 	typedef struct rdp_metrics rdpMetrics;
 

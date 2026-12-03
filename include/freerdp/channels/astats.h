@@ -43,6 +43,12 @@
  *    (0 unknown, 1 software, 2 hardware), UINT8 length + the codec's name ("H.264", "HEVC",
  *    "AV1", "AV2"), UINT8 length + the backend's name ("Kvazaar", "libaom", ...), both UTF-8
  *    without a terminator. Since 2026-12 (FreeRDP 3.34.0).
+ *  - ASTATS_PDU_ABILITIES, after the HELLO and again when it changes: what the server can
+ *    encode now, one entry per codec x chroma x bit depth an encoder opened for. UINT8 count
+ *    (at most ASTATS_MAX_ABILITIES), then count entries, each UINT8 length (the bytes after
+ *    it), UINT16 chroma, UINT8 bitDepth, UINT8 hardware, UINT8 flags (ASTATS_ABILITY_*), and
+ *    the codec's and the backend's names as in ASTATS_PDU_ENCODER. A newer server appends
+ *    fields to an entry; a reader skips what it does not know by the length. Since 2026-12.
  * A reader skips PDU types and ids it does not know, so new ones are added without a new
  * version.
  * @{ */
@@ -55,6 +61,7 @@
 #define ASTATS_PDU_HELLO 1u
 #define ASTATS_PDU_REPORT 2u
 #define ASTATS_PDU_ENCODER 3u
+#define ASTATS_PDU_ABILITIES 4u
 
 /* the value ids of a report: never renumbered, new ones appended */
 typedef enum
@@ -106,6 +113,20 @@ typedef struct
 	char codec[ASTATS_NAME_MAX + 1];   /**< "HEVC", NUL-terminated */
 	char backend[ASTATS_NAME_MAX + 1]; /**< "Kvazaar", NUL-terminated */
 } ASTATS_ENCODER;
+
+/* the most entries an ASTATS_PDU_ABILITIES carries */
+#define ASTATS_MAX_ABILITIES 32u
+
+/* ASTATS_ABILITY::flags: the server's settings offer it to clients (else it can, but is off) */
+#define ASTATS_ABILITY_ON 0x01u
+
+/** one entry of ASTATS_PDU_ABILITIES: the server can encode codec at chroma and bitDepth, with
+ *  backend; the fields as in ASTATS_ENCODER */
+typedef struct
+{
+	ASTATS_ENCODER encoder;
+	BYTE flags; /**< ASTATS_ABILITY_* */
+} ASTATS_ABILITY;
 
 /** @} */
 
