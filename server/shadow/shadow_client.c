@@ -5171,8 +5171,9 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	const int sockfd = peer->sockfd;
 	int sesmanUdpCtl = -1;
 #if defined(WITH_SHADOW_SESMAN_UDP)
-	/* through the session manager: its preamble first, with the control socket for UDP */
-	if (server->ipcSocket && !shadow_sesman_udp_accept(sockfd, &sesmanUdpCtl))
+	/* through the session manager: its preamble first, with the control socket for UDP; a QUIC
+	 * connection (no socket) comes straight from the client */
+	if (server->ipcSocket && (sockfd >= 0) && !shadow_sesman_udp_accept(sockfd, &sesmanUdpCtl))
 		return FALSE;
 #endif
 

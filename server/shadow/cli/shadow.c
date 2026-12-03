@@ -137,6 +137,10 @@ int main(int argc, char** argv)
 		{ "quic", COMMAND_LINE_VALUE_OPTIONAL, "[<port>]", nullptr, nullptr, -1, nullptr,
 		  "[experimental] Also listen for RDP over QUIC on UDP <port> (default 3387; our own "
 		  "transport, clients ask with /quic)" },
+		{ "quic-address", COMMAND_LINE_VALUE_REQUIRED, "<address>[,<address>...]", nullptr,
+		  nullptr, -1, nullptr,
+		  "[experimental] With /ipc-socket: the addresses QUIC listens on (IPv6 in brackets; "
+		  "every address without it). A session manager passes its own" },
 		{ "quic-cc", COMMAND_LINE_VALUE_REQUIRED, "bbr|cubic|reno", nullptr, nullptr, -1, nullptr,
 		  "[experimental] QUIC congestion control the picture is sent with, for clients that name "
 		  "none: bbr unless named (a client's /quic-cc comes first). bbr keeps the picture smooth "

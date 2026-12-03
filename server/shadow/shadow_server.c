@@ -47,6 +47,7 @@
 #include "shadow_gfx_caps.h"
 #include "shadow_stats_ipc.h"
 #include "shadow_bind.h"
+#include "shadow_udp_holder.h"
 #include "shadow_config.h"
 #include "shadow_cliprdr.h"
 #if defined(WITH_SHADOW_CAMERA)
@@ -976,6 +977,13 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 					return fail_at(arg, COMMAND_LINE_ERROR);
 			}
 		}
+		CommandLineSwitchCase(arg, "quic-address")
+		{
+			free(server->quicAddress);
+			server->quicAddress = _strdup(arg->Value);
+			if (!server->quicAddress)
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
 		CommandLineSwitchCase(arg, "quic-cc")
 		{
 			/* the names quic.c knows (quic_cc_parse()): any other is refused here */
@@ -1414,6 +1422,29 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 	return 0;
 }
 
+#if defined(WITH_QUIC)
+/* one QUIC socket on host (every address for nullptr); a failure says who holds the port */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_quic_open(rdpShadowServer* server, const char* host)
+{
+	const UINT32 qport = freerdp_settings_get_uint32(server->settings, FreeRDP_QuicPort);
+	if (server->listener->OpenQuic &&
+	    server->listener->OpenQuic(server->listener, host, (UINT16)qport, server->settings))
+	{
+		server->quicOpen = TRUE;
+		return TRUE;
+	}
+
+	char holder[512] = WINPR_C_ARRAY_INIT;
+	if (shadow_udp_port_holder((UINT16)qport, holder, sizeof(holder)))
+		WLog_WARN(TAG, "QUIC: UDP %s:%" PRIu32 " cannot be opened: held by %s",
+		          host ? host : "*", qport, holder);
+	else
+		WLog_WARN(TAG, "QUIC: UDP %s:%" PRIu32 " cannot be opened", host ? host : "*", qport);
+	return FALSE;
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 static BOOL open_port(rdpShadowServer* server, const char* address)
 {
@@ -1439,24 +1470,47 @@ static BOOL open_port(rdpShadowServer* server, const char* address)
 	}
 
 #if defined(WITH_QUIC)
-	/* one QUIC socket, on the first address TCP listens on (all of them without /bind-address) */
+	/* a QUIC socket on each address TCP listens on (every address without /bind-address) */
 	if (status && freerdp_settings_get_bool(server->settings, FreeRDP_QuicTransport) &&
-	    !server->quicOpen)
-	{
-		const UINT32 qport = freerdp_settings_get_uint32(server->settings, FreeRDP_QuicPort);
-		if (!server->listener->OpenQuic ||
-		    !server->listener->OpenQuic(server->listener, address ? host : nullptr, (UINT16)qport,
-		                                server->settings))
-		{
-			WLog_ERR(TAG, "Problem creating the QUIC listener on UDP port %" PRIu32, qport);
-			return FALSE;
-		}
-		server->quicOpen = TRUE;
-	}
+	    !shadow_quic_open(server, address ? host : nullptr))
+		return FALSE;
 #endif
 
 	return status;
 }
+
+#if defined(WITH_QUIC)
+/* /ipc-socket (a session manager's): TCP comes through the socket, QUIC straight to this server,
+ * on /quic-address's entries (the session manager's own addresses) or every address. The session
+ * manager starts this server for a TCP connection, so a client's first connection is TCP. A port
+ * another server holds costs QUIC on that address, not the session. */
+static void shadow_quic_open_ipc(rdpShadowServer* server)
+{
+	if (!freerdp_settings_get_bool(server->settings, FreeRDP_QuicTransport))
+		return;
+	if (!server->quicAddress)
+	{
+		(void)shadow_quic_open(server, nullptr);
+		return;
+	}
+
+	size_t count = 0;
+	char** entries = CommandLineParseCommaSeparatedValues(server->quicAddress, &count);
+	for (size_t x = 0; entries && (x < count); x++)
+	{
+		char host[256] = WINPR_C_ARRAY_INIT;
+		if (!shadow_bind_address_host(entries[x], host, sizeof(host)))
+		{
+			WLog_WARN(TAG, "/quic-address '%s': not an address, no QUIC there", entries[x]);
+			continue;
+		}
+		(void)shadow_quic_open(server, host);
+	}
+	CommandLineParserFree(entries);
+	if (!server->quicOpen)
+		WLog_WARN(TAG, "QUIC: no address could be opened: this server takes TCP only");
+}
+#endif
 
 #if defined(WITH_GFX_AZURE)
 /* /gfx-hevc (on): the chroma of a client that leaves it open, 4:4:4 whenever an encoder makes it,
@@ -1630,6 +1684,10 @@ int shadow_server_start(rdpShadowServer* server)
 			              "insufficient permissions?)");
 			return -1;
 		}
+
+#if defined(WITH_QUIC)
+		shadow_quic_open_ipc(server);
+#endif
 	}
 
 #if defined(WITH_SHADOW_CAMERA)
@@ -2159,6 +2217,8 @@ void shadow_server_free(rdpShadowServer* server)
 
 	free(server->ipcSocket);
 	server->ipcSocket = nullptr;
+	free(server->quicAddress);
+	server->quicAddress = nullptr;
 	free(server->statsIpcPath);
 	server->statsIpcPath = nullptr;
 	free(server->CodecFirst);

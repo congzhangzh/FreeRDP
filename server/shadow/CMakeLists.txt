@@ -46,6 +46,8 @@ set(SRCS
     shadow_link_rate.h
     shadow_bind.c
     shadow_bind.h
+    shadow_udp_holder.c
+    shadow_udp_holder.h
     shadow_rfx_dirty.c
     shadow_rfx_dirty.h
     shadow_capture.c
