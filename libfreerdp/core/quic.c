@@ -181,7 +181,11 @@ struct rdp_quic_listener
  * with CUBIC, its frames acknowledged after 138 / 144 ms on average against 562 / 1599 ms; on a
  * clean or capped link the two are even. Its cost: behind a shallow queue (8 Mbit/s, 30 packets)
  * it leaves a CUBIC download beside it 12 % of the link (36 % beside CUBIC); an admin who shares
- * such a link sets /quic-cc:cubic. Reno for comparisons. */
+ * such a link sets /quic-cc:cubic. Reno for comparisons.
+ * Which BBR: ngtcp2's own comment says "BBR v2", but its gains are BBRv3's (draft-ietf-ccwg-bbr):
+ * startup pacing 2.77 and cwnd 2, drain 0.5, ProbeBW down 0.90 and up 1.25 with cwnd 2.25, beta
+ * 0.7, loss threshold 2 %, headroom 15 % (lib/ngtcp2_bbr.c of 1.24.0 and 1.26.0; BBRv2 had 2.885,
+ * 2.89 and 0.75). So it is named BBRv3 from 1.24.0 on, plain BBR before (not checked). */
 #define QUIC_CC_MARK "RQC" /* the last 4 bytes of those two connection IDs: the mark, a code */
 #define QUIC_CC_MARK_LEN 3
 enum
@@ -202,7 +206,7 @@ static const char* quic_cc_name(int code)
 		case QUIC_CC_CUBIC:
 			return "CUBIC";
 		case QUIC_CC_BBR:
-			return "BBR";
+			return ngtcp2_version(0x011800) ? "BBRv3" : "BBR"; /* 1.24.0 */
 		default:
 			return nullptr;
 	}
@@ -272,6 +276,25 @@ static BOOL quic_cc_choose(const rdpSettings* settings, quicCc* cc)
 	cc->code = QUIC_CC_DEFAULT;
 	cc->from = "the default";
 	cc->named = FALSE;
+	return TRUE;
+}
+
+BOOL quic_cc_refused(const char* named, const char* answer, char* why, size_t size)
+{
+	WINPR_ASSERT(named);
+	WINPR_ASSERT(why);
+	if (answer && (strcmp(named, answer) == 0))
+		return FALSE;
+	if (answer)
+		(void)_snprintf(why, size,
+		                "the server can't use %s (it sends with %s): connect without /quic-cc, or "
+		                "ask its admin",
+		                named, answer);
+	else
+		(void)_snprintf(why, size,
+		                "the server can't use %s (an older server: it does not say what it sends "
+		                "with): connect without /quic-cc, or ask its admin to update it",
+		                named);
 	return TRUE;
 }
 
@@ -1558,22 +1581,15 @@ static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostn
 	EnterCriticalSection(&c->lock);
 	const int peerCc = c->peerCc;
 	LeaveCriticalSection(&c->lock);
-	if (cc->named && (peerCc != cc->code))
+	char why[192] = WINPR_C_ARRAY_INIT;
+	char other[32] = WINPR_C_ARRAY_INIT;
+	if ((peerCc >= 0) && !quic_cc_name(peerCc))
+		(void)_snprintf(other, sizeof(other), "code %d", peerCc);
+	const char* answer = (peerCc < 0) ? nullptr : (quic_cc_name(peerCc) ? quic_cc_name(peerCc) : other);
+	if (cc->named && quic_cc_refused(quic_cc_name(cc->code), answer, why, sizeof(why)))
 	{
 		/* the user's expectation is honoured or refused, never replaced: no TCP either */
-		if (peerCc < 0)
-			WLog_ERR(TAG,
-			         "the server does not say which congestion control it sends with (an older "
-			         "server): /quic-cc:%s refused",
-			         quic_cc_name(cc->code));
-		else if (quic_cc_name(peerCc))
-			WLog_ERR(TAG, "the server sends with %s, not %s as /quic-cc asked: refused",
-			         quic_cc_name(peerCc), quic_cc_name(cc->code));
-		else
-			WLog_ERR(TAG,
-			         "the server sends with congestion control code %d, not %s as /quic-cc "
-			         "asked: refused",
-			         peerCc, quic_cc_name(cc->code));
+		WLog_ERR(TAG, "%s", why);
 		*refused = TRUE;
 		quic_conn_app_close(c); /* a CONNECTION_CLOSE, then the engine stops and is freed */
 		quic_conn_unref(c);
@@ -1760,9 +1776,9 @@ rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
 
 	WLog_INFO(TAG,
 	          "listening for RDP over QUIC on UDP %s:%" PRIu16
-	          " (ALPN %s, congestion control %s (%s) unless a client names one)",
+	          " (ALPN %s, congestion control %s (%s) unless a client names one, ngtcp2 %s)",
 	          bind_address ? bind_address : "*", port, QUIC_ALPN_NAME, quic_cc_name(e->cc.code),
-	          e->cc.from);
+	          e->cc.from, ngtcp2_version(0)->version_str);
 	return listener;
 
 fail:

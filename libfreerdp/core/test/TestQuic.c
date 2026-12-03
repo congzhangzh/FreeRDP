@@ -338,18 +338,48 @@ static rdpQuicListener* listen_any(rdpSettings* settings, UINT16* port)
 	return listener;
 }
 
+/* a client that named one refuses a server that sends with another or does not say, and says what
+ * the user can do */
+static int run_cc_refusal(void)
+{
+	char why[192] = WINPR_C_ARRAY_INIT;
+	if (quic_cc_refused("BBRv3", "BBRv3", why, sizeof(why)) || (why[0] != '\0'))
+	{
+		(void)fprintf(stderr, "cc: the same algorithm refused: %s\n", why);
+		return -1;
+	}
+	if (!quic_cc_refused("BBRv3", "CUBIC", why, sizeof(why)) ||
+	    (strcmp(why, "the server can't use BBRv3 (it sends with CUBIC): connect without /quic-cc, "
+	                 "or ask its admin") != 0))
+	{
+		(void)fprintf(stderr, "cc: refusal text: %s\n", why);
+		return -1;
+	}
+	if (!quic_cc_refused("CUBIC", nullptr, why, sizeof(why)) ||
+	    (strcmp(why, "the server can't use CUBIC (an older server: it does not say what it sends "
+	                 "with): connect without /quic-cc, or ask its admin to update it") != 0))
+	{
+		(void)fprintf(stderr, "cc: older server text: %s\n", why);
+		return -1;
+	}
+	printf("cc: refusals say what to do\n");
+	return 0;
+}
+
 static int run_cc_levels(rdpQuicListener* listener, UINT16 port, rdpSettings* settings)
 {
 	int rc = -1;
+	if (run_cc_refusal() != 0)
+		return -1;
 	rdpQuicListener* reno = nullptr;
 	UINT16 renoPort = 0;
 
 	/* the server's default (BBR) unless the client names one */
-	if ((run_cc(port, nullptr, nullptr, "BBR", "BBR") != 0) ||
-	    (run_cc(port, "bbr", nullptr, "BBR", "BBR") != 0) ||
+	if ((run_cc(port, nullptr, nullptr, "BBRv3", "BBRv3") != 0) ||
+	    (run_cc(port, "bbr", nullptr, "BBRv3", "BBRv3") != 0) ||
 	    (run_cc(port, "Reno", nullptr, "Reno", "Reno") != 0) ||
 	    /* the environment is each end's own, the lowest level: not a request to the server */
-	    (run_cc(port, nullptr, "cubic", "CUBIC", "BBR") != 0) ||
+	    (run_cc(port, nullptr, "cubic", "CUBIC", "BBRv3") != 0) ||
 	    (run_cc(port, "reno", "cubic", "Reno", "Reno") != 0) ||
 	    /* names not known: refused, never replaced */
 	    (run_cc(port, "vegas", nullptr, nullptr, nullptr) != 0) ||
@@ -360,8 +390,8 @@ static int run_cc_levels(rdpQuicListener* listener, UINT16 port, rdpSettings* se
 	if (!freerdp_settings_set_string(settings, FreeRDP_QuicCongestionControl, "reno"))
 		goto out;
 	reno = listen_any(settings, &renoPort);
-	if (!reno || (run_cc(renoPort, nullptr, nullptr, "BBR", "Reno") != 0) ||
-	    (run_cc(renoPort, "bbr", nullptr, "BBR", "BBR") != 0))
+	if (!reno || (run_cc(renoPort, nullptr, nullptr, "BBRv3", "Reno") != 0) ||
+	    (run_cc(renoPort, "bbr", nullptr, "BBRv3", "BBRv3") != 0))
 		goto out;
 
 	/* a server /quic-cc not known: no listener */
