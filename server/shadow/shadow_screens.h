@@ -58,25 +58,25 @@ extern "C"
 #endif
 
 	/** The server's screens as the subsystem lists them (monitors[], count of them; right and
-	 *  bottom inclusive), selected the one shared when all is FALSE. Pure: tested alone.
+	 *  bottom inclusive), shared those of the mask (bit N monitors[N]). Pure: tested alone.
 	 *  @return the entries written to screens (at most max) */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL size_t shadow_screens_list(const MONITOR_DEF* monitors, UINT32 count,
-	                                         UINT32 selected, BOOL all, ASTATS_SCREEN* screens,
-	                                         size_t max);
+	                                         UINT32 shared, ASTATS_SCREEN* screens, size_t max);
 
 	/** TRUE when the lists are the same. Pure. */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL BOOL shadow_screens_same(const ASTATS_SCREEN* a, size_t countA,
 	                                       const ASTATS_SCREEN* b, size_t countB);
 
-	/** The answer to pick under limits (ASTATS_PICK_*); on ASTATS_PICK_DONE what to share:
-	 *  the screen selected, or all. Checked in the order of the results: a stale list first,
-	 *  another client last. Pure: tested alone. */
+	/** The answer to pick under limits (ASTATS_PICK_*); on ASTATS_PICK_DONE the screens to
+	 *  share (bit N the list's id N, the subsystem's monitors[N]) and whether that is all of
+	 *  them. Checked in the order of the results: a stale list first, another client last.
+	 *  Pure: tested alone. */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL BYTE shadow_screens_pick_decide(const ASTATS_PICK* pick,
-	                                              const SHADOW_PICK_LIMITS* limits,
-	                                              UINT32* selected, BOOL* all);
+	                                              const SHADOW_PICK_LIMITS* limits, UINT32* mask,
+	                                              BOOL* all);
 
 	/** the server's pick state, the admin's /monitors kept as the limit: at start, freed with
 	 *  the server */
@@ -88,9 +88,10 @@ extern "C"
 	FREERDP_LOCAL void shadow_screens_pick_admin(const rdpShadowServer* server,
 	                                             SHADOW_MONITORS_CHOICE* choice, UINT32* selected);
 
-	/** asks the subsystem's thread to share selected or all: the request's number, 0 none */
+	/** asks the subsystem's thread to share the screens of mask (all: every one): the
+	 *  request's number, 0 none */
 	WINPR_ATTR_NODISCARD
-	FREERDP_LOCAL UINT64 shadow_screens_pick_request(rdpShadowServer* server, UINT32 selected,
+	FREERDP_LOCAL UINT64 shadow_screens_pick_request(rdpShadowServer* server, UINT32 mask,
 	                                                 BOOL all);
 
 	/** TRUE once request number was applied, with ok whether the screen took it */

@@ -1819,7 +1819,7 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 	sub->allMonitors = SHADOW_ALL_MONITORS_OPTIN;
 	/* and so a client's choice of one screen or all is a new rectangle, taken between two
 	 * captures (shadow_subsystem_apply_pick() in the capture loop) */
-	sub->LivePick = SHADOW_LIVE_PICK_ONE | SHADOW_LIVE_PICK_ALL;
+	sub->LivePick = SHADOW_LIVE_PICK_ONE | SHADOW_LIVE_PICK_ALL | SHADOW_LIVE_PICK_SOME;
 
 #if defined(WITH_SHADOW_PIPEWIRE)
 	subsystem->audio = shadow_pipewire_audio_new(sub);

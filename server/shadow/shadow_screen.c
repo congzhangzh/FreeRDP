@@ -29,6 +29,21 @@
 
 #define TAG SERVER_TAG("shadow")
 
+/* the bits of the subsystem's monitors */
+static UINT32 shadow_screen_valid_mask(const rdpShadowSubsystem* subsystem)
+{
+	const UINT32 count = MIN(subsystem->numMonitors, (UINT32)ARRAYSIZE(subsystem->monitors));
+	return (count >= 32) ? UINT32_MAX : ((1u << count) - 1u);
+}
+
+static UINT32 shadow_screen_bits(UINT32 mask)
+{
+	UINT32 bits = 0;
+	for (; mask != 0; mask &= mask - 1)
+		bits++;
+	return bits;
+}
+
 BOOL shadow_screen_all_monitors(const rdpShadowServer* server)
 {
 	WINPR_ASSERT(server);
@@ -39,6 +54,9 @@ BOOL shadow_screen_all_monitors(const rdpShadowServer* server)
 		return FALSE;
 	switch (server->monitorsChoice)
 	{
+		case SHADOW_MONITORS_CHOICE_SOME:
+			return shadow_screen_bits(server->monitorsMask & shadow_screen_valid_mask(subsystem)) >=
+			       2;
 		case SHADOW_MONITORS_CHOICE_ONE:
 			return FALSE;
 		case SHADOW_MONITORS_CHOICE_ALL:
@@ -49,8 +67,51 @@ BOOL shadow_screen_all_monitors(const rdpShadowServer* server)
 	}
 }
 
-/* The part of the desktop the screen shares, in the subsystem's coordinates: the selected
- * monitor, or the bounding box of every monitor */
+UINT32 shadow_screen_shared_mask(const rdpShadowServer* server)
+{
+	WINPR_ASSERT(server);
+	const rdpShadowSubsystem* subsystem = server->subsystem;
+	WINPR_ASSERT(subsystem);
+
+	const UINT32 valid = shadow_screen_valid_mask(subsystem);
+	if (valid == 0)
+		return 0;
+	if (!server->shareSubRect && (server->monitorsChoice == SHADOW_MONITORS_CHOICE_SOME) &&
+	    ((server->monitorsMask & valid) != 0))
+		return server->monitorsMask & valid;
+	if (shadow_screen_all_monitors(server))
+		return valid;
+	const UINT32 selected = subsystem->selectedMonitor;
+	return (selected < 32) && (((1u << selected) & valid) != 0) ? (1u << selected) : 1u;
+}
+
+UINT32 shadow_screen_shared_monitors(const rdpShadowServer* server, MONITOR_DEF* out, UINT32 max,
+                                     UINT32* selected)
+{
+	WINPR_ASSERT(server);
+	WINPR_ASSERT(out || (max == 0));
+	const rdpShadowSubsystem* subsystem = server->subsystem;
+	WINPR_ASSERT(subsystem);
+
+	const UINT32 mask = shadow_screen_shared_mask(server);
+	UINT32 count = 0;
+	if (selected)
+		*selected = 0;
+	for (UINT32 index = 0; (index < MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors))) &&
+	                       (index < 32) && (count < max);
+	     index++)
+	{
+		if ((mask & (1u << index)) == 0)
+			continue;
+		if (selected && (index == subsystem->selectedMonitor))
+			*selected = count;
+		out[count++] = subsystem->monitors[index];
+	}
+	return count;
+}
+
+/* The part of the desktop the screen shares, in the subsystem's coordinates: the bounding box of
+ * the shared monitors (one, some or all) */
 WINPR_ATTR_NODISCARD
 static BOOL shadow_screen_shared_rect(const rdpShadowServer* server, UINT16* x, UINT16* y,
                                       UINT16* width, UINT16* height)
@@ -59,22 +120,22 @@ static BOOL shadow_screen_shared_rect(const rdpShadowServer* server, UINT16* x, 
 	WINPR_ASSERT(subsystem);
 	WINPR_ASSERT(subsystem->selectedMonitor < ARRAYSIZE(subsystem->monitors));
 
-	const MONITOR_DEF* selected = &subsystem->monitors[subsystem->selectedMonitor];
-	INT64 left = selected->left;
-	INT64 top = selected->top;
-	INT64 right = selected->right;
-	INT64 bottom = selected->bottom;
-	if (shadow_screen_all_monitors(server))
+	MONITOR_DEF shared[ARRAYSIZE(subsystem->monitors)] = WINPR_C_ARRAY_INIT;
+	const UINT32 count = shadow_screen_shared_monitors(server, shared, ARRAYSIZE(shared), nullptr);
+	/* none (a subsystem without monitors yet): the selected one, as before */
+	const MONITOR_DEF* first =
+	    (count > 0) ? &shared[0] : &subsystem->monitors[subsystem->selectedMonitor];
+	INT64 left = first->left;
+	INT64 top = first->top;
+	INT64 right = first->right;
+	INT64 bottom = first->bottom;
+	for (UINT32 index = 1; index < count; index++)
 	{
-		const UINT32 count = MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors));
-		for (UINT32 index = 0; index < count; index++)
-		{
-			const MONITOR_DEF* monitor = &subsystem->monitors[index];
-			left = MIN(left, monitor->left);
-			top = MIN(top, monitor->top);
-			right = MAX(right, monitor->right);
-			bottom = MAX(bottom, monitor->bottom);
-		}
+		const MONITOR_DEF* monitor = &shared[index];
+		left = MIN(left, monitor->left);
+		top = MIN(top, monitor->top);
+		right = MAX(right, monitor->right);
+		bottom = MAX(bottom, monitor->bottom);
 	}
 
 	const INT64 w = right - left + 1;
@@ -107,10 +168,11 @@ static void shadow_screen_take_layout(rdpShadowScreen* screen, UINT16 x, UINT16 
 	/* with one monitor shared, a client sees that monitor alone (its Reset Graphics lists one):
 	 * the others moving changes nothing for it, so only the surface counts */
 	const BOOL all = shadow_screen_all_monitors(screen->server);
+	MONITOR_DEF shared[ARRAYSIZE(subsystem->monitors)] = WINPR_C_ARRAY_INIT;
 	const UINT32 count =
-	    all ? MIN(subsystem->numMonitors, (UINT32)ARRAYSIZE(subsystem->monitors)) : 0;
+	    all ? shadow_screen_shared_monitors(screen->server, shared, ARRAYSIZE(shared), nullptr) : 0;
 	SHADOW_LAYOUT now = WINPR_C_ARRAY_INIT;
-	shadow_layout_set(&now, subsystem->monitors, count, x, y, width, height, all);
+	shadow_layout_set(&now, shared, count, x, y, width, height, all);
 	if (shadow_layout_update(&screen->layout, &screen->layoutVersion, &now))
 		WLog_DBG(TAG,
 		         "layout %" PRIu32 ": %" PRIu32 " monitor(s), %" PRIu16 "x%" PRIu16 " at %" PRIu16
@@ -147,8 +209,9 @@ rdpShadowScreen* shadow_screen_new(rdpShadowServer* server)
 				goto fail;
 			if (shadow_screen_all_monitors(server))
 				WLog_INFO(TAG,
-				          "sharing all %" PRIu32 " monitors: %" PRIu16 "x%" PRIu16 " at %" PRIu16
-				          ",%" PRIu16,
+				          "sharing %" PRIu32 " of %" PRIu32 " monitors: %" PRIu16 "x%" PRIu16
+				          " at %" PRIu16 ",%" PRIu16,
+				          shadow_screen_bits(shadow_screen_shared_mask(server)),
 				          subsystem->numMonitors, width, height, x, y);
 
 			screen->width = width;

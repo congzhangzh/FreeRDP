@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include <winpr/assert.h>
+#include <winpr/crt.h>
 #include <winpr/synch.h>
 
 #include <freerdp/log.h>
@@ -36,14 +37,14 @@ struct rdp_shadow_screen_pick
 	SHADOW_MONITORS_CHOICE adminChoice;
 	UINT32 adminSelected;
 	BOOL pending; /* a request waits for the subsystem */
-	UINT32 selected;
+	UINT32 mask;
 	BOOL all;
 	UINT64 requested; /* the last request's number */
 	UINT64 applied;   /* the last applied */
 	BOOL appliedOk;
 };
 
-size_t shadow_screens_list(const MONITOR_DEF* monitors, UINT32 count, UINT32 selected, BOOL all,
+size_t shadow_screens_list(const MONITOR_DEF* monitors, UINT32 count, UINT32 shared,
                            ASTATS_SCREEN* screens, size_t max)
 {
 	WINPR_ASSERT(screens);
@@ -65,7 +66,7 @@ size_t shadow_screens_list(const MONITOR_DEF* monitors, UINT32 count, UINT32 sel
 		screen->height = (height > 0) ? (UINT32)height : 0;
 		if ((monitor->flags & MONITOR_PRIMARY) != 0)
 			screen->flags |= ASTATS_SCREEN_PRIMARY;
-		if (all || (index == selected))
+		if ((index < 32) && ((shared & (1u << index)) != 0))
 			screen->flags |= ASTATS_SCREEN_SHARED;
 	}
 	return written;
@@ -89,25 +90,22 @@ BOOL shadow_screens_same(const ASTATS_SCREEN* a, size_t countA, const ASTATS_SCR
 }
 
 BYTE shadow_screens_pick_decide(const ASTATS_PICK* pick, const SHADOW_PICK_LIMITS* limits,
-                                UINT32* selected, BOOL* all)
+                                UINT32* picked_mask, BOOL* all)
 {
 	WINPR_ASSERT(pick);
 	WINPR_ASSERT(limits);
-	WINPR_ASSERT(selected);
+	WINPR_ASSERT(picked_mask);
 	WINPR_ASSERT(all);
 
 	if (pick->list != limits->list)
 		return ASTATS_PICK_STALE;
 
 	UINT32 mask = 0;
-	UINT32 first = 0;
 	for (size_t x = 0; x < MIN(pick->count, ASTATS_MAX_SCREENS); x++)
 	{
 		const BYTE id = pick->ids[x];
 		if (id >= MIN(limits->screens, ASTATS_MAX_SCREENS))
 			return ASTATS_PICK_UNKNOWN_ID;
-		if (mask == 0)
-			first = id;
 		mask |= 1u << id;
 	}
 	if (mask == 0)
@@ -130,19 +128,16 @@ BYTE shadow_screens_pick_decide(const ASTATS_PICK* pick, const SHADOW_PICK_LIMIT
 		if ((limits->live & SHADOW_LIVE_PICK_ONE) == 0)
 			return ASTATS_PICK_NOT_LIVE;
 	}
-	else if (picked == limits->screens)
-	{
-		if (((limits->live & SHADOW_LIVE_PICK_ALL) == 0) || !limits->allPossible)
-			return ASTATS_PICK_NOT_LIVE;
+	else if ((picked == limits->screens) && ((limits->live & SHADOW_LIVE_PICK_ALL) != 0) &&
+	         limits->allPossible)
 		every = TRUE;
-	}
-	else
-		return ASTATS_PICK_NOT_LIVE; /* several, not all: a picture of a part (to come) */
+	else if ((limits->live & SHADOW_LIVE_PICK_SOME) == 0)
+		return ASTATS_PICK_NOT_LIVE; /* several, not all */
 
 	if (limits->clients > 1)
 		return ASTATS_PICK_OTHER_CLIENT;
 
-	*selected = first;
+	*picked_mask = mask;
 	*all = every;
 	return ASTATS_PICK_DONE;
 }
@@ -186,7 +181,7 @@ void shadow_screens_pick_admin(const rdpShadowServer* server, SHADOW_MONITORS_CH
 	*selected = pick ? pick->adminSelected : server->selectedMonitor;
 }
 
-UINT64 shadow_screens_pick_request(rdpShadowServer* server, UINT32 selected, BOOL all)
+UINT64 shadow_screens_pick_request(rdpShadowServer* server, UINT32 mask, BOOL all)
 {
 	WINPR_ASSERT(server);
 	struct rdp_shadow_screen_pick* pick = server->screenPick;
@@ -194,7 +189,7 @@ UINT64 shadow_screens_pick_request(rdpShadowServer* server, UINT32 selected, BOO
 		return 0;
 	EnterCriticalSection(&pick->lock);
 	pick->pending = TRUE;
-	pick->selected = selected;
+	pick->mask = mask;
 	pick->all = all;
 	const UINT64 request = ++pick->requested;
 	LeaveCriticalSection(&pick->lock);
@@ -216,6 +211,22 @@ BOOL shadow_screens_pick_applied(rdpShadowServer* server, UINT64 request, BOOL* 
 	return applied;
 }
 
+/* what the server shares, kept to go back to */
+typedef struct
+{
+	SHADOW_MONITORS_CHOICE choice;
+	UINT32 selected;
+	UINT32 mask;
+} SHADOW_SHARED;
+
+static void shadow_screens_share(rdpShadowServer* server, const SHADOW_SHARED* shared)
+{
+	server->monitorsChoice = shared->choice;
+	server->selectedMonitor = shared->selected;
+	server->subsystem->selectedMonitor = shared->selected;
+	server->monitorsMask = shared->mask;
+}
+
 void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem)
 {
 	if (!subsystem || !subsystem->server)
@@ -227,47 +238,50 @@ void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem)
 
 	EnterCriticalSection(&pick->lock);
 	const BOOL pending = pick->pending;
-	const UINT32 selected = pick->selected;
+	const UINT32 mask = pick->mask;
 	const BOOL all = pick->all;
 	const UINT64 request = pick->requested;
 	pick->pending = FALSE;
 	LeaveCriticalSection(&pick->lock);
-	if (!pending)
+	if (!pending || (mask == 0))
 		return;
+
+	UINT32 first = 0;
+	while ((first < 31) && ((mask & (1u << first)) == 0))
+		first++;
+	const BOOL one = (mask & (mask - 1)) == 0;
 
 	/* the clients must be done with the frame before the surface changes size */
 	shadow_subsystem_frame_wait(subsystem);
-	const SHADOW_MONITORS_CHOICE choice = server->monitorsChoice;
-	const UINT32 before = subsystem->selectedMonitor;
+	const SHADOW_SHARED before = { server->monitorsChoice, subsystem->selectedMonitor,
+		                           server->monitorsMask };
+	SHADOW_SHARED now = { SHADOW_MONITORS_CHOICE_ONE, first, 0 };
 	if (all)
-		server->monitorsChoice = SHADOW_MONITORS_CHOICE_ALL;
-	else
-	{
-		server->monitorsChoice = SHADOW_MONITORS_CHOICE_ONE;
-		server->selectedMonitor = selected;
-		subsystem->selectedMonitor = selected;
-	}
+		now = (SHADOW_SHARED){ SHADOW_MONITORS_CHOICE_ALL, before.selected, 0 };
+	else if (!one)
+		now = (SHADOW_SHARED){ SHADOW_MONITORS_CHOICE_SOME, first, mask };
+	/* the selected monitor stays the primary's place when it is shared: Reset Graphics flags it */
+	if (!one && (before.selected < 32) && ((mask & (1u << before.selected)) != 0))
+		now.selected = before.selected;
+	shadow_screens_share(server, &now);
+
 	BOOL ok = TRUE;
-	if (subsystem->PickScreens && !subsystem->PickScreens(subsystem, selected, all))
+	if (subsystem->PickScreens && !subsystem->PickScreens(subsystem, now.selected, all))
 	{
 		ok = FALSE;
-		server->monitorsChoice = choice;
-		server->selectedMonitor = before;
-		subsystem->selectedMonitor = before;
-	}
-	else
-		ok = shadow_screen_resize(server->screen);
-	if (!ok && subsystem->PickScreens)
+		shadow_screens_share(server, &before);
 		WLog_WARN(TAG, "the subsystem kept what it shared: the pick is refused");
-	else if (!ok)
+	}
+	else if (!shadow_screen_resize(server->screen))
 	{
+		ok = FALSE;
 		/* back to what was shared: the screen did not take the new one */
-		server->monitorsChoice = choice;
-		server->selectedMonitor = before;
-		subsystem->selectedMonitor = before;
+		shadow_screens_share(server, &before);
 		if (!shadow_screen_resize(server->screen))
 			WLog_ERR(TAG, "the screen did not take back what it shared before the pick");
+		WLog_WARN(TAG, "a client's pick of screens failed: the screen kept its size");
 	}
+
 	/* The clients take a new size in a frame round, and a capture that sends only what changed
 	 * brings none while the desktop is idle: the whole new picture goes out now, with it the
 	 * Reset Graphics (kit round 47018339489: an idle Xvfb, "done" and no new size) */
@@ -285,10 +299,24 @@ void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem)
 
 	if (ok && all)
 		WLog_INFO(TAG, "a client picked the screens shared: all");
+	else if (ok && one)
+		WLog_INFO(TAG, "a client picked the screens shared: screen %" PRIu32, first + 1u);
 	else if (ok)
-		WLog_INFO(TAG, "a client picked the screens shared: screen %" PRIu32, selected + 1u);
-	else
-		WLog_WARN(TAG, "a client's pick of screens failed: the screen kept its size");
+	{
+		char list[128] = WINPR_C_ARRAY_INIT;
+		size_t used = 0;
+		for (UINT32 index = 0; (index < 32) && (used < sizeof(list)); index++)
+		{
+			if ((mask & (1u << index)) == 0)
+				continue;
+			const int n = _snprintf(&list[used], sizeof(list) - used, "%s%" PRIu32,
+			                        (used > 0) ? ", " : "", index + 1u);
+			if ((n < 0) || ((size_t)n >= sizeof(list) - used))
+				break;
+			used += (size_t)n;
+		}
+		WLog_INFO(TAG, "a client picked the screens shared: screens %s", list);
+	}
 
 	EnterCriticalSection(&pick->lock);
 	pick->applied = request;

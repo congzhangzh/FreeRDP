@@ -1085,9 +1085,9 @@ static void shadow_screens_pick_check(rdpShadowClient* client, SHADOW_SCREENS_TO
 	limits.allPossible = subsystem->allMonitors != SHADOW_ALL_MONITORS_NONE;
 	limits.clients = ArrayList_Count(server->clients);
 
-	UINT32 selected = 0;
+	UINT32 mask = 0;
 	BOOL all = FALSE;
-	const BYTE result = shadow_screens_pick_decide(&pick, &limits, &selected, &all);
+	const BYTE result = shadow_screens_pick_decide(&pick, &limits, &mask, &all);
 	WLog_INFO(TAG,
 	          "a client picks %" PRIu8 " screen(s) of its list %" PRIu32 " (told %" PRIu32
 	          "): result %" PRIu8 " (0 taken, 1 stale list, 2 no such screen, 3 over the "
@@ -1095,7 +1095,7 @@ static void shadow_screens_pick_check(rdpShadowClient* client, SHADOW_SCREENS_TO
 	          pick.count, pick.list, limits.list, result);
 	if (result == ASTATS_PICK_DONE)
 	{
-		told->pickWaiting = shadow_screens_pick_request(server, selected, all);
+		told->pickWaiting = shadow_screens_pick_request(server, mask, all);
 		told->pickList = pick.list;
 		if (told->pickWaiting != 0)
 			return;
@@ -1123,7 +1123,7 @@ void shadow_screens_check(rdpShadowClient* client)
 	ASTATS_SCREEN now[ASTATS_MAX_SCREENS] = WINPR_C_ARRAY_INIT;
 	const size_t count = shadow_screens_list(
 	    subsystem->monitors, MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors)),
-	    subsystem->selectedMonitor, shadow_screen_all_monitors(server), now, ARRAYSIZE(now));
+	    shadow_screen_shared_mask(server), now, ARRAYSIZE(now));
 	SHADOW_SCREENS_TOLD* told = &encoder->screensTold;
 	shadow_screens_pick_check(client, told);
 	if (told->told && shadow_screens_same(told->screens, told->count, now, count))

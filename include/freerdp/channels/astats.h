@@ -71,8 +71,14 @@
  *  - ASTATS_PDU_PICK, client to server, the only PDU a client sends: the screens the client
  *    wants in its picture. UINT32 list (the SCREENS list the ids are from), UINT8 count (1 to
  *    ASTATS_MAX_SCREENS), count UINT8 ids. The picture becomes their bounding box, for the
- *    whole server (every client sees one picture), without a reconnect. An older server
- *    ignores the type and never answers.
+ *    whole server (every client sees one picture), without a reconnect. With two or more
+ *    screens shared each one is its own GFX surface, of its size: the surfaces sit at their
+ *    screen's place (MapSurfaceToOutput origin = the screen's left/top minus the picture's,
+ *    the smallest left/top of the shared screens), and Reset Graphics lists the shared screens
+ *    as its monitors in SCREENS order. A screen inside the bounding box but not picked is
+ *    covered by no surface, so GFX sends nothing of it (a client without GFX gets the whole
+ *    box; the admin's /monitors still bounds what any client sees). An older server ignores
+ *    the type and never answers.
  *  - ASTATS_PDU_PICKED, server to client, the answer to a PICK: UINT32 list (the PICK's),
  *    UINT8 result (ASTATS_PICK_*). On ASTATS_PICK_DONE the picture's new size comes as a Reset
  *    Graphics and a new SCREENS list follows with the shared screens flagged; on

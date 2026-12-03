@@ -104,9 +104,10 @@ extern "C"
 	                                      const rdpMonitor* monitors, UINT32 count);
 
 	/** A client's pick of screens (LivePick), from shadow_subsystem_apply_pick() on the
-	 *  subsystem's thread, after the server's monitorsChoice and selectedMonitor were set to it
-	 *  and before the screen is resized: a subsystem that captures per monitor records the
-	 *  picked one. FALSE: it could not, and what was shared before comes back.
+	 *  subsystem's thread, after the server's monitorsChoice, selectedMonitor and (with
+	 *  SHADOW_MONITORS_CHOICE_SOME) monitorsMask were set to it and before the screen is
+	 *  resized: a subsystem that captures per monitor records the picked ones. FALSE: it could
+	 *  not, and what was shared before comes back.
 	 *  @since version 3.35.0 */
 	typedef BOOL (*pfnShadowPickScreens)(rdpShadowSubsystem* subsystem, UINT32 selected, BOOL all);
 
@@ -257,7 +258,9 @@ extern "C"
 	{
 		SHADOW_MONITORS_CHOICE_DEFAULT = 0, /**< the subsystem's default */
 		SHADOW_MONITORS_CHOICE_ONE,         /**< /monitors:<index>: that monitor only */
-		SHADOW_MONITORS_CHOICE_ALL          /**< /monitors:all */
+		SHADOW_MONITORS_CHOICE_ALL,         /**< /monitors:all */
+		SHADOW_MONITORS_CHOICE_SOME         /**< the monitors of monitorsMask (a client's pick)
+		                                       @since version 3.35.0 */
 	} SHADOW_MONITORS_CHOICE;
 
 	/** The GFX codecs of /gfx-codec-order, in rdpShadowServer::GfxCodecOrder
@@ -429,6 +432,9 @@ extern "C"
 		/** a client's choice of the screens shared (ASTATS_PDU_PICK), waiting for the
 		 *  subsystem's thread (shadow_subsystem_apply_pick()) @since version 3.35.0 */
 		struct rdp_shadow_screen_pick* screenPick;
+		/** with SHADOW_MONITORS_CHOICE_SOME the monitors shared, bit N the subsystem's
+		 *  monitors[N] @since version 3.35.0 */
+		UINT32 monitorsMask;
 	};
 
 	struct rdp_shadow_surface
@@ -538,6 +544,8 @@ extern "C"
 #define SHADOW_LIVE_PICK_ONE 0x01u
 /** every screen (with allMonitors not SHADOW_ALL_MONITORS_NONE) @since version 3.35.0 */
 #define SHADOW_LIVE_PICK_ALL 0x02u
+/** several screens, not all: SHADOW_MONITORS_CHOICE_SOME @since version 3.35.0 */
+#define SHADOW_LIVE_PICK_SOME 0x04u
 
 /* Definition of message between subsystem and clients */
 #define SHADOW_MSG_IN_REFRESH_REQUEST_ID 1001

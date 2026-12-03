@@ -147,8 +147,9 @@ static BOOL BitmapUpdateProxyEx(rdpShadowClient* client, const BITMAP_UPDATE* bi
 	return TRUE;
 }
 
-/* The GFX outputs of a client: with all monitors shared (shadow_screen_all_monitors), one per
- * monitor, its rectangle in the shared surface; else none, the one surface of the desktop.
+/* The GFX outputs of a client: with several monitors shared (shadow_screen_all_monitors: all, or
+ * some a client picked), one per shared monitor, its rectangle in the shared surface, in the
+ * order of the server's SCREENS list; else none, the one surface of the desktop.
  * Returns how many (0, or 2 and more). */
 WINPR_ATTR_NODISCARD
 static UINT32 shadow_client_gfx_layout(const rdpShadowClient* client, RECTANGLE_16* rects,
@@ -165,10 +166,12 @@ static UINT32 shadow_client_gfx_layout(const rdpShadowClient* client, RECTANGLE_
 	WINPR_ASSERT(subsystem);
 
 	UINT32 count = 0;
-	const UINT32 monitors = MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors));
+	MONITOR_DEF shared[ARRAYSIZE(subsystem->monitors)] = WINPR_C_ARRAY_INIT;
+	const UINT32 monitors =
+	    shadow_screen_shared_monitors(server, shared, ARRAYSIZE(shared), nullptr);
 	for (UINT32 index = 0; (index < monitors) && (count < max); index++)
 	{
-		const MONITOR_DEF* monitor = &subsystem->monitors[index];
+		const MONITOR_DEF* monitor = &shared[index];
 		const INT64 left = MAX(0, (INT64)monitor->left - surface->x);
 		const INT64 top = MAX(0, (INT64)monitor->top - surface->y);
 		const INT64 right = MIN((INT64)surface->width, (INT64)monitor->right + 1 - surface->x);
@@ -333,11 +336,13 @@ static UINT32 shadow_client_gfx_monitors(const rdpShadowClient* client, MONITOR_
 	WINPR_ASSERT(server);
 	WINPR_ASSERT(subsystem);
 
-	/* shadow_layout.c, where the tests reach it */
-	return shadow_layout_gfx_monitors(
-	    subsystem->monitors, MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors)),
-	    subsystem->selectedMonitor, shadow_screen_all_monitors(server), width, height, monitors,
-	    max);
+	/* the shared monitors only, in their order; shadow_layout.c, where the tests reach it */
+	MONITOR_DEF shared[ARRAYSIZE(subsystem->monitors)] = WINPR_C_ARRAY_INIT;
+	UINT32 selected = 0;
+	const UINT32 count =
+	    shadow_screen_shared_monitors(server, shared, ARRAYSIZE(shared), &selected);
+	return shadow_layout_gfx_monitors(shared, count, selected, shadow_screen_all_monitors(server),
+	                                  width, height, monitors, max);
 }
 
 WINPR_ATTR_NODISCARD

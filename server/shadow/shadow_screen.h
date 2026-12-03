@@ -53,9 +53,19 @@ extern "C"
 
 	void shadow_screen_free(rdpShadowScreen* screen);
 
-	/** whether the server shares every monitor: the subsystem can (allMonitors), /monitors
-	 *  chose it or it is the subsystem's default, and there is more than one */
+	/** whether the server shares several monitors, each its own GFX surface: every one (the
+	 *  subsystem can, allMonitors, and /monitors chose it or it is the subsystem's default) or
+	 *  two and more a client picked (SHADOW_MONITORS_CHOICE_SOME) */
 	WINPR_ATTR_NODISCARD BOOL shadow_screen_all_monitors(const rdpShadowServer* server);
+
+	/** the monitors shared, bit N the subsystem's monitors[N]: never 0 while it has one */
+	WINPR_ATTR_NODISCARD UINT32 shadow_screen_shared_mask(const rdpShadowServer* server);
+
+	/** the shared monitors in their order (at most max): how many. selected, if not nullptr,
+	 *  gets the position among them of the subsystem's selected monitor (0 if not shared) */
+	WINPR_ATTR_NODISCARD UINT32 shadow_screen_shared_monitors(const rdpShadowServer* server,
+	                                                          MONITOR_DEF* out, UINT32 max,
+	                                                          UINT32* selected);
 
 	WINPR_ATTR_MALLOC(shadow_screen_free, 1)
 	WINPR_ATTR_NODISCARD
