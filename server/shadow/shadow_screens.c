@@ -42,6 +42,8 @@ struct rdp_shadow_screen_pick
 	UINT64 requested; /* the last request's number */
 	UINT64 applied;   /* the last applied */
 	BOOL appliedOk;
+	BOOL picked;  /* a client's pick changed what is shared */
+	BOOL restore; /* the last client left: back to the admin's choice */
 };
 
 size_t shadow_screens_list(const MONITOR_DEF* monitors, UINT32 count, UINT32 shared,
@@ -196,6 +198,18 @@ UINT64 shadow_screens_pick_request(rdpShadowServer* server, UINT32 mask, BOOL al
 	return request;
 }
 
+void shadow_screens_pick_client_gone(rdpShadowServer* server)
+{
+	WINPR_ASSERT(server);
+	struct rdp_shadow_screen_pick* pick = server->screenPick;
+	if (!pick || !server->clients || (ArrayList_Count(server->clients) > 0))
+		return;
+	EnterCriticalSection(&pick->lock);
+	if (pick->picked)
+		pick->restore = TRUE;
+	LeaveCriticalSection(&pick->lock);
+}
+
 BOOL shadow_screens_pick_applied(rdpShadowServer* server, UINT64 request, BOOL* ok)
 {
 	WINPR_ASSERT(server);
@@ -227,6 +241,79 @@ static void shadow_screens_share(rdpShadowServer* server, const SHADOW_SHARED* s
 	server->monitorsMask = shared->mask;
 }
 
+/* Shares now (before kept to go back to): the subsystem's hook (Mutter records the monitors),
+ * then the screen's new size, and the whole new picture to the clients. FALSE: what was shared
+ * before is back. */
+static BOOL shadow_screens_switch(rdpShadowSubsystem* subsystem, const SHADOW_SHARED* before,
+                                  const SHADOW_SHARED* now, BOOL all)
+{
+	rdpShadowServer* server = subsystem->server;
+	shadow_screens_share(server, now);
+
+	BOOL ok = TRUE;
+	if (subsystem->PickScreens && !subsystem->PickScreens(subsystem, now->selected, all))
+	{
+		ok = FALSE;
+		shadow_screens_share(server, before);
+		WLog_WARN(TAG, "the subsystem kept what it shared");
+	}
+	else if (!shadow_screen_resize(server->screen))
+	{
+		ok = FALSE;
+		/* back to what was shared: the screen did not take the new one */
+		shadow_screens_share(server, before);
+		if (!shadow_screen_resize(server->screen))
+			WLog_ERR(TAG, "the screen did not take back what it shared before");
+		WLog_WARN(TAG, "the screen kept its size");
+	}
+
+	/* The clients take a new size in a frame round, and a capture that sends only what changed
+	 * brings none while the desktop is idle: the whole new picture goes out now, with it the
+	 * Reset Graphics (kit round 47018339489: an idle Xvfb, "done" and no new size) */
+	if (ok && server->surface)
+	{
+		rdpShadowSurface* surface = server->surface;
+		const RECTANGLE_16 whole = { 0, 0, surface->width, surface->height };
+		EnterCriticalSection(&surface->lock);
+		const BOOL marked =
+		    region16_union_rect(&surface->invalidRegion, &surface->invalidRegion, &whole);
+		LeaveCriticalSection(&surface->lock);
+		if (marked)
+			shadow_subsystem_frame_publish(subsystem);
+	}
+	return ok;
+}
+
+/* The last client left after a pick: what the admin chose at start (/monitors, or the
+ * subsystem's default) is shared again, so the next client sees what it would have seen without
+ * any pick (PO check of 20261203.1, M1: a pick outlived its client) */
+static void shadow_screens_restore(rdpShadowSubsystem* subsystem,
+                                   struct rdp_shadow_screen_pick* pick)
+{
+	rdpShadowServer* server = subsystem->server;
+	shadow_subsystem_frame_wait(subsystem);
+	const SHADOW_SHARED before = { server->monitorsChoice, subsystem->selectedMonitor,
+		                           server->monitorsMask };
+	const SHADOW_SHARED now = { pick->adminChoice, pick->adminSelected, 0 };
+	const BOOL ok = shadow_screens_switch(subsystem, &before, &now, FALSE);
+	if (ok)
+	{
+		if (now.choice == SHADOW_MONITORS_CHOICE_ONE)
+			WLog_INFO(TAG,
+			          "the last client left: back to the screens shared at start (screen %" PRIu32
+			          ")",
+			          now.selected + 1u);
+		else
+			WLog_INFO(TAG, "the last client left: back to the screens shared at start (%s)",
+			          (now.choice == SHADOW_MONITORS_CHOICE_ALL) ? "all" : "the default");
+	}
+	else
+		WLog_WARN(TAG, "the last client left, and the screens shared at start did not come back");
+	EnterCriticalSection(&pick->lock);
+	pick->picked = !ok;
+	LeaveCriticalSection(&pick->lock);
+}
+
 void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem)
 {
 	if (!subsystem || !subsystem->server)
@@ -237,12 +324,17 @@ void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem)
 		return;
 
 	EnterCriticalSection(&pick->lock);
+	const BOOL restore = pick->restore;
 	const BOOL pending = pick->pending;
 	const UINT32 mask = pick->mask;
 	const BOOL all = pick->all;
 	const UINT64 request = pick->requested;
+	pick->restore = FALSE;
 	pick->pending = FALSE;
 	LeaveCriticalSection(&pick->lock);
+	/* a client that connected after the last one left picks from the start again */
+	if (restore)
+		shadow_screens_restore(subsystem, pick);
 	if (!pending || (mask == 0))
 		return;
 
@@ -263,39 +355,9 @@ void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem)
 	/* the selected monitor stays the primary's place when it is shared: Reset Graphics flags it */
 	if (!one && (before.selected < 32) && ((mask & (1u << before.selected)) != 0))
 		now.selected = before.selected;
-	shadow_screens_share(server, &now);
-
-	BOOL ok = TRUE;
-	if (subsystem->PickScreens && !subsystem->PickScreens(subsystem, now.selected, all))
-	{
-		ok = FALSE;
-		shadow_screens_share(server, &before);
-		WLog_WARN(TAG, "the subsystem kept what it shared: the pick is refused");
-	}
-	else if (!shadow_screen_resize(server->screen))
-	{
-		ok = FALSE;
-		/* back to what was shared: the screen did not take the new one */
-		shadow_screens_share(server, &before);
-		if (!shadow_screen_resize(server->screen))
-			WLog_ERR(TAG, "the screen did not take back what it shared before the pick");
-		WLog_WARN(TAG, "a client's pick of screens failed: the screen kept its size");
-	}
-
-	/* The clients take a new size in a frame round, and a capture that sends only what changed
-	 * brings none while the desktop is idle: the whole new picture goes out now, with it the
-	 * Reset Graphics (kit round 47018339489: an idle Xvfb, "done" and no new size) */
-	if (ok && server->surface)
-	{
-		rdpShadowSurface* surface = server->surface;
-		const RECTANGLE_16 whole = { 0, 0, surface->width, surface->height };
-		EnterCriticalSection(&surface->lock);
-		const BOOL marked =
-		    region16_union_rect(&surface->invalidRegion, &surface->invalidRegion, &whole);
-		LeaveCriticalSection(&surface->lock);
-		if (marked)
-			shadow_subsystem_frame_publish(subsystem);
-	}
+	const BOOL ok = shadow_screens_switch(subsystem, &before, &now, all);
+	if (!ok)
+		WLog_WARN(TAG, "a client's pick of screens failed: what was shared stays");
 
 	if (ok && all)
 		WLog_INFO(TAG, "a client picked the screens shared: all");
@@ -321,5 +383,7 @@ void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem)
 	EnterCriticalSection(&pick->lock);
 	pick->applied = request;
 	pick->appliedOk = ok;
+	if (ok)
+		pick->picked = TRUE;
 	LeaveCriticalSection(&pick->lock);
 }

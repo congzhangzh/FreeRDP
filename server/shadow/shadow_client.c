@@ -57,6 +57,7 @@
 #if defined(WITH_GFX_AZURE)
 #include "shadow_gfx_caps.h"
 #include "shadow_encoder_info.h"
+#include "shadow_screens.h"
 #endif
 #if defined(WITH_SHADOW_CAMERA)
 #include "camera/shadow_camera.h"
@@ -417,7 +418,11 @@ static void shadow_client_context_free(freerdp_peer* peer, rdpContext* context)
 
 	server = client->server;
 	if (server && server->clients)
+	{
 		ArrayList_Remove(server->clients, (void*)client);
+		/* the last one gone: a pick does not outlive its client */
+		shadow_screens_pick_client_gone(server);
+	}
 
 	shadow_client_autodetect_uninit(client);
 	if (client->encoder && client->server)

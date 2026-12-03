@@ -88,6 +88,11 @@ extern "C"
 	FREERDP_LOCAL void shadow_screens_pick_admin(const rdpShadowServer* server,
 	                                             SHADOW_MONITORS_CHOICE* choice, UINT32* selected);
 
+	/** a client left (shadow_client_context_free, after it left server->clients): with no client
+	 *  left and a pick in effect, asks the subsystem's thread to share again what the admin chose
+	 *  at start (shadow_subsystem_apply_pick does it, before any new pick) */
+	FREERDP_LOCAL void shadow_screens_pick_client_gone(rdpShadowServer* server);
+
 	/** asks the subsystem's thread to share the screens of mask (all: every one): the
 	 *  request's number, 0 none */
 	WINPR_ATTR_NODISCARD
