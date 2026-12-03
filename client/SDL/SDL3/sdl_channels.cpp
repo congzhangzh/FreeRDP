@@ -33,7 +33,12 @@
 #include "sdl_disp.hpp"
 
 #if defined(__EMSCRIPTEN__)
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <tuple>
+#include <pthread.h>
 #include <emscripten.h>
 
 /* GFX counters for the web page, read with Module._freerdp_web_codec_stats() (layout 2):
@@ -140,6 +145,68 @@ extern "C" EMSCRIPTEN_KEEPALIVE uint32_t* freerdp_web_codec_stats(void)
 {
 	return web_stats;
 }
+
+#if defined(CHANNEL_ASTATS_CLIENT)
+namespace
+{
+	/* the statistics channel, for the page's pick of the server's screens; the lock keeps it
+	 * while a pick is sent (the disconnect handler waits) */
+	std::mutex web_astats_lock;
+	AstatsClientContext* web_astats = nullptr;
+	std::atomic<bool> web_astats_up{ false };
+
+	struct WebPick
+	{
+		UINT32 list = 0;
+		size_t count = 0;
+		BYTE ids[ASTATS_MAX_SCREENS] = {};
+	};
+
+	void* web_pick_thread(void* arg)
+	{
+		std::unique_ptr<WebPick> pick(static_cast<WebPick*>(arg));
+		std::scoped_lock lock(web_astats_lock);
+		/* Pick logs whether it was sent */
+		if (web_astats && web_astats->Pick)
+			std::ignore = web_astats->Pick(web_astats, pick->list, pick->ids, pick->count);
+		return nullptr;
+	}
+
+	void web_astats_set(AstatsClientContext* astats)
+	{
+		std::scoped_lock lock(web_astats_lock);
+		web_astats = astats;
+		web_astats_up = (astats != nullptr);
+	}
+} // namespace
+
+/** The page's pick of the server's screens (its toolbar, as /server-screens and the SDL top
+ *  bar): ids are 0-based in the server's list number list (SERVER_SCREENS_LIST). It is sent
+ *  from a thread of its own, so the page's thread never waits on the channel; the answer comes
+ *  as SERVER_PICK_LIST, SERVER_PICK_RESULT and SERVER_PICK_ANSWERS.
+ *  @return 1 on its way, 0 no statistics channel, no ids, too many or an id out of range */
+extern "C" EMSCRIPTEN_KEEPALIVE int freerdp_web_screens_pick(UINT32 list, const BYTE* ids,
+                                                             size_t count)
+{
+	if (!web_astats_up || (list == 0) || !ids || (count == 0) || (count > ASTATS_MAX_SCREENS))
+		return 0;
+	auto pick = std::make_unique<WebPick>();
+	pick->list = list;
+	pick->count = count;
+	for (size_t i = 0; i < count; i++)
+	{
+		if (ids[i] >= ASTATS_MAX_SCREENS)
+			return 0;
+		pick->ids[i] = ids[i];
+	}
+	pthread_t tid = {};
+	if (pthread_create(&tid, nullptr, web_pick_thread, pick.get()) != 0)
+		return 0;
+	std::ignore = pick.release();
+	pthread_detach(tid);
+	return 1;
+}
+#endif
 #endif
 
 void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEventArgs* e)
@@ -175,7 +242,13 @@ void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
 	}
 #if defined(CHANNEL_ASTATS_CLIENT)
 	else if (strcmp(e->name, ASTATS_DVC_CHANNEL_NAME) == 0)
-		sdl->getOverlay().setAstats(reinterpret_cast<AstatsClientContext*>(e->pInterface));
+	{
+		auto astats = reinterpret_cast<AstatsClientContext*>(e->pInterface);
+		sdl->getOverlay().setAstats(astats);
+#if defined(__EMSCRIPTEN__)
+		web_astats_set(astats);
+#endif
+	}
 #endif
 
 	freerdp_client_OnChannelConnectedEventHandler(context, e);
@@ -232,7 +305,12 @@ void sdl_OnChannelDisconnectedEventHandler(void* context, const ChannelDisconnec
 	}
 #if defined(CHANNEL_ASTATS_CLIENT)
 	else if (strcmp(e->name, ASTATS_DVC_CHANNEL_NAME) == 0)
+	{
 		sdl->getOverlay().setAstats(nullptr);
+#if defined(__EMSCRIPTEN__)
+		web_astats_set(nullptr);
+#endif
+	}
 #endif
 
 	freerdp_client_OnChannelDisconnectedEventHandler(context, e);
