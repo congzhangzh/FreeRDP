@@ -103,6 +103,13 @@ extern "C"
 	typedef BOOL (*pfnShadowClientLayout)(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
 	                                      const rdpMonitor* monitors, UINT32 count);
 
+	/** A client's pick of screens (LivePick), from shadow_subsystem_apply_pick() on the
+	 *  subsystem's thread, after the server's monitorsChoice and selectedMonitor were set to it
+	 *  and before the screen is resized: a subsystem that captures per monitor records the
+	 *  picked one. FALSE: it could not, and what was shared before comes back.
+	 *  @since version 3.35.0 */
+	typedef BOOL (*pfnShadowPickScreens)(rdpShadowSubsystem* subsystem, UINT32 selected, BOOL all);
+
 	typedef BOOL (*pfnShadowSynchronizeEvent)(rdpShadowSubsystem* subsystem,
 	                                          rdpShadowClient* client, UINT32 flags);
 	typedef BOOL (*pfnShadowKeyboardEvent)(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
@@ -523,6 +530,8 @@ extern "C"
 		 *  on its own thread, where it captures. 0: a client's pick is answered "this server
 		 *  can't change its screens live". @since version 3.35.0 */
 		UINT32 LivePick;
+		/** optional, see pfnShadowPickScreens @since version 3.35.0 */
+		WINPR_ATTR_NODISCARD pfnShadowPickScreens PickScreens;
 	};
 
 /** a single screen @since version 3.35.0 */

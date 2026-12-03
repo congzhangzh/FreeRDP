@@ -247,8 +247,19 @@ void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem)
 		server->selectedMonitor = selected;
 		subsystem->selectedMonitor = selected;
 	}
-	const BOOL ok = shadow_screen_resize(server->screen);
-	if (!ok)
+	BOOL ok = TRUE;
+	if (subsystem->PickScreens && !subsystem->PickScreens(subsystem, selected, all))
+	{
+		ok = FALSE;
+		server->monitorsChoice = choice;
+		server->selectedMonitor = before;
+		subsystem->selectedMonitor = before;
+	}
+	else
+		ok = shadow_screen_resize(server->screen);
+	if (!ok && subsystem->PickScreens)
+		WLog_WARN(TAG, "the subsystem kept what it shared: the pick is refused");
+	else if (!ok)
 	{
 		/* back to what was shared: the screen did not take the new one */
 		server->monitorsChoice = choice;

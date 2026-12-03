@@ -3995,6 +3995,72 @@ static void mutter_record_again(mutterShadowSubsystem* mutter, mutterOutput* out
 	}
 }
 
+/* A client picked another of GNOME's monitors (shadow_subsystem_apply_pick(), the server's
+ * selectedMonitor set to it): its stream in the running session instead. The new stream is
+ * started first and the old one stopped after, so a monitor that cannot be recorded leaves the
+ * one shared before as it was. Its node comes with PipeWireStreamAdded (mutter_reconnect),
+ * then its size (mutter_on_param_changed resizes the screen if it differs). */
+WINPR_ATTR_NODISCARD
+static BOOL mutter_shadow_pick_screens(rdpShadowSubsystem* subsystem, UINT32 selected,
+                                       WINPR_ATTR_UNUSED BOOL all)
+{
+	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
+	WINPR_ASSERT(mutter);
+	if (mutter->virtualMonitor || mutter->closed || (selected >= subsystem->numMonitors) ||
+	    (selected >= MUTTER_SHADOW_MAX_MONITORS))
+		return FALSE;
+	mutterOutput* output = &mutter->outputs[0];
+	const char* connector = mutter->connectors[selected];
+
+	char* oldPath = output->streamPath;
+	sd_bus_slot* oldSlot = output->streamAddedSlot;
+	const BOOL oldHaveNode = output->haveNode;
+	output->streamPath = nullptr;
+	output->streamAddedSlot = nullptr;
+	/* the old node's removal is no reason to record it again */
+	output->haveNode = FALSE;
+
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	int started = -1;
+	if (mutter_record_monitor(mutter, output, connector))
+	{
+		output->awaitNode = TRUE;
+		started = sd_bus_call_method(mutter->bus, SC_NAME, output->streamPath, SC_STREAM_IFACE,
+		                             "Start", &err, nullptr, "");
+	}
+	if (started < 0)
+	{
+		char buffer[128] = WINPR_C_ARRAY_INIT;
+		WLog_WARN(TAG, "a client picked %s, which cannot be recorded (%s): kept the one shared",
+		          connector[0] ? connector : "the primary monitor",
+		          err.message
+		              ? err.message
+		              : winpr_strerror((started < 0) ? -started : EINVAL, buffer, sizeof(buffer)));
+		sd_bus_error_free(&err);
+		output->awaitNode = FALSE;
+		output->streamAddedSlot = sd_bus_slot_unref(output->streamAddedSlot);
+		free(output->streamPath);
+		output->streamPath = oldPath;
+		output->streamAddedSlot = oldSlot;
+		output->haveNode = oldHaveNode;
+		return FALSE;
+	}
+	sd_bus_error_free(&err);
+
+	(void)sd_bus_call_method(mutter->bus, SC_NAME, oldPath, SC_STREAM_IFACE, "Stop", nullptr,
+	                         nullptr, "");
+	(void)sd_bus_slot_unref(oldSlot);
+	free(oldPath);
+	/* no frame of the old monitor after this: the stream connects to the new node */
+	if (output->stream)
+		(void)pw_stream_disconnect(output->stream);
+	output->streamGone = FALSE;
+	output->fullPaint = TRUE;
+	WLog_INFO(TAG, "a client picked %s: recording it instead",
+	          connector[0] ? connector : "the primary monitor");
+	return TRUE;
+}
+
 /* The new node is there: the same PipeWire stream connects to it */
 static void mutter_reconnect(mutterShadowSubsystem* mutter, mutterOutput* output)
 {
@@ -4100,6 +4166,10 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 		pw_loop_enter(mutter->loop);
 		(void)pw_loop_iterate(mutter->loop, 0);
 		pw_loop_leave(mutter->loop);
+
+		/* a client's pick of another monitor, between two frames */
+		if (!mutter->virtualMonitor && !mutter->closed)
+			shadow_subsystem_apply_pick(&mutter->common);
 
 		/* a Closed that follows the node's end (the user stopped the sharing)
 		 * wins over recording the monitor again */
@@ -4230,6 +4300,11 @@ static int mutter_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		WLog_DBG(TAG, "DisplayConfig.GetCurrentState");
 		count = mutter_list_monitors(mutter->bus, subsystem->monitors, mutter->connectors,
 		                             MUTTER_SHADOW_MAX_MONITORS);
+		/* one of GNOME's monitors, recorded by its connector: a client may pick another one
+		 * while connected (mutter_shadow_pick_screens); all of them in one picture needs more
+		 * than one stream, to come */
+		subsystem->LivePick = SHADOW_LIVE_PICK_ONE;
+		subsystem->PickScreens = mutter_shadow_pick_screens;
 	}
 	if (count == 0)
 	{
