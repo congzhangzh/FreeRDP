@@ -344,13 +344,13 @@ static int run_cc_levels(rdpQuicListener* listener, UINT16 port, rdpSettings* se
 	rdpQuicListener* reno = nullptr;
 	UINT16 renoPort = 0;
 
-	/* the server's default (CUBIC) unless the client names one */
-	if ((run_cc(port, nullptr, nullptr, "CUBIC", "CUBIC") != 0) ||
+	/* the server's default (BBR) unless the client names one */
+	if ((run_cc(port, nullptr, nullptr, "BBR", "BBR") != 0) ||
 	    (run_cc(port, "bbr", nullptr, "BBR", "BBR") != 0) ||
 	    (run_cc(port, "Reno", nullptr, "Reno", "Reno") != 0) ||
 	    /* the environment is each end's own, the lowest level: not a request to the server */
-	    (run_cc(port, nullptr, "bbr", "BBR", "CUBIC") != 0) ||
-	    (run_cc(port, "cubic", "bbr", "CUBIC", "CUBIC") != 0) ||
+	    (run_cc(port, nullptr, "cubic", "CUBIC", "BBR") != 0) ||
+	    (run_cc(port, "reno", "cubic", "Reno", "Reno") != 0) ||
 	    /* names not known: refused, never replaced */
 	    (run_cc(port, "vegas", nullptr, nullptr, nullptr) != 0) ||
 	    (run_cc(port, nullptr, "vegas", nullptr, nullptr) != 0))
@@ -360,7 +360,7 @@ static int run_cc_levels(rdpQuicListener* listener, UINT16 port, rdpSettings* se
 	if (!freerdp_settings_set_string(settings, FreeRDP_QuicCongestionControl, "reno"))
 		goto out;
 	reno = listen_any(settings, &renoPort);
-	if (!reno || (run_cc(renoPort, nullptr, nullptr, "CUBIC", "Reno") != 0) ||
+	if (!reno || (run_cc(renoPort, nullptr, nullptr, "BBR", "Reno") != 0) ||
 	    (run_cc(renoPort, "bbr", nullptr, "BBR", "BBR") != 0))
 		goto out;
 
