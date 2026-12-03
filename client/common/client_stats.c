@@ -830,15 +830,41 @@ static void web_copy_session(void)
 
 #if defined(CHANNEL_RDPGFX_CLIENT)
 static pcRdpgfxEndFrame web_end_frame_next = nullptr;
+static pcRdpgfxCreateSurface web_create_surface_next = nullptr;
+static pcRdpgfxDeleteSurface web_delete_surface_next = nullptr;
+/* A surface was made or deleted (a pick of the server's screens, a resize): the next frame's end
+ * copies the surfaces whatever the time, as on a still desktop no later frame comes. Set and read
+ * on the graphics channel's thread only, as EndFrame. */
+static BOOL web_surfaces_changed = FALSE;
+
+static UINT web_create_surface(RdpgfxClientContext* context,
+                               const RDPGFX_CREATE_SURFACE_PDU* createSurface)
+{
+	const UINT rc =
+	    web_create_surface_next ? web_create_surface_next(context, createSurface) : CHANNEL_RC_OK;
+	web_surfaces_changed = TRUE;
+	return rc;
+}
+
+static UINT web_delete_surface(RdpgfxClientContext* context,
+                               const RDPGFX_DELETE_SURFACE_PDU* deleteSurface)
+{
+	const UINT rc =
+	    web_delete_surface_next ? web_delete_surface_next(context, deleteSurface) : CHANNEL_RC_OK;
+	web_surfaces_changed = TRUE;
+	return rc;
+}
 
 static UINT web_end_frame(RdpgfxClientContext* context, const RDPGFX_END_FRAME_PDU* endFrame)
 {
 	const UINT rc = web_end_frame_next ? web_end_frame_next(context, endFrame) : CHANNEL_RC_OK;
 
 	const uint64_t now = winpr_GetTickCount64NS();
-	if (web_surfaces_ns && (now - web_surfaces_ns < 1000ull * 1000ull * 1000ull))
+	if (!web_surfaces_changed && web_surfaces_ns &&
+	    (now - web_surfaces_ns < 1000ull * 1000ull * 1000ull))
 		return rc;
 	web_surfaces_ns = now;
+	web_surfaces_changed = FALSE;
 
 	uint64_t values[WEB_SURFACE_VALUES] = WINPR_C_ARRAY_INIT;
 	for (size_t x = 0; x < WEB_SURFACE_VALUES; x++)
@@ -884,7 +910,12 @@ void client_stats_web_gfx_connected(RdpgfxClientContext* gfx)
 		return;
 	web_end_frame_next = gfx->EndFrame;
 	gfx->EndFrame = web_end_frame;
+	web_create_surface_next = gfx->CreateSurface;
+	gfx->CreateSurface = web_create_surface;
+	web_delete_surface_next = gfx->DeleteSurface;
+	gfx->DeleteSurface = web_delete_surface;
 	web_surfaces_ns = 0;
+	web_surfaces_changed = FALSE;
 #else
 	WINPR_UNUSED(gfx);
 #endif

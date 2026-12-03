@@ -811,6 +811,20 @@ static BOOL check_web_surfaces(rdpContext* context, RdpgfxClientContext* gfx)
 	     (client_stats_web_value(port) == 3390) &&
 	     (strcmp(client_stats_web_string(cnIndex, text, sizeof(text)), "cn.test") == 0);
 
+	/* within a second a frame's end copies nothing more; after a surface was made or deleted (a
+	 * pick of the server's screens: on a still desktop no later frame comes) the next one copies */
+	TEST_CHECK(gfx->CreateSurface && gfx->DeleteSurface); /* the web reader's, here */
+	b.mappedWidth = 1024;
+	rc =
+	    rc && (gfx->EndFrame(gfx, &end) == CHANNEL_RC_OK) && (client_stats_web_value(width) == 640);
+	const RDPGFX_CREATE_SURFACE_PDU create = WINPR_C_ARRAY_INIT;
+	rc = rc && (gfx->CreateSurface(gfx, &create) == CHANNEL_RC_OK) &&
+	     (gfx->EndFrame(gfx, &end) == CHANNEL_RC_OK) && (client_stats_web_value(width) == 1024);
+	b.mappedWidth = 800;
+	const RDPGFX_DELETE_SURFACE_PDU remove = WINPR_C_ARRAY_INIT;
+	rc = rc && (gfx->DeleteSurface(gfx, &remove) == CHANNEL_RC_OK) &&
+	     (gfx->EndFrame(gfx, &end) == CHANNEL_RC_OK) && (client_stats_web_value(width) == 800);
+
 	/* the page reads only the copies: what the session changes, or frees and replaces when it
 	 * connects again (an auto-reconnect, a redirection), shows after the next frame */
 	TEST_CHECK(freerdp_settings_set_uint32(remote, FreeRDP_RdpVersion, RDP_VERSION_10_11));
