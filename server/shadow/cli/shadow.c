@@ -137,6 +137,9 @@ int main(int argc, char** argv)
 		{ "quic", COMMAND_LINE_VALUE_OPTIONAL, "[<port>]", nullptr, nullptr, -1, nullptr,
 		  "[experimental] Also listen for RDP over QUIC on UDP <port> (default 3387; our own "
 		  "transport, clients ask with /quic)" },
+		{ "quic-cc", COMMAND_LINE_VALUE_REQUIRED, "bbr|cubic|reno", nullptr, nullptr, -1, nullptr,
+		  "[experimental] QUIC congestion control the picture is sent with, for clients that "
+		  "name none (a client's /quic-cc comes first)" },
 #endif
 #if defined(WITH_GFX_AV1)
 		{ "gfx-av1", COMMAND_LINE_VALUE_OPTIONAL, "[:profile:[low|high|0|1]|off]", BoolValueTrue,
