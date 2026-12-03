@@ -66,6 +66,7 @@ extern "C"
 	typedef struct rdp_shadow_multiclient_event rdpShadowMultiClientEvent;
 	typedef struct rdp_shadow_clipboard rdpShadowClipboard; /** @since version 3.34.0 */
 	struct rdp_shadow_abilities; /** what the server can encode @since version 3.35.0 */
+	struct rdp_shadow_screen_pick; /** a client's choice of screens @since version 3.35.0 */
 
 	typedef struct S_RDP_SHADOW_ENTRY_POINTS RDP_SHADOW_ENTRY_POINTS;
 	typedef int (*pfnShadowSubsystemEntry)(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
@@ -418,6 +419,9 @@ extern "C"
 		/** what the server can encode, probed in the background (shadow_abilities.c)
 		 *  @since version 3.35.0 */
 		struct rdp_shadow_abilities* abilities;
+		/** a client's choice of the screens shared (ASTATS_PDU_PICK), waiting for the
+		 *  subsystem's thread (shadow_subsystem_apply_pick()) @since version 3.35.0 */
+		struct rdp_shadow_screen_pick* screenPick;
 	};
 
 	struct rdp_shadow_surface
@@ -513,7 +517,18 @@ extern "C"
 		/** the session's virtual camera, for a subsystem that has one (both, or neither) */
 		WINPR_ATTR_NODISCARD pfnShadowCameraSample CameraSample; /** @since version 3.34.0 */
 		pfnShadowCameraStop CameraStop;                          /** @since version 3.34.0 */
+
+		/** which choices of screens this subsystem applies while clients are connected
+		 *  (SHADOW_LIVE_PICK_*, set in its Init): it then calls shadow_subsystem_apply_pick()
+		 *  on its own thread, where it captures. 0: a client's pick is answered "this server
+		 *  can't change its screens live". @since version 3.35.0 */
+		UINT32 LivePick;
 	};
+
+/** a single screen @since version 3.35.0 */
+#define SHADOW_LIVE_PICK_ONE 0x01u
+/** every screen (with allMonitors not SHADOW_ALL_MONITORS_NONE) @since version 3.35.0 */
+#define SHADOW_LIVE_PICK_ALL 0x02u
 
 /* Definition of message between subsystem and clients */
 #define SHADOW_MSG_IN_REFRESH_REQUEST_ID 1001
@@ -757,6 +772,12 @@ extern "C"
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL shadow_screen_resize(rdpShadowScreen* screen);
+
+	/** On the subsystem's capture thread, between two captures, for a subsystem with LivePick:
+	 *  applies a client's choice of screens if one waits (waits for the clients to take the
+	 *  frame, shares the chosen screens, resizes the screen, which sends the clients a Reset
+	 *  Graphics), else returns at once. @since version 3.35.0 */
+	FREERDP_API void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem);
 
 #ifdef __cplusplus
 }

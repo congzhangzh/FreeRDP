@@ -1478,6 +1478,8 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 
 		if ((status == WAIT_TIMEOUT) || (GetTickCount64() > frameTime))
 		{
+			/* a client's choice of screens: the surface's rectangle on the root window */
+			shadow_subsystem_apply_pick(&subsystem->common);
 			const int rc1 = x11_shadow_check_resize(subsystem);
 			if (rc1 < 0)
 				break;
@@ -1815,6 +1817,9 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 	/* the root window holds every monitor and the capture reads the surface's part of it, so a
 	 * surface of all of them works as it is; one monitor stays the default here */
 	sub->allMonitors = SHADOW_ALL_MONITORS_OPTIN;
+	/* and so a client's choice of one screen or all is a new rectangle, taken between two
+	 * captures (shadow_subsystem_apply_pick() in the capture loop) */
+	sub->LivePick = SHADOW_LIVE_PICK_ONE | SHADOW_LIVE_PICK_ALL;
 
 #if defined(WITH_SHADOW_PIPEWIRE)
 	subsystem->audio = shadow_pipewire_audio_new(sub);

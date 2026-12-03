@@ -79,5 +79,89 @@ int TestShadowScreens(int argc, char* argv[])
 
 	/* none */
 	CHECK(shadow_screens_list(nullptr, 0, 0, TRUE, b, ARRAYSIZE(b)) == 0);
+
+	/* a client's pick of screens: list 3 told, 3 screens, X11-like (one or all, live) */
+	{
+		SHADOW_PICK_LIMITS limits = { 0 };
+		limits.list = 3;
+		limits.screens = 3;
+		limits.adminChoice = SHADOW_MONITORS_CHOICE_DEFAULT;
+		limits.live = SHADOW_LIVE_PICK_ONE | SHADOW_LIVE_PICK_ALL;
+		limits.allPossible = TRUE;
+		limits.clients = 1;
+		ASTATS_PICK pick = { 0 };
+		pick.list = 3;
+		pick.count = 1;
+		pick.ids[0] = 1;
+		UINT32 selected = 99;
+		BOOL all = TRUE;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) == ASTATS_PICK_DONE);
+		CHECK((selected == 1) && !all);
+
+		/* the same id twice is one screen */
+		pick.count = 2;
+		pick.ids[1] = 1;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) == ASTATS_PICK_DONE);
+		CHECK((selected == 1) && !all);
+
+		/* every screen, in any order */
+		pick.count = 3;
+		pick.ids[0] = 2;
+		pick.ids[1] = 0;
+		pick.ids[2] = 1;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) == ASTATS_PICK_DONE);
+		CHECK(all);
+
+		/* several, not all: no live picture of a part yet */
+		pick.count = 2;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) == ASTATS_PICK_NOT_LIVE);
+
+		/* a list told before: stale, before anything else */
+		pick.list = 2;
+		pick.ids[0] = 9;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) == ASTATS_PICK_STALE);
+		pick.list = 3;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) ==
+		      ASTATS_PICK_UNKNOWN_ID);
+		pick.ids[0] = 3;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) ==
+		      ASTATS_PICK_UNKNOWN_ID);
+
+		/* the admin's /monitors:2 is the limit: that screen only */
+		pick.count = 1;
+		pick.ids[0] = 0;
+		limits.adminChoice = SHADOW_MONITORS_CHOICE_ONE;
+		limits.adminSelected = 2;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) ==
+		      ASTATS_PICK_OVER_LIMIT);
+		pick.ids[0] = 2;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) == ASTATS_PICK_DONE);
+		CHECK(selected == 2);
+		limits.adminChoice = SHADOW_MONITORS_CHOICE_ALL;
+		limits.subRect = TRUE;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) ==
+		      ASTATS_PICK_OVER_LIMIT);
+		limits.subRect = FALSE;
+
+		/* a subsystem that cannot change live, or cannot share all */
+		limits.live = 0;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) == ASTATS_PICK_NOT_LIVE);
+		limits.live = SHADOW_LIVE_PICK_ONE;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) == ASTATS_PICK_DONE);
+		pick.count = 3;
+		pick.ids[0] = 0;
+		pick.ids[1] = 1;
+		pick.ids[2] = 2;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) == ASTATS_PICK_NOT_LIVE);
+		limits.live = SHADOW_LIVE_PICK_ONE | SHADOW_LIVE_PICK_ALL;
+		limits.allPossible = FALSE;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) == ASTATS_PICK_NOT_LIVE);
+		limits.allPossible = TRUE;
+
+		/* another client sees the same picture: refused */
+		limits.clients = 2;
+		CHECK(shadow_screens_pick_decide(&pick, &limits, &selected, &all) ==
+		      ASTATS_PICK_OTHER_CLIENT);
+	}
 	return 0;
 }

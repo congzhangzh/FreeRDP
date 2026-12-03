@@ -42,6 +42,7 @@
 #endif
 
 #include "shadow_abilities.h"
+#include "shadow_screens.h"
 #include "shadow.h"
 #include "shadow_gfx_caps.h"
 #include "shadow_stats_ipc.h"
@@ -1497,6 +1498,9 @@ int shadow_server_start(rdpShadowServer* server)
 	 * reason not to start */
 	if (!shadow_abilities_start(server))
 		WLog_WARN(TAG, "abilities: no probe thread, the server tells none");
+	/* the admin's /monitors kept: a client's pick of screens stays within it */
+	if (!shadow_screens_pick_new(server))
+		WLog_WARN(TAG, "screens: no memory for a client's pick, picks are refused");
 	server->screen = shadow_screen_new(server);
 
 	if (!server->screen)
@@ -2120,5 +2124,6 @@ void shadow_server_free(rdpShadowServer* server)
 	server->CodecFirst = nullptr;
 	freerdp_settings_free(server->settings);
 	server->settings = nullptr;
+	shadow_screens_pick_free(server);
 	free(server);
 }

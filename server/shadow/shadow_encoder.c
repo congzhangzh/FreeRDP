@@ -1042,6 +1042,73 @@ void shadow_encoder_info_check(rdpShadowClient* client)
  * when they change. The subsystem writes its list on its own thread without a lock, as every
  * reader of it does here: a list read mid-change differs from the next pass's, which is told
  * then. */
+#if defined(CHANNEL_ASTATS_SERVER)
+static void shadow_screens_picked(rdpShadowClient* client, UINT32 list, BYTE result)
+{
+	EnterCriticalSection(&client->vcmLock);
+	const BOOL sent = astats_server_context_picked(client->encoder->astats, list, result);
+	LeaveCriticalSection(&client->vcmLock);
+	WLog_DBG(TAG, "pick of list %" PRIu32 " answered %" PRIu8 "%s", list, result,
+	         sent ? "" : " (not sent: the channel is gone)");
+}
+
+/* a pick waiting for the subsystem answered once applied; a new pick read and decided */
+static void shadow_screens_pick_check(rdpShadowClient* client, SHADOW_SCREENS_TOLD* told)
+{
+	rdpShadowEncoder* encoder = client->encoder;
+	rdpShadowServer* server = client->server;
+	const rdpShadowSubsystem* subsystem = server->subsystem;
+
+	if (told->pickWaiting != 0)
+	{
+		BOOL ok = FALSE;
+		if (!shadow_screens_pick_applied(server, told->pickWaiting, &ok))
+			return; /* one at a time: the next pick waits in the channel */
+		told->pickWaiting = 0;
+		/* on success the new list (the shared flags) follows from the caller */
+		shadow_screens_picked(client, told->pickList, ok ? ASTATS_PICK_DONE : ASTATS_PICK_NOT_LIVE);
+	}
+
+	ASTATS_PICK pick = WINPR_C_ARRAY_INIT;
+	EnterCriticalSection(&client->vcmLock);
+	const BOOL found = astats_server_context_read_pick(encoder->astats, &pick);
+	LeaveCriticalSection(&client->vcmLock);
+	if (!found)
+		return;
+
+	SHADOW_PICK_LIMITS limits = WINPR_C_ARRAY_INIT;
+	limits.list = told->told ? told->list : 0;
+	limits.screens = told->count;
+	shadow_screens_pick_admin(server, &limits.adminChoice, &limits.adminSelected);
+	limits.subRect = server->shareSubRect;
+	limits.live = subsystem->LivePick;
+	limits.allPossible = subsystem->allMonitors != SHADOW_ALL_MONITORS_NONE;
+	limits.clients = ArrayList_Count(server->clients);
+
+	UINT32 selected = 0;
+	BOOL all = FALSE;
+	const BYTE result = shadow_screens_pick_decide(&pick, &limits, &selected, &all);
+	WLog_INFO(TAG,
+	          "a client picks %" PRIu8 " screen(s) of its list %" PRIu32 " (told %" PRIu32
+	          "): result %" PRIu8 " (0 taken, 1 stale list, 2 no such screen, 3 over the "
+	          "admin's /monitors, 4 not live here, 5 another client)",
+	          pick.count, pick.list, limits.list, result);
+	if (result == ASTATS_PICK_DONE)
+	{
+		told->pickWaiting = shadow_screens_pick_request(server, selected, all);
+		told->pickList = pick.list;
+		if (told->pickWaiting != 0)
+			return;
+		shadow_screens_picked(client, pick.list, ASTATS_PICK_NOT_LIVE);
+		return;
+	}
+	shadow_screens_picked(client, pick.list, result);
+	/* a stale list: the client gets the current one again, a new number */
+	if (result == ASTATS_PICK_STALE)
+		told->told = FALSE;
+}
+#endif
+
 void shadow_screens_check(rdpShadowClient* client)
 {
 #if defined(CHANNEL_ASTATS_SERVER)
@@ -1058,6 +1125,7 @@ void shadow_screens_check(rdpShadowClient* client)
 	    subsystem->monitors, MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors)),
 	    subsystem->selectedMonitor, shadow_screen_all_monitors(server), now, ARRAYSIZE(now));
 	SHADOW_SCREENS_TOLD* told = &encoder->screensTold;
+	shadow_screens_pick_check(client, told);
 	if (told->told && shadow_screens_same(told->screens, told->count, now, count))
 		return;
 
