@@ -3107,6 +3107,9 @@ const char* freerdp_settings_get_string(WINPR_ATTR_UNUSED const rdpSettings* set
 		case FreeRDP_ProxyUsername:
 			return settings->ProxyUsername;
 
+		case FreeRDP_QuicCongestionControl:
+			return settings->QuicCongestionControl;
+
 		case FreeRDP_RDP2TCPArgs:
 			return settings->RDP2TCPArgs;
 
@@ -3459,6 +3462,9 @@ char* freerdp_settings_get_string_writable(rdpSettings* settings, FreeRDP_Settin
 
 		case FreeRDP_ProxyUsername:
 			return settings->ProxyUsername;
+
+		case FreeRDP_QuicCongestionControl:
+			return settings->QuicCongestionControl;
 
 		case FreeRDP_RDP2TCPArgs:
 			return settings->RDP2TCPArgs;
@@ -3824,6 +3830,9 @@ BOOL freerdp_settings_set_string_(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_ProxyUsername:
 			return update_string_(&settings->ProxyUsername, cnv.c, len);
+
+		case FreeRDP_QuicCongestionControl:
+			return update_string_(&settings->QuicCongestionControl, cnv.c, len);
 
 		case FreeRDP_RDP2TCPArgs:
 			return update_string_(&settings->RDP2TCPArgs, cnv.c, len);
@@ -4208,6 +4217,9 @@ BOOL freerdp_settings_set_string_copy_(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_ProxyUsername:
 			return update_string_copy_(&settings->ProxyUsername, cnv.cc, len, cleanup);
+
+		case FreeRDP_QuicCongestionControl:
+			return update_string_copy_(&settings->QuicCongestionControl, cnv.cc, len, cleanup);
 
 		case FreeRDP_RDP2TCPArgs:
 			return update_string_copy_(&settings->RDP2TCPArgs, cnv.cc, len, cleanup);
