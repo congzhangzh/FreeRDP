@@ -119,9 +119,71 @@ namespace sdl::overlay
 	 * statistics channel, /astats). A row the server has not told yet is left out. */
 	[[nodiscard]] std::vector<Row> serverRows(const Names& names, const Reading& now);
 
-	/** The client part's decoder rows: per decoder that has worked, its backend and whether it
-	 * runs in hardware (from the decoder's own _HARDWARE counter: 0 unknown, 1 no, 2 yes). */
-	[[nodiscard]] std::vector<Row> decoderRows(const Names& names, const Reading& now);
+	/** One thing an end can do with a video codec: the server encode, the client decode. */
+	struct Ability
+	{
+		std::string codec;    /**< as ASTATS_PDU_ENCODER names it: "H.264", "HEVC", "AV1", "AV2" */
+		uint32_t chroma = 0;  /**< 420 or 444 */
+		uint32_t depth = 0;   /**< 8 or 10; 0: the client decodes any (no flag of its own) */
+		std::string backend;  /**< "Kvazaar", "" when not known */
+		std::string hardware; /**< "hardware", "software", "unknown" or "" */
+		bool off = false;     /**< the server can, but its settings do not offer it */
+	};
+
+	/** The server's SERVER_ABILITIES string, entries joined by "; ", each
+	 * "<codec> <4:2:0|4:4:4> <8|10>-bit: <backend> (<hardware|software|unknown>[, off])". An
+	 * entry that does not read that way is left out. */
+	[[nodiscard]] std::vector<Ability> parseAbilities(const std::string& list);
+
+	/** "HEVC 4:4:4 8-bit: Kvazaar (software, off)"; without a backend "HEVC 4:4:4 8-bit", and a
+	 * depth of 0 is not named ("AV1 4:2:0") */
+	[[nodiscard]] std::string abilityText(const Ability& a);
+
+	/** @return whether one of client decodes what server encodes (codec, chroma, depth; a client
+	 * depth of 0 decodes any) */
+	[[nodiscard]] bool canDecode(const std::vector<Ability>& client, const Ability& server);
+
+	/** The client part's "This client can" rows: one per decoder it can open (client, from
+	 * freerdp_codec_supported), with the backend of the ones that worked and whether it runs in
+	 * hardware (the decoder's own _HARDWARE counter: 0 unknown, 1 no, 2 yes). */
+	[[nodiscard]] std::vector<Row> clientAbilityRows(const Names& names, const Reading& now,
+	                                                 const std::vector<Ability>& client);
+
+	/** The pair in use: "HEVC 4:4:4 8-bit: Kvazaar (software) → VideoToolbox (hardware)", the
+	 * right side "no picture yet" before the client decoded one. "" while the server did not
+	 * name its encoder. arrow: "→" for the log; the overlay's font (Open Sans) has no U+2192,
+	 * it passes "»". */
+	[[nodiscard]] std::string livePair(const Names& names, const Reading& now,
+	                                   const char* arrow = "→");
+
+	/** After this many seconds of a session without the server's statistics channel, the
+	 * server does not tell its abilities. */
+	constexpr uint64_t abilitiesWaitSeconds = 10;
+
+	/** The server part's ability rows: "Live" (livePair) and "This server can", one row per
+	 * entry, those this client cannot decode marked. A server that told nothing: "this server
+	 * doesn't tell its abilities", once that is clear (its first statistics report came, or
+	 * abilitiesWaitSeconds passed without its statistics channel); before that, no row. The
+	 * live pair is drawn with "»" (see livePair). */
+	[[nodiscard]] std::vector<Row> abilityRows(const Names& names, const Reading& now,
+	                                           const std::vector<Ability>& client,
+	                                           uint64_t sessionSeconds);
+
+	/** The client log's ability lines, each once: what this client can, then on change the
+	 * server's "doesn't tell" and the live pair. (The server's list itself is logged where it
+	 * arrives, by the statistics channel.) A new connection: a new AbilityLog. */
+	class AbilityLog
+	{
+	  public:
+		[[nodiscard]] std::vector<std::string> lines(const Names& names, const Reading& now,
+		                                             const std::vector<Ability>& client,
+		                                             uint64_t sessionSeconds);
+
+	  private:
+		bool _client = false;
+		bool _silent = false;
+		std::string _live;
+	};
 
 	struct Box
 	{

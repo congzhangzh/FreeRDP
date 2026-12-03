@@ -513,21 +513,7 @@ namespace sdl::overlay
 		if (const auto cn = info("SERVER_CERT_CN"); !cn.empty())
 			rows.push_back({ "Certificate", cn });
 
-		/* What a FreeRDP server encodes with (/astats): "HEVC 4:4:4 10-bit: Kvazaar, software",
-		 * nothing from servers that do not say */
-		if (const auto codec = info("SERVER_ENCODER_CODEC"); !codec.empty())
-		{
-			std::string v = codec;
-			if (value("SERVER_ENCODER_CHROMA") == 444)
-				v += " 4:4:4";
-			v += bitDepth(value("SERVER_ENCODER_BIT_DEPTH"));
-			const auto backend = info("SERVER_ENCODER");
-			v += ": " + (backend.empty() ? std::string("unknown") : backend);
-			const std::string hw = hardwareText(value("SERVER_ENCODER_HARDWARE"));
-			if (!hw.empty())
-				v += ", " + hw;
-			rows.push_back({ "Server encoder", v });
-		}
+		/* what a FreeRDP server encodes with is the left side of the live pair (abilityRows) */
 
 		/* What a FreeRDP server measured in its last period and sent over its statistics channel
 		 * (/astats): nothing before its first report, and nothing from servers that send none. A
@@ -571,31 +557,311 @@ namespace sdl::overlay
 		return rows;
 	}
 
-	std::vector<Row> decoderRows(const Names& names, const Reading& now)
+	/* an information string of now, "" when the session has none */
+	static std::string infoOf(const Reading& now, const char* name)
+	{
+		for (const auto& [key, v] : now.strings)
+		{
+			if (key == name)
+				return v;
+		}
+		return "";
+	}
+
+	static std::string trim(const std::string& s)
+	{
+		const auto first = s.find_first_not_of(' ');
+		if (first == std::string::npos)
+			return "";
+		return s.substr(first, s.find_last_not_of(' ') - first + 1);
+	}
+
+	/* "HEVC 4:4:4 8-bit" → codec, chroma, depth; false for anything else */
+	static bool parseFormat(const std::string& s, Ability& a)
+	{
+		std::istringstream in(s);
+		std::string chroma;
+		std::string depth;
+		std::string rest;
+		if (!(in >> a.codec >> chroma >> depth) || (in >> rest))
+			return false;
+		if (chroma == "4:2:0")
+			a.chroma = 420;
+		else if (chroma == "4:4:4")
+			a.chroma = 444;
+		else
+			return false;
+		if (depth == "8-bit")
+			a.depth = 8;
+		else if (depth == "10-bit")
+			a.depth = 10;
+		else
+			return false;
+		return true;
+	}
+
+	std::vector<Ability> parseAbilities(const std::string& list)
+	{
+		std::vector<Ability> abilities;
+		size_t start = 0;
+		while (start <= list.size())
+		{
+			auto end = list.find(';', start);
+			if (end == std::string::npos)
+				end = list.size();
+			const std::string entry = trim(list.substr(start, end - start));
+			start = end + 1;
+
+			/* "<format>: <backend> (<hardware>[, off])"; the backend is what is before the last
+			 * " (", the names carry no ';', '(' or ')' (client_stats replaces them) */
+			const auto colon = entry.find(": ");
+			const auto open = entry.rfind(" (");
+			if ((colon == std::string::npos) || (open == std::string::npos) || (open < colon) ||
+			    (entry.back() != ')'))
+				continue;
+			Ability a;
+			if (!parseFormat(entry.substr(0, colon), a))
+				continue;
+			a.backend = trim(entry.substr(colon + 2, open - colon - 2));
+			std::string paren = entry.substr(open + 2, entry.size() - open - 3);
+			constexpr const char* offText = ", off";
+			const auto offAt = paren.rfind(offText);
+			if ((offAt != std::string::npos) && (offAt + strlen(offText) == paren.size()))
+			{
+				a.off = true;
+				paren.resize(offAt);
+			}
+			a.hardware = paren;
+			abilities.push_back(std::move(a));
+		}
+		return abilities;
+	}
+
+	static std::string formatText(const std::string& codec, uint64_t chroma, uint64_t depth)
+	{
+		std::string v = codec;
+		if (chroma == 444)
+			v += " 4:4:4";
+		else if (chroma == 420)
+			v += " 4:2:0";
+		if (depth != 0)
+			v += " " + std::to_string(depth) + "-bit";
+		return v;
+	}
+
+	/* "Kvazaar (software)", "Kvazaar" when where it runs is not known, "unknown" with no name */
+	static std::string backendText(const std::string& backend, const std::string& hardware,
+	                               bool off)
+	{
+		std::string v = backend.empty() ? std::string("unknown") : backend;
+		std::string paren = hardware;
+		if (off)
+			paren += paren.empty() ? "off" : ", off";
+		if (!paren.empty())
+			v += " (" + paren + ")";
+		return v;
+	}
+
+	std::string abilityText(const Ability& a)
+	{
+		std::string v = formatText(a.codec, a.chroma, a.depth);
+		if (!a.backend.empty() || !a.hardware.empty() || a.off)
+			v += ": " + backendText(a.backend, a.hardware, a.off);
+		return v;
+	}
+
+	bool canDecode(const std::vector<Ability>& client, const Ability& server)
+	{
+		return std::any_of(client.begin(), client.end(),
+		                   [&](const Ability& c)
+		                   {
+			                   return (c.codec == server.codec) && (c.chroma == server.chroma) &&
+			                          ((c.depth == 0) || (c.depth == server.depth));
+		                   });
+	}
+
+	/* the decoder statistics' id ("HEVC444") of a codec as the server names it, "" for none.
+	 * H.264 4:4:4 is AVC444 or AVC444v2, whichever decoded more; AV2 counts as AV1. */
+	static std::string decoderId(const Names& names, const Reading& now, const std::string& codec,
+	                             uint64_t chroma)
+	{
+		const auto tries = [&](const char* id)
+		{
+			const std::string p = std::string(codecPrefix) + id;
+			return names.get(now, p + "_PICTURES").value_or(0) +
+			       names.get(now, p + "_FAILED").value_or(0) +
+			       names.get(now, p + "_NO_PICTURE").value_or(0);
+		};
+		if (codec == "H.264")
+		{
+			if (chroma == 420)
+				return "AVC420";
+			return (tries("AVC444v2") > tries("AVC444")) ? "AVC444v2" : "AVC444";
+		}
+		if (codec == "HEVC")
+			return (chroma == 444) ? "HEVC444" : "HEVC420";
+		if ((codec == "AV1") || (codec == "AV2"))
+			return "AV1";
+		return "";
+	}
+
+	/* what the client decoded id with: "VideoToolbox (hardware)", nothing before a try */
+	static std::optional<std::string> decodedWith(const Names& names, const Reading& now,
+	                                              const std::string& id)
+	{
+		if (id.empty())
+			return std::nullopt;
+		const std::string p = std::string(codecPrefix) + id;
+		const auto tries = names.get(now, p + "_PICTURES").value_or(0) +
+		                   names.get(now, p + "_FAILED").value_or(0) +
+		                   names.get(now, p + "_NO_PICTURE").value_or(0);
+		if (tries == 0)
+			return std::nullopt;
+		std::string backend;
+		for (const auto& [codec, b] : now.backends)
+		{
+			if (codec == id)
+				backend = b;
+		}
+		return backendText(backend, hardwareText(names.get(now, p + "_HARDWARE").value_or(0)),
+		                   false);
+	}
+
+	/* whether the counters of decoder id are of what a decodes: they are per codec ID, so the
+	 * backend is named on the depth the decoder last saw (8 when it does not say), and AV1's
+	 * on the chroma and the codec (AV1 or AV2, by the caps version) it last saw, when known */
+	static bool sameStream(const Names& names, const Reading& now, const std::string& id,
+	                       const Ability& a)
+	{
+		const std::string p = std::string(codecPrefix) + id;
+		const auto depth = names.get(now, p + "_BIT_DEPTH").value_or(0);
+		if ((a.depth != 0) && (a.depth != ((depth == 0) ? 8 : depth)))
+			return false;
+		if (id != "AV1")
+			return true;
+		const auto chroma = names.get(now, p + "_CHROMA").value_or(0);
+		if ((chroma != 0) && (chroma != a.chroma))
+			return false;
+		const std::string codec = av1Label(names, now);
+		return (codec == "AV1/AV2") || (codec == a.codec);
+	}
+
+	std::vector<Row> clientAbilityRows(const Names& names, const Reading& now,
+	                                   const std::vector<Ability>& client)
 	{
 		std::vector<Row> rows;
-		for (const auto& d : decoders)
+		for (const auto& a : client)
 		{
-			const std::string p = std::string(codecPrefix) + d.id;
-			const auto tries = names.get(now, p + "_PICTURES").value_or(0) +
-			                   names.get(now, p + "_FAILED").value_or(0) +
-			                   names.get(now, p + "_NO_PICTURE").value_or(0);
-			if (tries == 0)
-				continue;
-
-			std::string value;
-			for (const auto& [codec, backend] : now.backends)
+			std::string v = formatText(a.codec, a.chroma, a.depth);
+			const std::string id = decoderId(names, now, a.codec, a.chroma);
+			if (sameStream(names, now, id, a))
 			{
-				if (codec == d.id)
-					value = backend;
+				if (const auto with = decodedWith(names, now, id))
+					v += ": " + *with;
 			}
-			const std::string hw = hardwareText(names.get(now, p + "_HARDWARE").value_or(0));
-			if (!hw.empty())
-				value += value.empty() ? hw : ", " + hw;
-			rows.push_back(
-			    { decoderLabel(names, now, d) + " decoder", value.empty() ? "unknown" : value });
+			rows.push_back({ rows.empty() ? "This client can" : "", v });
+		}
+		if (rows.empty())
+			rows.push_back({ "This client can", "no video codec" });
+		return rows;
+	}
+
+	std::string livePair(const Names& names, const Reading& now, const char* arrow)
+	{
+		const std::string codec = infoOf(now, "SERVER_ENCODER_CODEC");
+		if (codec.empty())
+			return "";
+		const auto chroma = names.get(now, "SERVER_ENCODER_CHROMA").value_or(0);
+		std::string v =
+		    formatText(codec, chroma, names.get(now, "SERVER_ENCODER_BIT_DEPTH").value_or(0)) +
+		    ": " +
+		    backendText(infoOf(now, "SERVER_ENCODER"),
+		                hardwareText(names.get(now, "SERVER_ENCODER_HARDWARE").value_or(0)),
+		                false) +
+		    " " + arrow + " ";
+		const auto with = decodedWith(names, now, decoderId(names, now, codec, chroma));
+		return v + with.value_or("no picture yet");
+	}
+
+	/* the server told its list (an empty one too) */
+	static bool abilitiesTold(const Names& names, const Reading& now)
+	{
+		return names.get(now, "SERVER_ABILITIES_UPDATES").value_or(0) > 0;
+	}
+
+	/* "" while it may still tell, else why it is clear that it does not */
+	static std::string silentServer(const Names& names, const Reading& now, uint64_t sessionSeconds)
+	{
+		if (abilitiesTold(names, now))
+			return "";
+		/* its statistics channel is up and reported: its list would have come first (or with a
+		 * server that probes in the background, before the first report, 5 s later) */
+		if (names.get(now, "SERVER_GFX_PERIODS").value_or(0) > 0)
+			return "this server doesn't tell its abilities";
+		if (infoOf(now, "SERVER_CONNECTION_ID").empty() && (sessionSeconds >= abilitiesWaitSeconds))
+			return "this server doesn't tell its abilities (no statistics channel, /astats)";
+		return "";
+	}
+
+	std::vector<Row> abilityRows(const Names& names, const Reading& now,
+	                             const std::vector<Ability>& client, uint64_t sessionSeconds)
+	{
+		std::vector<Row> rows;
+		if (const auto live = livePair(names, now, "»"); !live.empty())
+			rows.push_back({ "Live", live });
+
+		if (!abilitiesTold(names, now))
+		{
+			if (const auto silent = silentServer(names, now, sessionSeconds); !silent.empty())
+				rows.push_back({ "This server can", silent });
+			return rows;
+		}
+		const auto server = parseAbilities(infoOf(now, "SERVER_ABILITIES"));
+		if (server.empty())
+			rows.push_back({ "This server can", "no video codec" });
+		bool first = true;
+		for (const auto& a : server)
+		{
+			std::string v = abilityText(a);
+			if (!canDecode(client, a))
+				v += " · not this client";
+			rows.push_back({ first ? "This server can" : "", v });
+			first = false;
 		}
 		return rows;
+	}
+
+	std::vector<std::string> AbilityLog::lines(const Names& names, const Reading& now,
+	                                           const std::vector<Ability>& client,
+	                                           uint64_t sessionSeconds)
+	{
+		std::vector<std::string> out;
+		if (!_client)
+		{
+			std::string list;
+			for (const auto& a : client)
+				list += (list.empty() ? "" : "; ") + abilityText(a);
+			out.push_back("this client can: " +
+			              (list.empty() ? std::string("no video codec") : list));
+			_client = true;
+		}
+		if (!_silent)
+		{
+			if (const auto silent = silentServer(names, now, sessionSeconds); !silent.empty())
+			{
+				out.push_back(silent);
+				_silent = true;
+			}
+		}
+		/* the pair once the client decoded a picture with it, and again on a change (a fallback
+		 * on either side) */
+		const auto live = livePair(names, now);
+		if (!live.empty() && (live != _live) && (live.find("no picture yet") == std::string::npos))
+		{
+			out.push_back("live: " + live);
+			_live = live;
+		}
+		return out;
 	}
 
 	Layout layout(const Box& left, const Box& server, const Box& right, float width, float margin)

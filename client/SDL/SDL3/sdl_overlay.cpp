@@ -100,27 +100,59 @@ static void statsRead(rdpContext* context, sdl::overlay::Reading& reading)
 	}
 }
 
-static std::string decodersSupported(rdpContext* context)
+/* What this client can decode, by video codec, as the server names them (ASTATS_PDU_ENCODER):
+ * the flags a build has and freerdp_codec_supported() opens. H.264, AV1 and AV2 decode 8 bits
+ * only (av1.c refuses a picture of more); HEVC has a flag per depth. */
+static std::vector<sdl::overlay::Ability> clientAbilities(rdpContext* context)
+{
+	struct Codec
+	{
+		FreeRDP_CodecFlags flag;
+		const char* codec;
+		uint32_t chroma;
+		uint32_t depth;
+	};
+	/* the flags of codecs a build leaves out do not exist */
+	const std::vector<Codec> codecs = {
+		{ FREERDP_CODEC_AVC420, "H.264", 420, 8 },
+		{ FREERDP_CODEC_AVC444, "H.264", 444, 8 },
+#if defined(WITH_GFX_AZURE)
+		{ FREERDP_CODEC_HEVC_I420, "HEVC", 420, 8 },
+		{ FREERDP_CODEC_HEVC_I444, "HEVC", 444, 8 },
+		{ FREERDP_CODEC_HEVC_I420_10BIT, "HEVC", 420, 10 },
+		{ FREERDP_CODEC_HEVC_I444_10BIT, "HEVC", 444, 10 },
+#endif
+#if defined(WITH_GFX_AV1)
+		{ FREERDP_CODEC_AV1_I420, "AV1", 420, 8 },
+		{ FREERDP_CODEC_AV1_I444, "AV1", 444, 8 },
+#endif
+#if defined(WITH_GFX_AV2)
+		{ FREERDP_CODEC_AV2_I420, "AV2", 420, 8 },
+		{ FREERDP_CODEC_AV2_I444, "AV2", 444, 8 },
+#endif
+	};
+	std::vector<sdl::overlay::Ability> can;
+	for (const auto& c : codecs)
+	{
+		if (freerdp_codec_supported(context, c.flag, FALSE))
+			can.push_back({ c.codec, c.chroma, c.depth, "", "", false });
+	}
+	return can;
+}
+
+/* the decoders that are no video codec */
+static std::string otherDecoders(rdpContext* context)
 {
 	struct Codec
 	{
 		FreeRDP_CodecFlags flag;
 		const char* label;
 	};
-	/* the flags of codecs a build leaves out do not exist */
 	const std::vector<Codec> codecs = {
-		{ FREERDP_CODEC_AVC420, "H.264 4:2:0" },    { FREERDP_CODEC_AVC444, "H.264 4:4:4" },
-#if defined(WITH_GFX_AV1)
-		{ FREERDP_CODEC_AV1_I420, "AV1 4:2:0" },    { FREERDP_CODEC_AV1_I444, "AV1 4:4:4" },
-#endif
-#if defined(WITH_GFX_AV2)
-		{ FREERDP_CODEC_AV2_I420, "AV2 4:2:0" },    { FREERDP_CODEC_AV2_I444, "AV2 4:4:4" },
-#endif
-#if defined(WITH_GFX_AZURE)
-		{ FREERDP_CODEC_HEVC_I420, "HEVC 4:2:0" },  { FREERDP_CODEC_HEVC_I444, "HEVC 4:4:4" },
-#endif
-		{ FREERDP_CODEC_REMOTEFX, "RemoteFX" },     { FREERDP_CODEC_PROGRESSIVE, "Progressive" },
-		{ FREERDP_CODEC_CLEARCODEC, "ClearCodec" }, { FREERDP_CODEC_PLANAR, "Planar" },
+		{ FREERDP_CODEC_REMOTEFX, "RemoteFX" },
+		{ FREERDP_CODEC_PROGRESSIVE, "Progressive" },
+		{ FREERDP_CODEC_CLEARCODEC, "ClearCodec" },
+		{ FREERDP_CODEC_PLANAR, "Planar" },
 	};
 	std::string list;
 	for (const auto& codec : codecs)
@@ -254,10 +286,58 @@ bool SdlOverlay::connected()
 		_connection++;
 		_startedAt = sdl::stats::localIso8601(std::time(nullptr));
 	}
+#if !defined(__EMSCRIPTEN__)
+	/* the abilities are logged whether the overlay shows or not; a new connection logs them
+	 * again */
+	_abilityLog = {};
+	if (!_abilityTimer)
+	{
+		_abilityTimer =
+		    freerdp_timer_add(_sdl->context(), intervalNS, onAbilityTimer, this, true) != 0;
+		if (!_abilityTimer)
+			WLog_Print(_sdl->getWLog(), WLOG_WARN, "the abilities will not be logged: no timer");
+	}
+#endif
 	if (!wanted())
 		return true;
 	return arm();
 }
+
+#if !defined(__EMSCRIPTEN__)
+uint64_t SdlOverlay::onAbilityTimer(rdpContext* context, void* userdata,
+                                    WINPR_ATTR_UNUSED FreeRDP_TimerID timerID, uint64_t timestamp,
+                                    WINPR_ATTR_UNUSED uint64_t interval)
+{
+	auto overlay = static_cast<SdlOverlay*>(userdata);
+	WINPR_ASSERT(overlay);
+	overlay->logAbilities(context, timestamp);
+	return intervalNS;
+}
+
+void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
+{
+	if (!_sdl->isConnected())
+		return;
+	if (!_logNames)
+		_logNames.emplace(statsNames());
+
+	sdl::overlay::Reading reading;
+	reading.ns = timestamp;
+	statsRead(context, reading);
+
+	std::chrono::steady_clock::time_point since;
+	{
+		std::scoped_lock lock(_mutex);
+		since = _since;
+	}
+	const auto seconds = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - since)
+	        .count());
+	for (const auto& line :
+	     _abilityLog.lines(*_logNames, reading, clientAbilities(context), seconds))
+		WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s", line.c_str());
+}
+#endif
 
 bool SdlOverlay::arm()
 {
@@ -358,7 +438,7 @@ void SdlOverlay::clientRows(const char* rendererName, const std::string& hidpi)
 	_client.emplace_back(sdl::overlay::Row{ "SDL", version(SDL_GetVersion()) + ", SDL_ttf " +
 	                                                   version(TTF_Version()) + ", renderer " +
 	                                                   (rendererName ? rendererName : "unknown") });
-	_client.emplace_back(sdl::overlay::Row{ "Decoders", decodersSupported(_sdl->context()) });
+	_client.emplace_back(sdl::overlay::Row{ "Other decoders", otherDecoders(_sdl->context()) });
 	if (!hidpi.empty())
 		_client.emplace_back(sdl::overlay::Row{ "HiDPI", hidpi });
 }
@@ -398,10 +478,14 @@ bool SdlOverlay::update(int windowWidth, int windowHeight, const char* rendererN
 	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - since)
 	        .count());
 
+	/* abilities first: what each end can, and the pair in use */
+	const auto can = clientAbilities(_sdl->context());
 	_left = _client;
-	const auto decoders = sdl::overlay::decoderRows(names, *reading);
+	const auto decoders = sdl::overlay::clientAbilityRows(names, *reading, can);
 	_left.insert(_left.end(), decoders.begin(), decoders.end());
-	_server = sdl::overlay::serverRows(names, *reading);
+	_server = sdl::overlay::abilityRows(names, *reading, can, view.sessionSeconds);
+	const auto server = sdl::overlay::serverRows(names, *reading);
+	_server.insert(_server.end(), server.begin(), server.end());
 	_right = sdl::overlay::realtimeRows(names, *reading, _history.latest(), view);
 	_history.add(std::move(*reading));
 	const sdl::overlay::Reading* latest = _history.latest();

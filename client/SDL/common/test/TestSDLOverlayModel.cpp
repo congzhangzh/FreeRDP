@@ -9,6 +9,7 @@
 
 #include "../../SDL3/sdl_overlay_model.hpp"
 
+using sdl::overlay::Ability;
 using sdl::overlay::Names;
 using sdl::overlay::Reading;
 using sdl::overlay::Row;
@@ -307,19 +308,34 @@ static int checkClient()
 {
 	const Names n(statNames());
 	auto now = reading(1);
-	CHECK(sdl::overlay::decoderRows(n, now).empty());
+	const std::vector<Ability> can = { { "H.264", 420, 8, "", "", false },
+		                               { "AV1", 420, 8, "", "", false },
+		                               { "AV1", 444, 8, "", "", false } };
+	/* nothing decoded yet: what it can, no backend */
+	auto rows = sdl::overlay::clientAbilityRows(n, now, can);
+	CHECK(rows.size() == 3);
+	EXPECT(find(rows, "This client can"), "H.264 4:2:0 8-bit");
+	CHECK(rows.at(1).label.empty() && (rows.at(1).value == "AV1 4:2:0 8-bit"));
 
+	/* AV1 4:2:0 decoded by dav1d: named on 4:2:0 only, not on 4:4:4 (one codec ID for both) */
 	now.values.at(AV1_PICTURES) = 3;
 	now.values.at(AV1_HARDWARE) = 1;
+	now.values.at(AV1_CHROMA) = 420;
 	now.values.at(CAPS) = RDPGFX_CAPVERSION_107;
 	now.backends.emplace_back("AV1", "dav1d");
-	auto rows = sdl::overlay::decoderRows(n, now);
-	EXPECT(find(rows, "AV1 decoder"), "dav1d, software");
+	rows = sdl::overlay::clientAbilityRows(n, now, can);
+	CHECK(rows.at(1).value == "AV1 4:2:0 8-bit: dav1d (software)");
+	CHECK(rows.at(2).value == "AV1 4:4:4 8-bit");
 
+	/* no backend name, no word on hardware */
 	now.backends.clear();
 	now.values.at(AV1_HARDWARE) = 0;
-	rows = sdl::overlay::decoderRows(n, now);
-	EXPECT(find(rows, "AV1 decoder"), "unknown");
+	rows = sdl::overlay::clientAbilityRows(n, now, can);
+	CHECK(rows.at(1).value == "AV1 4:2:0 8-bit: unknown");
+
+	/* a build without video decoders */
+	rows = sdl::overlay::clientAbilityRows(n, now, {});
+	EXPECT(find(rows, "This client can"), "no video codec");
 
 	const char* config = "Build configuration: WITH_A=ON WITH_B=OFF\n"
 	                     "Build type:          Release\n"
@@ -575,47 +591,192 @@ static int checkServerStats()
 	return 0;
 }
 
-/* Boss's ask: the codec and where it runs, on both ends. HEVC's decoder rows (with its bit depth)
- * and the server's encoder (ASTATS_PDU_ENCODER), and nothing from a server that does not say */
-static int checkEncoderDecoder()
+/* The server's SERVER_ABILITIES string (client_stats, from ASTATS_PDU_ABILITIES) */
+static int checkParseAbilities()
+{
+	const auto list = sdl::overlay::parseAbilities(
+	    "HEVC 4:4:4 10-bit: Kvazaar (software); AV1 4:2:0 8-bit: libaom (software, off); "
+	    "H.264 4:2:0 8-bit: Media Foundation (hardware); AV2 4:4:4 8-bit: libavm (unknown)");
+	CHECK(list.size() == 4);
+	CHECK((list.at(0).codec == "HEVC") && (list.at(0).chroma == 444) && (list.at(0).depth == 10) &&
+	      (list.at(0).backend == "Kvazaar") && (list.at(0).hardware == "software") &&
+	      !list.at(0).off);
+	CHECK((list.at(1).codec == "AV1") && (list.at(1).chroma == 420) && (list.at(1).depth == 8) &&
+	      (list.at(1).backend == "libaom") && (list.at(1).hardware == "software") &&
+	      list.at(1).off);
+	CHECK((list.at(2).backend == "Media Foundation") && (list.at(2).hardware == "hardware"));
+	CHECK(list.at(3).hardware == "unknown");
+
+	/* written back the same way */
+	CHECK(sdl::overlay::abilityText(list.at(0)) == "HEVC 4:4:4 10-bit: Kvazaar (software)");
+	CHECK(sdl::overlay::abilityText(list.at(1)) == "AV1 4:2:0 8-bit: libaom (software, off)");
+
+	/* what does not read as an entry is left out, the rest kept */
+	const auto odd = sdl::overlay::parseAbilities(
+	    "; HEVC 4:2:2 8-bit: x (software); HEVC 4:2:0 12-bit: x (software); garbage; "
+	    "HEVC 4:2:0 8-bit x (software); HEVC 4:2:0 8-bit: x; H.264 4:4:4 8-bit: OpenH264 "
+	    "(software);");
+	CHECK(odd.size() == 1);
+	CHECK((odd.at(0).codec == "H.264") && (odd.at(0).backend == "OpenH264"));
+	CHECK(sdl::overlay::parseAbilities("").empty());
+	return 0;
+}
+
+/* Boss's ask: the codec and where it runs, on both ends, and both ends' abilities: the live pair
+ * from the server's encoder (ASTATS_PDU_ENCODER) and the client's decoder, the server's list
+ * (ASTATS_PDU_ABILITIES) with what this client cannot decode marked, and a line for a server that
+ * does not tell */
+static int checkAbilities()
 {
 	const std::vector<std::string> names = {
-		"RDPGFX_CODECID_HEVC444_PICTURES",       "RDPGFX_CODECID_HEVC444_FAILED",
-		"RDPGFX_CODECID_HEVC444_NO_PICTURE",     "RDPGFX_CODECID_HEVC444_DECODE_NS_SUM",
-		"RDPGFX_CODECID_HEVC444_DECODE_NS_MAX",  "RDPGFX_CODECID_HEVC444_HARDWARE",
-		"RDPGFX_CODECID_HEVC444_BIT_DEPTH",      "SERVER_ENCODER_CHROMA",
-		"SERVER_ENCODER_BIT_DEPTH",              "SERVER_ENCODER_HARDWARE",
+		"RDPGFX_CODECID_HEVC444_PICTURES",   "RDPGFX_CODECID_HEVC444_FAILED",
+		"RDPGFX_CODECID_HEVC444_NO_PICTURE", "RDPGFX_CODECID_HEVC444_HARDWARE",
+		"RDPGFX_CODECID_HEVC444_BIT_DEPTH",  "SERVER_ENCODER_CHROMA",
+		"SERVER_ENCODER_BIT_DEPTH",          "SERVER_ENCODER_HARDWARE",
+		"SERVER_ABILITIES_UPDATES",          "SERVER_GFX_PERIODS",
+	};
+	enum
+	{
+		PICTURES,
+		FAILED,
+		NO_PICTURE,
+		HARDWARE,
+		DEPTH,
+		E_CHROMA,
+		E_DEPTH,
+		E_HARDWARE,
+		UPDATES,
+		PERIODS
 	};
 	const Names n(names);
 	Reading r;
 	r.values.assign(names.size(), 0);
+	const std::vector<Ability> can = { { "H.264", 420, 8, "", "", false },
+		                               { "HEVC", 444, 8, "", "", false },
+		                               { "HEVC", 444, 10, "", "", false } };
 
-	/* an old server (no ASTATS_PDU_ENCODER) and no HEVC picture: no rows */
+	/* an old server, early: nothing yet, it may still tell */
+	CHECK(sdl::overlay::abilityRows(n, r, can, 0).empty());
 	CHECK(sdl::overlay::serverRows(n, r).empty());
-	CHECK(sdl::overlay::decoderRows(n, r).empty());
+	/* no statistics channel after the wait (xrdp, GRD, Windows, or no /astats) */
+	auto rows = sdl::overlay::abilityRows(n, r, can, sdl::overlay::abilitiesWaitSeconds);
+	EXPECT(find(rows, "This server can"),
+	       "this server doesn't tell its abilities (no statistics channel, /astats)");
+	/* an older FreeRDP server: its channel is up (HELLO), it may still tell until its first
+	 * report, then it is clear */
+	r.strings = { { "SERVER_CONNECTION_ID", "00ab00cd00ef0012" } };
+	CHECK(sdl::overlay::abilityRows(n, r, can, 30).empty());
+	r.values.at(PERIODS) = 1;
+	rows = sdl::overlay::abilityRows(n, r, can, 30);
+	EXPECT(find(rows, "This server can"), "this server doesn't tell its abilities");
+	CHECK(!find(rows, "Live"));
 
 	/* his host's session: HEVC 4:4:4 10-bit, software at both ends */
-	r.values = { 120, 0, 0, 1200000000, 20000000, 1, 10, 444, 10, 1 };
-	r.backends.emplace_back("HEVC444", "libavcodec");
+	r.values = { 120, 0, 0, 1, 10, 444, 10, 1, 0, 1 };
+	r.backends = { { "HEVC444", "libavcodec" } };
 	r.strings = { { "SERVER_ENCODER_CODEC", "HEVC" }, { "SERVER_ENCODER", "Kvazaar" } };
-	auto rows = sdl::overlay::decoderRows(n, r);
-	EXPECT(find(rows, "HEVC 4:4:4 10-bit decoder"), "libavcodec, software");
-	rows = sdl::overlay::serverRows(n, r);
-	EXPECT(find(rows, "Server encoder"), "HEVC 4:4:4 10-bit: Kvazaar, software");
+	rows = sdl::overlay::abilityRows(n, r, can, 30);
+	EXPECT(find(rows, "Live"), "HEVC 4:4:4 10-bit: Kvazaar (software) » libavcodec (software)");
+	CHECK(sdl::overlay::livePair(n, r) ==
+	      "HEVC 4:4:4 10-bit: Kvazaar (software) → libavcodec (software)");
+	rows = sdl::overlay::clientAbilityRows(n, r, can);
+	CHECK(rows.at(1).value == "HEVC 4:4:4 8-bit");
+	CHECK(rows.at(2).value == "HEVC 4:4:4 10-bit: libavcodec (software)");
 
-	/* 8 bits in hardware on both ends: no bit depth named */
-	r.values = { 120, 0, 0, 1200000000, 20000000, 2, 8, 420, 8, 2 };
-	r.backends = { { "HEVC444", "D3D11VA" } };
-	r.strings = { { "SERVER_ENCODER_CODEC", "HEVC" }, { "SERVER_ENCODER", "VideoToolbox" } };
-	rows = sdl::overlay::decoderRows(n, r);
-	EXPECT(find(rows, "HEVC 4:4:4 decoder"), "D3D11VA, hardware");
-	rows = sdl::overlay::serverRows(n, r);
-	EXPECT(find(rows, "Server encoder"), "HEVC: VideoToolbox, hardware");
+	/* the brief's pair: 8 bits, Kvazaar on the server, VideoToolbox in hardware here */
+	r.values = { 120, 0, 0, 2, 8, 444, 8, 1, 0, 1 };
+	r.backends = { { "HEVC444", "VideoToolbox" } };
+	CHECK(sdl::overlay::livePair(n, r) ==
+	      "HEVC 4:4:4 8-bit: Kvazaar (software) → VideoToolbox (hardware)");
 
-	/* a server that does not know where its encoder runs */
-	r.values.at(9) = 0;
-	rows = sdl::overlay::serverRows(n, r);
-	EXPECT(find(rows, "Server encoder"), "HEVC: VideoToolbox");
+	/* a server that does not know where its encoder runs; no picture decoded yet */
+	r.values.at(E_HARDWARE) = 0;
+	r.values.at(PICTURES) = 0;
+	CHECK(sdl::overlay::livePair(n, r) == "HEVC 4:4:4 8-bit: Kvazaar → no picture yet");
+
+	/* the server told its list: one row each, what this client cannot decode marked, "off"
+	 * kept */
+	r.values.at(UPDATES) = 1;
+	r.strings.emplace_back("SERVER_ABILITIES", "HEVC 4:4:4 8-bit: Kvazaar (software); "
+	                                           "AV1 4:2:0 8-bit: libaom (software, off); "
+	                                           "H.264 4:2:0 8-bit: OpenH264 (software)");
+	rows = sdl::overlay::abilityRows(n, r, can, 30);
+	CHECK(rows.size() == 4);
+	CHECK(rows.at(0).label == "Live");
+	EXPECT(find(rows, "This server can"), "HEVC 4:4:4 8-bit: Kvazaar (software)");
+	CHECK(rows.at(2).label.empty() &&
+	      (rows.at(2).value == "AV1 4:2:0 8-bit: libaom (software, off) · not this client"));
+	CHECK(rows.at(3).value == "H.264 4:2:0 8-bit: OpenH264 (software)");
+
+	/* a list told empty is a list: it can encode no video codec */
+	r.strings.back().second = "";
+	rows = sdl::overlay::abilityRows(n, r, can, 30);
+	EXPECT(find(rows, "This server can"), "no video codec");
+
+	/* canDecode: codec, chroma and depth */
+	CHECK(sdl::overlay::canDecode(can, { "HEVC", 444, 10, "", "", false }));
+	CHECK(!sdl::overlay::canDecode(can, { "HEVC", 420, 8, "", "", false }));
+	CHECK(!sdl::overlay::canDecode(can, { "H.264", 420, 10, "", "", false }));
+	CHECK(sdl::overlay::canDecode({ { "AV1", 420, 0, "", "", false } },
+	                              { "AV1", 420, 10, "", "", false }));
+	return 0;
+}
+
+/* The client log: each line once, the pair again when it changes */
+static int checkAbilityLog()
+{
+	const std::vector<std::string> names = {
+		"RDPGFX_CODECID_HEVC444_PICTURES",
+		"RDPGFX_CODECID_HEVC444_HARDWARE",
+		"SERVER_ENCODER_CHROMA",
+		"SERVER_ENCODER_BIT_DEPTH",
+		"SERVER_ENCODER_HARDWARE",
+		"SERVER_ABILITIES_UPDATES",
+		"SERVER_GFX_PERIODS",
+	};
+	const Names n(names);
+	Reading r;
+	r.values.assign(names.size(), 0);
+	const std::vector<Ability> can = { { "H.264", 420, 8, "", "", false },
+		                               { "HEVC", 444, 8, "", "", false } };
+
+	sdl::overlay::AbilityLog log;
+	auto lines = log.lines(n, r, can, 0);
+	CHECK(lines.size() == 1);
+	CHECK(lines.at(0) == "this client can: H.264 4:2:0 8-bit; HEVC 4:4:4 8-bit");
+	CHECK(log.lines(n, r, can, 1).empty());
+
+	/* an old server: said once */
+	lines = log.lines(n, r, can, sdl::overlay::abilitiesWaitSeconds);
+	CHECK(lines.size() == 1);
+	CHECK(lines.at(0) == "this server doesn't tell its abilities (no statistics channel, /astats)");
+	CHECK(log.lines(n, r, can, 60).empty());
+
+	/* the pair: not before the client decoded a picture, then once, then on a change */
+	r.strings = { { "SERVER_ENCODER_CODEC", "HEVC" }, { "SERVER_ENCODER", "Kvazaar" } };
+	r.values = { 0, 0, 444, 8, 1, 0, 0 };
+	CHECK(log.lines(n, r, can, 61).empty());
+	r.values.at(0) = 1;
+	r.values.at(1) = 2;
+	r.backends = { { "HEVC444", "VideoToolbox" } };
+	lines = log.lines(n, r, can, 62);
+	CHECK(lines.size() == 1);
+	CHECK(lines.at(0) == "live: HEVC 4:4:4 8-bit: Kvazaar (software) → VideoToolbox (hardware)");
+	r.values.at(0) = 100;
+	CHECK(log.lines(n, r, can, 63).empty());
+	r.backends = { { "HEVC444", "libavcodec" } };
+	r.values.at(1) = 1;
+	lines = log.lines(n, r, can, 64);
+	CHECK(lines.size() == 1);
+	CHECK(lines.at(0) == "live: HEVC 4:4:4 8-bit: Kvazaar (software) → libavcodec (software)");
+
+	/* a server that tells: no "doesn't tell" line */
+	sdl::overlay::AbilityLog told;
+	r.values.at(5) = 1;
+	r.values.at(6) = 3;
+	lines = told.lines(n, r, can, 60);
+	CHECK(lines.size() == 2);
+	CHECK(lines.at(1).rfind("live: ", 0) == 0);
 	return 0;
 }
 
@@ -623,7 +784,7 @@ int TestSDLOverlayModel([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]
 {
 	for (auto* check : { checkNames, checkRates, checkLabels, checkNetworkAndAudio, checkClient,
 	                     checkAverages, checkLayout, checkServer, checkServerStats,
-	                     checkEncoderDecoder })
+	                     checkParseAbilities, checkAbilities, checkAbilityLog })
 	{
 		const int rc = check();
 		if (rc != 0)

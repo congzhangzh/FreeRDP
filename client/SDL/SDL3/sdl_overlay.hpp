@@ -49,7 +49,11 @@ class SdlContext;
  *
  * With /sdl-stats-ipc the same rows, and the statistics they come from, also go to a local
  * socket as one line of JSON per reading (sdl_stats_json.hpp), whether the overlay shows or not:
- * a program measures the real client the way the overlay shows it. */
+ * a program measures the real client the way the overlay shows it.
+ *
+ * Shown or not, a second timer (1 s, outside the browser) writes the abilities to the client log
+ * at INFO, each line once: what this client can decode, that the server does not tell its own,
+ * and the live encoder → decoder pair when it changes (sdl::overlay::AbilityLog). */
 class SdlOverlay
 {
   public:
@@ -103,6 +107,12 @@ class SdlOverlay
 	[[nodiscard]] bool read(rdpContext* context, uint64_t timestamp);
 	/** false: stop the timer (nothing wants a reading), true: go on */
 	[[nodiscard]] bool keepTimer();
+#if !defined(__EMSCRIPTEN__)
+	[[nodiscard]] static uint64_t onAbilityTimer(rdpContext* context, void* userdata,
+	                                             FreeRDP_TimerID timerID, uint64_t timestamp,
+	                                             uint64_t interval);
+	void logAbilities(rdpContext* context, uint64_t timestamp);
+#endif
 #if defined(__EMSCRIPTEN__)
 	[[nodiscard]] static Uint64 SDLCALL onSdlTimer(void* userdata, SDL_TimerID timerID,
 	                                               Uint64 interval);
@@ -126,6 +136,12 @@ class SdlOverlay
 #if !defined(__EMSCRIPTEN__)
 	/* opened before the session starts, closed with the overlay */
 	std::unique_ptr<SdlStatsIpc> _ipc;
+
+	/* the session thread only: the ability log's timer (added once, it outlives a reconnect)
+	 * and what it has logged of this connection */
+	bool _abilityTimer = false;
+	std::optional<sdl::overlay::Names> _logNames;
+	sdl::overlay::AbilityLog _abilityLog;
 #endif
 
 	/* SDL's thread only */
