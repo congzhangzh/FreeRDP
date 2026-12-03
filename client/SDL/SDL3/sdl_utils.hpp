@@ -60,6 +60,8 @@ enum
 	SDL_EVENT_USER_RENDERER,
 	/* RemoteApp windows' info (rdpContext::windowInfoService) to refresh */
 	SDL_EVENT_USER_WINDOW_INFO,
+	/* the top bar's timer: open, hide, the disconnect question, a refresh */
+	SDL_EVENT_USER_TOPBAR,
 	SDL_EVENT_USER_CERT_DIALOG,
 	SDL_EVENT_USER_SHOW_DIALOG,
 	SDL_EVENT_USER_AUTH_DIALOG,

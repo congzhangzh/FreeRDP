@@ -48,6 +48,10 @@ set(SRCS
     sdl_overlay.cpp
     sdl_overlay_model.hpp
     sdl_overlay_model.cpp
+    sdl_topbar_model.hpp
+    sdl_topbar_model.cpp
+    sdl_topbar.hpp
+    sdl_topbar.cpp
     sdl_stats_json.hpp
     sdl_stats_json.cpp
     sdl_hidpi.hpp

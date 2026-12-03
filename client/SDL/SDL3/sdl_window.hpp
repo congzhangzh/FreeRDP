@@ -35,6 +35,11 @@
 
 class SdlOverlay;
 class SdlOverlayPainter;
+class SdlTopBarPainter;
+namespace sdl::topbar
+{
+	class TopBar;
+}
 
 class SdlWindow
 {
@@ -145,6 +150,9 @@ class SdlWindow
 	/** Present the picture, with the overlay over it when one is given and shown. */
 	void updateSurface(const SdlOverlay* overlay = nullptr);
 	[[nodiscard]] const char* rendererName() const;
+	/** The top bar to draw over this window at each present, nullptr for none */
+	void setTopBar(sdl::topbar::TopBar* bar);
+	[[nodiscard]] bool hasTopBar() const;
 
 	/** @brief redirected video `id`, drawn over the session at each present at `dst`
 	 *  (render coordinates), only in `clip` (render coordinates) when not empty: what the page
@@ -182,6 +190,7 @@ class SdlWindow
   private:
 	void ensureRenderTarget();
 	void drawOverlay(const SdlOverlay& overlay);
+	void drawTopBar();
 	bool ensureGdiTexture(SDL_Surface* surface);
 
 	SDL_Window* _window = nullptr;
@@ -202,6 +211,9 @@ class SdlWindow
 	SDL_Texture* _renderTarget = nullptr;
 	SDL_Texture* _gdiTexture = nullptr;
 	std::unique_ptr<SdlOverlayPainter> _overlayPainter;
+	/* the context's, while the pointer is in this window; drawn over everything */
+	sdl::topbar::TopBar* _topBar = nullptr;
+	std::unique_ptr<SdlTopBarPainter> _topBarPainter;
 	int _gdiTextureW = 0;
 	int _gdiTextureH = 0;
 	int _initialW = 0;

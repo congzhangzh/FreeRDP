@@ -331,10 +331,30 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 	     _abilityLog.lines(*_logNames, reading, clientAbilities(context), seconds))
 		WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s", line.c_str());
 	pickScreens(context, reading);
+
+	std::string screens;
+	for (const auto& [key, v] : reading.strings)
+	{
+		if (key == "SERVER_SCREENS")
+			screens = v;
+	}
+	std::scoped_lock lock(_barLock);
+	_barInfo.screens = sdl::overlay::parseScreens(screens);
+	_barInfo.live = sdl::overlay::livePair(*_logNames, reading, "\xC2\xBB");
 }
 
 void SdlOverlay::pickScreens(rdpContext* context, const sdl::overlay::Reading& reading)
 {
+	{
+		/* the bar's pick: the picker starts again with it, as with /server-screens */
+		std::scoped_lock lock(_barLock);
+		if (_requested)
+		{
+			_serverScreens = *_requested;
+			_picker = sdl::overlay::ScreenPicker(_serverScreens);
+			_requested.reset();
+		}
+	}
 	const auto& names = *_logNames;
 	const auto value = [&](const char* name) { return names.get(reading, name).value_or(0); };
 
@@ -415,6 +435,18 @@ void SdlOverlay::setServerScreens(std::vector<uint32_t> numbers)
 bool SdlOverlay::wantsServerScreens() const
 {
 	return !_serverScreens.empty();
+}
+
+SdlOverlay::BarInfo SdlOverlay::barInfo() const
+{
+	std::scoped_lock lock(_barLock);
+	return _barInfo;
+}
+
+void SdlOverlay::requestScreens(std::vector<uint32_t> numbers)
+{
+	std::scoped_lock lock(_barLock);
+	_requested = std::move(numbers);
 }
 
 bool SdlOverlay::arm()

@@ -80,6 +80,19 @@ class SdlOverlay
 	void setServerScreens(std::vector<uint32_t> numbers);
 	[[nodiscard]] bool wantsServerScreens() const;
 
+	/** What the top bar shows of the server: its screens (the newest list) and the live pair,
+	 * as the ability timer last read them (empty in the browser, which has no timer) */
+	struct BarInfo
+	{
+		std::vector<sdl::overlay::ServerScreen> screens;
+		std::string live;
+	};
+	/** Any thread */
+	[[nodiscard]] BarInfo barInfo() const;
+	/** Any thread, the top bar: show these screens from now on, as /server-screens would; the
+	 * ability timer asks the server at its next tick, and a reconnect keeps them */
+	void requestScreens(std::vector<uint32_t> numbers);
+
 	/** Any thread: the statistics channel's interface when it connects, nullptr when it goes;
 	 * the picks are sent over it. */
 	void setAstats(AstatsClientContext* astats);
@@ -166,6 +179,10 @@ class SdlOverlay
 	/* the channel's thread sets it, the session thread sends with it */
 	std::mutex _astatsLock;
 	AstatsClientContext* _astats = nullptr;
+	/* the ability timer writes it, SDL's thread reads it; the bar's request the other way */
+	mutable std::mutex _barLock;
+	BarInfo _barInfo;
+	std::optional<std::vector<uint32_t>> _requested;
 
 	/* SDL's thread only */
 	std::vector<std::string> _statNames;

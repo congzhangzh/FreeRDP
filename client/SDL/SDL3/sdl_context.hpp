@@ -43,6 +43,7 @@
 #include "sdl_input.hpp"
 #include "sdl_rail.hpp"
 #include "sdl_overlay.hpp"
+#include "sdl_topbar_model.hpp"
 #include "sdl_wheel.hpp"
 #include "sdl_server_layout.hpp"
 
@@ -91,6 +92,8 @@ class SdlContext
 
 	/** The stats and info overlay, SDL's thread */
 	[[nodiscard]] bool toggleOverlay();
+	/** SDL's thread, on SDL_EVENT_USER_TOPBAR: the top bar's timers */
+	void topBarTick();
 	[[nodiscard]] bool showOverlay(bool on);
 	[[nodiscard]] bool updateOverlay();
 
@@ -424,6 +427,33 @@ class SdlContext
 	bool _astats = true;
 	std::optional<bool> _allowScreenSaver;
 	SdlOverlay _overlay{ this };
+	/* /sdl-topbar: the bar at the top of the window under the pointer (SDL's thread only) */
+	enum class TopBarMode
+	{
+		Off,
+		On,
+		Pinned
+	};
+#if defined(__EMSCRIPTEN__)
+	TopBarMode _topBarMode = TopBarMode::Off; /* the page has its own controls */
+#else
+	TopBarMode _topBarMode = TopBarMode::On;
+#endif
+	std::unique_ptr<sdl::topbar::TopBar> _topBar;
+	SDL_WindowID _topBarWindow = 0;
+	uint64_t _topBarDue = 0;
+	/* the buttons pressed on the bar: their releases are the bar's too */
+	Uint32 _topBarButtons = 0;
+	SdlWindow* topBarHost();
+	void topBarAttach(SDL_WindowID id);
+	void topBarState();
+	void topBarRedraw();
+	void topBarSchedule();
+	[[nodiscard]] bool topBarMotion(SDL_WindowID id, float x, float y);
+	[[nodiscard]] bool topBarButton(const SDL_MouseButtonEvent& ev);
+	void topBarLeave(SDL_WindowID id);
+	[[nodiscard]] bool topBarRun(const sdl::topbar::TopBar::Click& click);
+	[[nodiscard]] bool sendCtrlAltDel();
 	std::vector<rdpPointer*> _valid_pointers;
 	bool _credentialsRead = false;
 	SdlWheelAxis _wheelX;

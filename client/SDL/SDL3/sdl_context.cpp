@@ -45,6 +45,9 @@
 #include <freerdp/client/geometry.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/channels/astats.h>
+#include <freerdp/channels/rdpecam.h>
+#include <freerdp/channels/urbdrc.h>
+#include <freerdp/scancode.h>
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/monitor.h>
 
@@ -57,6 +60,7 @@ static constexpr auto sdl_info = "sdl-info";
 static constexpr auto sdl_hidpi = "sdl-hidpi";
 static constexpr auto sdl_view = "sdl-view";
 static constexpr auto sdl_astats = "sdl-astats";
+static constexpr auto sdl_topbar = "sdl-topbar";
 static constexpr auto server_screens = "server-screens";
 #if !defined(__EMSCRIPTEN__)
 static constexpr auto sdl_stats_ipc = "sdl-stats-ipc";
@@ -147,6 +151,14 @@ SdlContext::SdlContext(rdpContext* context)
 	      "reconnect. A FreeRDP server only (the statistics channel, /sdl-astats); the "
 	      "server's /monitors stays the limit. The overlay and the log say what the server "
 	      "answered." });
+
+	_args.push_back(
+	    { sdl_topbar, COMMAND_LINE_VALUE_OPTIONAL, "[on|off|pin]", nullptr, nullptr, -1, nullptr,
+	      "The bar at the top of the session window: a small handle in the top centre opens it "
+	      "(rest the pointer on it, or click it); it shows the server's screens to pick, fit or "
+	      "1:1, the codec pair in use (a click shows both ends' abilities), full screen, USB "
+	      "and camera, Ctrl+Alt+Del and disconnect (asked once). on (default): hidden until "
+	      "opened, pin keeps it open. pin: open and pinned from the start. off: none" });
 
 	/* Push a null element used as abort when iterating the array */
 	_args.push_back({ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr });
@@ -669,6 +681,14 @@ bool SdlContext::createWindows()
 		}
 
 		_windows.insert({ window.id(), std::move(window) });
+	}
+
+	/* the bar starts on the first window; it moves to the one the pointer enters */
+	if ((_topBarMode != TopBarMode::Off) && !_rail.enabled() && !_windows.empty())
+	{
+		if (!_topBar)
+			_topBar = std::make_unique<sdl::topbar::TopBar>(_topBarMode == TopBarMode::Pinned);
+		topBarAttach(_windows.begin()->first);
 	}
 
 	/* /multimon on Wayland: a window stays fullscreen on its own display (keepFullscreenDisplay) */
@@ -1558,6 +1578,217 @@ SdlWindow* SdlContext::overlayWindow()
 	return &_windows.begin()->second;
 }
 
+namespace
+{
+	Uint32 topBarTimer(void* /* userdata */, SDL_TimerID /* id */, Uint32 /* interval */)
+	{
+		std::ignore = sdl_push_user_event(SDL_EVENT_USER_TOPBAR);
+		return 0;
+	}
+} // namespace
+
+SdlWindow* SdlContext::topBarHost()
+{
+	if (!_topBar || (_topBarWindow == 0))
+		return nullptr;
+	return getWindowForId(_topBarWindow);
+}
+
+void SdlContext::topBarAttach(SDL_WindowID id)
+{
+	if (!_topBar || (id == _topBarWindow))
+		return;
+	auto* old = topBarHost();
+	auto* next = getWindowForId(id);
+	if (!next)
+		return;
+	_topBarWindow = id;
+	if (old)
+	{
+		old->setTopBar(nullptr);
+		old->updateSurface((old == overlayWindow()) ? &_overlay : nullptr);
+	}
+	next->setTopBar(_topBar.get());
+	topBarRedraw();
+}
+
+void SdlContext::topBarState()
+{
+	if (!_topBar)
+		return;
+	const auto* settings = context()->settings;
+	const auto info = _overlay.barInfo();
+	sdl::topbar::State state;
+	state.fit = (_view == sdl::hidpi::View::Fit);
+	state.fullscreen = fullscreen();
+	state.info = _overlay.visible();
+	state.usb = freerdp_dynamic_channel_collection_find(settings, URBDRC_CHANNEL_NAME) != nullptr;
+	state.camera =
+	    freerdp_dynamic_channel_collection_find(settings, RDPECAM_CHANNEL_NAME) != nullptr;
+	state.live = sdl::topbar::shortPair(info.live);
+	state.screens = info.screens;
+	state.screensTold = !info.screens.empty();
+	_topBar->setState(std::move(state));
+}
+
+void SdlContext::topBarRedraw()
+{
+	auto* host = topBarHost();
+	if (!host || !isConnected())
+		return;
+	topBarState();
+	host->updateSurface((host == overlayWindow()) ? &_overlay : nullptr);
+}
+
+void SdlContext::topBarSchedule()
+{
+	if (!_topBar)
+		return;
+	const uint64_t now = SDL_GetTicks();
+	auto due = _topBar->deadline();
+	/* an open bar follows the session: the screens, the pair */
+	if (_topBar->open())
+		due = due ? std::min<uint64_t>(*due, now + 1000) : now + 1000;
+	if (!due || ((_topBarDue != 0) && (_topBarDue <= *due)))
+		return;
+	const auto wait = (*due > now) ? (*due - now) : 1;
+	if (SDL_AddTimer(static_cast<Uint32>(std::min<uint64_t>(wait, UINT32_MAX)), topBarTimer,
+	                 nullptr) != 0)
+		_topBarDue = *due;
+}
+
+void SdlContext::topBarTick()
+{
+	_topBarDue = 0;
+	if (!_topBar)
+		return;
+	const bool changed = _topBar->tick(SDL_GetTicks());
+	if (changed || _topBar->open())
+		topBarRedraw();
+	topBarSchedule();
+}
+
+bool SdlContext::topBarMotion(SDL_WindowID id, float x, float y)
+{
+	if (!_topBar)
+		return false;
+	topBarAttach(id);
+	if (id != _topBarWindow)
+		return false;
+	if (_topBar->motion(x, y, SDL_GetTicks()))
+		topBarRedraw();
+	topBarSchedule();
+	/* a drag that started in the session stays the session's */
+	if (_topBarButtons == 0 && (SDL_GetMouseState(nullptr, nullptr) != 0))
+		return false;
+	return _topBar->covers(x, y);
+}
+
+void SdlContext::topBarLeave(SDL_WindowID id)
+{
+	if (!_topBar || (id != _topBarWindow))
+		return;
+	if (_topBar->leave(SDL_GetTicks()))
+		topBarRedraw();
+	topBarSchedule();
+}
+
+bool SdlContext::topBarButton(const SDL_MouseButtonEvent& ev)
+{
+	if (!_topBar || (ev.windowID != _topBarWindow))
+		return false;
+	const auto mask = SDL_BUTTON_MASK(ev.button);
+	if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP)
+	{
+		if ((_topBarButtons & mask) == 0)
+			return false;
+		_topBarButtons &= ~mask;
+		return true;
+	}
+	if (!_topBar->takes(ev.x, ev.y))
+	{
+		/* a press on the session closes an open list or question, and goes on */
+		if (_topBar->press(ev.x, ev.y, SDL_GetTicks()).redraw)
+			topBarRedraw();
+		return false;
+	}
+	_topBarButtons |= mask;
+	sdl::topbar::TopBar::Click click;
+	if (ev.button == SDL_BUTTON_LEFT)
+		click = _topBar->press(ev.x, ev.y, SDL_GetTicks());
+	const bool rc = topBarRun(click);
+	topBarRedraw();
+	topBarSchedule();
+	return rc;
+}
+
+bool SdlContext::sendCtrlAltDel()
+{
+	auto* input = context()->input;
+	for (const auto& [down, code] : { std::pair<BOOL, UINT32>{ TRUE, RDP_SCANCODE_LCONTROL },
+	                                  { TRUE, RDP_SCANCODE_LMENU },
+	                                  { TRUE, RDP_SCANCODE_DELETE },
+	                                  { FALSE, RDP_SCANCODE_DELETE },
+	                                  { FALSE, RDP_SCANCODE_LMENU },
+	                                  { FALSE, RDP_SCANCODE_LCONTROL } })
+	{
+		if (!freerdp_input_send_keyboard_event_ex(input, down, FALSE, code))
+			return false;
+	}
+	return true;
+}
+
+bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
+{
+	using sdl::topbar::Action;
+	switch (click.action)
+	{
+		case Action::View:
+			WLog_Print(_log, WLOG_INFO, "top bar: view");
+			return toggleView();
+		case Action::Info:
+			WLog_Print(_log, WLOG_INFO, "top bar: info");
+			if (!toggleOverlay())
+				WLog_Print(_log, WLOG_WARN, "the overlay could not be shown, the session goes on");
+			return true;
+		case Action::Fullscreen:
+			WLog_Print(_log, WLOG_INFO, "top bar: full screen");
+			return toggleFullscreen();
+		case Action::CtrlAltDel:
+			WLog_Print(_log, WLOG_INFO, "top bar: Ctrl+Alt+Del");
+			if (!sendCtrlAltDel())
+				WLog_Print(_log, WLOG_WARN, "top bar: Ctrl+Alt+Del could not be sent");
+			return true;
+		case Action::Disconnect:
+			WLog_Print(_log, WLOG_INFO, "top bar: disconnect");
+			std::ignore = abortConnect();
+			return true;
+		case Action::Pin:
+			WLog_Print(_log, WLOG_INFO, "top bar: %s", _topBar->pinned() ? "pinned" : "unpinned");
+			return true;
+		case Action::Screen:
+		{
+			std::vector<uint32_t> numbers;
+			if (click.screen != 0)
+				numbers.push_back(click.screen);
+			else
+			{
+				for (const auto& screen : _overlay.barInfo().screens)
+					numbers.push_back(screen.number);
+			}
+			std::string list;
+			for (const auto n : numbers)
+				list += (list.empty() ? "" : ",") + std::to_string(n);
+			WLog_Print(_log, WLOG_INFO, "top bar: show the server's screens %s", list.c_str());
+			if (!numbers.empty())
+				_overlay.requestScreens(std::move(numbers));
+			return true;
+		}
+		default:
+			return true;
+	}
+}
+
 bool SdlContext::toggleOverlay()
 {
 	return showOverlay(!_overlay.visible());
@@ -1869,6 +2100,8 @@ bool SdlContext::handleEvent(const SDL_MouseMotionEvent& ev)
 		return true; /* Event for an untracked window (e.g. closed dialog) */
 	if (!eventToPixelCoordinates(ev.windowID, copy))
 		return true;
+	if (topBarMotion(ev.windowID, copy.motion.x, copy.motion.y))
+		return true;
 	/* /sdl-view:actual: the window shows the part of a larger session under the pointer */
 	if (updatePan(ev.windowID, copy.motion.x, copy.motion.y))
 	{
@@ -1893,6 +2126,9 @@ bool SdlContext::handleEvent(const SDL_MouseWheelEvent& ev)
 	if (!getWindowForId(ev.windowID))
 		return true;
 	if (!eventToPixelCoordinates(ev.windowID, copy))
+		return true;
+	if (_topBar && (ev.windowID == _topBarWindow) &&
+	    _topBar->covers(copy.wheel.mouse_x, copy.wheel.mouse_y))
 		return true;
 	removeScaling(ev.windowID, copy.wheel.mouse_x, copy.wheel.mouse_y);
 	return SdlTouch::handleEvent(this, copy.wheel);
@@ -1988,6 +2224,9 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 	{
 		case SDL_EVENT_WINDOW_MOUSE_ENTER:
 			return restoreCursor();
+		case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+			topBarLeave(ev.windowID);
+			return true;
 		case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
 			if (!resizeToScale(window))
 				return false;
@@ -2118,6 +2357,8 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
 	if (!getWindowForId(ev.windowID))
 		return true;
 	if (!eventToPixelCoordinates(ev.windowID, copy))
+		return true;
+	if (topBarButton(copy.button))
 		return true;
 	removeScaling(ev.windowID, copy.button.x, copy.button.y);
 	applyMonitorOffset(copy.button.windowID, copy.button.x, copy.button.y);
@@ -2561,6 +2802,22 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 		}
 		else if (strcmp(arg->Name, sdl_astats) == 0)
 			sdl->_astats = (arg->Value != nullptr);
+		else if (strcmp(arg->Name, sdl_topbar) == 0)
+		{
+			const std::string value = arg->Value ? arg->Value : "on";
+			if (value == "on")
+				sdl->_topBarMode = TopBarMode::On;
+			else if (value == "off")
+				sdl->_topBarMode = TopBarMode::Off;
+			else if (value == "pin")
+				sdl->_topBarMode = TopBarMode::Pinned;
+			else
+			{
+				WLog_Print(sdl->getWLog(), WLOG_ERROR, "/%s:%s: on, off or pin", sdl_topbar,
+				           value.c_str());
+				return -2;
+			}
+		}
 		else if (strcmp(arg->Name, server_screens) == 0)
 		{
 			const auto numbers = sdl::overlay::parseScreenNumbers(arg->Value ? arg->Value : "");

@@ -1,0 +1,61 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * SDL Client: the top bar, drawn
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <optional>
+#include <string>
+#include <unordered_map>
+
+#include <SDL3/SDL.h>
+#include <SDL3_ttf/SDL_ttf.h>
+
+#include "sdl_topbar_model.hpp"
+
+/** Draws the top bar with one window's renderer; the window owns it and frees it before its
+ * renderer. Drawing lays the bar out first, with this font, so a press finds what was drawn. */
+class SdlTopBarPainter
+{
+  public:
+	explicit SdlTopBarPainter(SDL_Renderer* renderer);
+	SdlTopBarPainter(const SdlTopBarPainter& other) = delete;
+	SdlTopBarPainter(SdlTopBarPainter&& other) = delete;
+	~SdlTopBarPainter();
+	SdlTopBarPainter& operator=(const SdlTopBarPainter& other) = delete;
+	SdlTopBarPainter& operator=(SdlTopBarPainter&& other) = delete;
+
+	/** Draw onto the renderer's current target, whose size is width x height pixels. */
+	void draw(sdl::topbar::TopBar& bar, int width, int height, float scale);
+
+  private:
+	[[nodiscard]] bool ready(float scale);
+	[[nodiscard]] TTF_Text* text(const std::string& value);
+	[[nodiscard]] float measure(const std::string& value);
+	void clear();
+	void logLayout(const sdl::topbar::TopBar& bar);
+	void drawItems(const std::vector<sdl::topbar::Item>& items,
+	               const std::optional<size_t>& hovered, bool asking);
+
+	SDL_Renderer* _renderer;
+	TTF_TextEngine* _engine = nullptr;
+	TTF_Font* _font = nullptr;
+	float _scale = 0.0F;
+	std::unordered_map<std::string, TTF_Text*> _texts;
+	std::string _logged;
+};
