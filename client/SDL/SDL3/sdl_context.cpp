@@ -1044,9 +1044,18 @@ void SdlContext::applyServerLayout()
 		}
 		push({ { 0, 0, static_cast<int>(context()->gdi->width),
 		         static_cast<int>(context()->gdi->height) } });
+		if (!requestUpdate())
+			WLog_Print(getWLog(), WLOG_WARN, "server layout: no redraw asked");
 	}
-	else if (plan.follow)
-		push({});
+	else if (plan.follow && context()->gdi)
+	{
+		/* each window shows its new part now, all of it: drawToWindows draws nothing for an
+		 * empty list, and a still screen sends no second picture */
+		push({ { 0, 0, static_cast<int>(context()->gdi->width),
+		         static_cast<int>(context()->gdi->height) } });
+		if (!requestUpdate())
+			WLog_Print(getWLog(), WLOG_WARN, "server layout: no redraw asked");
+	}
 }
 
 const std::optional<sdl_server_layout::Layout>& SdlContext::serverLayout() const
