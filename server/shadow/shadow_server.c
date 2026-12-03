@@ -33,6 +33,7 @@
 
 #include <freerdp/log.h>
 #include <freerdp/version.h>
+#include <freerdp/codec/hevc.h>
 
 #include <winpr/tools/makecert.h>
 
@@ -1270,11 +1271,26 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 		char** list = freerdp_av1_hardware_list(TRUE, &count);
 		if (!list)
 			return fail_at(arg, COMMAND_LINE_ERROR);
-		if (count == 0)
+		size_t hevcCount = 0;
+#if defined(WITH_GFX_AZURE)
+		char** hevcList = freerdp_hevc_hardware_list(&hevcCount);
+		if (!hevcList)
+		{
+			freerdp_av1_hardware_list_free(list, count);
+			return fail_at(arg, COMMAND_LINE_ERROR);
+		}
+#endif
+		if (count + hevcCount == 0)
 			printf("no hardware video encoder\n");
+		/* AV1's first, with the ids of /codec-first; then HEVC 4:2:0's, hardware first by itself */
 		for (size_t x = 0; x < count; x++)
 			printf("%s\n", list[x]);
 		freerdp_av1_hardware_list_free(list, count);
+#if defined(WITH_GFX_AZURE)
+		for (size_t x = 0; x < hevcCount; x++)
+			printf("%s\n", hevcList[x]);
+		freerdp_hevc_hardware_list_free(hevcList, hevcCount);
+#endif
 		status = COMMAND_LINE_STATUS_PRINT;
 	}
 #endif

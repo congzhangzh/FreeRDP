@@ -261,6 +261,24 @@ if(WITH_AV1_VAAPI)
     message(STATUS "AV1 encoder: VA-API hardware first")
   endif()
 endif()
+# Hardware HEVC 4:2:0 8-bit on Linux through VA-API (intel-media, Mesa): the parameter sets and the
+# slice headers written here, the next encoder (x265, Kvazaar) the fallback and the one for 4:4:4
+# and 10 bits. libva is loaded at run time as for AV1; on by default where AV1's VA-API is.
+cmake_dependent_option(
+  WITH_HEVC_VAAPI "[HEVC] encode 4:2:0 8-bit with VA-API when the GPU can (libva loaded at run time)"
+  ${WITH_AV1_VAAPI} "WITH_GFX_AZURE;UNIX;NOT APPLE;NOT ANDROID;NOT EMSCRIPTEN" OFF
+)
+if(WITH_HEVC_VAAPI)
+  find_path(VAAPI_HEVC_INCLUDE_DIR NAMES va/va_enc_hevc.h va/va_drm.h REQUIRED)
+  include_directories(SYSTEM ${VAAPI_HEVC_INCLUDE_DIR})
+  if(NOT WITH_AV1_VAAPI)
+    list(APPEND CODEC_SRCS av1_vaapi_lib.c av1_vaapi_lib.h)
+    list(APPEND CODEC_LIBS ${CMAKE_DL_LIBS})
+  endif()
+  add_compile_definitions(WITH_HEVC_VAAPI_ENCODE)
+  list(APPEND CODEC_SRCS hevc_vaapi_enc.c hevc_vaapi_enc.h h264_vaapi_hevc.c)
+  message(STATUS "HEVC encoder: VA-API hardware first (4:2:0 8-bit)")
+endif()
 if(WITH_AV1_D3D11VA OR (WITH_AV1_VAAPI AND WITH_DAV1D AND DAV1D_FOUND) OR (BUILD_TESTING_INTERNAL AND WITH_GFX_AV1 AND WITH_DAV1D AND DAV1D_FOUND))
   list(APPEND CODEC_SRCS av1_obu.c av1_obu.h)
 endif()

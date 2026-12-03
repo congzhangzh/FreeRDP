@@ -1,6 +1,6 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * libva for the AV1 decoder and encoder (Linux), loaded at run time
+ * libva for the AV1 decoder and encoder and the HEVC encoder (Linux), loaded at run time
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -80,6 +80,9 @@ BOOL av1_va_load(void);
 
 /** Whether the display does AV1 profile 0 (8 bit 4:2:0) at @p entrypoint. */
 BOOL av1_va_supports(VADisplay dpy, VAEntrypoint entrypoint);
+
+/** Whether the display does @p profile at @p entrypoint, 8 bit 4:2:0 (VA_RT_FORMAT_YUV420). */
+BOOL av1_va_supports_profile(VADisplay dpy, VAProfile profile, VAEntrypoint entrypoint);
 
 typedef BOOL (*AV1_VA_USABLE)(VADisplay dpy);
 

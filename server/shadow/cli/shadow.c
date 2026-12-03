@@ -137,8 +137,8 @@ int main(int argc, char** argv)
 		{ "quic", COMMAND_LINE_VALUE_OPTIONAL, "[<port>]", nullptr, nullptr, -1, nullptr,
 		  "[experimental] Also listen for RDP over QUIC on UDP <port> (default 3387; our own "
 		  "transport, clients ask with /quic)" },
-		{ "quic-address", COMMAND_LINE_VALUE_REQUIRED, "<address>[,<address>...]", nullptr,
-		  nullptr, -1, nullptr,
+		{ "quic-address", COMMAND_LINE_VALUE_REQUIRED, "<address>[,<address>...]", nullptr, nullptr,
+		  -1, nullptr,
 		  "[experimental] With /ipc-socket: the addresses QUIC listens on (IPv6 in brackets; "
 		  "every address without it). A session manager passes its own" },
 		{ "quic-cc", COMMAND_LINE_VALUE_REQUIRED, "bbr|cubic|reno", nullptr, nullptr, -1, nullptr,
@@ -204,7 +204,9 @@ int main(int argc, char** argv)
 		  "this order, or any), libaom as fallback; software: libaom. The GPU keeps /codec's "
 		  "rate control, cq and q as its quality 100 - cq-level x 5 / 8" },
 		{ "codec-list", COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, nullptr,
-		  "List this machine's hardware video encoders with the ids of /codec-first and exit" },
+		  "List this machine's hardware video encoders and exit: AV1's with the ids of "
+		  "/codec-first, "
+		  "then HEVC 4:2:0's (used first for HEVC 4:2:0 8-bit)" },
 #endif
 		{ "stats-ipc", COMMAND_LINE_VALUE_OPTIONAL, "[<path>|on|off]", nullptr, nullptr, -1,
 		  nullptr,

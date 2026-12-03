@@ -114,6 +114,8 @@ extern "C"
 		                          *   4:4:4 (it has: ...)"); "" when none said */
 		FREERDP_DECODE_HARDWARE encoderHardware; /* set by the subsystem that says */
 		UINT64 framesEncoded; /**< pictures the subsystem encoded (h264_subsystem_compress) */
+		BOOL hardwareEncoderFailed; /**< the GPU's encoder failed during the stream: the next
+		                             *   subsystem has it for the context's life */
 		BOOL encoded444;      /**< the last H.264 picture was AVC444's (avc444_compress) */
 	};
 
@@ -141,6 +143,9 @@ extern "C"
 #endif
 #ifdef WITH_X265
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_x265;
+#endif
+#ifdef WITH_HEVC_VAAPI_ENCODE
+	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_VAAPI_HEVC;
 #endif
 #ifdef WITH_APPLE_VIDEOTOOLBOX
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_VideoToolbox;

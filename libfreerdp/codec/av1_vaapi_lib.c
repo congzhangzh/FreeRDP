@@ -1,6 +1,6 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * libva for the AV1 decoder and encoder (Linux), loaded at run time
+ * libva for the AV1 decoder and encoder and the HEVC encoder (Linux), loaded at run time
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -76,6 +76,11 @@ static void va_message(void* context, const char* message)
 
 BOOL av1_va_supports(VADisplay dpy, VAEntrypoint entrypoint)
 {
+	return av1_va_supports_profile(dpy, VAProfileAV1Profile0, entrypoint);
+}
+
+BOOL av1_va_supports_profile(VADisplay dpy, VAProfile profile, VAEntrypoint entrypoint)
+{
 	const int maxProfiles = av1_va.vaMaxNumProfiles(dpy);
 	if (maxProfiles <= 0)
 		return FALSE;
@@ -87,7 +92,7 @@ BOOL av1_va_supports(VADisplay dpy, VAEntrypoint entrypoint)
 	if (av1_va.vaQueryConfigProfiles(dpy, profiles, &n) == VA_STATUS_SUCCESS)
 	{
 		for (int i = 0; (i < n) && !have; i++)
-			have = (profiles[i] == VAProfileAV1Profile0);
+			have = (profiles[i] == profile);
 	}
 	free(profiles);
 	if (!have)
@@ -100,8 +105,7 @@ BOOL av1_va_supports(VADisplay dpy, VAEntrypoint entrypoint)
 	if (!entrypoints)
 		return FALSE;
 	have = FALSE;
-	if (av1_va.vaQueryConfigEntrypoints(dpy, VAProfileAV1Profile0, entrypoints, &n) ==
-	    VA_STATUS_SUCCESS)
+	if (av1_va.vaQueryConfigEntrypoints(dpy, profile, entrypoints, &n) == VA_STATUS_SUCCESS)
 	{
 		for (int i = 0; (i < n) && !have; i++)
 			have = (entrypoints[i] == entrypoint);
@@ -111,8 +115,7 @@ BOOL av1_va_supports(VADisplay dpy, VAEntrypoint entrypoint)
 		return FALSE;
 
 	VAConfigAttrib attrib = { .type = VAConfigAttribRTFormat };
-	if (av1_va.vaGetConfigAttributes(dpy, VAProfileAV1Profile0, entrypoint, &attrib, 1) !=
-	    VA_STATUS_SUCCESS)
+	if (av1_va.vaGetConfigAttributes(dpy, profile, entrypoint, &attrib, 1) != VA_STATUS_SUCCESS)
 		return FALSE;
 	return (attrib.value != VA_ATTRIB_NOT_SUPPORTED) && (attrib.value & VA_RT_FORMAT_YUV420);
 }

@@ -162,6 +162,22 @@ extern "C"
 	FREERDP_API BOOL freerdp_hevc_context_reset(FREERDP_HEVC_CONTEXT* hevc, UINT32 width,
 	                                            UINT32 height);
 
+	/** @brief This machine's hardware HEVC encoders, a line each for /codec-list:
+	 *  "<id> VA-API <device> (HEVC 4:2:0 encode)"
+	 *
+	 *  @param count Where to store how many there are (0: none)
+	 *
+	 *  @return the list, to be freed with freerdp_hevc_hardware_list_free(); nullptr on error
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API char** freerdp_hevc_hardware_list(size_t* count);
+
+	/** @brief Free a list of freerdp_hevc_hardware_list()
+	 *  @since version 3.34.0
+	 */
+	FREERDP_API void freerdp_hevc_hardware_list_free(char** list, size_t count);
+
 	/** @brief free a HEVC codec context
 	 *
 	 * @param hevc A pointer to a HEVC context to use, may be NULL

@@ -15,6 +15,10 @@
  * limitations under the License.
  */
 
+#include <stdlib.h>
+
+#include <winpr/string.h>
+
 #include <freerdp/codec/hevc.h>
 #include <freerdp/primitives.h>
 #include <freerdp/log.h>
@@ -22,6 +26,9 @@
 #include <freerdp/codec/h264.h>
 
 #include "h264.h"
+#if defined(WITH_HEVC_VAAPI_ENCODE)
+#include "hevc_vaapi_enc.h"
+#endif
 
 #define TAG FREERDP_TAG("codec.hevc")
 
@@ -348,4 +355,40 @@ FREERDP_HEVC_CONTEXT* freerdp_hevc_context_new(BOOL Compressor)
 fail:
 	freerdp_hevc_context_free(ctx);
 	return nullptr;
+}
+
+void freerdp_hevc_hardware_list_free(char** list, size_t count)
+{
+	if (!list)
+		return;
+	for (size_t x = 0; x < count; x++)
+		free(list[x]);
+	free((void*)list);
+}
+
+char** freerdp_hevc_hardware_list(size_t* count)
+{
+	if (!count)
+		return nullptr;
+	*count = 0;
+	char names[16][256] = WINPR_C_ARRAY_INIT;
+	size_t n = 0;
+#if defined(WITH_HEVC_VAAPI_ENCODE)
+	n = hevc_vaapi_enc_list(names, ARRAYSIZE(names));
+#endif
+	char** list = calloc(n + 1, sizeof(char*));
+	if (!list)
+		return nullptr;
+	for (size_t x = 0; x < n; x++)
+	{
+		size_t len = 0;
+		if (winpr_asprintf(&list[x], &len, "%" PRIuz " VA-API %s (HEVC 4:2:0 encode)", x,
+		                   names[x]) < 0)
+		{
+			freerdp_hevc_hardware_list_free(list, x);
+			return nullptr;
+		}
+	}
+	*count = n;
+	return list;
 }
