@@ -20,6 +20,8 @@
 #ifndef FREERDP_LIB_CORE_LISTENER_H
 #define FREERDP_LIB_CORE_LISTENER_H
 
+#define LISTENER_QUIC_MAX 8 /* addresses with a QUIC socket */
+
 typedef struct rdp_listener rdpListener;
 
 #include "rdp.h"
@@ -38,7 +40,8 @@ struct rdp_listener
 	int num_sockfds;
 	int sockfds[MAX_LISTENER_HANDLES];
 	HANDLE events[MAX_LISTENER_HANDLES];
-	void* quic; /* rdpQuicListener* with WITH_QUIC */
+	void* quic[LISTENER_QUIC_MAX]; /* rdpQuicListener* with WITH_QUIC: one per address */
+	size_t num_quic;
 };
 
 #endif /* FREERDP_LIB_CORE_LISTENER_H */
