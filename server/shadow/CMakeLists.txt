@@ -39,6 +39,8 @@ set(SRCS
     shadow_encoder_info.h
     shadow_abilities.c
     shadow_abilities.h
+    shadow_screens.c
+    shadow_screens.h
     shadow_encoder.h
     shadow_link_rate.c
     shadow_link_rate.h

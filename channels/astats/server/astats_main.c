@@ -177,6 +177,20 @@ BOOL astats_server_context_abilities(astats_server_context* context,
 	return astats_server_write(context);
 }
 
+BOOL astats_server_context_screens(astats_server_context* context, const ASTATS_SCREEN* screens,
+                                   size_t count)
+{
+	if (!context || (!screens && (count > 0)))
+		return FALSE;
+	astats_server_context_check(context);
+	if (context->state != ASTATS_SERVER_OPEN)
+		return FALSE;
+	Stream_ResetPosition(context->s);
+	if (!astats_write_screens(context->s, screens, count))
+		return FALSE;
+	return astats_server_write(context);
+}
+
 BOOL astats_server_context_is_open(const astats_server_context* context)
 {
 	return context && (context->state == ASTATS_SERVER_OPEN);

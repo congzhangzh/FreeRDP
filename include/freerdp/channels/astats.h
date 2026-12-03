@@ -30,7 +30,10 @@
  *
  * The server tells the client what its GFX frames did, period by period (5 s), so a client
  * shows the server's side next to its own: the frames captured, sent and held, the encode
- * time, the acknowledgement delay. One way, server to client; a client opens it with /astats.
+ * time, the acknowledgement delay. Since 2026-12 it also carries what the server is, not only
+ * statistics: what it can encode (ASTATS_PDU_ABILITIES) and its screens (ASTATS_PDU_SCREENS),
+ * and is meant to carry the client's choice of screens back (the client's first PDU to the
+ * server). A client opens it with /astats.
  *
  * Every PDU, little endian: UINT16 pduType, UINT16 version (ASTATS_VERSION).
  *  - ASTATS_PDU_HELLO, once when the channel opens: UINT64 connectionId, a random number the
@@ -49,6 +52,20 @@
  *    it), UINT16 chroma, UINT8 bitDepth, UINT8 hardware, UINT8 flags (ASTATS_ABILITY_*), and
  *    the codec's and the backend's names as in ASTATS_PDU_ENCODER. A newer server appends
  *    fields to an entry; a reader skips what it does not know by the length. Since 2026-12.
+ *  - ASTATS_PDU_SCREENS, after the HELLO and again when they change: the server's screens,
+ *    all of them, shared with this session or not. UINT8 count (at most ASTATS_MAX_SCREENS),
+ *    then count entries, each UINT8 length (the bytes after it), UINT8 id (the server's index,
+ *    0 first), INT32 left, INT32 top, UINT32 width, UINT32 height (pixels, on the server's
+ *    desktop), UINT8 flags (ASTATS_SCREEN_*), UINT8 length + a name (UTF-8, may be empty). A
+ *    newer server appends fields to an entry. Since 2026-12.
+ *    Units: the pixels of the picture the server sends, which its subsystem builds from the
+ *    same list (GNOME in its logical layout lists a screen at scale 2 at half its mode, and
+ *    sends it so), on the server's own desktop, so left and top may be negative. The
+ *    session's picture is the bounding box of the entries flagged ASTATS_SCREEN_SHARED: its
+ *    top left is their smallest left and top. A server that ever pads or scales the picture says so
+ * in a new field, never by leaving this rule silently untrue. Entries come by id; an id is the
+ *    server's index of the screen in this list: a new list (a screen plugged or unplugged) may
+ *    number them again, so a reader matches by id within the newest list only.
  * A reader skips PDU types and ids it does not know, so new ones are added without a new
  * version.
  * @{ */
@@ -62,6 +79,7 @@
 #define ASTATS_PDU_REPORT 2u
 #define ASTATS_PDU_ENCODER 3u
 #define ASTATS_PDU_ABILITIES 4u
+#define ASTATS_PDU_SCREENS 5u
 
 /* the value ids of a report: never renumbered, new ones appended */
 typedef enum
@@ -127,6 +145,25 @@ typedef struct
 	ASTATS_ENCODER encoder;
 	BYTE flags; /**< ASTATS_ABILITY_* */
 } ASTATS_ABILITY;
+
+/* the most entries an ASTATS_PDU_SCREENS carries */
+#define ASTATS_MAX_SCREENS 16u
+
+/* ASTATS_SCREEN::flags */
+#define ASTATS_SCREEN_PRIMARY 0x01u /**< the server's primary screen */
+#define ASTATS_SCREEN_SHARED 0x02u  /**< in this session's picture */
+
+/** one entry of ASTATS_PDU_SCREENS */
+typedef struct
+{
+	BYTE id;    /**< the server's index of the screen, 0 first */
+	INT32 left; /**< its place on the server's desktop */
+	INT32 top;
+	UINT32 width; /**< its size in pixels */
+	UINT32 height;
+	BYTE flags;                     /**< ASTATS_SCREEN_* */
+	char name[ASTATS_NAME_MAX + 1]; /**< "DP-1", NUL-terminated, "" when unknown */
+} ASTATS_SCREEN;
 
 /** @} */
 

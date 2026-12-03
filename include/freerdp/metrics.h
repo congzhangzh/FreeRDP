@@ -78,6 +78,13 @@ extern "C"
 		char ServerAbilities[2048];
 		UINT32 ServerAbilitiesCount;
 		UINT32 ServerAbilitiesUpdates;
+		/** the server's screens (ASTATS_PDU_SCREENS), all of them, joined by "; ", numbered
+		 *  from 1 as /server-screens counts them: "1: 2560x1440 at 0,0 (primary, shared); 2:
+		 *  1920x1080 at 2560,0". ServerScreensUpdates counts the lists received, written last:
+		 *  0 while the server told none. @since version 3.34.0 */
+		char ServerScreens[1024];
+		UINT32 ServerScreensCount;
+		UINT32 ServerScreensUpdates;
 	};
 	typedef struct rdp_metrics rdpMetrics;
 

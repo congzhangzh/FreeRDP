@@ -68,6 +68,8 @@ enum
 	STATS_SERVER_ENCODER_HARDWARE,
 	STATS_SERVER_ABILITIES_COUNT, /* ASTATS_PDU_ABILITIES */
 	STATS_SERVER_ABILITIES_UPDATES,
+	STATS_SERVER_SCREENS_COUNT, /* ASTATS_PDU_SCREENS */
+	STATS_SERVER_SCREENS_UPDATES,
 	STATS_GFX_CAPS_VERSION,
 	STATS_GFX_CAPS_FLAGS,
 	STATS_GFX_SURFACES,
@@ -126,6 +128,8 @@ static const char* const sessionNames[] = { "NETWORK_BYTES_RECEIVED",
 	                                        "SERVER_ENCODER_HARDWARE",
 	                                        "SERVER_ABILITIES_COUNT",
 	                                        "SERVER_ABILITIES_UPDATES",
+	                                        "SERVER_SCREENS_COUNT",
+	                                        "SERVER_SCREENS_UPDATES",
 	                                        "GFX_CAPS_VERSION",
 	                                        "GFX_CAPS_FLAGS",
 	                                        "RDPGFX_SURFACES",
@@ -150,12 +154,14 @@ enum
 	STRINGS_SERVER_ENCODER_CODEC,
 	STRINGS_SERVER_ENCODER,
 	STRINGS_SERVER_ABILITIES,
+	STRINGS_SERVER_SCREENS,
 	STRINGS_MAX
 };
 
 static const char* const stringNames[] = { "SERVER_HOSTNAME",      "SERVER_CERT_CN",
 	                                       "SERVER_CONNECTION_ID", "SERVER_ENCODER_CODEC",
-	                                       "SERVER_ENCODER",       "SERVER_ABILITIES" };
+	                                       "SERVER_ENCODER",       "SERVER_ABILITIES",
+	                                       "SERVER_SCREENS" };
 
 static uint64_t network_value(const rdpContext* context, size_t index)
 {
@@ -246,6 +252,10 @@ static uint64_t server_encoder_value(const rdpContext* context, size_t index)
 			return metrics->ServerAbilitiesCount;
 		case STATS_SERVER_ABILITIES_UPDATES:
 			return metrics->ServerAbilitiesUpdates;
+		case STATS_SERVER_SCREENS_COUNT:
+			return metrics->ServerScreensCount;
+		case STATS_SERVER_SCREENS_UPDATES:
+			return metrics->ServerScreensUpdates;
 		default:
 			return 0;
 	}
@@ -393,7 +403,7 @@ uint64_t freerdp_client_stats_value_for_index(const rdpContext* context, size_t 
 		return server_value(context, index);
 	if (index < STATS_SERVER_GFX_END)
 		return server_gfx_value(context, index);
-	if (index <= STATS_SERVER_ABILITIES_UPDATES)
+	if (index <= STATS_SERVER_SCREENS_UPDATES)
 		return server_encoder_value(context, index);
 
 #if defined(CHANNEL_RDPGFX_CLIENT)
@@ -447,6 +457,11 @@ const char* freerdp_client_stats_string_value_for_index(const rdpContext* contex
 			 * (SERVER_ABILITIES_UPDATES 0), "" when it told it can encode no video codec */
 			return (context->metrics && (context->metrics->ServerAbilitiesUpdates > 0))
 			           ? context->metrics->ServerAbilities
+			           : nullptr;
+		case STRINGS_SERVER_SCREENS:
+			/* the server's screens (FreeRDP::Advanced::Stats), nullptr until it told */
+			return (context->metrics && (context->metrics->ServerScreensUpdates > 0))
+			           ? context->metrics->ServerScreens
 			           : nullptr;
 		default:
 			return nullptr;

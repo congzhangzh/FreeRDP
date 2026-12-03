@@ -26,6 +26,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowEncoderInfo.c
     TestShadowBindAddress.c
     TestShadowAbilities.c
+    TestShadowScreens.c
 )
 
 # HEVC (WITH_GFX_AZURE only): the caps confirm keeps HEVC to clients that offered it
@@ -51,7 +52,7 @@ create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODU
 add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../shadow_stats_ipc.c
                               ../shadow_mcevent.c ../shadow_layout.c ../shadow_caps_order.c
                               ../shadow_link_rate.c ../shadow_encoder_info.c ../shadow_bind.c
-                              ../shadow_abilities.c
+                              ../shadow_abilities.c ../shadow_screens.c
                               ${TEST_SHADOW_HEVC_SRCS} ${TEST_SHADOW_DRIVE_SRCS})
 
 target_link_libraries(${MODULE_NAME} PRIVATE freerdp-shadow freerdp-server freerdp winpr)

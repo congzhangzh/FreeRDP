@@ -131,6 +131,44 @@ static inline BOOL astats_write_abilities(wStream* s, const ASTATS_ABILITY* abil
 	return TRUE;
 }
 
+/* one SCREENS entry's bytes after its length byte */
+static inline size_t astats_screen_length(const ASTATS_SCREEN* screen)
+{
+	return 1 + 4 + 4 + 4 + 4 + 1 + 1 + astats_name_length(screen->name);
+}
+
+/** a SCREENS PDU with count entries (at most ASTATS_MAX_SCREENS) */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_write_screens(wStream* s, const ASTATS_SCREEN* screens, size_t count)
+{
+	WINPR_ASSERT(s);
+	if ((count > ASTATS_MAX_SCREENS) || (!screens && (count > 0)))
+		return FALSE;
+	size_t total = 5;
+	for (size_t x = 0; x < count; x++)
+		total += 1 + astats_screen_length(&screens[x]);
+	if (!Stream_EnsureRemainingCapacity(s, total))
+		return FALSE;
+	Stream_Write_UINT16(s, ASTATS_PDU_SCREENS);
+	Stream_Write_UINT16(s, ASTATS_VERSION);
+	Stream_Write_UINT8(s, (UINT8)count);
+	for (size_t x = 0; x < count; x++)
+	{
+		const ASTATS_SCREEN* screen = &screens[x];
+		const size_t name = astats_name_length(screen->name);
+		Stream_Write_UINT8(s, (UINT8)astats_screen_length(screen));
+		Stream_Write_UINT8(s, screen->id);
+		Stream_Write_INT32(s, screen->left);
+		Stream_Write_INT32(s, screen->top);
+		Stream_Write_UINT32(s, screen->width);
+		Stream_Write_UINT32(s, screen->height);
+		Stream_Write_UINT8(s, screen->flags);
+		Stream_Write_UINT8(s, (UINT8)name);
+		Stream_Write(s, screen->name, name);
+	}
+	return TRUE;
+}
+
 /* a name for the client's overlay: up to ASTATS_NAME_MAX bytes kept, the rest skipped, control
  * characters shown as '?' */
 WINPR_ATTR_NODISCARD
@@ -167,7 +205,35 @@ typedef struct
 	size_t count;
 	ASTATS_ABILITY abilities[ASTATS_MAX_ABILITIES];
 	size_t abilityCount;
+	ASTATS_SCREEN screens[ASTATS_MAX_SCREENS];
+	size_t screenCount;
 } ASTATS_PDU;
+
+/* one SCREENS entry: its length byte, the fields this reader knows, the rest skipped */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_read_screen(wStream* s, ASTATS_SCREEN* screen)
+{
+	WINPR_ASSERT(s);
+	WINPR_ASSERT(screen);
+	if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 1))
+		return FALSE;
+	UINT8 len = 0;
+	Stream_Read_UINT8(s, len);
+	if ((len < 19) || !Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, len))
+		return FALSE;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	wStream* e = Stream_StaticConstInit(&sbuffer, Stream_ConstPointer(s), len);
+	if (!e)
+		return FALSE;
+	Stream_Seek(s, len);
+	Stream_Read_UINT8(e, screen->id);
+	Stream_Read_INT32(e, screen->left);
+	Stream_Read_INT32(e, screen->top);
+	Stream_Read_UINT32(e, screen->width);
+	Stream_Read_UINT32(e, screen->height);
+	Stream_Read_UINT8(e, screen->flags);
+	return astats_read_name(e, screen->name, sizeof(screen->name));
+}
 
 /* one ABILITIES entry: its length byte, the fields this reader knows, the rest skipped */
 WINPR_ATTR_NODISCARD
@@ -260,6 +326,22 @@ static inline BOOL astats_read(wStream* s, ASTATS_PDU* pdu)
 			pdu->abilityCount = count;
 			return TRUE;
 		}
+		case ASTATS_PDU_SCREENS:
+		{
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 1))
+				return FALSE;
+			UINT8 count = 0;
+			Stream_Read_UINT8(s, count);
+			if (count > ASTATS_MAX_SCREENS)
+				return FALSE;
+			for (size_t x = 0; x < count; x++)
+			{
+				if (!astats_read_screen(s, &pdu->screens[x]))
+					return FALSE;
+			}
+			pdu->screenCount = count;
+			return TRUE;
+		}
 		default:
 			return TRUE;
 	}
@@ -308,6 +390,42 @@ static inline size_t astats_abilities_text(const ASTATS_ABILITY* abilities, size
 		    _snprintf(&line[used], size - used, "%s%s %s %" PRIu8 "-bit: %s (%s%s)",
 		              (written > 0) ? "; " : "", codec, chroma, a->encoder.bitDepth, backend,
 		              hardware, ((a->flags & ASTATS_ABILITY_ON) != 0) ? "" : ", off");
+		if ((n < 0) || ((size_t)n >= size - used))
+		{
+			line[used] = '\0';
+			break;
+		}
+		used += (size_t)n;
+		written++;
+	}
+	return written;
+}
+
+/** the screens as one line for the client's statistics and log, entries joined by "; ", each
+ *  numbered from 1 (as /server-screens counts them): "1: 2560x1440 at 0,0 (primary, shared);
+ *  2: 1920x1080 at 2560,0". A line that does not fit is cut at an entry.
+ *  @return the entries written */
+static inline size_t astats_screens_text(const ASTATS_SCREEN* screens, size_t count, char* line,
+                                         size_t size)
+{
+	WINPR_ASSERT(line);
+	WINPR_ASSERT(size > 0);
+	line[0] = '\0';
+	size_t used = 0;
+	size_t written = 0;
+	for (size_t x = 0; screens && (x < count); x++)
+	{
+		const ASTATS_SCREEN* screen = &screens[x];
+		const BOOL primary = (screen->flags & ASTATS_SCREEN_PRIMARY) != 0;
+		const BOOL shared = (screen->flags & ASTATS_SCREEN_SHARED) != 0;
+		char flags[32] = WINPR_C_ARRAY_INIT;
+		if (primary || shared)
+			(void)_snprintf(flags, sizeof(flags), " (%s%s%s)", primary ? "primary" : "",
+			                (primary && shared) ? ", " : "", shared ? "shared" : "");
+		const int n = _snprintf(&line[used], size - used,
+		                        "%s%u: %" PRIu32 "x%" PRIu32 " at %" PRId32 ",%" PRId32 "%s",
+		                        (written > 0) ? "; " : "", screen->id + 1u, screen->width,
+		                        screen->height, screen->left, screen->top, flags);
 		if ((n < 0) || ((size_t)n >= size - used))
 		{
 			line[used] = '\0';

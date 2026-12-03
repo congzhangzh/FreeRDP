@@ -28,6 +28,7 @@
 #include <freerdp/server/shadow.h>
 
 #include "shadow_gfx_stats.h"
+#include "shadow_screens.h"
 #include "shadow_encoder_info.h"
 #include <freerdp/server/astats.h>
 
@@ -128,6 +129,7 @@ struct rdp_shadow_encoder
 	UINT64 statsCpuNs;         /* the process's CPU time at the last period's end, 0: none yet */
 	astats_server_context* astats; /* FreeRDP::Advanced::Stats, nullptr without */
 	SHADOW_ENCODER_NAMED encoderNamed; /* the encoder named in the log and told the client */
+	SHADOW_SCREENS_TOLD screensTold;   /* the server's screens told the client (shadow_screens.c) */
 	UINT64 abilitiesTold;      /* the abilities generation told (shadow_abilities.c), 0 none */
 	BOOL gfxFrameOut;          /* the frame being encoded went out */
 	UINT64 gfxSendNs; /* this encode's time in its GFX sends (shadow_client_gfx_frame_command) */

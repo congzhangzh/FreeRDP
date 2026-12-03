@@ -64,7 +64,7 @@
 #include <unistd.h>
 #endif
 
-#define SESSION_STATS 63
+#define SESSION_STATS 65
 
 /* The default settings need rdpdr, which brings rdpsnd along: without it no connection starts.
  * Emscripten has no plain TCP server sockets (setsockopt is not implemented, listen is a
@@ -171,6 +171,8 @@ static BOOL check_names(void)
 		"SERVER_ENCODER_HARDWARE",
 		"SERVER_ABILITIES_COUNT",
 		"SERVER_ABILITIES_UPDATES",
+		"SERVER_SCREENS_COUNT",
+		"SERVER_SCREENS_UPDATES",
 	};
 
 	const size_t max = freerdp_client_stats_max_index();
@@ -218,15 +220,16 @@ static const char* string_value(const rdpContext* context, const char* name)
 
 static BOOL check_string_names(void)
 {
-	TEST_CHECK(freerdp_client_stats_string_max_index() == 6);
+	TEST_CHECK(freerdp_client_stats_string_max_index() == 7);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(0), "SERVER_HOSTNAME") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(1), "SERVER_CERT_CN") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(2), "SERVER_CONNECTION_ID") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(3), "SERVER_ENCODER_CODEC") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(4), "SERVER_ENCODER") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(5), "SERVER_ABILITIES") == 0);
+	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(6), "SERVER_SCREENS") == 0);
 	TEST_CHECK(
-	    strcmp(freerdp_client_stats_string_name_for_index(6), "FREERDP_CLIENT_STATS_UNUSED") == 0);
+	    strcmp(freerdp_client_stats_string_name_for_index(7), "FREERDP_CLIENT_STATS_UNUSED") == 0);
 	TEST_CHECK(!freerdp_client_stats_string_value_for_index(nullptr, 0));
 	return TRUE;
 }
@@ -371,6 +374,16 @@ static BOOL check_server_gfx(rdpContext* context)
 	TEST_CHECK(stat_value(context, "SERVER_ABILITIES_COUNT") == 1);
 	TEST_CHECK(stat_value(context, "SERVER_ABILITIES_UPDATES") == 2);
 
+	/* the server's screens (ASTATS_PDU_SCREENS): nothing until it told */
+	TEST_CHECK(!string_value(context, "SERVER_SCREENS"));
+	(void)strcpy(context->metrics->ServerScreens, "1: 1920x1080 at 0,0 (primary, shared)");
+	context->metrics->ServerScreensCount = 1;
+	context->metrics->ServerScreensUpdates = 1;
+	TEST_CHECK(strcmp(string_value(context, "SERVER_SCREENS"),
+	                  "1: 1920x1080 at 0,0 (primary, shared)") == 0);
+	TEST_CHECK(stat_value(context, "SERVER_SCREENS_COUNT") == 1);
+	TEST_CHECK(stat_value(context, "SERVER_SCREENS_UPDATES") == 1);
+
 	memset(context->metrics->ServerStats, 0, sizeof(context->metrics->ServerStats));
 	context->metrics->ServerStatsReports = 0;
 	context->metrics->ServerConnectionId[0] = '\0';
@@ -382,6 +395,9 @@ static BOOL check_server_gfx(rdpContext* context)
 	context->metrics->ServerAbilities[0] = '\0';
 	context->metrics->ServerAbilitiesCount = 0;
 	context->metrics->ServerAbilitiesUpdates = 0;
+	context->metrics->ServerScreens[0] = '\0';
+	context->metrics->ServerScreensCount = 0;
+	context->metrics->ServerScreensUpdates = 0;
 	TEST_CHECK(check_all_zero(context));
 	return TRUE;
 }

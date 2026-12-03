@@ -26,6 +26,7 @@
 #include <winpr/sysinfo.h>
 
 #include "shadow_abilities.h"
+#include "shadow_screens.h"
 #include "shadow.h"
 
 #include "shadow_encoder.h"
@@ -1032,6 +1033,44 @@ void shadow_encoder_info_check(rdpShadowClient* client)
 		LeaveCriticalSection(&client->vcmLock);
 	}
 #endif
-	/* and what the server can encode, from the probe thread */
+	/* and what the server can encode, from the probe thread, and its screens */
 	shadow_abilities_check(client);
+	shadow_screens_check(client);
+}
+
+/* The server's screens as the subsystem lists them now, told when the channel opens and again
+ * when they change. The subsystem writes its list on its own thread without a lock, as every
+ * reader of it does here: a list read mid-change differs from the next pass's, which is told
+ * then. */
+void shadow_screens_check(rdpShadowClient* client)
+{
+#if defined(CHANNEL_ASTATS_SERVER)
+	WINPR_ASSERT(client);
+	rdpShadowEncoder* encoder = client->encoder;
+	const rdpShadowServer* server = client->server;
+	if (!encoder || !server || !server->subsystem ||
+	    !astats_server_context_is_open(encoder->astats))
+		return;
+	const rdpShadowSubsystem* subsystem = server->subsystem;
+
+	ASTATS_SCREEN now[ASTATS_MAX_SCREENS] = WINPR_C_ARRAY_INIT;
+	const size_t count = shadow_screens_list(
+	    subsystem->monitors, MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors)),
+	    subsystem->selectedMonitor, shadow_screen_all_monitors(server), now, ARRAYSIZE(now));
+	SHADOW_SCREENS_TOLD* told = &encoder->screensTold;
+	if (told->told && shadow_screens_same(told->screens, told->count, now, count))
+		return;
+
+	EnterCriticalSection(&client->vcmLock);
+	const BOOL sent = astats_server_context_screens(encoder->astats, now, count);
+	LeaveCriticalSection(&client->vcmLock);
+	if (!sent)
+		return;
+	told->told = TRUE;
+	told->count = count;
+	memcpy(told->screens, now, sizeof(now));
+	WLog_DBG(TAG, "screens told the client: %" PRIuz " screen(s)", count);
+#else
+	WINPR_UNUSED(client);
+#endif
 }

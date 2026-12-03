@@ -117,6 +117,17 @@ static UINT astats_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 				WLog_INFO(TAG, "server can: %s", (shown > 0) ? line : "no video codec");
 				break;
 			}
+			case ASTATS_PDU_SCREENS:
+			{
+				char line[sizeof(metrics->ServerScreens)] = WINPR_C_ARRAY_INIT;
+				const size_t shown =
+				    astats_screens_text(pdu->screens, pdu->screenCount, line, sizeof(line));
+				(void)_snprintf(metrics->ServerScreens, sizeof(metrics->ServerScreens), "%s", line);
+				metrics->ServerScreensCount = (UINT32)shown;
+				metrics->ServerScreensUpdates++;
+				WLog_INFO(TAG, "server screens: %s", (shown > 0) ? line : "none");
+				break;
+			}
 			default:
 				break;
 		}
