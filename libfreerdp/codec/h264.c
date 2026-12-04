@@ -702,8 +702,10 @@ static BOOL h264_hevc_hw_failed(H264_CONTEXT* h264)
 }
 #endif
 
+#ifndef H264_HEVC_HW_ENCODE
 WINPR_ATTR_NODISCARD
 static BOOL h264_context_init(H264_CONTEXT* h264);
+#endif
 WINPR_ATTR_NODISCARD
 static BOOL h264_subsystem_hardware_encoder(const H264_CONTEXT_SUBSYSTEM* subsystem);
 static void h264_encoder_form(const H264_CONTEXT* h264, char* form, size_t size);

@@ -32,8 +32,24 @@
 #include <string.h>
 
 #include <winpr/assert.h>
+#include <winpr/file.h>
 #include <winpr/interlocked.h>
+#include <winpr/path.h>
 #include <winpr/sysinfo.h>
+
+#include <freerdp/freerdp.h>
+#include <freerdp/settings.h>
+
+#if defined(_WIN32)
+#define COBJMACROS
+#include <windows.h>
+#include <dxgi.h>
+#elif !defined(__APPLE__)
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+#endif
 
 #include <freerdp/codec/color.h>
 #include <freerdp/codec/encode_floor.h>
@@ -557,8 +573,246 @@ static const char* floor_software_at_rate(const rdpShadowServer* server, const F
 	return floor_same_rate(hwKbps, sw->kbps) ? "same real rate" : "rates differ";
 }
 
+/* The verdicts, saved for the next start (the PO's decode-order v22): with a session manager a
+ * user's shadow starts at that user's first connection, before its measurement ends. Saved per
+ * GPU, driver, FreeRDP build and margin (the fingerprint); used at once at the next start, the
+ * background measurement refreshes them. */
+#define FLOOR_SAVED_MAX 16
+typedef struct
+{
+	FREERDP_VIDEO_CODEC codec;
+	UINT32 chroma;
+	UINT32 bitDepth;
+	char backend[64];
+	char why[192];
+} FLOOR_SAVED;
+static FLOOR_SAVED floorSaved[FLOOR_SAVED_MAX];
+static size_t floorSavedCount = 0;
+
+static void floor_saved_add(const FLOOR_FORM* form, const char* backend, const char* why)
+{
+	if (floorSavedCount >= FLOOR_SAVED_MAX)
+		return;
+	FLOOR_SAVED* e = &floorSaved[floorSavedCount++];
+	e->codec = form->codec;
+	e->chroma = form->chroma;
+	e->bitDepth = form->bitDepth;
+	(void)_snprintf(e->backend, sizeof(e->backend), "%s", backend);
+	(void)_snprintf(e->why, sizeof(e->why), "%s", why);
+}
+
+/* FNV-1a over the text */
+static UINT64 floor_hash(UINT64 h, const char* text)
+{
+	for (const char* p = text; *p; p++)
+	{
+		h ^= (BYTE)*p;
+		h *= 0x100000001b3ull;
+	}
+	return h;
+}
+
+#if !defined(_WIN32)
+/* a sysfs file's first line, "" when there is none */
+static void floor_read_line(const char* path, char* out, size_t size)
+{
+	out[0] = '\0';
+	FILE* fp = winpr_fopen(path, "r");
+	if (!fp)
+		return;
+	if (!fgets(out, (int)size, fp))
+		out[0] = '\0';
+	(void)fclose(fp);
+	out[strcspn(out, "\r\n")] = '\0';
+}
+#endif
+
+/* What the verdicts hold for: the FreeRDP build, the margin, each GPU and its driver. Linux:
+ * each render node's PCI ids and kernel driver, the kernel, and the VA-API drivers' files (an
+ * update changes their size or time); Windows: each adapter's ids and user-mode driver version.
+ * @return its hash; the text in text */
+static UINT64 floor_fingerprint(double margin, char* text, size_t size)
+{
+	(void)_snprintf(text, size, "freerdp %s %s; margin %.1f", freerdp_get_version_string(),
+	                freerdp_get_build_revision(), margin);
+	char part[512] = WINPR_C_ARRAY_INIT;
+#if defined(_WIN32)
+	IDXGIFactory1* factory = nullptr;
+	if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&factory)))
+	{
+		IDXGIAdapter1* adapter = nullptr;
+		for (UINT x = 0; SUCCEEDED(IDXGIFactory1_EnumAdapters1(factory, x, &adapter)); x++)
+		{
+			DXGI_ADAPTER_DESC1 desc = WINPR_C_ARRAY_INIT;
+			LARGE_INTEGER umd = WINPR_C_ARRAY_INIT;
+			if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) &&
+			    !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+			{
+				(void)IDXGIAdapter1_CheckInterfaceSupport(adapter, &IID_IDXGIDevice, &umd);
+				(void)_snprintf(part, sizeof(part),
+				                "; adapter %04" PRIx32 ":%04" PRIx32 " rev %" PRIu32
+				                " driver %" PRIu64,
+				                (UINT32)desc.VendorId, (UINT32)desc.DeviceId,
+				                (UINT32)desc.Revision, (UINT64)umd.QuadPart);
+				(void)winpr_str_append(part, text, size, "");
+			}
+			IDXGIAdapter1_Release(adapter);
+		}
+		IDXGIFactory1_Release(factory);
+	}
+#else
+	struct utsname un = WINPR_C_ARRAY_INIT;
+	if (uname(&un) == 0)
+	{
+		(void)_snprintf(part, sizeof(part), "; kernel %s", un.release);
+		(void)winpr_str_append(part, text, size, "");
+	}
+	DIR* dir = opendir("/sys/class/drm");
+	if (dir)
+	{
+		const struct dirent* d = nullptr;
+		while ((d = readdir(dir)) != nullptr)
+		{
+			if (strncmp(d->d_name, "renderD", 7) != 0)
+				continue;
+			char path[256] = WINPR_C_ARRAY_INIT;
+			char vendor[32] = WINPR_C_ARRAY_INIT;
+			char device[32] = WINPR_C_ARRAY_INIT;
+			char driver[256] = WINPR_C_ARRAY_INIT;
+			(void)_snprintf(path, sizeof(path), "/sys/class/drm/%s/device/vendor", d->d_name);
+			floor_read_line(path, vendor, sizeof(vendor));
+			(void)_snprintf(path, sizeof(path), "/sys/class/drm/%s/device/device", d->d_name);
+			floor_read_line(path, device, sizeof(device));
+			(void)_snprintf(path, sizeof(path), "/sys/class/drm/%s/device/driver", d->d_name);
+			const ssize_t n = readlink(path, driver, sizeof(driver) - 1);
+			driver[(n > 0) ? (size_t)n : 0] = '\0';
+			const char* slash = strrchr(driver, '/');
+			(void)_snprintf(part, sizeof(part), "; %s %s:%s %s", d->d_name, vendor, device,
+			                slash ? slash + 1 : driver);
+			(void)winpr_str_append(part, text, size, "");
+		}
+		(void)closedir(dir);
+	}
+	/* the VA-API drivers (user space: intel-media, Mesa, nvidia-vaapi-driver) */
+	const char* dirs[] = { "/usr/lib/x86_64-linux-gnu/dri", "/usr/lib/aarch64-linux-gnu/dri",
+		                   "/usr/lib64/dri", "/usr/lib/dri" };
+	for (size_t x = 0; x < ARRAYSIZE(dirs); x++)
+	{
+		DIR* va = opendir(dirs[x]);
+		if (!va)
+			continue;
+		const struct dirent* d = nullptr;
+		while ((d = readdir(va)) != nullptr)
+		{
+			static const char suffix[] = "_drv_video.so";
+			const size_t len = strlen(d->d_name);
+			if ((len < sizeof(suffix) - 1) ||
+			    (strcmp(d->d_name + len - (sizeof(suffix) - 1), suffix) != 0))
+				continue;
+			char path[512] = WINPR_C_ARRAY_INIT;
+			struct stat st = WINPR_C_ARRAY_INIT;
+			(void)_snprintf(path, sizeof(path), "%s/%s", dirs[x], d->d_name);
+			if (stat(path, &st) != 0)
+				continue;
+			(void)_snprintf(part, sizeof(part), "; %s %lld %lld", d->d_name, (long long)st.st_size,
+			                (long long)st.st_mtime);
+			(void)winpr_str_append(part, text, size, "");
+		}
+		(void)closedir(va);
+	}
+#endif
+	return floor_hash(0xcbf29ce484222325ull, text);
+}
+
+/* <config>/shadow/encode-floor.txt, its folder made first when make is set */
+static char* floor_saved_path(BOOL make)
+{
+	char* config = freerdp_settings_get_config_path();
+	if (!config)
+		return nullptr;
+	char* dir = GetCombinedPath(config, "shadow");
+	free(config);
+	if (!dir)
+		return nullptr;
+	if (make && !winpr_PathFileExists(dir) && !winpr_PathMakePath(dir, nullptr))
+		WLog_DBG(TAG, "quality floor: cannot make %s", dir);
+	char* path = GetCombinedPath(dir, "encode-floor.txt");
+	free(dir);
+	return path;
+}
+
+/* the saved declines that hold for this fingerprint, passed by at once; @return how many */
+static size_t floor_saved_load(UINT64 fingerprint)
+{
+	char* path = floor_saved_path(FALSE);
+	FILE* fp = path ? winpr_fopen(path, "r") : nullptr;
+	size_t applied = 0;
+	if (fp)
+	{
+		char line[512] = WINPR_C_ARRAY_INIT;
+		char header[64] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(header, sizeof(header), "# encode-floor v1 %016" PRIx64, fingerprint);
+		BOOL match = FALSE;
+		while (fgets(line, sizeof(line), fp))
+		{
+			line[strcspn(line, "\r\n")] = '\0';
+			if (line[0] == '#')
+			{
+				if (strncmp(line, "# encode-floor v1 ", 18) == 0)
+					match = (strcmp(line, header) == 0);
+				continue;
+			}
+			unsigned codec = 0;
+			unsigned chroma = 0;
+			unsigned depth = 0;
+			int used = 0;
+			if (!match || (sscanf(line, "declined\t%u\t%u\t%u\t%n", &codec, &chroma, &depth,
+			                      &used) != 3))
+				continue;
+			char backend[64] = WINPR_C_ARRAY_INIT;
+			const char* rest = line + used;
+			const char* tab = strchr(rest, '\t');
+			if (!tab || ((size_t)(tab - rest) >= sizeof(backend)))
+				continue;
+			memcpy(backend, rest, (size_t)(tab - rest));
+			char why[256] = WINPR_C_ARRAY_INIT;
+			(void)_snprintf(why, sizeof(why), "%s, saved", tab + 1);
+			if (freerdp_encoder_floor_decline((FREERDP_VIDEO_CODEC)codec, chroma, depth, backend,
+			                                  why))
+				applied++;
+		}
+		(void)fclose(fp);
+	}
+	free(path);
+	return applied;
+}
+
+/* this start's verdicts, for the next one */
+static void floor_saved_write(UINT64 fingerprint, const char* text)
+{
+	char* path = floor_saved_path(TRUE);
+	if (!path)
+		return;
+	FILE* fp = winpr_fopen(path, "w");
+	if (fp)
+	{
+		(void)fprintf(fp, "# encode-floor v1 %016" PRIx64 "\n# %s\n", fingerprint, text);
+		for (size_t x = 0; x < floorSavedCount; x++)
+			(void)fprintf(fp, "declined\t%u\t%" PRIu32 "\t%" PRIu32 "\t%s\t%s\n",
+			              (unsigned)floorSaved[x].codec, floorSaved[x].chroma,
+			              floorSaved[x].bitDepth, floorSaved[x].backend, floorSaved[x].why);
+		(void)fclose(fp);
+	}
+	else
+		WLog_DBG(TAG, "quality floor: cannot write %s", path);
+	free(path);
+}
+
 static void floor_measure_form(const rdpShadowServer* server, const FLOOR_FORM* form, double margin)
 {
+	/* a saved decline is measured again: the encoder is tried, and passed by anew if still under */
+	if (freerdp_encoder_floor_lift(form->codec, form->chroma, form->bitDepth, nullptr) > 0)
+		WLog_DBG(TAG, "%s: a saved verdict measured again", form->name);
 	for (size_t t = 0; t < FLOOR_TRIES; t++)
 	{
 		FLOOR_RUN hw = WINPR_C_ARRAY_INIT;
@@ -620,6 +874,7 @@ static void floor_measure_form(const rdpShadowServer* server, const FLOOR_FORM* 
 		char why[192] = WINPR_C_ARRAY_INIT;
 		(void)_snprintf(why, sizeof(why), "%.2f dB < floor %.2f dB (%s %.2f dB, margin %.1f)",
 		                hw.psnr, floor, sw.backend, sw.psnr, margin);
+		floor_saved_add(form, hw.backend, why);
 		if (!freerdp_encoder_floor_decline(form->codec, form->chroma, form->bitDepth, hw.backend,
 		                                   why))
 		{
@@ -645,6 +900,14 @@ void shadow_encode_floor_measure(const rdpShadowServer* server)
 #else
 	const double margin = floor_margin();
 	const UINT64 start = GetTickCount64();
+	char fingerprintText[2048] = WINPR_C_ARRAY_INIT;
+	const UINT64 fingerprint = floor_fingerprint(margin, fingerprintText, sizeof(fingerprintText));
+	const size_t saved = floor_saved_load(fingerprint);
+	if (saved > 0)
+		WLog_INFO(TAG,
+		          "quality floor: %" PRIuz " saved verdicts hold for this GPU, driver and build: "
+		          "passed by at once, measured again in the background",
+		          saved);
 	static const FLOOR_FORM forms[] = {
 #if defined(WITH_GFX_AV1)
 		{ FREERDP_VIDEO_CODEC_AV1, 420, 8, "AV1 4:2:0 8-bit" },
@@ -660,6 +923,7 @@ void shadow_encode_floor_measure(const rdpShadowServer* server)
 	};
 	for (size_t x = 0; forms[x].name; x++)
 		floor_measure_form(server, &forms[x], margin);
+	floor_saved_write(fingerprint, fingerprintText);
 	WLog_DBG(TAG, "quality floor: measured in %" PRIu64 " ms (margin %.1f dB)",
 	         GetTickCount64() - start, margin);
 #endif
