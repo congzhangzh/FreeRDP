@@ -29,6 +29,13 @@ if(WITH_SHADOW_SESMAN_UDP)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_SESMAN_UDP)
   target_link_libraries(${MODULE_NAME} PRIVATE freerdp winpr)
 endif()
+# --quic: the port answers before a user's shadow server holds it (sesman_quic.h), with the
+# ngtcp2 that libfreerdp's QUIC uses (WITH_QUIC, found in libfreerdp/CMakeLists.txt)
+if(WITH_QUIC)
+  target_sources(${MODULE_NAME} PRIVATE sesman_quic.c sesman_quic.h)
+  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SESMAN_QUIC)
+  target_link_libraries(${MODULE_NAME} PRIVATE PkgConfig::ngtcp2_crypto_ossl PkgConfig::ngtcp2 ${OPENSSL_LIBRARIES})
+endif()
 # the shadow server it starts for each user, where it is installed
 target_compile_definitions(
   ${MODULE_NAME} PRIVATE SESMAN_SHADOW="${CMAKE_INSTALL_FULL_BINDIR}/$<TARGET_FILE_NAME:freerdp-shadow-cli>"

@@ -66,6 +66,9 @@
 #include "sesman_bind.h"
 #include "sesman_env.h"
 #include "sesman_tcp.h"
+#if defined(WITH_SESMAN_QUIC)
+#include "sesman_quic.h"
+#endif
 
 #if defined(WITH_SHADOW_SESMAN_UDP)
 #include "sesman_udp.h"
@@ -1660,6 +1663,189 @@ static void listeners_close(Listeners* ls)
 	}
 }
 
+#if defined(WITH_SESMAN_QUIC)
+/* ---------------------------------------------------------------------- */
+/* --quic: the port's answer until a user's shadow server holds it         */
+/* ---------------------------------------------------------------------- */
+
+/* Before a TCP connection has started a user's shadow server nothing listens on the QUIC port,
+ * and where no ICMP comes back a client that tries QUIC first waits for its own timeout (20 s
+ * over a mesh VPN) before TCP. Meanwhile the session manager holds the port, on the addresses
+ * the shadow servers take (the same choice: --bind's, or IPv4 any), and refuses each QUIC
+ * attempt at once (sesman_quic.h). It lets the port go before it hands a connection on (the
+ * shadow server it may start takes the port), and takes it back once no connection is open and
+ * nobody holds it: a shadow server that runs on keeps it (EADDRINUSE, tried again later). */
+#define QUIC_DOOR_RETRY_MS 2000u
+#define QUIC_DOOR_CONNS \
+	1024 /* connections followed; one more is not, its shadow may find the port held */
+#define QUIC_DOOR_BURST 64 /* datagrams answered per wake-up */
+
+typedef struct
+{
+	bool on;                     /* --quic in a build that can answer */
+	char port[8];                /* the QUIC port */
+	size_t count;                /* sockets held */
+	int fd[SESMAN_BIND_MAX];     /* -1: none */
+	pid_t conn[QUIC_DOOR_CONNS]; /* connections' processes since the port was let go; 0: none */
+	uint64_t nextTry;
+	bool held; /* the last try found it held (a shadow server has it) */
+} QuicDoor;
+
+static QuicDoor g_quicDoor;
+
+static void quic_door_close(QuicDoor* d)
+{
+	for (size_t x = 0; x < SESMAN_BIND_MAX; x++)
+	{
+		if (d->fd[x] >= 0)
+			close(d->fd[x]);
+		d->fd[x] = -1;
+	}
+	d->count = 0;
+}
+
+/* a connection's process still runs: its shadow server may be starting */
+static bool quic_door_busy(QuicDoor* d)
+{
+	bool busy = false;
+	for (size_t x = 0; x < QUIC_DOOR_CONNS; x++)
+	{
+		if (d->conn[x] <= 0)
+			continue;
+		/* children are reaped by the kernel (SIGCHLD ignored): one that ended is gone */
+		if ((kill(d->conn[x], 0) == 0) || (errno == EPERM))
+			busy = true;
+		else
+			d->conn[x] = 0;
+	}
+	return busy;
+}
+
+static void quic_door_follow(QuicDoor* d, pid_t pid)
+{
+	for (size_t x = 0; x < QUIC_DOOR_CONNS; x++)
+	{
+		if (d->conn[x] <= 0)
+		{
+			d->conn[x] = pid;
+			return;
+		}
+	}
+}
+
+/* binds one address as the shadow server's QUIC listener does (quic_listener_new): an address
+ * given chooses the family, none is IPv4 any; returns the socket, -1 (errno EADDRINUSE: held) */
+static int quic_door_bind(const char* host, const char* port)
+{
+	struct addrinfo hints = { .ai_family = AF_UNSPEC,
+		                      .ai_socktype = SOCK_DGRAM,
+		                      .ai_protocol = IPPROTO_UDP,
+		                      .ai_flags = AI_PASSIVE };
+	struct addrinfo* res = NULL;
+	if ((getaddrinfo(host, port, &hints, &res) != 0) || !res)
+	{
+		errno = EADDRNOTAVAIL;
+		return -1;
+	}
+	const struct addrinfo* ai = res;
+	if (!host)
+	{
+		for (const struct addrinfo* it = res; it; it = it->ai_next)
+		{
+			if (it->ai_family == AF_INET)
+			{
+				ai = it;
+				break;
+			}
+		}
+	}
+	/* no SO_REUSEADDR: a shadow server's socket and this one never share the port */
+	int fd = socket(ai->ai_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP);
+	int err = errno;
+	if ((fd >= 0) && (bind(fd, ai->ai_addr, ai->ai_addrlen) < 0))
+	{
+		err = errno;
+		close(fd);
+		fd = -1;
+	}
+	freeaddrinfo(res);
+	errno = err;
+	return fd;
+}
+
+static void quic_door_open(QuicDoor* d, const Config* cfg)
+{
+	size_t held = 0;
+	for (size_t x = 0; x < cfg->binds.count; x++)
+	{
+		if (d->fd[x] >= 0)
+			continue;
+		const char* host = cfg->binds.entries[x].host[0] ? cfg->binds.entries[x].host : NULL;
+		d->fd[x] = quic_door_bind(host, d->port);
+		if (d->fd[x] >= 0)
+			d->count++;
+		else if (errno == EADDRINUSE)
+			held++;
+	}
+	if (d->count && (d->held || (d->nextTry == 0)))
+		logmsg("QUIC: answering on UDP %s until a user's shadow server takes it: a client "
+		       "that tries QUIC goes to TCP at once",
+		       d->port);
+	d->held = (d->count == 0) && (held > 0);
+}
+
+/* lets the port go: a connection is handed on, its shadow server may take the port */
+static void quic_door_let_go(QuicDoor* d)
+{
+	if (!d->on)
+		return;
+	quic_door_close(d);
+	d->held = true; /* logs when taken back */
+	d->nextTry = now_ms() + QUIC_DOOR_RETRY_MS;
+}
+
+/* takes the port back when it is free and no connection's shadow server may be starting */
+static void quic_door_tick(QuicDoor* d, const Config* cfg)
+{
+	if (!d->on || (d->count == cfg->binds.count) || (now_ms() < d->nextTry))
+		return;
+	if (!quic_door_busy(d))
+		quic_door_open(d, cfg);
+	d->nextTry = now_ms() + QUIC_DOOR_RETRY_MS;
+}
+
+/* the ms poll() may sleep before quic_door_tick() has work, -1: none */
+static int quic_door_timeout(const QuicDoor* d, const Config* cfg)
+{
+	if (!d->on || (d->count == cfg->binds.count))
+		return -1;
+	const uint64_t now = now_ms();
+	return (now >= d->nextTry) ? 0 : (int)(d->nextTry - now);
+}
+
+static void quic_door_read(int fd)
+{
+	for (int x = 0; x < QUIC_DOOR_BURST; x++)
+	{
+		uint8_t in[1500];
+		uint8_t out[SESMAN_QUIC_ANSWER_MAX];
+		struct sockaddr_storage from;
+		socklen_t fromLen = sizeof(from);
+		const ssize_t n =
+		    recvfrom(fd, in, sizeof(in), MSG_TRUNC, (struct sockaddr*)&from, &fromLen);
+		if (n < 0)
+			return; /* EAGAIN: all read; ICMP errors for earlier answers are of no interest */
+		/* a datagram larger than the buffer is no Initial of ours to answer (MSG_TRUNC: its size)
+		 */
+		if ((size_t)n > sizeof(in))
+			continue;
+		const size_t len = sesman_quic_answer(in, (size_t)n, out, sizeof(out));
+		if (len > 0)
+			(void)sendto(fd, out, len, MSG_DONTWAIT, (const struct sockaddr*)&from, fromLen);
+	}
+}
+#endif
+
 static void usage(const char* self)
 {
 	fprintf(
@@ -1686,8 +1872,10 @@ static void usage(const char* self)
 	    "  --quic[=<port>]          each user's shadow server also listens for RDP over QUIC\n"
 	    "                           on this UDP port (" SESMAN_QUIC_PORT "), on --bind's addresses (not\n"
 	    "                           with --socket). A TCP connection starts that server, so a\n"
-	    "                           client's first one is TCP. One user at a time: the first\n"
-	    "                           one's server holds the port, the others stay on TCP\n"
+	    "                           client's first one is TCP: until a server holds the port,\n"
+	    "                           the session manager refuses QUIC there, the client goes to\n"
+	    "                           TCP at once. One user at a time: the first one's server\n"
+	    "                           holds the port, the others stay on TCP\n"
 	    "%s",
 	    self, UDP_USAGE);
 }
@@ -1929,13 +2117,30 @@ int main(int argc, char** argv)
 		       "connection starts it)",
 		       cfg.quic + 6,
 		       cfg.quicAddress[0] ? cfg.quicAddress + 14 : "every address");
+#if defined(WITH_SESMAN_QUIC)
+	for (size_t x = 0; x < SESMAN_BIND_MAX; x++)
+		g_quicDoor.fd[x] = -1;
+	if (cfg.quic[0] && !cfg.socketPath)
+	{
+		if (sesman_quic_init())
+		{
+			g_quicDoor.on = true;
+			snprintf(g_quicDoor.port, sizeof(g_quicDoor.port), "%s", cfg.quic + 6);
+			quic_door_open(&g_quicDoor, &cfg);
+			g_quicDoor.nextTry = now_ms() + QUIC_DOOR_RETRY_MS;
+		}
+		else
+			logmsg("QUIC: no crypto for an answer: before a first TCP connection, a client that "
+			       "tries QUIC waits for its own timeout");
+	}
+#endif
 
 	uint64_t nextTry = now_ms() + SESMAN_BIND_RETRY_S * 1000u;
 	for (;;)
 	{
 		/* the listeners, and with --udp the connections' control sockets */
-		struct pollfd fds[SESMAN_BIND_MAX + UDP_POLL_MAX];
-		size_t slotOf[SESMAN_BIND_MAX + UDP_POLL_MAX];
+		struct pollfd fds[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX];
+		size_t slotOf[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX];
 		nfds_t n = 0;
 		for (size_t x = 0; x < ls.count; x++)
 		{
@@ -1954,9 +2159,25 @@ int main(int argc, char** argv)
 			fds[n++] = (struct pollfd){ .fd = g_udpSlots[x].fd, .events = POLLIN };
 		}
 #endif
+		const nfds_t relays = n;
+		(void)relays;
+#if defined(WITH_SESMAN_QUIC)
+		for (size_t x = 0; x < SESMAN_BIND_MAX; x++)
+		{
+			if (g_quicDoor.fd[x] < 0)
+				continue;
+			slotOf[n] = x;
+			fds[n++] = (struct pollfd){ .fd = g_quicDoor.fd[x], .events = POLLIN };
+		}
+#endif
 		const bool waits = listeners_waiting(&ls);
 		const uint64_t now = now_ms();
-		const int timeout = !waits ? -1 : (now >= nextTry) ? 0 : (int)(nextTry - now);
+		int timeout = !waits ? -1 : (now >= nextTry) ? 0 : (int)(nextTry - now);
+#if defined(WITH_SESMAN_QUIC)
+		const int doorTimeout = quic_door_timeout(&g_quicDoor, &cfg);
+		if ((doorTimeout >= 0) && ((timeout < 0) || (doorTimeout < timeout)))
+			timeout = doorTimeout;
+#endif
 		if (poll(fds, n, timeout) < 0)
 		{
 			if (errno != EINTR)
@@ -1969,9 +2190,15 @@ int main(int argc, char** argv)
 			nextTry = now_ms() + SESMAN_BIND_RETRY_S * 1000u;
 		}
 #if defined(WITH_SHADOW_SESMAN_UDP)
-		for (nfds_t x = listening; x < n; x++)
+		for (nfds_t x = listening; x < relays; x++)
 			if (fds[x].revents)
 				udp_slot_ready(udp, &g_udpSlots[slotOf[x]]);
+#endif
+#if defined(WITH_SESMAN_QUIC)
+		for (nfds_t x = relays; x < n; x++)
+			if (fds[x].revents & POLLIN)
+				quic_door_read(fds[x].fd);
+		quic_door_tick(&g_quicDoor, &cfg);
 #endif
 		for (nfds_t k = 0; k < listening; k++)
 		{
@@ -2027,6 +2254,11 @@ int main(int argc, char** argv)
 			}
 #endif
 
+#if defined(WITH_SESMAN_QUIC)
+			/* before the fork: the child (and the shadow server it may start) must not find the
+			 * port held */
+			quic_door_let_go(&g_quicDoor);
+#endif
 			const pid_t pid = fork();
 			if (pid == 0)
 			{
@@ -2047,6 +2279,10 @@ int main(int argc, char** argv)
 			}
 			if (pid < 0)
 				logmsg("fork: %s", strerror(errno));
+#if defined(WITH_SESMAN_QUIC)
+			if (pid > 0)
+				quic_door_follow(&g_quicDoor, pid);
+#endif
 			if (ctl[1] >= 0)
 				close(ctl[1]);
 #if defined(WITH_SHADOW_SESMAN_UDP)
