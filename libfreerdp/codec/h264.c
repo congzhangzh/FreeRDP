@@ -405,7 +405,11 @@ INT32 h26X_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize, 
 	if (!areRectsValid(h264->log, nDstWidth, nDstHeight, regionRects, numRegionRects))
 		return -1013;
 
+	h264->decodeRects = regionRects;
+	h264->numDecodeRects = numRegionRects;
 	status = log_decompress(h264, pSrcData, SrcSize, regionRects, numRegionRects);
+	h264->decodeRects = nullptr;
+	h264->numDecodeRects = 0;
 
 	if (status == 0)
 	{
