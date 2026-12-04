@@ -22,6 +22,7 @@
 
 #include <winpr/wlog.h>
 #include <winpr/json.h>
+#include <winpr/sysinfo.h>
 
 #include <freerdp/log.h>
 #include <freerdp/codec/h264.h>
@@ -385,6 +386,14 @@ typedef struct
 	AVFrame* hwVideoFrame;
 	AVFrame* cpuVideoFrame;
 	enum AVPixelFormat hw_pix_fmt;
+	/* VA-API pictures read by region (libavcodec_map_regions): videoFrame's buffers as allocated */
+	BOOL mapFailed;
+	enum AVPixelFormat mapFormat;
+	int mapWidth;
+	int mapHeight;
+	const uint8_t* mapPlane;
+	BYTE* mapRow; /* one chroma row, read from the mapping before it is split into U and V */
+	size_t mapRowSize;
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(57, 80, 100)
 	AVBufferRef* hw_frames_ctx;
 #endif
@@ -684,6 +693,237 @@ static int hw_supports_target_format(AVBufferRef* hwframectx, enum AVPixelFormat
 }
 #endif
 
+#if defined(WITH_FFMPEG_HWACCEL)
+/* A VA-API picture is read through a mapping of the GPU surface (vaDeriveImage + vaMapBuffer):
+ * uncached, write-combined memory. Plain loads read it at ~35 MB/s on an Intel HD 500 (a 1280x720
+ * NV12 picture in ~37 ms, P010 in ~86 ms, more than software decoding takes), SSE4.1 streaming
+ * loads (MOVNTDQA) at ~125 MB/s. So: streaming loads, and only the regions the picture updates. */
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <smmintrin.h>
+#define H264_MAP_STREAM_LOADS
+
+/* n bytes; shift: 16-bit samples, each shifted right by 6 (P010's 10 bits at the top -> at the
+ * bottom, as yuv420p10) */
+__attribute__((target("sse4.1"))) static void
+map_copy_sse41(BYTE* WINPR_RESTRICT dst, const BYTE* WINPR_RESTRICT src, size_t n, BOOL shift)
+{
+	size_t i = 0;
+	const size_t head = MIN(n, (16 - ((uintptr_t)src & 15)) & 15);
+	for (; i < head; i += (shift ? 2 : 1))
+	{
+		if (shift)
+		{
+			UINT16 v = 0;
+			memcpy(&v, &src[i], sizeof(v));
+			v = (UINT16)(v >> 6);
+			memcpy(&dst[i], &v, sizeof(v));
+		}
+		else
+			dst[i] = src[i];
+	}
+	_mm_mfence();
+	for (; i + 64 <= n; i += 64)
+	{
+		__m128i a = _mm_stream_load_si128((__m128i*)WINPR_CAST_CONST_PTR_AWAY(&src[i], void*));
+		__m128i b = _mm_stream_load_si128((__m128i*)WINPR_CAST_CONST_PTR_AWAY(&src[i + 16], void*));
+		__m128i c = _mm_stream_load_si128((__m128i*)WINPR_CAST_CONST_PTR_AWAY(&src[i + 32], void*));
+		__m128i d = _mm_stream_load_si128((__m128i*)WINPR_CAST_CONST_PTR_AWAY(&src[i + 48], void*));
+		if (shift)
+		{
+			a = _mm_srli_epi16(a, 6);
+			b = _mm_srli_epi16(b, 6);
+			c = _mm_srli_epi16(c, 6);
+			d = _mm_srli_epi16(d, 6);
+		}
+		_mm_storeu_si128((__m128i*)&dst[i], a);
+		_mm_storeu_si128((__m128i*)&dst[i + 16], b);
+		_mm_storeu_si128((__m128i*)&dst[i + 32], c);
+		_mm_storeu_si128((__m128i*)&dst[i + 48], d);
+	}
+	for (; i < n; i += (shift ? 2 : 1))
+	{
+		if (shift)
+		{
+			UINT16 v = 0;
+			memcpy(&v, &src[i], sizeof(v));
+			v = (UINT16)(v >> 6);
+			memcpy(&dst[i], &v, sizeof(v));
+		}
+		else
+			dst[i] = src[i];
+	}
+}
+#endif
+
+static void map_copy(BYTE* WINPR_RESTRICT dst, const BYTE* WINPR_RESTRICT src, size_t n, BOOL shift)
+{
+#if defined(H264_MAP_STREAM_LOADS)
+	static int sse41 = -1;
+	if (sse41 < 0)
+		sse41 = IsProcessorFeaturePresentEx(PF_EX_SSE41) ? 1 : 0;
+	if (sse41)
+	{
+		map_copy_sse41(dst, src, n, shift);
+		return;
+	}
+#endif
+	if (!shift)
+	{
+		memcpy(dst, src, n);
+		return;
+	}
+	for (size_t i = 0; i + 1 < n; i += 2)
+	{
+		UINT16 v = 0;
+		memcpy(&v, &src[i], sizeof(v));
+		v = (UINT16)(v >> 6);
+		memcpy(&dst[i], &v, sizeof(v));
+	}
+}
+
+/* one region of an NV12 (bytes = 1) or P010 (bytes = 2) mapping into the planar picture, its
+ * columns widened to 64 pixels and its rows to even ones (whole chroma samples, aligned loads) */
+static BOOL map_copy_region(H264_CONTEXT_LIBAVCODEC* WINPR_RESTRICT sys, const AVFrame* map,
+                            AVFrame* WINPR_RESTRICT out, size_t bytes, size_t left, size_t top,
+                            size_t right, size_t bottom)
+{
+	const size_t width = (size_t)out->width;
+	const size_t height = (size_t)out->height;
+	const size_t x0 = left & ~(size_t)63;
+	const size_t x1 = MIN(width, (right + 63) & ~(size_t)63);
+	const size_t y0 = top & ~(size_t)1;
+	const size_t y1 = MIN(height, (bottom + 1) & ~(size_t)1);
+	if ((x0 >= x1) || (y0 >= y1))
+		return TRUE;
+	const BOOL shift = (bytes == 2);
+
+	for (size_t y = y0; y < y1; y++)
+		map_copy(&out->data[0][y * (size_t)out->linesize[0] + x0 * bytes],
+		         &map->data[0][y * (size_t)map->linesize[0] + x0 * bytes], (x1 - x0) * bytes,
+		         shift);
+
+	/* chroma: x0..x1 luma columns are (x1 - x0) / 2 Cb,Cr pairs, the same bytes in the row */
+	const size_t rowBytes = (x1 - x0) * bytes;
+	if (sys->mapRowSize < rowBytes)
+	{
+		BYTE* row = realloc(sys->mapRow, rowBytes);
+		if (!row)
+			return FALSE;
+		sys->mapRow = row;
+		sys->mapRowSize = rowBytes;
+	}
+	const size_t pairs = (x1 - x0) / 2;
+	const size_t cx = x0 / 2;
+	for (size_t y = y0 / 2; y < (y1 + 1) / 2; y++)
+	{
+		map_copy(sys->mapRow, &map->data[1][y * (size_t)map->linesize[1] + x0 * bytes], rowBytes,
+		         shift);
+		BYTE* u = &out->data[1][y * (size_t)out->linesize[1] + cx * bytes];
+		BYTE* v = &out->data[2][y * (size_t)out->linesize[2] + cx * bytes];
+		if (bytes == 1)
+		{
+			for (size_t i = 0; i < pairs; i++)
+			{
+				u[i] = sys->mapRow[2 * i];
+				v[i] = sys->mapRow[2 * i + 1];
+			}
+		}
+		else
+		{
+			for (size_t i = 0; i < pairs; i++)
+			{
+				memcpy(&u[2 * i], &sys->mapRow[4 * i], 2);
+				memcpy(&v[2 * i], &sys->mapRow[4 * i + 2], 2);
+			}
+		}
+	}
+	return TRUE;
+}
+
+/* The VA-API picture into sys->videoFrame (yuv420p or yuv420p10), read from the surface's mapping
+ * only where h264->decodeRects say the picture changed (all of it without them): the rest of
+ * videoFrame keeps the previous pictures, and nothing reads it (the conversion to RGB is of the
+ * same regions). 1: done, 0: not for this picture (the transfer of the whole frame takes it),
+ * < 0: an error. */
+static int libavcodec_map_regions(H264_CONTEXT* WINPR_RESTRICT h264,
+                                  H264_CONTEXT_LIBAVCODEC* WINPR_RESTRICT sys)
+{
+	AVFrame* hw = sys->hwVideoFrame;
+	if (sys->mapFailed || h264->hevc444 || (hw->format != AV_PIX_FMT_VAAPI) || !hw->hw_frames_ctx)
+		return 0;
+	const AVHWFramesContext* fc = (const AVHWFramesContext*)hw->hw_frames_ctx->data;
+	enum AVPixelFormat outFormat = AV_PIX_FMT_NONE;
+	size_t bytes = 0;
+	switch (fc->sw_format)
+	{
+		case AV_PIX_FMT_NV12:
+			outFormat = AV_PIX_FMT_YUV420P;
+			bytes = 1;
+			break;
+		case AV_PIX_FMT_P010:
+			outFormat = AV_PIX_FMT_YUV420P10;
+			bytes = 2;
+			break;
+		default:
+			return 0;
+	}
+
+	AVFrame* out = sys->videoFrame;
+	if (!out->buf[0] || (out->data[0] != sys->mapPlane) || (sys->mapFormat != outFormat) ||
+	    (sys->mapWidth != hw->width) || (sys->mapHeight != hw->height))
+	{
+		/* new buffers: only the regions of the pictures from now on are written (and read) */
+		av_frame_unref(out);
+		out->format = outFormat;
+		out->width = hw->width;
+		out->height = hw->height;
+		int rc = av_frame_get_buffer(out, 64);
+		if (rc < 0)
+			return rc;
+		sys->mapFormat = outFormat;
+		sys->mapWidth = hw->width;
+		sys->mapHeight = hw->height;
+		sys->mapPlane = out->data[0];
+	}
+	out->format = outFormat;
+
+	AVFrame* map = av_frame_alloc();
+	if (!map)
+		return AVERROR(ENOMEM);
+	map->format = fc->sw_format;
+	/* DIRECT: the surface's own memory (vaDeriveImage). A read without it is a vaGetImage copy of
+	 * the whole surface, as slow as the transfer whatever is read of it afterwards */
+	int rc = av_hwframe_map(map, hw, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
+	if (rc < 0)
+	{
+		/* this driver cannot map its surfaces directly: the whole-frame transfer from now on, into
+		 * its own buffers */
+		WLog_Print(h264->log, WLOG_WARN,
+		           "VA-API pictures cannot be mapped directly (%s): the whole picture is copied",
+		           av_err2str(rc));
+		av_frame_free(&map);
+		av_frame_unref(out);
+		sys->mapFailed = TRUE;
+		sys->mapPlane = nullptr;
+		return 0;
+	}
+
+	BOOL ok = TRUE;
+	if (h264->decodeRects)
+	{
+		for (UINT32 x = 0; ok && (x < h264->numDecodeRects); x++)
+		{
+			const RECTANGLE_16* r = &h264->decodeRects[x];
+			ok = map_copy_region(sys, map, out, bytes, r->left, r->top, r->right, r->bottom);
+		}
+	}
+	else
+		ok = map_copy_region(sys, map, out, bytes, 0, 0, (size_t)out->width, (size_t)out->height);
+	av_frame_free(&map);
+	return ok ? 1 : AVERROR(ENOMEM);
+}
+#endif
+
 static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
                                  const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize)
 {
@@ -776,76 +1016,93 @@ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
 		const AVPixFmtDescriptor* sw = av_pix_fmt_desc_get(sys->codecDecoderContext->sw_pix_fmt);
 		if (sw && (sw->comp[0].depth > 8))
 			sys->videoFrame->format = h264->hevc444 ? AV_PIX_FMT_YUV444P10 : AV_PIX_FMT_YUV420P10;
-		if (sys->hwFrameSupportsNativeFormat < 0)
+		const int mapped = libavcodec_map_regions(h264, sys);
+		if (mapped < 0)
 		{
-			const int res = hw_supports_target_format(sys->codecDecoderContext->hw_frames_ctx,
-			                                          sys->videoFrame->format);
-			if (res < 0)
-				status = res;
-			else
-			{
-				sys->hwFrameSupportsNativeFormat = res;
-				const char* msg = "hardware supported copy";
-				if (res == 0)
-					msg = "swscale format conversion";
-				WLog_Print(h264->log, WLOG_DEBUG, "formats: { src:%s, dst:%s } using %s",
-				           av_format_str(sys->hwVideoFrame->format),
-				           av_format_str(sys->videoFrame->format), msg);
-			}
-		}
-
-		if (sys->hwFrameSupportsNativeFormat == 0)
-			target = sys->cpuVideoFrame;
-
-		/* the proof: this picture is a surface of the device (AV_PIX_FMT_VAAPI, CUDA, D3D11),
-		 * not a frame FFmpeg decoded on the CPU */
-		h264->decoderHardware = (sys->hwVideoFrame->format == sys->hw_pix_fmt)
-		                            ? FREERDP_DECODE_HARDWARE_YES
-		                            : FREERDP_DECODE_HARDWARE_NO;
-
-		if (sys->hwFrameSupportsNativeFormat >= 0)
-		{
-			if (sys->hwVideoFrame->format == sys->hw_pix_fmt)
-			{
-				target->width = sys->hwVideoFrame->width;
-				target->height = sys->hwVideoFrame->height;
-				status = av_hwframe_transfer_data(target, sys->hwVideoFrame, 0);
-			}
-			else
-				status = av_frame_copy(target, sys->hwVideoFrame);
-		}
-
-		gotFrame = (status == 0);
-
-		if (status < 0)
-		{
-			WLog_Print(h264->log, WLOG_ERROR, "Failed to transfer video frame (status=%d) (%s)",
-			           status, av_err2str(status));
+			WLog_Print(h264->log, WLOG_ERROR, "Failed to read the video frame (status=%d) (%s)",
+			           mapped, av_err2str(mapped));
 			goto fail;
 		}
-
-		if (gotFrame && (target != sys->videoFrame))
+		if (mapped > 0)
 		{
-			if (!sys->swsctx)
+			h264->decoderHardware = FREERDP_DECODE_HARDWARE_YES;
+			gotFrame = 1;
+		}
+		else
+		{
+			if (sys->hwFrameSupportsNativeFormat < 0)
 			{
-				sys->swsctx = sws_getContext(target->width, target->height, target->format,
-				                             target->width, target->height, sys->videoFrame->format,
-				                             SWS_BILINEAR, nullptr, nullptr, nullptr);
-				if (!sys->swsctx)
-					goto fail;
+				const int res = hw_supports_target_format(sys->codecDecoderContext->hw_frames_ctx,
+				                                          sys->videoFrame->format);
+				if (res < 0)
+					status = res;
+				else
+				{
+					sys->hwFrameSupportsNativeFormat = res;
+					const char* msg = "hardware supported copy";
+					if (res == 0)
+						msg = "swscale format conversion";
+					WLog_Print(h264->log, WLOG_DEBUG, "formats: { src:%s, dst:%s } using %s",
+					           av_format_str(sys->hwVideoFrame->format),
+					           av_format_str(sys->videoFrame->format), msg);
+				}
 			}
 
+			if (sys->hwFrameSupportsNativeFormat == 0)
+				target = sys->cpuVideoFrame;
+
+			/* the proof: this picture is a surface of the device (AV_PIX_FMT_VAAPI, CUDA, D3D11),
+			 * not a frame FFmpeg decoded on the CPU */
+			h264->decoderHardware = (sys->hwVideoFrame->format == sys->hw_pix_fmt)
+			                            ? FREERDP_DECODE_HARDWARE_YES
+			                            : FREERDP_DECODE_HARDWARE_NO;
+
+			if (sys->hwFrameSupportsNativeFormat >= 0)
+			{
+				if (sys->hwVideoFrame->format == sys->hw_pix_fmt)
+				{
+					target->width = sys->hwVideoFrame->width;
+					target->height = sys->hwVideoFrame->height;
+					status = av_hwframe_transfer_data(target, sys->hwVideoFrame, 0);
+				}
+				else
+					status = av_frame_copy(target, sys->hwVideoFrame);
+			}
+
+			gotFrame = (status == 0);
+
+			if (status < 0)
+			{
+				WLog_Print(h264->log, WLOG_ERROR, "Failed to transfer video frame (status=%d) (%s)",
+				           status, av_err2str(status));
+				goto fail;
+			}
+
+			if (gotFrame && (target != sys->videoFrame))
+			{
+				if (!sys->swsctx)
+				{
+					sys->swsctx =
+					    sws_getContext(target->width, target->height, target->format, target->width,
+					                   target->height, sys->videoFrame->format, SWS_BILINEAR,
+					                   nullptr, nullptr, nullptr);
+					if (!sys->swsctx)
+						goto fail;
+				}
+
 #if LIBSWSCALE_VERSION_INT >= AV_VERSION_INT(6, 4, 100)
-			status = sws_scale_frame(sys->swsctx, sys->videoFrame, target);
+				status = sws_scale_frame(sys->swsctx, sys->videoFrame, target);
 #else
 #error "Need SWScale >= 6.4.100"
 #endif
 
-			if (status < 0)
-			{
-				WLog_Print(h264->log, WLOG_ERROR, "Failed to convert video frame (status=%d) (%s)",
-				           status, av_err2str(status));
-				goto fail;
+				if (status < 0)
+				{
+					WLog_Print(h264->log, WLOG_ERROR,
+					           "Failed to convert video frame (status=%d) (%s)", status,
+					           av_err2str(status));
+					goto fail;
+				}
 			}
 		}
 	}
@@ -1115,6 +1372,7 @@ static void libavcodec_uninit(H264_CONTEXT* h264)
 #endif
 	}
 
+	free(sys->mapRow);
 	if (sys->cpuVideoFrame)
 	{
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(55, 18, 102)

@@ -135,6 +135,11 @@ extern "C"
 		BOOL yuvStale;     /**< the last picture was converted on the GPU
 		                    * (h264_vaapi_hevc_compress_bgrx):	    pYUVData misses it, the next CPU
 		                    * conversion is of the whole frame */
+		/** the regions the picture being decoded updates (h26X_decompress), the only part of it
+		 * converted to RGB: a subsystem that reads the picture back from the GPU may read only
+		 * those (h264_ffmpeg.c, VA-API); nullptr: all of it */
+		const RECTANGLE_16* decodeRects;
+		UINT32 numDecodeRects;
 	};
 
 	/** A decoder subsystem's Init says why it declines, or on success what it runs on ("NVIDIA
