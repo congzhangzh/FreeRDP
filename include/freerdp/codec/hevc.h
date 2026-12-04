@@ -163,7 +163,8 @@ extern "C"
 	                                            UINT32 height);
 
 	/** @brief This machine's hardware HEVC encoders, a line each for /codec-list:
-	 *  "<id> VA-API <device> (HEVC 4:2:0 encode)"
+	 *  "<id> VA-API <device> (HEVC 4:2:0 encode)" (Linux),
+	 *  "<id> Media Foundation <encoder MFT> (HEVC 4:2:0 encode)" (Windows)
 	 *
 	 *  @param count Where to store how many there are (0: none)
 	 *

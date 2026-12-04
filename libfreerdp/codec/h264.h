@@ -147,6 +147,9 @@ extern "C"
 #ifdef WITH_HEVC_VAAPI_ENCODE
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_VAAPI_HEVC;
 #endif
+#ifdef WITH_HEVC_MF_ENCODE
+	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_MF_HEVC;
+#endif
 #ifdef WITH_APPLE_VIDEOTOOLBOX
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_VideoToolbox;
 #endif
