@@ -263,6 +263,19 @@ extern "C"
 	FREERDP_API const char* rdpgfx_stats_decoder_backend(RdpgfxClientContext* context,
 	                                                     UINT16 codecId);
 
+	/** @brief Why the codec's stream is not decoded on the GPU, as its decoder last said
+	 *  ("no GPU decoder takes this profile", see freerdp_decode_choice_note())
+	 *
+	 *  @param context The channel context
+	 *  @param codecId The RDPGFX_CODECID_* of the codec
+	 *
+	 *  @return The words, valid for the lifetime of the process, or \b nullptr when it is on
+	 *  the GPU or the decoder did not say
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API const char* rdpgfx_stats_decoder_note(RdpgfxClientContext* context, UINT16 codecId);
+
 #ifdef __cplusplus
 }
 #endif

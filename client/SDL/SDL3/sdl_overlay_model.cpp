@@ -516,7 +516,7 @@ namespace sdl::overlay
 		if (const auto cn = info("SERVER_CERT_CN"); !cn.empty())
 			rows.push_back({ "Certificate", cn });
 
-		/* what a FreeRDP server encodes with is the left side of the live pair (abilityRows) */
+		/* what a FreeRDP server encodes with is the left side of the live pair (liveRows) */
 
 		/* What a FreeRDP server measured in its last period and sent over its statistics channel
 		 * (/astats): nothing before its first report, and nothing from servers that send none. A
@@ -708,9 +708,11 @@ namespace sdl::overlay
 		return "";
 	}
 
-	/* what the client decoded id with: "VideoToolbox (hardware)", nothing before a try */
+	/* what the client decoded id with: "VideoToolbox (hardware)", nothing before a try; with
+	 * withNote, why it is not on the GPU: "dav1d (software), no GPU decoder takes this profile"
+	 * (said once: in the client's own row, not in the live pair) */
 	static std::optional<std::string> decodedWith(const Names& names, const Reading& now,
-	                                              const std::string& id)
+	                                              const std::string& id, bool withNote)
 	{
 		if (id.empty())
 			return std::nullopt;
@@ -726,8 +728,17 @@ namespace sdl::overlay
 			if (codec == id)
 				backend = b;
 		}
-		return backendText(backend, hardwareText(names.get(now, p + "_HARDWARE").value_or(0)),
-		                   false);
+		std::string text =
+		    backendText(backend, hardwareText(names.get(now, p + "_HARDWARE").value_or(0)), false);
+		if (withNote)
+		{
+			for (const auto& [codec, note] : now.notes)
+			{
+				if ((codec == id) && !note.empty())
+					text += ", " + note;
+			}
+		}
+		return text;
 	}
 
 	/* whether the counters of decoder id are of what a decodes: they are per codec ID, so the
@@ -759,7 +770,7 @@ namespace sdl::overlay
 			const std::string id = decoderId(names, now, a.codec, a.chroma);
 			if (sameStream(names, now, id, a))
 			{
-				if (const auto with = decodedWith(names, now, id))
+				if (const auto with = decodedWith(names, now, id, true))
 					v += ": " + *with;
 			}
 			rows.push_back({ rows.empty() ? "This client can" : "", v });
@@ -782,7 +793,7 @@ namespace sdl::overlay
 		                hardwareText(names.get(now, "SERVER_ENCODER_HARDWARE").value_or(0)),
 		                false) +
 		    " " + arrow + " ";
-		const auto with = decodedWith(names, now, decoderId(names, now, codec, chroma));
+		const auto with = decodedWith(names, now, decoderId(names, now, codec, chroma), false);
 		return v + with.value_or("no picture yet");
 	}
 
@@ -806,13 +817,18 @@ namespace sdl::overlay
 		return "";
 	}
 
+	std::vector<Row> liveRows(const Names& names, const Reading& now)
+	{
+		std::vector<Row> rows;
+		if (const auto live = livePair(names, now, "»"); !live.empty())
+			rows.push_back({ "Encoder » decoder", live });
+		return rows;
+	}
+
 	std::vector<Row> abilityRows(const Names& names, const Reading& now,
 	                             const std::vector<Ability>& client, uint64_t sessionSeconds)
 	{
 		std::vector<Row> rows;
-		if (const auto live = livePair(names, now, "»"); !live.empty())
-			rows.push_back({ "Live", live });
-
 		if (!abilitiesTold(names, now))
 		{
 			if (const auto silent = silentServer(names, now, sessionSeconds); !silent.empty())

@@ -88,6 +88,7 @@ typedef struct
 	RdpgfxClientContext common;
 	RdpgfxClientContextStats stats;
 	const char* decoderBackend[RDPGFX_CODECID_MAX];
+	const char* decoderNote[RDPGFX_CODECID_MAX];
 } RdpgfxClientContextInt;
 
 /* The name of a byte or decoder counter is the name of its codec ID with what it counts added */
@@ -215,6 +216,14 @@ uint64_t rdpgfx_stats_value_for_index(RdpgfxClientContext* context, size_t index
 	return 0;
 }
 
+const char* rdpgfx_stats_decoder_note(RdpgfxClientContext* context, UINT16 codecId)
+{
+	if (!context || (codecId >= RDPGFX_CODECID_MAX))
+		return nullptr;
+	const RdpgfxClientContextInt* intCtx = (const RdpgfxClientContextInt*)context;
+	return intCtx->decoderNote[codecId];
+}
+
 const char* rdpgfx_stats_decoder_backend(RdpgfxClientContext* context, UINT16 codecId)
 {
 	if (!context || (codecId >= RDPGFX_CODECID_MAX))
@@ -262,6 +271,7 @@ static void rdpgfx_stats_decode_result(RdpgfxClientContext* context, UINT16 code
 		stats[RDPGFX_DECODER_DECODE_NS_MAX] = decodeNS;
 	stats[RDPGFX_DECODER_HARDWARE] = (uint64_t)result->hardware;
 	intCtx->decoderBackend[codecId] = result->backend;
+	intCtx->decoderNote[codecId] = result->note;
 }
 
 static void rdpgfx_codecid_event(RdpgfxClientContext* context, uint32_t index, uint32_t length)
@@ -3415,6 +3425,8 @@ static UINT rdpgfx_on_open(IWTSVirtualChannelCallback* pChannelCallback)
 		ctx->stats = empty;
 		for (size_t x = 0; x < ARRAYSIZE(ctx->decoderBackend); x++)
 			ctx->decoderBackend[x] = nullptr;
+		for (size_t x = 0; x < ARRAYSIZE(ctx->decoderNote); x++)
+			ctx->decoderNote[x] = nullptr;
 	}
 
 	if (do_caps_advertise)

@@ -67,6 +67,10 @@ extern "C"
 		/** bits per sample of the last picture, 8 or 10; 0 when unknown (H.264 and HEVC say)
 		 *  @since version 3.34.0 */
 		UINT32 bitDepth;
+		/** why the stream is not on the GPU, a few words valid for the lifetime of the process
+		 *  ("no GPU decoder takes this profile", freerdp_decode_choice_note()); \b nullptr when
+		 *  it is, or when the decoder does not say. @since version 3.34.0 */
+		const char* note;
 	} FREERDP_DECODE_RESULT;
 
 	/** @brief What a video encoder context encodes with, for the logs and a client's overlay

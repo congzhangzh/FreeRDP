@@ -343,6 +343,8 @@ static void test_choice(void)
 		(void)printf("AV1 4:4:4 laptop: %s\n", text);
 		CHECK(strstr(text, "dav1d (software), D3D11VA: no AV1 Profile 1;") == text);
 		CHECK(strstr(g_lastInfo, "AV1 4:4:4 decoder: dav1d (software), D3D11VA:") != nullptr);
+		/* the overlay's few words */
+		CHECK(strcmp(freerdp_decode_choice_note(c), "no GPU decoder takes this profile") == 0);
 		freerdp_decode_choice_free(c);
 	}
 
@@ -360,6 +362,7 @@ static void test_choice(void)
 		CHECK(g_info == 0); /* told at INFO once proven */
 		/* FFmpeg's D3D11VA may drop to software in get_format: hardware only once proven */
 		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_UNKNOWN);
+		CHECK(freerdp_decode_choice_note(c) == nullptr); /* not proven either way yet */
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
 		CHECK(strcmp(text, "D3D11VA on the fake GPU (hardware unproven)") == 0);
 		const size_t infoBefore = g_info;
@@ -369,6 +372,7 @@ static void test_choice(void)
 		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_YES);
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
 		CHECK(strcmp(text, "D3D11VA on the fake GPU (hardware)") == 0);
+		CHECK(freerdp_decode_choice_note(c) == nullptr);
 
 		freerdp_decode_choice_failed(c, "device removed");
 		CHECK(g_warn == 1);
@@ -395,10 +399,14 @@ static void test_choice(void)
 		freerdp_decode_choice_failed(c, "decode error");
 		e = freerdp_decode_choice_select(c, fake_probe, &m);
 		CHECK(e && (e->id == FREERDP_DECODER_FFMPEG));
+		freerdp_decode_choice_proven(c, FALSE);
+		CHECK(strcmp(freerdp_decode_choice_note(c), "the GPU decoder failed") == 0);
 		freerdp_decode_choice_failed(c, "decode error");
 		e = freerdp_decode_choice_select(c, fake_probe, &m);
-		CHECK(e == nullptr); /* only the OS software decoder is left, and it declines */
-		CHECK(g_warn == 3);  /* three failures; none left is told at DEBUG */
+		CHECK(e == nullptr);
+		CHECK(freerdp_decode_choice_note(c) ==
+		      nullptr);     /* only the OS software decoder is left, and it declines */
+		CHECK(g_warn == 3); /* three failures; none left is told at DEBUG */
 		freerdp_decode_choice_free(c);
 	}
 
@@ -422,6 +430,7 @@ static void test_choice(void)
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
 		(void)printf("H.264 Microsoft MF without proof: %s\n", text);
 		CHECK(strstr(text, "(software), ") != nullptr);
+		CHECK(strcmp(freerdp_decode_choice_note(c), "its pictures are not on the GPU") == 0);
 		freerdp_decode_choice_free(c);
 	}
 
@@ -434,6 +443,20 @@ static void test_choice(void)
 		const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_select(c, fake_probe, &m);
 		CHECK(e && (e->id == FREERDP_DECODER_FFMPEG));
 		CHECK(m.asked == 1);
+		freerdp_decode_choice_proven(c, FALSE);
+		CHECK(strcmp(freerdp_decode_choice_note(c), "/codec-first:software") == 0);
+		freerdp_decode_choice_free(c);
+
+		/* a build with no GPU decoder at all (macOS order without VideoToolbox: software only) */
+		const FREERDP_VIDEO_PROFILE av1 = profile(FREERDP_VIDEO_CODEC_AV1, 420, 8);
+		FAKE_MACHINE sw = { 0, { FREERDP_DECODER_DAV1D } };
+		c = freerdp_decode_choice_new_ex(nullptr, FREERDP_DECODE_PLATFORM_LINUX, &av1, FALSE, TRUE);
+		e = freerdp_decode_choice_select(c, fake_probe, &sw);
+		CHECK(e && (e->id == FREERDP_DECODER_DAV1D));
+		freerdp_decode_choice_proven(c, FALSE);
+		const char* note = freerdp_decode_choice_note(c);
+		(void)printf("Linux AV1, built only: %s\n", note ? note : "(none)");
+		CHECK(note != nullptr);
 		freerdp_decode_choice_free(c);
 	}
 

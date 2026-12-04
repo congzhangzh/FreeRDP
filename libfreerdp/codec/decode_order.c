@@ -417,6 +417,7 @@ struct s_FREERDP_DECODE_CHOICE
 	size_t current; /* the chosen one, count when none */
 	BOOL proofKnown;
 	BOOL proven;
+	BOOL softwareFirst;
 	char told[512]; /* the last line told at INFO */
 };
 
@@ -442,6 +443,7 @@ FREERDP_DECODE_CHOICE* freerdp_decode_choice_new_ex(wLog* log, FREERDP_DECODE_PL
 	}
 	if (softwareFirst)
 		freerdp_decode_order_software_first(choice->entries, choice->count);
+	choice->softwareFirst = softwareFirst;
 	choice->current = choice->count;
 	return choice;
 }
@@ -595,6 +597,34 @@ FREERDP_DECODE_HARDWARE freerdp_decode_choice_hardware(const FREERDP_DECODE_CHOI
 	if (!choice->proofKnown)
 		return FREERDP_DECODE_HARDWARE_UNKNOWN;
 	return choice->proven ? FREERDP_DECODE_HARDWARE_YES : FREERDP_DECODE_HARDWARE_NO;
+}
+
+const char* freerdp_decode_choice_note(const FREERDP_DECODE_CHOICE* choice)
+{
+	const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_current(choice);
+	if (!e || (freerdp_decode_choice_hardware(choice) != FREERDP_DECODE_HARDWARE_NO))
+		return nullptr;
+	if (e->hardware)
+		return "its pictures are not on the GPU";
+	BOOL anyHardware = FALSE;
+	BOOL declined = FALSE;
+	for (size_t x = 0; x < choice->count; x++)
+	{
+		if (!choice->entries[x].hardware)
+			continue;
+		anyHardware = TRUE;
+		if (choice->failed[x])
+			return "the GPU decoder failed";
+		if (choice->declined[x])
+			declined = TRUE;
+	}
+	if (choice->softwareFirst && anyHardware)
+		return "/codec-first:software";
+	if (declined)
+		return "no GPU decoder takes this profile";
+	if (!anyHardware)
+		return "no GPU decoder in this build";
+	return nullptr;
 }
 
 const char* freerdp_decode_choice_text(const FREERDP_DECODE_CHOICE* choice, char* buffer,
