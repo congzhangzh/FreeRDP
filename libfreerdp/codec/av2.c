@@ -21,6 +21,7 @@
 #include <freerdp/primitives.h>
 #include <freerdp/log.h>
 #include <freerdp/codec/region.h>
+#include <freerdp/codec/decode_order.h>
 
 #include "h264.h"
 
@@ -111,6 +112,10 @@ struct S_FREERDP_AV2_CONTEXT
 	UINT32 yuvHeight;
 	FREERDP_DECODE_RESULT lastDecode;
 	UINT32 chroma; /* of the last decoded picture, 0 before one */
+	/* the decoder line: the choice of decode_order.c for the stream's profile, told at its first
+	 * picture after a reset ("AV2 4:4:4 decoder: libavm (software)"), as H.264, HEVC and AV1 */
+	FREERDP_DECODE_CHOICE* choice;
+	bool named;
 };
 
 #if defined(AV2_DECODER_DAV2D)
@@ -697,6 +702,53 @@ static INT32 av2_convert(FREERDP_AV2_CONTEXT* av2, av2_planes* planes, BYTE* pDs
 	return TRUE;
 }
 
+/* freerdp_decode_probe_fn: AV2 has one decoder in a build, libavm or dav2d (decode_order.c) */
+static BOOL av2_decoder_probe(void* context, const FREERDP_DECODER_ENTRY* entry,
+                              WINPR_ATTR_UNUSED const FREERDP_VIDEO_PROFILE* profile, char* text,
+                              size_t size)
+{
+	const FREERDP_AV2_CONTEXT* av2 = context;
+	WINPR_ASSERT(av2);
+	WINPR_ASSERT(entry);
+#if defined(AV2_DECODER_DAV2D)
+	const FREERDP_DECODER_ID mine = FREERDP_DECODER_DAV2D;
+#else
+	const FREERDP_DECODER_ID mine = FREERDP_DECODER_LIBAVM;
+#endif
+	if (entry->id != mine)
+	{
+		(void)_snprintf(text, size, "not in this build");
+		return FALSE;
+	}
+	return av2->initialized;
+}
+
+/* The first picture after a reset names the decoder, once, in the line every codec has; the
+ * same profile again after a reset is told at DEBUG only (decode_order.c) */
+static void av2_tell_decoder(FREERDP_AV2_CONTEXT* av2, const av2_planes* planes)
+{
+	WINPR_ASSERT(av2);
+	WINPR_ASSERT(planes);
+	if (av2->named)
+		return;
+	av2->named = true;
+	const FREERDP_VIDEO_PROFILE profile = { .codec = FREERDP_VIDEO_CODEC_AV2,
+		                                    .chroma = planes->i444 ? 444 : 420,
+		                                    .bitDepth = (planes->bpc > 8) ? 10 : 8,
+		                                    .width = planes->width,
+		                                    .height = planes->height };
+	const FREERDP_VIDEO_PROFILE* had = freerdp_decode_choice_profile(av2->choice);
+	if (had && (had->chroma == profile.chroma) && (had->bitDepth == profile.bitDepth))
+		freerdp_decode_choice_restart(av2->choice);
+	else
+	{
+		freerdp_decode_choice_free(av2->choice);
+		av2->choice = freerdp_decode_choice_new(av2->log, &profile, FALSE);
+	}
+	if (av2->choice && freerdp_decode_choice_select(av2->choice, av2_decoder_probe, av2))
+		freerdp_decode_choice_proven(av2->choice, FALSE);
+}
+
 #if defined(AV2_DECODER_DAV2D)
 /* Return: TRUE if a picture was converted, FALSE if none was ready (EAGAIN), <0 on error. */
 static INT32 av2_dav2d_drain_one(FREERDP_AV2_CONTEXT* av2, BYTE* pDstData, DWORD DstFormat,
@@ -734,6 +786,8 @@ static INT32 av2_dav2d_drain_one(FREERDP_AV2_CONTEXT* av2, BYTE* pDstData, DWORD
 			av2->lastDecode.chroma = av2->chroma;
 			rc = av2_convert(av2, &planes, pDstData, DstFormat, nDstStep, nDstWidth, nDstHeight,
 			                 regionRects, numRegionRect);
+			if (rc == TRUE)
+				av2_tell_decoder(av2, &planes);
 		}
 		break;
 		default:
@@ -858,6 +912,7 @@ INT32 freerdp_av2_decompress(FREERDP_AV2_CONTEXT* av2, const BYTE* pSrcData, UIN
 		                              nDstHeight, regionRects, numRegionRect);
 		if (crc != TRUE)
 			return crc;
+		av2_tell_decoder(av2, &planes);
 		picture = TRUE;
 	}
 
@@ -1027,6 +1082,7 @@ BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 he
 	}
 	else
 	{
+		av2->named = false;
 #if defined(AV2_DECODER_DAV2D)
 		if (av2->initialized)
 		{
@@ -1122,6 +1178,7 @@ void freerdp_av2_context_free(FREERDP_AV2_CONTEXT* av2)
 #endif
 		}
 	}
+	freerdp_decode_choice_free(av2->choice);
 	winpr_aligned_free(av2->yuvdata[0]);
 	winpr_aligned_free(av2->yuvdata[1]);
 	winpr_aligned_free(av2->yuvdata[2]);
