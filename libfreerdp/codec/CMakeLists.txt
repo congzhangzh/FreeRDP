@@ -461,6 +461,11 @@ if(WITH_VIDEO_FFMPEG)
     add_compile_definitions(WITH_FFMPEG_VAAPI_PROBE)
   endif()
   if(WITH_FFMPEG_HWACCEL AND UNIX AND NOT APPLE AND NOT ANDROID AND NOT EMSCRIPTEN)
+    # the GPU's H.264 encoder (FFmpeg's h264_vaapi) before OpenH264: the decided encode order
+    add_compile_definitions(H264_WITH_VAAPI_ENCODE)
+    message(STATUS "H.264 encoder: VA-API (FFmpeg's h264_vaapi) first, then OpenH264")
+  endif()
+  if(WITH_FFMPEG_HWACCEL AND UNIX AND NOT APPLE AND NOT ANDROID AND NOT EMSCRIPTEN)
     # NVDEC (Linux): the GPU's decoder capabilities asked before FFmpeg opens it, through
     # nv-codec-headers (MIT, header only: libcuda and libnvcuvid are loaded at run time)
     find_package(PkgConfig QUIET)

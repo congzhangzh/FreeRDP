@@ -2226,7 +2226,9 @@ rdpShadowServer* shadow_server_new(void)
 	server->port = 3389;
 	server->mayView = TRUE;
 	server->mayInteract = TRUE;
-	server->h264HwAccel = FALSE;
+	/* the GPU's H.264 encoder first, behind the quality floor (the decided encode order,
+	 * 2026-12-04; was FALSE): the encoder order line names it, or why it was passed by */
+	server->h264HwAccel = TRUE;
 	server->authentication = TRUE;
 	shadow_server_env_defaults(server);
 	server->settings = freerdp_settings_new(FREERDP_SETTINGS_SERVER_MODE);
