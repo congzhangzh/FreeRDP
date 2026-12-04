@@ -1,6 +1,7 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * HEVC 4:2:0 8-bit encoding on the GPU through D3D12 Video Encode (Windows, FFmpeg's hevc_d3d12va)
+ * HEVC 8-bit (4:2:0, 4:4:4) encoding on the GPU through D3D12 Video Encode (Windows, FFmpeg's
+ * hevc_d3d12va)
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -19,16 +20,18 @@
 
 /* The thin path to the GPU's encoder: D3D12 Video Encode through FFmpeg's hevc_d3d12va, the first
  * hardware HEVC encoder on Windows (Boss Cong, 2026-12-03: Media Foundation buffers and is slow;
- * it stays as the fallback). An encoder only, for HEVC 4:2:0 8-bit only (FFmpeg's encoder has
- * Main and Main10; the MF and software encoders keep the rest), registered before Media
- * Foundation. A stream with no usable D3D12 encoder is declined with the reason, once a process,
- * and the next subsystem (Media Foundation, then Kvazaar) takes it. The encoder opens at the
+ * it stays as the fallback). An encoder only, for HEVC 8-bit: 4:2:0 (Main) and 4:4:4 (Main 4:4:4,
+ * RExt, from AYUV; FFmpeg 8.1 has Main and Main10 only, the kit's FFmpeg patch adds it), registered
+ * before Media Foundation; 10-bit stays with the software encoders. A stream with no usable D3D12
+ * encoder (a GPU without Main 4:4:4, an FFmpeg without the patch) is declined with the reason,
+ * once a process for each form, and the next subsystem (Media Foundation for 4:2:0, then Kvazaar)
+ * takes it. The encoder opens at the
  * context's reset, at the frame's size; when it fails during the stream
  * h264_subsystem_compress() hands the stream to the next subsystem, from a key picture.
  *
  * Latency: one picture in flight (async_depth 1), no B pictures, so every frame's access unit
- * comes back before the next frame goes in. The picture goes up as NV12 (one copy into a
- * D3D12 texture, av_hwframe_transfer_data). */
+ * comes back before the next frame goes in. The picture goes up as NV12, or AYUV for 4:4:4 (one
+ * copy into a D3D12 texture, av_hwframe_transfer_data). */
 
 #include <freerdp/config.h>
 
@@ -59,12 +62,13 @@ typedef struct
 	AVBufferRef* device;
 	AVBufferRef* frames;
 	AVCodecContext* ctx;
-	AVFrame* sw; /* NV12 in system memory */
+	AVFrame* sw; /* NV12 (4:2:0) or VUYX (4:4:4) in system memory */
 	AVPacket* pkt;
 	BYTE* out;
 	size_t outCapacity;
 	UINT32 width;
 	UINT32 height;
+	BOOL i444;
 	H264_RATECONTROL_MODE rateControl;
 	UINT32 qp;
 	UINT32 bitRate;
@@ -143,7 +147,7 @@ static BOOL d3d12va_changed(const H264_CONTEXT* h264, const H264_CONTEXT_D3D12VA
 	if (!sys->ctx)
 		return TRUE;
 	if ((sys->width != h264->width) || (sys->height != h264->height) ||
-	    (sys->rateControl != h264->RateControlMode))
+	    (sys->i444 != h264->hevc444) || (sys->rateControl != h264->RateControlMode))
 		return TRUE;
 	if (h264->RateControlMode == H264_RATECONTROL_VBR)
 		return sys->bitRate != h264->BitRate;
@@ -157,6 +161,11 @@ static void d3d12va_close(H264_CONTEXT_D3D12VA_HEVC* sys)
 	av_packet_free(&sys->pkt);
 	av_buffer_unref(&sys->frames);
 	av_buffer_unref(&sys->device);
+}
+
+static const char* d3d12va_form(BOOL i444)
+{
+	return i444 ? "4:4:4" : "4:2:0";
 }
 
 static const char* d3d12va_err(int err, char* buf, size_t size)
@@ -176,6 +185,9 @@ static BOOL d3d12va_open(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, cha
 	const UINT32 w = h264->width;
 	const UINT32 h = h264->height;
 	const BOOL vbr = (h264->RateControlMode == H264_RATECONTROL_VBR);
+	const BOOL i444 = h264->hevc444;
+	/* 4:4:4: one packed plane, V U Y X bytes (DXGI_FORMAT_AYUV) */
+	const enum AVPixelFormat swFormat = i444 ? AV_PIX_FMT_VUYX : AV_PIX_FMT_NV12;
 	if ((w % 2) || (h % 2))
 	{
 		(void)_snprintf(why, whySize, "an odd size %" PRIu32 "x%" PRIu32, w, h);
@@ -194,7 +206,7 @@ static BOOL d3d12va_open(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, cha
 	{
 		AVHWFramesContext* fc = (AVHWFramesContext*)sys->frames->data;
 		fc->format = AV_PIX_FMT_D3D12;
-		fc->sw_format = AV_PIX_FMT_NV12;
+		fc->sw_format = swFormat;
 		fc->width = (int)w;
 		fc->height = (int)h;
 		fc->initial_pool_size = 4;
@@ -202,7 +214,7 @@ static BOOL d3d12va_open(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, cha
 	rc = av_hwframe_ctx_init(sys->frames);
 	if (rc < 0)
 	{
-		(void)_snprintf(why, whySize, "no NV12 D3D12 frames: %s",
+		(void)_snprintf(why, whySize, "no %s D3D12 frames: %s", i444 ? "AYUV" : "NV12",
 		                d3d12va_err(rc, err, sizeof(err)));
 		goto fail;
 	}
@@ -217,12 +229,12 @@ static BOOL d3d12va_open(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, cha
 	c->width = (int)w;
 	c->height = (int)h;
 	c->pix_fmt = AV_PIX_FMT_D3D12;
-	c->sw_pix_fmt = AV_PIX_FMT_NV12;
+	c->sw_pix_fmt = swFormat;
 	c->time_base = (AVRational){ 1, 1000 };
 	c->framerate = (AVRational){ D3D12VA_HEVC_FRAME_RATE, 1 };
 	c->gop_size = D3D12VA_HEVC_GOP;
 	c->max_b_frames = 0;
-	c->profile = AV_PROFILE_HEVC_MAIN;
+	c->profile = i444 ? AV_PROFILE_HEVC_REXT : AV_PROFILE_HEVC_MAIN;
 	/* what libfreerdp/primitives makes, as the other HEVC encoders' VUI says */
 	c->color_range = AVCOL_RANGE_JPEG;
 	c->colorspace = AVCOL_SPC_BT709;
@@ -248,12 +260,13 @@ static BOOL d3d12va_open(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, cha
 	rc = avcodec_open2(c, codec, nullptr);
 	if (rc < 0)
 	{
-		(void)_snprintf(why, whySize, "%s refuses HEVC Main %" PRIu32 "x%" PRIu32 ": %s",
-		                adapterName, w, h, d3d12va_err(rc, err, sizeof(err)));
+		(void)_snprintf(why, whySize, "%s refuses HEVC %s %" PRIu32 "x%" PRIu32 ": %s",
+		                adapterName, i444 ? "Main 4:4:4" : "Main", w, h,
+		                d3d12va_err(rc, err, sizeof(err)));
 		goto fail;
 	}
 
-	sys->sw->format = AV_PIX_FMT_NV12;
+	sys->sw->format = swFormat;
 	sys->sw->width = (int)w;
 	sys->sw->height = (int)h;
 	if (av_frame_get_buffer(sys->sw, 0) < 0)
@@ -261,6 +274,7 @@ static BOOL d3d12va_open(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, cha
 
 	sys->width = w;
 	sys->height = h;
+	sys->i444 = i444;
 	sys->rateControl = h264->RateControlMode;
 	sys->qp = d3d12va_qp(h264);
 	sys->bitRate = h264->BitRate;
@@ -268,8 +282,8 @@ static BOOL d3d12va_open(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, cha
 	sys->firstTick = 0;
 	sys->framesEncoded = 0;
 	WLog_Print(h264->log, WLOG_DEBUG,
-	           "HEVC 4:2:0 encoder: D3D12VA %s (hardware, %" PRIu32 "x%" PRIu32 ", %s %" PRIu32 ")",
-	           adapterName, w, h, vbr ? "kbit/s" : "QP", vbr ? h264->BitRate / 1000u : sys->qp);
+	           "HEVC %s encoder: D3D12VA %s (hardware, %" PRIu32 "x%" PRIu32 ", %s %" PRIu32 ")",
+	           d3d12va_form(i444), adapterName, w, h, vbr ? "kbit/s" : "QP", vbr ? h264->BitRate / 1000u : sys->qp);
 	return TRUE;
 
 fail:
@@ -291,15 +305,19 @@ static void d3d12va_uninit(H264_CONTEXT* h264)
 	h264->pSystemData = nullptr;
 }
 
-/* the decline of a 4:2:0 8-bit stream, said once a process (one context per monitor and probe) */
+/* the decline of an 8-bit stream, said once a process for each form (one context per monitor
+ * and probe) */
 static void d3d12va_declined(H264_CONTEXT* h264, const char* why)
 {
-	static LONG said = 0;
-	if (InterlockedCompareExchange(&said, 1, 0) == 0)
+	static LONG said[2] = { 0, 0 };
+	const BOOL i444 = h264->hevc444;
+	if (InterlockedCompareExchange(&said[i444 ? 1 : 0], 1, 0) == 0)
 		WLog_Print(h264->log, WLOG_INFO,
-		           "HEVC 4:2:0 encoder: D3D12VA not used (%s), the next encoder takes it", why);
+		           "HEVC %s encoder: D3D12VA not used (%s), the next encoder takes it",
+		           d3d12va_form(i444), why);
 	else
-		WLog_Print(h264->log, WLOG_DEBUG, "HEVC 4:2:0 encoder: D3D12VA not used (%s)", why);
+		WLog_Print(h264->log, WLOG_DEBUG, "HEVC %s encoder: D3D12VA not used (%s)",
+		           d3d12va_form(i444), why);
 }
 
 WINPR_ATTR_NODISCARD
@@ -307,8 +325,8 @@ static BOOL d3d12va_init(H264_CONTEXT* h264)
 {
 	WINPR_ASSERT(h264);
 
-	/* an HEVC 4:2:0 8-bit encoder only */
-	if (!h264->Compressor || !h264->hevc || h264->hevc444 || (h264->hevcBitDepth != 8))
+	/* an HEVC 8-bit encoder only (4:2:0 or 4:4:4) */
+	if (!h264->Compressor || !h264->hevc || (h264->hevcBitDepth != 8))
 		return FALSE;
 	/* off by hand (a driver that misbehaves, a comparison with the next encoder) */
 	char off[8] = WINPR_C_ARRAY_INIT;
@@ -356,6 +374,26 @@ static UINT64 nal_types(const BYTE* data, size_t size)
 	return types;
 }
 
+/* I444 planes into the VUYX frame (DXGI_FORMAT_AYUV: V U Y A bytes; A unused) */
+static void d3d12va_fill444(AVFrame* sw, const BYTE** pSrcYuv, const UINT32* pStride, UINT32 w,
+                            UINT32 h)
+{
+	for (UINT32 y = 0; y < h; y++)
+	{
+		const BYTE* py = &pSrcYuv[0][1ull * y * pStride[0]];
+		const BYTE* pu = &pSrcYuv[1][1ull * y * pStride[1]];
+		const BYTE* pv = &pSrcYuv[2][1ull * y * pStride[2]];
+		BYTE* d = &sw->data[0][1ull * y * (size_t)sw->linesize[0]];
+		for (UINT32 x = 0; x < w; x++)
+		{
+			d[4 * x] = pv[x];
+			d[4 * x + 1] = pu[x];
+			d[4 * x + 2] = py[x];
+			d[4 * x + 3] = 0xFF;
+		}
+	}
+}
+
 /* I420 planes into the NV12 frame */
 static void d3d12va_fill(AVFrame* sw, const BYTE** pSrcYuv, const UINT32* pStride, UINT32 w,
                          UINT32 h)
@@ -389,15 +427,18 @@ static int d3d12va_encode(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, co
 	int rc = av_frame_make_writable(sys->sw);
 	if (rc >= 0)
 	{
-		d3d12va_fill(sys->sw, pSrcYuv, pStride, sys->width, sys->height);
+		if (sys->i444)
+			d3d12va_fill444(sys->sw, pSrcYuv, pStride, sys->width, sys->height);
+		else
+			d3d12va_fill(sys->sw, pSrcYuv, pStride, sys->width, sys->height);
 		rc = av_hwframe_get_buffer(sys->frames, hw, 0);
 	}
 	if (rc >= 0)
 		rc = av_hwframe_transfer_data(hw, sys->sw, 0);
 	if (rc < 0)
 	{
-		WLog_Print(h264->log, WLOG_WARN, "HEVC 4:2:0 encoder: D3D12VA upload failed: %s",
-		           d3d12va_err(rc, err, sizeof(err)));
+		WLog_Print(h264->log, WLOG_WARN, "HEVC %s encoder: D3D12VA upload failed: %s",
+		           d3d12va_form(sys->i444), d3d12va_err(rc, err, sizeof(err)));
 		av_frame_free(&hw);
 		return -1;
 	}
@@ -415,8 +456,8 @@ static int d3d12va_encode(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, co
 	if (rc < 0)
 	{
 		/* EAGAIN too: one picture in flight, so every frame has its access unit now */
-		WLog_Print(h264->log, WLOG_WARN, "HEVC 4:2:0 encoder: D3D12VA %s failed: %s", adapterName,
-		           d3d12va_err(rc, err, sizeof(err)));
+		WLog_Print(h264->log, WLOG_WARN, "HEVC %s encoder: D3D12VA %s failed: %s",
+		           d3d12va_form(sys->i444), adapterName, d3d12va_err(rc, err, sizeof(err)));
 		return -1;
 	}
 
@@ -426,9 +467,9 @@ static int d3d12va_encode(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, co
 	    (((types & NAL_PARAMETER_SETS) != NAL_PARAMETER_SETS) || ((types & NAL_IRAP) == 0)))
 	{
 		WLog_Print(h264->log, WLOG_WARN,
-		           "HEVC 4:2:0 encoder: D3D12VA's first access unit is no IDR picture with VPS, "
+		           "HEVC %s encoder: D3D12VA's first access unit is no IDR picture with VPS, "
 		           "SPS and PPS (NAL types 0x%016" PRIX64 ")",
-		           types);
+		           d3d12va_form(sys->i444), types);
 		av_packet_unref(sys->pkt);
 		return -1;
 	}
@@ -474,18 +515,20 @@ static int d3d12va_compress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE** WINP
 		char why[256] = WINPR_C_ARRAY_INIT;
 		if (!d3d12va_open(h264, sys, why, sizeof(why)))
 		{
-			WLog_Print(h264->log, WLOG_WARN, "HEVC 4:2:0 encoder: D3D12VA: %s", why);
+			WLog_Print(h264->log, WLOG_WARN, "HEVC %s encoder: D3D12VA: %s",
+			           d3d12va_form(h264->hevc444), why);
 			return -1;
 		}
 	}
 	if (!sys->named)
 	{
-		static LONG said = 0;
+		static LONG said[2] = { 0, 0 };
 		sys->named = TRUE;
-		/* the encoder once a process; the server names the encoder of each connection */
-		if (InterlockedCompareExchange(&said, 1, 0) == 0)
-			WLog_Print(h264->log, WLOG_INFO, "HEVC 4:2:0 encoder: D3D12VA %s (hardware)",
-			           adapterName);
+		/* the encoder once a process for each form; the server names the encoder of each
+		 * connection */
+		if (InterlockedCompareExchange(&said[sys->i444 ? 1 : 0], 1, 0) == 0)
+			WLog_Print(h264->log, WLOG_INFO, "HEVC %s encoder: D3D12VA %s (hardware)",
+			           d3d12va_form(sys->i444), adapterName);
 	}
 	return d3d12va_encode(h264, sys, pSrcYuv, pStride, ppDstData, pDstSize);
 }

@@ -1253,8 +1253,10 @@ static BOOL CALLBACK h264_register_subsystems(WINPR_ATTR_UNUSED PINIT_ONCE once,
 	}
 #endif
 #ifdef WITH_HEVC_D3D12VA_ENCODE
-	/* HEVC 4:2:0 8-bit encoded on the GPU (Windows) through D3D12 Video Encode, the thin path:
-	 * first (Boss Cong, 2026-12-03), Media Foundation its fallback */
+	/* HEVC 8-bit encoded on the GPU (Windows) through D3D12 Video Encode, the thin path: first
+	 * (Boss Cong, 2026-12-03), 4:2:0 and 4:4:4 (a GPU with Main 4:4:4), Media Foundation its
+	 * fallback for 4:2:0. The decoders above refuse an encoder (D3D11VA: d3d11va_init; MF: mf_init
+	 * encodes H.264 only) */
 	{
 		subSystems[i] = &g_Subsystem_D3D12VA_HEVC;
 		i++;

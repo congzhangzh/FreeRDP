@@ -1,6 +1,6 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * HEVC 4:2:0 8-bit on the GPU through VA-API: the stream it makes, and a probe
+ * HEVC 8-bit on the GPU on Windows (D3D12VA, Media Foundation): the stream it makes, and a probe
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -18,14 +18,16 @@
  */
 
 /* Without arguments: a machine with a hardware HEVC encoder (D3D12VA, else Media Foundation)
- * encodes 30 frames of a desktop-like picture through the public HEVC API, and the stream must
- * start with the VPS, SPS, PPS and an IDR picture, then no other key picture, one access unit per
- * frame; a machine without one says so and passes.
+ * encodes 30 frames of a desktop-like picture through the public HEVC API, 4:2:0 then 4:4:4, and
+ * the stream must start with the VPS, SPS, PPS and an IDR picture, then no other key picture, one
+ * access unit per frame; a machine without one (for 4:4:4: a GPU without Main 4:4:4, D3D12VA only)
+ * says so and passes that form.
  *
  * With arguments it is a probe (whichever encoder the context picks: FREERDP_HEVC_D3D12=off makes
  * it Media Foundation's, both that and FREERDP_HEVC_MF=off Kvazaar's):
- *   TestFreeRDPCodec TestFreeRDPCodecHevcMf <out.hevc> <frames> <width> <height> [qp|vbr:<kbps>]
- *     [<src.bgra> <frames of it>]
+ *   TestFreeRDPCodec TestFreeRDPCodecHevcMf <out.hevc> <frames> <width> <height>
+ *     [qp|vbr:<kbps>][@444] [<src.bgra> <frames of it>]
+ * (@444: HEVC 4:4:4, e.g. 22@444)
  * writes the stream, and the first frames' pixels, and prints the encoder, the frame rate and the
  * process's CPU time. The same probe as TestFreeRDPCodecHevcVaapi (Linux). */
 
@@ -135,7 +137,7 @@ static BOOL is_rate(const char* arg, BOOL* vbr, UINT32* value)
 	return (*value > 0) && (*value <= 51);
 }
 
-int TestFreeRDPCodecHevcMf(int argc, char* argv[])
+static int run(int argc, char* argv[], BOOL i444)
 {
 	const BOOL probe = (argc >= 5);
 	const char* outPath = probe ? argv[1] : nullptr;
@@ -149,6 +151,7 @@ int TestFreeRDPCodecHevcMf(int argc, char* argv[])
 		(void)fprintf(stderr, "rate: a QP (1 to 51) or vbr:<kbps>, not %s\n", argv[5]);
 		return -1;
 	}
+	const char* form = i444 ? "4:4:4" : "4:2:0";
 	const char* srcPath = (argc >= 8) ? argv[6] : nullptr;
 	const UINT32 srcFrames = (argc >= 8) ? (UINT32)strtoul(argv[7], nullptr, 10) : 0;
 	if ((frames == 0) || (w < 64) || (h < 64) || (w > 8192) || (h > 8192))
@@ -164,14 +167,14 @@ int TestFreeRDPCodecHevcMf(int argc, char* argv[])
 	FREERDP_HEVC_CONTEXT* hevc = freerdp_hevc_context_new(TRUE);
 	if (!bgra || !hevc)
 		goto fail;
-	if (!freerdp_hevc_context_set_option(hevc, FREERDP_HEVC_CONTEXT_OPTION_PROFILE, 0) ||
+	if (!freerdp_hevc_context_set_option(hevc, FREERDP_HEVC_CONTEXT_OPTION_PROFILE, i444 ? 1 : 0) ||
 	    !freerdp_hevc_context_reset(hevc, w, h) ||
 	    !freerdp_hevc_context_set_option(hevc, FREERDP_HEVC_CONTEXT_OPTION_RATECONTROL,
 	                                     vbr ? FREERDP_HEVC_VBR : FREERDP_HEVC_Q) ||
 	    !freerdp_hevc_context_set_option(
 	        hevc, vbr ? FREERDP_HEVC_CONTEXT_OPTION_BITRATE : FREERDP_HEVC_CONTEXT_OPTION_QP, rate))
 	{
-		(void)fprintf(stderr, "no HEVC 4:2:0 encoder\n");
+		(void)fprintf(stderr, "no HEVC %s encoder\n", form);
 		goto fail;
 	}
 
@@ -179,12 +182,12 @@ int TestFreeRDPCodecHevcMf(int argc, char* argv[])
 	if (!freerdp_hevc_context_get_encode_info(hevc, &info) || !info.backend)
 		goto fail;
 	const BOOL mf = (info.hardware == FREERDP_DECODE_HARDWARE_YES);
-	(void)printf("encoder: %s (%s)\n", info.backend,
-	             (info.hardware == FREERDP_DECODE_HARDWARE_YES) ? "hardware" : "software");
+	(void)printf("encoder: %s (%s), HEVC %s\n", info.backend,
+	             (info.hardware == FREERDP_DECODE_HARDWARE_YES) ? "hardware" : "software", form);
 	if (!probe && !mf)
 	{
 		/* nothing to test here: the log said why at INFO */
-		(void)printf("no hardware HEVC encoder on this machine: skipped\n");
+		(void)printf("no hardware HEVC %s encoder on this machine: skipped\n", form);
 		rc = 0;
 		goto fail;
 	}
@@ -273,4 +276,13 @@ fail:
 	freerdp_hevc_context_free(hevc);
 	free(bgra);
 	return rc;
+}
+
+int TestFreeRDPCodecHevcMf(int argc, char* argv[])
+{
+	if (argc >= 5)
+		return run(argc, argv, (argc >= 6) && (strstr(argv[5], "@444") != nullptr));
+	if (run(argc, argv, FALSE) != 0)
+		return -1;
+	return run(argc, argv, TRUE);
 }

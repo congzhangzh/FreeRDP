@@ -295,7 +295,7 @@ endif()
 # Hardware HEVC 4:2:0 8-bit on Windows through D3D12 Video Encode (FFmpeg's hevc_d3d12va): the thin
 # path to the GPU, before Media Foundation. Needs an FFmpeg built with d3d12va and that encoder.
 cmake_dependent_option(
-  WITH_HEVC_D3D12VA "[HEVC] encode 4:2:0 8-bit with D3D12 Video Encode (FFmpeg's hevc_d3d12va)" OFF
+  WITH_HEVC_D3D12VA "[HEVC] encode 8-bit (4:2:0; 4:4:4 with a patched FFmpeg) with D3D12 Video Encode (FFmpeg's hevc_d3d12va)" OFF
   "WITH_GFX_AZURE;WIN32;WITH_FFMPEG" OFF
 )
 if(WITH_HEVC_D3D12VA)
@@ -303,7 +303,7 @@ if(WITH_HEVC_D3D12VA)
   list(APPEND CODEC_SRCS h264_d3d12va_hevc.c)
   include_directories(SYSTEM ${FFMPEG_INCLUDE_DIRS})
   list(APPEND CODEC_LIBS ${FFMPEG_LIBRARIES} dxgi dxguid)
-  message(STATUS "HEVC encoder: D3D12VA hardware first (4:2:0 8-bit), then Media Foundation")
+  message(STATUS "HEVC encoder: D3D12VA hardware first (8-bit 4:2:0, 4:4:4), then Media Foundation (4:2:0)")
 endif()
 if(WITH_AV1_D3D11VA OR (WITH_AV1_VAAPI AND WITH_DAV1D AND DAV1D_FOUND) OR (BUILD_TESTING_INTERNAL AND WITH_GFX_AV1 AND WITH_DAV1D AND DAV1D_FOUND))
   list(APPEND CODEC_SRCS av1_obu.c av1_obu.h)
