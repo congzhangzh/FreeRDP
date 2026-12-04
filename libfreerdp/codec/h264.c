@@ -605,7 +605,8 @@ INT32 h264_get_yuv_buffer(H264_CONTEXT* h264, UINT32 nSrcStride, UINT32 nSrcWidt
 	return 0;
 }
 
-#if defined(WITH_HEVC_VAAPI_ENCODE) || defined(WITH_HEVC_MF_ENCODE)
+#if defined(WITH_HEVC_VAAPI_ENCODE) || defined(WITH_HEVC_MF_ENCODE) || \
+    defined(WITH_HEVC_D3D12VA_ENCODE)
 #define H264_HEVC_HW_ENCODE
 WINPR_ATTR_NODISCARD
 static BOOL h264_context_init(H264_CONTEXT* h264);
@@ -621,8 +622,14 @@ static BOOL h264_hevc_hw_encoder(const H264_CONTEXT* h264)
 	if (h264->subsystem == &g_Subsystem_MF_HEVC)
 		return TRUE;
 #endif
+#ifdef WITH_HEVC_D3D12VA_ENCODE
+	if (h264->subsystem == &g_Subsystem_D3D12VA_HEVC)
+		return TRUE;
+#endif
 	return FALSE;
 }
+
+static void h264_subsystem_failed(H264_CONTEXT* h264);
 #endif
 
 INT32 h264_subsystem_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const UINT32* pStride,
@@ -638,7 +645,7 @@ INT32 h264_subsystem_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const UI
 	if ((rc < 0) && h264_hevc_hw_encoder(h264))
 	{
 		const char* failed = h264->subsystem->name;
-		h264->hardwareEncoderFailed = TRUE;
+		h264_subsystem_failed(h264);
 		IFCALL(h264->subsystem->Uninit, h264);
 		if (!h264_context_init(h264))
 		{
@@ -1195,6 +1202,14 @@ static BOOL CALLBACK h264_register_subsystems(WINPR_ATTR_UNUSED PINIT_ONCE once,
 		i++;
 	}
 #endif
+#ifdef WITH_HEVC_D3D12VA_ENCODE
+	/* HEVC 4:2:0 8-bit encoded on the GPU (Windows) through D3D12 Video Encode, the thin path:
+	 * first (Boss Cong, 2026-12-03), Media Foundation its fallback */
+	{
+		subSystems[i] = &g_Subsystem_D3D12VA_HEVC;
+		i++;
+	}
+#endif
 #ifdef WITH_HEVC_MF_ENCODE
 	/* HEVC 4:2:0 8-bit encoded on the GPU (Windows, a hardware MFT): hardware first, before the
 	 * software encoders, as VA-API on Linux */
@@ -1239,6 +1254,18 @@ static BOOL CALLBACK h264_register_subsystems(WINPR_ATTR_UNUSED PINIT_ONCE once,
 	return i > 0;
 }
 
+#ifdef H264_HEVC_HW_ENCODE
+/* the context's encoder failed during the stream: h264_context_init() passes it by from now on */
+static void h264_subsystem_failed(H264_CONTEXT* h264)
+{
+	for (size_t i = 0; (i < MAX_SUBSYSTEMS) && (i < 32); i++)
+	{
+		if (subSystems[i] == h264->subsystem)
+			h264->failedEncoders |= 1u << i;
+	}
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 static BOOL h264_context_init(H264_CONTEXT* h264)
 {
@@ -1262,6 +1289,8 @@ static BOOL h264_context_init(H264_CONTEXT* h264)
 
 		if (!subsystem || !subsystem->Init)
 			break;
+		if ((i < 32) && h264->Compressor && ((h264->failedEncoders & (1u << i)) != 0))
+			continue;
 
 		if (subsystem->Init(h264))
 		{

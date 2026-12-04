@@ -92,9 +92,10 @@ Foundation) keeps the rate control of /codec: cbr and vbr at the bit rate, cq an
 .IP /codec-list
 List this machine's hardware video encoders, one per line with the id of /codec-first, e.g.
 "0 Media Foundation NVIDIA AV1 Encoder MFT (AV1 4:2:0 encode)", then the HEVC 4:2:0
-encoders, e.g. "0 Media Foundation NVIDIA HEVC Encoder MFT (HEVC 4:2:0 encode)" (Linux: VA-API),
-which come first for HEVC 4:2:0 8-bit by themselves (FREERDP_HEVC_MF=off in the environment
-turns the Windows one off), and exit.
+encoders, e.g. "0 D3D12VA NVIDIA GeForce RTX 5070 Laptop GPU (HEVC 4:2:0 encode)" and
+"1 Media Foundation NVIDIA HEVC Encoder MFT (HEVC 4:2:0 encode)" (Linux: VA-API), which come
+first for HEVC 4:2:0 8-bit by themselves, in that order (on Windows FREERDP_HEVC_D3D12=off in the
+environment turns D3D12 Video Encode off, FREERDP_HEVC_MF=off Media Foundation), and exit.
 .IP /stats-ipc[:<path>|on|off]
 The same counters for a program: at the end of each client's period (5 seconds, or
 /gfx-stats-period), one line of JSON (schema "freerdp-shadow-stats", version 1)

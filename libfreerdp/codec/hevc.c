@@ -381,9 +381,20 @@ char** freerdp_hevc_hardware_list(size_t* count)
 	n = hevc_vaapi_enc_list(names, ARRAYSIZE(names));
 	api = "VA-API";
 #endif
+	const char* apis[16] = WINPR_C_ARRAY_INIT;
+#if defined(WITH_HEVC_D3D12VA_ENCODE)
+	/* the thin path first, as the encoders' order */
+	n = hevc_d3d12va_list(names, ARRAYSIZE(names));
+	for (size_t x = 0; x < n; x++)
+		apis[x] = "D3D12VA";
+#endif
 #if defined(WITH_HEVC_MF_ENCODE)
-	n = hevc_mf_enc_list(names, ARRAYSIZE(names));
-	api = "Media Foundation";
+	{
+		const size_t mf = hevc_mf_enc_list(&names[n], ARRAYSIZE(names) - n);
+		for (size_t x = n; x < n + mf; x++)
+			apis[x] = "Media Foundation";
+		n += mf;
+	}
 #endif
 	char** list = calloc(n + 1, sizeof(char*));
 	if (!list)
@@ -391,8 +402,8 @@ char** freerdp_hevc_hardware_list(size_t* count)
 	for (size_t x = 0; x < n; x++)
 	{
 		size_t len = 0;
-		if (winpr_asprintf(&list[x], &len, "%" PRIuz " %s %s (HEVC 4:2:0 encode)", x, api,
-		                   names[x]) < 0)
+		if (winpr_asprintf(&list[x], &len, "%" PRIuz " %s %s (HEVC 4:2:0 encode)", x,
+		                   apis[x] ? apis[x] : api, names[x]) < 0)
 		{
 			freerdp_hevc_hardware_list_free(list, x);
 			return nullptr;

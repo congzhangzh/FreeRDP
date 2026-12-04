@@ -164,6 +164,7 @@ extern "C"
 
 	/** @brief This machine's hardware HEVC encoders, a line each for /codec-list:
 	 *  "<id> VA-API <device> (HEVC 4:2:0 encode)" (Linux),
+	 *  "<id> D3D12VA <adapter> (HEVC 4:2:0 encode)" then
 	 *  "<id> Media Foundation <encoder MFT> (HEVC 4:2:0 encode)" (Windows)
 	 *
 	 *  @param count Where to store how many there are (0: none)
