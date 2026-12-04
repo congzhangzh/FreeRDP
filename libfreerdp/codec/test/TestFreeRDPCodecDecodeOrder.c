@@ -1,0 +1,450 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * The decoder order: one table for every codec and platform, and the choice made from it
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <stdio.h>
+#include <string.h>
+
+#include <winpr/wlog.h>
+
+#include <freerdp/codec/decode_order.h>
+
+#define MAX_ENTRIES 32
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                        \
+	do                                                                                     \
+	{                                                                                      \
+		if (!(cond))                                                                       \
+		{                                                                                  \
+			(void)fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond); \
+			g_failures++;                                                                  \
+		}                                                                                  \
+	} while (0)
+
+/* ---- the log: the choice at INFO, the declines at DEBUG, a failure at WARN ---- */
+
+static size_t g_info = 0;
+static size_t g_debug = 0;
+static size_t g_warn = 0;
+static char g_lastInfo[512] = WINPR_C_ARRAY_INIT;
+
+static BOOL log_message(const wLogMessage* msg)
+{
+	/* the choice's lines: "<profile> decoder: ..." */
+	if (!msg || !msg->TextString || (strstr(msg->TextString, " decoder: ") == nullptr))
+		return TRUE;
+	switch (msg->Level)
+	{
+		case WLOG_DEBUG:
+			g_debug++;
+			break;
+		case WLOG_INFO:
+			g_info++;
+			(void)snprintf(g_lastInfo, sizeof(g_lastInfo), "%s", msg->TextString);
+			break;
+		case WLOG_WARN:
+			g_warn++;
+			break;
+		default:
+			break;
+	}
+	return TRUE;
+}
+
+static BOOL log_capture(void)
+{
+	wLog* root = WLog_GetRoot();
+	if (!WLog_SetLogLevel(root, WLOG_DEBUG) ||
+	    !WLog_SetLogAppenderType(root, WLOG_APPENDER_CALLBACK))
+		return FALSE;
+	wLogAppender* appender = WLog_GetLogAppender(root);
+	wLogCallbacks callbacks = WINPR_C_ARRAY_INIT;
+	callbacks.message = log_message;
+	return appender && WLog_ConfigureAppender(appender, "callbacks", &callbacks);
+}
+
+static void log_reset(void)
+{
+	g_info = 0;
+	g_debug = 0;
+	g_warn = 0;
+	g_lastInfo[0] = '\0';
+}
+
+/* ---- the table ---- */
+
+static FREERDP_VIDEO_PROFILE profile(FREERDP_VIDEO_CODEC codec, UINT32 chroma, UINT32 bitDepth)
+{
+	const FREERDP_VIDEO_PROFILE p = { codec, chroma, bitDepth, 1920, 1080 };
+	return p;
+}
+
+static BOOL order_is(FREERDP_DECODE_PLATFORM platform, const FREERDP_VIDEO_PROFILE* p,
+                     const FREERDP_DECODER_ID* expected, size_t count)
+{
+	FREERDP_DECODER_ENTRY entries[MAX_ENTRIES] = WINPR_C_ARRAY_INIT;
+	const size_t n = freerdp_decode_order(platform, p, entries, ARRAYSIZE(entries));
+	BOOL same = (n == count);
+	for (size_t x = 0; same && (x < n); x++)
+		same = (entries[x].id == expected[x]);
+	if (!same)
+	{
+		char text[64] = WINPR_C_ARRAY_INIT;
+		(void)fprintf(stderr, "platform %d %s: got", (int)platform,
+		              freerdp_video_profile_text(p, text, sizeof(text)));
+		for (size_t x = 0; x < n; x++)
+			(void)fprintf(stderr, " %s", entries[x].name);
+		(void)fprintf(stderr, "\n");
+	}
+	return same;
+}
+
+#define ORDER_IS(platform, p, ...)                                     \
+	do                                                                 \
+	{                                                                  \
+		const FREERDP_DECODER_ID expected_[] = { __VA_ARGS__ };        \
+		CHECK(order_is(platform, p, expected_, ARRAYSIZE(expected_))); \
+	} while (0)
+
+static void test_orders(void)
+{
+	const FREERDP_VIDEO_PROFILE h264 = profile(FREERDP_VIDEO_CODEC_H264, 420, 8);
+	const FREERDP_VIDEO_PROFILE hevc = profile(FREERDP_VIDEO_CODEC_HEVC, 444, 10);
+	const FREERDP_VIDEO_PROFILE av1 = profile(FREERDP_VIDEO_CODEC_AV1, 444, 8);
+	const FREERDP_VIDEO_PROFILE av2 = profile(FREERDP_VIDEO_CODEC_AV2, 420, 8);
+
+	/* Windows: D3D11VA → D3D12VA → vendor MF → Microsoft MF (proof) → software → MF software */
+	ORDER_IS(FREERDP_DECODE_PLATFORM_WINDOWS, &h264, FREERDP_DECODER_D3D11VA,
+	         FREERDP_DECODER_D3D12VA, FREERDP_DECODER_MF_VENDOR, FREERDP_DECODER_MF_MICROSOFT,
+	         FREERDP_DECODER_FFMPEG, FREERDP_DECODER_OPENH264, FREERDP_DECODER_MF_SOFTWARE);
+	ORDER_IS(FREERDP_DECODE_PLATFORM_WINDOWS, &hevc, FREERDP_DECODER_D3D11VA,
+	         FREERDP_DECODER_D3D12VA, FREERDP_DECODER_MF_VENDOR, FREERDP_DECODER_MF_MICROSOFT,
+	         FREERDP_DECODER_FFMPEG, FREERDP_DECODER_MF_SOFTWARE);
+	ORDER_IS(FREERDP_DECODE_PLATFORM_WINDOWS, &av1, FREERDP_DECODER_D3D11VA,
+	         FREERDP_DECODER_D3D12VA, FREERDP_DECODER_MF_VENDOR, FREERDP_DECODER_MF_MICROSOFT,
+	         FREERDP_DECODER_DAV1D, FREERDP_DECODER_LIBAOM, FREERDP_DECODER_MF_SOFTWARE);
+	ORDER_IS(FREERDP_DECODE_PLATFORM_WINDOWS, &av2, FREERDP_DECODER_LIBAVM, FREERDP_DECODER_DAV2D);
+
+	/* macOS: VideoToolbox (hardware required) → software → VideoToolbox software */
+	ORDER_IS(FREERDP_DECODE_PLATFORM_MACOS, &h264, FREERDP_DECODER_VIDEOTOOLBOX,
+	         FREERDP_DECODER_FFMPEG, FREERDP_DECODER_OPENH264,
+	         FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE);
+	ORDER_IS(FREERDP_DECODE_PLATFORM_MACOS, &hevc, FREERDP_DECODER_VIDEOTOOLBOX,
+	         FREERDP_DECODER_FFMPEG, FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE);
+	ORDER_IS(FREERDP_DECODE_PLATFORM_MACOS, &av1, FREERDP_DECODER_VIDEOTOOLBOX,
+	         FREERDP_DECODER_DAV1D, FREERDP_DECODER_LIBAOM);
+
+	/* Linux: NVDEC → VA-API → software */
+	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &h264, FREERDP_DECODER_NVDEC, FREERDP_DECODER_VAAPI,
+	         FREERDP_DECODER_FFMPEG, FREERDP_DECODER_OPENH264);
+	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &hevc, FREERDP_DECODER_NVDEC, FREERDP_DECODER_VAAPI,
+	         FREERDP_DECODER_FFMPEG);
+	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &av1, FREERDP_DECODER_NVDEC, FREERDP_DECODER_VAAPI,
+	         FREERDP_DECODER_DAV1D, FREERDP_DECODER_LIBAOM);
+	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &av2, FREERDP_DECODER_LIBAVM, FREERDP_DECODER_DAV2D);
+
+	ORDER_IS(FREERDP_DECODE_PLATFORM_ANDROID, &hevc, FREERDP_DECODER_MEDIACODEC,
+	         FREERDP_DECODER_FFMPEG);
+	ORDER_IS(FREERDP_DECODE_PLATFORM_BROWSER, &av1, FREERDP_DECODER_WEBCODECS,
+	         FREERDP_DECODER_DAV1D, FREERDP_DECODER_LIBAOM);
+}
+
+/* The two rules for every platform and profile: hardware first, the OS software decoder last,
+ * no decoder twice, names as freerdp_decoder_name() says. */
+static void test_rules(void)
+{
+	const FREERDP_DECODE_PLATFORM platforms[] = { FREERDP_DECODE_PLATFORM_WINDOWS,
+		                                          FREERDP_DECODE_PLATFORM_MACOS,
+		                                          FREERDP_DECODE_PLATFORM_LINUX,
+		                                          FREERDP_DECODE_PLATFORM_ANDROID,
+		                                          FREERDP_DECODE_PLATFORM_BROWSER };
+	const FREERDP_VIDEO_CODEC codecs[] = { FREERDP_VIDEO_CODEC_H264, FREERDP_VIDEO_CODEC_HEVC,
+		                                   FREERDP_VIDEO_CODEC_AV1, FREERDP_VIDEO_CODEC_AV2 };
+	for (size_t p = 0; p < ARRAYSIZE(platforms); p++)
+	{
+		for (size_t c = 0; c < ARRAYSIZE(codecs); c++)
+		{
+			for (UINT32 chroma = 420; chroma <= 444; chroma += 24)
+			{
+				for (UINT32 depth = 8; depth <= 10; depth += 2)
+				{
+					const FREERDP_VIDEO_PROFILE pr = profile(codecs[c], chroma, depth);
+					FREERDP_DECODER_ENTRY e[MAX_ENTRIES] = WINPR_C_ARRAY_INIT;
+					const size_t n = freerdp_decode_order(platforms[p], &pr, e, ARRAYSIZE(e));
+					if (codecs[c] == FREERDP_VIDEO_CODEC_H264 && ((chroma != 420) || (depth != 8)))
+					{
+						CHECK(n == 0); /* RDP has no such H.264 */
+						continue;
+					}
+					CHECK(n > 0);
+					CHECK(n <= ARRAYSIZE(e));
+					/* the count alone and a short array agree */
+					CHECK(freerdp_decode_order(platforms[p], &pr, nullptr, 0) == n);
+					FREERDP_DECODER_ENTRY one = WINPR_C_ARRAY_INIT;
+					CHECK(freerdp_decode_order(platforms[p], &pr, &one, 1) == n);
+					CHECK(one.id == e[0].id);
+
+					BOOL seenSoftware = FALSE;
+					for (size_t x = 0; x < n; x++)
+					{
+						CHECK(!(seenSoftware && e[x].hardware)); /* rule 1, then rule 2 */
+						if (!e[x].hardware)
+							seenSoftware = TRUE;
+						CHECK(!e[x].needsProof || e[x].hardware);
+						CHECK(e[x].name && (strcmp(e[x].name, freerdp_decoder_name(e[x].id)) == 0));
+						for (size_t y = x + 1; y < n; y++)
+							CHECK(e[x].id != e[y].id);
+						const BOOL osSoftware = (e[x].id == FREERDP_DECODER_MF_SOFTWARE) ||
+						                        (e[x].id == FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE);
+						CHECK(!osSoftware || (x == n - 1));
+					}
+				}
+			}
+		}
+	}
+}
+
+static void test_invalid(void)
+{
+	const FREERDP_VIDEO_PROFILE hevc = profile(FREERDP_VIDEO_CODEC_HEVC, 420, 8);
+	const FREERDP_VIDEO_PROFILE hevc12 = profile(FREERDP_VIDEO_CODEC_HEVC, 420, 12);
+	const FREERDP_VIDEO_PROFILE hevc422 = profile(FREERDP_VIDEO_CODEC_HEVC, 422, 8);
+	const FREERDP_VIDEO_PROFILE none = profile(FREERDP_VIDEO_CODEC_NONE, 420, 8);
+	CHECK(freerdp_decode_order(FREERDP_DECODE_PLATFORM_NONE, &hevc, nullptr, 0) == 0);
+	CHECK(freerdp_decode_order(FREERDP_DECODE_PLATFORM_WINDOWS, nullptr, nullptr, 0) == 0);
+	CHECK(freerdp_decode_order(FREERDP_DECODE_PLATFORM_WINDOWS, &hevc12, nullptr, 0) == 0);
+	CHECK(freerdp_decode_order(FREERDP_DECODE_PLATFORM_WINDOWS, &hevc422, nullptr, 0) == 0);
+	CHECK(freerdp_decode_order(FREERDP_DECODE_PLATFORM_WINDOWS, &none, nullptr, 0) == 0);
+	CHECK(freerdp_decode_choice_new(nullptr, &hevc12, FALSE) == nullptr);
+	CHECK(strcmp(freerdp_decoder_name(FREERDP_DECODER_NONE), "unknown") == 0);
+	CHECK(strcmp(freerdp_video_codec_name(FREERDP_VIDEO_CODEC_AV1), "AV1") == 0);
+	char text[64] = WINPR_C_ARRAY_INIT;
+	const FREERDP_VIDEO_PROFILE hevc444 = profile(FREERDP_VIDEO_CODEC_HEVC, 444, 10);
+	CHECK(strcmp(freerdp_video_profile_text(&hevc444, text, sizeof(text)), "HEVC 4:4:4 10-bit") ==
+	      0);
+}
+
+/* What this build has is a subset of this platform's order, in the same order. */
+static void test_native(void)
+{
+	const FREERDP_VIDEO_CODEC codecs[] = { FREERDP_VIDEO_CODEC_H264, FREERDP_VIDEO_CODEC_HEVC,
+		                                   FREERDP_VIDEO_CODEC_AV1, FREERDP_VIDEO_CODEC_AV2 };
+	for (size_t c = 0; c < ARRAYSIZE(codecs); c++)
+	{
+		const FREERDP_VIDEO_PROFILE pr = profile(codecs[c], 420, 8);
+		FREERDP_DECODER_ENTRY all[MAX_ENTRIES] = WINPR_C_ARRAY_INIT;
+		FREERDP_DECODER_ENTRY built[MAX_ENTRIES] = WINPR_C_ARRAY_INIT;
+		const size_t n =
+		    freerdp_decode_order(freerdp_decode_platform_native(), &pr, all, ARRAYSIZE(all));
+		const size_t b = freerdp_decode_order_native(&pr, built, ARRAYSIZE(built));
+		CHECK(b <= n);
+		size_t y = 0;
+		for (size_t x = 0; x < b; x++)
+		{
+			CHECK(freerdp_decode_order_built(built[x].id, codecs[c]));
+			while ((y < n) && (all[y].id != built[x].id))
+			{
+				CHECK(!freerdp_decode_order_built(all[y].id, codecs[c]));
+				y++;
+			}
+			CHECK(y < n);
+			y++;
+		}
+		(void)printf("%s built:", freerdp_video_codec_name(codecs[c]));
+		for (size_t x = 0; x < b; x++)
+			(void)printf(" %s", built[x].name);
+		(void)printf("\n");
+	}
+}
+
+static void test_software_first(void)
+{
+	const FREERDP_VIDEO_PROFILE av1 = profile(FREERDP_VIDEO_CODEC_AV1, 420, 8);
+	FREERDP_DECODER_ENTRY e[MAX_ENTRIES] = WINPR_C_ARRAY_INIT;
+	const size_t n = freerdp_decode_order(FREERDP_DECODE_PLATFORM_WINDOWS, &av1, e, ARRAYSIZE(e));
+	freerdp_decode_order_software_first(e, n);
+	const FREERDP_DECODER_ID expected[] = { FREERDP_DECODER_DAV1D,       FREERDP_DECODER_LIBAOM,
+		                                    FREERDP_DECODER_MF_SOFTWARE, FREERDP_DECODER_D3D11VA,
+		                                    FREERDP_DECODER_D3D12VA,     FREERDP_DECODER_MF_VENDOR,
+		                                    FREERDP_DECODER_MF_MICROSOFT };
+	CHECK(n == ARRAYSIZE(expected));
+	for (size_t x = 0; (x < n) && (x < ARRAYSIZE(expected)); x++)
+		CHECK(e[x].id == expected[x]);
+}
+
+/* ---- the choice, with a fake machine: the step 0 laptop's answers ---- */
+
+typedef struct
+{
+	size_t asked;
+	FREERDP_DECODER_ID takes[4]; /* the decoders that take the stream */
+} FAKE_MACHINE;
+
+static BOOL fake_probe(void* context, const FREERDP_DECODER_ENTRY* entry,
+                       const FREERDP_VIDEO_PROFILE* p, char* text, size_t size)
+{
+	FAKE_MACHINE* m = context;
+	m->asked++;
+	for (size_t x = 0; x < ARRAYSIZE(m->takes); x++)
+	{
+		if (m->takes[x] == entry->id)
+		{
+			(void)snprintf(text, size, "on the fake GPU");
+			if (!entry->hardware)
+				text[0] = '\0';
+			return TRUE;
+		}
+	}
+	(void)snprintf(text, size, "no %s Profile 1",
+	               (p->codec == FREERDP_VIDEO_CODEC_AV1) ? "AV1" : "such");
+	return FALSE;
+}
+
+static void test_choice(void)
+{
+	char text[512] = WINPR_C_ARRAY_INIT;
+
+	/* AV1 4:4:4 on the step 0 laptop: no GPU takes it, dav1d does, and the log says why */
+	{
+		const FREERDP_VIDEO_PROFILE av1 = profile(FREERDP_VIDEO_CODEC_AV1, 444, 8);
+		FAKE_MACHINE m = { 0, { FREERDP_DECODER_DAV1D } };
+		FREERDP_DECODE_CHOICE* c = freerdp_decode_choice_new_ex(
+		    nullptr, FREERDP_DECODE_PLATFORM_WINDOWS, &av1, FALSE, FALSE);
+		CHECK(c != nullptr);
+		log_reset();
+		const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e && (e->id == FREERDP_DECODER_DAV1D));
+		CHECK(m.asked == 5);
+		CHECK(g_debug == 4); /* D3D11VA, D3D12VA, vendor MF, Microsoft MF declined */
+		CHECK(g_info == 1);
+		CHECK(g_warn == 0);
+		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_NO);
+		(void)freerdp_decode_choice_text(c, text, sizeof(text));
+		(void)printf("AV1 4:4:4 laptop: %s\n", text);
+		CHECK(strncmp(text, "dav1d (software; D3D11VA: no AV1 Profile 1", 42) == 0);
+		CHECK(strstr(g_lastInfo, "AV1 4:4:4 8-bit decoder: dav1d (software;") != nullptr);
+		freerdp_decode_choice_free(c);
+	}
+
+	/* HEVC: D3D11VA takes it; it fails mid-stream: D3D12VA next, never D3D11VA again */
+	{
+		const FREERDP_VIDEO_PROFILE hevc = profile(FREERDP_VIDEO_CODEC_HEVC, 420, 10);
+		FAKE_MACHINE m = {
+			0, { FREERDP_DECODER_D3D11VA, FREERDP_DECODER_D3D12VA, FREERDP_DECODER_FFMPEG }
+		};
+		FREERDP_DECODE_CHOICE* c = freerdp_decode_choice_new_ex(
+		    nullptr, FREERDP_DECODE_PLATFORM_WINDOWS, &hevc, FALSE, FALSE);
+		log_reset();
+		const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e && (e->id == FREERDP_DECODER_D3D11VA));
+		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_YES);
+		(void)freerdp_decode_choice_text(c, text, sizeof(text));
+		CHECK(strcmp(text, "D3D11VA on the fake GPU (hardware)") == 0);
+
+		freerdp_decode_choice_failed(c, "device removed");
+		CHECK(g_warn == 1);
+		CHECK(freerdp_decode_choice_current(c) == nullptr);
+		e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e && (e->id == FREERDP_DECODER_D3D12VA));
+		(void)freerdp_decode_choice_text(c, text, sizeof(text));
+		(void)printf("HEVC after a failure: %s\n", text);
+		CHECK(strcmp(text, "D3D12VA on the fake GPU (hardware; D3D11VA failed: device removed)") ==
+		      0);
+
+		freerdp_decode_choice_failed(c, "decode error");
+		e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e && (e->id == FREERDP_DECODER_FFMPEG));
+		freerdp_decode_choice_failed(c, "decode error");
+		e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e == nullptr); /* only the OS software decoder is left, and it declines */
+		CHECK(g_warn == 4);
+		freerdp_decode_choice_free(c);
+	}
+
+	/* Microsoft MF counts as hardware only with proof */
+	{
+		const FREERDP_VIDEO_PROFILE h264 = profile(FREERDP_VIDEO_CODEC_H264, 420, 8);
+		FAKE_MACHINE m = { 0, { FREERDP_DECODER_MF_MICROSOFT } };
+		FREERDP_DECODE_CHOICE* c = freerdp_decode_choice_new_ex(
+		    nullptr, FREERDP_DECODE_PLATFORM_WINDOWS, &h264, FALSE, FALSE);
+		const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e && (e->id == FREERDP_DECODER_MF_MICROSOFT));
+		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_UNKNOWN);
+		(void)freerdp_decode_choice_text(c, text, sizeof(text));
+		CHECK(strstr(text, "(hardware unproven;") != nullptr);
+		log_reset();
+		freerdp_decode_choice_proven(c, FALSE);
+		CHECK(g_info == 1);
+		freerdp_decode_choice_proven(c, TRUE); /* told once: the first picture decides */
+		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_NO);
+		(void)freerdp_decode_choice_text(c, text, sizeof(text));
+		(void)printf("H.264 Microsoft MF without proof: %s\n", text);
+		CHECK(strstr(text, "(software;") != nullptr);
+		freerdp_decode_choice_free(c);
+	}
+
+	/* /codec-first:software: honoured */
+	{
+		const FREERDP_VIDEO_PROFILE hevc = profile(FREERDP_VIDEO_CODEC_HEVC, 420, 8);
+		FAKE_MACHINE m = { 0, { FREERDP_DECODER_D3D11VA, FREERDP_DECODER_FFMPEG } };
+		FREERDP_DECODE_CHOICE* c = freerdp_decode_choice_new_ex(
+		    nullptr, FREERDP_DECODE_PLATFORM_WINDOWS, &hevc, TRUE, FALSE);
+		const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e && (e->id == FREERDP_DECODER_FFMPEG));
+		CHECK(m.asked == 1);
+		freerdp_decode_choice_free(c);
+	}
+
+	/* /codec-list: every built decoder asked, in order */
+	{
+		const FREERDP_VIDEO_PROFILE hevc = profile(FREERDP_VIDEO_CODEC_HEVC, 420, 8);
+		FAKE_MACHINE m = { 0, { FREERDP_DECODER_FFMPEG } };
+		FREERDP_DECODE_PROBE_RESULT r[MAX_ENTRIES] = WINPR_C_ARRAY_INIT;
+		const size_t n = freerdp_decode_order_probe_all(&hevc, fake_probe, &m, r, ARRAYSIZE(r));
+		CHECK(n == freerdp_decode_order_native(&hevc, nullptr, 0));
+		CHECK(m.asked == n);
+		for (size_t x = 0; x < n; x++)
+			CHECK(r[x].takes == (r[x].entry.id == FREERDP_DECODER_FFMPEG));
+	}
+}
+
+int TestFreeRDPCodecDecodeOrder(int argc, char* argv[])
+{
+	WINPR_UNUSED(argc);
+	WINPR_UNUSED(argv);
+
+	if (!log_capture())
+	{
+		(void)fprintf(stderr, "the log could not be captured\n");
+		return -1;
+	}
+	test_orders();
+	test_rules();
+	test_invalid();
+	test_native();
+	test_software_first();
+	test_choice();
+	if (g_failures != 0)
+	{
+		(void)fprintf(stderr, "%d checks failed\n", g_failures);
+		return -1;
+	}
+	return 0;
+}
