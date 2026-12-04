@@ -279,6 +279,19 @@ if(WITH_HEVC_VAAPI)
   list(APPEND CODEC_SRCS hevc_vaapi_enc.c hevc_vaapi_enc.h h264_vaapi_hevc.c)
   message(STATUS "HEVC encoder: VA-API hardware first (4:2:0 8-bit)")
 endif()
+# Hardware HEVC 4:2:0 8-bit on Windows: a GPU's encoder behind Media Foundation (an asynchronous
+# hardware MFT, e.g. the NVIDIA HEVC Encoder MFT), the next encoder (x265, Kvazaar) the fallback and
+# the one for 4:4:4 and 10 bits. mfplat.dll is loaded at run time; on where AV1's MF encoder is.
+cmake_dependent_option(
+  WITH_HEVC_MF "[HEVC] encode 4:2:0 8-bit with a Media Foundation hardware encoder when the GPU can"
+  ON "WITH_GFX_AZURE;WIN32" OFF
+)
+if(WITH_HEVC_MF)
+  add_compile_definitions(WITH_HEVC_MF_ENCODE)
+  list(APPEND CODEC_SRCS hevc_mf_enc.c hevc_mf_enc.h h264_mf_hevc.c)
+  list(APPEND CODEC_LIBS ole32 oleaut32)
+  message(STATUS "HEVC encoder: Media Foundation hardware first (4:2:0 8-bit)")
+endif()
 if(WITH_AV1_D3D11VA OR (WITH_AV1_VAAPI AND WITH_DAV1D AND DAV1D_FOUND) OR (BUILD_TESTING_INTERNAL AND WITH_GFX_AV1 AND WITH_DAV1D AND DAV1D_FOUND))
   list(APPEND CODEC_SRCS av1_obu.c av1_obu.h)
 endif()

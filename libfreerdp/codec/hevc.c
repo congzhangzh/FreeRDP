@@ -29,6 +29,9 @@
 #if defined(WITH_HEVC_VAAPI_ENCODE)
 #include "hevc_vaapi_enc.h"
 #endif
+#if defined(WITH_HEVC_MF_ENCODE)
+#include "hevc_mf_enc.h"
+#endif
 
 #define TAG FREERDP_TAG("codec.hevc")
 
@@ -373,8 +376,14 @@ char** freerdp_hevc_hardware_list(size_t* count)
 	*count = 0;
 	char names[16][256] = WINPR_C_ARRAY_INIT;
 	size_t n = 0;
+	const char* api = "";
 #if defined(WITH_HEVC_VAAPI_ENCODE)
 	n = hevc_vaapi_enc_list(names, ARRAYSIZE(names));
+	api = "VA-API";
+#endif
+#if defined(WITH_HEVC_MF_ENCODE)
+	n = hevc_mf_enc_list(names, ARRAYSIZE(names));
+	api = "Media Foundation";
 #endif
 	char** list = calloc(n + 1, sizeof(char*));
 	if (!list)
@@ -382,7 +391,7 @@ char** freerdp_hevc_hardware_list(size_t* count)
 	for (size_t x = 0; x < n; x++)
 	{
 		size_t len = 0;
-		if (winpr_asprintf(&list[x], &len, "%" PRIuz " VA-API %s (HEVC 4:2:0 encode)", x,
+		if (winpr_asprintf(&list[x], &len, "%" PRIuz " %s %s (HEVC 4:2:0 encode)", x, api,
 		                   names[x]) < 0)
 		{
 			freerdp_hevc_hardware_list_free(list, x);

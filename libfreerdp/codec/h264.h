@@ -161,6 +161,9 @@ extern "C"
 	                                                  const RECTANGLE_16* changed, BYTE** ppDstData,
 	                                                  UINT32* pDstSize);
 #endif
+#ifdef WITH_HEVC_MF_ENCODE
+	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_MF_HEVC;
+#endif
 #ifdef WITH_APPLE_VIDEOTOOLBOX
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_VideoToolbox;
 #endif

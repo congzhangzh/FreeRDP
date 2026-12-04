@@ -605,26 +605,42 @@ INT32 h264_get_yuv_buffer(H264_CONTEXT* h264, UINT32 nSrcStride, UINT32 nSrcWidt
 	return 0;
 }
 
-#ifdef WITH_HEVC_VAAPI_ENCODE
+#if defined(WITH_HEVC_VAAPI_ENCODE) || defined(WITH_HEVC_MF_ENCODE)
+#define H264_HEVC_HW_ENCODE
 WINPR_ATTR_NODISCARD
 static BOOL h264_context_init(H264_CONTEXT* h264);
+
+/* a GPU's HEVC encoder, which the next subsystem replaces when it fails during the stream */
+static BOOL h264_hevc_hw_encoder(const H264_CONTEXT* h264)
+{
+#ifdef WITH_HEVC_VAAPI_ENCODE
+	if (h264->subsystem == &g_Subsystem_VAAPI_HEVC)
+		return TRUE;
+#endif
+#ifdef WITH_HEVC_MF_ENCODE
+	if (h264->subsystem == &g_Subsystem_MF_HEVC)
+		return TRUE;
+#endif
+	return FALSE;
+}
 #endif
 
-#ifdef WITH_HEVC_VAAPI_ENCODE
+#ifdef H264_HEVC_HW_ENCODE
 /* The GPU failed during the stream: the next subsystem from this picture on, whose first
  * picture is a key picture with the parameter sets, so the client starts over with it.
  * @return FALSE when there is none */
-static BOOL h264_vaapi_failed(H264_CONTEXT* h264)
+static BOOL h264_hevc_hw_failed(H264_CONTEXT* h264)
 {
+	const char* failed = h264->subsystem->name;
 	h264->hardwareEncoderFailed = TRUE;
 	IFCALL(h264->subsystem->Uninit, h264);
 	if (!h264_context_init(h264))
 	{
-		WLog_Print(h264->log, WLOG_ERROR, "HEVC encoder: VA-API failed, and no other encoder");
+		WLog_Print(h264->log, WLOG_ERROR, "HEVC encoder: %s failed, and no other encoder", failed);
 		return FALSE;
 	}
 	WLog_Print(h264->log, WLOG_WARN,
-	           "HEVC encoder: VA-API failed, %s (%s) from this picture on (a key picture)",
+	           "HEVC encoder: %s failed, %s (%s) from this picture on (a key picture)", failed,
 	           h264->subsystem->name,
 	           (h264->encoderHardware == FREERDP_DECODE_HARDWARE_YES) ? "hardware" : "software");
 	return TRUE;
@@ -638,10 +654,10 @@ INT32 h264_subsystem_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const UI
 	WINPR_ASSERT(h264->subsystem);
 	WINPR_ASSERT(h264->subsystem->Compress);
 	INT32 rc = h264->subsystem->Compress(h264, pSrcYuv, pStride, ppDstData, pDstSize);
-#ifdef WITH_HEVC_VAAPI_ENCODE
-	if ((rc < 0) && (h264->subsystem == &g_Subsystem_VAAPI_HEVC))
+#ifdef H264_HEVC_HW_ENCODE
+	if ((rc < 0) && h264_hevc_hw_encoder(h264))
 	{
-		if (!h264_vaapi_failed(h264))
+		if (!h264_hevc_hw_failed(h264))
 			return rc;
 		rc = h264->subsystem->Compress(h264, pSrcYuv, pStride, ppDstData, pDstSize);
 	}
@@ -767,7 +783,7 @@ INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 			return rc;
 		}
 		/* rc == 0: the GPU doesn't convert this frame, the CPU does (below) */
-		if ((rc < 0) && !h264_vaapi_failed(h264))
+		if ((rc < 0) && !h264_hevc_hw_failed(h264))
 			return rc;
 	}
 #endif
@@ -1226,6 +1242,14 @@ static BOOL CALLBACK h264_register_subsystems(WINPR_ATTR_UNUSED PINIT_ONCE once,
 	/* HEVC 4:2:0 8-bit encoded on the GPU (Linux): hardware first, before the software encoders */
 	{
 		subSystems[i] = &g_Subsystem_VAAPI_HEVC;
+		i++;
+	}
+#endif
+#ifdef WITH_HEVC_MF_ENCODE
+	/* HEVC 4:2:0 8-bit encoded on the GPU (Windows, a hardware MFT): hardware first, before the
+	 * software encoders, as VA-API on Linux */
+	{
+		subSystems[i] = &g_Subsystem_MF_HEVC;
 		i++;
 	}
 #endif
