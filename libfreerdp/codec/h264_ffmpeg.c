@@ -385,6 +385,7 @@ typedef struct
 	int hwFrameSupportsNativeFormat;
 	AVFrame* hwVideoFrame;
 	AVFrame* cpuVideoFrame;
+	AVFrame* nv12Frame; /* the GPU encoder's picture in system memory, before the upload */
 	enum AVPixelFormat hw_pix_fmt;
 	/* VA-API pictures read by region (libavcodec_map_regions): videoFrame's buffers as allocated */
 	BOOL mapFailed;
@@ -647,6 +648,19 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 	if (sys->hwctx)
 	{
 		av_opt_set(sys->codecEncoderContext, "preset", "veryslow", AV_OPT_SEARCH_CHILDREN);
+		/* as the other GPU encoders (h264_d3d12va_hevc.c): one picture in flight and no B
+		 * pictures, so every frame's access unit comes back before the next frame goes in (FFmpeg's
+		 * defaults keep some: EAGAIN on the first frame); IDR pictures when asked for, not by
+		 * count; VBR at the bit rate, at most twice it */
+		sys->codecEncoderContext->max_b_frames = 0;
+		sys->codecEncoderContext->gop_size = 16384;
+		(void)av_opt_set_int(sys->codecEncoderContext->priv_data, "async_depth", 1, 0);
+		if (h264->RateControlMode == H264_RATECONTROL_VBR)
+		{
+			(void)av_opt_set(sys->codecEncoderContext->priv_data, "rc_mode", "VBR", 0);
+			sys->codecEncoderContext->rc_max_rate = 2ll * h264->BitRate;
+			sys->codecEncoderContext->rc_buffer_size = (int)MIN(h264->BitRate, INT32_MAX);
+		}
 
 		sys->codecEncoderContext->pix_fmt = get_hwctx_image_format(sys, h264->log);
 		/* set hw_frames_ctx for encoder's AVCodecContext */
@@ -1251,13 +1265,48 @@ static int libavcodec_compress(H264_CONTEXT* WINPR_RESTRICT h264,
 			           av_err2str(status), status);
 			goto fail;
 		}
-		sys->videoFrame->format = AV_PIX_FMT_NV12;
-		if ((status = av_hwframe_transfer_data(sys->hwVideoFrame, sys->videoFrame, 0)) < 0)
+		/* the frames are NV12 (set_hw_frames_ctx): U and V interleaved here, the planes are I420
+		 * (relabelling the I420 frame NV12, as before, gave the GPU garbage chroma) */
+		const int w = sys->codecEncoderContext->width;
+		const int h = sys->codecEncoderContext->height;
+		if (!sys->nv12Frame || (sys->nv12Frame->width != w) || (sys->nv12Frame->height != h))
+		{
+			av_frame_free(&sys->nv12Frame);
+			sys->nv12Frame = av_frame_alloc();
+			if (!sys->nv12Frame)
+				goto fail;
+			sys->nv12Frame->format = AV_PIX_FMT_NV12;
+			sys->nv12Frame->width = w;
+			sys->nv12Frame->height = h;
+			if ((status = av_frame_get_buffer(sys->nv12Frame, 0)) < 0)
+				goto fail;
+		}
+		if ((status = av_frame_make_writable(sys->nv12Frame)) < 0)
+			goto fail;
+		for (int y = 0; y < h; y++)
+			memcpy(sys->nv12Frame->data[0] + 1ll * y * sys->nv12Frame->linesize[0],
+			       pSrcYuv[0] + 1ll * y * pStride[0], (size_t)w);
+		for (int y = 0; y < h / 2; y++)
+		{
+			const BYTE* u = pSrcYuv[1] + 1ll * y * pStride[1];
+			const BYTE* v = pSrcYuv[2] + 1ll * y * pStride[2];
+			BYTE* uv = sys->nv12Frame->data[1] + 1ll * y * sys->nv12Frame->linesize[1];
+			for (int x = 0; x < w / 2; x++)
+			{
+				uv[2 * x] = u[x];
+				uv[2 * x + 1] = v[x];
+			}
+		}
+		sys->nv12Frame->pts = sys->videoFrame->pts;
+		if ((status = av_hwframe_transfer_data(sys->hwVideoFrame, sys->nv12Frame, 0)) < 0)
 		{
 			WLog_Print(h264->log, WLOG_ERROR, "av_hwframe_transfer_data failed (%s [%d])",
 			           av_err2str(status), status);
 			goto fail;
 		}
+		/* its pts and picture type (a key picture asked for) go with it */
+		if ((status = av_frame_copy_props(sys->hwVideoFrame, sys->videoFrame)) < 0)
+			goto fail;
 	}
 #endif
 
@@ -1366,6 +1415,7 @@ static void libavcodec_uninit(H264_CONTEXT* h264)
 	{
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(55, 18, 102)
 		av_frame_free(&sys->hwVideoFrame);
+		av_frame_free(&sys->nv12Frame);
 #else
 		av_free(sys->hwVideoFrame);
 		sys->hwVideoFrame = nullptr;
@@ -2535,3 +2585,47 @@ const H264_CONTEXT_SUBSYSTEM g_Subsystem_D3D11VA = { "D3D11VA", d3d11va_init, li
 const H264_CONTEXT_SUBSYSTEM g_Subsystem_libavcodec = { "libavcodec", libavcodec_init,
 	                                                    libavcodec_uninit, libavcodec_decompress,
 	                                                    libavcodec_compress };
+
+#if defined(H264_WITH_VAAPI_ENCODE)
+/* H.264 encoded on the GPU through FFmpeg's h264_vaapi, before OpenH264 (the decided encode
+ * order, 2026-12-04: hardware first, with a quality floor). An encoder only, H.264 only, and
+ * only while the GPU encodes: when FFmpeg has no h264_vaapi or no render node takes it,
+ * libavcodec_init() would encode in software, which is declined here with the reason, so the
+ * next subsystem (OpenH264) takes it. H264_CONTEXT_OPTION_HW_ACCEL off passes it by. */
+static BOOL libavcodec_vaapi_encoder_init(H264_CONTEXT* h264)
+{
+	WINPR_ASSERT(h264);
+	if (!h264->Compressor || h264->hevc)
+	{
+		h264_decoder_text(h264, "an H.264 encoder only");
+		return FALSE;
+	}
+	/* not asked for: passed by without a word (no line names it) */
+	if (!h264->hwAccel)
+		return FALSE;
+	if (!avcodec_find_encoder_by_name("h264_vaapi"))
+	{
+		h264_decoder_text(h264, "no h264_vaapi encoder in this FFmpeg");
+		return FALSE;
+	}
+	if (!libavcodec_init(h264))
+	{
+		h264_decoder_text(h264, "libavcodec did not open");
+		return FALSE;
+	}
+	const H264_CONTEXT_LIBAVCODEC* sys = h264->pSystemData;
+	if (!sys || !sys->hwctx || (sys->type != AV_HWDEVICE_TYPE_VAAPI))
+	{
+		libavcodec_uninit(h264);
+		h264_decoder_text(h264, "no render node with FFmpeg's h264_vaapi encoder");
+		return FALSE;
+	}
+	h264->encoderHardware = FREERDP_DECODE_HARDWARE_YES;
+	return TRUE;
+}
+
+const H264_CONTEXT_SUBSYSTEM g_Subsystem_VAAPI_H264 = { "VA-API (FFmpeg)",
+	                                                    libavcodec_vaapi_encoder_init,
+	                                                    libavcodec_uninit, libavcodec_decompress,
+	                                                    libavcodec_compress };
+#endif

@@ -71,7 +71,10 @@ static BOOL yuv_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width, U
 	stride += 32 - stride % 16;
 	pheight += 32 - pheight % 16;
 
-	const size_t nPlanes = h264->hwAccel ? 2 : 3;
+	/* NV12 for a hardware decoder's pictures; an encoder converts to I420 (three planes) whatever
+	 * encodes it, the GPU's H.264 encoder too */
+	const BOOL nv12 = h264->hwAccel && !h264->Compressor;
+	const size_t nPlanes = nv12 ? 2 : 3;
 
 	for (size_t x = 0; x < nPlanes; x++)
 	{
@@ -88,7 +91,7 @@ static BOOL yuv_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width, U
 	    (stride != h264->iStride[0]))
 	{
 		UINT32 iStride[3] = WINPR_C_ARRAY_INIT;
-		if (h264->hwAccel) /* NV12 */
+		if (nv12)
 		{
 			iStride[0] = stride;
 			iStride[1] = stride;
@@ -1330,6 +1333,13 @@ static BOOL CALLBACK h264_register_subsystems(WINPR_ATTR_UNUSED PINIT_ONCE once,
 		i++;
 	}
 #endif
+#if defined(H264_WITH_VAAPI_ENCODE)
+	/* the GPU's H.264 encoder before OpenH264's software (an encoder only) */
+	{
+		subSystems[i] = &g_Subsystem_VAAPI_H264;
+		i++;
+	}
+#endif
 #ifdef WITH_OPENH264
 	{
 		subSystems[i] = &g_Subsystem_OpenH264;
@@ -1538,10 +1548,10 @@ static void h264_encoder_form(const H264_CONTEXT* h264, char* text, size_t size)
  * (4:2:0 8-bit only)"). An encoder that does not make the codec at all says nothing. */
 static void h264_encoder_order_log(H264_CONTEXT* h264, const char* chosen, const char* passed)
 {
-	/* INFO when the line differs from the last one said for the form (the first, and a change:
-	 * an encoder the quality floor passed by), DEBUG when it repeats: a hash of the line, 0 for
-	 * none yet */
-	static LONG said[2][2][2] = WINPR_C_ARRAY_INIT;
+	/* INFO the first time a line is said for the form (the first, and a change: an encoder the
+	 * quality floor passed by), DEBUG when it repeats: the hashes of the lines said, 0 for a free
+	 * slot; past the slots, DEBUG */
+	static LONG said[2][2][2][4] = WINPR_C_ARRAY_INIT;
 	const size_t c = h264->hevc ? 1 : 0;
 	const size_t i = (h264->hevc && h264->hevc444) ? 1 : 0;
 	const size_t d = (h264->hevc && (h264->hevcBitDepth > 8)) ? 1 : 0;
@@ -1552,7 +1562,18 @@ static void h264_encoder_order_log(H264_CONTEXT* h264, const char* chosen, const
 		hash = hash * 33u + (BYTE)*p;
 	if (hash == 0)
 		hash = 1;
-	const BOOL first = (InterlockedExchange(&said[c][i][d], (LONG)hash) != (LONG)hash);
+	BOOL first = FALSE;
+	for (size_t x = 0; x < ARRAYSIZE(said[c][i][d]); x++)
+	{
+		const LONG was = InterlockedCompareExchange(&said[c][i][d][x], (LONG)hash, 0);
+		if (was == (LONG)hash)
+			break;
+		if (was == 0)
+		{
+			first = TRUE;
+			break;
+		}
+	}
 	char form[32] = WINPR_C_ARRAY_INIT;
 	h264_encoder_form(h264, form, sizeof(form));
 	/* not an error: a build may have no encoder for a form (a decoders-only FFmpeg and no
@@ -1588,6 +1609,10 @@ static BOOL h264_subsystem_hardware_encoder(const H264_CONTEXT_SUBSYSTEM* subsys
 	if (subsystem == &g_Subsystem_VideoToolbox)
 		return TRUE;
 #endif
+#if defined(H264_WITH_VAAPI_ENCODE)
+	if (subsystem == &g_Subsystem_VAAPI_H264)
+		return TRUE;
+#endif
 	WINPR_UNUSED(subsystem);
 	return FALSE;
 }
@@ -1621,10 +1646,11 @@ static BOOL h264_encoder_select(H264_CONTEXT* h264)
 			    h264->hevc ? FREERDP_VIDEO_CODEC_HEVC : FREERDP_VIDEO_CODEC_H264;
 			const UINT32 chroma = (h264->hevc && h264->hevc444) ? 444 : 420;
 			const UINT32 depth = h264->hevc ? h264->hevcBitDepth : 8;
+			/* software only (the quality floor's reference): passed by without a word */
 			if (h264->encoderSoftwareOnly)
-				(void)_snprintf(why, sizeof(why), "software only asked");
-			else if (!freerdp_encoder_floor_declined(codec, chroma, depth, subsystem->name, why,
-			                                         sizeof(why)))
+				continue;
+			if (!freerdp_encoder_floor_declined(codec, chroma, depth, subsystem->name, why,
+			                                    sizeof(why)))
 				why[0] = '\0';
 			if (why[0])
 			{
@@ -1852,6 +1878,10 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 			if (!h264->subsystem)
 				return TRUE;
 			IFCALL(h264->subsystem->Uninit, h264);
+			/* an encoder chooses again: the GPU's H.264 encoder (H264_WITH_VAAPI_ENCODE) comes
+			 * before the one it had when asked for */
+			if (h264->Compressor)
+				return h264_context_init(h264);
 			return IFCALLRESULT(TRUE, h264->subsystem->Init, h264);
 		case H264_CONTEXT_OPTION_HEVC:
 		{

@@ -201,6 +201,9 @@ extern "C"
 #endif
 #ifdef WITH_VIDEO_FFMPEG
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_libavcodec;
+#if defined(H264_WITH_VAAPI_ENCODE)
+	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_VAAPI_H264;
+#endif
 #endif
 #if defined(H264_WITH_D3D11VA)
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_D3D11VA;

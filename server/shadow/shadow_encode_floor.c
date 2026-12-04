@@ -67,6 +67,7 @@ typedef struct
 	double psnr;
 	double msPerPicture;
 	double kbps;
+	UINT32 skipped; /* frames the encoder sent nothing for (its rate control skips them) */
 } FLOOR_RUN;
 
 typedef struct
@@ -208,6 +209,78 @@ static void floor_hevc_free(void* enc, void* dec)
 	freerdp_hevc_context_free(dec);
 }
 
+#endif
+
+static INT32 floor_h264_compress(void* enc, const BYTE* src, BYTE** dst, UINT32* size)
+{
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	const INT32 rc = avc420_compress(enc, src, PIXEL_FORMAT_BGRX32, FLOOR_WIDTH * 4, FLOOR_WIDTH,
+	                                 FLOOR_HEIGHT, &floorRect, dst, size, &meta);
+	free_h264_metablock(&meta);
+	return rc;
+}
+
+static INT32 floor_h264_decompress(void* dec, const BYTE* data, UINT32 size, BYTE* out)
+{
+	return avc420_decompress(dec, data, size, out, PIXEL_FORMAT_BGRX32, FLOOR_WIDTH * 4,
+	                         FLOOR_WIDTH, FLOOR_HEIGHT, &floorRect, 1);
+}
+
+static BOOL floor_h264_picture(void* dec)
+{
+	FREERDP_DECODE_RESULT r = WINPR_C_ARRAY_INIT;
+	return h264_context_get_last_decode(dec, &r) && (r.status == FREERDP_DECODE_PICTURE);
+}
+
+static BOOL floor_h264_info(void* enc, FREERDP_ENCODE_INFO* info)
+{
+	return h264_context_get_encode_info(enc, info);
+}
+
+static void floor_h264_free(void* enc, void* dec)
+{
+	h264_context_free(enc);
+	h264_context_free(dec);
+}
+
+/* H.264 4:2:0 (AVC420): the server's own encoder choice, the GPU's when it asks for one */
+static BOOL floor_h264_open(FLOOR_CODEC* c, const rdpShadowServer* server, BOOL software,
+                            UINT32 kbps, const char** why)
+{
+	H264_CONTEXT* enc = h264_context_new(TRUE);
+	H264_CONTEXT* dec = h264_context_new(FALSE);
+	c->enc = enc;
+	c->dec = dec;
+	c->compress = floor_h264_compress;
+	c->decompress = floor_h264_decompress;
+	c->picture = floor_h264_picture;
+	c->info = floor_h264_info;
+	c->free = floor_h264_free;
+	if (!enc)
+	{
+		*why = "no H.264 encoder in this build";
+		return FALSE;
+	}
+	if (!dec || !h264_context_reset(dec, FLOOR_WIDTH, FLOOR_HEIGHT))
+	{
+		*why = "no H.264 decoder in this build";
+		return FALSE;
+	}
+	if (!h264_context_set_option(enc, H264_CONTEXT_OPTION_HW_ACCEL,
+	                             (server && server->h264HwAccel) ? 1 : 0) ||
+	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_SOFTWARE_ENCODER, software ? 1 : 0) ||
+	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_RATECONTROL, H264_RATECONTROL_VBR) ||
+	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_BITRATE, kbps * 1000u) ||
+	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_FRAMERATE, 30) ||
+	    !h264_context_reset(enc, FLOOR_WIDTH, FLOOR_HEIGHT))
+	{
+		*why = software ? "no software encoder for the form" : "no encoder for the form";
+		return FALSE;
+	}
+	return TRUE;
+}
+
+#if defined(WITH_GFX_AZURE)
 static BOOL floor_hevc_open(FLOOR_CODEC* c, const FLOOR_FORM* form, BOOL software, UINT32 kbps,
                             const char** why)
 {
@@ -338,6 +411,8 @@ static void floor_run(const rdpShadowServer* server, const FLOOR_FORM* form, BOO
 	BOOL opened = FALSE;
 	if (!src || !ref || !out)
 		run->why = "no memory";
+	else if (form->codec == FREERDP_VIDEO_CODEC_H264)
+		opened = floor_h264_open(&c, server, software, kbps, &run->why);
 #if defined(WITH_GFX_AZURE)
 	else if (form->codec == FREERDP_VIDEO_CODEC_HEVC)
 		opened = floor_hevc_open(&c, form, software, kbps, &run->why);
@@ -354,7 +429,9 @@ static void floor_run(const rdpShadowServer* server, const FLOOR_FORM* form, BOO
 	UINT64 pictures = 0;
 	UINT64 coded = 0;
 	UINT64 encodeNs = 0;
-	UINT32 offset = 0; /* the source picture of the first decoded one */
+	UINT32 lag = 0;   /* frames between a source picture and its decoded one */
+	UINT32 empty = 0; /* frames the encoder sent nothing for (skipped) */
+	UINT64 shown = 0; /* frames compared: each one's source against the picture on screen */
 	for (UINT32 f = 0; opened && (f < FLOOR_FRAMES); f++)
 	{
 		floor_draw(src, FLOOR_WIDTH, FLOOR_HEIGHT, f);
@@ -380,35 +457,46 @@ static void floor_run(const rdpShadowServer* server, const FLOOR_FORM* form, BOO
 			if (onlyHardware && (run->hardware != FREERDP_DECODE_HARDWARE_YES))
 				break;
 		}
-		if (size > 0)
+		if (size == 0)
+			empty++;
+		else
 		{
 			coded += size;
 			const INT32 drc = c.decompress(c.dec, data, size, out);
 			if ((drc >= 0) && c.picture(c.dec))
 			{
-				/* the first decoded picture finds its source among the first ones: an encoder
-				 * that holds pictures back is compared in step (REFERENCE B's first PSNR checks
-				 * paired by timestamp and were wrong) */
+				/* the first decoded picture finds its source among the last three: an encoder
+				 * that holds pictures back is compared at its lag (REFERENCE B's first PSNR
+				 * checks paired by timestamp and were wrong) */
 				if (pictures == 0)
 				{
 					UINT64 best = UINT64_MAX;
-					for (UINT32 o = 0; o < 3; o++)
+					for (UINT32 o = (f >= 2) ? f - 2 : 0; o <= f; o++)
 					{
 						floor_draw(ref, FLOOR_WIDTH, FLOOR_HEIGHT, o);
 						const UINT64 e = floor_sse(ref, out, FLOOR_WIDTH, FLOOR_HEIGHT);
-						WLog_DBG(TAG, "%s: first decoded picture vs source %" PRIu32 ": %.2f dB",
-						         form->name, o, floor_psnr(e, 3ull * FLOOR_WIDTH * FLOOR_HEIGHT));
+						WLog_DBG(TAG,
+						         "%s: first decoded picture (frame %" PRIu32 ") vs source %" PRIu32
+						         ": %.2f dB",
+						         form->name, f, o,
+						         floor_psnr(e, 3ull * FLOOR_WIDTH * FLOOR_HEIGHT));
 						if (e < best)
 						{
 							best = e;
-							offset = o;
+							lag = f - o;
 						}
 					}
 				}
-				floor_draw(ref, FLOOR_WIDTH, FLOOR_HEIGHT, (UINT32)pictures + offset);
-				sse += floor_sse(ref, out, FLOOR_WIDTH, FLOOR_HEIGHT);
 				pictures++;
 			}
+		}
+		/* from the first decoded picture on, every frame: its source against what the client
+		 * shows, the last decoded picture (a skipped frame leaves the one before on screen) */
+		if (pictures > 0)
+		{
+			floor_draw(ref, FLOOR_WIDTH, FLOOR_HEIGHT, f - lag);
+			sse += floor_sse(ref, out, FLOOR_WIDTH, FLOOR_HEIGHT);
+			shown++;
 		}
 		/* data is the context's own (its next picture reuses it): never freed here */
 	}
@@ -419,7 +507,8 @@ static void floor_run(const rdpShadowServer* server, const FLOOR_FORM* form, BOO
 		else
 		{
 			run->ok = TRUE;
-			run->psnr = floor_psnr(sse, pictures * 3ull * FLOOR_WIDTH * FLOOR_HEIGHT);
+			run->psnr = floor_psnr(sse, shown * 3ull * FLOOR_WIDTH * FLOOR_HEIGHT);
+			run->skipped = empty;
 			run->msPerPicture = (double)encodeNs / 1000000.0 / FLOOR_FRAMES;
 			run->kbps = (double)coded * 8.0 * 30.0 / FLOOR_FRAMES / 1000.0;
 		}
@@ -481,8 +570,10 @@ static void floor_measure_form(const rdpShadowServer* server, const FLOOR_FORM* 
 			if (sw.ok)
 				WLog_INFO(TAG,
 				          "encode reference: %s at %" PRIu32 " kbit/s: %s %.2f dB, %.2f "
-				          "ms/picture, %.0f kbit/s (no hardware encoder to compare)",
-				          form->name, FLOOR_KBPS, sw.backend, sw.psnr, sw.msPerPicture, sw.kbps);
+				          "ms/picture, %.0f kbit/s, %" PRIu32 " of %" PRIu32
+				          " frames skipped (no hardware encoder to compare)",
+				          form->name, FLOOR_KBPS, sw.backend, sw.psnr, sw.msPerPicture, sw.kbps,
+				          sw.skipped, FLOOR_FRAMES);
 			else
 				WLog_INFO(TAG, "encode reference: %s not measured (%s)", form->name,
 				          sw.why ? sw.why : "?");
@@ -519,10 +610,11 @@ static void floor_measure_form(const rdpShadowServer* server, const FLOOR_FORM* 
 		const BOOL passes = hw.psnr >= floor;
 		WLog_INFO(TAG,
 		          "quality floor: %s, %s: %s %.2f dB, %.2f ms/picture, %.0f kbit/s (target %" PRIu32
-		          "); %s %.2f dB, %.2f ms/picture, %.0f kbit/s; floor %.2f dB (%.1f under %s): %s",
+		          "), %" PRIu32 " of %" PRIu32 " frames skipped; %s %.2f dB, %.2f ms/picture, %.0f "
+		          "kbit/s, %" PRIu32 " skipped; floor %.2f dB (%.1f under %s): %s",
 		          form->name, rates, hw.backend, hw.psnr, hw.msPerPicture, hw.kbps, FLOOR_KBPS,
-		          sw.backend, sw.psnr, sw.msPerPicture, sw.kbps, floor, margin, sw.backend,
-		          passes ? "passes" : "under it, passed by");
+		          hw.skipped, FLOOR_FRAMES, sw.backend, sw.psnr, sw.msPerPicture, sw.kbps,
+		          sw.skipped, floor, margin, sw.backend, passes ? "passes" : "under it, passed by");
 		if (passes)
 			return;
 		char why[192] = WINPR_C_ARRAY_INIT;
@@ -563,6 +655,7 @@ void shadow_encode_floor_measure(const rdpShadowServer* server)
 		{ FREERDP_VIDEO_CODEC_HEVC, 420, 10, "HEVC 4:2:0 10-bit" },
 		{ FREERDP_VIDEO_CODEC_HEVC, 444, 10, "HEVC 4:4:4 10-bit" },
 #endif
+		{ FREERDP_VIDEO_CODEC_H264, 420, 8, "H.264 4:2:0" },
 		{ FREERDP_VIDEO_CODEC_NONE, 0, 0, nullptr }
 	};
 	for (size_t x = 0; forms[x].name; x++)
