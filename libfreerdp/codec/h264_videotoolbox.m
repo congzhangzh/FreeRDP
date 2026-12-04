@@ -50,6 +50,11 @@ typedef struct
 	OSType pixelFormat;
 	UINT32 bitDepth;   /**< of the session's stream: 8, or 10 (HEVC Main 10) */
 	BOOL i444;         /**< of the session's stream: HEVC 4:4:4 (RExt), else 4:2:0 */
+	/* the order's entry (decode_order.c) this context is: VideoToolbox with its hardware decoder
+	 * required (a stream it cannot take fails its first key picture, the next decoder takes it),
+	 * or VideoToolbox's software decoder, the last one */
+	BOOL requireHw;
+	BOOL softwareOnly;
 	UINT16 *planes[3]; /**< 10 bits: the picture as planar 16-bit samples, value in the low bits */
 	size_t planeSize[3];            /**< samples allocated in planes[] */
 	BYTE *planes8[2];               /**< 8-bit 4:4:4: Cb and Cr out of the interleaved plane */
@@ -685,16 +690,38 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
 		return FALSE;
 	}
 	const VTDecompressionOutputCallbackRecord callback = { videotoolbox_output, nullptr };
-	/* A NULL decoder specification leaves hardware/software selection to Apple.
+	/* The decoder specification is the order's entry: the media engine required (Apple's
+	 * software decoder is never used silently in its place), or Apple's software decoder alone.
 	 * SoftwareGdi and H264_CONTEXT_OPTION_HW_ACCEL deliberately do not control it. */
-	status = VTDecompressionSessionCreate(kCFAllocatorDefault, format, nullptr, attributes,
-	                                      &callback, &sys->session);
+	CFDictionaryRef spec = nullptr;
+	if (sys->requireHw || sys->softwareOnly)
+	{
+		const void *specKeys[] = {
+			sys->requireHw ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+			               : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder
+		};
+		const void *specValues[] = { sys->requireHw ? kCFBooleanTrue : kCFBooleanFalse };
+		spec = CFDictionaryCreate(kCFAllocatorDefault, specKeys, specValues, ARRAYSIZE(specKeys),
+		                          &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		if (!spec)
+		{
+			CFRelease(attributes);
+			CFRelease(format);
+			return FALSE;
+		}
+	}
+	status = VTDecompressionSessionCreate(kCFAllocatorDefault, format, spec, attributes, &callback,
+	                                      &sys->session);
+	if (spec)
+		CFRelease(spec);
 	CFRelease(attributes);
 	if (status != noErr)
 	{
 		char *str = osstatus2str(status);
-		WLog_Print(h264->log, WLOG_WARN, "VideoToolbox %s session creation failed: %s",
-		           videotoolbox_codec_name(sys), str);
+		/* with the media engine required: this Mac's has no decoder for the stream's profile
+		 * (e.g. HEVC 4:4:4 before M2), the next decoder of the order takes the key picture */
+		WLog_Print(h264->log, WLOG_WARN, "VideoToolbox %s %ssession creation failed: %s",
+		           videotoolbox_codec_name(sys), sys->requireHw ? "hardware " : "", str);
 		free(str);
 		CFRelease(format);
 		return FALSE;
@@ -1829,11 +1856,29 @@ static BOOL videotoolbox_init(H264_CONTEXT *h264)
 	if (h264->hevc && !hevcFormat)
 		return FALSE;
 
+	const BOOL requireHw = (h264->decoderWanted == FREERDP_DECODER_VIDEOTOOLBOX);
+	if (requireHw)
+	{
+		/* a Mac without a media engine for the codec at all (Intel Macs without HEVC) */
+		BOOL engine = FALSE;
+		if (__builtin_available(macOS 10.13, iOS 11.0, tvOS 11.0, *))
+			engine = VTIsHardwareDecodeSupported(h264->hevc ? kCMVideoCodecType_HEVC
+			                                                : kCMVideoCodecType_H264);
+		if (!engine)
+		{
+			h264_decoder_text(h264, "level 4: this Mac has no hardware %s decoder",
+			                  h264->hevc ? "HEVC" : "H.264");
+			return FALSE;
+		}
+	}
+
 	H264_CONTEXT_VIDEOTOOLBOX *sys = calloc(1, sizeof(*sys));
 	if (!sys)
 		return FALSE;
 	sys->needsIdr = TRUE;
 	sys->hevc = h264->hevc;
+	sys->requireHw = requireHw;
+	sys->softwareOnly = (h264->decoderWanted == FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE);
 	h264->pSystemData = sys;
 	h264->hwAccel = FALSE;
 	/* The actual session is created lazily when the stream supplies SPS/PPS. */
