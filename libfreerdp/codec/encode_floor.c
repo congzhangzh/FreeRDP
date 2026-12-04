@@ -97,6 +97,30 @@ BOOL freerdp_encoder_floor_decline(FREERDP_VIDEO_CODEC codec, UINT32 chroma, UIN
 	return rc;
 }
 
+size_t freerdp_encoder_floor_lift(FREERDP_VIDEO_CODEC codec, UINT32 chroma, UINT32 bitDepth,
+                                  const char* backend)
+{
+	if (!encode_floor_ready())
+		return 0;
+	size_t lifted = 0;
+	EnterCriticalSection(&floorLock);
+	for (size_t x = 0; x < floorCount;)
+	{
+		const ENCODE_FLOOR_ENTRY* e = &floorList[x];
+		if ((e->codec == codec) && (e->chroma == chroma) && (e->bitDepth == bitDepth) &&
+		    (!backend || (strcmp(e->backend, backend) == 0)))
+		{
+			floorList[x] = floorList[floorCount - 1];
+			floorCount--;
+			lifted++;
+		}
+		else
+			x++;
+	}
+	LeaveCriticalSection(&floorLock);
+	return lifted;
+}
+
 UINT32 freerdp_encoder_floor_generation(void)
 {
 	return (UINT32)InterlockedCompareExchange(&floorGeneration, 0, 0);

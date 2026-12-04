@@ -60,6 +60,16 @@ extern "C"
 	                                                UINT32 bitDepth, const char* backend, char* why,
 	                                                size_t size);
 
+	/** @brief Lift the passing by of the hardware encoders of a form (a saved verdict about to be
+	 *  measured again: the next encoder contexts try them, and a new decline passes them by again)
+	 *
+	 *  @param backend one encoder, or \b nullptr for every one of the form
+	 *  @return how many were lifted
+	 *  @since version 3.34.0
+	 */
+	FREERDP_API size_t freerdp_encoder_floor_lift(FREERDP_VIDEO_CODEC codec, UINT32 chroma,
+	                                              UINT32 bitDepth, const char* backend);
+
 	/** @brief A number that changes whenever a hardware encoder is passed by
 	 *
 	 *  Cheap (no lock): an encoder context compares it at each picture with the last one it saw,
