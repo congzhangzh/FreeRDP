@@ -26,6 +26,7 @@ set(${MODULE_PREFIX}_TESTS
     TestWLogCallback.c
     TestWLogTags.c
     TestWLogConsoleFlush.c
+    TestWLogIndependent.c
     TestHashTable.c
     TestBufferPool.c
     TestStreamPool.c
