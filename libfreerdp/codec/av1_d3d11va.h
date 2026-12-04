@@ -60,6 +60,11 @@ void av1_d3d11va_free(AV1_D3D11VA* dec);
 /** The adapter's name (UTF-8), for the log. */
 const char* av1_d3d11va_adapter_name(const AV1_D3D11VA* dec);
 
+/** Whether this decoder takes a stream of @p chroma (420, 444) and @p bitDepth: else why not in
+ * @p text (the GPU's own answer for AV1 Profile 1), on success the adapter's name. */
+BOOL av1_d3d11va_takes(const AV1_D3D11VA* dec, UINT32 chroma, UINT32 bitDepth, char* text,
+                       size_t size);
+
 /** Forget the stream: the next temporal unit must start a new one (sequence header). */
 void av1_d3d11va_reset(AV1_D3D11VA* dec);
 

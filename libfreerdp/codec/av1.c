@@ -25,6 +25,7 @@
 #include <winpr/sysinfo.h>
 
 #include <freerdp/codec/av1.h>
+#include <freerdp/codec/decode_order.h>
 #include <freerdp/primitives.h>
 #include <freerdp/log.h>
 #include <freerdp/codec/region.h>
@@ -88,6 +89,14 @@ struct S_FREERDP_AV1_CONTEXT
 	INT32 devices[FREERDP_CODEC_FIRST_MAX_DEVICES];
 	size_t nDevices;
 	bool backendLogged; /* the decoder said which one it uses */
+	/* the decoder choice (decode_order.h), made at the stream's first key frame: the sequence
+	 * header tells the chroma */
+	FREERDP_DECODE_CHOICE* choice;
+	bool chosen;              /* for the current stream (until the next reset) */
+	bool named;               /* its first picture proved and named it */
+	bool waitKey;             /* a decoder failed mid-stream: the next one from a key frame */
+	bool wcStream;            /* the current stream is WebCodecs' */
+	bool choiceSoftwareFirst; /* what the choice was made with */
 #if defined(WITH_LIBAOM)
 	aom_codec_ctx_t ctx;
 	aom_codec_enc_cfg_t ecfg;
@@ -98,8 +107,8 @@ struct S_FREERDP_AV1_CONTEXT
 	aom_codec_iface_t* iface;
 	/* the next frame converts the whole surface to YUV (after a reset or a failure) */
 	bool fullFrameNext;
-	UINT32 cqLevel; /* FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL, 0: libaom's */
-	UINT32 speed;   /* FREERDP_AV1_CONTEXT_OPTION_SPEED */
+	UINT32 cqLevel;     /* FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL, 0: libaom's */
+	UINT32 speed;       /* FREERDP_AV1_CONTEXT_OPTION_SPEED */
 	UINT32 tileColumns; /* FREERDP_AV1_CONTEXT_OPTION_TILE_COLUMNS, log2 */
 #if defined(WITH_AV1_MF)
 	AV1_MF* mf; /* the GPU's encoder for this stream, nullptr: libaom */
@@ -1178,6 +1187,29 @@ BOOL freerdp_av1_context_get_encode_info(const FREERDP_AV1_CONTEXT* av1, FREERDP
 	return TRUE;
 }
 
+static BOOL av1_decoder_probe(void* context, const FREERDP_DECODER_ENTRY* entry,
+                              const FREERDP_VIDEO_PROFILE* profile, char* text, size_t size);
+
+size_t freerdp_av1_decoder_probe_all(UINT32 chroma, FREERDP_DECODE_PROBE_RESULT* results,
+                                     size_t max)
+{
+	FREERDP_AV1_CONTEXT* av1 = freerdp_av1_context_new(FALSE);
+	if (!av1)
+		return 0;
+	size_t n = 0;
+	if (freerdp_av1_context_reset(av1, 1920, 1080))
+	{
+		const FREERDP_VIDEO_PROFILE profile = { .codec = FREERDP_VIDEO_CODEC_AV1,
+			                                    .chroma = (chroma == 444) ? 444 : 420,
+			                                    .bitDepth = 8,
+			                                    .width = 1920,
+			                                    .height = 1080 };
+		n = freerdp_decode_order_probe_all(&profile, av1_decoder_probe, av1, results, max);
+	}
+	freerdp_av1_context_free(av1);
+	return n;
+}
+
 BOOL freerdp_av1_context_get_last_decode(const FREERDP_AV1_CONTEXT* av1,
                                          FREERDP_DECODE_RESULT* result)
 {
@@ -1186,6 +1218,149 @@ BOOL freerdp_av1_context_get_last_decode(const FREERDP_AV1_CONTEXT* av1,
 	*result = av1->lastDecode;
 	return TRUE;
 }
+
+/* freerdp_decode_probe_fn: a backend of this context takes the stream's profile */
+static BOOL av1_decoder_probe(void* context, const FREERDP_DECODER_ENTRY* entry,
+                              const FREERDP_VIDEO_PROFILE* profile, char* text, size_t size)
+{
+	FREERDP_AV1_CONTEXT* av1 = context;
+	WINPR_ASSERT(av1);
+	WINPR_ASSERT(entry);
+	WINPR_ASSERT(profile);
+	WINPR_UNUSED(profile);
+	switch (entry->id)
+	{
+#if defined(WITH_AV1_D3D11VA)
+		case FREERDP_DECODER_D3D11VA:
+			if (!av1->d3d11va)
+			{
+				(void)_snprintf(text, size, "no GPU with a D3D11VA AV1 decoder");
+				return FALSE;
+			}
+			if (!av1_d3d11va_takes(av1->d3d11va, profile->chroma, profile->bitDepth, text, size))
+				return FALSE;
+			/* "D3D11VA 1 AMD Radeon(TM) 610M (hardware)": the device id of /codec-list first */
+			(void)_snprintf(text, size, "%" PRId32 " %s", av1_d3d11va_device(av1->d3d11va),
+			                av1_d3d11va_adapter_name(av1->d3d11va));
+			av1->d3d11vaStream = true;
+			return TRUE;
+#endif
+#if defined(WITH_AV1_VAAPI_DECODE)
+		case FREERDP_DECODER_VAAPI:
+			if (!av1->vaapi)
+			{
+				(void)_snprintf(text, size, "no VA-API device with an AV1 decoder");
+				return FALSE;
+			}
+			if (profile->chroma != 420)
+			{
+				(void)_snprintf(text, size, "this path decodes AV1 4:2:0 only");
+				return FALSE;
+			}
+			(void)_snprintf(text, size, "%" PRId32 " %s", av1_vaapi_device(av1->vaapi),
+			                av1_vaapi_name(av1->vaapi));
+			av1->vaapiStream = true;
+			return TRUE;
+#endif
+#if defined(WITH_AV1_VIDEOTOOLBOX)
+		case FREERDP_DECODER_VIDEOTOOLBOX:
+			if (!av1->vt)
+			{
+				(void)_snprintf(text, size, "no VideoToolbox AV1 decoder");
+				return FALSE;
+			}
+			av1->vtStream = true;
+			return TRUE;
+#endif
+#if defined(WITH_AV1_WEBCODECS)
+		case FREERDP_DECODER_WEBCODECS:
+			if (av1->webcodecs <= 0)
+			{
+				(void)_snprintf(text, size, "no WebCodecs AV1 decoder");
+				return FALSE;
+			}
+			av1->wcStream = true;
+			return TRUE;
+#endif
+#if defined(WITH_DAV1D)
+		case FREERDP_DECODER_DAV1D:
+			return av1->initialized;
+#elif defined(WITH_LIBAOM)
+		case FREERDP_DECODER_LIBAOM:
+			return av1->initialized;
+#endif
+		default:
+			(void)_snprintf(text, size, "not in this build");
+			return FALSE;
+	}
+}
+
+static void av1_backends_off(FREERDP_AV1_CONTEXT* av1)
+{
+#if defined(WITH_AV1_VIDEOTOOLBOX)
+	av1->vtStream = false;
+#endif
+#if defined(WITH_AV1_D3D11VA)
+	av1->d3d11vaStream = false;
+#endif
+#if defined(WITH_AV1_VAAPI_DECODE)
+	av1->vaapiStream = false;
+#endif
+	av1->wcStream = false;
+}
+
+/* The decoder of the stream, in the order of decode_order.c, at its first key frame: the
+ * sequence header tells the chroma (AV1 here is 8-bit). The same chroma keeps its choice over a
+ * reset, without the decoders that failed mid-stream. */
+static BOOL av1_choose(FREERDP_AV1_CONTEXT* av1, UINT32 chroma)
+{
+	const BOOL softwareFirst = (av1->backend == FREERDP_AV1_BACKEND_SOFTWARE);
+	const FREERDP_VIDEO_PROFILE profile = { .codec = FREERDP_VIDEO_CODEC_AV1,
+		                                    .chroma = (chroma == 444) ? 444 : 420,
+		                                    .bitDepth = 8,
+		                                    .width = av1->yuvWidth,
+		                                    .height = av1->yuvHeight };
+	const FREERDP_VIDEO_PROFILE* had = freerdp_decode_choice_profile(av1->choice);
+	if (had && (had->chroma == profile.chroma) && (av1->choiceSoftwareFirst == softwareFirst))
+		freerdp_decode_choice_restart(av1->choice);
+	else
+	{
+		freerdp_decode_choice_free(av1->choice);
+		av1->choice = freerdp_decode_choice_new(av1->log, &profile, softwareFirst);
+		av1->choiceSoftwareFirst = softwareFirst;
+		if (!av1->choice)
+			return FALSE;
+	}
+	av1_backends_off(av1);
+	av1->chosen = true;
+	av1->named = false;
+	return freerdp_decode_choice_select(av1->choice, av1_decoder_probe, av1) != nullptr;
+}
+
+/* The chosen decoder failed: the next one of the order, with this temporal unit when it starts
+ * the stream (@p startsHere), else from the next key frame. @return TRUE when the next decoder
+ * takes this temporal unit */
+static BOOL av1_backend_failed(FREERDP_AV1_CONTEXT* av1, BOOL startsHere, const char* why)
+{
+	freerdp_decode_choice_failed(av1->choice, why);
+	av1_backends_off(av1);
+	av1->lastDecode.fellBack = TRUE;
+	av1->lastDecode.hardware = FREERDP_DECODE_HARDWARE_NO; /* the next one proves its own */
+	av1->named = false;
+	if (!freerdp_decode_choice_select(av1->choice, av1_decoder_probe, av1))
+		return FALSE;
+	if (!startsHere)
+	{
+		av1->waitKey = true;
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static INT32 av1_decompress_chosen(FREERDP_AV1_CONTEXT* av1, BOOL keyFrame, const BYTE* pSrcData,
+                                   UINT32 SrcSize, BYTE* pDstData, DWORD DstFormat, UINT32 nDstStep,
+                                   UINT32 nDstWidth, UINT32 nDstHeight,
+                                   const RECTANGLE_16* regionRects, UINT32 numRegionRect);
 
 INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UINT32 SrcSize,
                              BYTE* pDstData, DWORD DstFormat, UINT32 nDstStep, UINT32 nDstWidth,
@@ -1217,6 +1392,51 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 	if (!areRectsValid(av1->log, nDstWidth, nDstHeight, regionRects, numRegionRect))
 		return -2;
 
+	/* the decoder is chosen at a key frame, and one that took over mid-stream starts at one */
+	if ((!av1->chosen || av1->waitKey) && !keyFrame)
+	{
+		av1->lastDecode.status = FREERDP_DECODE_NO_PICTURE;
+		return TRUE;
+	}
+	av1->waitKey = false;
+	if (!av1->chosen && !av1_choose(av1, chroma))
+		return -1;
+	const FREERDP_DECODER_ENTRY* entry = freerdp_decode_choice_current(av1->choice);
+	if (!entry)
+		return -1;
+
+	const INT32 rc =
+	    av1_decompress_chosen(av1, keyFrame, pSrcData, SrcSize, pDstData, DstFormat, nDstStep,
+	                          nDstWidth, nDstHeight, regionRects, numRegionRect);
+
+	/* the first picture proves where the chosen decoder ran and names it once, in one line for
+	 * every codec: "AV1 4:4:4 8-bit decoder: dav1d (software; D3D11VA: <GPU> has no AV1
+	 * Profile 1 (4:4:4) decoder)" */
+	entry = freerdp_decode_choice_current(av1->choice);
+	if (entry)
+	{
+		if ((av1->lastDecode.status == FREERDP_DECODE_PICTURE) && !av1->named &&
+		    (entry->id != FREERDP_DECODER_WEBCODECS)) /* the browser does not say */
+		{
+			av1->named = true;
+			freerdp_decode_choice_proven(
+			    av1->choice,
+			    entry->hardware && (av1->lastDecode.hardware == FREERDP_DECODE_HARDWARE_YES));
+		}
+		av1->lastDecode.backend = entry->name;
+		av1->lastDecode.hardware = freerdp_decode_choice_hardware(av1->choice);
+	}
+	return rc;
+}
+
+static INT32 av1_decompress_chosen(FREERDP_AV1_CONTEXT* av1, BOOL keyFrame, const BYTE* pSrcData,
+                                   UINT32 SrcSize, BYTE* pDstData, DWORD DstFormat, UINT32 nDstStep,
+                                   UINT32 nDstWidth, UINT32 nDstHeight,
+                                   const RECTANGLE_16* regionRects, UINT32 numRegionRect)
+{
+	WINPR_ASSERT(av1);
+	WINPR_UNUSED(keyFrame);
+
 #if defined(WITH_AV1_VIDEOTOOLBOX)
 	if (av1->vt && av1->vtStream)
 	{
@@ -1247,21 +1467,14 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 		if (vrc == AV1_VT_INVALID)
 			return -1;
 
-		/* The software decoder takes the rest of this stream (until the next reset). */
-		av1->vtStream = false;
-		av1->lastDecode.fellBack = TRUE;
-		if (vrc != AV1_VT_UNSUPPORTED)
-		{
-			/* In the middle of the stream: the software decoder has none of its references,
-			 * it only picks up at a new sequence header. */
-			WLog_Print(av1->log, WLOG_WARN,
-			           "VideoToolbox AV1 decode failed (%" PRId32 "), software decoder from the "
-			           "next sequence header",
-			           vrc);
-			return vrc;
-		}
-		/* This temporal unit starts the stream, the software decoder starts with it. */
-		av1->lastDecode.backend = AV1_SOFTWARE_DECODER;
+		/* The next decoder of the order takes the rest of this stream (until the next reset):
+		 * with this temporal unit when it starts the stream (no frame of it was decoded), else
+		 * from the next key frame, as it has none of the references. */
+		char why[64] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(why, sizeof(why), "decode %s (%" PRId32 ")",
+		                (vrc == AV1_VT_UNSUPPORTED) ? "unsupported" : "error", vrc);
+		if (!av1_backend_failed(av1, keyFrame || (vrc == AV1_VT_UNSUPPORTED), why))
+			return (vrc == AV1_VT_UNSUPPORTED) ? -1 : vrc;
 	}
 #endif
 
@@ -1294,21 +1507,14 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 		if (drc == AV1_D3D11VA_INVALID)
 			return -1;
 
-		/* The software decoder takes the rest of this stream (until the next reset). */
-		av1->d3d11vaStream = false;
-		av1->lastDecode.fellBack = TRUE;
-		if (drc != AV1_D3D11VA_UNSUPPORTED)
-		{
-			/* In the middle of the stream: the software decoder has none of its references,
-			 * it only picks up at a new sequence header. */
-			WLog_Print(av1->log, WLOG_WARN,
-			           "D3D11VA AV1 decode failed (%" PRId32 "), software decoder from the "
-			           "next sequence header",
-			           drc);
-			return drc;
-		}
-		/* This temporal unit starts the stream, the software decoder starts with it. */
-		av1->lastDecode.backend = AV1_SOFTWARE_DECODER;
+		/* The next decoder of the order takes the rest of this stream (until the next reset):
+		 * with this temporal unit when it starts the stream (no frame of it was decoded), else
+		 * from the next key frame, as it has none of the references. */
+		char why[64] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(why, sizeof(why), "decode %s (%" PRId32 ")",
+		                (drc == AV1_D3D11VA_UNSUPPORTED) ? "unsupported" : "error", drc);
+		if (!av1_backend_failed(av1, keyFrame || (drc == AV1_D3D11VA_UNSUPPORTED), why))
+			return (drc == AV1_D3D11VA_UNSUPPORTED) ? -1 : drc;
 	}
 #endif
 
@@ -1341,26 +1547,19 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 		if (drc == AV1_VAAPI_INVALID)
 			return -1;
 
-		/* The software decoder takes the rest of this stream (until the next reset). */
-		av1->vaapiStream = false;
-		av1->lastDecode.fellBack = TRUE;
-		if (drc != AV1_VAAPI_UNSUPPORTED)
-		{
-			/* In the middle of the stream: the software decoder has none of its references,
-			 * it only picks up at a new sequence header. */
-			WLog_Print(av1->log, WLOG_WARN,
-			           "VA-API AV1 decode failed (%" PRId32 "), software decoder from the "
-			           "next sequence header",
-			           drc);
-			return drc;
-		}
-		/* This temporal unit starts the stream, the software decoder starts with it. */
-		av1->lastDecode.backend = AV1_SOFTWARE_DECODER;
+		/* The next decoder of the order takes the rest of this stream (until the next reset):
+		 * with this temporal unit when it starts the stream (no frame of it was decoded), else
+		 * from the next key frame, as it has none of the references. */
+		char why[64] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(why, sizeof(why), "decode %s (%" PRId32 ")",
+		                (drc == AV1_VAAPI_UNSUPPORTED) ? "unsupported" : "error", drc);
+		if (!av1_backend_failed(av1, keyFrame || (drc == AV1_VAAPI_UNSUPPORTED), why))
+			return (drc == AV1_VAAPI_UNSUPPORTED) ? -1 : drc;
 	}
 #endif
 
 #if defined(WITH_AV1_WEBCODECS)
-	if (av1->webcodecs > 0)
+	if ((av1->webcodecs > 0) && av1->wcStream)
 	{
 		const INT32 wrc = av1_wc_decode(av1->webcodecs, pSrcData, SrcSize, pDstData, DstFormat,
 		                                nDstStep, nDstWidth, nDstHeight);
@@ -1371,8 +1570,14 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 			av1->lastDecode.status = (wrc > 0) ? FREERDP_DECODE_PICTURE : FREERDP_DECODE_NO_PICTURE;
 			return TRUE;
 		}
-		av1->lastDecode.fellBack = TRUE;
-		/* fall back to the software decoder for the rest of the session */
+		/* the next decoder of the order for the rest of the session, from this temporal unit */
+		if (!av1_backend_failed(av1, TRUE,
+		                        (wrc == AV1_WC_UNSUPPORTED) ? "surface format" : "decode error"))
+		{
+			av1_wc_close(av1->webcodecs);
+			av1->webcodecs = 0;
+			return -1;
+		}
 		if (wrc == AV1_WC_UNSUPPORTED)
 			WLog_Print(av1->log, WLOG_DEBUG, "surface format needs dav1d instead of WebCodecs");
 		else
@@ -1582,6 +1787,10 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 	}
 	else
 	{
+		/* the decoder choice is made again at the stream's first key frame (decode_order.c
+		 * names the decoder once, at its first picture) */
+		av1->chosen = false;
+		av1->waitKey = false;
 #if defined(WITH_AV1_VIDEOTOOLBOX)
 		if (av1->backend == FREERDP_AV1_BACKEND_SOFTWARE)
 		{
@@ -1589,13 +1798,13 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 			av1_vt_free(av1->vt);
 			av1->vt = nullptr;
 			if (!av1->backendLogged)
-				WLog_Print(av1->log, WLOG_INFO, "AV1 decoder: software (/codec-first:software)");
+				WLog_Print(av1->log, WLOG_DEBUG, "AV1 decoder: software (/codec-first:software)");
 			av1->backendLogged = true;
 		}
 		else if (!av1->vt)
 		{
 			av1->vt = av1_vt_new(av1->log);
-			WLog_Print(av1->log, WLOG_INFO, "AV1 decoder: %s",
+			WLog_Print(av1->log, WLOG_DEBUG, "AV1 decoder: %s",
 			           av1->vt ? "VideoToolbox (hardware), software as fallback"
 			                   : "software (no VideoToolbox AV1 decoder)");
 			av1->backendLogged = true;
@@ -1611,7 +1820,7 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 			av1_d3d11va_free(av1->d3d11va);
 			av1->d3d11va = nullptr;
 			if (!av1->backendLogged)
-				WLog_Print(av1->log, WLOG_INFO,
+				WLog_Print(av1->log, WLOG_DEBUG,
 				           "AV1 decoder: " AV1_SOFTWARE_DECODER
 				           " (software; /codec-first:software)");
 			av1->backendLogged = true;
@@ -1624,7 +1833,7 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 				av1->d3d11va = av1_d3d11va_new(av1->log, av1->nDevices ? av1->devices[x]
 				                                                       : AV1_D3D11VA_ANY_ADAPTER);
 			if (av1->d3d11va)
-				WLog_Print(av1->log, WLOG_INFO,
+				WLog_Print(av1->log, WLOG_DEBUG,
 				           "AV1 decoder: D3D11VA %" PRId32 " %s (hardware), " AV1_SOFTWARE_DECODER
 				           " as fallback",
 				           av1_d3d11va_device(av1->d3d11va),
@@ -1634,7 +1843,7 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 				           "AV1 decoder: " AV1_SOFTWARE_DECODER
 				           " (software; no device of /codec-first, /codec-list lists them)");
 			else
-				WLog_Print(av1->log, WLOG_INFO,
+				WLog_Print(av1->log, WLOG_DEBUG,
 				           "AV1 decoder: " AV1_SOFTWARE_DECODER
 				           " (software, no GPU with a D3D11VA AV1 decoder)");
 			av1->backendLogged = true;
@@ -1650,7 +1859,7 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 			av1_vaapi_free(av1->vaapi);
 			av1->vaapi = nullptr;
 			if (!av1->backendLogged)
-				WLog_Print(av1->log, WLOG_INFO,
+				WLog_Print(av1->log, WLOG_DEBUG,
 				           "AV1 decoder: " AV1_SOFTWARE_DECODER
 				           " (software; /codec-first:software)");
 			av1->backendLogged = true;
@@ -1663,7 +1872,7 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 				av1->vaapi =
 				    av1_vaapi_new(av1->log, av1->nDevices ? av1->devices[x] : AV1_VAAPI_ANY_DEVICE);
 			if (av1->vaapi)
-				WLog_Print(av1->log, WLOG_INFO,
+				WLog_Print(av1->log, WLOG_DEBUG,
 				           "AV1 decoder: VA-API %" PRId32 " %s (hardware), " AV1_SOFTWARE_DECODER
 				           " as fallback",
 				           av1_vaapi_device(av1->vaapi), av1_vaapi_name(av1->vaapi));
@@ -1672,7 +1881,7 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 				           "AV1 decoder: " AV1_SOFTWARE_DECODER
 				           " (software; no device of /codec-first, /codec-list lists them)");
 			else
-				WLog_Print(av1->log, WLOG_INFO,
+				WLog_Print(av1->log, WLOG_DEBUG,
 				           "AV1 decoder: " AV1_SOFTWARE_DECODER
 				           " (software, no GPU with a VA-API AV1 decoder)");
 			av1->backendLogged = true;
@@ -1685,7 +1894,7 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 		if (av1->webcodecs == 0)
 		{
 			av1->webcodecs = av1_wc_open();
-			WLog_Print(av1->log, WLOG_INFO, "AV1 decoder: %s",
+			WLog_Print(av1->log, WLOG_DEBUG, "AV1 decoder: %s",
 			           av1->webcodecs > 0 ? "WebCodecs (browser), dav1d as fallback" : "dav1d");
 		}
 #endif
@@ -1790,6 +1999,7 @@ void freerdp_av1_context_free(FREERDP_AV1_CONTEXT* av1)
 #if defined(WITH_AV1_VAAPI_DECODE)
 	av1_vaapi_free(av1->vaapi);
 #endif
+	freerdp_decode_choice_free(av1->choice);
 	winpr_aligned_free(av1->yuvdata[0]);
 	winpr_aligned_free(av1->yuvdata[1]);
 	winpr_aligned_free(av1->yuvdata[2]);
@@ -1892,6 +2102,13 @@ INT32 freerdp_av1_compress(WINPR_ATTR_UNUSED FREERDP_AV1_CONTEXT* av1,
 	           "This build does not support AV1 codec. Recompile with '-DWITH_AOM=ON' or "
 	           "'-DWITH_DAV1D=ON'");
 	return -1;
+}
+
+size_t freerdp_av1_decoder_probe_all(WINPR_ATTR_UNUSED UINT32 chroma,
+                                     WINPR_ATTR_UNUSED FREERDP_DECODE_PROBE_RESULT* results,
+                                     WINPR_ATTR_UNUSED size_t max)
+{
+	return 0;
 }
 
 INT32 freerdp_av1_decompress(WINPR_ATTR_UNUSED FREERDP_AV1_CONTEXT* av1,

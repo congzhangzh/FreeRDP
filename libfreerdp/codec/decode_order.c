@@ -40,6 +40,8 @@
 #define AV2 CODEC_BIT(FREERDP_VIDEO_CODEC_AV2)
 
 /* Every decoder FreeRDP knows: its name, the codecs it implements, hardware or software.
+ * The names are the ones the decoder lines have always used (libavcodec, MediaFoundation,
+ * VideoToolbox, ...): tools read those lines; a name has no space and no parenthesis.
  * Every hardware decoder needs proof: FFmpeg's hardware paths (D3D11VA, D3D12VA, NVDEC, VA-API)
  * can drop to software in get_format without a word, our own AV1 D3D11VA path falls back to
  * dav1d, Media Foundation and VideoToolbox may run on the CPU: the first picture tells. */
@@ -54,22 +56,20 @@ static const struct
 	{ FREERDP_DECODER_NVDEC, "NVDEC", H264 | HEVC | AV1, TRUE, TRUE },
 	{ FREERDP_DECODER_D3D11VA, "D3D11VA", H264 | HEVC | AV1, TRUE, TRUE },
 	{ FREERDP_DECODER_D3D12VA, "D3D12VA", H264 | HEVC | AV1, TRUE, TRUE },
-	{ FREERDP_DECODER_MF_VENDOR, "Media Foundation (GPU vendor)", H264 | HEVC | AV1, TRUE, TRUE },
-	{ FREERDP_DECODER_MF_MICROSOFT, "Media Foundation (Microsoft, GPU)", H264 | HEVC | AV1, TRUE,
-	  TRUE },
+	{ FREERDP_DECODER_MF_VENDOR, "MediaFoundation-vendor", H264 | HEVC | AV1, TRUE, TRUE },
+	{ FREERDP_DECODER_MF_MICROSOFT, "MediaFoundation-D3D11", H264 | HEVC | AV1, TRUE, TRUE },
 	{ FREERDP_DECODER_VAAPI, "VA-API", H264 | HEVC | AV1, TRUE, TRUE },
 	{ FREERDP_DECODER_VIDEOTOOLBOX, "VideoToolbox", H264 | HEVC | AV1, TRUE, TRUE },
 	{ FREERDP_DECODER_MEDIACODEC, "MediaCodec", H264 | HEVC, TRUE, TRUE },
 	{ FREERDP_DECODER_WEBCODECS, "WebCodecs", H264 | HEVC | AV1, TRUE, TRUE },
-	{ FREERDP_DECODER_FFMPEG, "FFmpeg", H264 | HEVC, FALSE, FALSE },
+	{ FREERDP_DECODER_FFMPEG, "libavcodec", H264 | HEVC, FALSE, FALSE },
 	{ FREERDP_DECODER_OPENH264, "OpenH264", H264, FALSE, FALSE },
 	{ FREERDP_DECODER_DAV1D, "dav1d", AV1, FALSE, FALSE },
 	{ FREERDP_DECODER_LIBAOM, "libaom", AV1, FALSE, FALSE },
 	{ FREERDP_DECODER_LIBAVM, "libavm", AV2, FALSE, FALSE },
 	{ FREERDP_DECODER_DAV2D, "dav2d", AV2, FALSE, FALSE },
-	{ FREERDP_DECODER_MF_SOFTWARE, "Media Foundation (Microsoft, software)", H264 | HEVC | AV1,
-	  FALSE, FALSE },
-	{ FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE, "VideoToolbox (software)", H264 | HEVC, FALSE, FALSE },
+	{ FREERDP_DECODER_MF_SOFTWARE, "MediaFoundation", H264 | HEVC | AV1, FALSE, FALSE },
+	{ FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE, "VideoToolbox-software", H264 | HEVC, FALSE, FALSE },
 };
 
 /* The software decoders every platform tries after its hardware ones, third-party first. */
@@ -393,12 +393,11 @@ const char* freerdp_video_profile_text(const FREERDP_VIDEO_PROFILE* profile, cha
 		(void)_snprintf(buffer, size, "unknown");
 		return buffer;
 	}
-	if (profile->codec == FREERDP_VIDEO_CODEC_H264)
-		(void)_snprintf(buffer, size, "H.264");
-	else
-		(void)_snprintf(buffer, size, "%s %s %" PRIu32 "-bit",
-		                freerdp_video_codec_name(profile->codec),
-		                (profile->chroma == 444) ? "4:4:4" : "4:2:0", profile->bitDepth);
+	/* the decoder lines' prefix since they exist: "HEVC", "HEVC 4:4:4 10-bit", "AV1 4:4:4" (4:2:0
+	 * and 8-bit go unsaid) */
+	(void)_snprintf(buffer, size, "%s%s%s", freerdp_video_codec_name(profile->codec),
+	                (profile->chroma == 444) ? " 4:4:4" : "",
+	                (profile->bitDepth > 8) ? " 10-bit" : "");
 	return buffer;
 }
 
@@ -418,6 +417,7 @@ struct s_FREERDP_DECODE_CHOICE
 	size_t current; /* the chosen one, count when none */
 	BOOL proofKnown;
 	BOOL proven;
+	char told[512]; /* the last line told at INFO */
 };
 
 FREERDP_DECODE_CHOICE* freerdp_decode_choice_new_ex(wLog* log, FREERDP_DECODE_PLATFORM platform,
@@ -503,14 +503,16 @@ const FREERDP_DECODER_ENTRY* freerdp_decode_choice_select(FREERDP_DECODE_CHOICE*
 		choice->declined[x] = FALSE;
 		choice->current = x;
 		choice->next = x;
+		/* told at INFO by freerdp_decode_choice_proven(), at the first picture */
 		char line[512] = WINPR_C_ARRAY_INIT;
-		WLog_Print(choice->log, WLOG_INFO, "%s decoder: %s", profile,
+		WLog_Print(choice->log, WLOG_DEBUG, "%s decoder: %s", profile,
 		           freerdp_decode_choice_text(choice, line, sizeof(line)));
 		return &choice->entries[x];
 	}
 	char why[512] = WINPR_C_ARRAY_INIT;
 	declines_text(choice, choice->count, why, sizeof(why));
-	WLog_Print(choice->log, WLOG_WARN, "%s decoder: none takes the stream (%s)", profile,
+	/* an answer, not an error: a codec check asks for every codec; the caller warns in a session */
+	WLog_Print(choice->log, WLOG_DEBUG, "%s decoder: none takes the stream (%s)", profile,
 	           why[0] ? why : "no decoder in this build");
 	return nullptr;
 }
@@ -519,16 +521,43 @@ void freerdp_decode_choice_proven(FREERDP_DECODE_CHOICE* choice, BOOL hardware)
 {
 	if (!choice || (choice->current >= choice->count) || choice->proofKnown)
 		return;
-	choice->proofKnown = TRUE;
-	choice->proven = hardware;
 	const FREERDP_DECODER_ENTRY* e = &choice->entries[choice->current];
-	if (!e->hardware || !e->needsProof)
-		return;
+	choice->proofKnown = TRUE;
+	choice->proven = e->hardware && hardware;
+
+	/* "HEVC 4:2:0 10-bit decoder: D3D11VA (NVIDIA ...) (hardware; ...)": the choice's INFO line,
+	 * again only when it changed (a reset of the same stream chooses the same decoder) */
 	char profile[64] = WINPR_C_ARRAY_INIT;
+	char text[448] = WINPR_C_ARRAY_INIT;
+	char line[512] = WINPR_C_ARRAY_INIT;
 	(void)freerdp_video_profile_text(&choice->profile, profile, sizeof(profile));
-	WLog_Print(choice->log, WLOG_INFO,
-	           "%s decoder: %s runs in %s (its first picture is%s on the GPU)", profile, e->name,
-	           hardware ? "hardware" : "software", hardware ? "" : " not");
+	(void)_snprintf(line, sizeof(line), "%s decoder: %s%s", profile,
+	                freerdp_decode_choice_text(choice, text, sizeof(text)),
+	                (e->hardware && !hardware) ? ", its first picture is not on the GPU" : "");
+	const BOOL same = (strcmp(line, choice->told) == 0);
+	WLog_Print(choice->log, same ? WLOG_DEBUG : WLOG_INFO, "%s", line);
+	(void)_snprintf(choice->told, sizeof(choice->told), "%s", line);
+}
+
+void freerdp_decode_choice_restart(FREERDP_DECODE_CHOICE* choice)
+{
+	if (!choice)
+		return;
+	for (size_t x = 0; x < choice->count; x++)
+	{
+		choice->declined[x] = FALSE;
+		if (!choice->failed[x])
+			choice->text[x][0] = '\0';
+	}
+	choice->next = 0;
+	choice->current = choice->count;
+	choice->proofKnown = FALSE;
+	choice->proven = FALSE;
+}
+
+const FREERDP_VIDEO_PROFILE* freerdp_decode_choice_profile(const FREERDP_DECODE_CHOICE* choice)
+{
+	return choice ? &choice->profile : nullptr;
 }
 
 void freerdp_decode_choice_failed(FREERDP_DECODE_CHOICE* choice, const char* why)
@@ -597,8 +626,10 @@ const char* freerdp_decode_choice_text(const FREERDP_DECODE_CHOICE* choice, char
 			break;
 	}
 	const char* detail = choice->text[choice->current];
-	(void)_snprintf(buffer, size, "%s%s%s (%s%s%s)", e->name, detail[0] ? " " : "", detail, where,
-	                why[0] ? "; " : "", why);
+	/* "D3D11VA 0 NVIDIA ... (hardware)", "dav1d (software), D3D11VA: <why>; ...": the shape the
+	 * decoder lines always had ("<name> (<where>)", then what decided after a comma) */
+	(void)_snprintf(buffer, size, "%s%s%s (%s)%s%s", e->name, detail[0] ? " " : "", detail, where,
+	                why[0] ? ", " : "", why);
 	return buffer;
 }
 

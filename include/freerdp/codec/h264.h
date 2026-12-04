@@ -26,6 +26,7 @@
 #include <freerdp/types.h>
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/codec/decode_result.h>
+#include <freerdp/codec/decode_order.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -176,6 +177,17 @@ extern "C"
 	                                              FREERDP_ENCODE_INFO* info);
 
 	FREERDP_API void h264_context_free(H264_CONTEXT* h264);
+
+	/** @brief /codec-list: ask every H.264 or HEVC decoder of this build, in the order a session
+	 *  tries them, whether it takes a 1920x1080 stream of the profile (each opened, then closed)
+	 *  @param hevc HEVC, else H.264 (AVC420; AVC444 is two of them)
+	 *  @param hevc444 HEVC 4:4:4
+	 *  @param bitDepth HEVC 8 or 10
+	 *  @return the number of decoders asked (more than max: results holds the first max)
+	 *  @since version 3.34.0
+	 */
+	FREERDP_API size_t h264_decoder_probe_all(BOOL hevc, BOOL hevc444, UINT32 bitDepth,
+	                                          FREERDP_DECODE_PROBE_RESULT* results, size_t max);
 
 	WINPR_ATTR_MALLOC(h264_context_free, 1)
 	WINPR_ATTR_NODISCARD

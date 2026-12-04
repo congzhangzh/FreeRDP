@@ -223,9 +223,11 @@ extern "C"
 	FREERDP_API void freerdp_decode_choice_free(FREERDP_DECODE_CHOICE* choice);
 
 	/** @brief Probe the decoders from the current one on, in order; the first that takes the
-	 *  stream is chosen and told once at INFO with the reasons the earlier ones declined.
+	 *  stream is chosen (at DEBUG, each decline too); freerdp_decode_choice_proven() tells it at
+	 *  INFO with the reasons the earlier ones declined, at its first picture.
 	 *  After freerdp_decode_choice_failed(), it goes on with the next decoder.
-	 *  @return the chosen decoder, \b nullptr when none takes the stream (told at WARN)
+	 *  @return the chosen decoder, \b nullptr when none takes the stream (told at DEBUG with every
+	 *          reason: a codec check asks for every codec, the caller warns in a session)
 	 *  @since version 3.34.0
 	 */
 	FREERDP_API const FREERDP_DECODER_ENTRY*
@@ -233,8 +235,9 @@ extern "C"
 	                             void* context);
 
 	/** @brief The chosen decoder's first picture tells where it ran (a GPU frame, a GPU
-	 *  texture, VideoToolbox's answer). Until then a decoder that needs proof is not called
-	 *  hardware; the answer is told once at INFO, later calls are ignored.
+	 *  texture, VideoToolbox's answer; FALSE for a software decoder). Until then a decoder that
+	 *  needs proof is not called hardware. The choice is told at INFO here, once per selection,
+	 *  and again after a restart only when the line changed; later calls are ignored.
 	 *  @since version 3.34.0
 	 */
 	FREERDP_API void freerdp_decode_choice_proven(FREERDP_DECODE_CHOICE* choice, BOOL hardware);
@@ -245,6 +248,19 @@ extern "C"
 	 *  @since version 3.34.0
 	 */
 	FREERDP_API void freerdp_decode_choice_failed(FREERDP_DECODE_CHOICE* choice, const char* why);
+
+	/** @brief Start the choice over for the same stream after a reset: every decoder is asked
+	 *  again, except the ones that failed mid-stream
+	 *  @since version 3.34.0
+	 */
+	FREERDP_API void freerdp_decode_choice_restart(FREERDP_DECODE_CHOICE* choice);
+
+	/** @brief The profile the choice was made for
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API const FREERDP_VIDEO_PROFILE*
+	freerdp_decode_choice_profile(const FREERDP_DECODE_CHOICE* choice);
 
 	/** @brief The chosen decoder, \b nullptr before a select or after a failure */
 	FREERDP_API const FREERDP_DECODER_ENTRY*

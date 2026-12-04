@@ -1453,10 +1453,18 @@ static BOOL mf_init(H264_CONTEXT* h264)
 
 	WINPR_ASSERT(h264);
 
+	/* a decoder: Microsoft's decoder on the CPU (no D3D device given), the last of the order */
+	if (!h264->Compressor && (h264->decoderWanted != FREERDP_DECODER_MF_SOFTWARE))
+	{
+		h264_decoder_text(h264, "not in this build");
+		return FALSE;
+	}
+
 	/* the output types are 4:2:0 only (IYUV, NV12): leave HEVC 4:4:4 to the next subsystem */
 	if (h264->hevc444)
 	{
 		WLog_Print(h264->log, WLOG_DEBUG, "MediaFoundation has no HEVC 4:4:4, not used");
+		h264_decoder_text(h264, "no 4:4:4 output (IYUV, NV12 only)");
 		return FALSE;
 	}
 
