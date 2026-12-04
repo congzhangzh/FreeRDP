@@ -224,11 +224,13 @@ class SdlOverlayPainter
 	{
 		TTF_Text* label = nullptr;
 		TTF_Text* value = nullptr;
+		bool title = false; /**< the part's title: label only, across the part */
 	};
 
 	void clear();
 	[[nodiscard]] bool rebuild(const SdlOverlay& overlay, float scale);
-	[[nodiscard]] std::vector<Cell> cells(const std::vector<sdl::overlay::Row>& rows);
+	[[nodiscard]] std::vector<Cell> cells(const std::vector<sdl::overlay::Row>& rows,
+	                                      const char* title);
 	void drawPanel(const std::vector<Cell>& list, const sdl::overlay::Box& where);
 	[[nodiscard]] SDL_FPoint panelSize(const std::vector<Cell>& list, float& labelWidth) const;
 

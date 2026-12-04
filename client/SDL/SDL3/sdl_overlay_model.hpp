@@ -41,6 +41,8 @@ namespace sdl::overlay
 		uint32_t desktopHeight = 0;
 		/** decoder backend names, by codec label ("AVC420", "AV1"), empty if none decoded */
 		std::vector<std::pair<std::string, std::string>> backends;
+		/** codec id -> why its stream is not on the GPU (rdpgfx_stats_decoder_note) */
+		std::vector<std::pair<std::string, std::string>> notes;
 		/** the information strings by name (SERVER_HOSTNAME, ...), only those the session has */
 		std::vector<std::pair<std::string, std::string>> strings;
 	};
@@ -160,7 +162,17 @@ namespace sdl::overlay
 	 * server does not tell its abilities. */
 	constexpr uint64_t abilitiesWaitSeconds = 10;
 
-	/** The server part's ability rows: "Live" (livePair) and "This server can", one row per
+	/** The overlay's three parts, each with its title on its first line. */
+	inline constexpr const char* liveTitle = "Live: this session now";
+	inline constexpr const char* serverTitle = "Server: what it is and can";
+	inline constexpr const char* clientTitle = "This client: what it is and can";
+
+	/** The Live part's first row: the server's encoder » this client's decoder of the stream
+	 *  now ("Encoder » decoder", "HEVC 4:4:4 10-bit: Kvazaar (software) » libavcodec
+	 *  (software)"); none before the server tells its encoder. */
+	[[nodiscard]] std::vector<Row> liveRows(const Names& names, const Reading& now);
+
+	/** The server part's ability rows: "This server can", one row per
 	 * entry, those this client cannot decode marked. A server that told nothing: "this server
 	 * doesn't tell its abilities", once that is clear (its first statistics report came, or
 	 * abilitiesWaitSeconds passed without its statistics channel); before that, no row. The

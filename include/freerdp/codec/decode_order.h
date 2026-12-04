@@ -274,9 +274,20 @@ extern "C"
 	FREERDP_API FREERDP_DECODE_HARDWARE
 	freerdp_decode_choice_hardware(const FREERDP_DECODE_CHOICE* choice);
 
-	/** @brief The choice as one line, for the log, the overlay and /codec-list:
+	/** @brief Why the stream is not decoded on the GPU, in a few words that never change, for an
+	 *  overlay ("no GPU decoder takes this profile", "the GPU decoder failed",
+	 *  "/codec-first:software", "no GPU decoder in this build", "its pictures are not on the
+	 *  GPU"); the line of freerdp_decode_choice_text() says the details
+	 *  @return a string valid for the lifetime of the process, \b nullptr when the chosen decoder
+	 *  runs on the GPU, is not proven yet, or none is chosen
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API const char* freerdp_decode_choice_note(const FREERDP_DECODE_CHOICE* choice);
+
+	/** @brief The choice as one line, for the log and /codec-list:
 	 *  "D3D11VA NVIDIA GeForce RTX 5070 Laptop GPU (hardware)" or
-	 *  "dav1d (software; D3D11VA: <why>; D3D12VA: <why>)"
+	 *  "dav1d (software), D3D11VA: <why>; D3D12VA: <why>"
 	 *  @return buffer
 	 *  @since version 3.34.0
 	 */

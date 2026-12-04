@@ -84,12 +84,10 @@ static void statsRead(rdpContext* context, sdl::overlay::Reading& reading)
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
 		{ "AV1", RDPGFX_CODECID_AV1 },
 #endif
-		{ "AVC420", RDPGFX_CODECID_AVC420 },
-		{ "AVC444", RDPGFX_CODECID_AVC444 },
+		{ "AVC420", RDPGFX_CODECID_AVC420 },     { "AVC444", RDPGFX_CODECID_AVC444 },
 		{ "AVC444v2", RDPGFX_CODECID_AVC444v2 },
 #if defined(WITH_GFX_AZURE)
-		{ "HEVC420", RDPGFX_CODECID_HEVC420 },
-		{ "HEVC444", RDPGFX_CODECID_HEVC444 },
+		{ "HEVC420", RDPGFX_CODECID_HEVC420 },   { "HEVC444", RDPGFX_CODECID_HEVC444 },
 #endif
 	};
 	for (const auto& [label, codecId] : ids)
@@ -97,6 +95,9 @@ static void statsRead(rdpContext* context, sdl::overlay::Reading& reading)
 		const char* backend = rdpgfx_stats_decoder_backend(gfx, codecId);
 		if (backend)
 			reading.backends.emplace_back(label, backend);
+		const char* note = rdpgfx_stats_decoder_note(gfx, codecId);
+		if (note)
+			reading.notes.emplace_back(label, note);
 	}
 }
 
@@ -625,7 +626,7 @@ bool SdlOverlay::update(int windowWidth, int windowHeight, const char* rendererN
 	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - since)
 	        .count());
 
-	/* abilities first: what each end can, and the pair in use */
+	/* This client and Server: what each end is and can */
 	const auto can = clientAbilities(_sdl->context());
 	_left = _client;
 	const auto decoders = sdl::overlay::clientAbilityRows(names, *reading, can);
@@ -635,7 +636,10 @@ bool SdlOverlay::update(int windowWidth, int windowHeight, const char* rendererN
 	_server.insert(_server.end(), screens.begin(), screens.end());
 	const auto server = sdl::overlay::serverRows(names, *reading);
 	_server.insert(_server.end(), server.begin(), server.end());
-	_right = sdl::overlay::realtimeRows(names, *reading, _history.latest(), view);
+	/* Live: the pair in use, then the numbers of now and the averages */
+	_right = sdl::overlay::liveRows(names, *reading);
+	for (auto& row : sdl::overlay::realtimeRows(names, *reading, _history.latest(), view))
+		_right.push_back(std::move(row));
 	_history.add(std::move(*reading));
 	const sdl::overlay::Reading* latest = _history.latest();
 	for (auto& row : sdl::overlay::averageRows(names, _history))
@@ -725,9 +729,19 @@ void SdlOverlayPainter::clear()
 }
 
 std::vector<SdlOverlayPainter::Cell>
-SdlOverlayPainter::cells(const std::vector<sdl::overlay::Row>& rows)
+SdlOverlayPainter::cells(const std::vector<sdl::overlay::Row>& rows, const char* title)
 {
 	std::vector<Cell> list;
+	/* a part with rows starts with its title, across the part, brighter than its labels */
+	if (!rows.empty() && title)
+	{
+		Cell cell;
+		cell.title = true;
+		cell.label = TTF_CreateText(_engine, _font, title, 0);
+		if (cell.label)
+			std::ignore = TTF_SetTextColor(cell.label, 0x8C, 0xD2, 0xFF, 0xFF);
+		list.push_back(cell);
+	}
 	for (const auto& row : rows)
 	{
 		Cell cell;
@@ -771,9 +785,9 @@ bool SdlOverlayPainter::rebuild(const SdlOverlay& overlay, float scale)
 		std::ignore = TTF_SetFontSize(_font, points * scale);
 
 	clear();
-	_left = cells(overlay.left());
-	_server = cells(overlay.server());
-	_right = cells(overlay.right());
+	_left = cells(overlay.left(), sdl::overlay::clientTitle);
+	_server = cells(overlay.server(), sdl::overlay::serverTitle);
+	_right = cells(overlay.right(), sdl::overlay::liveTitle);
 	_scale = scale;
 	_generation = overlay.generation();
 	return true;
@@ -783,10 +797,17 @@ SDL_FPoint SdlOverlayPainter::panelSize(const std::vector<Cell>& list, float& la
 {
 	labelWidth = 0;
 	float valueWidth = 0;
+	float titleWidth = 0;
 	for (const auto& cell : list)
 	{
 		int w = 0;
 		int h = 0;
+		if (cell.title)
+		{
+			if (cell.label && TTF_GetTextSize(cell.label, &w, &h))
+				titleWidth = std::max(titleWidth, static_cast<float>(w));
+			continue;
+		}
 		if (cell.label && TTF_GetTextSize(cell.label, &w, &h))
 			labelWidth = std::max(labelWidth, static_cast<float>(w));
 		if (cell.value && TTF_GetTextSize(cell.value, &w, &h))
@@ -795,7 +816,7 @@ SDL_FPoint SdlOverlayPainter::panelSize(const std::vector<Cell>& list, float& la
 	const float gap = 12.0F * _scale;
 	const float pad = 8.0F * _scale;
 	const auto lines = static_cast<float>(list.size());
-	return { pad + labelWidth + gap + valueWidth + pad,
+	return { pad + std::max(labelWidth + gap + valueWidth, titleWidth) + pad,
 		     pad + (lines * static_cast<float>(TTF_GetFontLineSkip(_font))) + pad };
 }
 

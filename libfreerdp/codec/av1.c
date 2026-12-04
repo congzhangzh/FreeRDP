@@ -1425,6 +1425,7 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 		}
 		av1->lastDecode.backend = entry->name;
 		av1->lastDecode.hardware = freerdp_decode_choice_hardware(av1->choice);
+		av1->lastDecode.note = freerdp_decode_choice_note(av1->choice);
 	}
 	return rc;
 }

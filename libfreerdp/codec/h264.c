@@ -199,6 +199,7 @@ static int log_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSi
 			return status;
 		h264->lastDecode.backend = h264->decoderName;
 		h264->lastDecode.hardware = freerdp_decode_choice_hardware(h264->choice);
+		h264->lastDecode.note = freerdp_decode_choice_note(h264->choice);
 		h264->waitKey = TRUE;
 		if (!keyFrame)
 			return status;
@@ -346,7 +347,8 @@ static void h264_last_decode_begin(H264_CONTEXT* h264, BOOL keyFrame)
 		                                           : h264->decoderHardware,
 		                                   .backend = h264->decoderName ? h264->decoderName
 		                                              : h264->subsystem ? h264->subsystem->name
-		                                                                : nullptr };
+		                                                                : nullptr,
+		                                   .note = freerdp_decode_choice_note(h264->choice) };
 	h264->lastDecode = result;
 }
 
@@ -381,6 +383,7 @@ static void h264_last_decode_picture(H264_CONTEXT* h264)
 	freerdp_decode_choice_proven(h264->choice,
 	                             h264->decoderHardware == FREERDP_DECODE_HARDWARE_YES);
 	h264->lastDecode.hardware = freerdp_decode_choice_hardware(h264->choice);
+	h264->lastDecode.note = freerdp_decode_choice_note(h264->choice);
 }
 
 INT32 h26X_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize, BYTE* pDstData,
