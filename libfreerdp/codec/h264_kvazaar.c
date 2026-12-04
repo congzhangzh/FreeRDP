@@ -319,6 +319,7 @@ static BOOL kvazaar_init(H264_CONTEXT* h264)
 	{
 		WLog_Print(h264->log, WLOG_DEBUG, "Kvazaar was built without %" PRIu32 "-bit encoding",
 		           h264->hevcBitDepth);
+		h264_decoder_text(h264, "built without %" PRIu32 "-bit", h264->hevcBitDepth);
 		return FALSE;
 	}
 
