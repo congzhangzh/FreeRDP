@@ -1877,6 +1877,116 @@ static inline UINT32 rdpgfx_estimate_h264_avc420(RDPGFX_AVC420_BITMAP_STREAM* ha
 	       havc420->length;
 }
 
+/* A frame's damage as a region, for the codecs that encode the whole picture but tell the
+ * client which part changed (AV1, AV2): region in the copy's coordinates, (dx, dy) the
+ * surface's origin in them */
+typedef struct
+{
+	const REGION16* region;
+	INT32 dx;
+	INT32 dy;
+} SHADOW_AV_DAMAGE;
+
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
+/* AV1 and AV2 encode the whole picture, and their encoders name all of it in the metablock: the
+ * client then redraws the whole screen on every frame, which keeps a software client's drawing
+ * busy (keys wait behind it) for a change of one letter. Name what changed instead: this frame's
+ * damage with that of the frames before it (SHADOW_AV_DAMAGE_FRAMES), as the encoder goes on
+ * sharpening a changed part over the next frames and the client must show that too. The whole
+ * picture still goes out for a new client surface, the first frame of a stream, and every
+ * SHADOW_AV_FULL_EVERY frames. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_av_region(rdpShadowEncoder* encoder, const SHADOW_AV_DAMAGE* damage,
+                                    UINT16 width, UINT16 height, RDPGFX_H264_METABLOCK* meta)
+{
+	WINPR_ASSERT(encoder);
+	WINPR_ASSERT(meta);
+
+	const RECTANGLE_16 all = { .left = 0, .top = 0, .right = width, .bottom = height };
+	REGION16* slot = &encoder->avDamage[encoder->avDamageNext];
+	encoder->avDamageNext = (encoder->avDamageNext + 1) % ARRAYSIZE(encoder->avDamage);
+	region16_clear(slot);
+
+	if (!damage || !damage->region || encoder->avFullNext || (encoder->avFramesToFull == 0))
+	{
+		encoder->avFullNext = FALSE;
+		encoder->avFramesToFull = SHADOW_AV_FULL_EVERY;
+		if (!region16_union_rect(slot, slot, &all))
+			return FALSE;
+	}
+	else
+	{
+		encoder->avFramesToFull--;
+		UINT32 count = 0;
+		const RECTANGLE_16* rects = region16_rects(damage->region, &count);
+		for (UINT32 x = 0; x < count; x++)
+		{
+			const INT32 left = MAX(0, rects[x].left - damage->dx);
+			const INT32 top = MAX(0, rects[x].top - damage->dy);
+			const INT32 right = MIN(width, rects[x].right - damage->dx);
+			const INT32 bottom = MIN(height, rects[x].bottom - damage->dy);
+			if ((left >= right) || (top >= bottom))
+				continue;
+			const RECTANGLE_16 rect = { .left = (UINT16)left,
+				                        .top = (UINT16)top,
+				                        .right = (UINT16)right,
+				                        .bottom = (UINT16)bottom };
+			if (!region16_union_rect(slot, slot, &rect))
+				return FALSE;
+		}
+	}
+
+	BOOL rc = FALSE;
+	REGION16 named;
+	region16_init(&named);
+	for (size_t index = 0; index < ARRAYSIZE(encoder->avDamage); index++)
+	{
+		UINT32 count = 0;
+		const RECTANGLE_16* rects = region16_rects(&encoder->avDamage[index], &count);
+		for (UINT32 x = 0; x < count; x++)
+		{
+			if (!region16_union_rect(&named, &named, &rects[x]))
+				goto out;
+		}
+	}
+
+	{
+		UINT32 count = 0;
+		const RECTANGLE_16* rects = region16_rects(&named, &count);
+		if (count == 0)
+		{
+			rc = TRUE; /* nothing to name: the encoder's whole picture stays */
+			goto out;
+		}
+
+		RECTANGLE_16* regionRects = calloc(count, sizeof(RECTANGLE_16));
+		RDPGFX_H264_QUANT_QUALITY* quality = calloc(count, sizeof(RDPGFX_H264_QUANT_QUALITY));
+		if (!regionRects || !quality)
+		{
+			free(regionRects);
+			free(quality);
+			goto out;
+		}
+		for (UINT32 x = 0; x < count; x++)
+		{
+			regionRects[x] = rects[x];
+			if (meta->quantQualityVals && (meta->numRegionRects > 0))
+				quality[x] = meta->quantQualityVals[0];
+		}
+		free(meta->regionRects);
+		free(meta->quantQualityVals);
+		meta->regionRects = regionRects;
+		meta->quantQualityVals = quality;
+		meta->numRegionRects = count;
+		rc = TRUE;
+	}
+
+out:
+	region16_uninit(&named);
+	return rc;
+}
+#endif
+
 #if defined(WITH_GFX_AV1)
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_av1_enabled(const rdpShadowClient* client)
@@ -1889,7 +1999,8 @@ static BOOL shadow_client_av1_enabled(const rdpShadowClient* client)
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_send_av1(rdpShadowClient* client, const BYTE* pSrcData, UINT32 nSrcStep,
                                    UINT32 SrcFormat, UINT16 nWidth, UINT16 nHeight,
-                                   const RECTANGLE_16* damage, RDPGFX_SURFACE_COMMAND* cmd,
+                                   const RECTANGLE_16* damage, const SHADOW_AV_DAMAGE* avDamage,
+                                   RDPGFX_SURFACE_COMMAND* cmd,
                                    const RDPGFX_START_FRAME_PDU* cmdstart,
                                    const RDPGFX_END_FRAME_PDU* cmdend)
 {
@@ -1923,6 +2034,11 @@ static BOOL shadow_client_send_av1(rdpShadowClient* client, const BYTE* pSrcData
 	}
 
 	/* rc > 0 means new data */
+	if ((rc > 0) && !shadow_client_av_region(encoder, avDamage, nWidth, nHeight, &avc420.meta))
+	{
+		free_h264_metablock(&avc420.meta);
+		return FALSE;
+	}
 	if (rc > 0)
 	{
 		cmd->codecId = RDPGFX_CODECID_AV1;
@@ -1946,7 +2062,7 @@ static BOOL shadow_client_send_av1(rdpShadowClient* client, const BYTE* pSrcData
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_send_av2(rdpShadowClient* client, const BYTE* pSrcData, UINT32 nSrcStep,
                                    UINT32 SrcFormat, UINT16 nWidth, UINT16 nHeight,
-                                   RDPGFX_SURFACE_COMMAND* cmd,
+                                   const SHADOW_AV_DAMAGE* avDamage, RDPGFX_SURFACE_COMMAND* cmd,
                                    const RDPGFX_START_FRAME_PDU* cmdstart,
                                    const RDPGFX_END_FRAME_PDU* cmdend)
 {
@@ -1987,6 +2103,11 @@ static BOOL shadow_client_send_av2(rdpShadowClient* client, const BYTE* pSrcData
 	}
 
 	/* rc > 0 means new data */
+	if ((rc > 0) && !shadow_client_av_region(encoder, avDamage, nWidth, nHeight, &avc420.meta))
+	{
+		free_h264_metablock(&avc420.meta);
+		return FALSE;
+	}
 	if (rc > 0)
 	{
 		/* AV2 uses the AV1 codec ID, the RDPGFX_CAPVERSION_FRDP_2 caps tell them apart */
@@ -2553,7 +2674,8 @@ static BOOL shadow_client_encode_surface_gfx(rdpShadowClient* client, const BYTE
                                              UINT32 nSrcStep, UINT32 SrcFormat, UINT16 nXSrc,
                                              UINT16 nYSrc, UINT16 nWidth, UINT16 nHeight,
                                              UINT16 srcWidth, UINT16 srcHeight,
-                                             const RECTANGLE_16* damage)
+                                             const RECTANGLE_16* damage,
+                                             const SHADOW_AV_DAMAGE* avDamage)
 {
 	const rdpContext* context = (const rdpContext*)client;
 	RDPGFX_SURFACE_COMMAND cmd = WINPR_C_ARRAY_INIT;
@@ -2581,6 +2703,7 @@ static BOOL shadow_client_encode_surface_gfx(rdpShadowClient* client, const BYTE
 		 * invalidate the RFX dirty skip snapshot so the next frame is
 		 * encoded in full. */
 		shadow_rfx_invalidate_snapshot(encoder);
+		encoder->avFullNext = TRUE; /* a new client surface: AV1/AV2 name all of it */
 		client->first_frame = FALSE;
 	}
 
@@ -2609,14 +2732,15 @@ static BOOL shadow_client_encode_surface_gfx(rdpShadowClient* client, const BYTE
 				if (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV2) &&
 				    (client->confirmedCaps.version == RDPGFX_CAPVERSION_FRDP_2))
 					return shadow_client_send_av2(client, pSrcData, nSrcStep, SrcFormat, nWidth,
-					                              nHeight, &cmd, &cmdstart, &cmdend);
+					                              nHeight, avDamage, &cmd, &cmdstart, &cmdend);
 				break;
 #endif
 #if defined(WITH_GFX_AV1)
 			case SHADOW_GFX_CODEC_AV1:
 				if (shadow_client_av1_enabled(client))
 					return shadow_client_send_av1(client, pSrcData, nSrcStep, SrcFormat, nWidth,
-					                              nHeight, damage, &cmd, &cmdstart, &cmdend);
+					                              nHeight, damage, avDamage, &cmd, &cmdstart,
+					                              &cmdend);
 				break;
 #endif
 #if defined(WITH_GFX_AZURE)
@@ -2682,7 +2806,8 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
                                            UINT32 nSrcStep, UINT32 SrcFormat, UINT16 nXSrc,
                                            UINT16 nYSrc, UINT16 nWidth, UINT16 nHeight,
                                            UINT16 srcWidth, UINT16 srcHeight,
-                                           const RECTANGLE_16* damage)
+                                           const RECTANGLE_16* damage,
+                                           const SHADOW_AV_DAMAGE* avDamage)
 {
 	if (!client || !client->encoder)
 		return FALSE;
@@ -2692,7 +2817,7 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 	const UINT64 start = winpr_GetTickCount64NS();
 	const BOOL rc =
 	    shadow_client_encode_surface_gfx(client, pSrcData, nSrcStep, SrcFormat, nXSrc, nYSrc,
-	                                     nWidth, nHeight, srcWidth, srcHeight, damage);
+	                                     nWidth, nHeight, srcWidth, srcHeight, damage, avDamage);
 	if (rc && encoder->gfxFrameOut)
 	{
 		const UINT64 end = winpr_GetTickCount64NS();
@@ -2726,6 +2851,7 @@ static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const BYTE* 
 			if (codec->rfx && !rfx_context_reset(codec->rfx, codec->width, codec->height))
 				return FALSE;
 			shadow_rfx_invalidate_snapshot(codec);
+			codec->avFullNext = TRUE;
 		}
 		client->first_frame = FALSE;
 	}
@@ -2760,12 +2886,14 @@ static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const BYTE* 
 			                          .bottom = extents->bottom - y };
 		const BYTE* data = &pSrcData[1ull * y * nSrcStep + 4ull * x];
 
+		const SHADOW_AV_DAMAGE avDamage = { .region = &part, .dx = x, .dy = y };
 		encoder->roundSurfaceId = output->surfaceId;
 		encoder->roundCodec = output->encoder;
 		rc = shadow_client_encode_surface_gfx(
 		    client, data, nSrcStep, SrcFormat, fullframegfx ? 0 : damage.left,
 		    fullframegfx ? 0 : damage.top, fullframegfx ? width : (damage.right - damage.left),
-		    fullframegfx ? height : (damage.bottom - damage.top), width, height, &damage);
+		    fullframegfx ? height : (damage.bottom - damage.top), width, height, &damage,
+		    &avDamage);
 	}
 	region16_uninit(&part);
 
@@ -3660,10 +3788,19 @@ static BOOL shadow_client_send_copy(rdpShadowClient* client, SHADOW_GFX_STATUS* 
 			WINPR_ASSERT(nWidth <= UINT16_MAX);
 			WINPR_ASSERT(nHeight >= 0);
 			WINPR_ASSERT(nHeight <= UINT16_MAX);
+			/* the damage region in the client surface's coordinates (a shared sub
+			 * rectangle starts at the surface's origin) */
+			const rdpShadowServer* server = client->server;
+			WINPR_ASSERT(server);
+			const SHADOW_AV_DAMAGE avDamage = {
+				.region = invalidRegion,
+				.dx = server->shareSubRect ? server->subRect.left : 0,
+				.dy = server->shareSubRect ? server->subRect.top : 0
+			};
 			ret = shadow_client_send_surface_gfx(
 			    client, pSrcData, nSrcStep, SrcFormat, fullframegfx ? 0 : (UINT16)nXSrc,
 			    fullframegfx ? 0 : (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight,
-			    (UINT16)copy->width, (UINT16)copy->height, &damage);
+			    (UINT16)copy->width, (UINT16)copy->height, &damage, &avDamage);
 		}
 		else
 		{

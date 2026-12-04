@@ -756,6 +756,13 @@ static int shadow_encoder_uninit(rdpShadowEncoder* encoder)
 	encoder->gfxSnapshotHeight = 0;
 	encoder->gfxSnapshotStep = 0;
 
+	/* a new AV1/AV2 stream starts from a whole picture */
+	for (size_t x = 0; x < ARRAYSIZE(encoder->avDamage); x++)
+		region16_uninit(&encoder->avDamage[x]);
+	encoder->avDamageNext = 0;
+	encoder->avFramesToFull = 0;
+	encoder->avFullNext = TRUE;
+
 	return 1;
 }
 
