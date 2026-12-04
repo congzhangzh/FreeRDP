@@ -14,6 +14,7 @@ set(CODEC_SRCS
     bulk.h
     dsp.c
     decode_order.c
+    encode_floor.c
     color.c
     color.h
     audio.c

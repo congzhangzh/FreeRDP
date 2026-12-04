@@ -81,6 +81,9 @@ extern "C"
 		H264_CONTEXT_OPTION_DECODED_BIT_DEPTH, /** get only: bits per sample of the last decoded
 		                                          picture, 0 before the first @since version 3.35.0
 		                                        */
+		H264_CONTEXT_OPTION_SOFTWARE_ENCODER,  /** an encoder: pass every hardware encoder by (the
+		                                          software reference of the quality floor,
+		                                          encode_floor.h) @since version 3.35.0 */
 	} H264_CONTEXT_OPTION;
 
 	FREERDP_API void free_h264_metablock(RDPGFX_H264_METABLOCK* meta);
