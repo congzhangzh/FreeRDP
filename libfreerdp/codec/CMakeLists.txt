@@ -89,8 +89,13 @@ endif()
 if(WITH_GFX_AZURE)
   include(WarnExperimental)
   warn_experimental("HEVC codec support for GFX channel" "-DWITH_GFX_AZURE=OFF")
-  # the DXVA HEVC profiles by name (D3D11VA's probe on Windows; pure, tested everywhere)
-  list(APPEND CODEC_SRCS hevc.c dxva_hevc.c dxva_hevc.h)
+  list(APPEND CODEC_SRCS hevc.c)
+endif()
+
+if(WITH_GFX_AZURE OR (WIN32 AND WITH_VIDEO_FFMPEG AND WITH_FFMPEG_HWACCEL))
+  # the DXVA H.264 and HEVC profiles by name (the D3D11VA and D3D12VA probes on Windows; pure,
+  # tested everywhere)
+  list(APPEND CODEC_SRCS dxva_hevc.c dxva_hevc.h)
 endif()
 
 set(CODEC_SSE3_SRCS sse/rfx_sse2.c sse/rfx_sse2.h sse/nsc_sse2.c sse/nsc_sse2.h)
@@ -435,10 +440,12 @@ if(WITH_VIDEO_FFMPEG)
   endif()
 
   set(CODEC_SRCS ${CODEC_SRCS} h264_ffmpeg.c)
-  if(WIN32 AND WITH_FFMPEG_HWACCEL AND WITH_GFX_AZURE)
-    # HEVC 4:2:0 on the GPU through FFmpeg's D3D11VA: the probe of the GPU's DXVA profiles
-    list(APPEND CODEC_SRCS h264_d3d11va.c h264_d3d11va.h)
-    list(APPEND CODEC_LIBS dxguid)
+  if(WIN32 AND WITH_FFMPEG_HWACCEL)
+    # H.264 and HEVC on the GPU through FFmpeg's D3D11VA and D3D12VA: the probes of what the
+    # GPU decodes (DXVA profiles; D3D12 Video Decode support)
+    list(APPEND CODEC_SRCS h264_d3d11va.c h264_d3d11va.h h264_d3d12va_decode.c
+         h264_d3d12va_decode.h)
+    list(APPEND CODEC_LIBS dxguid dxgi)
   endif()
   include_directories(SYSTEM ${FFMPEG_INCLUDE_DIRS})
   list(APPEND CODEC_LIBS ${FFMPEG_LIBRARIES})

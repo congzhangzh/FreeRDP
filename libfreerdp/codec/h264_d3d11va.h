@@ -25,16 +25,17 @@
 
 #include <freerdp/api.h>
 
-/** What the GPU behind FFmpeg's D3D11VA device decodes of HEVC (ID3D11VideoDevice's decoder
- *  profiles), and its name. @p device and @p videoDevice: AVD3D11VADeviceContext's ID3D11Device
- *  and ID3D11VideoDevice (void* here, so this header needs no Windows one).
+/** What the GPU behind FFmpeg's D3D11VA device decodes of HEVC or H.264 (ID3D11VideoDevice's
+ *  decoder profiles), and its name. @p device and @p videoDevice: AVD3D11VADeviceContext's
+ *  ID3D11Device and ID3D11VideoDevice (void* here, so this header needs no Windows one).
+ *  @param hevc HEVC, else H.264 (@p bitDepth and @p i444 count for HEVC only)
  *  @param adapter the adapter's name, UTF-8 ("" when it does not say)
- *  @param profiles its HEVC profiles by name ("Main, Main 10, Main 4:4:4"; "none")
- *  @return TRUE when it has the profile FFmpeg's D3D11VA decodes for @p bitDepth and @p i444
- *          (dxva_hevc_wanted(): Main, Main 10, Main 4:4:4, Main 10 4:4:4) */
+ *  @param profiles the codec's profiles by name ("Main, Main 10, Main 4:4:4"; "H.264"; "none")
+ *  @return TRUE when it has the profile FFmpeg's D3D11VA decodes the stream with
+ *          (dxva_wanted(): H.264; HEVC Main, Main 10, Main 4:4:4, Main 10 4:4:4) */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL h264_d3d11va_probe(void* device, void* videoDevice, UINT32 bitDepth, BOOL i444,
-                                      char* adapter, size_t adapterSize, char* profiles,
+FREERDP_LOCAL BOOL h264_d3d11va_probe(void* device, void* videoDevice, BOOL hevc, UINT32 bitDepth,
+                                      BOOL i444, char* adapter, size_t adapterSize, char* profiles,
                                       size_t profilesSize);
 
 #endif /* FREERDP_LIB_CODEC_H264_D3D11VA_H */

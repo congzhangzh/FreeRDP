@@ -1,6 +1,6 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * HEVC decoding with D3D11VA: what the GPU offers, before FFmpeg is asked
+ * H.264 and HEVC decoding with D3D11VA: what the GPU offers, before FFmpeg is asked
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -57,13 +57,13 @@ static void adapter_name(ID3D11Device* device, char* adapter, size_t size)
 	IDXGIDevice_Release(dxgi);
 }
 
-BOOL h264_d3d11va_probe(void* device, void* videoDevice, UINT32 bitDepth, BOOL i444, char* adapter,
-                        size_t adapterSize, char* profiles, size_t profilesSize)
+BOOL h264_d3d11va_probe(void* device, void* videoDevice, BOOL hevc, UINT32 bitDepth, BOOL i444,
+                        char* adapter, size_t adapterSize, char* profiles, size_t profilesSize)
 {
 	WINPR_ASSERT(adapter && (adapterSize > 0));
 	WINPR_ASSERT(profiles && (profilesSize > 0));
 	adapter[0] = '\0';
-	(void)dxva_hevc_profiles_text(nullptr, 0, profiles, profilesSize);
+	(void)dxva_profiles_text(hevc, nullptr, 0, profiles, profilesSize);
 	if (!device || !videoDevice)
 		return FALSE;
 
@@ -79,6 +79,6 @@ BOOL h264_d3d11va_probe(void* device, void* videoDevice, UINT32 bitDepth, BOOL i
 		if (SUCCEEDED(ID3D11VideoDevice_GetVideoDecoderProfile(vdev, i, &g)))
 			memcpy(&guids[count++], &g, sizeof(g));
 	}
-	(void)dxva_hevc_profiles_text(guids, count, profiles, profilesSize);
-	return dxva_hevc_decodes(guids, count, bitDepth, i444);
+	(void)dxva_profiles_text(hevc, guids, count, profiles, profilesSize);
+	return dxva_decodes(hevc, guids, count, bitDepth, i444);
 }

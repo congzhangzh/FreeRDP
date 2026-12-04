@@ -26,11 +26,14 @@
 #include <freerdp/codec/h264.h>
 #include <freerdp/codec/decode_order.h>
 
-/* HEVC decoded on the GPU through FFmpeg's D3D11VA (h264_ffmpeg.c g_Subsystem_D3D11VA): 4:2:0, and
- * 4:4:4 with an FFmpeg that has D3D11VA HEVC RExt (WITH_FFMPEG_D3D11VA_HEVC444) */
-#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL) && defined(WITH_VIDEO_FFMPEG) && \
-    defined(WITH_GFX_AZURE)
+/* H.264 and HEVC decoded on the GPU through FFmpeg's D3D11VA (h264_ffmpeg.c g_Subsystem_D3D11VA):
+ * H.264, HEVC 4:2:0, and HEVC 4:4:4 with an FFmpeg that has D3D11VA HEVC RExt
+ * (WITH_FFMPEG_D3D11VA_HEVC444). Through FFmpeg's D3D12VA (g_Subsystem_libavcodec with the
+ * D3D12VA device, libavutil >= 59.16.100): H.264 and HEVC 4:2:0. Either needs the FFmpeg build's
+ * hwaccel for the codec; without it the decoder declines at level 3 and says so. */
+#if defined(_WIN32) && defined(WITH_FFMPEG_HWACCEL) && defined(WITH_VIDEO_FFMPEG)
 #define H264_WITH_D3D11VA
+#define H264_WITH_D3D12VA
 #endif
 
 #ifdef __cplusplus

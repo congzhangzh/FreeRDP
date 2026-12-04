@@ -31,9 +31,28 @@
 #include <wmcodecdsp.h>
 #include <mftransform.h>
 
+#include <d3d11.h>
+#include <d3d10.h>
+#include <dxgi.h>
+
 #include "h264.h"
 
 #define TAG FREERDP_TAG("codec")
+
+/* Microsoft's decoder on the GPU (MF_MICROSOFT): a D3D11 device manager given, the proof read
+ * from the first picture's buffer */
+static const GUID sMF_SA_D3D11_AWARE = {
+	0x206b4fc8, 0xfcf9, 0x4c51, { 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0 }
+};
+static const GUID sIID_IMFDXGIBuffer = {
+	0xe7174cfa, 0x1c9e, 0x48b1, { 0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58 }
+};
+static const GUID sIID_ID3D10Multithread = {
+	0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 }
+};
+static const GUID sIID_IDXGIDevice = {
+	0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c }
+};
 
 static const GUID sCLSID_CMSH264DecoderMFT = {
 	0x62CE7E72, 0x4C71, 0x4d20, { 0xB1, 0x5D, 0x45, 0x28, 0x31, 0xA8, 0x7D, 0x9D }
@@ -124,6 +143,8 @@ typedef HRESULT(__stdcall* pfnMFShutdown)(void);
 typedef HRESULT(__stdcall* pfnMFCreateSample)(IMFSample** ppIMFSample);
 typedef HRESULT(__stdcall* pfnMFCreateMemoryBuffer)(DWORD cbMaxLength, IMFMediaBuffer** ppBuffer);
 typedef HRESULT(__stdcall* pfnMFCreateMediaType)(IMFMediaType** ppMFType);
+typedef HRESULT(__stdcall* pfnMFCreateDXGIDeviceManager)(UINT* resetToken,
+                                                         IMFDXGIDeviceManager** ppDeviceManager);
 typedef HRESULT(__stdcall* pfnMFTEnumEx)(GUID guidCategory, UINT32 Flags,
                                          const MFT_REGISTER_TYPE_INFO* pInputType,
                                          const MFT_REGISTER_TYPE_INFO* pOutputType,
@@ -147,6 +168,14 @@ typedef struct
 	pfnMFCreateMemoryBuffer MFCreateMemoryBuffer;
 	pfnMFCreateMediaType MFCreateMediaType;
 	pfnMFTEnumEx MFTEnumEx;
+	/* MF_MICROSOFT: the decoder's D3D11 device and its manager; the decoder then gives its own
+	 * output samples (GPU textures when it really decodes on the GPU) */
+	HMODULE d3d11;
+	ID3D11Device* d3dDevice;
+	IMFDXGIDeviceManager* d3dManager;
+	BOOL d3d;
+	BOOL providesSamples;
+	BOOL proofDone;
 	UINT32 stride;
 	BOOL bottomUp;
 	BOOL nv12; /* decoder output is NV12 (interleaved chroma) instead of IYUV */
@@ -219,8 +248,18 @@ static HRESULT mf_select_output_type(H264_CONTEXT_MF* sys)
 		sys->outputType = nullptr;
 	}
 
-	HRESULT hr = mf_find_output_type(sys, &sMFVideoFormat_IYUV, &sys->outputType);
-	sys->nv12 = FALSE;
+	/* on a D3D11 device the decoder's own format is NV12: another one is made on the CPU */
+	HRESULT hr = E_FAIL;
+	if (sys->d3d)
+	{
+		hr = mf_find_output_type(sys, &sMFVideoFormat_NV12, &sys->outputType);
+		sys->nv12 = SUCCEEDED(hr);
+	}
+	if (FAILED(hr))
+	{
+		hr = mf_find_output_type(sys, &sMFVideoFormat_IYUV, &sys->outputType);
+		sys->nv12 = FALSE;
+	}
 	if (FAILED(hr))
 	{
 		hr = mf_find_output_type(sys, &sMFVideoFormat_NV12, &sys->outputType);
@@ -248,19 +287,27 @@ static HRESULT mf_create_output_sample(H264_CONTEXT* h264, H264_CONTEXT_MF* sys)
 		sys->outputSample = nullptr;
 	}
 
-	hr = sys->MFCreateSample(&sys->outputSample);
-
-	if (FAILED(hr))
-	{
-		WLog_Print(h264->log, WLOG_ERROR, "MFCreateSample failure: 0x%08" PRIX32 "", hr);
-		goto error;
-	}
-
 	hr = sys->transform->lpVtbl->GetOutputStreamInfo(sys->transform, 0, &streamInfo);
 
 	if (FAILED(hr))
 	{
 		WLog_Print(h264->log, WLOG_ERROR, "GetOutputStreamInfo failure: 0x%08" PRIX32 "", hr);
+		goto error;
+	}
+
+	/* on a D3D11 device the decoder's own samples (its textures): a sample given here would be
+	 * system memory, and the decoder would copy each picture into it */
+	sys->providesSamples =
+	    sys->d3d && ((streamInfo.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
+	                                        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0);
+	if (sys->providesSamples)
+		return S_OK;
+
+	hr = sys->MFCreateSample(&sys->outputSample);
+
+	if (FAILED(hr))
+	{
+		WLog_Print(h264->log, WLOG_ERROR, "MFCreateSample failure: 0x%08" PRIX32 "", hr);
 		goto error;
 	}
 
@@ -325,11 +372,19 @@ static HRESULT mf_process_output(H264_CONTEXT_MF* sys)
 	WINPR_ASSERT(sys);
 	WINPR_ASSERT(sys->transform);
 
-	buffer.pSample = sys->outputSample;
+	buffer.pSample = sys->providesSamples ? nullptr : sys->outputSample;
 	const HRESULT hr =
 	    sys->transform->lpVtbl->ProcessOutput(sys->transform, 0, 1, &buffer, &status);
 	if (buffer.pEvents)
 		buffer.pEvents->lpVtbl->Release(buffer.pEvents);
+	/* the decoder's own sample: ours until the next picture (mf_create_output_sample) */
+	if (sys->providesSamples && buffer.pSample)
+	{
+		if (SUCCEEDED(hr))
+			sys->outputSample = buffer.pSample;
+		else
+			buffer.pSample->lpVtbl->Release(buffer.pSample);
+	}
 	return hr;
 }
 
@@ -541,6 +596,11 @@ static int mf_decompress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE* WINPR_RE
 		DWORD bufferCount = 0;
 		DWORD cbMaxLength = 0;
 		DWORD cbCurrentLength = 0;
+		if (!sys->outputSample)
+		{
+			WLog_Print(h264->log, WLOG_ERROR, "the decoder gave no output sample");
+			goto error;
+		}
 		hr = sys->outputSample->lpVtbl->GetBufferCount(sys->outputSample, &bufferCount);
 
 		if (FAILED(hr))
@@ -555,6 +615,22 @@ static int mf_decompress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE* WINPR_RE
 		{
 			WLog_Print(h264->log, WLOG_ERROR, "GetBufferByIndex failure: 0x%08" PRIX32 "", hr);
 			goto error;
+		}
+
+		/* where the first picture was decoded: a GPU texture (IMFDXGIBuffer) proves the GPU;
+		 * Microsoft's decoder decodes on the CPU without a word when the driver refuses it */
+		if (!sys->proofDone)
+		{
+			IUnknown* dxgi = nullptr;
+			const BOOL gpu = sys->d3d && SUCCEEDED(outputBuffer->lpVtbl->QueryInterface(
+			                                 outputBuffer, &sIID_IMFDXGIBuffer, (void**)&dxgi));
+			if (dxgi)
+				dxgi->lpVtbl->Release(dxgi);
+			sys->proofDone = TRUE;
+			h264->decoderHardware = gpu ? FREERDP_DECODE_HARDWARE_YES : FREERDP_DECODE_HARDWARE_NO;
+			WLog_Print(h264->log, WLOG_DEBUG,
+			           "MediaFoundation: the first picture is %s (%" PRIu32 " buffer(s))",
+			           gpu ? "a GPU texture" : "in system memory", bufferCount);
 		}
 
 		hr = outputBuffer->lpVtbl->Lock(outputBuffer, &buffer, &cbMaxLength, &cbCurrentLength);
@@ -1369,6 +1445,24 @@ static void mf_uninit(H264_CONTEXT* h264)
 			sys->outputSample = nullptr;
 		}
 
+		if (sys->d3dManager)
+		{
+			sys->d3dManager->lpVtbl->Release(sys->d3dManager);
+			sys->d3dManager = nullptr;
+		}
+
+		if (sys->d3dDevice)
+		{
+			sys->d3dDevice->lpVtbl->Release(sys->d3dDevice);
+			sys->d3dDevice = nullptr;
+		}
+
+		if (sys->d3d11)
+		{
+			FreeLibrary(sys->d3d11);
+			sys->d3d11 = nullptr;
+		}
+
 		if (sys->mfplat)
 		{
 			if (mf_plat_loaded(sys))
@@ -1444,6 +1538,115 @@ static HRESULT mf_decoder_create_hevc(H264_CONTEXT* h264, H264_CONTEXT_MF* sys)
 	return hr;
 }
 
+/* The name of the D3D11 device's adapter ("" when it does not say) */
+static void mf_adapter_name(ID3D11Device* device, char* adapter, size_t size)
+{
+	adapter[0] = '\0';
+	IDXGIDevice* dxgi = nullptr;
+	if (FAILED(device->lpVtbl->QueryInterface(device, &sIID_IDXGIDevice, (void**)&dxgi)) || !dxgi)
+		return;
+	IDXGIAdapter* a = nullptr;
+	DXGI_ADAPTER_DESC desc = WINPR_C_ARRAY_INIT;
+	if (SUCCEEDED(dxgi->lpVtbl->GetAdapter(dxgi, &a)) && a &&
+	    SUCCEEDED(a->lpVtbl->GetDesc(a, &desc)))
+	{
+		if (WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, adapter, (int)size, nullptr,
+		                        nullptr) <= 0)
+			adapter[0] = '\0';
+	}
+	if (a)
+		a->lpVtbl->Release(a);
+	dxgi->lpVtbl->Release(dxgi);
+}
+
+/* MF_MICROSOFT: give Microsoft's decoder a D3D11 device (the default adapter, as FFmpeg's
+ * D3D11VA) through a DXGI device manager, before its media types are set. FALSE: it takes none
+ * (the reason in the decoder's text), the next decoder of the order takes the stream. Whether
+ * it then really decodes on the GPU is known only from its first picture (mf_decompress). */
+WINPR_ATTR_NODISCARD
+static BOOL mf_decoder_set_d3d11(H264_CONTEXT* h264, H264_CONTEXT_MF* sys)
+{
+	WINPR_ASSERT(h264);
+	WINPR_ASSERT(sys);
+	WINPR_ASSERT(sys->transform);
+
+	pfnMFCreateDXGIDeviceManager createManager =
+	    GetProcAddressAs(sys->mfplat, "MFCreateDXGIDeviceManager", pfnMFCreateDXGIDeviceManager);
+	if (!createManager)
+	{
+		h264_decoder_text(h264, "this Windows has no MFCreateDXGIDeviceManager");
+		return FALSE;
+	}
+
+	IMFAttributes* attributes = nullptr;
+	UINT32 aware = 0;
+	HRESULT hr = sys->transform->lpVtbl->GetAttributes(sys->transform, &attributes);
+	if (SUCCEEDED(hr) && attributes)
+	{
+		hr = attributes->lpVtbl->GetUINT32(attributes, &sMF_SA_D3D11_AWARE, &aware);
+		attributes->lpVtbl->Release(attributes);
+	}
+	if (FAILED(hr) || !aware)
+	{
+		h264_decoder_text(h264, "Microsoft's decoder takes no D3D11 device (not D3D11 aware)");
+		return FALSE;
+	}
+
+	sys->d3d11 = LoadLibraryExA("d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	PFN_D3D11_CREATE_DEVICE createDevice =
+	    sys->d3d11 ? GetProcAddressAs(sys->d3d11, "D3D11CreateDevice", PFN_D3D11_CREATE_DEVICE)
+	               : nullptr;
+	if (!createDevice)
+	{
+		h264_decoder_text(h264, "no d3d11.dll");
+		return FALSE;
+	}
+
+	hr = createDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+	                  nullptr, 0, D3D11_SDK_VERSION, &sys->d3dDevice, nullptr, nullptr);
+	if (FAILED(hr) || !sys->d3dDevice)
+	{
+		h264_decoder_text(h264, "no D3D11 video device (0x%08" PRIX32 ")", (UINT32)hr);
+		return FALSE;
+	}
+
+	/* the decoder calls the device from its own threads */
+	ID3D10Multithread* mt = nullptr;
+	if (SUCCEEDED(sys->d3dDevice->lpVtbl->QueryInterface(sys->d3dDevice, &sIID_ID3D10Multithread,
+	                                                     (void**)&mt)) &&
+	    mt)
+	{
+		(void)mt->lpVtbl->SetMultithreadProtected(mt, TRUE);
+		mt->lpVtbl->Release(mt);
+	}
+
+	UINT token = 0;
+	hr = createManager(&token, &sys->d3dManager);
+	if (SUCCEEDED(hr))
+		hr =
+		    sys->d3dManager->lpVtbl->ResetDevice(sys->d3dManager, (IUnknown*)sys->d3dDevice, token);
+	if (FAILED(hr))
+	{
+		h264_decoder_text(h264, "no DXGI device manager (0x%08" PRIX32 ")", (UINT32)hr);
+		return FALSE;
+	}
+
+	hr = sys->transform->lpVtbl->ProcessMessage(sys->transform, MFT_MESSAGE_SET_D3D_MANAGER,
+	                                            (ULONG_PTR)sys->d3dManager);
+	char adapter[128] = WINPR_C_ARRAY_INIT;
+	mf_adapter_name(sys->d3dDevice, adapter, sizeof(adapter));
+	if (FAILED(hr))
+	{
+		h264_decoder_text(h264,
+		                  "Microsoft's decoder refused the D3D11 device of %s (0x%08" PRIX32 ")",
+		                  adapter[0] ? adapter : "the GPU", (UINT32)hr);
+		return FALSE;
+	}
+	sys->d3d = TRUE;
+	h264_decoder_text(h264, "%s", adapter);
+	return TRUE;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL mf_init(H264_CONTEXT* h264)
 {
@@ -1453,8 +1656,11 @@ static BOOL mf_init(H264_CONTEXT* h264)
 
 	WINPR_ASSERT(h264);
 
-	/* a decoder: Microsoft's decoder on the CPU (no D3D device given), the last of the order */
-	if (!h264->Compressor && (h264->decoderWanted != FREERDP_DECODER_MF_SOFTWARE))
+	/* a decoder: Microsoft's decoder on a D3D11 device (MF_MICROSOFT, hardware once its first
+	 * picture is a GPU texture), or on the CPU, no D3D device given (MF_SOFTWARE, the last of
+	 * the order). A vendor's hardware MFT (MF_VENDOR, asynchronous) is not in this build. */
+	const BOOL d3d11 = !h264->Compressor && (h264->decoderWanted == FREERDP_DECODER_MF_MICROSOFT);
+	if (!h264->Compressor && !d3d11 && (h264->decoderWanted != FREERDP_DECODER_MF_SOFTWARE))
 	{
 		h264_decoder_text(h264, "not in this build");
 		return FALSE;
@@ -1476,9 +1682,10 @@ static BOOL mf_init(H264_CONTEXT* h264)
 	}
 
 	/* the output types are 8-bit (IYUV, NV12): leave 10-bit HEVC to the next subsystem */
-	if (h264->hevcBitDepth > 8)
+	if (h264->hevc && (h264->hevcBitDepth > 8))
 	{
 		WLog_Print(h264->log, WLOG_DEBUG, "MediaFoundation is not used for 10-bit HEVC");
+		h264_decoder_text(h264, "no 10-bit output (IYUV, NV12 only)");
 		return FALSE;
 	}
 
@@ -1562,6 +1769,13 @@ static BOOL mf_init(H264_CONTEXT* h264)
 				           hr);
 				goto error;
 			}
+		}
+
+		/* the D3D11 device before the media types: the decoder chooses DXVA when they are set */
+		if (d3d11 && !mf_decoder_set_d3d11(h264, sys))
+		{
+			declined = TRUE;
+			goto error;
 		}
 
 		/* MF_LOW_LATENCY (same GUID as CODECAPI_AVLowLatencyMode) on the transform attributes:
@@ -1686,6 +1900,8 @@ static BOOL mf_init(H264_CONTEXT* h264)
 
 	/* the decoder writes and the encoder reads I420, not the NV12 YUV buffers of HW_ACCEL */
 	h264->hwAccel = FALSE; /* not supported */
+	/* MF_MICROSOFT: hardware only once its first picture is a GPU texture (mf_decompress) */
+	h264->decoderHardware = FREERDP_DECODE_HARDWARE_NO;
 	return TRUE;
 error:
 	if (declined)
