@@ -72,6 +72,10 @@
 #include "av1_mf.h"
 #endif
 
+#if defined(WITH_AV1_D3D12VA)
+#include "av1_d3d12va.h"
+#endif
+
 #if defined(WITH_AV1_VAAPI_ENCODE)
 #include "av1_vaapi_enc.h"
 #endif
@@ -115,6 +119,9 @@ struct S_FREERDP_AV1_CONTEXT
 	UINT32 tileColumns; /* FREERDP_AV1_CONTEXT_OPTION_TILE_COLUMNS, log2 */
 #if defined(WITH_AV1_MF)
 	AV1_MF* mf; /* the GPU's encoder for this stream, nullptr: libaom */
+#endif
+#if defined(WITH_AV1_D3D12VA)
+	AV1_D3D12VA* d3d12; /* the GPU's encoder through D3D12, before Media Foundation */
 #endif
 #if defined(WITH_AV1_VAAPI_ENCODE)
 	AV1_VAAPI_ENC* vaapiEnc; /* the GPU's encoder for this stream, nullptr: libaom */
@@ -333,6 +340,10 @@ static BOOL av1_set_bitrate_live(FREERDP_AV1_CONTEXT* av1, UINT32 kbps)
 	if (!av1->encoder || !av1->initialized || (kbps == 0))
 		return FALSE;
 #if defined(WITH_LIBAOM)
+#if defined(WITH_AV1_D3D12VA)
+	if (av1->d3d12)
+		return FALSE;
+#endif
 #if defined(WITH_AV1_MF)
 	if (av1->mf)
 		return av1_mf_set_kbps(av1->mf, kbps);
@@ -583,6 +594,45 @@ static void av1_mf_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 height)
 	const char* why = nullptr;
 	char floorWhy[256] = WINPR_C_ARRAY_INIT;
 	UINT32 quality = 0;
+	/* the order line's "passed:" part, the D3D12 encoder's reason */
+	char passed[320] = WINPR_C_ARRAY_INIT;
+#if defined(WITH_AV1_D3D12VA)
+	av1_d3d12va_free(av1->d3d12);
+	av1->d3d12 = nullptr;
+	if ((av1->backend != FREERDP_AV1_BACKEND_SOFTWARE) && (av1->ecfg.g_profile == 0))
+	{
+		char d3d12Why[256] = WINPR_C_ARRAY_INIT;
+		if (!av1_encoder_floor_declined("D3D12VA", d3d12Why, sizeof(d3d12Why)))
+		{
+			/* CBR and VBR at the bit rate; CQ and Q at the cq-level's qindex (libaom's
+			 * quantizer_to_qindex[]: x 4, 62 is 249, 63 is 255; 0, libaom's own, as its 10) */
+			AV1_D3D12VA_RATE rate = AV1_D3D12VA_CQP;
+			if (av1->ecfg.rc_end_usage == AOM_CBR)
+				rate = AV1_D3D12VA_CBR;
+			else if (av1->ecfg.rc_end_usage == AOM_VBR)
+				rate = AV1_D3D12VA_VBR;
+			const UINT32 cq = (av1->cqLevel > 0) ? MIN(av1->cqLevel, 63u) : 10u;
+			const UINT32 qindex = (cq >= 63) ? 255u : ((cq == 62) ? 249u : (cq * 4u));
+			av1->d3d12 = av1_d3d12va_new(av1->log, width, height, rate, av1->ecfg.rc_target_bitrate,
+			                             qindex, d3d12Why, sizeof(d3d12Why));
+		}
+		if (av1->d3d12)
+		{
+			if (av1->ecfg.rc_end_usage == AOM_CBR || av1->ecfg.rc_end_usage == AOM_VBR)
+				WLog_Print(av1->log, level,
+				           "AV1 encoder: D3D12VA %s (hardware, %" PRIu32
+				           " kbit/s), libaom as fallback",
+				           av1_d3d12va_name(av1->d3d12), av1->ecfg.rc_target_bitrate);
+			else
+				WLog_Print(av1->log, level,
+				           "AV1 encoder: D3D12VA %s (hardware, constant quantizer for cq-level "
+				           "%" PRIu32 "), libaom as fallback",
+				           av1_d3d12va_name(av1->d3d12), av1->cqLevel);
+			return;
+		}
+		(void)_snprintf(passed, sizeof(passed), "; passed: D3D12VA (%s)", d3d12Why);
+	}
+#endif
 	if (av1->backend == FREERDP_AV1_BACKEND_SOFTWARE)
 		why = "/codec-first:software";
 	else if (av1->ecfg.g_profile != 0)
@@ -621,16 +671,17 @@ static void av1_mf_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 height)
 		if (quality > 0)
 			WLog_Print(av1->log, level,
 			           "AV1 encoder: Media Foundation %" PRId32 " %s (hardware, quality %" PRIu32
-			           " for cq-level %" PRIu32 "), libaom as fallback",
-			           av1_mf_device(av1->mf), av1_mf_name(av1->mf), quality, av1->cqLevel);
+			           " for cq-level %" PRIu32 "), libaom as fallback%s",
+			           av1_mf_device(av1->mf), av1_mf_name(av1->mf), quality, av1->cqLevel, passed);
 		else
 			WLog_Print(av1->log, level,
 			           "AV1 encoder: Media Foundation %" PRId32 " %s (hardware, %" PRIu32
-			           " kbit/s), libaom as fallback",
-			           av1_mf_device(av1->mf), av1_mf_name(av1->mf), av1->ecfg.rc_target_bitrate);
+			           " kbit/s), libaom as fallback%s",
+			           av1_mf_device(av1->mf), av1_mf_name(av1->mf), av1->ecfg.rc_target_bitrate,
+			           passed);
 	}
 	else
-		WLog_Print(av1->log, level, "AV1 encoder: libaom (software; %s)", why);
+		WLog_Print(av1->log, level, "AV1 encoder: libaom (software; %s)%s", why, passed);
 }
 #endif
 
@@ -859,6 +910,31 @@ INT32 freerdp_av1_compress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, DWORD
 	img->planes[2] = av1->yuvdata[2];
 
 	const unsigned long duration = av1_aom_frame_duration(av1);
+#if defined(WITH_AV1_D3D12VA)
+	if (av1->d3d12)
+	{
+		const BYTE* const planes[3] = { av1->yuvdata[0], av1->yuvdata[1], av1->yuvdata[2] };
+		const BYTE* out = nullptr;
+		UINT32 outSize = 0;
+		const INT32 drc = av1_d3d12va_encode(av1->d3d12, planes, av1->yuvStride, (UINT32)duration,
+		                                     FALSE, &out, &outSize);
+		if (drc > 0)
+		{
+			av1->pts += WINPR_ASSERTING_INT_CAST(aom_codec_pts_t, duration);
+			*ppDstData = WINPR_CAST_CONST_PTR_AWAY(out, BYTE*);
+			*pDstSize = outSize;
+			goto encoded;
+		}
+		/* libaom has seen no frame of this stream: its first one is a key frame with a sequence
+		 * header, so the client starts over with it */
+		WLog_Print(av1->log, WLOG_WARN,
+		           "AV1 encoder: D3D12VA %s failed (%" PRId32 "), libaom from this frame on (a "
+		           "key frame)",
+		           av1_d3d12va_name(av1->d3d12), drc);
+		av1_d3d12va_free(av1->d3d12);
+		av1->d3d12 = nullptr;
+	}
+#endif
 #if defined(WITH_AV1_MF)
 	if (av1->mf)
 	{
@@ -1203,6 +1279,13 @@ BOOL freerdp_av1_context_get_encode_info(const FREERDP_AV1_CONTEXT* av1, FREERDP
 		if (av1->mf)
 		{
 			i.backend = "Media Foundation";
+			i.hardware = FREERDP_DECODE_HARDWARE_YES;
+		}
+#endif
+#if defined(WITH_AV1_D3D12VA)
+		if (av1->d3d12)
+		{
+			i.backend = "D3D12VA";
 			i.hardware = FREERDP_DECODE_HARDWARE_YES;
 		}
 #endif
@@ -2018,6 +2101,9 @@ void freerdp_av1_context_free(FREERDP_AV1_CONTEXT* av1)
 	}
 #if defined(WITH_AV1_MF)
 	av1_mf_free(av1->mf);
+#endif
+#if defined(WITH_AV1_D3D12VA)
+	av1_d3d12va_free(av1->d3d12);
 #endif
 #if defined(WITH_AV1_VAAPI_ENCODE)
 	av1_vaapi_enc_free(av1->vaapiEnc);

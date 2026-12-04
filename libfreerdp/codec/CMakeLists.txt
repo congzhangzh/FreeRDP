@@ -239,6 +239,20 @@ if(WITH_AV1_MF)
   list(APPEND CODEC_LIBS ole32 oleaut32)
   message(STATUS "AV1 encoder: Media Foundation hardware first")
 endif()
+# Hardware AV1 on Windows through D3D12 Video Encode (FFmpeg's av1_d3d12va): the thin path to the
+# GPU, before Media Foundation (the decided encode order, 2026-12-04). 4:2:0 8-bit; libaom stays the
+# fallback and the 4:4:4 encoder. Needs an FFmpeg built with d3d12va and that encoder.
+cmake_dependent_option(
+  WITH_AV1_D3D12VA "[AV1] encode 4:2:0 8-bit with D3D12 Video Encode (FFmpeg's av1_d3d12va), before Media Foundation" OFF
+  "WITH_AV1_MF;WITH_FFMPEG" OFF
+)
+if(WITH_AV1_D3D12VA)
+  add_compile_definitions(WITH_AV1_D3D12VA)
+  list(APPEND CODEC_SRCS av1_d3d12va.c av1_d3d12va.h)
+  include_directories(SYSTEM ${FFMPEG_INCLUDE_DIRS})
+  list(APPEND CODEC_LIBS ${FFMPEG_LIBRARIES} dxgi dxguid)
+  message(STATUS "AV1 encoder: D3D12VA hardware first (4:2:0 8-bit), then Media Foundation")
+endif()
 # Hardware AV1 on Linux with any GPU through VA-API (Mesa for AMD and Intel, intel-media,
 # nvidia-vaapi-driver for decoding) on a DRM render node. Decoding: the headers from av1_obu.c
 # like D3D11VA, dav1d as the fallback. Encoding: the encoder's headers written here, libaom as
