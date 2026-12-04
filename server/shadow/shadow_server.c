@@ -43,6 +43,7 @@
 #endif
 
 #include "shadow_abilities.h"
+#include "shadow_encode_floor.h"
 #include "shadow_screens.h"
 #include "shadow.h"
 #include "shadow_gfx_caps.h"
@@ -1294,6 +1295,22 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 		status = COMMAND_LINE_STATUS_PRINT;
 	}
 #endif
+
+	/* like /codec-list: the quality floor of the hardware encoders, measured, then exit; no
+	 * capture, no port, so it runs anywhere (an ssh session on Windows too) */
+	arg = CommandLineFindArgumentA(cargs, "encode-floor");
+	if (arg && (arg->Flags & COMMAND_LINE_ARGUMENT_PRESENT))
+	{
+		const char* tags[] = { SERVER_TAG("shadow.floor"), FREERDP_TAG("codec") };
+		for (size_t x = 0; x < ARRAYSIZE(tags); x++)
+		{
+			wLog* log = WLog_Get(tags[x]);
+			if (log && (WLog_GetLogLevel(log) > WLOG_INFO))
+				(void)WLog_SetLogLevel(log, WLOG_INFO);
+		}
+		shadow_encode_floor_measure(server);
+		status = COMMAND_LINE_STATUS_PRINT;
+	}
 
 	/* Before /monitors: the subsystem decides which monitors there are */
 	arg = CommandLineFindArgumentA(cargs, "subsystem");
