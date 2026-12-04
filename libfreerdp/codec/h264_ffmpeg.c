@@ -47,6 +47,31 @@
 #ifdef WITH_FFMPEG_HWACCEL
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(55, 9, 0)
 #include <libavutil/hwcontext.h>
+#if defined(WITH_FFMPEG_VAAPI_PROBE)
+#include <glob.h>
+#include <libavutil/hwcontext_vaapi.h>
+#include "av1_vaapi_lib.h"
+#endif
+#if defined(WITH_FFMPEG_NVDEC_PROBE)
+/* nvEncodeAPI.h (in dynlink_loader.h) defines GUID unless GUID_DEFINED: WinPR has it already
+ * (wtypes.h), with the same layout; nothing here uses NVENC */
+#if !defined(GUID_DEFINED)
+#define GUID_DEFINED
+#define H264_FFMPEG_GUID_DEFINED
+#endif
+/* its loader says "Cannot load libcuda.so.1" on stderr by default: to the log, the decline says
+ * it anyway */
+#define FFNV_LOG_FUNC(logctx, msg, ...) \
+	WLog_Print(WLog_Get(FREERDP_TAG("codec")), WLOG_DEBUG, "ffnvcodec: " msg, __VA_ARGS__)
+#define FFNV_DEBUG_LOG_FUNC(logctx, msg, ...) \
+	WLog_Print(WLog_Get(FREERDP_TAG("codec")), WLOG_TRACE, "ffnvcodec: " msg, __VA_ARGS__)
+#include <ffnvcodec/dynlink_loader.h>
+#if defined(H264_FFMPEG_GUID_DEFINED)
+#undef GUID_DEFINED
+#undef H264_FFMPEG_GUID_DEFINED
+#endif
+#include <libavutil/hwcontext_cuda.h>
+#endif
 #else
 #pragma warning You have asked for VA - API decoding, \
     but your version of libavutil is too old !Disabling.
@@ -772,6 +797,12 @@ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
 		if (sys->hwFrameSupportsNativeFormat == 0)
 			target = sys->cpuVideoFrame;
 
+		/* the proof: this picture is a surface of the device (AV_PIX_FMT_VAAPI, CUDA, D3D11),
+		 * not a frame FFmpeg decoded on the CPU */
+		h264->decoderHardware = (sys->hwVideoFrame->format == sys->hw_pix_fmt)
+		                            ? FREERDP_DECODE_HARDWARE_YES
+		                            : FREERDP_DECODE_HARDWARE_NO;
+
 		if (sys->hwFrameSupportsNativeFormat >= 0)
 		{
 			if (sys->hwVideoFrame->format == sys->hw_pix_fmt)
@@ -1150,11 +1181,11 @@ static const char* vaapi_vendor(H264_CONTEXT_LIBAVCODEC* sys)
 	WINPR_ASSERT(sys);
 
 	const char* vendor = "UNKNOWN";
-#if defined(WITH_VAAPI)
-	if (!hwctx)
+#if defined(WITH_FFMPEG_VAAPI_PROBE)
+	if (!sys->hwctx || (sys->type != AV_HWDEVICE_TYPE_VAAPI) || !av1_va_load())
 		return vendor;
 
-	const AVHWDeviceContext* devctx = (const AVHWDeviceContext*)hwctx->data;
+	const AVHWDeviceContext* devctx = (const AVHWDeviceContext*)sys->hwctx->data;
 	if (!devctx)
 		return vendor;
 
@@ -1162,7 +1193,7 @@ static const char* vaapi_vendor(H264_CONTEXT_LIBAVCODEC* sys)
 	if (!ctx)
 		return vendor;
 
-	const char* vavendor = vaQueryVendorString(ctx->display);
+	const char* vavendor = av1_va.vaQueryVendorString(ctx->display);
 	if (vavendor)
 		return vavendor;
 #endif
@@ -1385,10 +1416,8 @@ static BOOL load_config(H264_CONTEXT_LIBAVCODEC* sys, BOOL enabled, wLog* log)
 	/* Boss Cong: D3D11VA only on Windows (one API for every GPU vendor; NVDEC parked) */
 	sys->type = AV_HWDEVICE_TYPE_D3D11VA;
 #elif defined(__linux__)
+	/* the device: every render node in turn (vaapi_open), unless one is named below */
 	sys->type = AV_HWDEVICE_TYPE_VAAPI;
-	sys->device = _strdup("/dev/dri/renderD128");
-	if (!sys->device)
-		return FALSE;
 #else
 	sys->type = AV_HWDEVICE_TYPE_NONE;
 #endif
@@ -1483,6 +1512,302 @@ static enum AVHWDeviceType hw_type_of(FREERDP_DECODER_ID id)
 			return AV_HWDEVICE_TYPE_NONE;
 	}
 }
+
+#if defined(WITH_FFMPEG_VAAPI_PROBE)
+/* VA-API's name of a profile, for "it has: ..." */
+static const char* vaapi_profile_name(VAProfile profile)
+{
+	switch (profile)
+	{
+		case VAProfileH264ConstrainedBaseline:
+			return "H264ConstrainedBaseline";
+		case VAProfileH264Main:
+			return "H264Main";
+		case VAProfileH264High:
+			return "H264High";
+		case VAProfileHEVCMain:
+			return "HEVCMain";
+		case VAProfileHEVCMain10:
+			return "HEVCMain10";
+		case VAProfileHEVCMain444:
+			return "HEVCMain444";
+		case VAProfileHEVCMain444_10:
+			return "HEVCMain444_10";
+		case VAProfileAV1Profile0:
+			return "AV1Profile0";
+		case VAProfileAV1Profile1:
+			return "AV1Profile1";
+		case VAProfileVP9Profile0:
+			return "VP9Profile0";
+		case VAProfileVP9Profile2:
+			return "VP9Profile2";
+		default:
+			return nullptr;
+	}
+}
+
+/* The device's decoder (VLD) takes the stream's profile: H.264 High (Main and Constrained
+ * Baseline are within it), HEVC Main or Main 10, at the stream's size. Else the reason, naming
+ * the decoders it has. */
+static BOOL vaapi_takes(H264_CONTEXT* h264, VADisplay dpy, char* why, size_t size)
+{
+	const BOOL ten = h264->hevc && (h264->hevcBitDepth > 8);
+	const VAProfile wanted =
+	    !h264->hevc ? VAProfileH264High : (ten ? VAProfileHEVCMain10 : VAProfileHEVCMain);
+	const unsigned int rt = ten ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+
+	char has[160] = WINPR_C_ARRAY_INIT;
+	BOOL listed = FALSE;
+	const int maxProfiles = av1_va.vaMaxNumProfiles(dpy);
+	VAProfile* profiles =
+	    (maxProfiles > 0) ? (VAProfile*)calloc((size_t)maxProfiles, sizeof(VAProfile)) : nullptr;
+	int n = 0;
+	if (profiles && (av1_va.vaQueryConfigProfiles(dpy, profiles, &n) == VA_STATUS_SUCCESS))
+	{
+		size_t off = 0;
+		for (int i = 0; i < n; i++)
+		{
+			if (profiles[i] == wanted)
+				listed = TRUE;
+			const char* name = vaapi_profile_name(profiles[i]);
+			if (!name)
+				continue;
+			const int rc = _snprintf(&has[off], sizeof(has) - off, "%s%s", off ? ", " : "", name);
+			if ((rc < 0) || ((size_t)rc >= sizeof(has) - off))
+				break;
+			off += (size_t)rc;
+		}
+	}
+	free(profiles);
+	if (!listed)
+	{
+		(void)_snprintf(why, size, "no %s decoder (it has: %s)", vaapi_profile_name(wanted),
+		                has[0] ? has : "none of H.264, HEVC, AV1, VP9");
+		return FALSE;
+	}
+
+	BOOL vld = FALSE;
+	const int maxEntrypoints = av1_va.vaMaxNumEntrypoints(dpy);
+	VAEntrypoint* entrypoints =
+	    (maxEntrypoints > 0) ? (VAEntrypoint*)calloc((size_t)maxEntrypoints, sizeof(VAEntrypoint))
+	                         : nullptr;
+	if (entrypoints &&
+	    (av1_va.vaQueryConfigEntrypoints(dpy, wanted, entrypoints, &n) == VA_STATUS_SUCCESS))
+	{
+		for (int i = 0; (i < n) && !vld; i++)
+			vld = (entrypoints[i] == VAEntrypointVLD);
+	}
+	free(entrypoints);
+	if (!vld)
+	{
+		(void)_snprintf(why, size, "%s is listed for encoding only (no VLD)",
+		                vaapi_profile_name(wanted));
+		return FALSE;
+	}
+
+	VAConfigAttrib attribs[] = { { .type = VAConfigAttribRTFormat },
+		                         { .type = VAConfigAttribMaxPictureWidth },
+		                         { .type = VAConfigAttribMaxPictureHeight } };
+	if (av1_va.vaGetConfigAttributes(dpy, wanted, VAEntrypointVLD, attribs, ARRAYSIZE(attribs)) !=
+	    VA_STATUS_SUCCESS)
+	{
+		(void)_snprintf(why, size, "%s: its attributes cannot be read", vaapi_profile_name(wanted));
+		return FALSE;
+	}
+	if ((attribs[0].value == VA_ATTRIB_NOT_SUPPORTED) || ((attribs[0].value & rt) == 0))
+	{
+		(void)_snprintf(why, size, "%s without %s surfaces", vaapi_profile_name(wanted),
+		                ten ? "10-bit 4:2:0" : "8-bit 4:2:0");
+		return FALSE;
+	}
+	const uint32_t maxW = attribs[1].value;
+	const uint32_t maxH = attribs[2].value;
+	if ((maxW != VA_ATTRIB_NOT_SUPPORTED) && (maxH != VA_ATTRIB_NOT_SUPPORTED) &&
+	    ((h264->width > maxW) || (h264->height > maxH)))
+	{
+		(void)_snprintf(why, size, "%s up to %" PRIu32 "x%" PRIu32 ", not %" PRIu32 "x%" PRIu32,
+		                vaapi_profile_name(wanted), maxW, maxH, h264->width, h264->height);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* One render node: FFmpeg's device on it, then its decoder asked for the stream's profile */
+static BOOL vaapi_open_node(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys, const char* node,
+                            char* why, size_t size)
+{
+	AVBufferRef* hwctx = nullptr;
+	const int ret = av_hwdevice_ctx_create(&hwctx, AV_HWDEVICE_TYPE_VAAPI, node, nullptr, 0);
+	if (ret < 0)
+	{
+		(void)_snprintf(why, size, "no device (%s)", av_err2str(ret));
+		return FALSE;
+	}
+	const AVHWDeviceContext* dc = (const AVHWDeviceContext*)hwctx->data;
+	const AVVAAPIDeviceContext* va = dc ? (const AVVAAPIDeviceContext*)dc->hwctx : nullptr;
+	if (!va || !va->display)
+	{
+		(void)_snprintf(why, size, "no display");
+		av_buffer_unref(&hwctx);
+		return FALSE;
+	}
+	const char* vendor = av1_va.vaQueryVendorString(va->display);
+	char reason[256] = WINPR_C_ARRAY_INIT;
+	if (!vaapi_takes(h264, va->display, reason, sizeof(reason)))
+	{
+		(void)_snprintf(why, size, "%s: %s", vendor ? vendor : "?", reason);
+		av_buffer_unref(&hwctx);
+		return FALSE;
+	}
+	char* copy = _strdup(node);
+	if (!copy)
+	{
+		av_buffer_unref(&hwctx);
+		return FALSE;
+	}
+	free(sys->device);
+	sys->device = copy;
+	sys->hwctx = hwctx;
+	/* what it runs on, for the decoder line: "Intel iHD driver ... (renderD128)" */
+	const char* base = strrchr(node, '/');
+	h264_decoder_text(h264, "%s (%s)", vendor ? vendor : "?", base ? base + 1 : node);
+	return TRUE;
+}
+
+/* The VA-API decoder: the named device, or the first render node whose GPU decodes the stream's
+ * profile (a machine may have several GPUs: Intel and AMD, or a second card). Each node that
+ * declines is said in the decline, level 4: what this machine has. */
+static BOOL vaapi_open(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys)
+{
+	if (!av1_va_load())
+	{
+		hw_declined(h264, "level 4: no libva.so.2 and libva-drm.so.2");
+		return FALSE;
+	}
+	char declines[512] = WINPR_C_ARRAY_INIT;
+	size_t off = 0;
+	char* named[1] = { nullptr };
+	char** nodes = nullptr;
+	size_t count = 0;
+	glob_t g = WINPR_C_ARRAY_INIT;
+	BOOL globbed = FALSE;
+	if (sys->device)
+	{
+		/* FREERDP_HWCTX_DEVICE or ffmpeg.json's hwDeviceName: that one only */
+		named[0] = _strdup(sys->device);
+		if (!named[0])
+			return FALSE;
+		nodes = named;
+		count = 1;
+	}
+	else if (glob("/dev/dri/renderD*", 0, nullptr, &g) == 0)
+	{
+		globbed = TRUE;
+		nodes = g.gl_pathv;
+		count = g.gl_pathc;
+	}
+
+	BOOL ok = FALSE;
+	for (size_t x = 0; (x < count) && !ok; x++)
+	{
+		char why[288] = WINPR_C_ARRAY_INIT;
+		ok = vaapi_open_node(h264, sys, nodes[x], why, sizeof(why));
+		if (ok)
+			break;
+		const char* base = strrchr(nodes[x], '/');
+		const int rc = _snprintf(&declines[off], sizeof(declines) - off, "%s%s: %s",
+		                         off ? "; " : "", base ? base + 1 : nodes[x], why);
+		if ((rc > 0) && ((size_t)rc < sizeof(declines) - off))
+			off += (size_t)rc;
+	}
+	free(named[0]);
+	if (globbed)
+		globfree(&g);
+	if (!ok)
+	{
+		if (count == 0)
+			hw_declined(h264, "level 4: no GPU render node (/dev/dri/renderD*)");
+		else
+			h264_decoder_text(h264, "level 4: %s", declines);
+	}
+	return ok;
+}
+#endif
+
+#if defined(WITH_FFMPEG_NVDEC_PROBE)
+/* NVIDIA's driver libraries are there (loaded and let go again): else the decline, before
+ * FFmpeg tries them (it says "Cannot load libcuda.so.1" on stderr on every other machine) */
+static BOOL nvdec_driver(H264_CONTEXT* h264)
+{
+	CudaFunctions* cu = nullptr;
+	CuvidFunctions* cv = nullptr;
+	const char* why = nullptr;
+	if (cuda_load_functions(&cu, nullptr) < 0)
+		why = "level 4: no NVIDIA driver (libcuda.so.1)";
+	else if (cuvid_load_functions(&cv, nullptr) < 0)
+		why = "level 4: no NVIDIA video decoder library (libnvcuvid.so.1)";
+	cuvid_free_functions(&cv);
+	cuda_free_functions(&cu);
+	if (why)
+		hw_declined(h264, why);
+	return !why;
+}
+
+/* The NVIDIA GPU behind FFmpeg's CUDA device decodes the stream's profile at its size
+ * (cuvidGetDecoderCaps, what FFmpeg's nvdec asks at its first picture): else the reason. */
+static BOOL nvdec_usable(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys)
+{
+	CudaFunctions* cu = nullptr;
+	CuvidFunctions* cv = nullptr;
+	char why[256] = WINPR_C_ARRAY_INIT;
+	char gpu[128] = WINPR_C_ARRAY_INIT;
+	BOOL ok = FALSE;
+	const AVHWDeviceContext* dc = (const AVHWDeviceContext*)sys->hwctx->data;
+	const AVCUDADeviceContext* c = dc ? (const AVCUDADeviceContext*)dc->hwctx : nullptr;
+	if (!c || (cuda_load_functions(&cu, nullptr) < 0))
+		(void)_snprintf(why, sizeof(why), "no libcuda.so.1");
+	else if (cuvid_load_functions(&cv, nullptr) < 0)
+		(void)_snprintf(why, sizeof(why), "no libnvcuvid.so.1");
+	else if (cu->cuCtxPushCurrent(c->cuda_ctx) != CUDA_SUCCESS)
+		(void)_snprintf(why, sizeof(why), "its CUDA context cannot be made current");
+	else
+	{
+		CUdevice dev = 0;
+		if ((cu->cuCtxGetDevice(&dev) != CUDA_SUCCESS) ||
+		    (cu->cuDeviceGetName(gpu, (int)sizeof(gpu) - 1, dev) != CUDA_SUCCESS))
+			(void)_snprintf(gpu, sizeof(gpu), "the NVIDIA GPU");
+		const BOOL ten = h264->hevc && (h264->hevcBitDepth > 8);
+		CUVIDDECODECAPS caps = { .eCodecType =
+			                         h264->hevc ? cudaVideoCodec_HEVC : cudaVideoCodec_H264,
+			                     .eChromaFormat = cudaVideoChromaFormat_420,
+			                     .nBitDepthMinus8 = ten ? 2 : 0 };
+		const char* wanted = !h264->hevc ? "H.264" : (ten ? "HEVC Main 10" : "HEVC Main");
+		const CUresult rc = cv->cuvidGetDecoderCaps(&caps);
+		CUcontext dummy = nullptr;
+		(void)cu->cuCtxPopCurrent(&dummy);
+		if ((rc != CUDA_SUCCESS) || !caps.bIsSupported)
+			(void)_snprintf(why, sizeof(why), "%s has no NVDEC %s decoder", gpu, wanted);
+		else if ((h264->width > caps.nMaxWidth) || (h264->height > caps.nMaxHeight))
+			(void)_snprintf(why, sizeof(why),
+			                "%s decodes %s up to %" PRIu32 "x%" PRIu32 ", not %" PRIu32 "x%" PRIu32,
+			                gpu, wanted, (UINT32)caps.nMaxWidth, (UINT32)caps.nMaxHeight,
+			                h264->width, h264->height);
+		else
+			ok = TRUE;
+	}
+	cuvid_free_functions(&cv);
+	cuda_free_functions(&cu);
+	if (!ok)
+	{
+		char text[320] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(text, sizeof(text), "level 4: %s", why);
+		hw_declined(h264, text);
+		return FALSE;
+	}
+	h264_decoder_text(h264, "%s", gpu);
+	return TRUE;
+}
+#endif
 #endif
 
 #if defined(H264_WITH_D3D11VA)
@@ -1723,6 +2048,15 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 		{
 			sys->hwFrameSupportsNativeFormat = -1;
 			enum AVHWDeviceType type = sys->type;
+#if defined(WITH_FFMPEG_VAAPI_PROBE)
+			/* VA-API: the first render node whose GPU decodes the stream's profile */
+			if (sys->requireHw && (type == AV_HWDEVICE_TYPE_VAAPI) && !vaapi_open(h264, sys))
+				goto EXCEPTION;
+#endif
+#if defined(WITH_FFMPEG_NVDEC_PROBE)
+			if (sys->requireHw && (type == AV_HWDEVICE_TYPE_CUDA) && !nvdec_driver(h264))
+				goto EXCEPTION;
+#endif
 			if (!sys->hwctx)
 			{
 				int ret =
@@ -1752,6 +2086,10 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 #endif
 #if defined(H264_FFMPEG_D3D12VA)
 			if (sys->requireHw && (type == AV_HWDEVICE_TYPE_D3D12VA) && !d3d12va_usable(h264, sys))
+				goto EXCEPTION;
+#endif
+#if defined(WITH_FFMPEG_NVDEC_PROBE)
+			if (sys->requireHw && (type == AV_HWDEVICE_TYPE_CUDA) && !nvdec_usable(h264, sys))
 				goto EXCEPTION;
 #endif
 			/* the D3D11VA subsystem names itself in the decoder line (h264.c) */
@@ -1867,8 +2205,10 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 	h264->decoderHardware = FREERDP_DECODE_HARDWARE_NO;
 	h264->encoderHardware = FREERDP_DECODE_HARDWARE_NO;
 #if defined(WITH_FFMPEG_HWACCEL)
+	/* a hardware decoder is not called one before its first picture comes from the GPU
+	 * (libavcodec_decompress): FFmpeg may still drop to software in get_format */
 	if (sys->useHwDecoder && sys->hwctx)
-		h264->decoderHardware = FREERDP_DECODE_HARDWARE_YES;
+		h264->decoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
 	if (h264->Compressor && sys->hwctx)
 		h264->encoderHardware = FREERDP_DECODE_HARDWARE_YES;
 #endif
