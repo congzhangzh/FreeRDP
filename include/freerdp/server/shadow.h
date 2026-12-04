@@ -227,6 +227,11 @@ extern "C"
 		 *  KBD_FLAGS_EXTENDED (0x100) and KBD_FLAGS_EXTENDED1 (0x200) flags
 		 *  @since version 3.34.0 */
 		BYTE keysDown[128];
+		/** the mouse buttons this client pressed and has not released, one bit each: 0 left,
+		 *  1 right, 2 middle (PTR_FLAGS_BUTTON1..3), 3 and 4 the extended buttons
+		 *  (PTR_XFLAGS_BUTTON1, PTR_XFLAGS_BUTTON2)
+		 *  @since version 3.34.0 */
+		BYTE buttonsDown;
 		DispServerContext* disp; /** @since version 3.34.0 */
 		/** the peer's socket, kept from before the transport took it over (the peer's own
 		 *  sockfd is -1 then): a refused client's connection is closed gracefully with it
@@ -327,6 +332,9 @@ extern "C"
 		/** how many clients hold each key of rdpShadowClient::keysDown, guarded by lock
 		 *  @since version 3.34.0 */
 		UINT16 keysHeld[0x400];
+		/** how many clients hold each button of rdpShadowClient::buttonsDown, guarded by lock
+		 *  @since version 3.34.0 */
+		UINT16 buttonsHeld[5];
 #if defined(WITH_GFX_AV2)
 		FREERDP_AV2_RATECONTROL AV2RateControlMode; /** @since version 3.34.0 */
 		UINT32 AV2BitRate;                          /** @since version 3.34.0 */
