@@ -13,6 +13,7 @@ set(CODEC_SRCS
     bulk.c
     bulk.h
     dsp.c
+    decode_order.c
     color.c
     color.h
     audio.c
