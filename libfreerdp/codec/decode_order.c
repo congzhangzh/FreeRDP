@@ -298,10 +298,16 @@ BOOL freerdp_decode_order_built(FREERDP_DECODER_ID id, FREERDP_VIDEO_CODEC codec
 #else
 			return FALSE;
 #endif
+		case FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE:
+#if defined(WITH_APPLE_VIDEOTOOLBOX)
+			/* h264_videotoolbox.m with Apple's software decoder alone, the last of the order */
+			return h264 || hevc;
+#else
+			return FALSE;
+#endif
 		case FREERDP_DECODER_D3D12VA:
 		case FREERDP_DECODER_MF_VENDOR:
 		case FREERDP_DECODER_MF_MICROSOFT:
-		case FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE:
 		default:
 			/* no decoding code for these yet */
 			return FALSE;
