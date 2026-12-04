@@ -104,7 +104,7 @@ extern "C"
 		const char* name; /**< "D3D11VA", "dav1d", ...: for the logs, the overlay and /codec-list */
 		BOOL hardware;    /**< rule 1 (hardware first) or rule 2 (then software) */
 		BOOL needsProof;  /**< counts as hardware only when the running decoder proves it (it
-		                       may run on the CPU without saying so) */
+		                       may run on the CPU without saying so): every hardware decoder today */
 	} FREERDP_DECODER_ENTRY;
 
 	/** @brief The order decoders are tried in for a stream, by two rules:
@@ -234,7 +234,7 @@ extern "C"
 
 	/** @brief The chosen decoder's first picture tells where it ran (a GPU frame, a GPU
 	 *  texture, VideoToolbox's answer). Until then a decoder that needs proof is not called
-	 *  hardware; proven FALSE is told once at INFO.
+	 *  hardware; the answer is told once at INFO, later calls are ignored.
 	 *  @since version 3.34.0
 	 */
 	FREERDP_API void freerdp_decode_choice_proven(FREERDP_DECODE_CHOICE* choice, BOOL hardware);

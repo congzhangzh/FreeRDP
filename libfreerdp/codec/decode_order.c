@@ -39,7 +39,10 @@
 #define AV1 CODEC_BIT(FREERDP_VIDEO_CODEC_AV1)
 #define AV2 CODEC_BIT(FREERDP_VIDEO_CODEC_AV2)
 
-/* Every decoder FreeRDP knows: its name, the codecs it implements, hardware or software. */
+/* Every decoder FreeRDP knows: its name, the codecs it implements, hardware or software.
+ * Every hardware decoder needs proof: FFmpeg's hardware paths (D3D11VA, D3D12VA, NVDEC, VA-API)
+ * can drop to software in get_format without a word, our own AV1 D3D11VA path falls back to
+ * dav1d, Media Foundation and VideoToolbox may run on the CPU: the first picture tells. */
 static const struct
 {
 	FREERDP_DECODER_ID id;
@@ -48,13 +51,13 @@ static const struct
 	BOOL hardware;
 	BOOL needsProof;
 } decoders[] = {
-	{ FREERDP_DECODER_NVDEC, "NVDEC", H264 | HEVC | AV1, TRUE, FALSE },
-	{ FREERDP_DECODER_D3D11VA, "D3D11VA", H264 | HEVC | AV1, TRUE, FALSE },
-	{ FREERDP_DECODER_D3D12VA, "D3D12VA", H264 | HEVC | AV1, TRUE, FALSE },
-	{ FREERDP_DECODER_MF_VENDOR, "Media Foundation (GPU vendor)", H264 | HEVC | AV1, TRUE, FALSE },
+	{ FREERDP_DECODER_NVDEC, "NVDEC", H264 | HEVC | AV1, TRUE, TRUE },
+	{ FREERDP_DECODER_D3D11VA, "D3D11VA", H264 | HEVC | AV1, TRUE, TRUE },
+	{ FREERDP_DECODER_D3D12VA, "D3D12VA", H264 | HEVC | AV1, TRUE, TRUE },
+	{ FREERDP_DECODER_MF_VENDOR, "Media Foundation (GPU vendor)", H264 | HEVC | AV1, TRUE, TRUE },
 	{ FREERDP_DECODER_MF_MICROSOFT, "Media Foundation (Microsoft, GPU)", H264 | HEVC | AV1, TRUE,
 	  TRUE },
-	{ FREERDP_DECODER_VAAPI, "VA-API", H264 | HEVC | AV1, TRUE, FALSE },
+	{ FREERDP_DECODER_VAAPI, "VA-API", H264 | HEVC | AV1, TRUE, TRUE },
 	{ FREERDP_DECODER_VIDEOTOOLBOX, "VideoToolbox", H264 | HEVC | AV1, TRUE, TRUE },
 	{ FREERDP_DECODER_MEDIACODEC, "MediaCodec", H264 | HEVC, TRUE, TRUE },
 	{ FREERDP_DECODER_WEBCODECS, "WebCodecs", H264 | HEVC | AV1, TRUE, TRUE },
@@ -519,15 +522,13 @@ void freerdp_decode_choice_proven(FREERDP_DECODE_CHOICE* choice, BOOL hardware)
 	choice->proofKnown = TRUE;
 	choice->proven = hardware;
 	const FREERDP_DECODER_ENTRY* e = &choice->entries[choice->current];
-	if (e->hardware && e->needsProof && !hardware)
-	{
-		char profile[64] = WINPR_C_ARRAY_INIT;
-		(void)freerdp_video_profile_text(&choice->profile, profile, sizeof(profile));
-		WLog_Print(choice->log, WLOG_INFO,
-		           "%s decoder: %s runs in software (its first picture is "
-		           "not on the GPU)",
-		           profile, e->name);
-	}
+	if (!e->hardware || !e->needsProof)
+		return;
+	char profile[64] = WINPR_C_ARRAY_INIT;
+	(void)freerdp_video_profile_text(&choice->profile, profile, sizeof(profile));
+	WLog_Print(choice->log, WLOG_INFO,
+	           "%s decoder: %s runs in %s (its first picture is%s on the GPU)", profile, e->name,
+	           hardware ? "hardware" : "software", hardware ? "" : " not");
 }
 
 void freerdp_decode_choice_failed(FREERDP_DECODE_CHOICE* choice, const char* why)

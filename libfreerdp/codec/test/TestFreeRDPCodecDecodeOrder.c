@@ -207,7 +207,8 @@ static void test_rules(void)
 						CHECK(!(seenSoftware && e[x].hardware)); /* rule 1, then rule 2 */
 						if (!e[x].hardware)
 							seenSoftware = TRUE;
-						CHECK(!e[x].needsProof || e[x].hardware);
+						CHECK(e[x].needsProof ==
+						      e[x].hardware); /* every hardware decoder proves it */
 						CHECK(e[x].name && (strcmp(e[x].name, freerdp_decoder_name(e[x].id)) == 0));
 						for (size_t y = x + 1; y < n; y++)
 							CHECK(e[x].id != e[y].id);
@@ -354,6 +355,14 @@ static void test_choice(void)
 		log_reset();
 		const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_select(c, fake_probe, &m);
 		CHECK(e && (e->id == FREERDP_DECODER_D3D11VA));
+		/* FFmpeg's D3D11VA may drop to software in get_format: hardware only once proven */
+		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_UNKNOWN);
+		(void)freerdp_decode_choice_text(c, text, sizeof(text));
+		CHECK(strcmp(text, "D3D11VA on the fake GPU (hardware unproven)") == 0);
+		const size_t infoBefore = g_info;
+		freerdp_decode_choice_proven(c, TRUE);
+		CHECK(g_info == infoBefore + 1);
+		CHECK(strstr(g_lastInfo, "D3D11VA runs in hardware") != nullptr);
 		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_YES);
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
 		CHECK(strcmp(text, "D3D11VA on the fake GPU (hardware)") == 0);
@@ -363,6 +372,7 @@ static void test_choice(void)
 		CHECK(freerdp_decode_choice_current(c) == nullptr);
 		e = freerdp_decode_choice_select(c, fake_probe, &m);
 		CHECK(e && (e->id == FREERDP_DECODER_D3D12VA));
+		freerdp_decode_choice_proven(c, TRUE); /* each new decoder proves itself again */
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
 		(void)printf("HEVC after a failure: %s\n", text);
 		CHECK(strcmp(text, "D3D12VA on the fake GPU (hardware; D3D11VA failed: device removed)") ==
