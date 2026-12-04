@@ -169,6 +169,11 @@ static int log_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSi
 	if (!h264->subsystem || !h264->subsystem->Decompress)
 		return -1;
 
+	/* an empty stream (an AVC444 command may carry one) has nothing to decode: no picture. Sent
+	 * on, libavcodec refuses it (EINVAL), and three in a row gave the GPU's decoder up */
+	if (SrcSize == 0)
+		return 0;
+
 	/* the decoder that took over mid-stream has none of the references: from a key picture */
 	const BOOL keyFrame = h264->lastDecode.keyFrame;
 	if (h264->waitKey && !keyFrame)
