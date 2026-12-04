@@ -39,6 +39,8 @@ set(SRCS
     shadow_encoder_info.h
     shadow_abilities.c
     shadow_abilities.h
+    shadow_encode_floor.c
+    shadow_encode_floor.h
     shadow_screens.c
     shadow_screens.h
     shadow_encoder.h
@@ -179,6 +181,12 @@ if(WITH_RDTK)
 endif()
 
 list(APPEND LIBS freerdp-server)
+# log10() of the quality floor's PSNR (shadow_encode_floor.c)
+include(CheckLibraryExists)
+check_library_exists(m log10 "" SHADOW_HAVE_LIB_M)
+if(SHADOW_HAVE_LIB_M)
+  list(APPEND LIBS m)
+endif()
 if(WITH_WINPR_TOOLS)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_WINPR_TOOLS)
   list(APPEND LIBS winpr-tools)

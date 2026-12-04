@@ -43,6 +43,7 @@
 
 #include "shadow.h"
 #include "shadow_abilities.h"
+#include "shadow_encode_floor.h"
 
 #define TAG SERVER_TAG("shadow")
 
@@ -406,6 +407,10 @@ static DWORD WINAPI shadow_abilities_thread(LPVOID arg)
 		/* again only while someone can be told */
 		if (!first && (ArrayList_Count(abilities->server->clients) == 0))
 			continue;
+		/* the quality floor first (once a process): an encoder under it is passed by in the
+		 * probe and the sessions alike */
+		if (first)
+			shadow_encode_floor_measure(abilities->server);
 		const UINT64 start = GetTickCount64();
 		shadow_abilities_probe(abilities->server, list);
 		const UINT64 ms = GetTickCount64() - start;

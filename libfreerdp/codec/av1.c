@@ -25,6 +25,8 @@
 #include <winpr/sysinfo.h>
 #include <winpr/interlocked.h>
 
+#include <freerdp/codec/encode_floor.h>
+
 #include <freerdp/codec/av1.h>
 #include <freerdp/codec/decode_order.h>
 #include <freerdp/primitives.h>
@@ -554,6 +556,18 @@ static DWORD av1_encoder_choice_level(const FREERDP_AV1_CONTEXT* av1)
 	const size_t i444 = (av1->ecfg.g_profile != 0) ? 1 : 0;
 	return (InterlockedCompareExchange(&said[i444], 1, 0) == 0) ? WLOG_INFO : WLOG_DEBUG;
 }
+
+/* a GPU's AV1 4:2:0 encoder under the quality floor (encode_floor.h): "under the quality floor:
+ * <the measurement>" */
+static BOOL av1_encoder_floor_declined(const char* backend, char* why, size_t size)
+{
+	char measured[192] = WINPR_C_ARRAY_INIT;
+	if (!freerdp_encoder_floor_declined(FREERDP_VIDEO_CODEC_AV1, 420, 8, backend, measured,
+	                                    sizeof(measured)))
+		return FALSE;
+	(void)_snprintf(why, size, "%s under the quality floor: %s", backend, measured);
+	return TRUE;
+}
 #endif
 
 #if defined(WITH_AV1_MF)
@@ -567,11 +581,14 @@ static void av1_mf_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 height)
 
 	const DWORD level = av1_encoder_choice_level(av1);
 	const char* why = nullptr;
+	char floorWhy[256] = WINPR_C_ARRAY_INIT;
 	UINT32 quality = 0;
 	if (av1->backend == FREERDP_AV1_BACKEND_SOFTWARE)
 		why = "/codec-first:software";
 	else if (av1->ecfg.g_profile != 0)
 		why = "4:4:4";
+	else if (av1_encoder_floor_declined("Media Foundation", floorWhy, sizeof(floorWhy)))
+		why = floorWhy;
 	else
 	{
 		/* CBR and VBR at the bit rate; CQ and Q at the encoder's quality 100 - cq-level x 5 / 8
@@ -638,12 +655,15 @@ static void av1_vaapi_enc_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 h
 
 	const DWORD level = av1_encoder_choice_level(av1);
 	const char* why = nullptr;
+	char floorWhy[256] = WINPR_C_ARRAY_INIT;
 	UINT32 qindex = 0;
 	AV1_VAAPI_ENC_RATE rate = AV1_VAAPI_ENC_CQP;
 	if (av1->backend == FREERDP_AV1_BACKEND_SOFTWARE)
 		why = "/codec-first:software";
 	else if (av1->ecfg.g_profile != 0)
 		why = "4:4:4";
+	else if (av1_encoder_floor_declined("VA-API", floorWhy, sizeof(floorWhy)))
+		why = floorWhy;
 	else
 	{
 		if (av1->ecfg.rc_end_usage == AOM_CBR)

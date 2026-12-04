@@ -30,6 +30,8 @@
 #include <winpr/synch.h>
 #include <winpr/interlocked.h>
 
+#include <freerdp/codec/encode_floor.h>
+
 #include <freerdp/primitives.h>
 #include <freerdp/codec/h264.h>
 #include <freerdp/codec/yuv.h>
@@ -1536,11 +1538,21 @@ static void h264_encoder_form(const H264_CONTEXT* h264, char* text, size_t size)
  * (4:2:0 8-bit only)"). An encoder that does not make the codec at all says nothing. */
 static void h264_encoder_order_log(H264_CONTEXT* h264, const char* chosen, const char* passed)
 {
+	/* INFO when the line differs from the last one said for the form (the first, and a change:
+	 * an encoder the quality floor passed by), DEBUG when it repeats: a hash of the line, 0 for
+	 * none yet */
 	static LONG said[2][2][2] = WINPR_C_ARRAY_INIT;
 	const size_t c = h264->hevc ? 1 : 0;
 	const size_t i = (h264->hevc && h264->hevc444) ? 1 : 0;
 	const size_t d = (h264->hevc && (h264->hevcBitDepth > 8)) ? 1 : 0;
-	const BOOL first = (InterlockedCompareExchange(&said[c][i][d], 1, 0) == 0);
+	UINT32 hash = 5381;
+	for (const char* p = chosen ? chosen : "-"; *p; p++)
+		hash = hash * 33u + (BYTE)*p;
+	for (const char* p = passed; *p; p++)
+		hash = hash * 33u + (BYTE)*p;
+	if (hash == 0)
+		hash = 1;
+	const BOOL first = (InterlockedExchange(&said[c][i][d], (LONG)hash) != (LONG)hash);
 	char form[32] = WINPR_C_ARRAY_INIT;
 	h264_encoder_form(h264, form, sizeof(form));
 	/* not an error: a build may have no encoder for a form (a decoders-only FFmpeg and no
@@ -1556,8 +1568,33 @@ static void h264_encoder_order_log(H264_CONTEXT* h264, const char* chosen, const
 		WLog_Print(h264->log, first ? WLOG_INFO : WLOG_DEBUG, "%s encoder order: %s", form, chosen);
 }
 
+/* a GPU's encoder, of either codec: the ones the quality floor measures and
+ * H264_CONTEXT_OPTION_SOFTWARE_ENCODER passes by */
+static BOOL h264_subsystem_hardware_encoder(const H264_CONTEXT_SUBSYSTEM* subsystem)
+{
+#ifdef WITH_HEVC_VAAPI_ENCODE
+	if (subsystem == &g_Subsystem_VAAPI_HEVC)
+		return TRUE;
+#endif
+#ifdef WITH_HEVC_MF_ENCODE
+	if (subsystem == &g_Subsystem_MF_HEVC)
+		return TRUE;
+#endif
+#ifdef WITH_HEVC_D3D12VA_ENCODE
+	if (subsystem == &g_Subsystem_D3D12VA_HEVC)
+		return TRUE;
+#endif
+#ifdef WITH_APPLE_VIDEOTOOLBOX
+	if (subsystem == &g_Subsystem_VideoToolbox)
+		return TRUE;
+#endif
+	WINPR_UNUSED(subsystem);
+	return FALSE;
+}
+
 /* The encoder: the first subsystem, in the registration order, whose Init takes the form. An
- * Init that declines a form it could make says why through h264_decoder_text(). */
+ * Init that declines a form it could make says why through h264_decoder_text(). A hardware
+ * encoder under the quality floor for the form (encode_floor.h) is passed by. */
 WINPR_ATTR_NODISCARD
 static BOOL h264_encoder_select(H264_CONTEXT* h264)
 {
@@ -1578,6 +1615,24 @@ static BOOL h264_encoder_select(H264_CONTEXT* h264)
 		}
 
 		char why[256] = WINPR_C_ARRAY_INIT;
+		if (h264_subsystem_hardware_encoder(subsystem))
+		{
+			const FREERDP_VIDEO_CODEC codec =
+			    h264->hevc ? FREERDP_VIDEO_CODEC_HEVC : FREERDP_VIDEO_CODEC_H264;
+			const UINT32 chroma = (h264->hevc && h264->hevc444) ? 444 : 420;
+			const UINT32 depth = h264->hevc ? h264->hevcBitDepth : 8;
+			if (h264->encoderSoftwareOnly)
+				(void)_snprintf(why, sizeof(why), "software only asked");
+			else if (!freerdp_encoder_floor_declined(codec, chroma, depth, subsystem->name, why,
+			                                         sizeof(why)))
+				why[0] = '\0';
+			if (why[0])
+			{
+				(void)_snprintf(entry, sizeof(entry), "%s (%s)", subsystem->name, why);
+				(void)winpr_str_append(entry, passed, sizeof(passed), ", ");
+				continue;
+			}
+		}
 		h264->probeText = why;
 		h264->probeTextSize = sizeof(why);
 		const BOOL rc = subsystem->Init(h264);
@@ -1813,6 +1868,18 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 			           hevc ? "HEVC" : "H264");
 			return FALSE;
 		}
+		case H264_CONTEXT_OPTION_SOFTWARE_ENCODER:
+		{
+			const BOOL software = value != 0;
+			if (!h264->Compressor)
+				return FALSE;
+			if (h264->encoderSoftwareOnly == software)
+				return TRUE;
+			if (h264->subsystem)
+				IFCALL(h264->subsystem->Uninit, h264);
+			h264->encoderSoftwareOnly = software;
+			return h264_context_init(h264);
+		}
 		case H264_CONTEXT_OPTION_HEVC444:
 		{
 			const BOOL hevc444 = value != 0;
@@ -1884,6 +1951,8 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
 			return h264->hevcBitDepth;
 		case H264_CONTEXT_OPTION_DECODED_BIT_DEPTH:
 			return h264->bitDepth;
+		case H264_CONTEXT_OPTION_SOFTWARE_ENCODER:
+			return h264->encoderSoftwareOnly ? 1 : 0;
 		default:
 			WLog_Print(h264->log, WLOG_WARN, "Unknown H264_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
