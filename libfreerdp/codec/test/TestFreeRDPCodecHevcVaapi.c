@@ -186,6 +186,7 @@ int TestFreeRDPCodecHevcVaapi(int argc, char* argv[])
 
 	UINT64 bytes = 0;
 	double encodeS = 0;
+	double encodeCpuS = 0;
 	const double cpu0 = cpu_s();
 	const double t0 = now_s();
 	for (UINT32 f = 0; f < frames; f++)
@@ -198,8 +199,10 @@ int TestFreeRDPCodecHevcVaapi(int argc, char* argv[])
 		BYTE* data = nullptr;
 		UINT32 size = 0;
 		const double e0 = now_s();
+		const double c0 = cpu_s();
 		const INT32 status = freerdp_hevc_compress(hevc, bgra, PIXEL_FORMAT_BGRA32, 4 * w, w, h,
 		                                           &rect, &data, &size, &meta);
+		encodeCpuS += cpu_s() - c0;
 		encodeS += now_s() - e0;
 		free_h264_metablock(&meta);
 		if ((status < 0) || !data || (size == 0))
@@ -232,11 +235,13 @@ int TestFreeRDPCodecHevcVaapi(int argc, char* argv[])
 	(void)printf("encoder after: %s (%s), %" PRIu64 " frames\n", info.backend,
 	             (info.hardware == FREERDP_DECODE_HARDWARE_YES) ? "hardware" : "software",
 	             info.frames);
-	(void)printf("%" PRIu32 "x%" PRIu32 ", %" PRIu32 " frames, %s %" PRIu32 ": %.1f fps "
-	             "(encode %.2f ms/frame incl. RGB->YUV), CPU %.2f ms/frame (%.0f %% of one core), "
-	             "%.1f KiB/frame\n",
-	             w, h, frames, vbr ? "bit/s" : "QP", rate, frames / wall, 1000.0 * encodeS / frames,
-	             1000.0 * cpu / frames, 100.0 * cpu / wall, bytes / 1024.0 / frames);
+	(void)printf(
+	    "%" PRIu32 "x%" PRIu32 ", %" PRIu32 " frames, %s %" PRIu32 ": %.1f fps "
+	    "(encode %.2f ms/frame incl. RGB->YUV, its CPU %.2f ms), CPU %.2f ms/frame (%.0f %% "
+	    "of one core, drawing included), %.1f KiB/frame\n",
+	    w, h, frames, vbr ? "bit/s" : "QP", rate, frames / wall, 1000.0 * encodeS / frames,
+	    1000.0 * encodeCpuS / frames, 1000.0 * cpu / frames, 100.0 * cpu / wall,
+	    bytes / 1024.0 / frames);
 	rc = 0;
 
 fail:

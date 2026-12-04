@@ -23,7 +23,12 @@
  * that); a 4:2:0 8-bit stream with no usable GPU is declined with the reason, once a process, and
  * the next subsystem (Kvazaar) takes it. The encoder opens at the context's reset, at the
  * frame's size, so a GPU that refuses the size declines there too; when it fails during the
- * stream h264_subsystem_compress() hands the stream to the next subsystem, from a key picture. */
+ * stream h264_subsystem_compress() hands the stream to the next subsystem, from a key picture.
+ *
+ * The frame's colours: avc420_compress gives this subsystem the BGRX frame first
+ * (h264_vaapi_hevc_compress_bgrx), which the GPU's video processor converts to NV12; only when
+ * it cannot (no VAEntrypointVideoProc, another pixel format) does the CPU convert the frame to
+ * I420 for vaapi_compress, and the log says so once a process. */
 
 #include <freerdp/config.h>
 
@@ -31,6 +36,7 @@
 #include <winpr/interlocked.h>
 #include <winpr/sysinfo.h>
 #include <freerdp/log.h>
+#include <freerdp/codec/color.h>
 
 #include "h264.h"
 #include "hevc_vaapi_enc.h"
@@ -45,6 +51,7 @@ typedef struct
 	UINT32 bitRate;
 	UINT64 lastTick; /* of the last picture, for the driver's rate control */
 	BOOL named;      /* the log has named the device */
+	BOOL toldVpp;    /* the log has said where this encoder converts the colours */
 } H264_CONTEXT_VAAPI;
 
 static UINT32 vaapi_qp(const H264_CONTEXT* h264)
@@ -85,6 +92,7 @@ static BOOL vaapi_open(H264_CONTEXT* h264, H264_CONTEXT_VAAPI* sys)
 	sys->qp = vaapi_qp(h264);
 	sys->bitRate = h264->BitRate;
 	sys->lastTick = 0;
+	sys->toldVpp = FALSE;
 	WLog_Print(h264->log, WLOG_DEBUG,
 	           "HEVC 4:2:0 encoder: VA-API %s (hardware, %" PRIu32 "x%" PRIu32 ", %s %" PRIu32 ")",
 	           hevc_vaapi_enc_name(sys->enc), sys->width, sys->height, vbr ? "kbit/s" : "QP",
@@ -146,6 +154,99 @@ static BOOL vaapi_init(H264_CONTEXT* h264)
 	return TRUE;
 }
 
+/* the encoder for the context's size and rate control, open */
+static BOOL vaapi_ready(H264_CONTEXT* h264, H264_CONTEXT_VAAPI* sys)
+{
+	if (vaapi_changed(h264, sys) && !vaapi_open(h264, sys))
+		return FALSE;
+	if (!sys->named)
+	{
+		static LONG said = 0;
+		sys->named = TRUE;
+		/* the device once a process; the server names the encoder of each connection */
+		if (InterlockedCompareExchange(&said, 1, 0) == 0)
+			WLog_Print(h264->log, WLOG_INFO, "HEVC 4:2:0 encoder: VA-API %s (hardware)",
+			           hevc_vaapi_enc_name(sys->enc));
+	}
+	return TRUE;
+}
+
+/* the time since the last picture, for the driver's rate control */
+static UINT32 vaapi_duration(H264_CONTEXT_VAAPI* sys)
+{
+	const UINT64 now = GetTickCount64();
+	const UINT32 durationMs = (sys->lastTick > 0) ? (UINT32)MIN(now - sys->lastTick, 10000ull) : 0;
+	sys->lastTick = now;
+	return durationMs;
+}
+
+/* where the colours are converted, once a process at INFO (each encoder at DEBUG) */
+static void vaapi_tell_conversion(H264_CONTEXT* h264, H264_CONTEXT_VAAPI* sys, BOOL gpu,
+                                  const char* why)
+{
+	static LONG said = 0;
+	if (sys->toldVpp)
+		return;
+	sys->toldVpp = TRUE;
+	const DWORD level = (InterlockedCompareExchange(&said, 1, 0) == 0) ? WLOG_INFO : WLOG_DEBUG;
+	if (gpu)
+		WLog_Print(h264->log, level,
+		           "HEVC 4:2:0 encoder: VA-API %s converts BGRX to NV12 on the GPU (video "
+		           "processing, the frame through %s)",
+		           hevc_vaapi_enc_name(sys->enc), hevc_vaapi_enc_vpp_input(sys->enc));
+	else
+		WLog_Print(h264->log, level,
+		           "HEVC 4:2:0 encoder: VA-API %s: no GPU colour conversion (%s), the CPU "
+		           "converts the frames to YUV",
+		           hevc_vaapi_enc_name(sys->enc), why);
+}
+
+INT32 h264_vaapi_hevc_compress_bgrx(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
+                                    UINT32 nSrcStep, const RECTANGLE_16* changed, BYTE** ppDstData,
+                                    UINT32* pDstSize)
+{
+	WINPR_ASSERT(h264);
+	WINPR_ASSERT(pSrcData);
+	WINPR_ASSERT(ppDstData);
+	WINPR_ASSERT(pDstSize);
+
+	H264_CONTEXT_VAAPI* sys = h264->pSystemData;
+	WINPR_ASSERT(sys);
+	if (!vaapi_ready(h264, sys))
+		return -1;
+	const char* why = nullptr;
+	if (!hevc_vaapi_enc_has_vpp(sys->enc, &why))
+	{
+		vaapi_tell_conversion(h264, sys, FALSE, why);
+		return 0;
+	}
+	/* the 4th byte is not read: BGRX and BGRA have the same layout for it */
+	if ((SrcFormat != PIXEL_FORMAT_BGRX32) && (SrcFormat != PIXEL_FORMAT_BGRA32))
+	{
+		char name[64] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(name, sizeof(name), "frames in %s, not BGRX",
+		                FreeRDPGetColorFormatName(SrcFormat));
+		vaapi_tell_conversion(h264, sys, FALSE, name);
+		return 0;
+	}
+	vaapi_tell_conversion(h264, sys, TRUE, nullptr);
+
+	const UINT32 durationMs = vaapi_duration(sys);
+	const BYTE* data = nullptr;
+	UINT32 size = 0;
+	const INT32 rc = hevc_vaapi_enc_encode_bgrx(sys->enc, pSrcData, nSrcStep, changed, durationMs,
+	                                            FALSE, &data, &size);
+	if (rc < 0)
+	{
+		WLog_Print(h264->log, WLOG_WARN, "HEVC 4:2:0 encoder: VA-API %s failed (%" PRId32 ")",
+		           hevc_vaapi_enc_name(sys->enc), rc);
+		return -1;
+	}
+	*ppDstData = WINPR_CAST_CONST_PTR_AWAY(data, BYTE*);
+	*pDstSize = size;
+	return 1;
+}
+
 WINPR_ATTR_NODISCARD
 static int vaapi_compress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE** WINPR_RESTRICT pSrcYuv,
                           const UINT32* WINPR_RESTRICT pStride, BYTE** WINPR_RESTRICT ppDstData,
@@ -159,21 +260,9 @@ static int vaapi_compress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE** WINPR_
 
 	H264_CONTEXT_VAAPI* sys = h264->pSystemData;
 	WINPR_ASSERT(sys);
-	if (vaapi_changed(h264, sys) && !vaapi_open(h264, sys))
+	if (!vaapi_ready(h264, sys))
 		return -1;
-	if (!sys->named)
-	{
-		static LONG said = 0;
-		sys->named = TRUE;
-		/* the device once a process; the server names the encoder of each connection */
-		if (InterlockedCompareExchange(&said, 1, 0) == 0)
-			WLog_Print(h264->log, WLOG_INFO, "HEVC 4:2:0 encoder: VA-API %s (hardware)",
-			           hevc_vaapi_enc_name(sys->enc));
-	}
-
-	const UINT64 now = GetTickCount64();
-	const UINT32 durationMs = (sys->lastTick > 0) ? (UINT32)MIN(now - sys->lastTick, 10000ull) : 0;
-	sys->lastTick = now;
+	const UINT32 durationMs = vaapi_duration(sys);
 
 	const BYTE* const planes[3] = { pSrcYuv[0], pSrcYuv[1], pSrcYuv[2] };
 	const UINT32 strides[3] = { pStride[0], pStride[1], pStride[2] };

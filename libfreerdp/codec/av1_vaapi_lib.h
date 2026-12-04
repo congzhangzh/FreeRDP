@@ -56,6 +56,8 @@
 	X(vaRenderPicture)          \
 	X(vaEndPicture)             \
 	X(vaSyncSurface)            \
+	X(vaMaxNumImageFormats)     \
+	X(vaQueryImageFormats)      \
 	X(vaCreateImage)            \
 	X(vaDestroyImage)           \
 	X(vaGetImage)               \

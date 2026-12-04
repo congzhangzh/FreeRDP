@@ -610,6 +610,27 @@ WINPR_ATTR_NODISCARD
 static BOOL h264_context_init(H264_CONTEXT* h264);
 #endif
 
+#ifdef WITH_HEVC_VAAPI_ENCODE
+/* The GPU failed during the stream: the next subsystem from this picture on, whose first
+ * picture is a key picture with the parameter sets, so the client starts over with it.
+ * @return FALSE when there is none */
+static BOOL h264_vaapi_failed(H264_CONTEXT* h264)
+{
+	h264->hardwareEncoderFailed = TRUE;
+	IFCALL(h264->subsystem->Uninit, h264);
+	if (!h264_context_init(h264))
+	{
+		WLog_Print(h264->log, WLOG_ERROR, "HEVC encoder: VA-API failed, and no other encoder");
+		return FALSE;
+	}
+	WLog_Print(h264->log, WLOG_WARN,
+	           "HEVC encoder: VA-API failed, %s (%s) from this picture on (a key picture)",
+	           h264->subsystem->name,
+	           (h264->encoderHardware == FREERDP_DECODE_HARDWARE_YES) ? "hardware" : "software");
+	return TRUE;
+}
+#endif
+
 INT32 h264_subsystem_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const UINT32* pStride,
                               BYTE** ppDstData, UINT32* pDstSize)
 {
@@ -618,22 +639,10 @@ INT32 h264_subsystem_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const UI
 	WINPR_ASSERT(h264->subsystem->Compress);
 	INT32 rc = h264->subsystem->Compress(h264, pSrcYuv, pStride, ppDstData, pDstSize);
 #ifdef WITH_HEVC_VAAPI_ENCODE
-	/* the GPU failed during the stream: the next subsystem from this picture on, whose first
-	 * picture is a key picture with the parameter sets, so the client starts over with it */
 	if ((rc < 0) && (h264->subsystem == &g_Subsystem_VAAPI_HEVC))
 	{
-		h264->hardwareEncoderFailed = TRUE;
-		IFCALL(h264->subsystem->Uninit, h264);
-		if (!h264_context_init(h264))
-		{
-			WLog_Print(h264->log, WLOG_ERROR, "HEVC encoder: VA-API failed, and no other encoder");
+		if (!h264_vaapi_failed(h264))
 			return rc;
-		}
-		WLog_Print(h264->log, WLOG_WARN,
-		           "HEVC encoder: VA-API failed, %s (%s) from this picture on (a key picture)",
-		           h264->subsystem->name,
-		           (h264->encoderHardware == FREERDP_DECODE_HARDWARE_YES) ? "hardware"
-		                                                                  : "software");
 		rc = h264->subsystem->Compress(h264, pSrcYuv, pStride, ppDstData, pDstSize);
 	}
 #endif
@@ -729,6 +738,48 @@ INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 
 	if (!avc420_ensure_buffer(h264, nSrcStep, nSrcWidth, nSrcHeight))
 		return -1;
+
+#ifdef WITH_HEVC_VAAPI_ENCODE
+	/* The GPU's encoder converts the colours itself when it can: the CPU copies the part that
+	 * changed, nothing more. The region the client updates is that part. */
+	if (h264->subsystem == &g_Subsystem_VAAPI_HEVC)
+	{
+		const RECTANGLE_16 changed = h264_align_region(regionRect, nSrcWidth, nSrcHeight);
+		rc = h264_vaapi_hevc_compress_bgrx(h264, pSrcData, SrcFormat, nSrcStep, &changed, ppDstData,
+		                                   pDstSize);
+		if (rc > 0)
+		{
+			RECTANGLE_16* rects = calloc(1, sizeof(RECTANGLE_16));
+			if (!rects)
+				return -1;
+			/* the first picture of a stream is all of it, as detect_changes says */
+			const RECTANGLE_16 all = { 0, 0, (UINT16)nSrcWidth, (UINT16)nSrcHeight };
+			rects[0] = h264->firstLumaFrameDone ? changed : all;
+			if (!allocate_h264_metablock(h264->QP, rects, meta, 1))
+			{
+				free_h264_metablock(meta);
+				return -1;
+			}
+			h264->framesEncoded++;
+			h264->firstLumaFrameDone = TRUE;
+			h264->encoded444 = FALSE;
+			h264->yuvStale = TRUE;
+			return rc;
+		}
+		/* rc == 0: the GPU doesn't convert this frame, the CPU does (below) */
+		if ((rc < 0) && !h264_vaapi_failed(h264))
+			return rc;
+	}
+#endif
+	/* the planes miss the pictures the GPU converted: this frame whole, as a first one */
+	const RECTANGLE_16 whole = { 0, 0, (UINT16)MIN(nSrcWidth, UINT16_MAX),
+		                         (UINT16)MIN(nSrcHeight, UINT16_MAX) };
+	if (h264->yuvStale)
+	{
+		regionRect = &whole;
+		h264->firstLumaFrameDone = FALSE;
+		h264->yuvStale = FALSE;
+	}
 
 	if (h264->encodingBuffer)
 	{

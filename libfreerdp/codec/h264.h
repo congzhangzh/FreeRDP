@@ -117,6 +117,9 @@ extern "C"
 		BOOL hardwareEncoderFailed; /**< the GPU's encoder failed during the stream: the next
 		                             *   subsystem has it for the context's life */
 		BOOL encoded444;      /**< the last H.264 picture was AVC444's (avc444_compress) */
+		BOOL yuvStale;        /**< the last picture was converted on the GPU
+		                       * (h264_vaapi_hevc_compress_bgrx):	    pYUVData misses it, the next CPU
+		                       * conversion is of the whole frame */
 	};
 
 	/** the subsystem's Compress, counting the pictures for h264_context_get_encode_info() */
@@ -146,6 +149,17 @@ extern "C"
 #endif
 #ifdef WITH_HEVC_VAAPI_ENCODE
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_VAAPI_HEVC;
+
+	/** The VA-API subsystem's own entry for a BGRX or BGRA frame, converted on the GPU
+	 * (avc420_compress), @p changed the part that changed since the last frame.
+	 * @return 1 and the access unit; 0 when the GPU cannot convert it (no video processing,
+	 *         another pixel format; said once a process): the CPU converts this frame and
+	 *         Compress encodes it; < 0 when the encoder failed. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL INT32 h264_vaapi_hevc_compress_bgrx(H264_CONTEXT* h264, const BYTE* pSrcData,
+	                                                  DWORD SrcFormat, UINT32 nSrcStep,
+	                                                  const RECTANGLE_16* changed, BYTE** ppDstData,
+	                                                  UINT32* pDstSize);
 #endif
 #ifdef WITH_APPLE_VIDEOTOOLBOX
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_VideoToolbox;

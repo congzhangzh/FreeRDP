@@ -25,6 +25,8 @@
 #include <unistd.h>
 
 #include <winpr/assert.h>
+#include <winpr/crt.h>
+#include <winpr/environment.h>
 #include <winpr/synch.h>
 #include <winpr/wlog.h>
 
@@ -34,6 +36,7 @@
 #include "av1_vaapi_lib.h"
 
 #include <va/va_enc_hevc.h>
+#include <va/va_vpp.h>
 
 /* The stream (H.265 7.3): one VPS, SPS and PPS in front of every IDR picture; one slice per
  * picture; P pictures, each referring to the one before it (or B pictures with both lists that
@@ -83,6 +86,23 @@ struct S_HEVC_VAAPI_ENC
 	VABufferID coded;
 	VAImage image;
 	BOOL haveImage;
+
+	/* BGRX to NV12 on the GPU (VPP): the frame goes into an RGB surface, and the video processor
+	 * converts it into the input surface (surfaces[0]); without it upload() takes I420 that the
+	 * CPU converted */
+	BOOL vpp;         /* ready */
+	char vppWhy[192]; /* why not, for the log */
+	VAConfigID vppConfig;
+	VAContextID vppContext;
+	VASurfaceID rgbSurface;
+	BOOL haveRgbSurface;
+	BYTE* rgbBuffer; /* the RGB surface's own memory (a user pointer surface), else nullptr */
+	size_t rgbPitch;
+	VAImage rgbImage; /* without rgbBuffer: the frame as the CPU last wrote it, put into the
+	                   * surface (a second copy) */
+	BOOL haveRgbImage;
+	BOOL rgbValid; /* rgbImage and rgbSurface hold the last frame (else the next is copied whole) */
+	BOOL putWhole; /* the driver puts only whole images: vaPutImage of a part failed once */
 
 	UINT32 width;
 	UINT32 height;
@@ -411,6 +431,28 @@ static BOOL open_device(HEVC_VAAPI_ENC* enc, wLog* log, int node)
 	                   sizeof(enc->name));
 }
 
+/* the video processor's part, the input surface it writes stays */
+static void vpp_close(HEVC_VAAPI_ENC* enc)
+{
+	enc->vpp = FALSE;
+	enc->rgbValid = FALSE;
+	if (enc->haveRgbImage)
+		(void)av1_va.vaDestroyImage(enc->dpy, enc->rgbImage.image_id);
+	enc->haveRgbImage = FALSE;
+	if (enc->vppContext != VA_INVALID_ID)
+		(void)av1_va.vaDestroyContext(enc->dpy, enc->vppContext);
+	enc->vppContext = VA_INVALID_ID;
+	if (enc->haveRgbSurface)
+		(void)av1_va.vaDestroySurfaces(enc->dpy, &enc->rgbSurface, 1);
+	enc->haveRgbSurface = FALSE;
+	if (enc->vppConfig != VA_INVALID_ID)
+		(void)av1_va.vaDestroyConfig(enc->dpy, enc->vppConfig);
+	enc->vppConfig = VA_INVALID_ID;
+	/* after the surface that uses it */
+	winpr_aligned_free(enc->rgbBuffer);
+	enc->rgbBuffer = nullptr;
+}
+
 static void close_device(HEVC_VAAPI_ENC* enc)
 {
 	if (!enc->dpy)
@@ -419,6 +461,7 @@ static void close_device(HEVC_VAAPI_ENC* enc)
 		enc->fd = -1;
 		return;
 	}
+	vpp_close(enc);
 	if (enc->haveImage)
 		(void)av1_va.vaDestroyImage(enc->dpy, enc->image.image_id);
 	enc->haveImage = FALSE;
@@ -445,6 +488,8 @@ static void init_closed(HEVC_VAAPI_ENC* enc)
 	enc->config = VA_INVALID_ID;
 	enc->context = VA_INVALID_ID;
 	enc->coded = VA_INVALID_ID;
+	enc->vppConfig = VA_INVALID_ID;
+	enc->vppContext = VA_INVALID_ID;
 }
 
 /* the devices, once a process: an encoder opens its own display */
@@ -688,6 +733,364 @@ fail:
 	return FALSE;
 }
 
+/* ---- BGRX to NV12 on the GPU ---- */
+
+static BOOL has_video_proc(VADisplay dpy)
+{
+	const int max = av1_va.vaMaxNumEntrypoints(dpy);
+	if (max <= 0)
+		return FALSE;
+	VAEntrypoint* eps = calloc((size_t)max, sizeof(VAEntrypoint));
+	if (!eps)
+		return FALSE;
+	int n = 0;
+	BOOL found = FALSE;
+	if (av1_va.vaQueryConfigEntrypoints(dpy, VAProfileNone, eps, &n) == VA_STATUS_SUCCESS)
+	{
+		for (int i = 0; (i < n) && (i < max); i++)
+			found = found || (eps[i] == VAEntrypointVideoProc);
+	}
+	free(eps);
+	return found;
+}
+
+/* the driver's own description of a format (its masks), for vaCreateImage */
+static BOOL find_image_format(VADisplay dpy, UINT32 fourcc, VAImageFormat* fmt)
+{
+	const int max = av1_va.vaMaxNumImageFormats(dpy);
+	if (max <= 0)
+		return FALSE;
+	VAImageFormat* list = calloc((size_t)max, sizeof(VAImageFormat));
+	if (!list)
+		return FALSE;
+	int n = 0;
+	BOOL found = FALSE;
+	if (av1_va.vaQueryImageFormats(dpy, list, &n) == VA_STATUS_SUCCESS)
+	{
+		for (int i = 0; (i < n) && (i < max) && !found; i++)
+		{
+			if (list[i].fourcc == fourcc)
+			{
+				*fmt = list[i];
+				found = TRUE;
+			}
+		}
+	}
+	free(list);
+	return found;
+}
+
+static BOOL vpp_failed(HEVC_VAAPI_ENC* enc, const char* what, VAStatus st)
+{
+	(void)_snprintf(enc->vppWhy, sizeof(enc->vppWhy), "%s: %s", what, av1_va.vaErrorStr(st));
+	vpp_close(enc);
+	return FALSE;
+}
+
+/* The RGB surface on memory of ours (linear, page aligned): the CPU writes the frame there and
+ * the video processor reads it, one copy (with a VAImage, vaPutImage copies it a second time
+ * into the driver's tiled surface). FALSE when the driver takes no user pointer. */
+static BOOL create_rgb_user_surface(HEVC_VAAPI_ENC* enc)
+{
+	const size_t page = 4096;
+	const size_t pitch = (4ull * enc->alignedWidth + 255) & ~(size_t)255;
+	const size_t size = (pitch * enc->alignedHeight + page - 1) & ~(page - 1);
+	if (size > UINT32_MAX)
+		return FALSE;
+	BYTE* buffer = winpr_aligned_calloc(size, 1, page);
+	if (!buffer)
+		return FALSE;
+	uintptr_t address = (uintptr_t)buffer;
+	VASurfaceAttribExternalBuffers ext = WINPR_C_ARRAY_INIT;
+	ext.pixel_format = VA_FOURCC_BGRX;
+	ext.width = enc->alignedWidth;
+	ext.height = enc->alignedHeight;
+	ext.data_size = (uint32_t)size;
+	ext.num_planes = 1;
+	ext.pitches[0] = (uint32_t)pitch;
+	ext.offsets[0] = 0;
+	ext.buffers = &address;
+	ext.num_buffers = 1;
+	VASurfaceAttrib attribs[3] = {
+		{ .type = VASurfaceAttribPixelFormat,
+		  .flags = VA_SURFACE_ATTRIB_SETTABLE,
+		  .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_FOURCC_BGRX } } },
+		{ .type = VASurfaceAttribMemoryType,
+		  .flags = VA_SURFACE_ATTRIB_SETTABLE,
+		  .value = { .type = VAGenericValueTypeInteger,
+		             .value = { .i = VA_SURFACE_ATTRIB_MEM_TYPE_USER_PTR } } },
+		{ .type = VASurfaceAttribExternalBufferDescriptor,
+		  .flags = VA_SURFACE_ATTRIB_SETTABLE,
+		  .value = { .type = VAGenericValueTypePointer, .value = { .p = &ext } } }
+	};
+	const VAStatus st =
+	    av1_va.vaCreateSurfaces(enc->dpy, VA_RT_FORMAT_RGB32, enc->alignedWidth, enc->alignedHeight,
+	                            &enc->rgbSurface, 1, attribs, ARRAYSIZE(attribs));
+	if (st != VA_STATUS_SUCCESS)
+	{
+		WLog_Print(enc->log, WLOG_DEBUG,
+		           "VA-API: %s takes no user pointer surface (%s): the frame through a VAImage",
+		           enc->name, av1_va.vaErrorStr(st));
+		winpr_aligned_free(buffer);
+		return FALSE;
+	}
+	enc->rgbBuffer = buffer;
+	enc->rgbPitch = pitch;
+	return TRUE;
+}
+
+/* The video processor, when the driver has one; the encoder works without it (FALSE, the
+ * reason in vppWhy). */
+static BOOL setup_vpp(HEVC_VAAPI_ENC* enc)
+{
+	char env[8] = WINPR_C_ARRAY_INIT;
+	const DWORD envLen = GetEnvironmentVariableA("FREERDP_HEVC_VAAPI_VPP", env, sizeof(env));
+	if ((envLen > 0) && (envLen < sizeof(env)) && (strcmp(env, "0") == 0))
+	{
+		(void)_snprintf(enc->vppWhy, sizeof(enc->vppWhy), "FREERDP_HEVC_VAAPI_VPP=0");
+		return FALSE;
+	}
+	if (!has_video_proc(enc->dpy))
+	{
+		(void)_snprintf(enc->vppWhy, sizeof(enc->vppWhy),
+		                "the driver has no video processing (VAEntrypointVideoProc)");
+		return FALSE;
+	}
+
+	VAStatus st = av1_va.vaCreateConfig(enc->dpy, VAProfileNone, VAEntrypointVideoProc, nullptr, 0,
+	                                    &enc->vppConfig);
+	if (st != VA_STATUS_SUCCESS)
+	{
+		enc->vppConfig = VA_INVALID_ID;
+		return vpp_failed(enc, "vaCreateConfig(VideoProc)", st);
+	}
+	if ((strcmp(env, "image") == 0) || !create_rgb_user_surface(enc))
+	{
+		VASurfaceAttrib fmt = { .type = VASurfaceAttribPixelFormat,
+			                    .flags = VA_SURFACE_ATTRIB_SETTABLE,
+			                    .value = { .type = VAGenericValueTypeInteger,
+			                               .value = { .i = VA_FOURCC_BGRX } } };
+		st = av1_va.vaCreateSurfaces(enc->dpy, VA_RT_FORMAT_RGB32, enc->alignedWidth,
+		                             enc->alignedHeight, &enc->rgbSurface, 1, &fmt, 1);
+		if (st != VA_STATUS_SUCCESS)
+			return vpp_failed(enc, "a BGRX surface", st);
+	}
+	enc->haveRgbSurface = TRUE;
+	st = av1_va.vaCreateContext(enc->dpy, enc->vppConfig, (int)enc->alignedWidth,
+	                            (int)enc->alignedHeight, VA_PROGRESSIVE, &enc->surfaces[0], 1,
+	                            &enc->vppContext);
+	if (st != VA_STATUS_SUCCESS)
+	{
+		enc->vppContext = VA_INVALID_ID;
+		return vpp_failed(enc, "vaCreateContext(VideoProc)", st);
+	}
+	if (enc->rgbBuffer)
+	{
+		enc->vpp = TRUE;
+		enc->rgbValid = FALSE;
+		return TRUE;
+	}
+	VAImageFormat ifmt = WINPR_C_ARRAY_INIT;
+	if (!find_image_format(enc->dpy, VA_FOURCC_BGRX, &ifmt))
+		return vpp_failed(enc, "a BGRX image", VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+	st = av1_va.vaCreateImage(enc->dpy, &ifmt, (int)enc->alignedWidth, (int)enc->alignedHeight,
+	                          &enc->rgbImage);
+	if (st != VA_STATUS_SUCCESS)
+		return vpp_failed(enc, "vaCreateImage(BGRX)", st);
+	enc->haveRgbImage = TRUE;
+	{
+		const VAImage* img = &enc->rgbImage;
+		const UINT64 end = img->offsets[0] + 1ull * img->pitches[0] * enc->alignedHeight;
+		if ((img->num_planes < 1) || (img->pitches[0] < 4ull * enc->alignedWidth) ||
+		    (end > img->data_size))
+			return vpp_failed(enc, "a BGRX image of an unexpected layout",
+			                  VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+	}
+	enc->vpp = TRUE;
+	enc->rgbValid = FALSE;
+	return TRUE;
+}
+
+RECTANGLE_16 hevc_vaapi_copy_bgrx(BYTE* dst, size_t dstPitch, UINT32 alignedWidth,
+                                  UINT32 alignedHeight, const BYTE* src, UINT32 srcStep,
+                                  UINT32 width, UINT32 height, const RECTANGLE_16* rect)
+{
+	const RECTANGLE_16 none = WINPR_C_ARRAY_INIT;
+	WINPR_ASSERT(dst);
+	WINPR_ASSERT(src);
+	WINPR_ASSERT(rect);
+	if ((width == 0) || (height == 0) || (alignedWidth < width) || (alignedHeight < height) ||
+	    (alignedWidth > UINT16_MAX) || (alignedHeight > UINT16_MAX))
+		return none;
+	const UINT32 l = MIN(rect->left, width);
+	const UINT32 t = MIN(rect->top, height);
+	const UINT32 r = MIN(rect->right, width);
+	const UINT32 b = MIN(rect->bottom, height);
+	if ((l >= r) || (t >= b))
+		return none;
+	/* touching the frame's edge: the padding beyond it too */
+	const UINT32 outR = (r == width) ? alignedWidth : r;
+	const UINT32 outB = (b == height) ? alignedHeight : b;
+	for (UINT32 y = t; y < outB; y++)
+	{
+		const BYTE* s = &src[1ull * MIN(y, height - 1) * srcStep];
+		BYTE* d = &dst[1ull * y * dstPitch];
+		memcpy(&d[4ull * l], &s[4ull * l], 4ull * (r - l));
+		for (UINT32 x = r; x < outR; x++)
+			memcpy(&d[4ull * x], &s[4ull * (width - 1)], 4);
+	}
+	const RECTANGLE_16 out = { (UINT16)l, (UINT16)t, (UINT16)outR, (UINT16)outB };
+	return out;
+}
+
+/* the changed part into the RGB surface through the VAImage: the CPU copies it into the image,
+ * vaPutImage into the surface */
+static BOOL put_through_image(HEVC_VAAPI_ENC* enc, const BYTE* src, UINT32 srcStep,
+                              const RECTANGLE_16* changed)
+{
+	void* data = nullptr;
+	VA_CHECK(enc, av1_va.vaMapBuffer(enc->dpy, enc->rgbImage.buf, &data), "vaMapBuffer(BGRX)");
+	const RECTANGLE_16 put = hevc_vaapi_copy_bgrx(
+	    &((BYTE*)data)[enc->rgbImage.offsets[0]], enc->rgbImage.pitches[0], enc->alignedWidth,
+	    enc->alignedHeight, src, srcStep, enc->width, enc->height, changed);
+	VA_CHECK(enc, av1_va.vaUnmapBuffer(enc->dpy, enc->rgbImage.buf), "vaUnmapBuffer(BGRX)");
+	if (put.right > put.left)
+	{
+		const UINT32 x = put.left;
+		const UINT32 y = put.top;
+		const UINT32 w = put.right - put.left;
+		const UINT32 h = put.bottom - put.top;
+		const BOOL whole = (w == enc->alignedWidth) && (h == enc->alignedHeight);
+		VAStatus st = VA_STATUS_ERROR_UNIMPLEMENTED;
+		if (whole || !enc->putWhole)
+			st = av1_va.vaPutImage(enc->dpy, enc->rgbSurface, enc->rgbImage.image_id, (int)x,
+			                       (int)y, w, h, (int)x, (int)y, w, h);
+		if ((st != VA_STATUS_SUCCESS) && !whole)
+		{
+			if (!enc->putWhole)
+				WLog_Print(enc->log, WLOG_DEBUG,
+				           "VA-API: %s puts no part of an image (%s): whole images from now on",
+				           enc->name, av1_va.vaErrorStr(st));
+			enc->putWhole = TRUE;
+			st = av1_va.vaPutImage(enc->dpy, enc->rgbSurface, enc->rgbImage.image_id, 0, 0,
+			                       enc->alignedWidth, enc->alignedHeight, 0, 0, enc->alignedWidth,
+			                       enc->alignedHeight);
+		}
+		VA_CHECK(enc, st, "vaPutImage(BGRX)");
+	}
+	return TRUE;
+
+fail:
+	return FALSE;
+}
+
+BOOL hevc_vaapi_enc_convert(HEVC_VAAPI_ENC* enc, const BYTE* src, UINT32 srcStep,
+                            const RECTANGLE_16* rect)
+{
+	WINPR_ASSERT(enc);
+	WINPR_ASSERT(src);
+	VABufferID buf = VA_INVALID_ID;
+	if (!enc->vpp)
+		return FALSE;
+
+	/* what changed since the last frame, all of it when the surface doesn't hold that frame */
+	const RECTANGLE_16 all = { 0, 0, (UINT16)enc->width, (UINT16)enc->height };
+	const RECTANGLE_16* changed = (rect && enc->rgbValid) ? rect : &all;
+	enc->rgbValid = FALSE;
+	if (enc->rgbBuffer)
+	{
+		/* the surface is this memory: the encoder's vaSyncSurface of the last picture waited
+		 * for the video processor's read of it */
+		(void)hevc_vaapi_copy_bgrx(enc->rgbBuffer, enc->rgbPitch, enc->alignedWidth,
+		                           enc->alignedHeight, src, srcStep, enc->width, enc->height,
+		                           changed);
+	}
+	else if (!put_through_image(enc, src, srcStep, changed))
+		goto fail;
+	enc->rgbValid = TRUE;
+
+	/* BT.709 full range, as the CPU's conversion (primitives) and the SPS's VUI */
+	VARectangle region = { 0, 0, (uint16_t)enc->alignedWidth, (uint16_t)enc->alignedHeight };
+	VAProcPipelineParameterBuffer pipe = WINPR_C_ARRAY_INIT;
+	pipe.surface = enc->rgbSurface;
+	pipe.surface_region = &region;
+	pipe.surface_color_standard = VAProcColorStandardSRGB;
+	pipe.output_region = &region;
+	pipe.output_background_color = 0xff000000;
+	pipe.output_color_standard = VAProcColorStandardBT709;
+	pipe.filter_flags = VA_FRAME_PICTURE;
+	pipe.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
+	pipe.output_color_properties.color_range = VA_SOURCE_RANGE_FULL;
+	pipe.output_color_properties.chroma_sample_location =
+	    VA_CHROMA_SITING_HORIZONTAL_CENTER | VA_CHROMA_SITING_VERTICAL_CENTER;
+	VA_CHECK(enc,
+	         av1_va.vaCreateBuffer(enc->dpy, enc->vppContext, VAProcPipelineParameterBufferType,
+	                               sizeof(pipe), 1, &pipe, &buf),
+	         "vaCreateBuffer(VPP)");
+	VA_CHECK(enc, av1_va.vaBeginPicture(enc->dpy, enc->vppContext, enc->surfaces[0]),
+	         "vaBeginPicture(VPP)");
+	{
+		/* the encoder's picture reads the surface after this (the driver orders them) */
+		const VAStatus st = av1_va.vaRenderPicture(enc->dpy, enc->vppContext, &buf, 1);
+		const VAStatus end = av1_va.vaEndPicture(enc->dpy, enc->vppContext);
+		VA_CHECK(enc, (st != VA_STATUS_SUCCESS) ? st : end, "vaRenderPicture(VPP)");
+	}
+	(void)av1_va.vaDestroyBuffer(enc->dpy, buf);
+	return TRUE;
+
+fail:
+	if (buf != VA_INVALID_ID)
+		(void)av1_va.vaDestroyBuffer(enc->dpy, buf);
+	enc->rgbValid = FALSE;
+	return FALSE;
+}
+
+BOOL hevc_vaapi_enc_read_input(HEVC_VAAPI_ENC* enc, BYTE* y, UINT32 yStride, BYTE* uv,
+                               UINT32 uvStride)
+{
+	WINPR_ASSERT(enc);
+	WINPR_ASSERT(y);
+	WINPR_ASSERT(uv);
+	void* data = nullptr;
+	VA_CHECK(enc, av1_va.vaSyncSurface(enc->dpy, enc->surfaces[0]), "vaSyncSurface(input)");
+	VA_CHECK(enc,
+	         av1_va.vaGetImage(enc->dpy, enc->surfaces[0], 0, 0, enc->alignedWidth,
+	                           enc->alignedHeight, enc->image.image_id),
+	         "vaGetImage(input)");
+	VA_CHECK(enc, av1_va.vaMapBuffer(enc->dpy, enc->image.buf, &data), "vaMapBuffer(image)");
+	{
+		const BYTE* base = data;
+		for (UINT32 r = 0; r < enc->height; r++)
+			memcpy(&y[1ull * r * yStride],
+			       &base[enc->image.offsets[0] + 1ull * r * enc->image.pitches[0]], enc->width);
+		const UINT32 cw = 2 * ((enc->width + 1) / 2);
+		for (UINT32 r = 0; r < (enc->height + 1) / 2; r++)
+			memcpy(&uv[1ull * r * uvStride],
+			       &base[enc->image.offsets[1] + 1ull * r * enc->image.pitches[1]], cw);
+	}
+	VA_CHECK(enc, av1_va.vaUnmapBuffer(enc->dpy, enc->image.buf), "vaUnmapBuffer(image)");
+	return TRUE;
+
+fail:
+	return FALSE;
+}
+
+const char* hevc_vaapi_enc_vpp_input(const HEVC_VAAPI_ENC* enc)
+{
+	WINPR_ASSERT(enc);
+	if (!enc->vpp)
+		return "";
+	return enc->rgbBuffer ? "a user pointer surface" : "a VAImage";
+}
+
+BOOL hevc_vaapi_enc_has_vpp(const HEVC_VAAPI_ENC* enc, const char** why)
+{
+	WINPR_ASSERT(enc);
+	if (why)
+		*why = enc->vpp ? "" : enc->vppWhy;
+	return enc->vpp;
+}
+
 HEVC_VAAPI_ENC* hevc_vaapi_enc_new(wLog* log, UINT32 width, UINT32 height, HEVC_VAAPI_ENC_RATE rate,
                                    UINT32 kbps, UINT32 qp, INT32 device)
 {
@@ -729,6 +1132,7 @@ HEVC_VAAPI_ENC* hevc_vaapi_enc_new(wLog* log, UINT32 width, UINT32 height, HEVC_
 		goto fail;
 	if (!configure(enc) || !setup_stream(enc) || !write_param_sets(enc))
 		goto fail;
+	(void)setup_vpp(enc);
 	return enc;
 
 fail:
@@ -979,23 +1383,13 @@ static void destroy_buffers(HEVC_VAAPI_ENC* enc, HEVC_BUFFERS* bufs)
 	bufs->count = 0;
 }
 
-INT32 hevc_vaapi_enc_encode(HEVC_VAAPI_ENC* enc, const BYTE* const planes[3],
-                            const UINT32 strides[3], UINT32 durationMs, BOOL key,
-                            const BYTE** ppData, UINT32* pSize)
+/* the picture in the input surface (surfaces[0]) */
+static INT32 encode_input(HEVC_VAAPI_ENC* enc, UINT32 durationMs, BOOL key, const BYTE** ppData,
+                          UINT32* pSize)
 {
-	WINPR_ASSERT(enc);
-	WINPR_ASSERT(planes);
-	WINPR_ASSERT(strides);
-	WINPR_ASSERT(ppData);
-	WINPR_ASSERT(pSize);
-	*ppData = nullptr;
-	*pSize = 0;
-
 	const BOOL idr = key || (enc->poc < 0) || (enc->poc >= HEVC_POC_RESTART);
 	const INT32 poc = idr ? 0 : enc->poc + 1;
 	const int recon = idr ? 0 : (enc->last ^ 1);
-	if (!upload(enc, planes, strides))
-		return -1;
 
 	UINT32 sliceType = HEVC_SLICE_I;
 	if (!idr)
@@ -1100,4 +1494,39 @@ fail:
 out:
 	destroy_buffers(enc, &bufs);
 	return rc;
+}
+
+INT32 hevc_vaapi_enc_encode(HEVC_VAAPI_ENC* enc, const BYTE* const planes[3],
+                            const UINT32 strides[3], UINT32 durationMs, BOOL key,
+                            const BYTE** ppData, UINT32* pSize)
+{
+	WINPR_ASSERT(enc);
+	WINPR_ASSERT(planes);
+	WINPR_ASSERT(strides);
+	WINPR_ASSERT(ppData);
+	WINPR_ASSERT(pSize);
+	*ppData = nullptr;
+	*pSize = 0;
+
+	/* the RGB surface misses this frame: the next one through it is copied whole */
+	enc->rgbValid = FALSE;
+	if (!upload(enc, planes, strides))
+		return -1;
+	return encode_input(enc, durationMs, key, ppData, pSize);
+}
+
+INT32 hevc_vaapi_enc_encode_bgrx(HEVC_VAAPI_ENC* enc, const BYTE* src, UINT32 srcStep,
+                                 const RECTANGLE_16* rect, UINT32 durationMs, BOOL key,
+                                 const BYTE** ppData, UINT32* pSize)
+{
+	WINPR_ASSERT(enc);
+	WINPR_ASSERT(src);
+	WINPR_ASSERT(ppData);
+	WINPR_ASSERT(pSize);
+	*ppData = nullptr;
+	*pSize = 0;
+
+	if (!hevc_vaapi_enc_convert(enc, src, srcStep, rect))
+		return -1;
+	return encode_input(enc, durationMs, key, ppData, pSize);
 }
