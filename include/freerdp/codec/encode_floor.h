@@ -70,6 +70,17 @@ extern "C"
 	FREERDP_API size_t freerdp_encoder_floor_lift(FREERDP_VIDEO_CODEC codec, UINT32 chroma,
 	                                              UINT32 bitDepth, const char* backend);
 
+	/** @brief Measure on this thread: its encoder contexts see no decline made before
+	 *
+	 *  The quality floor's measurement of an encoder already passed by (a saved verdict) opens it
+	 *  through the usual order; every other thread keeps passing it by until the new verdict. A
+	 *  decline made after the call this thread sees too (the next GPU encoder is measured next).
+	 *
+	 *  @param probing \b TRUE while the calling thread measures
+	 *  @since version 3.34.0
+	 */
+	FREERDP_API void freerdp_encoder_floor_probe(BOOL probing);
+
 	/** @brief A number that changes whenever a hardware encoder is passed by
 	 *
 	 *  Cheap (no lock): an encoder context compares it at each picture with the last one it saw,
