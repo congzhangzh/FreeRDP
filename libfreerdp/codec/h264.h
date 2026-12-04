@@ -114,8 +114,10 @@ extern "C"
 		                          *   4:4:4 (it has: ...)"); "" when none said */
 		FREERDP_DECODE_HARDWARE encoderHardware; /* set by the subsystem that says */
 		UINT64 framesEncoded; /**< pictures the subsystem encoded (h264_subsystem_compress) */
-		BOOL hardwareEncoderFailed; /**< the GPU's encoder failed during the stream: the next
-		                             *   subsystem has it for the context's life */
+		UINT32 failedEncoders; /**< bit i: subsystem i (in the registration order), a GPU's
+		                        *   encoder, failed during the stream: the next one has it for the
+		                        *   context's life (Direct3D 12, then Media Foundation, then
+		                        *   software) */
 		BOOL encoded444;      /**< the last H.264 picture was AVC444's (avc444_compress) */
 		BOOL yuvStale;        /**< the last picture was converted on the GPU
 		                       * (h264_vaapi_hevc_compress_bgrx):	    pYUVData misses it, the next CPU
@@ -163,6 +165,13 @@ extern "C"
 #endif
 #ifdef WITH_HEVC_MF_ENCODE
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_MF_HEVC;
+#endif
+#ifdef WITH_HEVC_D3D12VA_ENCODE
+	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_D3D12VA_HEVC;
+
+	/** The adapter D3D12 Video Encode would use for HEVC (FFmpeg's hevc_d3d12va: the first),
+	 * when there is one: its name in @p names. @return 0 or 1 */
+	FREERDP_LOCAL size_t hevc_d3d12va_list(char names[][256], size_t max);
 #endif
 #ifdef WITH_APPLE_VIDEOTOOLBOX
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_VideoToolbox;

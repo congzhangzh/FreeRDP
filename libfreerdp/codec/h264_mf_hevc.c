@@ -127,8 +127,6 @@ static BOOL mfhevc_init(H264_CONTEXT* h264)
 	/* an HEVC 4:2:0 8-bit encoder only */
 	if (!h264->Compressor || !h264->hevc || h264->hevc444 || (h264->hevcBitDepth != 8))
 		return FALSE;
-	if (h264->hardwareEncoderFailed)
-		return FALSE;
 	/* the GPU's encoder off by hand (a driver that misbehaves, a comparison with the software
 	 * encoder), as LIBVA_DRIVER_NAME=none does for VA-API */
 	char off[8] = WINPR_C_ARRAY_INIT;

@@ -130,8 +130,6 @@ static BOOL vaapi_init(H264_CONTEXT* h264)
 	/* an HEVC 4:2:0 8-bit encoder only */
 	if (!h264->Compressor || !h264->hevc || h264->hevc444 || (h264->hevcBitDepth != 8))
 		return FALSE;
-	if (h264->hardwareEncoderFailed)
-		return FALSE;
 	const char* why = hevc_vaapi_enc_unavailable();
 	if (why && (why[0] != '\0'))
 	{

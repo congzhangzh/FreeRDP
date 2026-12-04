@@ -17,13 +17,13 @@
  * limitations under the License.
  */
 
-/* Without arguments: a machine with a Media Foundation hardware HEVC encoder encodes 30 frames of
- * a desktop-like picture through the public HEVC API, and the stream must start with the VPS,
- * SPS, PPS and an IDR picture, then no other key picture, one access unit per frame; a machine
- * without one says so and passes.
+/* Without arguments: a machine with a hardware HEVC encoder (D3D12VA, else Media Foundation)
+ * encodes 30 frames of a desktop-like picture through the public HEVC API, and the stream must
+ * start with the VPS, SPS, PPS and an IDR picture, then no other key picture, one access unit per
+ * frame; a machine without one says so and passes.
  *
- * With arguments it is a probe (whichever encoder the context picks: FREERDP_HEVC_MF=off makes
- * it Kvazaar's):
+ * With arguments it is a probe (whichever encoder the context picks: FREERDP_HEVC_D3D12=off makes
+ * it Media Foundation's, both that and FREERDP_HEVC_MF=off Kvazaar's):
  *   TestFreeRDPCodec TestFreeRDPCodecHevcMf <out.hevc> <frames> <width> <height> [qp|vbr:<kbps>]
  *     [<src.bgra> <frames of it>]
  * writes the stream, and the first frames' pixels, and prints the encoder, the frame rate and the
@@ -178,13 +178,13 @@ int TestFreeRDPCodecHevcMf(int argc, char* argv[])
 	FREERDP_ENCODE_INFO info = { 0 };
 	if (!freerdp_hevc_context_get_encode_info(hevc, &info) || !info.backend)
 		goto fail;
-	const BOOL mf = (strcmp(info.backend, "Media Foundation") == 0);
+	const BOOL mf = (info.hardware == FREERDP_DECODE_HARDWARE_YES);
 	(void)printf("encoder: %s (%s)\n", info.backend,
 	             (info.hardware == FREERDP_DECODE_HARDWARE_YES) ? "hardware" : "software");
 	if (!probe && !mf)
 	{
 		/* nothing to test here: the log said why at INFO */
-		(void)printf("no Media Foundation hardware HEVC encoder on this machine: skipped\n");
+		(void)printf("no hardware HEVC encoder on this machine: skipped\n");
 		rc = 0;
 		goto fail;
 	}
