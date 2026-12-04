@@ -309,6 +309,7 @@ static void d3d12va_uninit(H264_CONTEXT* h264)
  * and probe) */
 static void d3d12va_declined(H264_CONTEXT* h264, const char* why)
 {
+	h264_decoder_text(h264, "%s", why);
 	static LONG said[2] = { 0, 0 };
 	const BOOL i444 = h264->hevc444;
 	if (InterlockedCompareExchange(&said[i444 ? 1 : 0], 1, 0) == 0)
@@ -326,8 +327,13 @@ static BOOL d3d12va_init(H264_CONTEXT* h264)
 	WINPR_ASSERT(h264);
 
 	/* an HEVC 8-bit encoder only (4:2:0 or 4:4:4) */
-	if (!h264->Compressor || !h264->hevc || (h264->hevcBitDepth != 8))
+	if (!h264->Compressor || !h264->hevc)
 		return FALSE;
+	if (h264->hevcBitDepth != 8)
+	{
+		h264_decoder_text(h264, "8-bit only");
+		return FALSE;
+	}
 	/* off by hand (a driver that misbehaves, a comparison with the next encoder) */
 	char off[8] = WINPR_C_ARRAY_INIT;
 	if ((GetEnvironmentVariableA("FREERDP_HEVC_D3D12", off, sizeof(off)) > 0) &&

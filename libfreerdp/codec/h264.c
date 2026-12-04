@@ -28,6 +28,7 @@
 #include <winpr/library.h>
 #include <winpr/bitstream.h>
 #include <winpr/synch.h>
+#include <winpr/interlocked.h>
 
 #include <freerdp/primitives.h>
 #include <freerdp/codec/h264.h>
@@ -1519,6 +1520,87 @@ size_t h264_decoder_probe_all(BOOL hevc, BOOL hevc444, UINT32 bitDepth,
 	return n;
 }
 
+/* The form an encoder is asked for: "H.264", "HEVC 4:4:4 10-bit" */
+static void h264_encoder_form(const H264_CONTEXT* h264, char* text, size_t size)
+{
+	if (!h264->hevc)
+		(void)_snprintf(text, size, "H.264");
+	else
+		(void)_snprintf(text, size, "HEVC %s %" PRIu32 "-bit", h264->hevc444 ? "4:4:4" : "4:2:0",
+		                h264->hevcBitDepth);
+}
+
+/* The encoder order's choice for a form, said once a process (one context per monitor and probe,
+ * and again after a reset) at INFO, then at DEBUG: the encoder that took it and every one before
+ * it that passed, with its reason ("HEVC 4:4:4 8-bit encoder order: Kvazaar; passed: VA-API
+ * (4:2:0 8-bit only)"). An encoder that does not make the codec at all says nothing. */
+static void h264_encoder_order_log(H264_CONTEXT* h264, const char* chosen, const char* passed)
+{
+	static LONG said[2][2][2] = WINPR_C_ARRAY_INIT;
+	const size_t c = h264->hevc ? 1 : 0;
+	const size_t i = (h264->hevc && h264->hevc444) ? 1 : 0;
+	const size_t d = (h264->hevc && (h264->hevcBitDepth > 8)) ? 1 : 0;
+	const BOOL first = (InterlockedCompareExchange(&said[c][i][d], 1, 0) == 0);
+	char form[32] = WINPR_C_ARRAY_INIT;
+	h264_encoder_form(h264, form, sizeof(form));
+	/* not an error: a build may have no encoder for a form (a decoders-only FFmpeg and no
+	 * OpenH264: no H.264), and the server asks every form to learn what it can send */
+	if (!chosen)
+		WLog_Print(h264->log, first ? WLOG_INFO : WLOG_DEBUG,
+		           "%s encoder order: no encoder takes it; passed: %s", form,
+		           passed[0] ? passed : "none in this build");
+	else if (passed[0])
+		WLog_Print(h264->log, first ? WLOG_INFO : WLOG_DEBUG, "%s encoder order: %s; passed: %s",
+		           form, chosen, passed);
+	else
+		WLog_Print(h264->log, first ? WLOG_INFO : WLOG_DEBUG, "%s encoder order: %s", form, chosen);
+}
+
+/* The encoder: the first subsystem, in the registration order, whose Init takes the form. An
+ * Init that declines a form it could make says why through h264_decoder_text(). */
+WINPR_ATTR_NODISCARD
+static BOOL h264_encoder_select(H264_CONTEXT* h264)
+{
+	char passed[512] = WINPR_C_ARRAY_INIT;
+	for (size_t i = 0; i < MAX_SUBSYSTEMS; i++)
+	{
+		const H264_CONTEXT_SUBSYSTEM* subsystem = subSystems[i];
+
+		if (!subsystem || !subsystem->Init)
+			break;
+		char entry[300] = WINPR_C_ARRAY_INIT;
+		if ((i < 32) && ((h264->failedEncoders & (1u << i)) != 0))
+		{
+			(void)_snprintf(entry, sizeof(entry), "%s (failed during this stream)",
+			                subsystem->name);
+			(void)winpr_str_append(entry, passed, sizeof(passed), ", ");
+			continue;
+		}
+
+		char why[256] = WINPR_C_ARRAY_INIT;
+		h264->probeText = why;
+		h264->probeTextSize = sizeof(why);
+		const BOOL rc = subsystem->Init(h264);
+		h264->probeText = nullptr;
+		h264->probeTextSize = 0;
+		if (rc)
+		{
+			h264->subsystem = subsystem;
+			h264_encoder_order_log(h264, subsystem->name, passed);
+			return TRUE;
+		}
+		if (why[0])
+		{
+			(void)_snprintf(entry, sizeof(entry), "%s (%s)", subsystem->name, why);
+			(void)winpr_str_append(entry, passed, sizeof(passed), ", ");
+		}
+		h264->decoderName = nullptr;
+	}
+
+	h264_encoder_order_log(h264, nullptr, passed);
+	return FALSE;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL h264_context_init(H264_CONTEXT* h264)
 {
@@ -1539,28 +1621,7 @@ static BOOL h264_context_init(H264_CONTEXT* h264)
 	/* decoders: the order of decode_order.c; encoders: the subsystems' registration order */
 	if (!h264->Compressor)
 		return h264_decoder_select(h264);
-
-	for (size_t i = 0; i < MAX_SUBSYSTEMS; i++)
-	{
-		const H264_CONTEXT_SUBSYSTEM* subsystem = subSystems[i];
-
-		if (!subsystem || !subsystem->Init)
-			break;
-		if ((i < 32) && h264->Compressor && ((h264->failedEncoders & (1u << i)) != 0))
-			continue;
-
-		if (subsystem->Init(h264))
-		{
-			h264->subsystem = subsystem;
-			return TRUE;
-		}
-		/* a subsystem may name itself before a later step fails (D3D11VA: the GPU has the
-		 * profile, then FFmpeg cannot open it): the next one names itself or keeps its own name.
-		 * decoderLevel stays: why the next one decodes (D3D11VA said it when it declined). */
-		h264->decoderName = nullptr;
-	}
-
-	return FALSE;
+	return h264_encoder_select(h264);
 }
 
 static void h264_buffers_free(H264_CONTEXT* h264)

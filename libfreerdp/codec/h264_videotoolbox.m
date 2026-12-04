@@ -1844,7 +1844,10 @@ static BOOL videotoolbox_init(H264_CONTEXT *h264)
 	 * (a client without another HEVC 4:4:4 decoder, the static macOS build, would else never
 	 * offer 4:4:4 and get 4:2:0). */
 	if (h264->Compressor && (h264->hevcBitDepth > 8))
+	{
+		h264_decoder_text(h264, "8-bit only");
 		return FALSE;
+	}
 
 	if (h264->Compressor)
 		return videotoolbox_encoder_init(h264);

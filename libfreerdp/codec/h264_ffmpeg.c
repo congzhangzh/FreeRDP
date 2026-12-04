@@ -2183,7 +2183,10 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 
 	/* the encoder takes 8 bit planes only */
 	if (h264->Compressor && (h264->hevcBitDepth > 8))
+	{
+		h264_decoder_text(h264, "8-bit only");
 		return FALSE;
+	}
 	H264_CONTEXT_LIBAVCODEC* sys =
 	    (H264_CONTEXT_LIBAVCODEC*)calloc(1, sizeof(H264_CONTEXT_LIBAVCODEC));
 
@@ -2431,6 +2434,7 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 			 * error, h264.c's codec check asks for one only to learn what this build supports */
 			WLog_Print(h264->log, WLOG_DEBUG, "libavcodec has no %s encoder",
 			           avcodec_get_name(codecId));
+			h264_decoder_text(h264, "no %s encoder in this FFmpeg", avcodec_get_name(codecId));
 			goto EXCEPTION;
 		}
 	}

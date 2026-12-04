@@ -23,6 +23,7 @@
 
 #include <winpr/string.h>
 #include <winpr/sysinfo.h>
+#include <winpr/interlocked.h>
 
 #include <freerdp/codec/av1.h>
 #include <freerdp/codec/decode_order.h>
@@ -544,6 +545,17 @@ static void av1_encoder_stats(FREERDP_AV1_CONTEXT* av1, UINT64 startNS, size_t b
 }
 #endif
 
+#if defined(WITH_AV1_MF) || defined(WITH_AV1_VAAPI_ENCODE)
+/* The level of the encoder choice's line: INFO once a process for each form (4:2:0, 4:4:4; one
+ * context per monitor and probe, and again after a reset), then DEBUG */
+static DWORD av1_encoder_choice_level(const FREERDP_AV1_CONTEXT* av1)
+{
+	static LONG said[2] = { 0, 0 };
+	const size_t i444 = (av1->ecfg.g_profile != 0) ? 1 : 0;
+	return (InterlockedCompareExchange(&said[i444], 1, 0) == 0) ? WLOG_INFO : WLOG_DEBUG;
+}
+#endif
+
 #if defined(WITH_AV1_MF)
 /* The GPU's encoder takes the stream when it can: 4:2:0 at a bit rate (CBR, VBR); libaom keeps
  * 4:4:4 and the quality modes (q, cq), and takes over when the GPU refuses or fails.
@@ -553,6 +565,7 @@ static void av1_mf_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 height)
 	av1_mf_free(av1->mf);
 	av1->mf = nullptr;
 
+	const DWORD level = av1_encoder_choice_level(av1);
 	const char* why = nullptr;
 	UINT32 quality = 0;
 	if (av1->backend == FREERDP_AV1_BACKEND_SOFTWARE)
@@ -589,18 +602,18 @@ static void av1_mf_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 height)
 	if (av1->mf)
 	{
 		if (quality > 0)
-			WLog_Print(av1->log, WLOG_DEBUG,
+			WLog_Print(av1->log, level,
 			           "AV1 encoder: Media Foundation %" PRId32 " %s (hardware, quality %" PRIu32
 			           " for cq-level %" PRIu32 "), libaom as fallback",
 			           av1_mf_device(av1->mf), av1_mf_name(av1->mf), quality, av1->cqLevel);
 		else
-			WLog_Print(av1->log, WLOG_DEBUG,
+			WLog_Print(av1->log, level,
 			           "AV1 encoder: Media Foundation %" PRId32 " %s (hardware, %" PRIu32
 			           " kbit/s), libaom as fallback",
 			           av1_mf_device(av1->mf), av1_mf_name(av1->mf), av1->ecfg.rc_target_bitrate);
 	}
 	else
-		WLog_Print(av1->log, WLOG_DEBUG, "AV1 encoder: libaom (software; %s)", why);
+		WLog_Print(av1->log, level, "AV1 encoder: libaom (software; %s)", why);
 }
 #endif
 
@@ -623,6 +636,7 @@ static void av1_vaapi_enc_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 h
 	av1_vaapi_enc_free(av1->vaapiEnc);
 	av1->vaapiEnc = nullptr;
 
+	const DWORD level = av1_encoder_choice_level(av1);
 	const char* why = nullptr;
 	UINT32 qindex = 0;
 	AV1_VAAPI_ENC_RATE rate = AV1_VAAPI_ENC_CQP;
@@ -657,20 +671,20 @@ static void av1_vaapi_enc_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 h
 	if (av1->vaapiEnc)
 	{
 		if (rate == AV1_VAAPI_ENC_CQP)
-			WLog_Print(av1->log, WLOG_DEBUG,
+			WLog_Print(av1->log, level,
 			           "AV1 encoder: VA-API %" PRId32 " %s (hardware, qindex %" PRIu32
 			           " for cq-level %" PRIu32 "), libaom as fallback",
 			           av1_vaapi_enc_device(av1->vaapiEnc), av1_vaapi_enc_name(av1->vaapiEnc),
 			           qindex, av1->cqLevel);
 		else
-			WLog_Print(av1->log, WLOG_DEBUG,
+			WLog_Print(av1->log, level,
 			           "AV1 encoder: VA-API %" PRId32 " %s (hardware, %" PRIu32
 			           " kbit/s %s), libaom as fallback",
 			           av1_vaapi_enc_device(av1->vaapiEnc), av1_vaapi_enc_name(av1->vaapiEnc),
 			           av1->ecfg.rc_target_bitrate, (rate == AV1_VAAPI_ENC_CBR) ? "CBR" : "VBR");
 	}
 	else
-		WLog_Print(av1->log, WLOG_DEBUG, "AV1 encoder: libaom (software; %s)", why);
+		WLog_Print(av1->log, level, "AV1 encoder: libaom (software; %s)", why);
 }
 #endif
 

@@ -109,6 +109,7 @@ static void mfhevc_uninit(H264_CONTEXT* h264)
 /* the decline of a 4:2:0 8-bit stream, said once a process (one context per monitor and probe) */
 static void mfhevc_declined(H264_CONTEXT* h264, const char* why)
 {
+	h264_decoder_text(h264, "%s", why);
 	static LONG said = 0;
 	if (InterlockedCompareExchange(&said, 1, 0) == 0)
 		WLog_Print(h264->log, WLOG_INFO,
@@ -125,8 +126,13 @@ static BOOL mfhevc_init(H264_CONTEXT* h264)
 	WINPR_ASSERT(h264);
 
 	/* an HEVC 4:2:0 8-bit encoder only */
-	if (!h264->Compressor || !h264->hevc || h264->hevc444 || (h264->hevcBitDepth != 8))
+	if (!h264->Compressor || !h264->hevc)
 		return FALSE;
+	if (h264->hevc444 || (h264->hevcBitDepth != 8))
+	{
+		h264_decoder_text(h264, "4:2:0 8-bit only");
+		return FALSE;
+	}
 	/* the GPU's encoder off by hand (a driver that misbehaves, a comparison with the software
 	 * encoder), as LIBVA_DRIVER_NAME=none does for VA-API */
 	char off[8] = WINPR_C_ARRAY_INIT;
