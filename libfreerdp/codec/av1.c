@@ -128,6 +128,7 @@ struct S_FREERDP_AV1_CONTEXT
 #endif
 	UINT64 framesEncoded; /* freerdp_av1_context_get_encode_info() */
 	UINT64 framesSkipped; /* frames encoded to nothing */
+	UINT32 floorGeneration; /* freerdp_encoder_floor_generation() at the last frame */
 	/* encoder statistics, see av1_encoder_stats() */
 	struct
 	{
@@ -580,6 +581,47 @@ static BOOL av1_encoder_floor_declined(const char* backend, char* why, size_t si
 	(void)_snprintf(why, size, "%s under the quality floor: %s", backend, measured);
 	return TRUE;
 }
+
+/* The quality floor passed the stream's GPU encoder by after it was chosen (decode-order v22):
+ * libaom from this frame on, a key frame with a sequence header, as when the GPU fails. Asked
+ * only when the floor's generation moved. */
+static void av1_floor_switch(FREERDP_AV1_CONTEXT* av1)
+{
+	const UINT32 generation = freerdp_encoder_floor_generation();
+	if (generation == av1->floorGeneration)
+		return;
+	av1->floorGeneration = generation;
+	char why[256] = WINPR_C_ARRAY_INIT;
+	const char* passed = nullptr;
+#if defined(WITH_AV1_D3D12VA)
+	if (av1->d3d12 && av1_encoder_floor_declined("D3D12VA", why, sizeof(why)))
+	{
+		av1_d3d12va_free(av1->d3d12);
+		av1->d3d12 = nullptr;
+		passed = "D3D12VA";
+	}
+#endif
+#if defined(WITH_AV1_MF)
+	if (av1->mf && av1_encoder_floor_declined("Media Foundation", why, sizeof(why)))
+	{
+		av1_mf_free(av1->mf);
+		av1->mf = nullptr;
+		passed = "Media Foundation";
+	}
+#endif
+#if defined(WITH_AV1_VAAPI_ENCODE)
+	if (av1->vaapiEnc && av1_encoder_floor_declined("VA-API", why, sizeof(why)))
+	{
+		av1_vaapi_enc_free(av1->vaapiEnc);
+		av1->vaapiEnc = nullptr;
+		passed = "VA-API";
+	}
+#endif
+	if (passed)
+		WLog_Print(av1->log, WLOG_INFO,
+		           "AV1 encoder: %s passed by (%s), libaom from this frame on (a key frame)",
+		           passed, why);
+}
 #endif
 
 #if defined(WITH_AV1_MF)
@@ -911,6 +953,9 @@ INT32 freerdp_av1_compress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, DWORD
 	img->planes[2] = av1->yuvdata[2];
 
 	const unsigned long duration = av1_aom_frame_duration(av1);
+#if defined(WITH_AV1_MF) || defined(WITH_AV1_VAAPI_ENCODE)
+	av1_floor_switch(av1);
+#endif
 #if defined(WITH_AV1_D3D12VA)
 	if (av1->d3d12)
 	{
