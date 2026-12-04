@@ -24,6 +24,7 @@
 #include <freerdp/api.h>
 #include <freerdp/config.h>
 #include <freerdp/codec/h264.h>
+#include <freerdp/codec/decode_order.h>
 
 /* HEVC decoded on the GPU through FFmpeg's D3D11VA (h264_ffmpeg.c g_Subsystem_D3D11VA): 4:2:0, and
  * 4:4:4 with an FFmpeg that has D3D11VA HEVC RExt (WITH_FFMPEG_D3D11VA_HEVC444) */
@@ -102,27 +103,40 @@ extern "C"
 		               *   (Y, Cb, Cr) instead of 4:2:0 */
 		UINT32 hevcBitDepth; /**< the stream may have up to this many bits per sample (8, 10): a
 		                      *   subsystem that cannot decode them declines in Init */
-		UINT32 bitDepth; /**< set by the subsystem: bits per sample in pYUVData; above 8 every
-		                  *   sample is a native-endian 16-bit word (FFmpeg's yuv4xxp10) */
+		UINT32 bitDepth;     /**< set by the subsystem: bits per sample in pYUVData; above 8 every
+		                      *   sample is a native-endian 16-bit word (FFmpeg's yuv4xxp10) */
 		FREERDP_DECODE_HARDWARE decoderHardware; /* set by the subsystem that says */
 		FREERDP_DECODE_RESULT lastDecode;
-		BOOL decoderNamed; /**< the log has named the decoder since it was selected */
+		BOOL decoderNamed;       /**< the log has named the decoder since it was selected */
 		const char* decoderName; /**< the decoder's name when the subsystem's is not enough
 		                          *   ("D3D11VA (<adapter>)"), process lifetime; nullptr: its */
 		char decoderLevel[256];  /**< which level of the codec choice chose the decoder, and why,
 		                          *   for the decoder line ("level 4: the GPU has DXVA HEVC Main
 		                          *   4:4:4 (it has: ...)"); "" when none said */
 		FREERDP_DECODE_HARDWARE encoderHardware; /* set by the subsystem that says */
-		UINT64 framesEncoded; /**< pictures the subsystem encoded (h264_subsystem_compress) */
+		UINT64 framesEncoded;  /**< pictures the subsystem encoded (h264_subsystem_compress) */
 		UINT32 failedEncoders; /**< bit i: subsystem i (in the registration order), a GPU's
 		                        *   encoder, failed during the stream: the next one has it for the
 		                        *   context's life (Direct3D 12, then Media Foundation, then
 		                        *   software) */
-		BOOL encoded444;      /**< the last H.264 picture was AVC444's (avc444_compress) */
-		BOOL yuvStale;        /**< the last picture was converted on the GPU
-		                       * (h264_vaapi_hevc_compress_bgrx):	    pYUVData misses it, the next CPU
-		                       * conversion is of the whole frame */
+		BOOL encoded444;       /**< the last H.264 picture was AVC444's (avc444_compress) */
+		/* the decoder choice (decode_order.h): one per context, made again for a new profile */
+		FREERDP_DECODE_CHOICE* choice;
+		BOOL decoderSoftwareFirst;        /**< /codec-first:software */
+		BOOL choiceSoftwareFirst;         /**< what the choice was made with */
+		FREERDP_DECODER_ID decoderWanted; /**< the decoder a subsystem's Init is asked for */
+		char* probeText; /**< during Init: why it declined, or what it runs on (a GPU) */
+		size_t probeTextSize;
+		BOOL waitKey;      /**< a decoder failed mid-stream: the next one from a key picture */
+		UINT32 hwFailures; /**< pictures in a row the hardware decoder failed */
+		BOOL yuvStale;     /**< the last picture was converted on the GPU
+		                    * (h264_vaapi_hevc_compress_bgrx):	    pYUVData misses it, the next CPU
+		                    * conversion is of the whole frame */
 	};
+
+	/** A decoder subsystem's Init says why it declines, or on success what it runs on ("NVIDIA
+	 *  GeForce RTX 5070 Laptop GPU"), for the decoder choice's line; nothing outside a choice */
+	FREERDP_LOCAL void h264_decoder_text(H264_CONTEXT* h264, WINPR_FORMAT_ARG const char* fmt, ...);
 
 	/** the subsystem's Compress, counting the pictures for h264_context_get_encode_info() */
 	WINPR_ATTR_NODISCARD

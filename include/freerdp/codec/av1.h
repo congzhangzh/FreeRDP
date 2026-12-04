@@ -26,6 +26,7 @@
 #include <freerdp/types.h>
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/codec/decode_result.h>
+#include <freerdp/codec/decode_order.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -156,6 +157,15 @@ extern "C"
 	                                                     FREERDP_DECODE_RESULT* result);
 
 	FREERDP_API void freerdp_av1_context_free(FREERDP_AV1_CONTEXT* av1);
+
+	/** @brief /codec-list: ask every AV1 decoder of this build, in the order a session tries
+	 *  them, whether it takes an 8-bit 1920x1080 stream of @p chroma (420 or 444)
+	 *  @return the number of decoders asked (more than max: results holds the first max)
+	 *  @since version 3.34.0
+	 */
+	FREERDP_API size_t freerdp_av1_decoder_probe_all(UINT32 chroma,
+	                                                 FREERDP_DECODE_PROBE_RESULT* results,
+	                                                 size_t max);
 
 	/** @brief create a new encoder/decoder instance for AV1 streams
 	 *

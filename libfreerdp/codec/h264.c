@@ -20,6 +20,9 @@
 
 #include <freerdp/config.h>
 
+#include <stdarg.h>
+#include <stdio.h>
+
 #include <winpr/crt.h>
 #include <winpr/print.h>
 #include <winpr/library.h>
@@ -36,6 +39,13 @@
 #include "h264.h"
 
 #define TAG FREERDP_TAG("codec")
+
+/* a hardware decoder that fails this many pictures in a row (or a key picture) is given up for
+ * the stream: the next decoder of the order takes it from a key picture */
+#define H264_HW_FAILURES_MAX 3
+
+WINPR_ATTR_NODISCARD
+static BOOL h264_decoder_select(H264_CONTEXT* h264);
 
 WINPR_ATTR_NODISCARD
 static BOOL yuv_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width, UINT32 height)
@@ -156,15 +166,53 @@ static int log_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSi
                           const RECTANGLE_16* rects, UINT32 nrRects)
 {
 	WINPR_ASSERT(h264);
-	WINPR_ASSERT(h264->subsystem);
-	WINPR_ASSERT(h264->subsystem->Decompress);
+	if (!h264->subsystem || !h264->subsystem->Decompress)
+		return -1;
 
-	const int status = h264->subsystem->Decompress(h264, pSrcData, SrcSize);
+	/* the decoder that took over mid-stream has none of the references: from a key picture */
+	const BOOL keyFrame = h264->lastDecode.keyFrame;
+	if (h264->waitKey && !keyFrame)
+		return 0;
+
+	int status = h264->subsystem->Decompress(h264, pSrcData, SrcSize);
 	if (status < 0)
 	{
 		WLog_Print(h264->log, WLOG_WARN, "H264 decompress failed with %d", status);
-		return status;
+		const FREERDP_DECODER_ENTRY* entry = freerdp_decode_choice_current(h264->choice);
+		if (!entry || !entry->hardware)
+			return status;
+		h264->hwFailures++;
+		if (!keyFrame && (h264->hwFailures < H264_HW_FAILURES_MAX))
+			return status;
+
+		/* the GPU's decoder is given up for this stream (a lost device, a driver that fails
+		 * the profile it listed): the next decoder of the order */
+		char why[64] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(why, sizeof(why), "decode error %d, %" PRIu32 " in a row", status,
+		                h264->hwFailures);
+		freerdp_decode_choice_failed(h264->choice, why);
+		IFCALL(h264->subsystem->Uninit, h264);
+		h264->subsystem = nullptr;
+		h264->lastDecode.fellBack = TRUE;
+		h264->hwFailures = 0;
+		if (!h264_decoder_select(h264))
+			return status;
+		h264->lastDecode.backend = h264->decoderName;
+		h264->lastDecode.hardware = freerdp_decode_choice_hardware(h264->choice);
+		h264->waitKey = TRUE;
+		if (!keyFrame)
+			return status;
+		/* this is a key picture: the next decoder starts with it */
+		status = h264->subsystem->Decompress(h264, pSrcData, SrcSize);
+		if (status < 0)
+			return status;
 	}
+	/* the key picture was taken (a decoder may hold it back: no picture yet), so the pictures
+	 * after it can follow */
+	if (keyFrame)
+		h264->waitKey = FALSE;
+	if (status > 0)
+		h264->hwFailures = 0;
 
 	/* no picture decoded, nothing to validate */
 	if (status == 0)
@@ -292,7 +340,10 @@ static void h264_last_decode_begin(H264_CONTEXT* h264, BOOL keyFrame)
 	const FREERDP_DECODE_RESULT result = { .status = FREERDP_DECODE_FAILED,
 		                                   .keyFrame = keyFrame,
 		                                   .fellBack = FALSE,
-		                                   .hardware = h264->decoderHardware,
+		                                   .hardware =
+		                                       h264->choice
+		                                           ? freerdp_decode_choice_hardware(h264->choice)
+		                                           : h264->decoderHardware,
 		                                   .backend = h264->decoderName ? h264->decoderName
 		                                              : h264->subsystem ? h264->subsystem->name
 		                                                                : nullptr };
@@ -315,8 +366,10 @@ INT32 avc420_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize
 	                       nDstHeight, regionRects, numRegionRects);
 }
 
-/* A picture was decoded. The first one after the decoder was selected names it in the log,
- * the same line for every backend: "HEVC decoder: VideoToolbox (hardware)". */
+/* A picture was decoded. The first one after the decoder was selected proves where it ran
+ * and names it in the log, the same line for every backend and codec (decode_order.c):
+ * "HEVC 10-bit decoder: D3D11VA NVIDIA ... (hardware)", or "HEVC 4:4:4 decoder: libavcodec
+ * (software), D3D11VA: <why it declined>" */
 static void h264_last_decode_picture(H264_CONTEXT* h264)
 {
 	WINPR_ASSERT(h264);
@@ -325,32 +378,9 @@ static void h264_last_decode_picture(H264_CONTEXT* h264)
 	if (h264->decoderNamed)
 		return;
 	h264->decoderNamed = TRUE;
-
-	const char* hardware = "unknown";
-	switch (h264->lastDecode.hardware)
-	{
-		case FREERDP_DECODE_HARDWARE_YES:
-			hardware = "hardware";
-			break;
-		case FREERDP_DECODE_HARDWARE_NO:
-			hardware = "software";
-			break;
-		default:
-			break;
-	}
-	const char* codec = "H.264";
-	if (h264->hevc)
-		codec = h264->hevc444 ? "HEVC 4:4:4" : "HEVC";
-	/* "HEVC 4:4:4 10-bit decoder: libavcodec (software)" */
-	char depth[16] = WINPR_C_ARRAY_INIT;
-	if (h264->bitDepth > 8)
-		(void)_snprintf(depth, sizeof(depth), " %" PRIu32 "-bit", h264->bitDepth);
-	/* and which level of the codec choice decided, when one said ("..., level 4: the GPU has
-	 * DXVA HEVC Main 4:4:4 (it has: Main, Main 10, ...)"; level 3: what this build has) */
-	const BOOL level = (h264->decoderLevel[0] != '\0');
-	WLog_Print(h264->log, WLOG_INFO, "%s%s decoder: %s (%s)%s%s", codec, depth,
-	           h264->lastDecode.backend ? h264->lastDecode.backend : "unknown", hardware,
-	           level ? ", " : "", level ? h264->decoderLevel : "");
+	freerdp_decode_choice_proven(h264->choice,
+	                             h264->decoderHardware == FREERDP_DECODE_HARDWARE_YES);
+	h264->lastDecode.hardware = freerdp_decode_choice_hardware(h264->choice);
 }
 
 INT32 h26X_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize, BYTE* pDstData,
@@ -1318,6 +1348,165 @@ static void h264_subsystem_failed(H264_CONTEXT* h264)
 }
 #endif
 
+void h264_decoder_text(H264_CONTEXT* h264, const char* fmt, ...)
+{
+	WINPR_ASSERT(h264);
+	if (!h264->probeText || (h264->probeTextSize == 0))
+		return;
+	va_list ap = WINPR_C_ARRAY_INIT;
+	va_start(ap, fmt);
+	(void)vsnprintf(h264->probeText, h264->probeTextSize, fmt, ap);
+	va_end(ap);
+}
+
+/* The subsystem that implements a decoder of the order in this build */
+static const H264_CONTEXT_SUBSYSTEM* h264_decoder_subsystem(FREERDP_DECODER_ID id)
+{
+	switch (id)
+	{
+#if defined(H264_WITH_D3D11VA)
+		case FREERDP_DECODER_D3D11VA:
+			return &g_Subsystem_D3D11VA;
+#endif
+#ifdef WITH_VIDEO_FFMPEG
+		/* one libavcodec context, with the hardware device of the decoder or none */
+		case FREERDP_DECODER_D3D12VA:
+		case FREERDP_DECODER_NVDEC:
+		case FREERDP_DECODER_VAAPI:
+		case FREERDP_DECODER_FFMPEG:
+			return &g_Subsystem_libavcodec;
+#endif
+#if defined(_WIN32) && defined(WITH_MEDIA_FOUNDATION)
+		case FREERDP_DECODER_MF_VENDOR:
+		case FREERDP_DECODER_MF_MICROSOFT:
+		case FREERDP_DECODER_MF_SOFTWARE:
+			return &g_Subsystem_MF;
+#endif
+#ifdef WITH_APPLE_VIDEOTOOLBOX
+		case FREERDP_DECODER_VIDEOTOOLBOX:
+		case FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE:
+			return &g_Subsystem_VideoToolbox;
+#endif
+#ifdef WITH_MEDIACODEC
+		case FREERDP_DECODER_MEDIACODEC:
+			return &g_Subsystem_mediacodec;
+#endif
+#ifdef WITH_OPENH264
+		case FREERDP_DECODER_OPENH264:
+			return &g_Subsystem_OpenH264;
+#endif
+#ifdef WITH_H264_WEBCODECS
+		case FREERDP_DECODER_WEBCODECS:
+			return &g_Subsystem_WebCodecs;
+#endif
+		default:
+			return nullptr;
+	}
+}
+
+/* freerdp_decode_probe_fn: the decoder's subsystem opens the stream's profile */
+static BOOL h264_decoder_probe(void* context, const FREERDP_DECODER_ENTRY* entry,
+                               WINPR_ATTR_UNUSED const FREERDP_VIDEO_PROFILE* profile, char* text,
+                               size_t size)
+{
+	H264_CONTEXT* h264 = context;
+	WINPR_ASSERT(h264);
+	WINPR_ASSERT(entry);
+	const H264_CONTEXT_SUBSYSTEM* subsystem = h264_decoder_subsystem(entry->id);
+	if (!subsystem || !subsystem->Init)
+	{
+		(void)_snprintf(text, size, "not in this build");
+		return FALSE;
+	}
+	h264->decoderWanted = entry->id;
+	h264->decoderName = nullptr;
+	h264->decoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
+	h264->probeText = text;
+	h264->probeTextSize = size;
+	const BOOL ok = subsystem->Init(h264);
+	h264->probeText = nullptr;
+	h264->probeTextSize = 0;
+	if (!ok)
+	{
+		h264->decoderName = nullptr;
+		return FALSE;
+	}
+	h264->subsystem = subsystem;
+	/* the name for the overlay and the stats: process lifetime ("D3D11VA (<adapter>)" or the
+	 * order's) */
+	if (!h264->decoderName)
+		h264->decoderName = entry->name;
+	return TRUE;
+}
+
+/* The decoder of the stream's profile, in the order of decode_order.c. The same profile keeps
+ * its choice over a reset, without the decoders that failed mid-stream. */
+static BOOL h264_decoder_select(H264_CONTEXT* h264)
+{
+	WINPR_ASSERT(h264);
+	FREERDP_VIDEO_PROFILE profile = { .codec = h264->hevc ? FREERDP_VIDEO_CODEC_HEVC
+		                                                  : FREERDP_VIDEO_CODEC_H264,
+		                              .chroma = (h264->hevc && h264->hevc444) ? 444 : 420,
+		                              .bitDepth = (h264->hevc && (h264->hevcBitDepth > 8)) ? 10 : 8,
+		                              .width = h264->width,
+		                              .height = h264->height };
+	const FREERDP_VIDEO_PROFILE* had = freerdp_decode_choice_profile(h264->choice);
+	if (had && (had->codec == profile.codec) && (had->chroma == profile.chroma) &&
+	    (had->bitDepth == profile.bitDepth) &&
+	    (h264->decoderSoftwareFirst == h264->choiceSoftwareFirst))
+		freerdp_decode_choice_restart(h264->choice);
+	else
+	{
+		freerdp_decode_choice_free(h264->choice);
+		h264->choice = freerdp_decode_choice_new(h264->log, &profile, h264->decoderSoftwareFirst);
+		h264->choiceSoftwareFirst = h264->decoderSoftwareFirst;
+		if (!h264->choice)
+			return FALSE;
+	}
+	h264->subsystem = nullptr;
+	h264->decoderNamed = FALSE;
+	return freerdp_decode_choice_select(h264->choice, h264_decoder_probe, h264) != nullptr;
+}
+
+/* /codec-list: the probe of a session, then the decoder closed again */
+static BOOL h264_decoder_probe_closed(void* context, const FREERDP_DECODER_ENTRY* entry,
+                                      const FREERDP_VIDEO_PROFILE* profile, char* text, size_t size)
+{
+	H264_CONTEXT* h264 = context;
+	if (!h264_decoder_probe(context, entry, profile, text, size))
+		return FALSE;
+	IFCALL(h264->subsystem->Uninit, h264);
+	h264->subsystem = nullptr;
+	return TRUE;
+}
+
+size_t h264_decoder_probe_all(BOOL hevc, BOOL hevc444, UINT32 bitDepth,
+                              FREERDP_DECODE_PROBE_RESULT* results, size_t max)
+{
+	H264_CONTEXT* h264 = (H264_CONTEXT*)calloc(1, sizeof(H264_CONTEXT));
+	if (!h264)
+		return 0;
+	h264->log = WLog_Get(TAG);
+	h264->hevc = hevc;
+	h264->hevc444 = hevc && hevc444;
+	h264->hevcBitDepth = (hevc && (bitDepth > 8)) ? 10 : 8;
+	h264->width = 1920;
+	h264->height = 1080;
+	size_t n = 0;
+	if (InitOnceExecuteOnce(&subsystems_once, h264_register_subsystems, nullptr, nullptr))
+	{
+		const FREERDP_VIDEO_PROFILE profile = { .codec = hevc ? FREERDP_VIDEO_CODEC_HEVC
+			                                                  : FREERDP_VIDEO_CODEC_H264,
+			                                    .chroma = h264->hevc444 ? 444 : 420,
+			                                    .bitDepth = h264->hevcBitDepth,
+			                                    .width = h264->width,
+			                                    .height = h264->height };
+		n = freerdp_decode_order_probe_all(&profile, h264_decoder_probe_closed, h264, results, max);
+	}
+	free(h264);
+	return n;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL h264_context_init(H264_CONTEXT* h264)
 {
@@ -1334,6 +1523,10 @@ static BOOL h264_context_init(H264_CONTEXT* h264)
 	h264->encoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
 	if (!InitOnceExecuteOnce(&subsystems_once, h264_register_subsystems, nullptr, nullptr))
 		return FALSE;
+
+	/* decoders: the order of decode_order.c; encoders: the subsystems' registration order */
+	if (!h264->Compressor)
+		return h264_decoder_select(h264);
 
 	for (size_t i = 0; i < MAX_SUBSYSTEMS; i++)
 	{
@@ -1468,6 +1661,7 @@ void h264_context_free(H264_CONTEXT* h264)
 
 	h264_buffers_free(h264);
 
+	freerdp_decode_choice_free(h264->choice);
 	yuv_context_free(h264->yuv);
 	free(h264);
 }
@@ -1527,6 +1721,8 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 			if (h264->hwAccel == value)
 				return TRUE;
 			h264->hwAccel = (value);
+			if (!h264->subsystem)
+				return TRUE;
 			IFCALL(h264->subsystem->Uninit, h264);
 			return IFCALLRESULT(TRUE, h264->subsystem->Init, h264);
 		case H264_CONTEXT_OPTION_HEVC:

@@ -313,7 +313,7 @@ static const char* av_format_str(int32_t format)
 		EVCASE(AV_PIX_FMT_GBRAP14BE);
 		EVCASE(AV_PIX_FMT_GBRAP14LE);
 #endif
-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59,16,100)
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 16, 100)
 		EVCASE(AV_PIX_FMT_D3D12);
 #endif
 		EVCASE(AV_PIX_FMT_NB);
@@ -1179,7 +1179,8 @@ static enum AVPixelFormat software_format(const enum AVPixelFormat* fmts)
 
 /* This context decodes in software from now on, the chroma and depth unchanged (never another
  * form than the stream's): the GPU's decoder does not take this stream, which FFmpeg tells only
- * once it has parsed it. Said in the log, and in the decoder line, which names libavcodec. */
+ * once it has parsed it. Said in the log; the first picture proves it ran in software
+ * (decode_order.c). */
 static enum AVPixelFormat libavcodec_software_from_now(H264_CONTEXT* h264,
                                                        H264_CONTEXT_LIBAVCODEC* sys,
                                                        struct AVCodecContext* ctx,
@@ -1189,7 +1190,7 @@ static enum AVPixelFormat libavcodec_software_from_now(H264_CONTEXT* h264,
 	WLog_Print(h264->log, WLOG_WARN, "%s, decoding in software", why);
 	sys->useHwDecoder = FALSE;
 	h264->decoderHardware = FREERDP_DECODE_HARDWARE_NO;
-	h264->decoderName = "libavcodec";
+	h264->decoderName = freerdp_decoder_name(FREERDP_DECODER_FFMPEG);
 	h264->lastDecode.hardware = FREERDP_DECODE_HARDWARE_NO;
 	h264->lastDecode.backend = h264->decoderName;
 	h264->lastDecode.fellBack = TRUE;
@@ -1449,17 +1450,39 @@ static const char* bool_to_string(BOOL val)
 }
 #endif
 
+#if defined(WITH_FFMPEG_HWACCEL)
+/* Why a hardware decoder declines the stream ("level 3: what this build has", "level 4: what
+ * this GPU has"): the decoder choice tells it in its line, and at DEBUG (decode_order.c) */
+static void hw_declined(H264_CONTEXT* h264, const char* why)
+{
+	h264_decoder_text(h264, "%s", why);
+}
+
+/* the hardware device type of a decoder of the order, NONE for software */
+static enum AVHWDeviceType hw_type_of(FREERDP_DECODER_ID id)
+{
+	switch (id)
+	{
+		case FREERDP_DECODER_D3D11VA:
+			return AV_HWDEVICE_TYPE_D3D11VA;
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 8, 100)
+		case FREERDP_DECODER_D3D12VA:
+			return AV_HWDEVICE_TYPE_D3D12VA;
+#endif
+		case FREERDP_DECODER_NVDEC:
+			return AV_HWDEVICE_TYPE_CUDA;
+		case FREERDP_DECODER_VAAPI:
+			return AV_HWDEVICE_TYPE_VAAPI;
+		default:
+			return AV_HWDEVICE_TYPE_NONE;
+	}
+}
+#endif
+
 #if defined(H264_WITH_D3D11VA)
-/* Why the D3D11VA subsystem passed a stream to the next one, "level <n>: <why>" (3: what this
- * build has, 4: what this GPU has): said once per process, at INFO (a GPU without HEVC is no
- * error: Media Foundation or software decode it), and in the decoder line of the one that does */
 static void d3d11va_declined(H264_CONTEXT* h264, const char* why)
 {
-	static LONG said = 0;
-	(void)_snprintf(h264->decoderLevel, sizeof(h264->decoderLevel), "%s", why);
-	if (InterlockedCompareExchange(&said, 1, 0) == 0)
-		WLog_Print(h264->log, WLOG_INFO,
-		           "HEVC decoder: D3D11VA not used: %s; the next decoder takes over", why);
+	hw_declined(h264, why);
 }
 
 /* The decoder's name for the log and the client's overlay, "D3D11VA (<adapter>)": one GPU per
@@ -1496,8 +1519,7 @@ static BOOL d3d11va_usable(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys)
 		d3d11va_declined(h264, why);
 		return FALSE;
 	}
-	(void)_snprintf(h264->decoderLevel, sizeof(h264->decoderLevel),
-	                "level 4: the GPU has DXVA HEVC %s (it has: %s)", wanted, profiles);
+	h264_decoder_text(h264, "%s", adapter[0] ? adapter : "");
 	if (!InitOnceExecuteOnce(&d3d11vaNamed, d3d11va_name, adapter, nullptr))
 		return FALSE;
 	h264->decoderName = d3d11vaName;
@@ -1507,9 +1529,15 @@ static BOOL d3d11va_usable(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys)
 }
 #endif
 
-static BOOL libavcodec_init_ex(H264_CONTEXT* h264, BOOL d3d11va)
+/* @param id the decoder of the order this context is for (FREERDP_DECODER_FFMPEG: no hardware
+ *        device), FREERDP_DECODER_NONE for an encoder */
+static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 {
 	WINPR_ASSERT(h264);
+	const BOOL d3d11va = (id == FREERDP_DECODER_D3D11VA);
+#if defined(WITH_FFMPEG_HWACCEL)
+	const enum AVHWDeviceType hwType = h264->Compressor ? AV_HWDEVICE_TYPE_NONE : hw_type_of(id);
+#endif
 
 	/* the encoder takes 8 bit planes only */
 	if (h264->Compressor && (h264->hevcBitDepth > 8))
@@ -1520,18 +1548,29 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, BOOL d3d11va)
 	if (!sys)
 		goto EXCEPTION;
 
-	if (!load_config(sys, d3d11va || (h264->hwAccel > 0), h264->log))
+	if (!load_config(sys, h264->Compressor && (h264->hwAccel > 0), h264->log))
 		goto EXCEPTION;
-#if defined(H264_WITH_D3D11VA)
-	if (d3d11va)
+#if defined(WITH_FFMPEG_HWACCEL)
+	/* a decoder: the device of the order's decoder, the GPU's decoder or none (the next decoder
+	 * of the order takes over) */
+	if (!h264->Compressor)
 	{
-		sys->type = AV_HWDEVICE_TYPE_D3D11VA;
-		sys->useHwDecoder = TRUE;
-		sys->requireHw = TRUE;
+		sys->type = hwType;
+		sys->useHwDecoder = (hwType != AV_HWDEVICE_TYPE_NONE);
+		sys->requireHw = sys->useHwDecoder;
 	}
-#else
-	WINPR_UNUSED(d3d11va);
 #endif
+	if (!h264->Compressor && (id != FREERDP_DECODER_FFMPEG))
+	{
+#if defined(WITH_FFMPEG_HWACCEL)
+		if (!sys->useHwDecoder)
+#endif
+		{
+			h264_decoder_text(h264, "this build's FFmpeg has no %s device",
+			                  freerdp_decoder_name(id));
+			goto EXCEPTION;
+		}
+	}
 
 	h264->pSystemData = (void*)sys;
 
@@ -1575,12 +1614,15 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, BOOL d3d11va)
 		 * (AYUV/Y410 surfaces) and they come back as VUYX/XV30, which swscale makes planar */
 		BOOL hw444 = FALSE;
 #if defined(H264_WITH_D3D11VA) && defined(WITH_FFMPEG_D3D11VA_HEVC444)
-		hw444 = sys->requireHw;
+		hw444 = d3d11va;
 #endif
 		if (h264->hevc && h264->hevc444 && sys->useHwDecoder && !hw444)
 		{
-			WLog_Print(h264->log, WLOG_DEBUG, "HEVC 4:4:4 is decoded in software");
-			sys->useHwDecoder = FALSE;
+			char why[128] = WINPR_C_ARRAY_INIT;
+			(void)_snprintf(why, sizeof(why), "level 3: HEVC 4:4:4 frames from %s are not handled",
+			                av_hwdevice_get_type_name(sys->type));
+			hw_declined(h264, why);
+			goto EXCEPTION;
 		}
 
 		if (sys->useHwDecoder && (sys->type != AV_HWDEVICE_TYPE_NONE))
@@ -1603,13 +1645,11 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, BOOL d3d11va)
 				                "level 3: FFmpeg has no %s hwaccel for %s %s frames",
 				                av_hwdevice_get_type_name(sys->type), avcodec_get_name(codecId),
 				                av_get_pix_fmt_name(hwFmt) ? av_get_pix_fmt_name(hwFmt) : "?");
-#if defined(H264_WITH_D3D11VA)
 				if (sys->requireHw)
 				{
-					d3d11va_declined(h264, why);
+					hw_declined(h264, why);
 					goto EXCEPTION;
 				}
-#endif
 				WLog_Print(h264->log, WLOG_WARN, "%s, decoding in software", why);
 				sys->useHwDecoder = FALSE;
 			}
@@ -1629,12 +1669,10 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, BOOL d3d11va)
 					sys->hwctx = nullptr;
 					if (sys->requireHw)
 					{
-#if defined(H264_WITH_D3D11VA)
 						char why[160] = WINPR_C_ARRAY_INIT;
-						(void)_snprintf(why, sizeof(why), "level 4: no D3D11 device (%s)",
-						                av_err2str(ret));
-						d3d11va_declined(h264, why);
-#endif
+						(void)_snprintf(why, sizeof(why), "level 4: no %s device (%s)",
+						                av_hwdevice_get_type_name(type), av_err2str(ret));
+						hw_declined(h264, why);
 						goto EXCEPTION;
 					}
 					WLog_Print(h264->log, WLOG_ERROR,
@@ -1658,9 +1696,9 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, BOOL d3d11va)
 			sys->hw_pix_fmt = get_hwctx_image_format(sys, h264->log);
 
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(57, 80, 100)
-		sys->codecDecoderContext->hw_device_ctx = av_buffer_ref(sys->hwctx);
+			sys->codecDecoderContext->hw_device_ctx = av_buffer_ref(sys->hwctx);
 #endif
-		sys->codecDecoderContext->opaque = (void*)h264;
+			sys->codecDecoderContext->opaque = (void*)h264;
 
 		fail_hwdevice_create:;
 		}
@@ -1772,6 +1810,8 @@ EXCEPTION:
 	/* the GPU had the profile (d3d11va_usable named it), then FFmpeg could not open it */
 	if (d3d11va && h264->decoderName)
 		d3d11va_declined(h264, "level 4: FFmpeg could not open the GPU's DXVA HEVC decoder");
+#else
+	WINPR_UNUSED(d3d11va);
 #endif
 	libavcodec_uninit(h264);
 	return FALSE;
@@ -1779,7 +1819,7 @@ EXCEPTION:
 
 static BOOL libavcodec_init(H264_CONTEXT* h264)
 {
-	return libavcodec_init_ex(h264, FALSE);
+	return libavcodec_init_ex(h264, h264->Compressor ? FREERDP_DECODER_NONE : h264->decoderWanted);
 }
 
 #if defined(H264_WITH_D3D11VA)
@@ -1803,7 +1843,7 @@ static BOOL d3d11va_init(H264_CONTEXT* h264)
 		return FALSE;
 	}
 #endif
-	return libavcodec_init_ex(h264, TRUE);
+	return libavcodec_init_ex(h264, FREERDP_DECODER_D3D11VA);
 }
 
 const H264_CONTEXT_SUBSYSTEM g_Subsystem_D3D11VA = { "D3D11VA", d3d11va_init, libavcodec_uninit,

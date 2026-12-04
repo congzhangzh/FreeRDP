@@ -48,6 +48,11 @@ static const GUID av1_profile0 = {
 	0xb8be4ccb, 0xcf53, 0x46ba, { 0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a }
 };
 
+/* DXVA_ModeAV1_VLD_Profile1 (dxva.h): AV1 High, 4:4:4 */
+static const GUID av1_profile1 = {
+	0x6936ff0f, 0x45b1, 0x4163, { 0x9c, 0xc1, 0x64, 0x6e, 0xf6, 0x94, 0x61, 0x08 }
+};
+
 struct S_AV1_D3D11VA
 {
 	wLog* log;
@@ -263,6 +268,45 @@ fail:
 const char* av1_d3d11va_adapter_name(const AV1_D3D11VA* dec)
 {
 	return dec ? dec->adapterName : "";
+}
+
+static BOOL adapter_lists(ID3D11VideoDevice* vdev, const GUID* profile)
+{
+	const UINT n = ID3D11VideoDevice_GetVideoDecoderProfileCount(vdev);
+	for (UINT i = 0; i < n; i++)
+	{
+		GUID g = WINPR_C_ARRAY_INIT;
+		if (SUCCEEDED(ID3D11VideoDevice_GetVideoDecoderProfile(vdev, i, &g)) &&
+		    IsEqualGUID(&g, profile))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+BOOL av1_d3d11va_takes(const AV1_D3D11VA* dec, UINT32 chroma, UINT32 bitDepth, char* text,
+                       size_t size)
+{
+	if (!dec || !text || (size == 0))
+		return FALSE;
+	if (chroma == 444)
+	{
+		/* AV1 High: no GPU of 2026 lists it (RTX 5070, AMD 610M: step 0 of #630) */
+		if (!adapter_lists(dec->vdev, &av1_profile1))
+			(void)_snprintf(text, size, "%s has no AV1 Profile 1 (4:4:4) decoder",
+			                dec->adapterName[0] ? dec->adapterName : "the GPU");
+		else
+			(void)_snprintf(text, size,
+			                "%s lists AV1 Profile 1, this path decodes Profile 0 (4:2:0) only",
+			                dec->adapterName[0] ? dec->adapterName : "the GPU");
+		return FALSE;
+	}
+	if ((chroma != 420) || (bitDepth != 8))
+	{
+		(void)_snprintf(text, size, "this path decodes AV1 8-bit 4:2:0 only");
+		return FALSE;
+	}
+	(void)_snprintf(text, size, "%s", dec->adapterName);
+	return TRUE;
 }
 
 void av1_d3d11va_reset(AV1_D3D11VA* dec)

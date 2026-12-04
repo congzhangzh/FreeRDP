@@ -152,7 +152,8 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "only when none is built in)" },
 	{ "codec-list", COMMAND_LINE_VALUE_FLAG | COMMAND_LINE_PRINT, nullptr, nullptr, nullptr, -1,
 	  nullptr,
-	  "List this machine's hardware video decoders with the ids of /codec-first and exit" },
+	  "List this machine's hardware video decoders with the ids of /codec-first, then every "
+	  "decoder of each codec in the order a session tries them with its answer, and exit" },
 #endif
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "codec-cache", COMMAND_LINE_VALUE_REQUIRED, "[rfx|nsc|jpeg]", nullptr, nullptr, -1, nullptr,

@@ -52,6 +52,7 @@
 #include <freerdp/channels/rdpecam.h>
 #if defined(WITH_GFX_AV1)
 #include <freerdp/codec/av1.h>
+#include <freerdp/codec/h264.h>
 #endif
 #include <freerdp/channels/disp.h>
 #include <freerdp/crypto/crypto.h>
@@ -2074,7 +2075,26 @@ static BOOL freerdp_client_print_camera_list(void)
 #endif
 }
 
+#if defined(WITH_GFX_AV1)
+/* /codec-list: "HEVC 4:4:4 decoders, in order:" then "  - D3D11VA: yes, NVIDIA ..." or
+ * "  - MediaFoundation: no, no 4:4:4 output (IYUV, NV12 only)" */
+static void print_decoders(const char* title, const FREERDP_DECODE_PROBE_RESULT* results,
+                           size_t count, size_t max)
+{
+	printf("%s decoders, in order:\n", title);
+	if (count == 0)
+		printf("  none in this build\n");
+	for (size_t x = 0; (x < count) && (x < max); x++)
+	{
+		const FREERDP_DECODE_PROBE_RESULT* r = &results[x];
+		printf("  - %s (%s): %s%s%s\n", r->entry.name, r->entry.hardware ? "hardware" : "software",
+		       r->takes ? "yes" : "no", r->text[0] ? ", " : "", r->text);
+	}
+}
+#endif
+
 WINPR_ATTR_NODISCARD
+
 static int evaluate_result(int argc, char* argv[], int rc, rdpSettings* settings,
                            const COMMAND_LINE_ARGUMENT_A* largs)
 {
@@ -2185,6 +2205,34 @@ static int evaluate_result(int argc, char* argv[], int rc, rdpSettings* settings
 		for (size_t x = 0; x < count; x++)
 			printf("%s\n", list[x]);
 		freerdp_av1_hardware_list_free(list, count);
+
+		/* then every decoder of each codec, in the order a session tries them, with its answer
+		 * (the same probe): no line starts with a digit, those are the devices above */
+		FREERDP_DECODE_PROBE_RESULT results[32] = WINPR_C_ARRAY_INIT;
+#if defined(WITH_GFX_H264)
+		print_decoders("H.264 (AVC420, AVC444)", results,
+		               h264_decoder_probe_all(FALSE, FALSE, 8, results, ARRAYSIZE(results)),
+		               ARRAYSIZE(results));
+#endif
+#if defined(WITH_GFX_AZURE)
+		for (size_t x = 0; x < 4; x++)
+		{
+			const BOOL i444 = (x & 1) != 0;
+			const UINT32 depth = (x & 2) ? 10 : 8;
+			char title[32] = WINPR_C_ARRAY_INIT;
+			(void)_snprintf(title, sizeof(title), "HEVC%s%s", i444 ? " 4:4:4" : "",
+			                (depth > 8) ? " 10-bit" : "");
+			print_decoders(title, results,
+			               h264_decoder_probe_all(TRUE, i444, depth, results, ARRAYSIZE(results)),
+			               ARRAYSIZE(results));
+		}
+#endif
+		print_decoders("AV1", results,
+		               freerdp_av1_decoder_probe_all(420, results, ARRAYSIZE(results)),
+		               ARRAYSIZE(results));
+		print_decoders("AV1 4:4:4", results,
+		               freerdp_av1_decoder_probe_all(444, results, ARRAYSIZE(results)),
+		               ARRAYSIZE(results));
 	}
 #endif
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
@@ -2787,7 +2835,6 @@ static BOOL parse_gfx_codec_mode(const char* val, const char* codec, BOOL* i444,
 }
 
 #endif
-
 
 int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg, BOOL* codecNamed)
 {

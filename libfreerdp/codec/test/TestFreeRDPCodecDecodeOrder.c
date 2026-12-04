@@ -333,14 +333,16 @@ static void test_choice(void)
 		const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_select(c, fake_probe, &m);
 		CHECK(e && (e->id == FREERDP_DECODER_DAV1D));
 		CHECK(m.asked == 5);
-		CHECK(g_debug == 4); /* D3D11VA, D3D12VA, vendor MF, Microsoft MF declined */
-		CHECK(g_info == 1);
+		CHECK(g_debug == 5); /* D3D11VA, D3D12VA, vendor MF, Microsoft MF declined; dav1d chosen */
+		CHECK(g_info == 0);  /* told at the first picture */
 		CHECK(g_warn == 0);
+		freerdp_decode_choice_proven(c, FALSE);
+		CHECK(g_info == 1);
 		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_NO);
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
 		(void)printf("AV1 4:4:4 laptop: %s\n", text);
-		CHECK(strncmp(text, "dav1d (software; D3D11VA: no AV1 Profile 1", 42) == 0);
-		CHECK(strstr(g_lastInfo, "AV1 4:4:4 8-bit decoder: dav1d (software;") != nullptr);
+		CHECK(strstr(text, "dav1d (software), D3D11VA: no AV1 Profile 1;") == text);
+		CHECK(strstr(g_lastInfo, "AV1 4:4:4 decoder: dav1d (software), D3D11VA:") != nullptr);
 		freerdp_decode_choice_free(c);
 	}
 
@@ -355,6 +357,7 @@ static void test_choice(void)
 		log_reset();
 		const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_select(c, fake_probe, &m);
 		CHECK(e && (e->id == FREERDP_DECODER_D3D11VA));
+		CHECK(g_info == 0); /* told at INFO once proven */
 		/* FFmpeg's D3D11VA may drop to software in get_format: hardware only once proven */
 		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_UNKNOWN);
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
@@ -362,7 +365,7 @@ static void test_choice(void)
 		const size_t infoBefore = g_info;
 		freerdp_decode_choice_proven(c, TRUE);
 		CHECK(g_info == infoBefore + 1);
-		CHECK(strstr(g_lastInfo, "D3D11VA runs in hardware") != nullptr);
+		CHECK(strcmp(g_lastInfo, "HEVC 10-bit decoder: D3D11VA on the fake GPU (hardware)") == 0);
 		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_YES);
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
 		CHECK(strcmp(text, "D3D11VA on the fake GPU (hardware)") == 0);
@@ -373,10 +376,21 @@ static void test_choice(void)
 		e = freerdp_decode_choice_select(c, fake_probe, &m);
 		CHECK(e && (e->id == FREERDP_DECODER_D3D12VA));
 		freerdp_decode_choice_proven(c, TRUE); /* each new decoder proves itself again */
+		CHECK(g_info == 2);
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
 		(void)printf("HEVC after a failure: %s\n", text);
-		CHECK(strcmp(text, "D3D12VA on the fake GPU (hardware; D3D11VA failed: device removed)") ==
+		CHECK(strcmp(text, "D3D12VA on the fake GPU (hardware), D3D11VA failed: device removed") ==
 		      0);
+
+		/* a reset of the same stream: the failed decoder stays out, the same line is not told
+		 * again at INFO */
+		freerdp_decode_choice_restart(c);
+		CHECK(freerdp_decode_choice_current(c) == nullptr);
+		e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e && (e->id == FREERDP_DECODER_D3D12VA));
+		freerdp_decode_choice_proven(c, TRUE);
+		CHECK(g_info == 2);
+		CHECK(freerdp_decode_choice_profile(c)->bitDepth == 10);
 
 		freerdp_decode_choice_failed(c, "decode error");
 		e = freerdp_decode_choice_select(c, fake_probe, &m);
@@ -384,7 +398,7 @@ static void test_choice(void)
 		freerdp_decode_choice_failed(c, "decode error");
 		e = freerdp_decode_choice_select(c, fake_probe, &m);
 		CHECK(e == nullptr); /* only the OS software decoder is left, and it declines */
-		CHECK(g_warn == 4);
+		CHECK(g_warn == 3);  /* three failures; none left is told at DEBUG */
 		freerdp_decode_choice_free(c);
 	}
 
@@ -398,15 +412,16 @@ static void test_choice(void)
 		CHECK(e && (e->id == FREERDP_DECODER_MF_MICROSOFT));
 		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_UNKNOWN);
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
-		CHECK(strstr(text, "(hardware unproven;") != nullptr);
+		CHECK(strstr(text, "(hardware unproven), ") != nullptr);
 		log_reset();
 		freerdp_decode_choice_proven(c, FALSE);
 		CHECK(g_info == 1);
+		CHECK(strstr(g_lastInfo, "(software), ") && strstr(g_lastInfo, "first picture is not on"));
 		freerdp_decode_choice_proven(c, TRUE); /* told once: the first picture decides */
 		CHECK(freerdp_decode_choice_hardware(c) == FREERDP_DECODE_HARDWARE_NO);
 		(void)freerdp_decode_choice_text(c, text, sizeof(text));
 		(void)printf("H.264 Microsoft MF without proof: %s\n", text);
-		CHECK(strstr(text, "(software;") != nullptr);
+		CHECK(strstr(text, "(software), ") != nullptr);
 		freerdp_decode_choice_free(c);
 	}
 
