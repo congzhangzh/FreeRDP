@@ -125,7 +125,13 @@ on `--bind`'s addresses (every address without `--bind`; not with `--socket`), p
 `/quic:<port> /quic-address:<addresses>`. The QUIC connection goes straight to the shadow server,
 which checks the login as it does over TCP. The session manager starts that server for a TCP
 connection, so a client's first connection is TCP (`/quic` falls back to it), the next ones may
-be QUIC. One user at a time: the first user's server holds the port; another's logs
+be QUIC. Until a user's server holds the port, the session manager holds it and refuses each QUIC
+attempt at once (a CONNECTION_CLOSE with CONNECTION_REFUSED): the client goes to TCP in one round
+trip, also where no ICMP comes back (a mesh VPN, a firewall that drops), which would otherwise
+cost the client's whole QUIC timeout. It lets the port go before it hands a connection on, and
+takes it back once no connection is open and the port is free. A shadow server started some other
+way while it holds the port finds it taken (the warning below) and takes TCP only. One user at a
+time: the first user's server holds the port; another's logs
 `QUIC: UDP <address>:<port> cannot be opened: held by pid <pid> (<name>, user <user>) ...` and
 takes TCP only. Open the UDP port in the firewall too.
 
