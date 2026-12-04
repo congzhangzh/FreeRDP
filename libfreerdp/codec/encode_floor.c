@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <winpr/interlocked.h>
 #include <winpr/synch.h>
 #include <winpr/string.h>
 
@@ -41,6 +42,7 @@ static INIT_ONCE floorOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION floorLock;
 static ENCODE_FLOOR_ENTRY floorList[ENCODE_FLOOR_MAX];
 static size_t floorCount = 0;
+static LONG floorGeneration = 0; /* freerdp_encoder_floor_generation() */
 
 static BOOL CALLBACK encode_floor_init(WINPR_ATTR_UNUSED PINIT_ONCE once,
                                        WINPR_ATTR_UNUSED PVOID param,
@@ -90,7 +92,14 @@ BOOL freerdp_encoder_floor_decline(FREERDP_VIDEO_CODEC codec, UINT32 chroma, UIN
 	else
 		rc = FALSE;
 	LeaveCriticalSection(&floorLock);
+	if (rc)
+		(void)InterlockedIncrement(&floorGeneration);
 	return rc;
+}
+
+UINT32 freerdp_encoder_floor_generation(void)
+{
+	return (UINT32)InterlockedCompareExchange(&floorGeneration, 0, 0);
 }
 
 BOOL freerdp_encoder_floor_declined(FREERDP_VIDEO_CODEC codec, UINT32 chroma, UINT32 bitDepth,

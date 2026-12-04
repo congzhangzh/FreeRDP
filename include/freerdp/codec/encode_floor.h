@@ -60,6 +60,18 @@ extern "C"
 	                                                UINT32 bitDepth, const char* backend, char* why,
 	                                                size_t size);
 
+	/** @brief A number that changes whenever a hardware encoder is passed by
+	 *
+	 *  Cheap (no lock): an encoder context compares it at each picture with the last one it saw,
+	 *  and only when it changed asks freerdp_encoder_floor_declined() whether its own encoder
+	 *  is now passed by (a running stream then moves to the next encoder at a key picture).
+	 *
+	 *  @return the generation, 0 before any decline
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API UINT32 freerdp_encoder_floor_generation(void);
+
 #ifdef __cplusplus
 }
 #endif

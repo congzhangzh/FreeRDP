@@ -702,10 +702,58 @@ static BOOL h264_hevc_hw_failed(H264_CONTEXT* h264)
 }
 #endif
 
+WINPR_ATTR_NODISCARD
+static BOOL h264_context_init(H264_CONTEXT* h264);
+WINPR_ATTR_NODISCARD
+static BOOL h264_subsystem_hardware_encoder(const H264_CONTEXT_SUBSYSTEM* subsystem);
+static void h264_encoder_form(const H264_CONTEXT* h264, char* form, size_t size);
+
+/* The quality floor passed the stream's GPU encoder by after it was chosen (a session that
+ * started before the measurement ended, the PO's decode-order v22): the next encoder from this
+ * picture on, a key picture with the parameter sets, as when a GPU fails during the stream.
+ * Asked only when the floor's generation moved, so a picture costs one atomic read. */
+static void h264_floor_switch(H264_CONTEXT* h264)
+{
+	const UINT32 generation = freerdp_encoder_floor_generation();
+	if (generation == h264->floorGeneration)
+		return;
+	h264->floorGeneration = generation;
+	WLog_Print(h264->log, WLOG_DEBUG, "quality floor generation %" PRIu32 ": %s, %s", generation,
+	           h264->subsystem ? h264->subsystem->name : "-",
+	           h264_subsystem_hardware_encoder(h264->subsystem) ? "hardware" : "software");
+	if (!h264_subsystem_hardware_encoder(h264->subsystem))
+		return;
+	const FREERDP_VIDEO_CODEC codec =
+	    h264->hevc ? FREERDP_VIDEO_CODEC_HEVC : FREERDP_VIDEO_CODEC_H264;
+	const UINT32 chroma = (h264->hevc && h264->hevc444) ? 444 : 420;
+	const UINT32 depth = h264->hevc ? h264->hevcBitDepth : 8;
+	char why[256] = WINPR_C_ARRAY_INIT;
+	if (!freerdp_encoder_floor_declined(codec, chroma, depth, h264->subsystem->name, why,
+	                                    sizeof(why)))
+		return;
+	const char* passed = h264->subsystem->name;
+	char form[32] = WINPR_C_ARRAY_INIT;
+	h264_encoder_form(h264, form, sizeof(form));
+	IFCALL(h264->subsystem->Uninit, h264);
+	if (!h264_context_init(h264))
+	{
+		WLog_Print(h264->log, WLOG_ERROR,
+		           "%s encoder: %s passed by the quality floor (%s), and no other encoder", form,
+		           passed, why);
+		return;
+	}
+	WLog_Print(h264->log, WLOG_INFO,
+	           "%s encoder: %s passed by the quality floor (%s), %s (%s) from this picture on (a "
+	           "key picture)",
+	           form, passed, why, h264->subsystem->name,
+	           (h264->encoderHardware == FREERDP_DECODE_HARDWARE_YES) ? "hardware" : "software");
+}
+
 INT32 h264_subsystem_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const UINT32* pStride,
                               BYTE** ppDstData, UINT32* pDstSize)
 {
 	WINPR_ASSERT(h264);
+	h264_floor_switch(h264);
 	WINPR_ASSERT(h264->subsystem);
 	WINPR_ASSERT(h264->subsystem->Compress);
 	INT32 rc = h264->subsystem->Compress(h264, pSrcYuv, pStride, ppDstData, pDstSize);
@@ -807,6 +855,8 @@ INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 	if (!h264 || !regionRect || !meta || !h264->Compressor)
 		return -1;
 
+	/* before the GPU conversion below too, which encodes without h264_subsystem_compress() */
+	h264_floor_switch(h264);
 	if (!h264->subsystem->Compress)
 		return -1;
 
