@@ -1469,8 +1469,11 @@ static BOOL checkLastDecode(H264_CONTEXT* h264, FREERDP_DECODE_STATUS status, BO
 	FREERDP_DECODE_RESULT result = WINPR_C_ARRAY_INIT;
 	if (!h264_context_get_last_decode(h264, &result))
 		return FALSE;
-	if ((result.status != status) || (result.keyFrame != keyFrame) || result.fellBack ||
-	    !result.backend)
+	/* a failed decode may move the stream to the next decoder of the order (decode_order.c: the
+	 * mid-stream rule), e.g. VideoToolbox hardware to VideoToolbox software on a Mac without it */
+	const BOOL fellBackOk = (status == FREERDP_DECODE_FAILED);
+	if ((result.status != status) || (result.keyFrame != keyFrame) ||
+	    (result.fellBack && !fellBackOk) || !result.backend)
 	{
 		(void)fprintf(stderr,
 		              "[%s] got status %d keyFrame %d fellBack %d backend %s, "
