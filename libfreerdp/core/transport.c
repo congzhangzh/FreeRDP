@@ -612,11 +612,14 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	if (!conn)
 	{
 		/* the user asked for QUIC: never a silent fallback. A server under a session manager
-		 * listens for QUIC once a first (TCP) connection started it. */
+		 * listens for QUIC once a first (TCP) connection started it; a server that doesn't offer
+		 * QUIC (another RDP server, a firewall, QUIC not turned on) never will. */
 		const double took = (double)(GetTickCount64() - began) / 1000.0;
 		WLog_Print(transport->log, WLOG_INFO,
-		           "over TCP: QUIC got no answer at %s:%" PRIu32 " in %.1f s (a first connection "
-		           "starts the server's QUIC: the next one can use it)",
+		           "over TCP: QUIC got no answer at %s:%" PRIu32
+		           " in %.1f s (if this was the first "
+		           "connection since the server started, the next one can use QUIC; otherwise the "
+		           "server doesn't offer it here)",
 		           hostname, qport, took);
 		transport_set_name(transport, "TCP (QUIC got no answer at %s:%" PRIu32 " in %.1f s)",
 		                   hostname, qport, took);
