@@ -1907,7 +1907,12 @@ static BOOL shadow_client_av_region(rdpShadowEncoder* encoder, const SHADOW_AV_D
 	encoder->avDamageNext = (encoder->avDamageNext + 1) % ARRAYSIZE(encoder->avDamage);
 	region16_clear(slot);
 
-	if (!damage || !damage->region || encoder->avFullNext || (encoder->avFramesToFull == 0))
+	/* a new picture (a new client surface, a stream's first frame) sharpens all over: the whole
+	 * of it stays in the ring. The periodic whole picture only shows again what the client has:
+	 * that frame alone names all of it, and the ring keeps its damage */
+	const BOOL newPicture = !damage || !damage->region || encoder->avFullNext;
+	const BOOL wholeOnce = !newPicture && (encoder->avFramesToFull == 0);
+	if (newPicture)
 	{
 		encoder->avFullNext = FALSE;
 		encoder->avFramesToFull = SHADOW_AV_FULL_EVERY;
@@ -1916,7 +1921,10 @@ static BOOL shadow_client_av_region(rdpShadowEncoder* encoder, const SHADOW_AV_D
 	}
 	else
 	{
-		encoder->avFramesToFull--;
+		if (wholeOnce)
+			encoder->avFramesToFull = SHADOW_AV_FULL_EVERY;
+		else
+			encoder->avFramesToFull--;
 		UINT32 count = 0;
 		const RECTANGLE_16* rects = region16_rects(damage->region, &count);
 		for (UINT32 x = 0; x < count; x++)
@@ -1939,6 +1947,8 @@ static BOOL shadow_client_av_region(rdpShadowEncoder* encoder, const SHADOW_AV_D
 	BOOL rc = FALSE;
 	REGION16 named;
 	region16_init(&named);
+	if (wholeOnce && !region16_union_rect(&named, &named, &all))
+		goto out;
 	for (size_t index = 0; index < ARRAYSIZE(encoder->avDamage); index++)
 	{
 		UINT32 count = 0;
