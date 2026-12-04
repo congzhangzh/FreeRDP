@@ -208,6 +208,10 @@ int main(int argc, char** argv)
 		  "/codec-first, "
 		  "then HEVC 4:2:0's (used first for HEVC 4:2:0 8-bit)" },
 #endif
+		{ "encode-floor", COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, nullptr,
+		  "Measure the quality floor of this machine's hardware video encoders and exit: each "
+		  "against the software encoder of its form at the same real bit rate, as the server does "
+		  "at start (FREERDP_SHADOW_QUALITY_FLOOR_DB, the margin, 1.0 dB by default)" },
 		{ "stats-ipc", COMMAND_LINE_VALUE_OPTIONAL, "[<path>|on|off]", nullptr, nullptr, -1,
 		  nullptr,
 		  "Send the GFX counters of every client, each 5 s period, as a line of JSON "
