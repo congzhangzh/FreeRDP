@@ -36,6 +36,7 @@ typedef struct
 	UINT32 bitDepth;
 	char backend[64];
 	char why[192];
+	LONG seq; /* the generation its last decline made */
 } ENCODE_FLOOR_ENTRY;
 
 static INIT_ONCE floorOnce = INIT_ONCE_STATIC_INIT;
@@ -43,6 +44,9 @@ static CRITICAL_SECTION floorLock;
 static ENCODE_FLOOR_ENTRY floorList[ENCODE_FLOOR_MAX];
 static size_t floorCount = 0;
 static LONG floorGeneration = 0; /* freerdp_encoder_floor_generation() */
+/* freerdp_encoder_floor_probe(): the generation when this thread began to measure, -1 when not;
+ * WINPR_TLS is empty only on iOS, which runs no server */
+static WINPR_TLS LONG floorProbeSince = -1;
 
 static BOOL CALLBACK encode_floor_init(WINPR_ATTR_UNUSED PINIT_ONCE once,
                                        WINPR_ATTR_UNUSED PVOID param,
@@ -88,12 +92,13 @@ BOOL freerdp_encoder_floor_decline(FREERDP_VIDEO_CODEC codec, UINT32 chroma, UIN
 		(void)_snprintf(e->backend, sizeof(e->backend), "%s", backend);
 	}
 	if (e)
+	{
 		(void)_snprintf(e->why, sizeof(e->why), "%s", why ? why : "under the quality floor");
+		e->seq = InterlockedIncrement(&floorGeneration);
+	}
 	else
 		rc = FALSE;
 	LeaveCriticalSection(&floorLock);
-	if (rc)
-		(void)InterlockedIncrement(&floorGeneration);
 	return rc;
 }
 
@@ -121,6 +126,11 @@ size_t freerdp_encoder_floor_lift(FREERDP_VIDEO_CODEC codec, UINT32 chroma, UINT
 	return lifted;
 }
 
+void freerdp_encoder_floor_probe(BOOL probing)
+{
+	floorProbeSince = probing ? InterlockedCompareExchange(&floorGeneration, 0, 0) : -1;
+}
+
 UINT32 freerdp_encoder_floor_generation(void)
 {
 	return (UINT32)InterlockedCompareExchange(&floorGeneration, 0, 0);
@@ -134,6 +144,8 @@ BOOL freerdp_encoder_floor_declined(FREERDP_VIDEO_CODEC codec, UINT32 chroma, UI
 
 	EnterCriticalSection(&floorLock);
 	const ENCODE_FLOOR_ENTRY* e = encode_floor_find(codec, chroma, bitDepth, backend);
+	if (e && (floorProbeSince >= 0) && (e->seq <= floorProbeSince))
+		e = nullptr; /* made before this thread began to measure */
 	if (e && why && (size > 0))
 		(void)_snprintf(why, size, "%s", e->why);
 	LeaveCriticalSection(&floorLock);

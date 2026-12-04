@@ -810,9 +810,10 @@ static void floor_saved_write(UINT64 fingerprint, const char* text)
 
 static void floor_measure_form(const rdpShadowServer* server, const FLOOR_FORM* form, double margin)
 {
-	/* a saved decline is measured again: the encoder is tried, and passed by anew if still under */
-	if (freerdp_encoder_floor_lift(form->codec, form->chroma, form->bitDepth, nullptr) > 0)
-		WLog_DBG(TAG, "%s: a saved verdict measured again", form->name);
+	/* A saved decline stays in force for every session while it is measured again (the PO's
+	 * decode-order v23): this thread alone sees none (freerdp_encoder_floor_probe()), so the
+	 * order opens the GPU encoder here; a decline of this measurement it sees, so the next try
+	 * opens the next GPU encoder. */
 	for (size_t t = 0; t < FLOOR_TRIES; t++)
 	{
 		FLOOR_RUN hw = WINPR_C_ARRAY_INIT;
@@ -870,7 +871,13 @@ static void floor_measure_form(const rdpShadowServer* server, const FLOOR_FORM* 
 		          hw.skipped, FLOOR_FRAMES, sw.backend, sw.psnr, sw.msPerPicture, sw.kbps,
 		          sw.skipped, floor, margin, sw.backend, passes ? "passes" : "under it, passed by");
 		if (passes)
+		{
+			if (freerdp_encoder_floor_lift(form->codec, form->chroma, form->bitDepth, hw.backend) >
+			    0)
+				WLog_INFO(TAG, "quality floor: %s: %s passes now, its saved decline lifted",
+				          form->name, hw.backend);
 			return;
+		}
 		char why[192] = WINPR_C_ARRAY_INIT;
 		(void)_snprintf(why, sizeof(why), "%.2f dB < floor %.2f dB (%s %.2f dB, margin %.1f)",
 		                hw.psnr, floor, sw.backend, sw.psnr, margin);
@@ -908,6 +915,7 @@ void shadow_encode_floor_measure(const rdpShadowServer* server)
 		          "quality floor: %" PRIuz " saved verdicts hold for this GPU, driver and build: "
 		          "passed by at once, measured again in the background",
 		          saved);
+	freerdp_encoder_floor_probe(TRUE); /* after the saved verdicts: this thread ignores them */
 	static const FLOOR_FORM forms[] = {
 #if defined(WITH_GFX_AV1)
 		{ FREERDP_VIDEO_CODEC_AV1, 420, 8, "AV1 4:2:0 8-bit" },
@@ -923,6 +931,7 @@ void shadow_encode_floor_measure(const rdpShadowServer* server)
 	};
 	for (size_t x = 0; forms[x].name; x++)
 		floor_measure_form(server, &forms[x], margin);
+	freerdp_encoder_floor_probe(FALSE);
 	floor_saved_write(fingerprint, fingerprintText);
 	WLog_DBG(TAG, "quality floor: measured in %" PRIu64 " ms (margin %.1f dB)",
 	         GetTickCount64() - start, margin);
