@@ -552,6 +552,12 @@ void SdlContext::postDisconnect(freerdp* instance)
 	auto sdl = get_context(instance->context);
 	sdl->setConnected(false);
 
+	/* _primary is a surface over gdi->primary_buffer, which gdi_free() frees: drop it first,
+	 * under the lock the main thread draws with (drawToWindow), as a desktop resize does.
+	 * Without it a draw still queued when the session ends (e.g. a +gfx-codec-strict refusal
+	 * right after the first updates) copies from freed memory. */
+	std::unique_lock lock(sdl->_critical);
+	sdl->_primary.reset();
 	gdi_free(instance);
 }
 
@@ -1774,20 +1780,23 @@ void SdlContext::updateMonitorDataFromOffsets()
 
 bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects)
 {
+	/* the lock first: postDisconnect() says "not connected", then frees the GDI and the
+	 * surface over its buffer under this lock, so a session that ends during a draw is either
+	 * seen as gone here or waits until the draw is done */
+	std::unique_lock lock(_critical);
 	if (!isConnected())
 		return true;
 
 	auto gdi = context()->gdi;
-	WINPR_ASSERT(gdi);
+	auto surface = _primary.get();
+	if (!gdi || !surface)
+		return true;
 
 	/* following the server: a screen without a server monitor shows nothing */
 	if (window.parked())
 		return true;
 
 	auto size = window.rect();
-
-	std::unique_lock lock(_critical);
-	auto surface = _primary.get();
 
 	if (window.serverSource())
 	{
