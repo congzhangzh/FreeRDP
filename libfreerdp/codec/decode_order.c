@@ -292,6 +292,12 @@ BOOL freerdp_decode_order_built(FREERDP_DECODER_ID id, FREERDP_VIDEO_CODEC codec
 			return FALSE;
 #endif
 		case FREERDP_DECODER_NVDEC:
+#if defined(__linux__) && defined(WITH_VIDEO_FFMPEG) && defined(WITH_FFMPEG_HWACCEL)
+			/* h264_ffmpeg.c: FFmpeg's nvdec on a CUDA device (libcuda loaded at run time) */
+			return h264 || hevc;
+#else
+			return FALSE;
+#endif
 		case FREERDP_DECODER_D3D12VA:
 		case FREERDP_DECODER_MF_VENDOR:
 		case FREERDP_DECODER_MF_MICROSOFT:

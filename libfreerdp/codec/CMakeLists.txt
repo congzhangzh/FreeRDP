@@ -435,6 +435,25 @@ if(WITH_VIDEO_FFMPEG)
   endif()
 
   set(CODEC_SRCS ${CODEC_SRCS} h264_ffmpeg.c)
+  if(WITH_FFMPEG_HWACCEL AND (WITH_AV1_VAAPI OR WITH_HEVC_VAAPI))
+    # VA-API (Linux): every render node is tried, each asked for the stream's profile through
+    # FreeRDP's own libva (av1_vaapi_lib.c, loaded at run time) before FFmpeg decodes on it
+    add_compile_definitions(WITH_FFMPEG_VAAPI_PROBE)
+  endif()
+  if(WITH_FFMPEG_HWACCEL AND UNIX AND NOT APPLE AND NOT ANDROID AND NOT EMSCRIPTEN)
+    # NVDEC (Linux): the GPU's decoder capabilities asked before FFmpeg opens it, through
+    # nv-codec-headers (MIT, header only: libcuda and libnvcuvid are loaded at run time)
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+      pkg_check_modules(FFNVCODEC QUIET ffnvcodec)
+    endif()
+    if(FFNVCODEC_FOUND)
+      include_directories(SYSTEM ${FFNVCODEC_INCLUDE_DIRS})
+      add_compile_definitions(WITH_FFMPEG_NVDEC_PROBE)
+      list(APPEND CODEC_LIBS ${CMAKE_DL_LIBS})
+      message(STATUS "H.264/HEVC decoder: NVDEC probed through ffnvcodec ${FFNVCODEC_VERSION}")
+    endif()
+  endif()
   if(WIN32 AND WITH_FFMPEG_HWACCEL AND WITH_GFX_AZURE)
     # HEVC 4:2:0 on the GPU through FFmpeg's D3D11VA: the probe of the GPU's DXVA profiles
     list(APPEND CODEC_SRCS h264_d3d11va.c h264_d3d11va.h)
