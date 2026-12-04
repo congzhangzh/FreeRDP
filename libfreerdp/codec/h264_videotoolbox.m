@@ -1427,6 +1427,7 @@ static BOOL videotoolbox_encoder_create(H264_CONTEXT *h264, H264_CONTEXT_VT_ENCO
 	BOOL rc = FALSE;
 	CFMutableDictionaryRef source = nullptr;
 	CFMutableDictionaryRef surface = nullptr;
+	CFMutableDictionaryRef spec = nullptr;
 	CFNumberRef number = nullptr;
 
 	videotoolbox_encoder_destroy(enc);
@@ -1449,17 +1450,32 @@ static BOOL videotoolbox_encoder_create(H264_CONTEXT *h264, H264_CONTEXT_VT_ENCO
 	/* IOSurface backed buffers go to the hardware encoder without a copy */
 	CFDictionarySetValue(source, kCVPixelBufferIOSurfacePropertiesKey, surface);
 
+	/* hardware only (the decided encode order, 2026-12-04): VideoToolbox on the CPU is never the
+	 * first encoder; without the GPU's encoder the session is not made and the next encoder
+	 * (Kvazaar) takes the form */
+	if (__builtin_available(macOS 10.9, iOS 17.4, tvOS 17.4, *))
+	{
+		spec = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+		                                 &kCFTypeDictionaryValueCallBacks);
+		if (!spec)
+			goto fail;
+		CFDictionarySetValue(spec,
+		                     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+		                     kCFBooleanTrue);
+	}
+
 	const CMVideoCodecType codecType = enc->hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
 	OSStatus status = VTCompressionSessionCreate(
-	    kCFAllocatorDefault, (int32_t)width, (int32_t)height, codecType, nullptr, source,
+	    kCFAllocatorDefault, (int32_t)width, (int32_t)height, codecType, spec, source,
 	    kCFAllocatorDefault, videotoolbox_encoder_output, enc, &enc->session);
 	if (status != noErr)
 	{
 		char *str = osstatus2str(status);
 		WLog_Print(h264->log, WLOG_WARN,
 		           "VideoToolbox %s encoder: VTCompressionSessionCreate %" PRIu32 "x%" PRIu32
-		           " failed: %s",
+		           " (hardware required) failed: %s",
 		           videotoolbox_encoder_name(enc), width, height, str);
+		h264_decoder_text(h264, "no hardware encoder: %s", str);
 		free(str);
 		enc->session = nullptr;
 		goto fail;
@@ -1537,6 +1553,15 @@ static BOOL videotoolbox_encoder_create(H264_CONTEXT *h264, H264_CONTEXT_VT_ENCO
 			CFRelease(usingHardware);
 		}
 	}
+	/* hardware was required: a session that says it runs on the CPU anyway is declined */
+	if (h264->encoderHardware == FREERDP_DECODE_HARDWARE_NO)
+	{
+		WLog_Print(h264->log, WLOG_WARN,
+		           "VideoToolbox %s encoder: the session runs on the CPU, declined",
+		           videotoolbox_encoder_name(enc));
+		h264_decoder_text(h264, "runs on the CPU");
+		goto fail;
+	}
 
 	enc->width = width;
 	enc->height = height;
@@ -1557,6 +1582,8 @@ static BOOL videotoolbox_encoder_create(H264_CONTEXT *h264, H264_CONTEXT_VT_ENCO
 fail:
 	if (number)
 		CFRelease(number);
+	if (spec)
+		CFRelease(spec);
 	if (surface)
 		CFRelease(surface);
 	if (source)
