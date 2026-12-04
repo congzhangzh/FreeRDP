@@ -46,6 +46,16 @@ typedef struct
 
 #define SHADOW_GFX_OUTPUTS_MAX 16
 
+/* frames whose damage an AV1/AV2 frame names again: the encoder sharpens a changed part over
+ * the next frames, and the client must show that */
+#ifndef SHADOW_AV_DAMAGE_FRAMES
+#define SHADOW_AV_DAMAGE_FRAMES 8
+#endif
+/* and every so many frames the whole picture, which heals any part a client did not show */
+#ifndef SHADOW_AV_FULL_EVERY
+#define SHADOW_AV_FULL_EVERY 60
+#endif
+
 struct rdp_shadow_encoder
 {
 	rdpShadowClient* client;
@@ -159,6 +169,13 @@ struct rdp_shadow_encoder
 	UINT32 roundFrameId;          /* its id */
 	UINT16 roundSurfaceId;        /* the output being encoded */
 	rdpShadowEncoder* roundCodec; /* and its encoder */
+	/* AV1 and AV2 encode the whole picture, and the client redraws what a frame's metablock
+	 * names: the damage of the last SHADOW_AV_DAMAGE_FRAMES frames (the encoder goes on
+	 * sharpening a changed part in the frames after it), see shadow_client_av_region() */
+	REGION16 avDamage[SHADOW_AV_DAMAGE_FRAMES];
+	size_t avDamageNext;
+	UINT32 avFramesToFull; /* frames until the metablock names the whole picture again */
+	BOOL avFullNext;       /* the next one names the whole picture (a new client surface) */
 };
 
 #ifdef __cplusplus
