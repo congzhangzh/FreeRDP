@@ -2181,6 +2181,8 @@ static BOOL mutter_layout_load(MUTTER_LAYOUT* layout)
  * away and starts one for each new monitor; any output may hold the client's primary (in a
  * remote desktop session a stopped stream ends only itself, not the session). The rects move
  * into the desktop (no negative positions), each output copies to its rect. */
+static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter);
+
 static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYOUT* layout)
 {
 	WINPR_ASSERT(mutter);
@@ -2188,6 +2190,7 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 
 	if (!mutter->virtualMonitor || (layout->count == 0))
 		return;
+	mutter_release_pointer_buttons(mutter);
 	const UINT32 count = MIN(layout->count, MUTTER_SHADOW_MAX_MONITORS);
 
 	for (UINT32 i = 0; i < count; i++)
@@ -2424,6 +2427,7 @@ static void mutter_apply_monitors_config(mutterShadowSubsystem* mutter)
 	mutter->layoutPending = FALSE;
 	if (!mutter->foreignKnown || (mutter->foreignCount > 0))
 		return;
+	mutter_release_pointer_buttons(mutter);
 
 	uint32_t serial = 0;
 	MUTTER_MODE modes[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
@@ -2690,6 +2694,13 @@ static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 					if (mutter->pointer)
 						mutter->pointer = ei_device_unref(mutter->pointer);
 					mutter->pointerReady = FALSE;
+					/* what the old pointer pressed cannot be released through the new one */
+					if (mutter->pointerButtons)
+						WLog_WARN(TAG,
+						          "Mutter replaced the pointer with buttons 0x%08" PRIx32
+						          " down: they may stay down in GNOME",
+						          mutter->pointerButtons);
+					mutter->pointerButtons = 0;
 					mutter->pointer = ei_device_ref(dev);
 					WLog_DBG(TAG, "libei pointer '%s'", ei_device_get_name(dev));
 				}
@@ -2921,6 +2932,39 @@ static void mutter_pointer_button(mutterShadowSubsystem* mutter, uint32_t button
 		return;
 	ei_device_button_button(mutter->pointer, button, down);
 	ei_device_frame(mutter->pointer, ei_now(mutter->ei));
+
+	if ((button >= BTN_LEFT) && (button < BTN_LEFT + 32))
+	{
+		const uint32_t bit = 1u << (button - BTN_LEFT);
+		if (down)
+			mutter->pointerButtons |= bit;
+		else
+			mutter->pointerButtons &= ~bit;
+	}
+}
+
+/* Releases the buttons pressed on the pointer before a monitor change: Mutter then replaces the
+ * pointer, a button-up sent to the new one does not release what the old one pressed, and the
+ * button stays down in GNOME (a drag that never ends; a run showed it). A drag across a layout
+ * change ends there. */
+static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	EnterCriticalSection(&mutter->eiLock);
+	const uint32_t pressed = mutter->pointerButtons;
+	if (pressed && mutter->ei && mutter->pointer && mutter->pointerReady)
+	{
+		for (uint32_t i = 0; i < 32; i++)
+		{
+			if ((pressed & (1u << i)) == 0)
+				continue;
+			WLog_DBG(TAG, "button 0x%" PRIx32 " released before the monitors change", BTN_LEFT + i);
+			mutter_pointer_button(mutter, BTN_LEFT + i, FALSE);
+		}
+	}
+	mutter->pointerButtons = 0;
+	LeaveCriticalSection(&mutter->eiLock);
 }
 
 /* under eiLock; 120 is one notch, as in RDP */

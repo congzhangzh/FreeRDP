@@ -174,6 +174,9 @@ struct mutter_shadow_subsystem
 	struct ei_device* pointer;
 	BOOL keyboardReady;
 	BOOL pointerReady;
+	/* the buttons pressed on pointer and not released, bit (BTN_x - BTN_LEFT): Mutter drops a
+	 * device on each monitor change, and a button the old one held stays down in GNOME */
+	uint32_t pointerButtons;
 	uint32_t sequence;
 	uint32_t lockedMods;
 	BOOL lockedModsKnown;
