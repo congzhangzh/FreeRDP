@@ -20,6 +20,7 @@
 #include <freerdp/config.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <winpr/assert.h>
@@ -187,7 +188,7 @@ size_t freerdp_decode_order(FREERDP_DECODE_PLATFORM platform, const FREERDP_VIDE
 }
 
 /* What this build can try, per decoder and codec: the code paths that exist today. A decoder
- * gets its codec here when its code lands (e.g. H.264 on D3D11VA). */
+ * gets its codec here when its code lands (e.g. AV1 on D3D12VA, not yet). */
 BOOL freerdp_decode_order_built(FREERDP_DECODER_ID id, FREERDP_VIDEO_CODEC codec)
 {
 	const BOOL h264 = (codec == FREERDP_VIDEO_CODEC_H264);
@@ -203,7 +204,7 @@ BOOL freerdp_decode_order_built(FREERDP_DECODER_ID id, FREERDP_VIDEO_CODEC codec
 	{
 		case FREERDP_DECODER_D3D11VA:
 #if defined(H264_WITH_D3D11VA)
-			if (hevc) /* h264_ffmpeg.c d3d11va_init: HEVC only so far */
+			if (h264 || hevc) /* h264_ffmpeg.c d3d11va_init */
 				return TRUE;
 #endif
 #if defined(WITH_AV1_D3D11VA)
@@ -291,10 +292,22 @@ BOOL freerdp_decode_order_built(FREERDP_DECODER_ID id, FREERDP_VIDEO_CODEC codec
 #else
 			return FALSE;
 #endif
-		case FREERDP_DECODER_NVDEC:
 		case FREERDP_DECODER_D3D12VA:
-		case FREERDP_DECODER_MF_VENDOR:
+#if defined(H264_WITH_D3D12VA)
+			if (h264 || hevc) /* h264_ffmpeg.c: libavcodec with the D3D12VA device, 4:2:0 */
+				return TRUE;
+#endif
+			return FALSE;
 		case FREERDP_DECODER_MF_MICROSOFT:
+#if defined(_WIN32) && defined(WITH_MEDIA_FOUNDATION)
+			/* h264_mf.c: Microsoft's H.264 decoder and the first synchronous HEVC one, given a
+			 * D3D11 device; hardware only when its first picture is a GPU texture. 4:2:0 8-bit */
+			return h264 || hevc;
+#else
+			return FALSE;
+#endif
+		case FREERDP_DECODER_NVDEC:
+		case FREERDP_DECODER_MF_VENDOR:
 		case FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE:
 		default:
 			/* no decoding code for these yet */
@@ -448,11 +461,51 @@ FREERDP_DECODE_CHOICE* freerdp_decode_choice_new_ex(wLog* log, FREERDP_DECODE_PL
 	return choice;
 }
 
+/* FREERDP_DECODER_SKIP=<name>[,<name>...] (the names of the order, any case: "D3D11VA",
+ * "MediaFoundation-D3D11"): a test's way to reach a later decoder on a machine where an earlier
+ * one takes every stream. Said at WARN for each decoder it takes out: never a quiet change. */
+static void choice_skip_named(FREERDP_DECODE_CHOICE* choice)
+{
+	// NOLINTNEXTLINE(concurrency-mt-unsafe)
+	const char* env = getenv("FREERDP_DECODER_SKIP");
+	if (!env || !env[0])
+		return;
+	char profile[64] = WINPR_C_ARRAY_INIT;
+	(void)freerdp_video_profile_text(&choice->profile, profile, sizeof(profile));
+	size_t kept = 0;
+	for (size_t x = 0; x < choice->count; x++)
+	{
+		const char* name = choice->entries[x].name;
+		const size_t len = strlen(name);
+		BOOL skip = FALSE;
+		for (const char* p = env; *p;)
+		{
+			const char* end = strchr(p, ',');
+			const size_t n = end ? (size_t)(end - p) : strlen(p);
+			if ((n == len) && (_strnicmp(p, name, n) == 0))
+				skip = TRUE;
+			p += n + (end ? 1 : 0);
+		}
+		if (skip)
+		{
+			WLog_Print(choice->log, WLOG_WARN, "%s decoder: %s skipped (FREERDP_DECODER_SKIP=%s)",
+			           profile, name, env);
+			continue;
+		}
+		choice->entries[kept++] = choice->entries[x];
+	}
+	choice->count = kept;
+	choice->current = choice->count;
+}
+
 FREERDP_DECODE_CHOICE* freerdp_decode_choice_new(wLog* log, const FREERDP_VIDEO_PROFILE* profile,
                                                  BOOL softwareFirst)
 {
-	return freerdp_decode_choice_new_ex(log, freerdp_decode_platform_native(), profile,
-	                                    softwareFirst, TRUE);
+	FREERDP_DECODE_CHOICE* choice = freerdp_decode_choice_new_ex(
+	    log, freerdp_decode_platform_native(), profile, softwareFirst, TRUE);
+	if (choice)
+		choice_skip_named(choice);
+	return choice;
 }
 
 void freerdp_decode_choice_free(FREERDP_DECODE_CHOICE* choice)

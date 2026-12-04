@@ -1260,7 +1260,7 @@ static BOOL CALLBACK h264_register_subsystems(WINPR_ATTR_UNUSED PINIT_ONCE once,
 	}
 #endif
 #if defined(H264_WITH_D3D11VA)
-	/* HEVC 4:2:0 on the GPU first, Media Foundation the fallback (the RM, 2026-12-01) */
+	/* H.264 and HEVC on the GPU first, Media Foundation the fallback (the RM, 2026-12-01) */
 	{
 		subSystems[i] = &g_Subsystem_D3D11VA;
 		i++;

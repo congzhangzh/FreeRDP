@@ -57,16 +57,36 @@ static const struct
 	  "Main 16" },
 };
 
+/* dxva.h: DXVA_ModeH264_VLD_NoFGT (FFmpeg's DXVA2_ModeH264_E: Constrained Baseline, Main, High),
+ * the profile FFmpeg's D3D11VA asks for an H.264 stream; an RDP AVC420 or AVC444 stream is
+ * 4:2:0 8-bit H.264 (AVC444 sends two of them) */
+static const struct
+{
+	DXVA_HEVC_GUID guid;
+	const char* name;
+} h264Profiles[] = {
+	{ { 0x1b81be68, 0xa0c7, 0x11d3, { 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5 } }, "H.264" },
+};
+
 static BOOL same(const DXVA_HEVC_GUID* a, const DXVA_HEVC_GUID* b)
 {
 	return (a->data1 == b->data1) && (a->data2 == b->data2) && (a->data3 == b->data3) &&
 	       (memcmp(a->data4, b->data4, sizeof(a->data4)) == 0);
 }
 
-const char* dxva_hevc_profile_name(const DXVA_HEVC_GUID* guid)
+const char* dxva_profile_name(BOOL hevc, const DXVA_HEVC_GUID* guid)
 {
 	if (!guid)
 		return nullptr;
+	if (!hevc)
+	{
+		for (size_t x = 0; x < ARRAYSIZE(h264Profiles); x++)
+		{
+			if (same(guid, &h264Profiles[x].guid))
+				return h264Profiles[x].name;
+		}
+		return nullptr;
+	}
 	for (size_t x = 0; x < ARRAYSIZE(profiles); x++)
 	{
 		if (same(guid, &profiles[x].guid))
@@ -75,8 +95,13 @@ const char* dxva_hevc_profile_name(const DXVA_HEVC_GUID* guid)
 	return nullptr;
 }
 
-const char* dxva_hevc_profiles_text(const DXVA_HEVC_GUID* guids, size_t count, char* text,
-                                    size_t size)
+const char* dxva_hevc_profile_name(const DXVA_HEVC_GUID* guid)
+{
+	return dxva_profile_name(TRUE, guid);
+}
+
+const char* dxva_profiles_text(BOOL hevc, const DXVA_HEVC_GUID* guids, size_t count, char* text,
+                               size_t size)
 {
 	WINPR_ASSERT(text);
 	WINPR_ASSERT(size > 0);
@@ -84,7 +109,7 @@ const char* dxva_hevc_profiles_text(const DXVA_HEVC_GUID* guids, size_t count, c
 	size_t used = 0;
 	for (size_t x = 0; guids && (x < count); x++)
 	{
-		const char* name = dxva_hevc_profile_name(&guids[x]);
+		const char* name = dxva_profile_name(hevc, &guids[x]);
 		if (!name)
 			continue;
 		const int rc = snprintf(&text[used], size - used, "%s%s", (used > 0) ? ", " : "", name);
@@ -100,26 +125,50 @@ const char* dxva_hevc_profiles_text(const DXVA_HEVC_GUID* guids, size_t count, c
 	return text;
 }
 
-/* profiles[]: Main, Main 10, Main 4:4:4, Main 10 4:4:4 (FFmpeg's dxva2.c asks for these) */
-static const DXVA_HEVC_GUID* wanted(UINT32 bitDepth, BOOL i444)
+const char* dxva_hevc_profiles_text(const DXVA_HEVC_GUID* guids, size_t count, char* text,
+                                    size_t size)
 {
+	return dxva_profiles_text(TRUE, guids, count, text, size);
+}
+
+/* profiles[]: Main, Main 10, Main 4:4:4, Main 10 4:4:4 (FFmpeg's dxva2.c asks for these);
+ * H.264: one profile for every stream RDP sends */
+static const DXVA_HEVC_GUID* wanted(BOOL hevc, UINT32 bitDepth, BOOL i444)
+{
+	if (!hevc)
+		return &h264Profiles[0].guid;
 	if (i444)
 		return (bitDepth > 8) ? &profiles[9].guid : &profiles[7].guid;
 	return (bitDepth > 8) ? &profiles[1].guid : &profiles[0].guid;
 }
 
-const char* dxva_hevc_wanted(UINT32 bitDepth, BOOL i444)
+const DXVA_HEVC_GUID* dxva_wanted_guid(BOOL hevc, UINT32 bitDepth, BOOL i444)
 {
-	return dxva_hevc_profile_name(wanted(bitDepth, i444));
+	return wanted(hevc, bitDepth, i444);
 }
 
-BOOL dxva_hevc_decodes(const DXVA_HEVC_GUID* guids, size_t count, UINT32 bitDepth, BOOL i444)
+const char* dxva_wanted(BOOL hevc, UINT32 bitDepth, BOOL i444)
 {
-	const DXVA_HEVC_GUID* want = wanted(bitDepth, i444);
+	return dxva_profile_name(hevc, wanted(hevc, bitDepth, i444));
+}
+
+const char* dxva_hevc_wanted(UINT32 bitDepth, BOOL i444)
+{
+	return dxva_wanted(TRUE, bitDepth, i444);
+}
+
+BOOL dxva_decodes(BOOL hevc, const DXVA_HEVC_GUID* guids, size_t count, UINT32 bitDepth, BOOL i444)
+{
+	const DXVA_HEVC_GUID* want = wanted(hevc, bitDepth, i444);
 	for (size_t x = 0; guids && (x < count); x++)
 	{
 		if (same(&guids[x], want))
 			return TRUE;
 	}
 	return FALSE;
+}
+
+BOOL dxva_hevc_decodes(const DXVA_HEVC_GUID* guids, size_t count, UINT32 bitDepth, BOOL i444)
+{
+	return dxva_decodes(TRUE, guids, count, bitDepth, i444);
 }

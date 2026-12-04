@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <winpr/environment.h>
 #include <winpr/wlog.h>
 
 #include <freerdp/codec/decode_order.h>
@@ -473,6 +474,48 @@ static void test_choice(void)
 	}
 }
 
+/* FREERDP_DECODER_SKIP: the named decoders (any case) leave this build's choice, each said at
+ * WARN; an unknown name changes nothing */
+static void test_skip(void)
+{
+	const FREERDP_VIDEO_PROFILE av1 = profile(FREERDP_VIDEO_CODEC_AV1, 420, 8);
+	FAKE_MACHINE m = { 0,
+		               { FREERDP_DECODER_DAV1D, FREERDP_DECODER_LIBAOM, FREERDP_DECODER_D3D11VA,
+		                 FREERDP_DECODER_VAAPI } };
+	FREERDP_DECODE_CHOICE* c = freerdp_decode_choice_new(nullptr, &av1, FALSE);
+	const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_select(c, fake_probe, &m);
+	if (!e)
+	{
+		(void)printf("skip: this build decodes no AV1, not tested\n");
+		freerdp_decode_choice_free(c);
+		return;
+	}
+	const FREERDP_DECODER_ID first = e->id;
+	char name[64] = WINPR_C_ARRAY_INIT;
+	(void)snprintf(name, sizeof(name), "nonesuch,%s", e->name);
+	for (char* p = name; *p; p++)
+		*p = (char)(((*p >= 'A') && (*p <= 'Z')) ? (*p - 'A' + 'a') : *p);
+	freerdp_decode_choice_free(c);
+
+	CHECK(SetEnvironmentVariableA("FREERDP_DECODER_SKIP", name));
+	log_reset();
+	c = freerdp_decode_choice_new(nullptr, &av1, FALSE);
+	CHECK(c != nullptr);
+	CHECK(g_warn == 1);
+	e = freerdp_decode_choice_select(c, fake_probe, &m);
+	CHECK(!e || (e->id != first));
+	freerdp_decode_choice_free(c);
+
+	CHECK(SetEnvironmentVariableA("FREERDP_DECODER_SKIP", "nonesuch"));
+	log_reset();
+	c = freerdp_decode_choice_new(nullptr, &av1, FALSE);
+	e = freerdp_decode_choice_select(c, fake_probe, &m);
+	CHECK(e && (e->id == first));
+	CHECK(g_warn == 0);
+	freerdp_decode_choice_free(c);
+	CHECK(SetEnvironmentVariableA("FREERDP_DECODER_SKIP", nullptr));
+}
+
 int TestFreeRDPCodecDecodeOrder(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -489,6 +532,7 @@ int TestFreeRDPCodecDecodeOrder(int argc, char* argv[])
 	test_native();
 	test_software_first();
 	test_choice();
+	test_skip();
 	if (g_failures != 0)
 	{
 		(void)fprintf(stderr, "%d checks failed\n", g_failures);

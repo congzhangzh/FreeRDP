@@ -106,5 +106,24 @@ int TestFreeRDPCodecDxvaHevc(int argc, char* argv[])
 	char small[12] = WINPR_C_ARRAY_INIT;
 	const DXVA_HEVC_GUID many[] = { main8, main10, main444 };
 	CHECK(strcmp(dxva_hevc_profiles_text(many, ARRAYSIZE(many), small, sizeof(small)), "Main") == 0);
+
+	/* H.264 (the codec-aware forms): one profile, whatever the depth and chroma asked; HEVC's
+	 * profiles are no H.264 one and the other way round */
+	CHECK(strcmp(dxva_profile_name(FALSE, &h264), "H.264") == 0);
+	CHECK(dxva_profile_name(FALSE, &main8) == nullptr);
+	CHECK(strcmp(dxva_profile_name(TRUE, &main8), "Main") == 0);
+	CHECK(strcmp(dxva_wanted(FALSE, 8, FALSE), "H.264") == 0);
+	CHECK(strcmp(dxva_wanted(TRUE, 10, TRUE), "Main 10 4:4:4") == 0);
+	CHECK(strcmp(dxva_profiles_text(FALSE, gpu, ARRAYSIZE(gpu), text, sizeof(text)), "H.264") == 0);
+	CHECK(strcmp(dxva_profiles_text(TRUE, gpu, ARRAYSIZE(gpu), text, sizeof(text)),
+	             "Main, Main 4:4:4") == 0);
+	CHECK(dxva_decodes(FALSE, gpu, ARRAYSIZE(gpu), 8, FALSE));
+	CHECK(dxva_decodes(FALSE, none, ARRAYSIZE(none), 8, FALSE));
+	CHECK(dxva_decodes(TRUE, gpu, ARRAYSIZE(gpu), 8, FALSE));
+	/* a GPU with HEVC only (no H.264): H.264 declines, its text says "none" */
+	CHECK(!dxva_decodes(FALSE, many, ARRAYSIZE(many), 8, FALSE));
+	CHECK(strcmp(dxva_profiles_text(FALSE, many, ARRAYSIZE(many), text, sizeof(text)), "none") ==
+	      0);
+	CHECK(!dxva_decodes(FALSE, nullptr, 0, 8, FALSE));
 	return 0;
 }

@@ -55,4 +55,24 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL dxva_hevc_decodes(const DXVA_HEVC_GUID* guids, size_t count, UINT32 bitDepth,
                                      BOOL i444);
 
+/** The codec-aware forms (@p hevc: HEVC, else H.264). H.264's one profile is "H.264"
+ * (DXVA_ModeH264_VLD_NoFGT, what FFmpeg's D3D11VA asks for); @p bitDepth and @p i444 count for
+ * HEVC only (an RDP H.264 stream, AVC420 or each half of AVC444, is 4:2:0 8-bit). */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL const char* dxva_profile_name(BOOL hevc, const DXVA_HEVC_GUID* guid);
+
+FREERDP_LOCAL const char* dxva_profiles_text(BOOL hevc, const DXVA_HEVC_GUID* guids, size_t count,
+                                             char* text, size_t size);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL const char* dxva_wanted(BOOL hevc, UINT32 bitDepth, BOOL i444);
+
+/** The GUID of the profile dxva_wanted() names (D3D12 Video Decode takes the same GUIDs). */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL const DXVA_HEVC_GUID* dxva_wanted_guid(BOOL hevc, UINT32 bitDepth, BOOL i444);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL dxva_decodes(BOOL hevc, const DXVA_HEVC_GUID* guids, size_t count,
+                                UINT32 bitDepth, BOOL i444);
+
 #endif /* FREERDP_LIB_CODEC_DXVA_HEVC_H */
