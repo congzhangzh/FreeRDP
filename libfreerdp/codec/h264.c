@@ -719,6 +719,8 @@ INT32 h264_subsystem_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const UI
 #endif
 	if (rc > 0)
 		h264->framesEncoded++;
+	if ((rc >= 0) && pDstSize && (*pDstSize == 0))
+		h264->framesSkipped++;
 	return rc;
 }
 
@@ -733,7 +735,8 @@ BOOL h264_context_get_encode_info(const H264_CONTEXT* h264, FREERDP_ENCODE_INFO*
 		                            .bitDepth = (h264->hevc && (h264->hevcBitDepth > 8))
 		                                            ? h264->hevcBitDepth
 		                                            : 8,
-		                            .frames = h264->framesEncoded };
+		                            .frames = h264->framesEncoded,
+		                            .skipped = h264->framesSkipped };
 	*info = i;
 	return TRUE;
 }

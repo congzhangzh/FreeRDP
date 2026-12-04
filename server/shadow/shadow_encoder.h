@@ -139,6 +139,11 @@ struct rdp_shadow_encoder
 	UINT64 statsCpuNs;         /* the process's CPU time at the last period's end, 0: none yet */
 	astats_server_context* astats; /* FreeRDP::Advanced::Stats, nullptr without */
 	SHADOW_ENCODER_NAMED encoderNamed; /* the encoder named in the log and told the client */
+	/* each kind's frames over the connection, summed at every uninit (a reset makes new
+	 * contexts), logged once by shadow_encoder_free(): the skipped ones as a fact */
+	UINT64 sessionFrames[SHADOW_ENCODER_KINDS];
+	UINT64 sessionSkipped[SHADOW_ENCODER_KINDS];
+	const char* sessionBackend[SHADOW_ENCODER_KINDS];
 	SHADOW_SCREENS_TOLD screensTold;   /* the server's screens told the client (shadow_screens.c) */
 	UINT64 abilitiesTold;      /* the abilities generation told (shadow_abilities.c), 0 none */
 	BOOL gfxFrameOut;          /* the frame being encoded went out */

@@ -88,6 +88,7 @@ extern "C"
 		UINT32 chroma;   /**< 420 or 444: what the stream carries */
 		UINT32 bitDepth; /**< 8 or 10 */
 		UINT64 frames;   /**< pictures encoded by this context so far */
+		UINT64 skipped;  /**< frames it encoded to nothing (its rate control skipped them) */
 	} FREERDP_ENCODE_INFO;
 
 #ifdef __cplusplus

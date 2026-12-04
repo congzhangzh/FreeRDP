@@ -717,8 +717,61 @@ static int shadow_encoder_uninit_progressive(rdpShadowEncoder* encoder)
 	return 1;
 }
 
+/* each kind's encode info of this encoder's contexts, @return valid[] */
+static void shadow_encoder_infos(const rdpShadowEncoder* codecs,
+                                 FREERDP_ENCODE_INFO infos[SHADOW_ENCODER_KINDS],
+                                 BOOL valid[SHADOW_ENCODER_KINDS])
+{
+#if defined(WITH_GFX_AV2)
+	valid[SHADOW_ENCODER_AV2] =
+	    codecs->av2 && freerdp_av2_context_get_encode_info(codecs->av2, &infos[SHADOW_ENCODER_AV2]);
+#endif
+#if defined(WITH_GFX_AV1)
+	valid[SHADOW_ENCODER_AV1] =
+	    codecs->av1 && freerdp_av1_context_get_encode_info(codecs->av1, &infos[SHADOW_ENCODER_AV1]);
+#endif
+#if defined(WITH_GFX_AZURE)
+	valid[SHADOW_ENCODER_HEVC] = codecs->hevc && freerdp_hevc_context_get_encode_info(
+	                                                 codecs->hevc, &infos[SHADOW_ENCODER_HEVC]);
+#endif
+	valid[SHADOW_ENCODER_H264] =
+	    codecs->h264 && h264_context_get_encode_info(codecs->h264, &infos[SHADOW_ENCODER_H264]);
+}
+
+/* the contexts' frames into the connection's sums, before they go */
+static void shadow_encoder_sum_frames(rdpShadowEncoder* encoder)
+{
+	FREERDP_ENCODE_INFO infos[SHADOW_ENCODER_KINDS] = WINPR_C_ARRAY_INIT;
+	BOOL valid[SHADOW_ENCODER_KINDS] = WINPR_C_ARRAY_INIT;
+	shadow_encoder_infos(encoder, infos, valid);
+	for (size_t k = 0; k < SHADOW_ENCODER_KINDS; k++)
+	{
+		if (!valid[k] || (infos[k].frames + infos[k].skipped == 0))
+			continue;
+		encoder->sessionFrames[k] += infos[k].frames + infos[k].skipped;
+		encoder->sessionSkipped[k] += infos[k].skipped;
+		if (infos[k].backend)
+			encoder->sessionBackend[k] = infos[k].backend;
+	}
+}
+
+/* once a connection: how many frames each encoder skipped (a fact, the PO's REFERENCE) */
+static void shadow_encoder_log_skipped(const rdpShadowEncoder* encoder)
+{
+	static const char* kinds[SHADOW_ENCODER_KINDS] = { "AV2", "AV1", "HEVC", "H.264" };
+	for (size_t k = 0; k < SHADOW_ENCODER_KINDS; k++)
+	{
+		if (encoder->sessionFrames[k] == 0)
+			continue;
+		WLog_INFO(TAG, "%s encoder %s: %" PRIu64 " of %" PRIu64 " frames skipped", kinds[k],
+		          encoder->sessionBackend[k] ? encoder->sessionBackend[k] : "?",
+		          encoder->sessionSkipped[k], encoder->sessionFrames[k]);
+	}
+}
+
 static int shadow_encoder_uninit(rdpShadowEncoder* encoder)
 {
+	shadow_encoder_sum_frames(encoder);
 	shadow_encoder_uninit_grid(encoder);
 
 	if (encoder->bs)
@@ -993,6 +1046,7 @@ void shadow_encoder_free(rdpShadowEncoder* encoder)
 		encoder->outputs[x].encoder = nullptr;
 	}
 	shadow_encoder_uninit(encoder);
+	shadow_encoder_log_skipped(encoder);
 	free(encoder);
 }
 
@@ -1012,20 +1066,7 @@ void shadow_encoder_info_check(rdpShadowClient* client)
 
 	FREERDP_ENCODE_INFO infos[SHADOW_ENCODER_KINDS] = WINPR_C_ARRAY_INIT;
 	BOOL valid[SHADOW_ENCODER_KINDS] = WINPR_C_ARRAY_INIT;
-#if defined(WITH_GFX_AV2)
-	valid[SHADOW_ENCODER_AV2] =
-	    codecs->av2 && freerdp_av2_context_get_encode_info(codecs->av2, &infos[SHADOW_ENCODER_AV2]);
-#endif
-#if defined(WITH_GFX_AV1)
-	valid[SHADOW_ENCODER_AV1] =
-	    codecs->av1 && freerdp_av1_context_get_encode_info(codecs->av1, &infos[SHADOW_ENCODER_AV1]);
-#endif
-#if defined(WITH_GFX_AZURE)
-	valid[SHADOW_ENCODER_HEVC] = codecs->hevc && freerdp_hevc_context_get_encode_info(
-	                                                 codecs->hevc, &infos[SHADOW_ENCODER_HEVC]);
-#endif
-	valid[SHADOW_ENCODER_H264] =
-	    codecs->h264 && h264_context_get_encode_info(codecs->h264, &infos[SHADOW_ENCODER_H264]);
+	shadow_encoder_infos(codecs, infos, valid);
 
 	SHADOW_ENCODER_NAMED* state = &encoder->encoderNamed;
 	char line[192] = WINPR_C_ARRAY_INIT;

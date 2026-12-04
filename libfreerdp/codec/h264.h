@@ -118,6 +118,7 @@ extern "C"
 		                          *   4:4:4 (it has: ...)"); "" when none said */
 		FREERDP_DECODE_HARDWARE encoderHardware; /* set by the subsystem that says */
 		UINT64 framesEncoded;  /**< pictures the subsystem encoded (h264_subsystem_compress) */
+		UINT64 framesSkipped;  /**< frames it encoded to nothing (OpenH264's frame skipping) */
 		BOOL encoderSoftwareOnly; /**< H264_CONTEXT_OPTION_SOFTWARE_ENCODER */
 		UINT32 failedEncoders; /**< bit i: subsystem i (in the registration order), a GPU's
 		                        *   encoder, failed during the stream: the next one has it for the

@@ -127,6 +127,7 @@ struct S_FREERDP_AV1_CONTEXT
 	AV1_VAAPI_ENC* vaapiEnc; /* the GPU's encoder for this stream, nullptr: libaom */
 #endif
 	UINT64 framesEncoded; /* freerdp_av1_context_get_encode_info() */
+	UINT64 framesSkipped; /* frames encoded to nothing */
 	/* encoder statistics, see av1_encoder_stats() */
 	struct
 	{
@@ -1007,7 +1008,10 @@ INT32 freerdp_av1_compress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, DWORD
 		*pDstSize = WINPR_ASSERTING_INT_CAST(UINT32, pkt->data.frame.sz);
 	}
 	if (*pDstSize == 0)
+	{
+		av1->framesSkipped++;
 		return 0;
+	}
 #if defined(WITH_AV1_MF) || defined(WITH_AV1_VAAPI_ENCODE)
 encoded:
 #endif
@@ -1299,6 +1303,7 @@ BOOL freerdp_av1_context_get_encode_info(const FREERDP_AV1_CONTEXT* av1, FREERDP
 	}
 	i.chroma = (av1->ecfg.g_profile == 1) ? 444 : 420;
 	i.frames = av1->framesEncoded;
+	i.skipped = av1->framesSkipped;
 #endif
 	*info = i;
 	return TRUE;
