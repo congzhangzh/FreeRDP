@@ -1457,14 +1457,19 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 }
 
 #if defined(WITH_QUIC)
+/* a standalone shadow server's QUIC port without /quic:<port> */
+#define SHADOW_QUIC_DEFAULT_PORT 3387
+
 /* one QUIC socket on host (every address for nullptr); a failure says who holds the port */
 WINPR_ATTR_NODISCARD
 static BOOL shadow_quic_open(rdpShadowServer* server, const char* host)
 {
-	/* 0 (no /quic:<port>): the TCP port, one number for TCP, RDP-UDP and QUIC */
+	/* 0 (no /quic:<port>): 3387 for now. A shadow server serving its own connections binds RDP-UDP
+	 * on its TCP port, so QUIC cannot share that port until it is relayed in-process as the
+	 * session manager relays it (sesman.c --udp); clients then dial /quic:3387. */
 	UINT32 qport = freerdp_settings_get_uint32(server->settings, FreeRDP_QuicPort);
 	if (qport == 0)
-		qport = server->port;
+		qport = SHADOW_QUIC_DEFAULT_PORT;
 	if (server->listener->OpenQuic &&
 	    server->listener->OpenQuic(server->listener, host, (UINT16)qport, server->settings))
 	{
