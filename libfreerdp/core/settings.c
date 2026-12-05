@@ -1202,8 +1202,7 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	/* RDP over QUIC on UDP is our own transport, off unless asked for (/quic) */
 	if (!freerdp_settings_set_bool(settings, FreeRDP_QuicTransport, FALSE))
 		goto out_fail;
-	/* 0: the connection's own port (the server's TCP port): one number for TCP, RDP-UDP, QUIC */
-	if (!freerdp_settings_set_uint32(settings, FreeRDP_QuicPort, 0))
+	if (!freerdp_settings_set_uint32(settings, FreeRDP_QuicPort, 3387))
 		goto out_fail;
 
 	if (!settings_init_computer_name(settings))
