@@ -23,6 +23,7 @@
 #include <freerdp/types.h>
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/codec/decode_result.h>
+#include <freerdp/codec/h264.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -53,9 +54,12 @@ extern "C"
 		                                        *   @since version 3.35.0 */
 		FREERDP_HEVC_CONTEXT_OPTION_QP,        /**< the QP of FREERDP_HEVC_Q (constant quality),
 		                                        *   0 to 51; @since version 3.35.0 */
-		FREERDP_HEVC_CONTEXT_OPTION_DECODED_BIT_DEPTH /**< get only: bits per sample of the last
-		                                               *   decoded picture, 0 before the first;
-		                                               *   @since version 3.35.0 */
+		FREERDP_HEVC_CONTEXT_OPTION_DECODED_BIT_DEPTH, /**< get only: bits per sample of the last
+		                                                *   decoded picture, 0 before the first;
+		                                                *   @since version 3.35.0 */
+		FREERDP_HEVC_CONTEXT_OPTION_GPU_PICTURE /**< H264_GPU_PICTURE_MODE, as
+		                                         *   H264_CONTEXT_OPTION_GPU_PICTURE;
+		                                         *   @since version 3.35.0 */
 	} FREERDP_HEVC_CONTEXT_OPTION;
 
 	/** @brief Set a codec option
@@ -137,6 +141,14 @@ extern "C"
 	 *  @return \b TRUE if the result was stored, \b FALSE for invalid arguments
 	 *  @since version 3.34.0
 	 */
+	/** @brief The last picture, kept on the GPU (FREERDP_HEVC_CONTEXT_OPTION_GPU_PICTURE), as
+	 *  h264_context_take_gpu_picture
+	 *  @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API FREERDP_GPU_PICTURE*
+	freerdp_hevc_context_take_gpu_picture(FREERDP_HEVC_CONTEXT* hevc);
+
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_hevc_context_get_last_decode(const FREERDP_HEVC_CONTEXT* hevc,
 	                                                      FREERDP_DECODE_RESULT* result);

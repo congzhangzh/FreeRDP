@@ -1257,6 +1257,57 @@ fail:
 	return status;
 }
 
+#if defined(WITH_GFX_H264) || defined(WITH_GFX_AZURE)
+/* the decoders read back from the next picture on */
+#if defined(WITH_GFX_H264)
+static BOOL gdi_gpu_off_h264(gdiGfxSurface* surface)
+{
+	return h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_GPU_PICTURE,
+	                               H264_GPU_PICTURE_OFF);
+}
+#endif
+
+#if defined(WITH_GFX_AZURE)
+static BOOL gdi_gpu_off_hevc(gdiGfxSurface* surface)
+{
+	return freerdp_hevc_context_set_option(surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_GPU_PICTURE,
+	                                       H264_GPU_PICTURE_OFF);
+}
+#endif
+
+/* After a decode: a picture that stayed on the GPU goes to the client that draws it there.
+ * When it cannot take it, nothing is lost: GPU only, this picture is converted on the CPU and
+ * what the GPU had of the surface comes back into its data; the decoder reads back from the next
+ * picture on (off). @return FALSE on an error */
+static BOOL gdi_gpu_hand_over(rdpGdi* gdi, gdiGfxSurface* surface, FREERDP_GPU_PICTURE* picture,
+                              const RDPGFX_H264_METABLOCK* meta, BOOL (*off)(gdiGfxSurface*),
+                              BOOL* drawnOnGpu)
+{
+	*drawnOnGpu = FALSE;
+	if (!picture)
+		return TRUE;
+	const gdiGfxGpuVideo* gpuVideo = gdi_gpu_hooks(gdi);
+	*drawnOnGpu = gpuVideo && gpuVideo->DrawVideo &&
+	              gpuVideo->DrawVideo(gpuVideo->context, surface, picture, meta->regionRects,
+	                                  meta->numRegionRects);
+	if (*drawnOnGpu)
+		return TRUE;
+
+	WLog_WARN(TAG, "surface %" PRIu16 ": the video is read back from the GPU from now on",
+	          surface->surfaceId);
+	GDI_GPU_VIDEO* video = (GDI_GPU_VIDEO*)gdi->gpuVideo;
+	if (video)
+		video->fallbacks++;
+	const BOOL only = gdi_gpu_only_mode(gdi);
+	BOOL ok = !only || gdi_gpu_read_all(gdi, surface, GDI_GPU_READ_FALLBACK);
+	if (ok && only)
+		ok = freerdp_gpu_picture_to_rgb(picture, meta->regionRects, meta->numRegionRects,
+		                                surface->data, surface->format, surface->scanline);
+	freerdp_gpu_picture_free(picture);
+	return ok && off(surface);
+}
+#endif
+
 /**
  * Function description
  *
@@ -1336,36 +1387,10 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 	}
 
 	/* a picture that stayed on the GPU goes to the client that draws it there */
-	FREERDP_GPU_PICTURE* gpuPicture = h264_context_take_gpu_picture(surface->h264);
 	BOOL drawnOnGpu = FALSE;
-	if (gpuPicture)
-	{
-		drawnOnGpu = gpuVideo && gpuVideo->DrawVideo &&
-		             gpuVideo->DrawVideo(gpuVideo->context, surface, gpuPicture,
-		                                 meta->regionRects, meta->numRegionRects);
-		if (!drawnOnGpu)
-		{
-			/* nothing is lost: GPU only, this picture on the CPU and what the GPU had of the
-			 * surface back into its data; the decoders read back from the next picture on */
-			WLog_WARN(TAG, "surface %" PRIu16 ": the video is read back from the GPU from now on",
-			          surface->surfaceId);
-			GDI_GPU_VIDEO* video = (GDI_GPU_VIDEO*)gdi->gpuVideo;
-			if (video)
-				video->fallbacks++;
-			const BOOL only = (h264_context_get_option(surface->h264,
-			                                           H264_CONTEXT_OPTION_GPU_PICTURE) ==
-			                   H264_GPU_PICTURE_ONLY);
-			BOOL ok = !only || gdi_gpu_read_all(gdi, surface, GDI_GPU_READ_FALLBACK);
-			if (ok && only)
-				ok = freerdp_gpu_picture_to_rgb(gpuPicture, meta->regionRects,
-				                                meta->numRegionRects, surface->data,
-				                                surface->format, surface->scanline);
-			freerdp_gpu_picture_free(gpuPicture);
-			if (!ok || !h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_GPU_PICTURE,
-			                                    H264_GPU_PICTURE_OFF))
-				goto fail;
-		}
-	}
+	if (!gdi_gpu_hand_over(gdi, surface, h264_context_take_gpu_picture(surface->h264), meta,
+	                       gdi_gpu_off_h264, &drawnOnGpu))
+		goto fail;
 
 	for (UINT32 i = 0; i < meta->numRegionRects; i++)
 	{
@@ -1374,7 +1399,7 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 	}
 
 	/* GPU only: surface->data misses these rects, the output shows them from the GPU */
-	if (drawnOnGpu && (gpuVideo->mode == H264_GPU_PICTURE_ONLY) &&
+	if (drawnOnGpu && gdi_gpu_only_mode(gdi) &&
 	    !gdi_gpu_drawn(surface, meta->regionRects, meta->numRegionRects))
 		goto fail;
 
@@ -1428,6 +1453,11 @@ static UINT gdi_SurfaceCommand_HEVC(rdpGdi* gdi, RdpgfxClientContext* context,
 		if (!freerdp_hevc_context_set_option(surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL,
 		                                     (UINT32)freerdp_settings_get_bool(
 		                                         gdi->context->settings, FreeRDP_SoftwareGdi) == 0))
+			return ERROR_INTERNAL_ERROR;
+		const gdiGfxGpuVideo* gpuVideo = gdi_gpu_hooks(gdi);
+		if (gpuVideo &&
+		    !freerdp_hevc_context_set_option(surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_GPU_PICTURE,
+		                                     gpuVideo->mode))
 			return ERROR_INTERNAL_ERROR;
 
 		if (!freerdp_hevc_context_reset(surface->hevc, surface->width, surface->height))
@@ -1520,11 +1550,22 @@ static UINT gdi_SurfaceCommand_HEVC(rdpGdi* gdi, RdpgfxClientContext* context,
 		}
 	}
 
+	/* a picture that stayed on the GPU goes to the client that draws it there */
+	BOOL drawnOnGpu = FALSE;
+	if (!gdi_gpu_hand_over(gdi, surface, freerdp_hevc_context_take_gpu_picture(surface->hevc),
+	                       meta, gdi_gpu_off_hevc, &drawnOnGpu))
+		goto fail;
+
 	for (UINT32 i = 0; i < meta->numRegionRects; i++)
 	{
 		if (!gdi_surface_invalidate_rect(surface, &(meta->regionRects[i])))
 			goto fail;
 	}
+
+	/* GPU only: surface->data misses these rects, the output shows them from the GPU */
+	if (drawnOnGpu && gdi_gpu_only_mode(gdi) &&
+	    !gdi_gpu_drawn(surface, meta->regionRects, meta->numRegionRects))
+		goto fail;
 
 	status = IFCALLRESULT(CHANNEL_RC_OK, context->UpdateSurfaceArea, context, surface->surfaceId,
 	                      meta->numRegionRects, meta->regionRects);

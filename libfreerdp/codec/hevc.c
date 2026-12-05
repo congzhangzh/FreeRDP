@@ -71,6 +71,8 @@ static H264_CONTEXT_OPTION hevc2h264option(FREERDP_HEVC_CONTEXT_OPTION option)
 			return H264_CONTEXT_OPTION_QP;
 		case FREERDP_HEVC_CONTEXT_OPTION_DECODED_BIT_DEPTH:
 			return H264_CONTEXT_OPTION_DECODED_BIT_DEPTH;
+		case FREERDP_HEVC_CONTEXT_OPTION_GPU_PICTURE:
+			return H264_CONTEXT_OPTION_GPU_PICTURE;
 		default:
 			return 0;
 	}
@@ -322,6 +324,11 @@ BOOL freerdp_hevc_context_get_encode_info(const FREERDP_HEVC_CONTEXT* hevc,
 	if (!hevc)
 		return FALSE;
 	return h264_context_get_encode_info(hevc->context, info);
+}
+
+FREERDP_GPU_PICTURE* freerdp_hevc_context_take_gpu_picture(FREERDP_HEVC_CONTEXT* hevc)
+{
+	return hevc ? h264_context_take_gpu_picture(hevc->context) : nullptr;
 }
 
 BOOL freerdp_hevc_context_reset(FREERDP_HEVC_CONTEXT* hevc, UINT32 width, UINT32 height)
