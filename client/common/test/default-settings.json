@@ -266,7 +266,7 @@
 		"FreeRDP_MonitorFlags": 0.0,
 		"FreeRDP_MonitorAttributeFlags": 0.0,
 		"FreeRDP_MultitransportFlags": 1.0,
-		"FreeRDP_QuicPort": 3387.0,
+		"FreeRDP_QuicPort": 0.0,
 		"FreeRDP_CompressionLevel": 3.0,
 		"FreeRDP_ClientSessionId": 0.0,
 		"FreeRDP_AutoReconnectMaxRetries": 20.0,
