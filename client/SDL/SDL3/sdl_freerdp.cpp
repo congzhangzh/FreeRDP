@@ -769,7 +769,7 @@ int main(int argc, char* argv[])
 #endif
 
 	/* the video drawn from the GPU needs SDL on EGL and GL, decided before any window */
-	SdlGpuVideo::setHints(SdlGpuVideo::modeFromEnv());
+	sdl->decideGpuVideo();
 
 	/* Basic SDL initialization */
 	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS))

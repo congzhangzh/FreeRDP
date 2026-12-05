@@ -25,8 +25,13 @@
 #include <cstring>
 #include <string>
 
+#include <thread>
+
 #include <winpr/environment.h>
+#include <freerdp/codec/color.h>
 #include <freerdp/codec/h264.h>
+
+#include "sdl_utils.hpp"
 
 /* VA-API (the decoders' only GPU pictures) and EGL dma-buf import: Linux */
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
@@ -41,16 +46,57 @@ SdlGpuVideo::Mode SdlGpuVideo::modeFromEnv()
 	const char* env = std::getenv("FREERDP_GPU_PRESENT");
 	if (env && (strcmp(env, "check") == 0))
 		return Mode::Check;
+	if (env && (strcmp(env, "on") == 0))
+		return Mode::Only;
 	return Mode::Off;
 }
 
-void SdlGpuVideo::setHints(Mode mode)
+void SdlGpuVideo::decide()
 {
-	if (mode == Mode::Off)
+	if (_mode == Mode::Off)
 		return;
+	char why[256] = {};
+	if (!freerdp_gpu_picture_probe(why, sizeof(why)))
+	{
+		WLog_Print(_log, WLOG_WARN, "GPU video: off, probe: %s: the pictures are read back", why);
+		_mode = Mode::Off;
+		return;
+	}
+	WLog_Print(_log, WLOG_INFO, "GPU video: probe: %s", why);
+	const char* delay = std::getenv("FREERDP_GPU_PRESENT_DELAY_MS");
+	if (delay)
+	{
+		_delayMs = static_cast<unsigned>(std::strtoul(delay, nullptr, 10));
+		WLog_Print(_log, WLOG_WARN, "GPU video: the renderer waits %u ms per pass, on purpose",
+		           _delayMs);
+	}
 	/* the dma-buf import is EGL's, in the renderer's own context */
 	std::ignore = SDL_SetHint(SDL_HINT_VIDEO_FORCE_EGL, "1");
 	std::ignore = SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2");
+}
+
+void SdlGpuVideo::logRenderer(wLog* log, SDL_Renderer* renderer)
+{
+	const char* driver = SDL_GetCurrentVideoDriver();
+	const char* name = renderer ? SDL_GetRendererName(renderer) : nullptr;
+	const char* glRenderer = nullptr;
+	const char* glVersion = nullptr;
+	if (name && ((strcmp(name, "opengl") == 0) || (strcmp(name, "opengles2") == 0)))
+	{
+		/* SDL's GL renderers keep their context current on this thread */
+		using GetString = const unsigned char*(SDLCALL*)(unsigned int);
+		auto getString = reinterpret_cast<GetString>(SDL_GL_GetProcAddress("glGetString"));
+		if (getString && SDL_GL_GetCurrentContext())
+		{
+			constexpr unsigned int kRenderer = 0x1F01;
+			constexpr unsigned int kVersion = 0x1F02;
+			glRenderer = reinterpret_cast<const char*>(getString(kRenderer));
+			glVersion = reinterpret_cast<const char*>(getString(kVersion));
+		}
+	}
+	WLog_Print(log, WLOG_INFO, "RENDERER video driver %s, SDL renderer %s, GL %s, %s",
+	           driver ? driver : "?", name ? name : "?", glRenderer ? glRenderer : "-",
+	           glVersion ? glVersion : "-");
 }
 
 #if defined(SDL_GPU_VIDEO_EGL)
@@ -104,6 +150,48 @@ namespace
 	    "  gl_FragColor = vec4(clamp(vec3(r, g, b), 0.0, 255.0) / 255.0, 1.0);\n"
 	    "}\n";
 
+	/* 10 bits (P010: the value in the high bits of 16): FreeRDP's general_YUV16ToRGB_8u, BT.709,
+	 * its fixed point coefficients (2^24) passed in; the products pass 2^24, so in floats a value
+	 * right at a rounding edge may land one off (the check counts them) */
+	const char* kFragment10 =
+	    "precision highp float;\n"
+	    "uniform sampler2D ty;\n"
+	    "uniform sampler2D tc;\n"
+	    "uniform vec2 ysize;\n"
+	    "uniform vec2 csize;\n"
+	    "uniform vec4 k;\n"   /* y, rv, gu, gv: coefficient / 2^24 */
+	    "uniform vec2 k2;\n"  /* bu / 2^24, half */
+	    "void main() {\n"
+	    "  vec2 p = floor(gl_FragCoord.xy);\n"
+	    "  float Y = floor(texture2D(ty, (p + 0.5) / ysize).r * 65535.0 / 64.0 + 0.5);\n"
+	    "  vec2 c = floor(texture2D(tc, (floor(p * 0.5) + 0.5) / csize).rg * 65535.0 / 64.0 + "
+	    "0.5);\n"
+	    "  float u = c.x - k2.y;\n"
+	    "  float v = c.y - k2.y;\n"
+	    "  float y = k.x * Y;\n"
+	    "  vec3 rgb = floor(vec3(y + k.y * v, y - k.z * u - k.w * v, y + k2.x * u) + 0.5);\n"
+	    "  gl_FragColor = vec4(clamp(rgb, 0.0, 255.0) / 255.0, 1.0);\n"
+	    "}\n";
+
+	/* yuv16_coeffs_init (prim_YUV.c), the same doubles and roundings */
+	void coeffs16(UINT32 bitDepth, float k[6])
+	{
+		const double kr = 0.2126;
+		const double kb = 0.0722;
+		const double kg = 1.0 - kr - kb;
+		const double one = static_cast<double>(1LL << 24);
+		const double scale = 255.0 / static_cast<double>((1u << bitDepth) - 1u) * one;
+		const auto fixed = [one](double x) {
+			return static_cast<float>(static_cast<double>(static_cast<int64_t>(x + 0.5)) / one);
+		};
+		k[0] = fixed(scale);
+		k[1] = fixed(2.0 * (1.0 - kr) * scale);
+		k[2] = fixed(2.0 * kb * (1.0 - kb) / kg * scale);
+		k[3] = fixed(2.0 * kr * (1.0 - kr) / kg * scale);
+		k[4] = fixed(2.0 * (1.0 - kb) * scale);
+		k[5] = static_cast<float>(1u << (bitDepth - 1u));
+	}
+
 	double msSince(std::chrono::steady_clock::time_point t0)
 	{
 		return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
@@ -133,6 +221,8 @@ struct SdlGpuVideo::Gl
 	GLFN(void, glTexParameteri, GLenum, GLenum, GLint)
 	GLFN(void, glTexImage2D, GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,
 	     const void*)
+	GLFN(void, glTexSubImage2D, GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum,
+	     const void*)
 	GLFN(void, glGenFramebuffers, GLsizei, GLuint*)
 	GLFN(void, glDeleteFramebuffers, GLsizei, const GLuint*)
 	GLFN(void, glBindFramebuffer, GLenum, GLuint)
@@ -154,6 +244,7 @@ struct SdlGpuVideo::Gl
 	GLFN(GLint, glGetUniformLocation, GLuint, const GLchar*)
 	GLFN(void, glUniform1i, GLint, GLint)
 	GLFN(void, glUniform2f, GLint, GLfloat, GLfloat)
+	GLFN(void, glUniform4f, GLint, GLfloat, GLfloat, GLfloat, GLfloat)
 	GLFN(void, glGetIntegerv, GLenum, GLint*)
 	GLFN(void, glBindBuffer, GLenum, GLuint)
 	GLFN(void, glEnableVertexAttribArray, GLuint)
@@ -178,11 +269,18 @@ struct SdlGpuVideo::Gl
 	GLFN(void, glGetQueryObjectui64vEXT, GLuint, GLenum, uint64_t*)
 #undef GLFN
 
-	GLuint program = 0;
-	GLint uTy = -1;
-	GLint uTc = -1;
-	GLint uYsize = -1;
-	GLint uCsize = -1;
+	/* [0] 8 bits, [1] 10 bits */
+	struct Program
+	{
+		GLuint id = 0;
+		GLint uTy = -1;
+		GLint uTc = -1;
+		GLint uYsize = -1;
+		GLint uCsize = -1;
+		GLint uK = -1;
+		GLint uK2 = -1;
+	};
+	Program programs[2];
 
 	/* the imported surfaces: (pool, VASurfaceID) */
 	struct Import
@@ -199,6 +297,7 @@ struct SdlGpuVideo::Gl
 		GLuint fbo = 0;
 		UINT32 width = 0;
 		UINT32 height = 0;
+		SDL_Texture* sdl = nullptr; /* on: tex wrapped for SDL's renderer (blit()) */
 	};
 	std::map<UINT16, Target> targets;
 
@@ -229,6 +328,14 @@ struct SdlGpuVideo::Gl
 		uint64_t checkSkipped = 0; /* pictures not compared: they carried skipped rects */
 		uint64_t poolsDropped = 0;
 		size_t maxPending = 0;
+		/* on */
+		uint64_t blits = 0;
+		uint64_t blitPx = 0;
+		uint64_t reads = 0;
+		uint64_t readPx = 0;
+		double readMs = 0;
+		uint64_t cpuPictures = 0; /* not importable: converted on the CPU, uploaded */
+		uint64_t lost = 0;        /* not drawn at all (no target): said in the log */
 	} stats;
 	std::chrono::steady_clock::time_point lastLog = std::chrono::steady_clock::now();
 	std::vector<uint8_t> readback;
@@ -281,6 +388,9 @@ SdlGpuVideo::~SdlGpuVideo()
 		region16_uninit(&kv.second.region);
 	}
 	_mail.clear();
+	for (auto& kv : _shown)
+		region16_uninit(&kv.second.region);
+	_shown.clear();
 }
 
 SdlGpuVideo::Mode SdlGpuVideo::mode() const
@@ -295,18 +405,39 @@ bool SdlGpuVideo::attach(rdpGdi* gdi)
 #if defined(SDL_GPU_VIDEO_EGL)
 	gdiGfxGpuVideo video = {};
 	video.context = this;
-	video.mode = H264_GPU_PICTURE_CHECK;
 	video.DrawVideo = DrawVideo;
 	video.SurfaceDeleted = SurfaceDeleted;
+	if (_mode == Mode::Only)
+	{
+		video.mode = H264_GPU_PICTURE_ONLY;
+		video.ReadBack = ReadBack;
+		video.PresentVideo = PresentVideo;
+	}
+	else
+		video.mode = H264_GPU_PICTURE_CHECK;
 	if (!gdi_graphics_pipeline_set_gpu_video(gdi, &video))
 		return false;
-	WLog_Print(_log, WLOG_INFO,
-	           "GPU video: check mode, the CPU path draws, the GPU's pictures are compared");
+	if (_mode == Mode::Only)
+		WLog_Print(_log, WLOG_INFO,
+		           "GPU video: on, the video is drawn and shown from the GPU, read back only for "
+		           "a CPU reader");
+	else
+		WLog_Print(_log, WLOG_INFO,
+		           "GPU video: check mode, the CPU path draws, the GPU's pictures are compared");
 	return true;
 #else
+	WINPR_UNUSED(gdi);
 	WLog_Print(_log, WLOG_WARN, "GPU video: not in this build (VA-API and EGL: Linux only)");
 	return true;
 #endif
+}
+
+void SdlGpuVideo::notShown(const char* why)
+{
+	if ((_mode != Mode::Only) || _failed.exchange(true))
+		return;
+	WLog_Print(_log, WLOG_WARN, "GPU video: %s: the video is read back from the next picture on",
+	           why);
 }
 
 BOOL SdlGpuVideo::DrawVideo(void* context, gdiGfxSurface* surface, FREERDP_GPU_PICTURE* picture,
@@ -314,10 +445,7 @@ BOOL SdlGpuVideo::DrawVideo(void* context, gdiGfxSurface* surface, FREERDP_GPU_P
 {
 	auto self = static_cast<SdlGpuVideo*>(context);
 	if (!self)
-	{
-		freerdp_gpu_picture_free(picture);
-		return FALSE;
-	}
+		return FALSE; /* the picture stays the caller's */
 	return self->post(surface, picture, rects, numRects);
 }
 
@@ -328,13 +456,35 @@ void SdlGpuVideo::SurfaceDeleted(void* context, UINT16 surfaceId)
 		self->deleted(surfaceId);
 }
 
+BOOL SdlGpuVideo::ReadBack(void* context, gdiGfxSurface* surface, const RECTANGLE_16* rects,
+                           UINT32 numRects)
+{
+	auto self = static_cast<SdlGpuVideo*>(context);
+	return self && self->readBack(surface, rects, numRects);
+}
+
+void SdlGpuVideo::PresentVideo(void* context, gdiGfxSurface* surface, const RECTANGLE_16* gpuSrc,
+                               const RECTANGLE_16* gpuDst, UINT32 numGpu,
+                               const RECTANGLE_16* cpuDst, UINT32 numCpu)
+{
+	auto self = static_cast<SdlGpuVideo*>(context);
+	if (self)
+		self->present(surface, gpuSrc, gpuDst, numGpu, cpuDst, numCpu);
+}
+
+/* FALSE: the picture stays the caller's */
 BOOL SdlGpuVideo::post(gdiGfxSurface* surface, FREERDP_GPU_PICTURE* picture,
                        const RECTANGLE_16* rects, UINT32 numRects)
 {
 	if (_failed || !surface || !picture)
-	{
-		freerdp_gpu_picture_free(picture);
 		return FALSE;
+
+	const RECTANGLE_16 all = { 0, 0, static_cast<UINT16>(surface->width),
+		                       static_cast<UINT16>(surface->height) };
+	if (!rects || (numRects == 0))
+	{
+		rects = &all;
+		numRects = 1;
 	}
 
 	std::scoped_lock lock(_lock);
@@ -345,6 +495,11 @@ BOOL SdlGpuVideo::post(gdiGfxSurface* surface, FREERDP_GPU_PICTURE* picture,
 		region16_init(&it->second.region);
 	}
 	auto& mail = it->second;
+	for (UINT32 i = 0; i < numRects; i++)
+	{
+		if (!region16_union_rect(&mail.region, &mail.region, &rects[i]))
+			return FALSE;
+	}
 	if (mail.picture)
 	{
 		/* not drawn yet: the newest picture draws its rects too */
@@ -354,20 +509,7 @@ BOOL SdlGpuVideo::post(gdiGfxSurface* surface, FREERDP_GPU_PICTURE* picture,
 	mail.picture = picture;
 	mail.width = surface->width;
 	mail.height = surface->height;
-
-	const RECTANGLE_16 all = { 0, 0, static_cast<UINT16>(surface->width),
-		                       static_cast<UINT16>(surface->height) };
-	if (!rects || (numRects == 0))
-	{
-		rects = &all;
-		numRects = 1;
-	}
 	mail.rects.assign(rects, rects + numRects);
-	for (UINT32 i = 0; i < numRects; i++)
-	{
-		if (!region16_union_rect(&mail.region, &mail.region, &rects[i]))
-			return FALSE;
-	}
 
 	/* check: what the CPU drew of the newest picture's rects (surface->data, BGRA32) */
 	mail.cpu.clear();
@@ -396,7 +538,115 @@ void SdlGpuVideo::deleted(UINT16 surfaceId)
 		region16_uninit(&it->second.region);
 		_mail.erase(it);
 	}
+	auto sh = _shown.find(surfaceId);
+	if (sh != _shown.end())
+	{
+		region16_uninit(&sh->second.region);
+		_shown.erase(sh);
+	}
 	_deleted.push_back(surfaceId);
+}
+
+/* region minus rect (REGION16 has no subtraction) */
+static bool regionSubtract(REGION16* region, const RECTANGLE_16& cut)
+{
+	if (!region16_intersects_rect(region, &cut))
+		return true;
+	REGION16 out;
+	region16_init(&out);
+	UINT32 n = 0;
+	const RECTANGLE_16* rects = region16_rects(region, &n);
+	bool ok = true;
+	for (UINT32 i = 0; ok && (i < n); i++)
+	{
+		const RECTANGLE_16 r = rects[i];
+		RECTANGLE_16 hit = {};
+		if (!rectangles_intersection(&r, &cut, &hit))
+		{
+			ok = region16_union_rect(&out, &out, &r);
+			continue;
+		}
+		const RECTANGLE_16 parts[4] = { { r.left, r.top, r.right, hit.top },
+			                            { r.left, hit.bottom, r.right, r.bottom },
+			                            { r.left, hit.top, hit.left, hit.bottom },
+			                            { hit.right, hit.top, r.right, hit.bottom } };
+		for (const auto& part : parts)
+		{
+			if (ok && (part.left < part.right) && (part.top < part.bottom))
+				ok = region16_union_rect(&out, &out, &part);
+		}
+	}
+	if (ok)
+		ok = region16_copy(region, &out);
+	region16_uninit(&out);
+	return ok;
+}
+
+/* channel thread: what the window shows from the GPU; a newer update of the output, the GPU's
+ * of another surface or the CPU's, covers what was shown there */
+void SdlGpuVideo::present(gdiGfxSurface* surface, const RECTANGLE_16* gpuSrc,
+                          const RECTANGLE_16* gpuDst, UINT32 numGpu, const RECTANGLE_16* cpuDst,
+                          UINT32 numCpu)
+{
+	if (!surface)
+		return;
+	std::scoped_lock lock(_lock);
+	for (auto& kv : _shown)
+	{
+		for (UINT32 i = 0; i < numCpu; i++)
+			std::ignore = regionSubtract(&kv.second.region, cpuDst[i]);
+		if (kv.first == surface->surfaceId)
+			continue;
+		for (UINT32 i = 0; i < numGpu; i++)
+			std::ignore = regionSubtract(&kv.second.region, gpuDst[i]);
+	}
+	if (numGpu == 0)
+		return;
+	auto it = _shown.find(surface->surfaceId);
+	if (it == _shown.end())
+	{
+		it = _shown.emplace(surface->surfaceId, Shown{}).first;
+		region16_init(&it->second.region);
+	}
+	auto& shown = it->second;
+	/* 1:1 (gdi_OutputUpdate reads back a scaled surface): one offset for all */
+	shown.dx = gpuDst[0].left - gpuSrc[0].left;
+	shown.dy = gpuDst[0].top - gpuSrc[0].top;
+	for (UINT32 i = 0; i < numGpu; i++)
+		std::ignore = region16_union_rect(&shown.region, &shown.region, &gpuDst[i]);
+}
+
+/* channel thread, which waits: the main thread draws what was handed over before this, then
+ * reads the rects into surface->data */
+BOOL SdlGpuVideo::readBack(gdiGfxSurface* surface, const RECTANGLE_16* rects, UINT32 numRects)
+{
+	if (!surface || !surface->data || !rects || (numRects == 0))
+		return FALSE;
+	ReadRequest req;
+	req.surfaceId = surface->surfaceId;
+	req.rects.assign(rects, rects + numRects);
+	req.data = surface->data;
+	req.scanline = surface->scanline;
+	req.format = surface->format;
+
+	std::unique_lock lock(_lock);
+	_reads.push_back(&req);
+	lock.unlock();
+	if (!sdl_push_user_event(SDL_EVENT_USER_UPDATE))
+		WLog_Print(_log, WLOG_WARN, "GPU video: the main thread could not be woken for a read");
+	lock.lock();
+	/* the main thread serves the reads under _lock: after the wait the request is either served
+	 * or untouched */
+	if (!_readDone.wait_for(lock, std::chrono::seconds(2), [&req] { return req.done; }))
+	{
+		_reads.erase(std::remove(_reads.begin(), _reads.end(), &req), _reads.end());
+		_readTimeouts++;
+		WLog_Print(_log, WLOG_ERROR,
+		           "GPU video: surface %" PRIu16 ": no read back in 2 s (%" PRIu64 " so far)",
+		           req.surfaceId, _readTimeouts);
+		return FALSE;
+	}
+	return req.ok;
 }
 
 #if defined(SDL_GPU_VIDEO_EGL)
@@ -455,6 +705,7 @@ static bool glInit(SdlGpuVideo::Gl& gl, wLog* log)
 		L(glActiveTexture);
 		L(glTexParameteri);
 		L(glTexImage2D);
+		L(glTexSubImage2D);
 		L(glGenFramebuffers);
 		L(glDeleteFramebuffers);
 		L(glBindFramebuffer);
@@ -476,6 +727,7 @@ static bool glInit(SdlGpuVideo::Gl& gl, wLog* log)
 		L(glGetUniformLocation);
 		L(glUniform1i);
 		L(glUniform2f);
+		L(glUniform4f);
 		L(glGetIntegerv);
 		L(glBindBuffer);
 		L(glEnableVertexAttribArray);
@@ -506,35 +758,42 @@ static bool glInit(SdlGpuVideo::Gl& gl, wLog* log)
 		    !loadGl(gl.glGetQueryObjectui64vEXT, "glGetQueryObjectui64vEXT"))
 			gl.glGenQueriesEXT = nullptr;
 
-		const GLuint vs = compileShader(gl, log, GL_VERTEX_SHADER, kVertex);
-		const GLuint fs = compileShader(gl, log, GL_FRAGMENT_SHADER, kFragment);
-		if (vs && fs)
+		const char* fragments[2] = { kFragment, kFragment10 };
+		for (int i = 0; i < 2; i++)
 		{
-			gl.program = gl.glCreateProgram();
-			gl.glAttachShader(gl.program, vs);
-			gl.glAttachShader(gl.program, fs);
-			gl.glBindAttribLocation(gl.program, 0, "pos");
-			gl.glLinkProgram(gl.program);
-			GLint linked = 0;
-			gl.glGetProgramiv(gl.program, GL_LINK_STATUS, &linked);
-			if (!linked)
+			auto& prog = gl.programs[i];
+			const GLuint vs = compileShader(gl, log, GL_VERTEX_SHADER, kVertex);
+			const GLuint fs = compileShader(gl, log, GL_FRAGMENT_SHADER, fragments[i]);
+			if (vs && fs)
 			{
-				gl.glDeleteProgram(gl.program);
-				gl.program = 0;
+				prog.id = gl.glCreateProgram();
+				gl.glAttachShader(prog.id, vs);
+				gl.glAttachShader(prog.id, fs);
+				gl.glBindAttribLocation(prog.id, 0, "pos");
+				gl.glLinkProgram(prog.id);
+				GLint linked = 0;
+				gl.glGetProgramiv(prog.id, GL_LINK_STATUS, &linked);
+				if (!linked)
+				{
+					gl.glDeleteProgram(prog.id);
+					prog.id = 0;
+				}
 			}
-		}
-		if (vs)
-			gl.glDeleteShader(vs);
-		if (fs)
-			gl.glDeleteShader(fs);
-		if (!gl.program)
-			why = "the conversion program does not build";
-		else
-		{
-			gl.uTy = gl.glGetUniformLocation(gl.program, "ty");
-			gl.uTc = gl.glGetUniformLocation(gl.program, "tc");
-			gl.uYsize = gl.glGetUniformLocation(gl.program, "ysize");
-			gl.uCsize = gl.glGetUniformLocation(gl.program, "csize");
+			if (vs)
+				gl.glDeleteShader(vs);
+			if (fs)
+				gl.glDeleteShader(fs);
+			if (!prog.id)
+			{
+				why = "the conversion program does not build";
+				break;
+			}
+			prog.uTy = gl.glGetUniformLocation(prog.id, "ty");
+			prog.uTc = gl.glGetUniformLocation(prog.id, "tc");
+			prog.uYsize = gl.glGetUniformLocation(prog.id, "ysize");
+			prog.uCsize = gl.glGetUniformLocation(prog.id, "csize");
+			prog.uK = gl.glGetUniformLocation(prog.id, "k");
+			prog.uK2 = gl.glGetUniformLocation(prog.id, "k2");
 		}
 	}
 	if (why)
@@ -646,6 +905,11 @@ static SdlGpuVideo::Gl::Target* ensureTarget(SdlGpuVideo::Gl& gl, UINT16 id, UIN
 	auto& t = gl.targets[id];
 	if (t.tex && (t.width == w) && (t.height == h))
 		return &t;
+	if (t.sdl)
+	{
+		SDL_DestroyTexture(t.sdl);
+		t.sdl = nullptr;
+	}
 	if (!t.tex)
 	{
 		gl.glGenTextures(1, &t.tex);
@@ -669,6 +933,9 @@ static SdlGpuVideo::Gl::Target* ensureTarget(SdlGpuVideo::Gl& gl, UINT16 id, UIN
 
 static void dropTarget(SdlGpuVideo::Gl& gl, SdlGpuVideo::Gl::Target& t)
 {
+	/* SDL's wrapper first: the texture is ours, SDL leaves it */
+	if (t.sdl)
+		SDL_DestroyTexture(t.sdl);
 	if (t.fbo)
 		gl.glDeleteFramebuffers(1, &t.fbo);
 	if (t.tex)
@@ -723,90 +990,70 @@ static void releaseFinished(SdlGpuVideo::Gl& gl, bool wait, UINT64 newestPool)
 }
 #endif
 
-void SdlGpuVideo::drain(SDL_Renderer* renderer)
+#if defined(SDL_GPU_VIDEO_EGL)
+/* a picture EGL cannot import (on): converted on the CPU into the target, so nothing is lost */
+static bool uploadOnCpu(SdlGpuVideo::Gl& gl, SdlGpuVideo::Gl::Target& t,
+                        FREERDP_GPU_PICTURE* picture, REGION16* region)
+{
+	UINT32 n = 0;
+	const RECTANGLE_16* rects = region16_rects(region, &n);
+	std::vector<uint8_t> rgba(4ull * t.width * t.height);
+	if (!freerdp_gpu_picture_to_rgb(picture, rects, n, rgba.data(), PIXEL_FORMAT_RGBA32,
+	                                4 * t.width))
+		return false;
+	gl.glBindTexture(GL_TEXTURE_2D, t.tex);
+	gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	for (UINT32 i = 0; i < n; i++)
+	{
+		const auto& r = rects[i];
+		/* row by row: ES 2 has no GL_UNPACK_ROW_LENGTH */
+		for (UINT32 y = r.top; y < r.bottom; y++)
+			gl.glTexSubImage2D(GL_TEXTURE_2D, 0, r.left, static_cast<GLint>(y), r.right - r.left, 1,
+			                   GL_RGBA, GL_UNSIGNED_BYTE, &rgba[4ull * (1ull * y * t.width + r.left)]);
+	}
+	return true;
+}
+#endif
+
+void SdlGpuVideo::drawMail(Gl& gl, std::map<UINT16, Mail>& mail, UINT64& newestPool)
 {
 #if defined(SDL_GPU_VIDEO_EGL)
-	if ((_mode == Mode::Off) || !renderer)
-		return;
+	if (!mail.empty() && (_delayMs > 0))
+		std::this_thread::sleep_for(std::chrono::milliseconds(_delayMs));
 
-	std::map<UINT16, Mail> mail;
-	std::vector<UINT16> deleted;
-	{
-		std::scoped_lock lock(_lock);
-		for (auto& kv : _mail)
-		{
-			if (!kv.second.picture)
-				continue;
-			Mail m;
-			m.picture = kv.second.picture;
-			m.region = kv.second.region; /* moved: the mailbox starts a new one */
-			region16_init(&kv.second.region);
-			m.rects.swap(kv.second.rects);
-			m.cpu.swap(kv.second.cpu);
-			m.width = kv.second.width;
-			m.height = kv.second.height;
-			m.skipped = kv.second.skipped;
-			kv.second.picture = nullptr;
-			kv.second.skipped = 0;
-			mail.emplace(kv.first, std::move(m));
-		}
-		deleted.swap(_deleted);
-	}
-
-	if (!_gl)
-		_gl = std::make_unique<Gl>();
-	auto& gl = *_gl;
-	const bool work = !mail.empty() || !deleted.empty() || !gl.pending.empty();
-	if (!work)
-		return;
-
-	/* GL calls of our own in the renderer's context: SDL forgets its cached state */
-	std::ignore = SDL_FlushRenderer(renderer);
-	if (!gl.ready && !gl.failed)
-		std::ignore = glInit(gl, _log);
-	if (gl.failed)
-	{
-		_failed = true;
-		for (auto& kv : mail)
-		{
-			freerdp_gpu_picture_free(kv.second.picture);
-			region16_uninit(&kv.second.region);
-		}
-		return;
-	}
-
-	GLint prevFbo = 0;
-	GLint prevBuffer = 0;
-	gl.glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
-	gl.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
-
-	for (const UINT16 id : deleted)
-	{
-		auto it = gl.targets.find(id);
-		if (it != gl.targets.end())
-		{
-			dropTarget(gl, it->second);
-			gl.targets.erase(it);
-		}
-	}
-
-	UINT64 newestPool = 0;
 	for (auto& kv : mail)
 	{
 		const UINT16 id = kv.first;
 		auto& m = kv.second;
 		FREERDP_GPU_PICTURE_INFO info = {};
 		const auto t0 = std::chrono::steady_clock::now();
-		const auto* im = freerdp_gpu_picture_get_info(m.picture, &info)
-		                     ? importPicture(gl, _log, m.picture, info)
-		                     : nullptr;
-		auto* target = im ? ensureTarget(gl, id, m.width, m.height) : nullptr;
-		if (!target)
+		const bool known = freerdp_gpu_picture_get_info(m.picture, &info);
+		auto* target = known ? ensureTarget(gl, id, m.width, m.height) : nullptr;
+		const auto* im = target ? importPicture(gl, _log, m.picture, info) : nullptr;
+		UINT32 n = 0;
+		const RECTANGLE_16* rects = region16_rects(&m.region, &n);
+		if (!im)
 		{
-			/* check mode: the CPU drew it already; the decoders stop keeping pictures */
-			if (!_failed.exchange(true))
-				WLog_Print(_log, WLOG_WARN, "GPU video: off from now on, surface %" PRIu16
-				                            " cannot be drawn from the GPU",
+			const bool first = !_failed.exchange(true);
+			if (_mode == Mode::Only)
+			{
+				/* GPU only: the surface's data misses these rects, the target must have them */
+				const bool saved = target && uploadOnCpu(gl, *target, m.picture, &m.region);
+				if (saved)
+					gl.stats.cpuPictures++;
+				else
+					gl.stats.lost++;
+				WLog_Print(_log, saved ? WLOG_WARN : WLOG_ERROR,
+				           "GPU video: surface %" PRIu16 ": a picture %s; the video is read back "
+				           "from the next picture on",
+				           id,
+				           saved ? "EGL cannot import, converted on the CPU"
+				                 : "LOST: no target for it");
+			}
+			else if (first)
+				WLog_Print(_log, WLOG_WARN,
+				           "GPU video: off from now on, surface %" PRIu16
+				           " cannot be drawn from the GPU",
 				           id);
 			freerdp_gpu_picture_free(m.picture);
 			region16_uninit(&m.region);
@@ -814,6 +1061,7 @@ void SdlGpuVideo::drain(SDL_Renderer* renderer)
 		}
 		newestPool = info.pool;
 
+		const auto& prog = gl.programs[(info.bitDepth > 8) ? 1 : 0];
 		GLuint query = 0;
 		if (gl.glGenQueriesEXT)
 		{
@@ -822,17 +1070,24 @@ void SdlGpuVideo::drain(SDL_Renderer* renderer)
 		}
 		gl.glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
 		gl.glViewport(0, 0, static_cast<GLsizei>(m.width), static_cast<GLsizei>(m.height));
-		gl.glUseProgram(gl.program);
+		gl.glUseProgram(prog.id);
 		gl.glActiveTexture(GL_TEXTURE1);
 		gl.glBindTexture(GL_TEXTURE_2D, im->tex[1]);
 		gl.glActiveTexture(GL_TEXTURE0);
 		gl.glBindTexture(GL_TEXTURE_2D, im->tex[0]);
-		gl.glUniform1i(gl.uTy, 0);
-		gl.glUniform1i(gl.uTc, 1);
-		gl.glUniform2f(gl.uYsize, static_cast<GLfloat>(info.width),
+		gl.glUniform1i(prog.uTy, 0);
+		gl.glUniform1i(prog.uTc, 1);
+		gl.glUniform2f(prog.uYsize, static_cast<GLfloat>(info.width),
 		               static_cast<GLfloat>(info.height));
-		gl.glUniform2f(gl.uCsize, static_cast<GLfloat>((info.width + 1) / 2),
+		gl.glUniform2f(prog.uCsize, static_cast<GLfloat>((info.width + 1) / 2),
 		               static_cast<GLfloat>((info.height + 1) / 2));
+		if (info.bitDepth > 8)
+		{
+			float k[6] = {};
+			coeffs16(info.bitDepth, k);
+			gl.glUniform4f(prog.uK, k[0], k[1], k[2], k[3]);
+			gl.glUniform2f(prog.uK2, k[4], k[5]);
+		}
 		/* SDL's arrays 1 (color) and 2 (texcoord) point into its buffer: off while we draw */
 		static const GLfloat tri[] = { -1.f, -1.f, 3.f, -1.f, -1.f, 3.f };
 		gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -841,8 +1096,6 @@ void SdlGpuVideo::drain(SDL_Renderer* renderer)
 		gl.glEnableVertexAttribArray(0);
 		gl.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
 		gl.glEnable(GL_SCISSOR_TEST);
-		UINT32 n = 0;
-		const RECTANGLE_16* rects = region16_rects(&m.region, &n);
 		for (UINT32 i = 0; i < n; i++)
 		{
 			const auto& r = rects[i];
@@ -898,10 +1151,165 @@ void SdlGpuVideo::drain(SDL_Renderer* renderer)
 			gl.stats.checkSkipped++;
 		region16_uninit(&m.region);
 	}
+#else
+	WINPR_UNUSED(gl);
+	WINPR_UNUSED(mail);
+	WINPR_UNUSED(newestPool);
+#endif
+}
 
-	gl.glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
-	gl.glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevBuffer));
-	gl.glActiveTexture(GL_TEXTURE0);
+void SdlGpuVideo::serveReads(Gl& gl)
+{
+#if defined(SDL_GPU_VIDEO_EGL)
+	for (auto* req : _reads)
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		auto it = gl.targets.find(req->surfaceId);
+		req->ok = (it != gl.targets.end()) && it->second.fbo;
+		if (req->ok)
+		{
+			gl.glBindFramebuffer(GL_FRAMEBUFFER, it->second.fbo);
+			gl.glPixelStorei(GL_PACK_ALIGNMENT, 4);
+			for (const auto& r : req->rects)
+			{
+				const UINT32 w = r.right - r.left;
+				const UINT32 h = r.bottom - r.top;
+				if ((r.right > it->second.width) || (r.bottom > it->second.height))
+				{
+					req->ok = false;
+					break;
+				}
+				gl.readback.resize(4ull * w * h);
+				gl.glReadPixels(r.left, r.top, static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+				                GL_RGBA, GL_UNSIGNED_BYTE, gl.readback.data());
+				if (!freerdp_image_copy_no_overlap(req->data, req->format, req->scanline, r.left,
+				                                   r.top, w, h, gl.readback.data(),
+				                                   PIXEL_FORMAT_RGBA32, 4 * w, 0, 0, nullptr,
+				                                   FREERDP_FLIP_NONE))
+				{
+					req->ok = false;
+					break;
+				}
+				gl.stats.readPx += 1ull * w * h;
+			}
+		}
+		if (!req->ok)
+			WLog_Print(_log, WLOG_ERROR,
+			           "GPU video: surface %" PRIu16 ": the GPU's pixels cannot be read back",
+			           req->surfaceId);
+		gl.stats.reads++;
+		gl.stats.readMs += msSince(t0);
+		req->done = true;
+	}
+	if (!_reads.empty())
+		_readDone.notify_all();
+	_reads.clear();
+#else
+	WINPR_UNUSED(gl);
+#endif
+}
+
+void SdlGpuVideo::drain(SDL_Renderer* renderer)
+{
+#if defined(SDL_GPU_VIDEO_EGL)
+	if ((_mode == Mode::Off) || !renderer)
+		return;
+
+	if (!_gl)
+		_gl = std::make_unique<Gl>();
+	auto& gl = *_gl;
+	bool flushed = false;
+	bool saved = false;
+	GLint prevFbo = 0;
+	GLint prevBuffer = 0;
+	UINT64 newestPool = 0;
+
+	/* the pictures, then the read backs: a read waits for every picture handed over before it
+	 * (the channel's thread posts no more while it waits, so this ends) */
+	for (;;)
+	{
+		std::map<UINT16, Mail> mail;
+		std::vector<UINT16> deleted;
+		std::unique_lock lock(_lock);
+		for (auto& kv : _mail)
+		{
+			if (!kv.second.picture)
+				continue;
+			Mail m;
+			m.picture = kv.second.picture;
+			m.region = kv.second.region; /* moved: the mailbox starts a new one */
+			region16_init(&kv.second.region);
+			m.rects.swap(kv.second.rects);
+			m.cpu.swap(kv.second.cpu);
+			m.width = kv.second.width;
+			m.height = kv.second.height;
+			m.skipped = kv.second.skipped;
+			kv.second.picture = nullptr;
+			kv.second.skipped = 0;
+			mail.emplace(kv.first, std::move(m));
+		}
+		deleted.swap(_deleted);
+		const bool reads = !_reads.empty();
+		if (mail.empty() && deleted.empty() && !reads && (flushed || gl.pending.empty()))
+			break;
+
+		if (!flushed)
+		{
+			/* GL calls of our own in the renderer's context: SDL forgets its cached state */
+			std::ignore = SDL_FlushRenderer(renderer);
+			flushed = true;
+			if (!gl.ready && !gl.failed)
+				std::ignore = glInit(gl, _log);
+		}
+		if (gl.failed)
+		{
+			_failed = true;
+			for (auto* req : _reads)
+				req->done = true; /* ok stays false */
+			_readDone.notify_all();
+			_reads.clear();
+			lock.unlock();
+			for (auto& kv : mail)
+			{
+				freerdp_gpu_picture_free(kv.second.picture);
+				region16_uninit(&kv.second.region);
+			}
+			return;
+		}
+		if (!saved)
+		{
+			gl.glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+			gl.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
+			saved = true;
+		}
+		if (mail.empty() && deleted.empty())
+		{
+			/* nothing new before the reads: serve them under the lock */
+			serveReads(gl);
+			break;
+		}
+		lock.unlock();
+
+		for (const UINT16 id : deleted)
+		{
+			auto it = gl.targets.find(id);
+			if (it != gl.targets.end())
+			{
+				dropTarget(gl, it->second);
+				gl.targets.erase(it);
+			}
+		}
+		drawMail(gl, mail, newestPool);
+	}
+	if (!flushed)
+		return;
+
+	if (saved)
+	{
+		gl.glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+		gl.glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevBuffer));
+		gl.glActiveTexture(GL_TEXTURE0);
+	}
 
 	releaseFinished(gl, false, newestPool);
 
@@ -915,16 +1323,189 @@ void SdlGpuVideo::drain(SDL_Renderer* renderer)
 		           " imports %" PRIu64 " (%.2f ms each) cache %" PRIuz " pools dropped %" PRIu64
 		           " | per picture: cpu %.3f ms, gpu %.3f ms (%" PRIu64
 		           " timed) | fences out %" PRIuz " (max %" PRIuz ") | check px %" PRIu64
-		           " differ %" PRIu64 " max diff %d, pictures not compared %" PRIu64,
+		           " differ %" PRIu64 " max diff %d, pictures not compared %" PRIu64
+		           " | on: blits %" PRIu64 " (%" PRIu64 " px), reads %" PRIu64 " (%" PRIu64
+		           " px, %.3f ms each), pictures on the CPU %" PRIu64 ", lost %" PRIu64,
 		           s.pictures, s.skipped, s.rects, s.imports,
 		           s.imports ? s.importMs / static_cast<double>(s.imports) : 0.0, gl.imports.size(),
 		           s.poolsDropped, s.drawMs / np,
 		           s.gpuSamples ? s.gpuMs / static_cast<double>(s.gpuSamples) : 0.0, s.gpuSamples,
 		           gl.pending.size(), s.maxPending, s.checkPx, s.diffPx, s.maxDiff,
-		           s.checkSkipped);
+		           s.checkSkipped, s.blits, s.blitPx, s.reads, s.readPx,
+		           s.reads ? s.readMs / static_cast<double>(s.reads) : 0.0, s.cpuPictures, s.lost);
 	}
 #else
 	WINPR_UNUSED(renderer);
+#endif
+}
+
+void SdlGpuVideo::prepare(SDL_Renderer* renderer, const char* unsupported)
+{
+	if (_mode == Mode::Off)
+		return;
+#if defined(SDL_GPU_VIDEO_EGL)
+	const char* why = nullptr;
+	const char* name = renderer ? SDL_GetRendererName(renderer) : nullptr;
+	if ((_mode == Mode::Only) && unsupported)
+		why = unsupported;
+	else if (!name || (strcmp(name, "opengles2") != 0))
+		why = "the SDL renderer is not opengles2";
+	if (why)
+	{
+		WLog_Print(_log, WLOG_WARN, "GPU video: off, %s: the pictures are read back", why);
+		_mode = Mode::Off;
+		return;
+	}
+	/* GL ready before the decoders hand a picture over: on has no CPU copy to fall back on */
+	if (_gl && _gl->ready)
+		return; /* windows made again: the same renderer */
+	if (!_gl)
+		_gl = std::make_unique<Gl>();
+	std::ignore = SDL_FlushRenderer(renderer);
+	if (!glInit(*_gl, _log))
+	{
+		_mode = Mode::Off;
+		return;
+	}
+	if (_mode == Mode::Only)
+	{
+		/* SDL must take our texture (blit()): tried once on a small one */
+		GLint prevFbo = 0;
+		_gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+		Gl::Target t;
+		auto& gl = *_gl;
+		gl.glGenTextures(1, &t.tex);
+		gl.glBindTexture(GL_TEXTURE_2D, t.tex);
+		gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+		SDL_PropertiesID props = SDL_CreateProperties();
+		std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+		                                    SDL_PIXELFORMAT_ABGR8888);
+		std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, 64);
+		std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, 64);
+		std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_OPENGLES2_TEXTURE_NUMBER,
+		                                    t.tex);
+		t.sdl = SDL_CreateTextureWithProperties(renderer, props);
+		SDL_DestroyProperties(props);
+		const bool ok = t.sdl != nullptr;
+		if (!ok)
+			WLog_Print(_log, WLOG_WARN,
+			           "GPU video: off, SDL does not take a GL texture (%s): the pictures are "
+			           "read back",
+			           SDL_GetError());
+		dropTarget(gl, t);
+		gl.glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+		gl.glActiveTexture(GL_TEXTURE0);
+		if (!ok)
+		{
+			_mode = Mode::Off;
+			return;
+		}
+	}
+#else
+	WINPR_UNUSED(renderer);
+	WINPR_UNUSED(unsupported);
+#endif
+}
+
+void SdlGpuVideo::blit(SDL_Renderer* renderer, SDL_Texture* target, SDL_Point offset,
+                       const std::vector<SDL_Rect>& rects)
+{
+#if defined(SDL_GPU_VIDEO_EGL)
+	if ((_mode != Mode::Only) || !renderer || !target || !_gl || !_gl->ready)
+		return;
+	auto& gl = *_gl;
+
+	/* what is shown, copied: the channel's thread changes it */
+	struct Part
+	{
+		UINT16 id;
+		int dx;
+		int dy;
+		std::vector<RECTANGLE_16> rects;
+	};
+	std::vector<Part> parts;
+	{
+		std::scoped_lock lock(_lock);
+		for (auto& kv : _shown)
+		{
+			UINT32 n = 0;
+			const RECTANGLE_16* r = region16_rects(&kv.second.region, &n);
+			if (n > 0)
+				parts.push_back({ kv.first, kv.second.dx, kv.second.dy,
+				                  std::vector<RECTANGLE_16>(r, r + n) });
+		}
+	}
+	if (parts.empty())
+		return;
+
+	if (!SDL_SetRenderTarget(renderer, target))
+		return;
+	for (auto& part : parts)
+	{
+		auto it = gl.targets.find(part.id);
+		if (it == gl.targets.end())
+			continue;
+		auto& t = it->second;
+		if (!t.sdl)
+		{
+			SDL_PropertiesID props = SDL_CreateProperties();
+			std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+			                                    SDL_PIXELFORMAT_ABGR8888);
+			std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER,
+			                                    t.width);
+			std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
+			                                    t.height);
+			std::ignore = SDL_SetNumberProperty(
+			    props, SDL_PROP_TEXTURE_CREATE_OPENGLES2_TEXTURE_NUMBER, t.tex);
+			t.sdl = SDL_CreateTextureWithProperties(renderer, props);
+			SDL_DestroyProperties(props);
+			if (!t.sdl)
+			{
+				WLog_Print(_log, WLOG_ERROR, "GPU video: surface %" PRIu16 ": SDL: %s", part.id,
+				           SDL_GetError());
+				continue;
+			}
+			std::ignore = SDL_SetTextureBlendMode(t.sdl, SDL_BLENDMODE_NONE);
+			std::ignore = SDL_SetTextureScaleMode(t.sdl, SDL_SCALEMODE_NEAREST);
+		}
+		for (const auto& r : part.rects)
+		{
+			/* the window's update rects (output coordinates; none: all) */
+			const auto draw = [&](const RECTANGLE_16& d) {
+				const SDL_FRect src = { static_cast<float>(d.left - part.dx),
+					                    static_cast<float>(d.top - part.dy),
+					                    static_cast<float>(d.right - d.left),
+					                    static_cast<float>(d.bottom - d.top) };
+				const SDL_FRect dst = { static_cast<float>(d.left + offset.x),
+					                    static_cast<float>(d.top + offset.y), src.w, src.h };
+				if (SDL_RenderTexture(renderer, t.sdl, &src, &dst))
+				{
+					gl.stats.blits++;
+					gl.stats.blitPx += static_cast<uint64_t>(src.w * src.h);
+				}
+			};
+			if (rects.empty())
+			{
+				draw(r);
+				continue;
+			}
+			for (const auto& u : rects)
+			{
+				const RECTANGLE_16 ur = { static_cast<UINT16>(std::max(0, u.x)),
+					                      static_cast<UINT16>(std::max(0, u.y)),
+					                      static_cast<UINT16>(std::max(0, u.x + u.w)),
+					                      static_cast<UINT16>(std::max(0, u.y + u.h)) };
+				RECTANGLE_16 hit = {};
+				if (rectangles_intersection(&r, &ur, &hit))
+					draw(hit);
+			}
+		}
+	}
+#else
+	WINPR_UNUSED(renderer);
+	WINPR_UNUSED(target);
+	WINPR_UNUSED(offset);
+	WINPR_UNUSED(rects);
 #endif
 }
 
@@ -953,8 +1534,11 @@ void SdlGpuVideo::shutdown(SDL_Renderer* renderer)
 	for (auto& kv : gl.targets)
 		dropTarget(gl, kv.second);
 	gl.targets.clear();
-	if (gl.program)
-		gl.glDeleteProgram(gl.program);
+	for (auto& prog : gl.programs)
+	{
+		if (prog.id)
+			gl.glDeleteProgram(prog.id);
+	}
 	_gl.reset();
 #else
 	WINPR_UNUSED(renderer);

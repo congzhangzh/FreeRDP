@@ -217,6 +217,11 @@ SDL_Renderer* SdlWindow::renderer() const
 	return _renderer;
 }
 
+SDL_Texture* SdlWindow::renderTarget() const
+{
+	return _renderTarget;
+}
+
 Sint32 SdlWindow::offsetX() const
 {
 	return _offset_x;

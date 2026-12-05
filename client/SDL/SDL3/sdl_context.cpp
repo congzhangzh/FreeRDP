@@ -258,11 +258,16 @@ int SdlContext::join()
 	return 0;
 }
 
+void SdlContext::decideGpuVideo()
+{
+	_gpuVideo.decide();
+}
+
 void SdlContext::drainGpuVideo()
 {
 	if (_gpuVideo.mode() == SdlGpuVideo::Mode::Off)
 		return;
-	/* the first window's renderer: one GL context (several windows: TODO 2b-2) */
+	/* the first window's renderer: one GL context (on: one window only, prepare()) */
 	auto it = _windows.begin();
 	if (it != _windows.end())
 		_gpuVideo.drain(it->second.renderer());
@@ -743,6 +748,24 @@ bool SdlContext::createWindows()
 	/* a Reset Graphics may have come before the windows */
 	if (_serverLayout)
 		applyServerLayout();
+
+	/* what draws: same renderer or not, read from the log, every mode */
+	{
+		auto it = _windows.begin();
+		if (it != _windows.end())
+		{
+			SdlGpuVideo::logRenderer(_log, it->second.renderer());
+			/* before gdi_init() and attach(): what the GPU's video cannot be shown in yet */
+			const char* unsupported = nullptr;
+			if (_rail.enabled())
+				unsupported = "a RemoteApp session draws its windows from the CPU";
+			else if (_windows.size() > 1)
+				unsupported = "more than one window (a GL context each)";
+			else if (useLocalScale())
+				unsupported = "the session is scaled to the window";
+			_gpuVideo.prepare(it->second.renderer(), unsupported);
+		}
+	}
 
 	updateWindowInfo();
 	return true;
@@ -1830,11 +1853,13 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 		if (!window.drawServerSource(surface, rects))
 			return false;
 		window.updateSurface((&window == overlayWindow()) ? &_overlay : nullptr);
+		_gpuVideo.notShown("a window shows a server screen as its source");
 		return true;
 	}
 
 	if (useLocalScale())
 	{
+		_gpuVideo.notShown("the session is scaled to the window");
 		/* a /multimon window keeps its place in the session for the way back */
 		if (!_multimonWindowed)
 		{
@@ -1890,9 +1915,16 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 		{
 			if (!window.drawRects(surface, SDL_Point{ m.offsetX, m.offsetY }, rects))
 				return false;
+			/* over the GDI's pixels, which miss what the GPU drew */
+			_gpuVideo.blit(window.renderer(), window.renderTarget(),
+			               SDL_Point{ m.offsetX, m.offsetY }, rects);
 		}
-		else if (!window.drawMappedRects(surface, m, rects))
-			return false;
+		else
+		{
+			_gpuVideo.notShown("the session is scaled in the window");
+			if (!window.drawMappedRects(surface, m, rects))
+				return false;
+		}
 	}
 
 	window.updateSurface((&window == overlayWindow()) ? &_overlay : nullptr);
