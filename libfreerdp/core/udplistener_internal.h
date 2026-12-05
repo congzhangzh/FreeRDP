@@ -144,6 +144,7 @@ typedef struct
 	SOCKET sockfd;
 	HANDLE event;
 	BOOL localAddress; /* Indicates whether each datagram reports the address the client sent to */
+	BOOL pinned;       /* udplistener_share_port(): open for the process's life, flows or none */
 } udpListenerSocket;
 
 typedef struct s_udp_listener_relay

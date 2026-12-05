@@ -258,6 +258,14 @@ FREERDP_LOCAL BOOL freerdp_udp_listener_add_flow(freerdp_udp_listener* listener,
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL freerdp_udp_socket_pair(int fds[2]);
 
+/** One port for TCP, RDP-UDP and RDP over QUIC in a server that serves its own connections: the
+ *  process-wide listener, the one RDP-UDP tunnels use, opens UDP on address (every address for
+ *  nullptr) and port for the process's life, and hands what is no RDP-UDP to otherFd, as
+ *  freerdp_udp_listener_set_other() does. A tunnel whose connection came to that port then uses
+ *  these sockets. Ports already shared are not opened again.
+ *  @return FALSE when the port cannot be opened or another relay is set */
+FREERDP_LOCAL BOOL udplistener_share_port(const char* address, UINT16 port, int otherFd);
+
 /** Relays client traffic through a socket; a single listener thread handles all
  *  relays. Datagrams from the client (identified by cookieHash in SYN) are routed to fd,
  *  and datagrams on fd are sent to the client. Datagrams exceeding fd's buffer are dropped

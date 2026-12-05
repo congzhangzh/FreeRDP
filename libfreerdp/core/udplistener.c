@@ -713,6 +713,8 @@ static BOOL udplistener_find_unused_sockets(const freerdp_udp_listener* listener
 		return FALSE;
 	for (size_t x = 0; x < listener->socketCount; x++)
 	{
+		if (listener->sockets[x].pinned)
+			use->used[x] = TRUE;
 		if (!use->used[x])
 			unused = TRUE;
 	}
@@ -789,7 +791,11 @@ void freerdp_udp_listener_remove_flow(freerdp_udp_listener* listener, rdpUdpFlow
 	udpSocketUse use = WINPR_C_ARRAY_INIT;
 	EnterCriticalSection(&g_listenerLock);
 	EnterCriticalSection(&listener->lock);
-	const BOOL empty = (HashTable_Count(listener->entriesByHash) == 0);
+	/* a shared port (udplistener_share_port()) keeps the thread and its sockets */
+	BOOL pinned = FALSE;
+	for (size_t x = 0; x < listener->socketCount; x++)
+		pinned |= listener->sockets[x].pinned;
+	const BOOL empty = (HashTable_Count(listener->entriesByHash) == 0) && !pinned;
 	const BOOL unused = !empty && udplistener_find_unused_sockets(listener, &use);
 	LeaveCriticalSection(&listener->lock);
 	if (empty)
@@ -808,6 +814,77 @@ void freerdp_udp_listener_remove_flow(freerdp_udp_listener* listener, rdpUdpFlow
 		LeaveCriticalSection(&listener->lock);
 	}
 	LeaveCriticalSection(&g_listenerLock);
+}
+
+/* TRUE when bound is the any address of local's family, on local's port */
+static BOOL udplistener_any_address_on(const struct sockaddr_storage* bound,
+                                       const struct sockaddr_storage* local)
+{
+	if (bound->ss_family != local->ss_family)
+		return FALSE;
+	if (bound->ss_family == AF_INET)
+	{
+		const struct sockaddr_in* b = (const struct sockaddr_in*)bound;
+		const struct sockaddr_in* l = (const struct sockaddr_in*)local;
+		return (b->sin_addr.s_addr == htonl(INADDR_ANY)) && (b->sin_port == l->sin_port);
+	}
+	if (bound->ss_family == AF_INET6)
+	{
+		const struct sockaddr_in6* b = (const struct sockaddr_in6*)bound;
+		const struct sockaddr_in6* l = (const struct sockaddr_in6*)local;
+		return IN6_IS_ADDR_UNSPECIFIED(&b->sin6_addr) && (b->sin6_port == l->sin6_port);
+	}
+	return FALSE;
+}
+
+/* the port of a bound socket's address, 0 for another family */
+static UINT16 udplistener_socket_port(const udpListenerSocket* sock)
+{
+	if (sock->addr.ss_family == AF_INET)
+		return ntohs(((const struct sockaddr_in*)&sock->addr)->sin_port);
+	if (sock->addr.ss_family == AF_INET6)
+		return ntohs(((const struct sockaddr_in6*)&sock->addr)->sin6_port);
+	return 0;
+}
+
+BOOL udplistener_share_port(const char* address, UINT16 port, int otherFd)
+{
+	if (!InitOnceExecuteOnce(&g_listenerOnce, udplistener_init, nullptr, nullptr))
+		return FALSE;
+
+	BOOL rc = FALSE;
+	EnterCriticalSection(&g_listenerLock);
+	if (!g_listener)
+	{
+		g_listener = freerdp_udp_listener_new();
+		if (g_listener)
+			g_listener->shared = TRUE;
+	}
+	if (g_listener)
+	{
+		EnterCriticalSection(&g_listener->lock);
+		BOOL shared = FALSE;
+		for (size_t x = 0; x < g_listener->socketCount; x++)
+		{
+			if (g_listener->sockets[x].pinned &&
+			    (udplistener_socket_port(&g_listener->sockets[x]) == port))
+				shared = TRUE;
+		}
+		const size_t first = g_listener->socketCount;
+		if (!shared && udplistener_open_address(g_listener, address, port))
+		{
+			for (size_t x = first; x < g_listener->socketCount; x++)
+				g_listener->sockets[x].pinned = TRUE;
+			shared = TRUE;
+		}
+		LeaveCriticalSection(&g_listener->lock);
+		rc = shared && freerdp_udp_listener_start(g_listener) &&
+		     freerdp_udp_listener_set_other(g_listener, otherFd);
+	}
+	LeaveCriticalSection(&g_listenerLock);
+	if (rc)
+		WLog_INFO(TAG, "UDP port %" PRIu16 " is shared: RDP-UDP and RDP over QUIC", port);
+	return rc;
 }
 
 BOOL udplistener_add_flow_on_address(const struct sockaddr* addr, size_t addrlen, rdpUdpFlow* flow)
@@ -839,6 +916,13 @@ BOOL udplistener_add_flow_on_address(const struct sockaddr* addr, size_t addrlen
 		{
 			const udpListenerSocket* sock = &g_listener->sockets[x];
 			if (udpsocket_address_equal(&sock->addr, (const struct sockaddr*)&local, localLength))
+				sockfd = sock->sockfd;
+		}
+		/* a shared port's socket on every address (udplistener_share_port()) takes it */
+		for (size_t x = 0; (sockfd == INVALID_SOCKET) && (x < g_listener->socketCount); x++)
+		{
+			const udpListenerSocket* sock = &g_listener->sockets[x];
+			if (sock->pinned && udplistener_any_address_on(&sock->addr, &local))
 				sockfd = sock->sockfd;
 		}
 		/* A socket retired a moment ago is still bound until the listener thread closes it,

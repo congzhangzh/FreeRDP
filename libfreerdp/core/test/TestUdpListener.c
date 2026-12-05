@@ -759,6 +759,55 @@ static BOOL a_quic_initial_is_answered_without_a_relay(void)
 	return TRUE;
 }
 
+/* One port for TCP, RDP-UDP and QUIC in a server of its own connections (udplistener_share_port()):
+ * the process-wide listener opens the port for good and relays QUIC; one relay at a time; once it
+ * ends, the next one takes the same socket, which stayed open. */
+static BOOL a_shared_port_relays_quic_and_stays_open(void)
+{
+	BYTE initial[QUIC_INITIAL_LENGTH] = WINPR_C_ARRAY_INIT;
+	BYTE message[UDPOTHER_HEADER + UDPFLOW_MAX_DATAGRAM + 1] = WINPR_C_ARRAY_INIT;
+	make_quic_initial(initial);
+	UINT16 port = 0;
+	const SOCKET probe = open_server(&port); /* a free port */
+	TEST(probe != INVALID_SOCKET);
+	closesocket(probe);
+
+	int pair[2] = { -1, -1 };
+	TEST(freerdp_udp_socket_pair(pair));
+	TEST(udplistener_share_port("127.0.0.1", port, pair[1]));
+	int second[2] = { -1, -1 };
+	TEST(freerdp_udp_socket_pair(second));
+	TEST(!udplistener_share_port("127.0.0.1", port, second[1])); /* one relay at a time */
+	closesocket((SOCKET)second[0]);
+	closesocket((SOCKET)second[1]);
+
+	const SOCKET client = open_client(port);
+	TEST(client != INVALID_SOCKET);
+	TEST(_send(client, (const char*)initial, sizeof(initial), 0) == sizeof(initial));
+	TEST(recv_within((SOCKET)pair[0], message, sizeof(message), 2000) ==
+	     UDPOTHER_HEADER + QUIC_INITIAL_LENGTH);
+	TEST(memcmp(&message[UDPOTHER_HEADER], initial, sizeof(initial)) == 0);
+
+	/* the relay ends with its socket; the port stays open for the next one */
+	closesocket((SOCKET)pair[0]);
+	int third[2] = { -1, -1 };
+	TEST(freerdp_udp_socket_pair(third));
+	BOOL taken = FALSE;
+	for (size_t x = 0; !taken && (x < 200); x++)
+	{
+		taken = udplistener_share_port("127.0.0.1", port, third[1]);
+		if (!taken)
+			Sleep(10);
+	}
+	TEST(taken);
+	TEST(_send(client, (const char*)initial, sizeof(initial), 0) == sizeof(initial));
+	TEST(recv_within((SOCKET)third[0], message, sizeof(message), 2000) ==
+	     UDPOTHER_HEADER + QUIC_INITIAL_LENGTH);
+	closesocket((SOCKET)third[0]);
+	closesocket(client);
+	return TRUE;
+}
+
 /* Verify concurrent clients reach their respective flows via hash, then source address. */
 static BOOL many_clients_reach_their_own_flows(void)
 {
@@ -1831,6 +1880,8 @@ int TestUdpListener(int argc, char* argv[])
 	if (!other_datagrams_go_to_one_relay_and_back())
 		goto out;
 	if (!a_quic_initial_is_answered_without_a_relay())
+		goto out;
+	if (!a_shared_port_relays_quic_and_stays_open())
 		goto out;
 	if (!removing_a_relay_ends_it())
 		goto out;
