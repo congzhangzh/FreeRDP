@@ -333,7 +333,7 @@ WINPR_ATTR_NODISCARD
 static int shadow_encoder_init_h264(rdpShadowEncoder* encoder)
 {
 	if (!encoder->h264)
-		encoder->h264 = h264_context_new(TRUE);
+		encoder->h264 = h264_context_new_hw(TRUE, encoder->server->h264HwAccel);
 
 	if (!encoder->h264)
 		goto fail;
