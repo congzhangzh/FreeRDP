@@ -134,8 +134,7 @@ tunnel, a QUIC v1 Initial (first byte 0xC0-0xCF, version 1, at least 1200 bytes;
 QUIC, anything else nowhere; later datagrams follow their sender, as WebRTC does (RFC 9443). The
 shadow server claims QUIC on the control socket of the first connection it serves, gets one end
 of a socket pair, and keeps it for its life; the session manager relays QUIC to it, on the TCP
-port, on `--quic`'s port if another, and on UDP 3387, QUIC's port of the releases before, for a
-while (their clients' bare `/quic` dials it). The shadow server is passed `/quic:sesman`.
+port, and on `--quic`'s port if another. The shadow server is passed `/quic:sesman`.
 Until a shadow server serves QUIC, the session manager refuses each QUIC attempt at once (a
 CONNECTION_CLOSE with CONNECTION_REFUSED): the client goes to TCP in one round trip, also where no
 ICMP comes back (a mesh VPN, a firewall that drops), which would otherwise cost the client's whole
@@ -149,7 +148,7 @@ Until a user's server holds the port, the session manager holds it and refuses Q
 lets the port go before it hands a connection on, and takes it back once no connection is open
 and the port is free. A shadow server started some other way while it holds the port finds it
 taken and takes TCP only; another user's logs `QUIC: UDP <address>:<port> cannot be opened: held
-by pid <pid> (<name>, user <user>) ...`. No UDP 3387 there. Open the UDP port in the firewall too.
+by pid <pid> (<name>, user <user>) ...`. Open the UDP port in the firewall too.
 
 `--socket <path>` listens on a Unix socket in place of a TCP port (not with `--bind` or
 `--port`). Then the file permissions decide who may connect, not whoever can reach a port:
