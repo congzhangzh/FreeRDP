@@ -40,7 +40,14 @@
  * user, so the session manager trusts nothing in it: exactly 32 bytes and exactly one
  * descriptor, or that control socket is closed; one relay per control socket; and the first
  * relay or flow to claim a cookie hash owns it (the shadow server claims its own before it
- * offers the tunnel to its client). */
+ * offers the tunnel to its client).
+ *
+ * RDP over QUIC shares the port (libfreerdp/core/udpother.h): the session manager's listener
+ * hands every datagram that is no RDP-UDP to the shadow server that claimed QUIC, through one
+ * more socket pair. A shadow server claims it once, on the control socket of the first
+ * connection it serves: the 4 bytes "QUIC" and one end of the pair, answered with one byte like
+ * an offer. The first claim holds it while its socket stays open (the shadow server's life);
+ * another is refused until then, as only one shadow server could bind a QUIC port before. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -57,6 +64,9 @@ extern "C"
 #define SESMAN_UDP_PREAMBLE_LEN 8
 #define SESMAN_UDP_VERSION 1
 #define SESMAN_UDP_HASH_LEN 32
+/** A QUIC claim's message, without its terminating zero */
+#define SESMAN_UDP_QUIC_CLAIM "QUIC"
+#define SESMAN_UDP_QUIC_CLAIM_LEN 4
 /** How long the shadow server waits for the session manager to answer an offer */
 #define SESMAN_UDP_ANSWER_MS 2000
 
@@ -77,10 +87,16 @@ extern "C"
 	 *  @return true when the session manager relays the tunnel */
 	bool sesman_udp_offer(int ctl, const uint8_t hash[SESMAN_UDP_HASH_LEN], int fd, int timeoutMs);
 
+	/** The shadow server: claims QUIC on the session manager's port with the relay's end of a
+	 *  datagram socket pair, and waits at most timeoutMs for the answer. fd stays the caller's.
+	 *  @return true when the session manager relays QUIC to it */
+	bool sesman_udp_claim_quic(int ctl, int fd, int timeoutMs);
+
 	/** The session manager: reads one offer from a control socket that is readable.
-	 *  @return 1 with the hash and *fd (close-on-exec, the caller's now); 0 when the other end
-	 *  closed; -1 when the message was not exactly a 32-byte hash with one message socket (any
-	 *  descriptor that came with it is closed already) */
+	 *  @return 1 with the hash and *fd (close-on-exec, the caller's now); 2 with *fd for a QUIC
+	 *  claim (hash untouched); 0 when the other end closed; -1 when the message was neither a
+	 *  32-byte hash nor "QUIC" with one message socket (any descriptor that came with it is
+	 *  closed already) */
 	int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd);
 
 	/** The session manager's one-byte answer to an offer. */

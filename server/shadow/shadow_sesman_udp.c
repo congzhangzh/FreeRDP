@@ -25,6 +25,7 @@
 #include <freerdp/log.h>
 
 #include "../../libfreerdp/core/udplistener.h"
+#include "../../libfreerdp/core/listener_quic.h"
 #include "sesman/sesman_udp.h"
 #include "shadow_sesman_udp.h"
 
@@ -85,6 +86,39 @@ static BOOL shadow_sesman_udp_offer(void* custom, rdpUdpFlow* flow, const BYTE c
 	}
 	WLog_INFO(TAG, "UDP relayed by the session manager");
 	return TRUE;
+}
+
+void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
+{
+	WINPR_ASSERT(server);
+	if (!server->quicSesman || server->quicOpen || (ctl < 0) ||
+	    !freerdp_settings_get_bool(server->settings, FreeRDP_QuicTransport))
+		return;
+
+	int pair[2] = { -1, -1 };
+	if (!freerdp_udp_socket_pair(pair))
+	{
+		WLog_WARN(TAG, "no socket pair for QUIC through the session manager");
+		return;
+	}
+	const bool claimed = sesman_udp_claim_quic(ctl, pair[1], SESMAN_UDP_ANSWER_MS);
+	(void)close(pair[1]);
+	if (!claimed)
+	{
+		(void)close(pair[0]);
+		WLog_INFO(TAG, "the session manager did not give this server QUIC (another user's server "
+		               "serves it): TCP and RDP-UDP only, tried again with the next connection");
+		return;
+	}
+	/* closing pair[0] ends the relay in the session manager, so another server may claim it */
+	if (!freerdp_listener_open_quic_relay(server->listener, pair[0], server->settings))
+	{
+		(void)close(pair[0]);
+		WLog_WARN(TAG, "QUIC through the session manager could not start");
+		return;
+	}
+	server->quicOpen = TRUE;
+	WLog_INFO(TAG, "QUIC: serving it through the session manager's UDP port");
 }
 
 BOOL shadow_sesman_udp_hooks(freerdp_peer* peer, rdpShadowClient* client,

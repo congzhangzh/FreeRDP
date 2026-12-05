@@ -35,6 +35,12 @@
 WINPR_ATTR_NODISCARD
 BOOL shadow_sesman_udp_accept(int sockfd, int* ctl);
 
+/** /quic:sesman: once, on the first connection the session manager relays (ctl), claims QUIC on
+ *  its UDP port and listens for QUIC through the relay it gets (sesman/sesman_udp.h). Refused
+ *  (another user's server serves it) or failed: tried again with the next connection. Runs on
+ *  the listener's thread. */
+void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl);
+
 /** Sets the peer's UDP hooks: with a control socket, the tunnel's datagrams come through the
  *  session manager (an OfferTunnel hook); without one, writeUnblocked alone, as before.
  *  client->sesmanUdpCtl must be set. */
