@@ -423,6 +423,34 @@ static void libavcodec_destroy_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264
 	sys->codecEncoderContext = nullptr;
 }
 
+/* The encoder of @p id for the software path: FFmpeg's own pick, unless that one needs a GPU
+ * (AV_CODEC_CAP_HARDWARE: h264_vaapi, the only H.264 encoder of a GPU-only FFmpeg such as the
+ * release kit's Linux host) which this path has no device for; then a software one, or none, said
+ * in the order's line by the caller, so the server offers no H.264 rather than one that fails at
+ * its first frame. */
+static const AVCodec* software_encoder(H264_CONTEXT* h264, enum AVCodecID id)
+{
+	const AVCodec* codec = avcodec_find_encoder(id);
+#if defined(AV_CODEC_CAP_HARDWARE) && (LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(58, 10, 100))
+	if (!codec || !(codec->capabilities & AV_CODEC_CAP_HARDWARE))
+		return codec;
+	const AVCodec* hardware = codec;
+	void* it = nullptr;
+	while ((codec = av_codec_iterate(&it)) != nullptr)
+	{
+		if ((codec->id == id) && av_codec_is_encoder(codec) &&
+		    !(codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_EXPERIMENTAL)))
+			return codec;
+	}
+	WLog_Print(h264->log, WLOG_DEBUG, "libavcodec has no software %s encoder, only %s",
+	           avcodec_get_name(id), hardware->name);
+	return nullptr;
+#else
+	WINPR_UNUSED(h264);
+	return codec;
+#endif
+}
+
 #if defined(WITH_FFMPEG_HWACCEL)
 WINPR_ATTR_NODISCARD
 static enum AVPixelFormat get_hwctx_image_format(H264_CONTEXT_LIBAVCODEC* sys, wLog* log)
@@ -2221,7 +2249,7 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 #endif
 		if (!sys->codecEncoder)
 		{
-			sys->codecEncoder = avcodec_find_encoder(codecId);
+			sys->codecEncoder = software_encoder(h264, codecId);
 			h264->hwAccel = FALSE; /* not supported */
 		}
 
@@ -2229,9 +2257,16 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 		{
 			/* a decoders-only libavcodec (the LGPL build of release kits) has no encoder: not an
 			 * error, h264.c's codec check asks for one only to learn what this build supports */
-			WLog_Print(h264->log, WLOG_DEBUG, "libavcodec has no %s encoder",
-			           avcodec_get_name(codecId));
-			h264_decoder_text(h264, "no %s encoder in this FFmpeg", avcodec_get_name(codecId));
+			const AVCodec* hardware = avcodec_find_encoder(codecId);
+			if (hardware)
+				h264_decoder_text(h264, "no software %s encoder in this FFmpeg (%s needs its GPU)",
+				                  avcodec_get_name(codecId), hardware->name);
+			else
+			{
+				WLog_Print(h264->log, WLOG_DEBUG, "libavcodec has no %s encoder",
+				           avcodec_get_name(codecId));
+				h264_decoder_text(h264, "no %s encoder in this FFmpeg", avcodec_get_name(codecId));
+			}
 			goto EXCEPTION;
 		}
 	}
