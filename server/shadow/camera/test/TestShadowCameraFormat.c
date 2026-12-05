@@ -135,16 +135,20 @@ static int test_size_and_rate(void)
 static int test_pacing(void)
 {
 	/* ceil(fps * rtt) + 1, at most 4 */
-	CHECK(shadow_camera_pacing_outstanding(30, 1, 0) == 1);
-	CHECK(shadow_camera_pacing_outstanding(30, 1, 1) == 2);
-	CHECK(shadow_camera_pacing_outstanding(30, 1, 33) == 2);
-	CHECK(shadow_camera_pacing_outstanding(30, 1, 34) == 3);
-	CHECK(shadow_camera_pacing_outstanding(30, 1, 50) == 3);
-	CHECK(shadow_camera_pacing_outstanding(15, 1, 100) == 3);
-	CHECK(shadow_camera_pacing_outstanding(60, 1, 40) == 4);
+	/* ceil(fps * (3 * rtt + 300 ms)) + 1, at most 32 */
+	CHECK(shadow_camera_pacing_outstanding(30, 1, 0) == 10);
+	CHECK(shadow_camera_pacing_outstanding(30, 1, 1) == 11);
+	CHECK(shadow_camera_pacing_outstanding(30, 1, 33) == 13);
+	CHECK(shadow_camera_pacing_outstanding(30, 1, 50) == 15);
+	CHECK(shadow_camera_pacing_outstanding(15, 1, 100) == 10);
+	CHECK(shadow_camera_pacing_outstanding(25, 1, 236) == 27); /* a long mesh link, lossy */
+	CHECK(shadow_camera_pacing_outstanding(60, 1, 40) == 27);
 	CHECK(shadow_camera_pacing_outstanding(30, 1, 1000) == SHADOW_CAMERA_MAX_OUTSTANDING);
-	CHECK(shadow_camera_pacing_outstanding(30000, 1001, 100) == 4);
-	CHECK(shadow_camera_pacing_outstanding(30, 0, 50) == 3);
+	CHECK(shadow_camera_pacing_outstanding(30, 1, UINT32_MAX) == SHADOW_CAMERA_MAX_OUTSTANDING);
+	CHECK(shadow_camera_pacing_outstanding(UINT32_MAX, 1, UINT32_MAX) ==
+	      SHADOW_CAMERA_MAX_OUTSTANDING);
+	CHECK(shadow_camera_pacing_outstanding(30000, 1001, 100) == 19);
+	CHECK(shadow_camera_pacing_outstanding(30, 0, 50) == 15);
 	CHECK(shadow_camera_pacing_outstanding(0, 1, 50) == 1);
 	return 0;
 }

@@ -164,8 +164,14 @@ UINT32 shadow_camera_pacing_outstanding(UINT32 fpsNumerator, UINT32 fpsDenominat
 	if (fpsDenominator == 0)
 		fpsDenominator = 1;
 
-	/* ceil(fps * rtt): the frames the client captures while a request and its sample travel */
-	const UINT64 num = 1ull * fpsNumerator * rttMs;
+	/* a round trip longer than a minute gets the most anyway; this keeps the product in range */
+	if (rttMs > 60000)
+		rttMs = 60000;
+
+	/* ceil(fps * time): the frames the client captures while a sample may be on its way, a
+	 * round trip with its request, two more and a retransmission timeout when a packet is lost */
+	const UINT64 ms = 3ull * rttMs + SHADOW_CAMERA_LOSS_MARGIN_MS;
+	const UINT64 num = 1ull * fpsNumerator * ms;
 	const UINT64 den = 1000ull * fpsDenominator;
 	const UINT64 inFlight = (num + den - 1) / den;
 	const UINT64 outstanding = inFlight + 1;

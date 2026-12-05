@@ -29,8 +29,12 @@ extern "C"
 {
 #endif
 
-/** the most sample requests kept outstanding with a client */
-#define SHADOW_CAMERA_MAX_OUTSTANDING 4u
+/** the most sample requests kept outstanding with a client: about a second of frames */
+#define SHADOW_CAMERA_MAX_OUTSTANDING 32u
+
+/** what a lost packet costs a sample beyond the round trips: TCP's least retransmission
+ *  timeout (200 ms on Linux, 300 ms on Windows) */
+#define SHADOW_CAMERA_LOSS_MARGIN_MS 300u
 
 	/** What this build can decode; the raw formats need nothing */
 	typedef struct
@@ -56,8 +60,13 @@ extern "C"
 	    const CAM_MEDIA_TYPE_DESCRIPTION* types, size_t count, const ShadowCameraDecoders* decoders,
 	    UINT32 width, UINT32 height, UINT32 fps, size_t* index);
 
-	/** How many sample requests to keep outstanding: ceil(fps * rtt) + 1, at most
-	 *  SHADOW_CAMERA_MAX_OUTSTANDING; rttMs 0 (not measured) gives 1 */
+	/** How many sample requests to keep outstanding: the frames the client captures while a
+	 *  sample can be on its way, ceil(fps * (3 * rtt + SHADOW_CAMERA_LOSS_MARGIN_MS)) + 1, at
+	 *  most SHADOW_CAMERA_MAX_OUTSTANDING. A sample takes one round trip with its request; one
+	 *  of its packets lost costs about two more and, at worst, a retransmission timeout, while
+	 *  TCP holds back every sample after it. A request is only a credit: the client still sends
+	 *  each frame as it is captured, so a larger window adds no delay on a clean link.
+	 *  rttMs 0 (not measured) counts as a short round trip. */
 	WINPR_ATTR_NODISCARD UINT32 shadow_camera_pacing_outstanding(UINT32 fpsNumerator,
 	                                                             UINT32 fpsDenominator,
 	                                                             UINT32 rttMs);
