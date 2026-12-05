@@ -190,6 +190,7 @@ extern "C"
 #endif
 #ifdef WITH_HEVC_MF_ENCODE
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_MF_HEVC;
+	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_MF_H264;
 #endif
 #ifdef WITH_HEVC_D3D12VA_ENCODE
 	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_D3D12VA_HEVC;

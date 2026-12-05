@@ -23,21 +23,29 @@
 #include <winpr/wtypes.h>
 #include <winpr/wlog.h>
 
-/** A GPU's HEVC encoder behind Media Foundation's vendor-neutral interface (an asynchronous
- * hardware encoder MFT: "NVIDIA HEVC Encoder MFT", Intel's and AMD's): HEVC Main, 8 bit 4:2:0 in,
- * an Annex B access unit out, one per frame, nothing held back (low latency, no B pictures). The
- * first picture is an IDR picture, and every IDR picture carries the VPS, SPS and PPS in band
+/** A GPU's HEVC or H.264 encoder behind Media Foundation's vendor-neutral interface (an
+ * asynchronous hardware encoder MFT: "NVIDIA HEVC Encoder MFT", "NVIDIA H.264 Encoder MFT",
+ * Intel's and AMD's): HEVC Main or H.264 High, 8 bit 4:2:0 in, an Annex B access unit out, one
+ * per frame, nothing held back (low latency, no B pictures). The first picture is an IDR picture,
+ * and every IDR picture carries the parameter sets (HEVC: VPS, SPS, PPS; H.264: SPS, PPS) in band
  * (taken from the output type when the encoder keeps them there). mfplat.dll is loaded at run
  * time. */
 typedef struct S_HEVC_MF_ENC HEVC_MF_ENC;
 
-/** The hardware HEVC encoder MFTs (the devices), in Media Foundation's order: their names in
- * @p names. @return how many there are, at most @p max */
-size_t hevc_mf_enc_list(char names[][256], size_t max);
+/** The codec: the MFT's output subtype (the file began with HEVC, hence its name) */
+typedef enum
+{
+	HEVC_MF_ENC_HEVC,
+	HEVC_MF_ENC_H264
+} HEVC_MF_ENC_CODEC;
 
-/** Why there is no device, for the log ("no mfplat.dll ...", "no hardware HEVC encoder MFT ..."),
- * "" when there is one. The answer is the first call's, kept for the process. */
-const char* hevc_mf_enc_unavailable(void);
+/** The hardware encoder MFTs of @p codec (the devices), in Media Foundation's order: their names
+ * in @p names. @return how many there are, at most @p max */
+size_t hevc_mf_enc_list(HEVC_MF_ENC_CODEC codec, char names[][256], size_t max);
+
+/** Why there is no device for @p codec, for the log ("no mfplat.dll ...", "no hardware HEVC
+ * encoder MFT ..."), "" when there is one. The answer is the first call's, kept for the process. */
+const char* hevc_mf_enc_unavailable(HEVC_MF_ENC_CODEC codec);
 
 typedef enum
 {
@@ -45,11 +53,11 @@ typedef enum
 	HEVC_MF_ENC_CQP  /**< constant quantizer: QP, 1 to 51 */
 } HEVC_MF_ENC_RATE;
 
-/** @param device an id of hevc_mf_enc_list(), < 0: the first
+/** @param device an id of hevc_mf_enc_list() for @p codec, < 0: the first
  *  @return the encoder, or nullptr when there is no such device or it refuses this size or rate
  *          (the reason is logged on @p log) */
-HEVC_MF_ENC* hevc_mf_enc_new(wLog* log, UINT32 width, UINT32 height, HEVC_MF_ENC_RATE rate,
-                             UINT32 kbps, UINT32 qp, INT32 device);
+HEVC_MF_ENC* hevc_mf_enc_new(wLog* log, HEVC_MF_ENC_CODEC codec, UINT32 width, UINT32 height,
+                             HEVC_MF_ENC_RATE rate, UINT32 kbps, UINT32 qp, INT32 device);
 
 void hevc_mf_enc_free(HEVC_MF_ENC* enc);
 

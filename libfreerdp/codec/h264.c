@@ -659,7 +659,8 @@ INT32 h264_get_yuv_buffer(H264_CONTEXT* h264, UINT32 nSrcStride, UINT32 nSrcWidt
 WINPR_ATTR_NODISCARD
 static BOOL h264_context_init(H264_CONTEXT* h264);
 
-/* a GPU's HEVC encoder, which the next subsystem replaces when it fails during the stream */
+/* a GPU's HEVC encoder, or Media Foundation's H.264 one, which the next subsystem replaces when
+ * it fails during the stream */
 static BOOL h264_hevc_hw_encoder(const H264_CONTEXT* h264)
 {
 #ifdef WITH_HEVC_VAAPI_ENCODE
@@ -667,7 +668,7 @@ static BOOL h264_hevc_hw_encoder(const H264_CONTEXT* h264)
 		return TRUE;
 #endif
 #ifdef WITH_HEVC_MF_ENCODE
-	if (h264->subsystem == &g_Subsystem_MF_HEVC)
+	if ((h264->subsystem == &g_Subsystem_MF_HEVC) || (h264->subsystem == &g_Subsystem_MF_H264))
 		return TRUE;
 #endif
 #ifdef WITH_HEVC_D3D12VA_ENCODE
@@ -678,6 +679,7 @@ static BOOL h264_hevc_hw_encoder(const H264_CONTEXT* h264)
 }
 
 static void h264_subsystem_failed(H264_CONTEXT* h264);
+static void h264_encoder_form(const H264_CONTEXT* h264, char* form, size_t size);
 #endif
 
 #ifdef H264_HEVC_HW_ENCODE
@@ -687,15 +689,18 @@ static void h264_subsystem_failed(H264_CONTEXT* h264);
 static BOOL h264_hevc_hw_failed(H264_CONTEXT* h264)
 {
 	const char* failed = h264->subsystem->name;
+	char form[32] = WINPR_C_ARRAY_INIT;
+	h264_encoder_form(h264, form, sizeof(form));
 	h264_subsystem_failed(h264);
 	IFCALL(h264->subsystem->Uninit, h264);
 	if (!h264_context_init(h264))
 	{
-		WLog_Print(h264->log, WLOG_ERROR, "HEVC encoder: %s failed, and no other encoder", failed);
+		WLog_Print(h264->log, WLOG_ERROR, "%s encoder: %s failed, and no other encoder", form,
+		           failed);
 		return FALSE;
 	}
 	WLog_Print(h264->log, WLOG_WARN,
-	           "HEVC encoder: %s failed, %s (%s) from this picture on (a key picture)", failed,
+	           "%s encoder: %s failed, %s (%s) from this picture on (a key picture)", form, failed,
 	           h264->subsystem->name,
 	           (h264->encoderHardware == FREERDP_DECODE_HARDWARE_YES) ? "hardware" : "software");
 	return TRUE;
@@ -705,10 +710,10 @@ static BOOL h264_hevc_hw_failed(H264_CONTEXT* h264)
 #ifndef H264_HEVC_HW_ENCODE
 WINPR_ATTR_NODISCARD
 static BOOL h264_context_init(H264_CONTEXT* h264);
+static void h264_encoder_form(const H264_CONTEXT* h264, char* form, size_t size);
 #endif
 WINPR_ATTR_NODISCARD
 static BOOL h264_subsystem_hardware_encoder(const H264_CONTEXT_SUBSYSTEM* subsystem);
-static void h264_encoder_form(const H264_CONTEXT* h264, char* form, size_t size);
 
 /* The quality floor passed the stream's GPU encoder by after it was chosen (a session that
  * started before the measurement ended, the PO's decode-order v22): the next encoder from this
@@ -1312,7 +1317,9 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
 	return status;
 }
 
-#define MAX_SUBSYSTEMS 10
+/* Windows registers up to 9 (D3D11VA, the two Media Foundation H.264 encoders, D3D12VA and
+ * Media Foundation HEVC, x265, Kvazaar, OpenH264, libavcodec); the registration has no bound */
+#define MAX_SUBSYSTEMS 12
 static INIT_ONCE subsystems_once = INIT_ONCE_STATIC_INIT;
 static const H264_CONTEXT_SUBSYSTEM* subSystems[MAX_SUBSYSTEMS] = WINPR_C_ARRAY_INIT;
 
@@ -1333,6 +1340,14 @@ static BOOL CALLBACK h264_register_subsystems(WINPR_ATTR_UNUSED PINIT_ONCE once,
 	/* H.264 and HEVC on the GPU first, Media Foundation the fallback (the RM, 2026-12-01) */
 	{
 		subSystems[i] = &g_Subsystem_D3D11VA;
+		i++;
+	}
+#endif
+#ifdef WITH_HEVC_MF_ENCODE
+	/* the GPU's H.264 encoder MFT before Microsoft's software one (an encoder only): hardware
+	 * first, as h264_vaapi before OpenH264 on Linux */
+	{
+		subSystems[i] = &g_Subsystem_MF_H264;
 		i++;
 	}
 #endif
@@ -1653,7 +1668,7 @@ static BOOL h264_subsystem_hardware_encoder(const H264_CONTEXT_SUBSYSTEM* subsys
 		return TRUE;
 #endif
 #ifdef WITH_HEVC_MF_ENCODE
-	if (subsystem == &g_Subsystem_MF_HEVC)
+	if ((subsystem == &g_Subsystem_MF_HEVC) || (subsystem == &g_Subsystem_MF_H264))
 		return TRUE;
 #endif
 #ifdef WITH_HEVC_D3D12VA_ENCODE

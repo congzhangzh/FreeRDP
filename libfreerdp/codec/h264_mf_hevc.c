@@ -24,7 +24,12 @@
  * the reason, once a process, and the next subsystem (Kvazaar) takes it. An odd size is declined
  * too (NV12 has a chroma sample per 2x2 block). The encoder opens at the context's reset, at the
  * frame's size, so a GPU that refuses the size declines there too; when it fails during the
- * stream h264_subsystem_compress() hands the stream to the next subsystem, from a key picture. */
+ * stream h264_subsystem_compress() hands the stream to the next subsystem, from a key picture.
+ *
+ * The same for H.264 (g_Subsystem_MF_H264, "Media Foundation hardware"): the GPU's H.264 encoder
+ * MFT, registered before Microsoft's software H.264 MFT (h264_mf.c), as VA-API's h264_vaapi is
+ * before OpenH264 on Linux. It is used only when the stream asks for hardware
+ * (H264_CONTEXT_OPTION_HW_ACCEL: video.c's encoders turn it off), and named when passed by. */
 
 #include <freerdp/config.h>
 
@@ -49,6 +54,17 @@ typedef struct
 	UINT64 lastTick; /* of the last picture, for the driver's rate control */
 	BOOL named;      /* the log has named the encoder */
 } H264_CONTEXT_MF_HEVC;
+
+static HEVC_MF_ENC_CODEC mfhevc_codec(const H264_CONTEXT* h264)
+{
+	return h264->hevc ? HEVC_MF_ENC_HEVC : HEVC_MF_ENC_H264;
+}
+
+/* the form in the log lines */
+static const char* mfhevc_form(const H264_CONTEXT* h264)
+{
+	return h264->hevc ? "HEVC 4:2:0" : "H.264";
+}
 
 static UINT32 mfhevc_qp(const H264_CONTEXT* h264)
 {
@@ -77,7 +93,7 @@ static BOOL mfhevc_open(H264_CONTEXT* h264, H264_CONTEXT_MF_HEVC* sys)
 	sys->enc = nullptr;
 	const BOOL vbr = (h264->RateControlMode == H264_RATECONTROL_VBR);
 	const UINT32 kbps = vbr ? MAX(h264->BitRate / 1000u, 1u) : 0;
-	sys->enc = hevc_mf_enc_new(h264->log, h264->width, h264->height,
+	sys->enc = hevc_mf_enc_new(h264->log, mfhevc_codec(h264), h264->width, h264->height,
 	                           vbr ? HEVC_MF_ENC_VBR : HEVC_MF_ENC_CQP, kbps, mfhevc_qp(h264), -1);
 	if (!sys->enc)
 		return FALSE;
@@ -88,10 +104,10 @@ static BOOL mfhevc_open(H264_CONTEXT* h264, H264_CONTEXT_MF_HEVC* sys)
 	sys->bitRate = h264->BitRate;
 	sys->lastTick = 0;
 	WLog_Print(h264->log, WLOG_DEBUG,
-	           "HEVC 4:2:0 encoder: Media Foundation %s (hardware, %" PRIu32 "x%" PRIu32
-	           ", %s %" PRIu32 ")",
-	           hevc_mf_enc_name(sys->enc), sys->width, sys->height, vbr ? "kbit/s" : "QP",
-	           vbr ? kbps : sys->qp);
+	           "%s encoder: Media Foundation %s (hardware, %" PRIu32 "x%" PRIu32 ", %s %" PRIu32
+	           ")",
+	           mfhevc_form(h264), hevc_mf_enc_name(sys->enc), sys->width, sys->height,
+	           vbr ? "kbit/s" : "QP", vbr ? kbps : sys->qp);
 	return TRUE;
 }
 
@@ -106,43 +122,42 @@ static void mfhevc_uninit(H264_CONTEXT* h264)
 	h264->pSystemData = nullptr;
 }
 
-/* the decline of a 4:2:0 8-bit stream, said once a process (one context per monitor and probe) */
+/* the decline of a stream it could make, said once a process per codec (one context per monitor
+ * and probe) */
 static void mfhevc_declined(H264_CONTEXT* h264, const char* why)
 {
 	h264_decoder_text(h264, "%s", why);
-	static LONG said = 0;
-	if (InterlockedCompareExchange(&said, 1, 0) == 0)
+	static LONG said[2] = WINPR_C_ARRAY_INIT;
+	if (InterlockedCompareExchange(&said[h264->hevc ? 0 : 1], 1, 0) == 0)
 		WLog_Print(h264->log, WLOG_INFO,
-		           "HEVC 4:2:0 encoder: Media Foundation not used (%s), the next encoder takes it",
-		           why);
+		           "%s encoder: Media Foundation not used (%s), the next encoder takes it",
+		           mfhevc_form(h264), why);
 	else
-		WLog_Print(h264->log, WLOG_DEBUG, "HEVC 4:2:0 encoder: Media Foundation not used (%s)",
-		           why);
+		WLog_Print(h264->log, WLOG_DEBUG, "%s encoder: Media Foundation not used (%s)",
+		           mfhevc_form(h264), why);
 }
 
-WINPR_ATTR_NODISCARD
-static BOOL mfhevc_init(H264_CONTEXT* h264)
+/* the GPU's encoder off by hand (a driver that misbehaves, a comparison with the software
+ * encoder), as LIBVA_DRIVER_NAME=none does for VA-API: FREERDP_HEVC_MF=off, FREERDP_H264_MF=off */
+static BOOL mfhevc_off(H264_CONTEXT* h264)
 {
-	WINPR_ASSERT(h264);
-
-	/* an HEVC 4:2:0 8-bit encoder only */
-	if (!h264->Compressor || !h264->hevc)
-		return FALSE;
-	if (h264->hevc444 || (h264->hevcBitDepth != 8))
-	{
-		h264_decoder_text(h264, "4:2:0 8-bit only");
-		return FALSE;
-	}
-	/* the GPU's encoder off by hand (a driver that misbehaves, a comparison with the software
-	 * encoder), as LIBVA_DRIVER_NAME=none does for VA-API */
+	const char* var = h264->hevc ? "FREERDP_HEVC_MF" : "FREERDP_H264_MF";
 	char off[8] = WINPR_C_ARRAY_INIT;
-	if ((GetEnvironmentVariableA("FREERDP_HEVC_MF", off, sizeof(off)) > 0) &&
-	    (_stricmp(off, "off") == 0))
+	if ((GetEnvironmentVariableA(var, off, sizeof(off)) > 0) && (_stricmp(off, "off") == 0))
 	{
-		mfhevc_declined(h264, "FREERDP_HEVC_MF=off");
-		return FALSE;
+		char why[32] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(why, sizeof(why), "%s=off", var);
+		mfhevc_declined(h264, why);
+		return TRUE;
 	}
-	const char* why = hevc_mf_enc_unavailable();
+	return FALSE;
+}
+
+/* the steps both codecs share, after the codec's own checks */
+WINPR_ATTR_NODISCARD
+static BOOL mfhevc_open_first(H264_CONTEXT* h264)
+{
+	const char* why = hevc_mf_enc_unavailable(mfhevc_codec(h264));
 	if (why && (why[0] != '\0'))
 	{
 		mfhevc_declined(h264, why);
@@ -170,6 +185,43 @@ static BOOL mfhevc_init(H264_CONTEXT* h264)
 }
 
 WINPR_ATTR_NODISCARD
+static BOOL mfhevc_init(H264_CONTEXT* h264)
+{
+	WINPR_ASSERT(h264);
+
+	/* an HEVC 4:2:0 8-bit encoder only */
+	if (!h264->Compressor || !h264->hevc)
+		return FALSE;
+	if (h264->hevc444 || (h264->hevcBitDepth != 8))
+	{
+		h264_decoder_text(h264, "4:2:0 8-bit only");
+		return FALSE;
+	}
+	if (mfhevc_off(h264))
+		return FALSE;
+	return mfhevc_open_first(h264);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL mfh264_init(H264_CONTEXT* h264)
+{
+	WINPR_ASSERT(h264);
+
+	/* an H.264 encoder only (4:2:0; AVC444 is two 4:2:0 pictures through it) */
+	if (!h264->Compressor || h264->hevc)
+		return FALSE;
+	/* not asked for (video.c's encoders): named, as VA-API's h264_vaapi does */
+	if (!h264->hwAccel)
+	{
+		h264_decoder_text(h264, "hardware not asked for this stream");
+		return FALSE;
+	}
+	if (mfhevc_off(h264))
+		return FALSE;
+	return mfhevc_open_first(h264);
+}
+
+WINPR_ATTR_NODISCARD
 static int mfhevc_compress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE** WINPR_RESTRICT pSrcYuv,
                            const UINT32* WINPR_RESTRICT pStride, BYTE** WINPR_RESTRICT ppDstData,
                            UINT32* WINPR_RESTRICT pDstSize)
@@ -186,12 +238,12 @@ static int mfhevc_compress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE** WINPR
 		return -1;
 	if (!sys->named)
 	{
-		static LONG said = 0;
+		static LONG said[2] = WINPR_C_ARRAY_INIT;
 		sys->named = TRUE;
 		/* the encoder once a process; the server names the encoder of each connection */
-		if (InterlockedCompareExchange(&said, 1, 0) == 0)
-			WLog_Print(h264->log, WLOG_INFO, "HEVC 4:2:0 encoder: Media Foundation %s (hardware)",
-			           hevc_mf_enc_name(sys->enc));
+		if (InterlockedCompareExchange(&said[h264->hevc ? 0 : 1], 1, 0) == 0)
+			WLog_Print(h264->log, WLOG_INFO, "%s encoder: Media Foundation %s (hardware)",
+			           mfhevc_form(h264), hevc_mf_enc_name(sys->enc));
 	}
 
 	const UINT64 now = GetTickCount64();
@@ -205,9 +257,8 @@ static int mfhevc_compress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE** WINPR
 	const INT32 rc = hevc_mf_enc_encode(sys->enc, planes, strides, durationMs, FALSE, &data, &size);
 	if (rc < 0)
 	{
-		WLog_Print(h264->log, WLOG_WARN,
-		           "HEVC 4:2:0 encoder: Media Foundation %s failed (%" PRId32 ")",
-		           hevc_mf_enc_name(sys->enc), rc);
+		WLog_Print(h264->log, WLOG_WARN, "%s encoder: Media Foundation %s failed (%" PRId32 ")",
+		           mfhevc_form(h264), hevc_mf_enc_name(sys->enc), rc);
 		return -1;
 	}
 	*ppDstData = WINPR_CAST_CONST_PTR_AWAY(data, BYTE*);
@@ -225,3 +276,7 @@ static int mfhevc_decompress(WINPR_ATTR_UNUSED H264_CONTEXT* WINPR_RESTRICT h264
 
 const H264_CONTEXT_SUBSYSTEM g_Subsystem_MF_HEVC = { "Media Foundation", mfhevc_init, mfhevc_uninit,
 	                                                 mfhevc_decompress, mfhevc_compress };
+
+const H264_CONTEXT_SUBSYSTEM g_Subsystem_MF_H264 = { "Media Foundation hardware", mfh264_init,
+	                                                 mfhevc_uninit, mfhevc_decompress,
+	                                                 mfhevc_compress };

@@ -96,7 +96,8 @@ encoders, e.g. "0 D3D12VA NVIDIA GeForce RTX 5070 Laptop GPU (HEVC 4:2:0 encode)
 "1 Media Foundation NVIDIA HEVC Encoder MFT (HEVC 4:2:0 encode)" (Linux: VA-API), which come
 first for HEVC 4:2:0 8-bit by themselves, in that order; D3D12VA also takes HEVC 4:4:4 8-bit
 when the GPU encodes Main 4:4:4, else the software encoder does (on Windows FREERDP_HEVC_D3D12=off in the
-environment turns D3D12 Video Encode off, FREERDP_HEVC_MF=off Media Foundation), and exit.
+environment turns D3D12 Video Encode off, FREERDP_HEVC_MF=off Media Foundation; H.264 uses the GPU's
+Media Foundation encoder before Microsoft's software one, FREERDP_H264_MF=off turns it off), and exit.
 .IP /stats-ipc[:<path>|on|off]
 The same counters for a program: at the end of each client's period (5 seconds, or
 /gfx-stats-period), one line of JSON (schema "freerdp-shadow-stats", version 1)
