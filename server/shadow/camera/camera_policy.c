@@ -271,3 +271,28 @@ SHADOW_CAMERA_STREAM_ACTION shadow_camera_stream_action(SHADOW_CAMERA_STREAM sta
 			return SHADOW_CAMERA_STREAM_NONE;
 	}
 }
+
+BOOL shadow_camera_owner_should_yield(BOOL wanted, BOOL waiting, UINT64 nowMs, UINT64 lastFrameMs,
+                                      UINT64 wantedSinceMs, UINT64 ownerSinceMs, UINT32* recheckMs)
+{
+	if (recheckMs)
+		*recheckMs = UINT32_MAX;
+	if (!wanted || !waiting)
+		return FALSE;
+
+	/* quiet since the last of: its last frame, the reading's start, its taking the camera */
+	UINT64 since = lastFrameMs;
+	if (wantedSinceMs > since)
+		since = wantedSinceMs;
+	if (ownerSinceMs > since)
+		since = ownerSinceMs;
+	if (since > nowMs)
+		since = nowMs;
+
+	const UINT64 quiet = nowMs - since;
+	if (quiet >= SHADOW_CAMERA_OWNER_YIELD_MS)
+		return TRUE;
+	if (recheckMs)
+		*recheckMs = (UINT32)(SHADOW_CAMERA_OWNER_YIELD_MS - quiet);
+	return FALSE;
+}

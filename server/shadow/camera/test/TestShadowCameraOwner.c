@@ -70,5 +70,29 @@ int TestShadowCameraOwner(int argc, char* argv[])
 	CHECK(shadow_camera_owner_claim(&owner, &b) == SHADOW_CAMERA_CLAIM_GRANTED);
 	CHECK(shadow_camera_owner_claim(&owner, &a) == SHADOW_CAMERA_CLAIM_REFUSED);
 	CHECK(!shadow_camera_owner_release(&owner, nullptr));
+
+	/* an owner gives the camera up to a waiting one only while an app reads and it sends
+	 * nothing for SHADOW_CAMERA_OWNER_YIELD_MS: since its last frame, the reading's start and
+	 * its taking the camera, whichever came last */
+	const UINT64 y = SHADOW_CAMERA_OWNER_YIELD_MS;
+	UINT32 recheck = 0;
+	CHECK(!shadow_camera_owner_should_yield(FALSE, TRUE, 100000, 0, 0, 0, &recheck));
+	CHECK(recheck == UINT32_MAX);
+	CHECK(!shadow_camera_owner_should_yield(TRUE, FALSE, 100000, 0, 0, 0, &recheck));
+	CHECK(recheck == UINT32_MAX);
+	/* a hung owner: no frame for y since the reading started */
+	CHECK(!shadow_camera_owner_should_yield(TRUE, TRUE, 50000 + y - 1, 0, 50000, 1000, &recheck));
+	CHECK(recheck == 1);
+	CHECK(shadow_camera_owner_should_yield(TRUE, TRUE, 50000 + y, 0, 50000, 1000, nullptr));
+	/* a live owner keeps it: frames reset the time */
+	CHECK(!shadow_camera_owner_should_yield(TRUE, TRUE, 50000 + y, 50000 + y - 40, 50000, 1000,
+	                                        &recheck));
+	CHECK(recheck == y - 40);
+	/* an owner that just took the camera gets its full time to start */
+	CHECK(!shadow_camera_owner_should_yield(TRUE, TRUE, 90000, 20000, 30000, 85000, &recheck));
+	CHECK(recheck == y - 5000);
+	/* times ahead of the clock count as now */
+	CHECK(!shadow_camera_owner_should_yield(TRUE, TRUE, 1000, 0, 5000, 0, &recheck));
+	CHECK(recheck == y);
 	return 0;
 }
