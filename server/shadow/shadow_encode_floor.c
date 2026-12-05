@@ -263,7 +263,11 @@ static void floor_h264_free(void* enc, void* dec)
 static BOOL floor_h264_open(FLOOR_CODEC* c, const rdpShadowServer* server, BOOL software,
                             UINT32 kbps, const char** why)
 {
-	H264_CONTEXT* enc = h264_context_new_hw(TRUE, (server && server->h264HwAccel) ? TRUE : FALSE);
+	/* the software run never with the GPU: FreeRDP's libavcodec path takes its VA-API device
+	 * whenever the hardware is asked for, SOFTWARE_ENCODER or not, and a GPU measured against
+	 * itself is no floor; with no software encoder the hardware is "used as it is" */
+	const BOOL hwAccel = !software && server && server->h264HwAccel;
+	H264_CONTEXT* enc = h264_context_new_hw(TRUE, hwAccel);
 	H264_CONTEXT* dec = h264_context_new(FALSE);
 	c->enc = enc;
 	c->dec = dec;
@@ -282,8 +286,7 @@ static BOOL floor_h264_open(FLOOR_CODEC* c, const rdpShadowServer* server, BOOL 
 		*why = "no H.264 decoder in this build";
 		return FALSE;
 	}
-	if (!h264_context_set_option(enc, H264_CONTEXT_OPTION_HW_ACCEL,
-	                             (server && server->h264HwAccel) ? 1 : 0) ||
+	if (!h264_context_set_option(enc, H264_CONTEXT_OPTION_HW_ACCEL, hwAccel ? 1 : 0) ||
 	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_SOFTWARE_ENCODER, software ? 1 : 0) ||
 	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_RATECONTROL, H264_RATECONTROL_VBR) ||
 	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_BITRATE, kbps * 1000u) ||
