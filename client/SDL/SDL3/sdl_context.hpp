@@ -272,6 +272,8 @@ class SdlContext
 
 	/** main thread: draw the video the decoders kept on the GPU (FREERDP_GPU_PRESENT) */
 	void drainGpuVideo();
+	/** before SDL_Init: the GPU video's probe and SDL's hints */
+	void decideGpuVideo();
 
   private:
 	/** /multimon: the displays placed again, the layout made from the session's displays and

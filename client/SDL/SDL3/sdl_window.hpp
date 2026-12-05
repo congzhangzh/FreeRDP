@@ -107,6 +107,8 @@ class SdlWindow
 	[[nodiscard]] SDL_Rect bounds() const;
 	[[nodiscard]] SDL_Window* window() const;
 	[[nodiscard]] SDL_Renderer* renderer() const;
+	/** what the window's draws accumulate in, shown by updateSurface() */
+	[[nodiscard]] SDL_Texture* renderTarget() const;
 
 	[[nodiscard]] Sint32 offsetX() const;
 	void setOffsetX(Sint32 x);
