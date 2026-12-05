@@ -127,8 +127,8 @@ struct S_FREERDP_AV1_CONTEXT
 #if defined(WITH_AV1_VAAPI_ENCODE)
 	AV1_VAAPI_ENC* vaapiEnc; /* the GPU's encoder for this stream, nullptr: libaom */
 #endif
-	UINT64 framesEncoded; /* freerdp_av1_context_get_encode_info() */
-	UINT64 framesSkipped; /* frames encoded to nothing */
+	UINT64 framesEncoded;   /* freerdp_av1_context_get_encode_info() */
+	UINT64 framesSkipped;   /* frames encoded to nothing */
 	UINT32 floorGeneration; /* freerdp_encoder_floor_generation() at the last frame */
 	/* encoder statistics, see av1_encoder_stats() */
 	struct
@@ -482,7 +482,8 @@ BOOL freerdp_av1_context_set_option(FREERDP_AV1_CONTEXT* av1, FREERDP_AV1_CONTEX
 		case FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH:
 			if (!av1->encoder || ((value != 8) && (value != 10)))
 				return FALSE;
-			if ((value == 10) && ((aom_codec_get_caps(av1->iface) & AOM_CODEC_CAP_HIGHBITDEPTH) == 0))
+			if ((value == 10) &&
+			    ((aom_codec_get_caps(av1->iface) & AOM_CODEC_CAP_HIGHBITDEPTH) == 0))
 			{
 				WLog_Print(av1->log, WLOG_WARN,
 				           "AV1 10-bit: this libaom was built without high bit depth "
@@ -958,60 +959,60 @@ INT32 freerdp_av1_compress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, DWORD
 	}
 	else
 #if defined(WITH_LIBYUV)
-	/* ARGBToI420()/ARGBToI444() always read pSrcData as packed BGRA8888 regardless of
-	 * SrcFormat, so the fast path only applies for that layout; anything else must go
-	 * through the format-aware primitives conversion below. */
-	if ((SrcFormat == PIXEL_FORMAT_BGRA32) || (SrcFormat == PIXEL_FORMAT_BGRX32))
-	{
-		switch (av1->ecfg.g_profile)
+		/* ARGBToI420()/ARGBToI444() always read pSrcData as packed BGRA8888 regardless of
+		 * SrcFormat, so the fast path only applies for that layout; anything else must go
+		 * through the format-aware primitives conversion below. */
+		if ((SrcFormat == PIXEL_FORMAT_BGRA32) || (SrcFormat == PIXEL_FORMAT_BGRX32))
 		{
-			case 0:
-				img->fmt = AOM_IMG_FMT_I420;
-				img->x_chroma_shift = 1;
-				img->y_chroma_shift = 1;
-				rec = ARGBToI420(pSrc, nSrcStep, pDst[0], av1->yuvStride[0], pDst[1],
-				                 av1->yuvStride[1], pDst[2],
-				                 WINPR_ASSERTING_INT_CAST(int, av1->yuvStride[2]),
-				                 WINPR_ASSERTING_INT_CAST(int, roi.width),
-				                 WINPR_ASSERTING_INT_CAST(int, roi.height));
-				break;
-			case 1:
-				img->fmt = AOM_IMG_FMT_I444;
-				rec = ARGBToI444(pSrc, nSrcStep, pDst[0], av1->yuvStride[0], pDst[1],
-				                 av1->yuvStride[1], pDst[2],
-				                 WINPR_ASSERTING_INT_CAST(int, av1->yuvStride[2]),
-				                 WINPR_ASSERTING_INT_CAST(int, roi.width),
-				                 WINPR_ASSERTING_INT_CAST(int, roi.height));
-				break;
-			default:
-				WLog_Print(av1->log, WLOG_ERROR, "Unsupoorted AV1 profile %" PRIu32,
-				           av1->ecfg.g_profile);
-				return -1;
+			switch (av1->ecfg.g_profile)
+			{
+				case 0:
+					img->fmt = AOM_IMG_FMT_I420;
+					img->x_chroma_shift = 1;
+					img->y_chroma_shift = 1;
+					rec = ARGBToI420(pSrc, nSrcStep, pDst[0], av1->yuvStride[0], pDst[1],
+					                 av1->yuvStride[1], pDst[2],
+					                 WINPR_ASSERTING_INT_CAST(int, av1->yuvStride[2]),
+					                 WINPR_ASSERTING_INT_CAST(int, roi.width),
+					                 WINPR_ASSERTING_INT_CAST(int, roi.height));
+					break;
+				case 1:
+					img->fmt = AOM_IMG_FMT_I444;
+					rec = ARGBToI444(pSrc, nSrcStep, pDst[0], av1->yuvStride[0], pDst[1],
+					                 av1->yuvStride[1], pDst[2],
+					                 WINPR_ASSERTING_INT_CAST(int, av1->yuvStride[2]),
+					                 WINPR_ASSERTING_INT_CAST(int, roi.width),
+					                 WINPR_ASSERTING_INT_CAST(int, roi.height));
+					break;
+				default:
+					WLog_Print(av1->log, WLOG_ERROR, "Unsupoorted AV1 profile %" PRIu32,
+					           av1->ecfg.g_profile);
+					return -1;
+			}
 		}
-	}
-	else
+		else
 #endif
-	{
-		switch (av1->ecfg.g_profile)
 		{
-			case 0:
-				img->fmt = AOM_IMG_FMT_I420;
-				img->x_chroma_shift = 1;
-				img->y_chroma_shift = 1;
-				rec = primitives->RGBToYUV420_8u_P3AC4R(pSrc, SrcFormat, nSrcStep, pDst,
-				                                        av1->yuvStride, &roi);
-				break;
-			case 1:
-				img->fmt = AOM_IMG_FMT_I444;
-				rec =
-				    primitives->RGBToI444_8u(pSrc, SrcFormat, nSrcStep, pDst, av1->yuvStride, &roi);
-				break;
-			default:
-				WLog_Print(av1->log, WLOG_ERROR, "Unsupoorted AV1 profile %" PRIu32,
-				           av1->ecfg.g_profile);
-				return -1;
+			switch (av1->ecfg.g_profile)
+			{
+				case 0:
+					img->fmt = AOM_IMG_FMT_I420;
+					img->x_chroma_shift = 1;
+					img->y_chroma_shift = 1;
+					rec = primitives->RGBToYUV420_8u_P3AC4R(pSrc, SrcFormat, nSrcStep, pDst,
+					                                        av1->yuvStride, &roi);
+					break;
+				case 1:
+					img->fmt = AOM_IMG_FMT_I444;
+					rec = primitives->RGBToI444_8u(pSrc, SrcFormat, nSrcStep, pDst, av1->yuvStride,
+					                               &roi);
+					break;
+				default:
+					WLog_Print(av1->log, WLOG_ERROR, "Unsupoorted AV1 profile %" PRIu32,
+					           av1->ecfg.g_profile);
+					return -1;
+			}
 		}
-	}
 	if (rec != 0)
 	{
 		WLog_Print(av1->log, WLOG_ERROR, "RGB to YUV conversion failed: %d", rec);
@@ -1200,6 +1201,32 @@ static BOOL areRectsValid(wLog* log, UINT32 width, UINT32 height, const RECTANGL
 
 #if defined(WITH_DAV1D) || defined(WITH_AV1_VIDEOTOOLBOX)
 /* Convert a decoded 8 bit 4:2:0 or 4:4:4 picture to RGB, bounded to the destination surface */
+/* 16-bit planes to the surface: @p sampleBits is the samples' scale, 10 for dav1d's (the value in
+ * the low 10 bits), 16 for P010 (in the high 10 bits; the conversion scales by it, so no pass
+ * shifts them down). The whole picture, bounded to the surface. */
+static INT32 av1_convert_planar16(FREERDP_AV1_CONTEXT* av1, BOOL i444, const BYTE* const planes[3],
+                                  const UINT32 strides[3], UINT32 sampleBits, UINT32 dw, UINT32 dh,
+                                  BYTE* pDstData, DWORD DstFormat, UINT32 nDstStep,
+                                  UINT32 nDstWidth, UINT32 nDstHeight,
+                                  const RECTANGLE_16* regionRects, UINT32 numRegionRect)
+{
+	const RECTANGLE_16 rect = { 0, 0, WINPR_ASSERTING_INT_CAST(UINT16, MIN(dw, nDstWidth)),
+		                        WINPR_ASSERTING_INT_CAST(UINT16, MIN(dh, nDstHeight)) };
+	if (!areRectsValid(av1->log, rect.right, rect.bottom, regionRects, numRegionRect))
+		return -2;
+	const primitives_t* prims = primitives_get();
+	const fn_YUV16ToRGB_8u_t convert =
+	    !prims ? nullptr : (i444 ? prims->I444P16ToRGB_8u : prims->I420P16ToRGB_8u);
+	const BYTE* p[] = { planes[0], planes[1], planes[2] };
+	if (!convert || (convert(p, strides, sampleBits, pDstData, nDstStep, DstFormat, &rect) !=
+	                 PRIMITIVES_SUCCESS))
+	{
+		WLog_Print(av1->log, WLOG_ERROR, "10-bit YUV to RGB conversion failed");
+		return -1;
+	}
+	return TRUE;
+}
+
 static INT32 av1_convert_planar(FREERDP_AV1_CONTEXT* av1, BOOL i444, const BYTE* const planes[3],
                                 const UINT32 strides[3], UINT32 dw, UINT32 dh, BYTE* pDstData,
                                 DWORD DstFormat, UINT32 nDstStep, UINT32 nDstWidth,
@@ -1283,28 +1310,14 @@ static INT32 av1_dav1d_convert(FREERDP_AV1_CONTEXT* av1, const Dav1dPicture* pic
 	if (pic->p.bpc == 10)
 	{
 		/* 16-bit words, the value in the low 10 bits: as the 10-bit HEVC decoders hand out */
-		const BYTE* planes16[] = { pic->data[0], pic->data[1], pic->data[2] };
+		const BYTE* const planes16[] = { pic->data[0], pic->data[1], pic->data[2] };
 		const UINT32 strides16[] = { WINPR_ASSERTING_INT_CAST(UINT32, pic->stride[0]),
 			                         WINPR_ASSERTING_INT_CAST(UINT32, pic->stride[1]),
 			                         WINPR_ASSERTING_INT_CAST(UINT32, pic->stride[1]) };
-		const UINT32 dw = WINPR_ASSERTING_INT_CAST(UINT32, pic->p.w);
-		const UINT32 dh = WINPR_ASSERTING_INT_CAST(UINT32, pic->p.h);
-		const RECTANGLE_16 rect = { 0, 0, WINPR_ASSERTING_INT_CAST(UINT16, MIN(dw, nDstWidth)),
-			                        WINPR_ASSERTING_INT_CAST(UINT16, MIN(dh, nDstHeight)) };
-		if (!areRectsValid(av1->log, rect.right, rect.bottom, regionRects, numRegionRect))
-			return -2;
-		const primitives_t* prims = primitives_get();
-		const fn_YUV16ToRGB_8u_t convert =
-		    !prims ? nullptr
-		           : ((pic->p.layout == DAV1D_PIXEL_LAYOUT_I444) ? prims->I444P16ToRGB_8u
-		                                                         : prims->I420P16ToRGB_8u);
-		if (!convert || (convert(planes16, strides16, 10, pDstData, nDstStep, DstFormat, &rect) !=
-		                 PRIMITIVES_SUCCESS))
-		{
-			WLog_Print(av1->log, WLOG_ERROR, "10-bit YUV to RGB conversion failed");
-			return -1;
-		}
-		return TRUE;
+		return av1_convert_planar16(av1, pic->p.layout == DAV1D_PIXEL_LAYOUT_I444, planes16,
+		                            strides16, 10, WINPR_ASSERTING_INT_CAST(UINT32, pic->p.w),
+		                            WINPR_ASSERTING_INT_CAST(UINT32, pic->p.h), pDstData, DstFormat,
+		                            nDstStep, nDstWidth, nDstHeight, regionRects, numRegionRect);
 	}
 
 	const BYTE* const planes[] = { pic->data[0], pic->data[1], pic->data[2] };
@@ -1807,9 +1820,15 @@ static INT32 av1_decompress_chosen(FREERDP_AV1_CONTEXT* av1, BOOL keyFrame, cons
 		}
 		if (drc == TRUE)
 		{
-			const INT32 crc = av1_convert_planar(av1, FALSE, pic.planes, pic.strides, pic.width,
-			                                     pic.height, pDstData, DstFormat, nDstStep,
-			                                     nDstWidth, nDstHeight, regionRects, numRegionRect);
+			av1->lastDecode.bitDepth = pic.bitDepth;
+			const INT32 crc =
+			    (pic.bitDepth > 8)
+			        ? av1_convert_planar16(av1, FALSE, pic.planes, pic.strides, pic.sampleBits,
+			                               pic.width, pic.height, pDstData, DstFormat, nDstStep,
+			                               nDstWidth, nDstHeight, regionRects, numRegionRect)
+			        : av1_convert_planar(av1, FALSE, pic.planes, pic.strides, pic.width, pic.height,
+			                             pDstData, DstFormat, nDstStep, nDstWidth, nDstHeight,
+			                             regionRects, numRegionRect);
 			if (crc >= 0)
 				av1->lastDecode.status = FREERDP_DECODE_PICTURE;
 			return crc;

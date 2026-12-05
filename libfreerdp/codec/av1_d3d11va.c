@@ -63,6 +63,7 @@ struct S_AV1_D3D11VA
 	ID3D11DeviceContext* ctx;
 	ID3D11VideoDevice* vdev;
 	ID3D11VideoContext* vctx;
+	BOOL p010; /* Profile 0 decodes to P010: AV1 Main 10-bit 4:2:0 */
 
 	AV1_OBU_PARSER* parser;
 
@@ -70,6 +71,7 @@ struct S_AV1_D3D11VA
 	ID3D11VideoDecoder* decoder;
 	ID3D11Texture2D* surfaces;
 	ID3D11VideoDecoderOutputView* views[AV1_SURFACES];
+	DXGI_FORMAT format; /* NV12, or P010 for a 10-bit sequence */
 	UINT32 maxWidth;
 	UINT32 maxHeight;
 	int slotSurface[DAV1D_NUM_REF_FRAMES]; /* -1: empty */
@@ -78,6 +80,7 @@ struct S_AV1_D3D11VA
 	ID3D11Texture2D* staging;
 	UINT32 stagingWidth;
 	UINT32 stagingHeight;
+	DXGI_FORMAT stagingFormat;
 	BOOL mapped;
 	BYTE* u;
 	BYTE* v;
@@ -162,6 +165,10 @@ static BOOL open_adapter(AV1_D3D11VA* dec, IDXGIAdapter1* a)
 	dec->ctx = ctx;
 	dec->vdev = vdev;
 	dec->vctx = vctx;
+	BOOL p010 = FALSE;
+	dec->p010 = SUCCEEDED(ID3D11VideoDevice_CheckVideoDecoderFormat(vdev, &av1_profile0,
+	                                                                DXGI_FORMAT_P010, &p010)) &&
+	            p010;
 	if (WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, dec->adapterName,
 	                        sizeof(dec->adapterName), nullptr, nullptr) <= 0)
 		(void)_snprintf(dec->adapterName, sizeof(dec->adapterName), "adapter %04x:%04x",
@@ -300,9 +307,15 @@ BOOL av1_d3d11va_takes(const AV1_D3D11VA* dec, UINT32 chroma, UINT32 bitDepth, c
 			                dec->adapterName[0] ? dec->adapterName : "the GPU");
 		return FALSE;
 	}
-	if ((chroma != 420) || (bitDepth != 8))
+	if ((chroma != 420) || ((bitDepth != 8) && (bitDepth != 10)))
 	{
-		(void)_snprintf(text, size, "this path decodes AV1 8-bit 4:2:0 only");
+		(void)_snprintf(text, size, "this path decodes AV1 4:2:0 at 8 or 10 bits only");
+		return FALSE;
+	}
+	if ((bitDepth == 10) && !dec->p010)
+	{
+		(void)_snprintf(text, size, "%s has no AV1 Main 10-bit (P010) decoder",
+		                dec->adapterName[0] ? dec->adapterName : "the GPU");
 		return FALSE;
 	}
 	(void)_snprintf(text, size, "%s", dec->adapterName);
@@ -322,19 +335,22 @@ static INT32 setup_sequence(AV1_D3D11VA* dec, const Dav1dSequenceHeader* seq)
 {
 	free_sequence(dec);
 
-	/* profile 0, 8 bit, 4:2:0 */
-	if ((seq->profile != 0) || (seq->hbd != 0) || (seq->layout != DAV1D_PIXEL_LAYOUT_I420))
+	/* profile 0, 4:2:0, 8 bit (NV12) or 10 bit (P010) */
+	if ((seq->profile != 0) || (seq->hbd > 1) || (seq->layout != DAV1D_PIXEL_LAYOUT_I420) ||
+	    ((seq->hbd == 1) && !dec->p010))
 	{
 		WLog_Print(dec->log, WLOG_DEBUG,
-		           "D3D11VA: profile %u, %u bit, layout %d is not 8 bit 4:2:0: software decode",
+		           "D3D11VA: profile %u, %u bit, layout %d is not 4:2:0 at a depth this GPU "
+		           "decodes: software decode",
 		           seq->profile, 8u + 2u * seq->hbd, seq->layout);
 		return AV1_D3D11VA_UNSUPPORTED;
 	}
 
 	const UINT32 w = (UINT32)seq->max_width;
 	const UINT32 h = (UINT32)seq->max_height;
+	dec->format = seq->hbd ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
 	D3D11_VIDEO_DECODER_DESC desc = {
-		.Guid = av1_profile0, .SampleWidth = w, .SampleHeight = h, .OutputFormat = DXGI_FORMAT_NV12
+		.Guid = av1_profile0, .SampleWidth = w, .SampleHeight = h, .OutputFormat = dec->format
 	};
 	UINT count = 0;
 	if (FAILED(ID3D11VideoDevice_GetVideoDecoderConfigCount(dec->vdev, &desc, &count)) ||
@@ -373,7 +389,7 @@ static INT32 setup_sequence(AV1_D3D11VA* dec, const Dav1dSequenceHeader* seq)
 		                        .Height = (h + AV1_SURFACE_ALIGN - 1) & ~(AV1_SURFACE_ALIGN - 1u),
 		                        .MipLevels = 1,
 		                        .ArraySize = AV1_SURFACES,
-		                        .Format = DXGI_FORMAT_NV12,
+		                        .Format = dec->format,
 		                        .SampleDesc = { .Count = 1 },
 		                        .Usage = D3D11_USAGE_DEFAULT,
 		                        .BindFlags = D3D11_BIND_DECODER };
@@ -749,19 +765,23 @@ end:
 	return rc;
 }
 
-/* surface @p s to system memory: Y in the staging map, U and V separated */
+/* surface @p s to system memory: Y in the staging map, U and V separated. P010 (10 bit) stays
+ * in 16-bit words, the value in their high 10 bits: the picture says 16 bits, which the P16
+ * conversion takes as it is (no pass over Y to shift it down) */
 static BOOL copy_back(AV1_D3D11VA* dec, int s, UINT32 w, UINT32 h, AV1_D3D11VA_PICTURE* pic)
 {
 	const UINT32 w2 = (w + 1) & ~1u;
 	const UINT32 h2 = (h + 1) & ~1u;
-	if (!dec->staging || (dec->stagingWidth != w2) || (dec->stagingHeight != h2))
+	const BOOL p010 = dec->format == DXGI_FORMAT_P010;
+	if (!dec->staging || (dec->stagingWidth != w2) || (dec->stagingHeight != h2) ||
+	    (dec->stagingFormat != dec->format))
 	{
 		RELEASE(dec->staging);
 		D3D11_TEXTURE2D_DESC td = { .Width = w2,
 			                        .Height = h2,
 			                        .MipLevels = 1,
 			                        .ArraySize = 1,
-			                        .Format = DXGI_FORMAT_NV12,
+			                        .Format = dec->format,
 			                        .SampleDesc = { .Count = 1 },
 			                        .Usage = D3D11_USAGE_STAGING,
 			                        .CPUAccessFlags = D3D11_CPU_ACCESS_READ };
@@ -774,6 +794,7 @@ static BOOL copy_back(AV1_D3D11VA* dec, int s, UINT32 w, UINT32 h, AV1_D3D11VA_P
 		}
 		dec->stagingWidth = w2;
 		dec->stagingHeight = h2;
+		dec->stagingFormat = dec->format;
 	}
 
 	WLog_Print(dec->log, WLOG_TRACE, "D3D11VA: copy back surface %d %" PRIu32 "x%" PRIu32, s, w, h);
@@ -792,7 +813,8 @@ static BOOL copy_back(AV1_D3D11VA* dec, int s, UINT32 w, UINT32 h, AV1_D3D11VA_P
 
 	const UINT32 cw = (w + 1) / 2;
 	const UINT32 ch = (h + 1) / 2;
-	const size_t need = (size_t)cw * ch;
+	const size_t bytes = p010 ? 2 : 1;
+	const size_t need = (size_t)cw * ch * bytes;
 	if (need > dec->chromaSize)
 	{
 		BYTE* u = realloc(dec->u, need);
@@ -810,6 +832,18 @@ static BOOL copy_back(AV1_D3D11VA* dec, int s, UINT32 w, UINT32 h, AV1_D3D11VA_P
 	for (UINT32 r = 0; r < ch; r++)
 	{
 		const BYTE* src = &uv[(size_t)m.RowPitch * r];
+		if (p010)
+		{
+			const UINT16* src16 = (const UINT16*)src;
+			UINT16* du = (UINT16*)&dec->u[2ull * cw * r];
+			UINT16* dv = (UINT16*)&dec->v[2ull * cw * r];
+			for (UINT32 c = 0; c < cw; c++)
+			{
+				du[c] = src16[2 * c];
+				dv[c] = src16[2 * c + 1];
+			}
+			continue;
+		}
 		BYTE* du = &dec->u[(size_t)cw * r];
 		BYTE* dv = &dec->v[(size_t)cw * r];
 		for (UINT32 c = 0; c < cw; c++)
@@ -823,9 +857,11 @@ static BOOL copy_back(AV1_D3D11VA* dec, int s, UINT32 w, UINT32 h, AV1_D3D11VA_P
 	pic->planes[1] = dec->u;
 	pic->planes[2] = dec->v;
 	pic->strides[0] = m.RowPitch;
-	pic->strides[1] = pic->strides[2] = cw;
+	pic->strides[1] = pic->strides[2] = (UINT32)(cw * bytes);
 	pic->width = w;
 	pic->height = h;
+	pic->bitDepth = p010 ? 10 : 8;
+	pic->sampleBits = p010 ? 16 : 8;
 	return TRUE;
 }
 

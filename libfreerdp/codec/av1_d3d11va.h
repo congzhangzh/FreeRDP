@@ -24,16 +24,21 @@
 #include <winpr/wlog.h>
 
 /** One decode path for every GPU vendor (NVIDIA, AMD, Intel): the driver's DXVA AV1 decoder
- * (profile 0: 8 bit 4:2:0) through ID3D11VideoDecoder, the headers parsed by av1_obu.c. */
+ * (profile 0: 4:2:0, 8 bit to NV12 and 10 bit to P010 when the GPU lists it) through
+ * ID3D11VideoDecoder, the headers parsed by av1_obu.c. */
 typedef struct S_AV1_D3D11VA AV1_D3D11VA;
 
-/** A decoded picture: 8 bit planar 4:2:0, valid until the next call on the decoder. */
+/** A decoded picture: planar 4:2:0, valid until the next call on the decoder. 8 bit: bytes;
+ * 10 bit: 16-bit words (strides in bytes) whose high 10 bits hold the value (P010), so
+ * sampleBits is 16 for the P16 conversion. */
 typedef struct
 {
 	const BYTE* planes[3];
 	UINT32 strides[3];
 	UINT32 width;
 	UINT32 height;
+	UINT32 bitDepth;   /* the stream's: 8 or 10 */
+	UINT32 sampleBits; /* the samples' scale: 8, or 16 for P010 */
 } AV1_D3D11VA_PICTURE;
 
 /** The stream (its sequence header) is one this GPU can't decode: use software. */

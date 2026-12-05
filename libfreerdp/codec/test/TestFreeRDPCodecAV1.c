@@ -4,6 +4,7 @@
 
 #include <freerdp/freerdp.h>
 #include <freerdp/codec/color.h>
+#include <freerdp/primitives.h>
 #include <freerdp/codec/av1.h>
 #include <freerdp/codecs.h>
 
@@ -934,11 +935,58 @@ static BOOL testTenBit(void)
 	FREERDP_AV1_CONTEXT* enc = freerdp_av1_context_new(TRUE);
 	if (!enc)
 		return FALSE;
-	const BOOL refused = !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH, 12) &&
-	                     !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH, 9);
+	const BOOL refused =
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH, 12) &&
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH, 9);
 	freerdp_av1_context_free(enc);
 	return refused;
 #endif
+}
+
+/* D3D11VA hands 10-bit AV1 out as P010 (the value in the high 10 bits of each word) and calls
+ * the P16 conversion with 16 bits rather than shifting every sample down: the same picture as
+ * the value in the low bits with 10, within one step */
+static BOOL testP010Scale(void)
+{
+	enum
+	{
+		W = 64,
+		H = 16
+	};
+	static UINT16 lo[3][W * H];
+	static UINT16 hi[3][W * H];
+	for (size_t i = 0; i < W * H; i++)
+	{
+		const UINT16 y = (UINT16)(64 + (i * 7) % 877);
+		const UINT16 u = (UINT16)(512 + ((i * 13) % 300) - 150);
+		const UINT16 v = (UINT16)(512 - ((i * 11) % 300) + 150);
+		const UINT16 val[3] = { y, u, v };
+		for (size_t p = 0; p < 3; p++)
+		{
+			lo[p][i] = val[p];
+			hi[p][i] = (UINT16)(val[p] << 6);
+		}
+	}
+	BYTE a[W * H * 4] = WINPR_C_ARRAY_INIT;
+	BYTE b[W * H * 4] = WINPR_C_ARRAY_INIT;
+	const BYTE* pl[3] = { (const BYTE*)lo[0], (const BYTE*)lo[1], (const BYTE*)lo[2] };
+	const BYTE* ph[3] = { (const BYTE*)hi[0], (const BYTE*)hi[1], (const BYTE*)hi[2] };
+	/* 4:2:0 reads the chroma planes at half the width: their strides are those of a W/2 row */
+	const UINT32 stride[3] = { W * 2, W, W };
+	const RECTANGLE_16 rect = { 0, 0, W, H };
+	const primitives_t* prims = primitives_get();
+	if (!prims ||
+	    (prims->I420P16ToRGB_8u(pl, stride, 10, a, W * 4, PIXEL_FORMAT_BGRX32, &rect) !=
+	     PRIMITIVES_SUCCESS) ||
+	    (prims->I420P16ToRGB_8u(ph, stride, 16, b, W * 4, PIXEL_FORMAT_BGRX32, &rect) !=
+	     PRIMITIVES_SUCCESS))
+		return FALSE;
+	int maxDiff = 0;
+	for (size_t i = 0; i < sizeof(a); i++)
+		maxDiff = MAX(maxDiff, abs((int)a[i] - (int)b[i]));
+	(void)fprintf(stderr, "[%s] P010 as 16 bits vs 10 bits: maximum difference %d\n", __func__,
+	              maxDiff);
+	return maxDiff <= 1;
 }
 
 static BOOL testSupported(void)
@@ -1003,6 +1051,9 @@ int TestFreeRDPCodecAV1(int argc, char* argv[])
 		return -1;
 
 	if (!testTenBit())
+		return -1;
+
+	if (!testP010Scale())
 		return -1;
 
 	return 0;
