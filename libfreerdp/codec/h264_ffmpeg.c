@@ -2591,7 +2591,7 @@ const H264_CONTEXT_SUBSYSTEM g_Subsystem_libavcodec = { "libavcodec", libavcodec
  * order, 2026-12-04: hardware first, with a quality floor). An encoder only, H.264 only, and
  * only while the GPU encodes: when FFmpeg has no h264_vaapi or no render node takes it,
  * libavcodec_init() would encode in software, which is declined here with the reason, so the
- * next subsystem (OpenH264) takes it. H264_CONTEXT_OPTION_HW_ACCEL off passes it by. */
+ * next subsystem (OpenH264) takes it. H264_CONTEXT_OPTION_HW_ACCEL off passes it by, named. */
 static BOOL libavcodec_vaapi_encoder_init(H264_CONTEXT* h264)
 {
 	WINPR_ASSERT(h264);
@@ -2600,9 +2600,13 @@ static BOOL libavcodec_vaapi_encoder_init(H264_CONTEXT* h264)
 		h264_decoder_text(h264, "an H.264 encoder only");
 		return FALSE;
 	}
-	/* not asked for: passed by without a word (no line names it) */
+	/* not asked for (video.c's encoders turn H264_CONTEXT_OPTION_HW_ACCEL off): named, so a
+	 * second H.264 line of the order says why the GPU was passed by */
 	if (!h264->hwAccel)
+	{
+		h264_decoder_text(h264, "hardware not asked for this stream");
 		return FALSE;
+	}
 	if (!avcodec_find_encoder_by_name("h264_vaapi"))
 	{
 		h264_decoder_text(h264, "no h264_vaapi encoder in this FFmpeg");
