@@ -26,6 +26,8 @@
 
 #include <freerdp/log.h>
 #include <freerdp/codec/h264.h>
+#include <freerdp/codec/yuv.h>
+#include <freerdp/primitives.h>
 #include <freerdp/utils/helpers.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
@@ -1007,6 +1009,163 @@ BOOL freerdp_gpu_picture_export(const FREERDP_GPU_PICTURE* picture, FREERDP_GPU_
 	for (UINT32 o = 0; o < d.num_objects; o++)
 		close(d.objects[o].fd);
 	return ok;
+}
+
+BOOL freerdp_gpu_picture_to_rgb(const FREERDP_GPU_PICTURE* picture, const RECTANGLE_16* rects,
+                                UINT32 numRects, BYTE* dst, UINT32 dstFormat, UINT32 dstStride)
+{
+	if (!picture || !picture->frame || !dst || (!rects && numRects))
+		return FALSE;
+	const RECTANGLE_16 all = { 0, 0, (UINT16)MIN(UINT16_MAX, picture->info.width),
+		                       (UINT16)MIN(UINT16_MAX, picture->info.height) };
+	if (numRects == 0)
+	{
+		rects = &all;
+		numRects = 1;
+	}
+	for (UINT32 i = 0; i < numRects; i++)
+	{
+		if ((rects[i].right > all.right) || (rects[i].bottom > all.bottom))
+			return FALSE;
+	}
+
+	const BOOL ten = (picture->info.bitDepth > 8);
+	const AVHWFramesContext* fc = (const AVHWFramesContext*)picture->frame->hw_frames_ctx->data;
+	AVFrame* map = av_frame_alloc();
+	AVFrame* out = av_frame_alloc();
+	/* the read of the regions as the decoder's step 1 does (map_copy_region), its row buffer */
+	H264_CONTEXT_LIBAVCODEC scratch = WINPR_C_ARRAY_INIT;
+	YUV_CONTEXT* yuv = nullptr;
+	BOOL ok = FALSE;
+	if (!map || !out)
+		goto out;
+	map->format = fc->sw_format;
+	if (av_hwframe_map(map, picture->frame, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT) < 0)
+	{
+		av_frame_unref(map);
+		map->format = fc->sw_format;
+		if (av_hwframe_map(map, picture->frame, AV_HWFRAME_MAP_READ) < 0)
+			goto out;
+	}
+	out->format = ten ? AV_PIX_FMT_YUV420P10 : AV_PIX_FMT_YUV420P;
+	out->width = picture->frame->width;
+	out->height = picture->frame->height;
+	if (av_frame_get_buffer(out, 64) < 0)
+		goto out;
+	for (UINT32 i = 0; i < numRects; i++)
+	{
+		if (!map_copy_region(&scratch, map, out, ten ? 2 : 1, rects[i].left, rects[i].top,
+		                     rects[i].right, rects[i].bottom))
+			goto out;
+	}
+
+	{
+		const BYTE* planes[3] = { out->data[0], out->data[1], out->data[2] };
+		const UINT32 strides[3] = { (UINT32)out->linesize[0], (UINT32)out->linesize[1],
+			                        (UINT32)out->linesize[2] };
+		if (ten)
+		{
+			/* yuv16_planes_decode (h264.c) */
+			primitives_t* prims = primitives_get();
+			if (!prims || !prims->I420P16ToRGB_8u)
+				goto out;
+			for (UINT32 i = 0; i < numRects; i++)
+			{
+				if (prims->I420P16ToRGB_8u(planes, strides, picture->info.bitDepth, dst, dstStride,
+				                           dstFormat, &rects[i]) != PRIMITIVES_SUCCESS)
+					goto out;
+			}
+		}
+		else
+		{
+			yuv = yuv_context_new(FALSE, 0);
+			if (!yuv || !yuv_context_reset(yuv, (UINT32)out->width, (UINT32)out->height))
+				goto out;
+			if (!yuv420_context_decode(yuv, planes, strides, (UINT32)out->height, dstFormat, dst,
+			                           dstStride, rects, numRects))
+				goto out;
+		}
+	}
+	ok = TRUE;
+out:
+	yuv_context_free(yuv);
+	free(scratch.mapRow);
+	av_frame_free(&out);
+	av_frame_free(&map);
+	return ok;
+}
+
+static BOOL probe_usable(VADisplay dpy)
+{
+	return dpy != nullptr;
+}
+
+BOOL freerdp_gpu_picture_probe(char* why, size_t size)
+{
+	char none[8] = WINPR_C_ARRAY_INIT;
+	if (!why || (size == 0))
+	{
+		why = none;
+		size = sizeof(none);
+	}
+	if (!av1_va_load())
+	{
+		(void)_snprintf(why, size, "no libva");
+		return FALSE;
+	}
+	if (!av1_va.vaExportSurfaceHandle)
+	{
+		(void)_snprintf(why, size, "libva has no vaExportSurfaceHandle (libva < 2.1)");
+		return FALSE;
+	}
+	wLog* log = WLog_Get(FREERDP_TAG("codec"));
+	for (int n = 0; n < AV1_VA_RENDER_COUNT; n++)
+	{
+		int fd = -1;
+		VADisplay dpy = nullptr;
+		char name[256] = WINPR_C_ARRAY_INIT;
+		if (!av1_va_open(log, AV1_VA_RENDER_FIRST + n, probe_usable, &fd, &dpy, name,
+		                 sizeof(name)))
+			continue;
+		VASurfaceID surface = VA_INVALID_SURFACE;
+		VASurfaceAttrib attr = { .type = VASurfaceAttribPixelFormat,
+			                     .flags = VA_SURFACE_ATTRIB_SETTABLE,
+			                     .value = { .type = VAGenericValueTypeInteger,
+			                                .value = { .i = VA_FOURCC_NV12 } } };
+		VAStatus st =
+		    av1_va.vaCreateSurfaces(dpy, VA_RT_FORMAT_YUV420, 64, 64, &surface, 1, &attr, 1);
+		BOOL ok = FALSE;
+		if (st == VA_STATUS_SUCCESS)
+		{
+			VADRMPRIMESurfaceDescriptor d = WINPR_C_ARRAY_INIT;
+			st = av1_va.vaExportSurfaceHandle(
+			    dpy, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+			    VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &d);
+			ok = (st == VA_STATUS_SUCCESS) && (d.num_layers == 2);
+			if (st == VA_STATUS_SUCCESS)
+			{
+				for (UINT32 o = 0; o < d.num_objects; o++)
+					close(d.objects[o].fd);
+			}
+			if (ok)
+				(void)_snprintf(why, size,
+				                "%s exports NV12 surfaces as 2 layers, modifier 0x%016" PRIx64, name,
+				                (UINT64)d.objects[0].drm_format_modifier);
+			else
+				(void)_snprintf(why, size, "%s does not export an NV12 surface (%s)", name,
+				                av1_va.vaErrorStr(st));
+			(void)av1_va.vaDestroySurfaces(dpy, &surface, 1);
+		}
+		else
+			(void)_snprintf(why, size, "%s cannot make an NV12 surface (%s)", name,
+			                av1_va.vaErrorStr(st));
+		av1_va_close(fd, dpy);
+		if (ok)
+			return TRUE;
+	}
+	if (!why[0] || (why == none))
+		(void)_snprintf(why, size, "no VA-API render node");
+	return FALSE;
 }
 
 /* The picture in hwVideoFrame stays on the GPU (h264->gpuPicture) when it can: VA-API, 4:2:0, 8
