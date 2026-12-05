@@ -275,6 +275,30 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL freerdp_udp_listener_add_relay(freerdp_udp_listener* listener,
                                                   const BYTE cookieHash[32], int fd);
 
+/** @brief Answers a new sender's first datagram when no other relay is set (e.g. refuses QUIC at
+ *  once, so the client goes to TCP without waiting). Runs on the listener's thread with its lock
+ *  held: must not block or call listener functions.
+ *  @return the answer's length in out (at most size), 0 for none */
+typedef size_t (*FreeRDP_UdpOtherAnswerFn)(void* custom, const BYTE* data, size_t length, BYTE* out,
+                                           size_t size);
+
+/** One more protocol on the listener's port (RDP over QUIC, udpother.h): the datagrams that are
+ *  no RDP-UDP go to fd, each with a header naming its sender, and what fd sends back goes to the
+ *  client its header names, if that client sent to this relay. A new sender is heard only when
+ *  its first datagram is a QUIC Initial. One relay per listener, served by the relay thread; it
+ *  ends when fd's other end closes, and another may be set then. Thread-safe.
+ *  @param fd a SOCK_SEQPACKET or SOCK_DGRAM socket (freerdp_udp_socket_pair()); the listener
+ *  owns it on success
+ *  @return \b FALSE if a relay is set already or fd is no message socket; caller keeps fd */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL freerdp_udp_listener_set_other(freerdp_udp_listener* listener, int fd);
+
+/** Sets the answer for a new sender's QUIC Initial while no other relay is set; \b nullptr: none.
+ *  Thread-safe. */
+FREERDP_LOCAL void freerdp_udp_listener_set_other_answer(freerdp_udp_listener* listener,
+                                                         FreeRDP_UdpOtherAnswerFn answer,
+                                                         void* custom);
+
 /** Terminates the relay for cookieHash (e.g., on connection end). The relay thread
  *  closes the socket shortly after, and only then are the cookie hash and the relay's
  *  place among the 256 free again: freerdp_udp_listener_add_relay() can fail until then.

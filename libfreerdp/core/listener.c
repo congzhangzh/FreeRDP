@@ -50,6 +50,7 @@
 #include <winpr/handle.h>
 
 #include "listener.h"
+#include "listener_quic.h"
 #include "utils.h"
 #if defined(WITH_QUIC)
 #include "quic.h"
@@ -407,6 +408,31 @@ static BOOL freerdp_listener_open_from_socket(freerdp_listener* instance, int fd
 	WLog_INFO(TAG, "Listening on socket %d.", fd);
 	return TRUE;
 #else
+	return FALSE;
+#endif
+}
+
+BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
+                                      const rdpSettings* settings)
+{
+	WINPR_ASSERT(instance);
+#if defined(WITH_QUIC)
+	rdpListener* listener = (rdpListener*)instance->listener;
+	WINPR_ASSERT(listener);
+	if (listener->num_quic >= ARRAYSIZE(listener->quic))
+	{
+		WLog_ERR(TAG, "QUIC: at most %" PRIuz " listeners", ARRAYSIZE(listener->quic));
+		return FALSE;
+	}
+	rdpQuicListener* quic = quic_listener_new_relay(fd, settings);
+	if (!quic)
+		return FALSE;
+	listener->quic[listener->num_quic++] = quic;
+	return TRUE;
+#else
+	WINPR_UNUSED(fd);
+	WINPR_UNUSED(settings);
+	WLog_ERR(TAG, "QUIC: libfreerdp was built without WITH_QUIC");
 	return FALSE;
 #endif
 }

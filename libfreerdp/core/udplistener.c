@@ -215,9 +215,10 @@ static void udplistener_dispatch(freerdp_udp_listener* listener, const udpListen
 
 	if (!entry)
 	{
+		/* no tunnel's: another protocol on this port, or nothing (udpother.h) */
 		if (!hasHash)
 		{
-			WLog_DBG(TAG, "discarding a datagram from an unrecognized client");
+			udplistener_other_receive(listener, sock, addr, addrlen, local, data, length);
 			return;
 		}
 		entry = HashTable_GetItemValue(listener->entriesByHash, hash);
@@ -459,6 +460,7 @@ freerdp_udp_listener* freerdp_udp_listener_new(void)
 		return nullptr;
 	listener->relayWake[0] = INVALID_SOCKET;
 	listener->relayWake[1] = INVALID_SOCKET;
+	listener->other.sockfd = INVALID_SOCKET;
 	if (!InitializeCriticalSectionAndSpinCount(&listener->lock, 4000))
 	{
 		free(listener);
