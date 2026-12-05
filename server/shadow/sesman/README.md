@@ -121,8 +121,9 @@ address it could not bind and why.
 
 `--quic[=<port>]` (a build with `WITH_QUIC`): each user's shadow server also serves RDP over
 QUIC, our own transport (clients ask with `/quic`). Without a port it is the TCP port (`--port`):
-one number for TCP, RDP's UDP and QUIC, so forwarding TCP and UDP of that one port is enough, and a
-client's bare `/quic` dials the connection's own port. The QUIC connection reaches the shadow
+one number for TCP, RDP's UDP and QUIC, so forwarding TCP and UDP of that one port is enough
+(clients ask with `/quic:<that port>`; a bare `/quic` still dials UDP 3387, which `--udp` answers
+too). The QUIC connection reaches the shadow
 server, which checks the login as it does over TCP. The session manager starts that server for a
 TCP connection, so a client's first connection is TCP (`/quic` falls back to it), the next ones
 may be QUIC.
@@ -134,8 +135,8 @@ tunnel, a QUIC v1 Initial (first byte 0xC0-0xCF, version 1, at least 1200 bytes;
 QUIC, anything else nowhere; later datagrams follow their sender, as WebRTC does (RFC 9443). The
 shadow server claims QUIC on the control socket of the first connection it serves, gets one end
 of a socket pair, and keeps it for its life; the session manager relays QUIC to it, on the TCP
-port, on `--quic`'s port if another, and on UDP 3387, QUIC's port of the releases before, for one
-more release (their clients' `/quic` dialled it). The shadow server is passed `/quic:sesman`.
+port, on `--quic`'s port if another, and on UDP 3387, where a client's bare `/quic` goes (QUIC's
+port of the releases before), until clients default to the connection's own port. The shadow server is passed `/quic:sesman`.
 Until a shadow server serves QUIC, the session manager refuses each QUIC attempt at once (a
 CONNECTION_CLOSE with CONNECTION_REFUSED): the client goes to TCP in one round trip, also where no
 ICMP comes back (a mesh VPN, a firewall that drops), which would otherwise cost the client's whole

@@ -416,9 +416,8 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 #endif
 #if defined(WITH_QUIC)
 	{ "quic", COMMAND_LINE_VALUE_OPTIONAL, "[<port>]", nullptr, nullptr, -1, nullptr,
-	  "[experimental] RDP over QUIC on UDP <port> (default: the connection's own port, one port "
-	  "for TCP, RDP-UDP and QUIC), our own transport: the server must offer it. TCP when nothing "
-	  "answers there" },
+	  "[experimental] RDP over QUIC on UDP <port> (default 3387), our own transport: the server "
+	  "must offer it. TCP when nothing answers there" },
 	{ "quic-cc", COMMAND_LINE_VALUE_REQUIRED, "bbr|cubic|reno", nullptr, nullptr, -1, nullptr,
 	  "[experimental] QUIC congestion control, this client's and the picture's: the server sends "
 	  "with it or the connection is refused (no TCP then); without it the server chooses (bbr "
