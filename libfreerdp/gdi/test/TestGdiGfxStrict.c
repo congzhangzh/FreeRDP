@@ -164,7 +164,7 @@ static void test_windows_mix(void)
 		const UINT64 now = (x == 0) ? 100 : 2000 + 100 * x;
 		const GFX_STRICT_VERDICT v = gfx_strict_frame(&strict, frames[x].codecId, frames[x].area,
 		                                              SURFACE, now, came, sizeof(came));
-		CHECK(v != GFX_STRICT_MISMATCH);
+		CHECK((v == GFX_STRICT_OK) || (v == GFX_STRICT_NEAR_MISS));
 	}
 }
 
@@ -187,14 +187,58 @@ static void test_other_codec(void)
 	CHECK(strcmp(came, "HEVC 4:2:0") == 0);
 
 #if defined(WITH_GFX_AV1) && defined(WITH_GFX_AV2)
-	/* AV1 asked, AV2 confirmed: the shared codec id is AV2's */
+	/* AV1 asked, AV2 confirmed: the shared codec id is AV2's; no AV1 frame ever came */
 	CHECK(setup(&strict, TRUE, RDPGFX_CODEC_ORDER_AV1, FALSE, 0));
 	CHECK(gfx_strict_caps(&strict, RDPGFX_CAPVERSION_FRDP_2, 0, 0, came, sizeof(came)) ==
 	      GFX_STRICT_MISMATCH);
 	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_AV1, SURFACE, SURFACE, 3300, came,
-	                       sizeof(came)) == GFX_STRICT_MISMATCH);
+	                       sizeof(came)) == GFX_STRICT_NOT_SENT);
 	CHECK(strcmp(came, "AV2") == 0);
+	CHECK(strcmp(gfx_strict_ask_for(RDPGFX_CODECID_AV1, came), "AV2") == 0);
 #endif
+}
+
+/* PO case 2b: AVC444 asked; RDPGFX 10.x caps have one AVC flag for 4:2:0 and 4:4:4, so a host
+ * with AVC444 off confirms AVC and sends AVC420 from the first frame: "doesn't send", not
+ * "switched". After an AVC444 frame in the same session, AVC420 is a switch (case 2). */
+static void test_avc444_never_sent(void)
+{
+	GFX_STRICT strict = { 0 };
+	char came[64] = { 0 };
+	CHECK(setup(&strict, TRUE, RDPGFX_CODEC_ORDER_AVC444, FALSE, 0));
+	CHECK(gfx_strict_caps(&strict, RDPGFX_CAPVERSION_107, 0, 0, came, sizeof(came)) ==
+	      GFX_STRICT_OK);
+	/* a lossless helper and a planar tile first: no video codec yet, nothing decided */
+	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_PLANAR, 64 * 64, SURFACE, 2000, came,
+	                       sizeof(came)) == GFX_STRICT_OK);
+	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_AVC420, SURFACE, SURFACE, 2100, came,
+	                       sizeof(came)) == GFX_STRICT_NOT_SENT);
+	CHECK(strcmp(came, "AVC420") == 0);
+	CHECK(strcmp(gfx_strict_ask_for(RDPGFX_CODECID_AVC420, came), "AVC420") == 0);
+
+	/* the same session with an AVC444 frame first: then AVC420 is a switch */
+	CHECK(gfx_strict_caps(&strict, RDPGFX_CAPVERSION_107, 0, 0, came, sizeof(came)) ==
+	      GFX_STRICT_OK);
+	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_AVC444v2, SURFACE, SURFACE, 3000, came,
+	                       sizeof(came)) == GFX_STRICT_OK);
+	gfx_strict_reset(&strict, 3100); /* a resize: still the same session */
+	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_AVC420, SURFACE, SURFACE, 4200, came,
+	                       sizeof(came)) == GFX_STRICT_MISMATCH);
+
+	/* a new confirm (a reactivation) starts a new session: the AVC444 seen before is gone */
+	CHECK(gfx_strict_caps(&strict, RDPGFX_CAPVERSION_107, 0, 0, came, sizeof(came)) ==
+	      GFX_STRICT_OK);
+	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_AVC420, SURFACE, SURFACE, 5000, came,
+	                       sizeof(came)) == GFX_STRICT_NOT_SENT);
+
+	/* the /gfx values offered; none for a codec /gfx cannot ask for */
+#if defined(WITH_GFX_AZURE)
+	CHECK(strcmp(gfx_strict_ask_for(RDPGFX_CODECID_HEVC444, "HEVC 4:4:4"), "HEVC:i444") == 0);
+#endif
+#if defined(WITH_GFX_AV1)
+	CHECK(strcmp(gfx_strict_ask_for(RDPGFX_CODECID_AV1, "AV1"), "AV1") == 0);
+#endif
+	CHECK(gfx_strict_ask_for(RDPGFX_CODECID_CAPROGRESSIVE, "progressive") == nullptr);
 }
 
 /* a bare /gfx:HEVC names the codec, not its chroma (FreeRDP_GfxCodecHEVC444 on: the best this
@@ -234,6 +278,7 @@ int TestGdiGfxStrict(int argc, char* argv[])
 	test_windows_mix();
 	test_other_codec();
 	test_bare_hevc();
+	test_avc444_never_sent();
 #else
 	(void)fprintf(stderr,
 	              "TestGdiGfxStrict: built without HEVC (WITH_GFX_AZURE), its cases skipped\n");

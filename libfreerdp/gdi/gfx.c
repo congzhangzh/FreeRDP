@@ -99,6 +99,24 @@ static BOOL gdi_strict_frame(rdpGdi* gdi, const RDPGFX_SURFACE_COMMAND* cmd,
 			         strict->asked, came, strict->asked);
 			gdi_strict_end(gdi);
 			return FALSE;
+		case GFX_STRICT_NOT_SENT:
+		{
+			const char* ask = gfx_strict_ask_for(cmd->codecId, came);
+			if (ask)
+				WLog_ERR(TAG,
+				         "This server doesn't send %s (it sends %s), so the session was ended "
+				         "because /gfx-codec-strict is on. Ask for /gfx:%s, or connect without "
+				         "/gfx-codec-strict.",
+				         strict->asked, came, ask);
+			else
+				WLog_ERR(TAG,
+				         "This server doesn't send %s (it sends %s), so the session was ended "
+				         "because /gfx-codec-strict is on. Ask for a codec it sends, or connect "
+				         "without /gfx-codec-strict.",
+				         strict->asked, came);
+			gdi_strict_end(gdi);
+			return FALSE;
+		}
 		case GFX_STRICT_OK:
 		default:
 			return TRUE;
