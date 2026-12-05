@@ -1,6 +1,6 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * HEVC 4:2:0 8-bit encoding with a Media Foundation hardware encoder (Windows)
+ * HEVC 4:2:0 8-bit and H.264 encoding with a Media Foundation hardware encoder (Windows)
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -18,8 +18,9 @@
  */
 
 /* The same asynchronous hardware MFT handling as av1_mf.c (the NVIDIA AV1 Encoder MFT), for the
- * GPU's HEVC encoder: settings before the media types, NV12 in system memory, one access unit
- * out per frame. */
+ * GPU's HEVC and H.264 encoders: settings before the media types, NV12 in system memory, one
+ * access unit out per frame. The codec is the output subtype, its profile and its NAL unit types;
+ * the rest is the same. */
 
 /* before any header that pulls in the COM interfaces */
 #ifndef COBJMACROS
@@ -52,6 +53,9 @@ static const GUID sMFT_CATEGORY_VIDEO_ENCODER = {
 };
 static const GUID sMFMediaType_Video = {
 	0x73646976, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+};
+static const GUID sMFVideoFormat_H264 = {
+	0x34363248, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } /* 'H264' */
 };
 static const GUID sMFVideoFormat_HEVC = { /* 'HEVC' */
 	                                      0x43564548,
@@ -155,6 +159,7 @@ static const GUID sCODECAPI_AVEncVideoForceKeyFrame = {
 #define HEVC_MF_RC_QUALITY 3       /* eAVEncCommonRateControlMode_Quality */
 #define HEVC_MF_RC_LOW_DELAY_VBR 4 /* eAVEncCommonRateControlMode_LowDelayVBR */
 #define HEVC_MF_PROFILE_MAIN 1     /* eAVEncH265VProfile_Main_420_8 */
+#define H264_MF_PROFILE_HIGH 100   /* eAVEncH264VProfile_High, as FFmpeg's h264_vaapi makes */
 #define HEVC_MF_INTERLACE_PROGRESSIVE 2
 #define HEVC_MF_RANGE_0_255 1         /* MFNominalRange_0_255 */
 #define HEVC_MF_MATRIX_BT709 1        /* MFVideoTransferMatrix_BT709 */
@@ -173,6 +178,11 @@ static const GUID sCODECAPI_AVEncVideoForceKeyFrame = {
 #define HEVC_NAL_SPS 33
 #define HEVC_NAL_PPS 34
 
+/* H.264 NAL unit types */
+#define H264_NAL_IDR 5
+#define H264_NAL_SPS 7
+#define H264_NAL_PPS 8
+
 typedef HRESULT(__stdcall* pfnMFStartup)(ULONG Version, DWORD dwFlags);
 typedef HRESULT(__stdcall* pfnMFShutdown)(void);
 typedef HRESULT(__stdcall* pfnMFCreateSample)(IMFSample** ppIMFSample);
@@ -187,6 +197,7 @@ typedef HRESULT(__stdcall* pfnCoIncrementMTAUsage)(void** pCookie);
 struct S_HEVC_MF_ENC
 {
 	wLog* log;
+	HEVC_MF_ENC_CODEC codec;
 	char name[256];
 	UINT32 width;
 	UINT32 height;
@@ -221,7 +232,7 @@ struct S_HEVC_MF_ENC
 	UINT32 needInput;  /* METransformNeedInput not yet answered */
 	UINT32 haveOutput; /* METransformHaveOutput not yet collected */
 
-	BYTE* seqHdr; /* VPS, SPS and PPS (Annex B), from the output type */
+	BYTE* seqHdr; /* the parameter sets (Annex B), from the output type */
 	UINT32 seqHdrSize;
 	BYTE* out;
 	size_t outSize;
@@ -237,10 +248,21 @@ struct S_HEVC_MF_ENC
 	} while (0)
 
 /* the devices, found once a process */
-static INIT_ONCE devicesOnce = INIT_ONCE_STATIC_INIT;
-static char deviceNames[HEVC_MF_DEVICES][256];
-static size_t deviceCount = 0;
-static char unavailable[256];
+static INIT_ONCE devicesOnce[2] = { INIT_ONCE_STATIC_INIT, INIT_ONCE_STATIC_INIT };
+static char deviceNames[2][HEVC_MF_DEVICES][256];
+static size_t deviceCount[2] = WINPR_C_ARRAY_INIT;
+static char unavailable[2][256];
+
+static const char* codec_name(HEVC_MF_ENC_CODEC codec)
+{
+	return (codec == HEVC_MF_ENC_H264) ? "H.264" : "HEVC";
+}
+
+/* the index of the codec's devices */
+static size_t codec_index(HEVC_MF_ENC_CODEC codec)
+{
+	return (codec == HEVC_MF_ENC_H264) ? 1 : 0;
+}
 
 void hevc_mf_enc_free(HEVC_MF_ENC* enc)
 {
@@ -308,7 +330,7 @@ static void unload(HEVC_MF_ENC* enc)
 }
 
 /* the friendly name of an encoder MFT, UTF-8 */
-static void encoder_name(IMFActivate* act, char* buf, size_t size)
+static void encoder_name(HEVC_MF_ENC_CODEC codec, IMFActivate* act, char* buf, size_t size)
 {
 	WCHAR* name = nullptr;
 	UINT32 len = 0;
@@ -320,12 +342,14 @@ static void encoder_name(IMFActivate* act, char* buf, size_t size)
 		CoTaskMemFree(name);
 	}
 	if (!buf[0])
-		(void)_snprintf(buf, size, "hardware HEVC encoder MFT");
+		(void)_snprintf(buf, size, "hardware %s encoder MFT", codec_name(codec));
 }
 
 static HRESULT enum_encoders(HEVC_MF_ENC* enc, IMFActivate*** acts, UINT32* count)
 {
-	MFT_REGISTER_TYPE_INFO outInfo = { sMFMediaType_Video, sMFVideoFormat_HEVC };
+	MFT_REGISTER_TYPE_INFO outInfo = { sMFMediaType_Video, (enc->codec == HEVC_MF_ENC_H264)
+		                                                       ? sMFVideoFormat_H264
+		                                                       : sMFVideoFormat_HEVC };
 	return enc->MFTEnumEx(sMFT_CATEGORY_VIDEO_ENCODER,
 	                      MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, nullptr, &outInfo,
 	                      acts, count);
@@ -334,8 +358,9 @@ static HRESULT enum_encoders(HEVC_MF_ENC* enc, IMFActivate*** acts, UINT32* coun
 static BOOL CALLBACK find_devices(PINIT_ONCE once, PVOID param, PVOID* context)
 {
 	WINPR_UNUSED(once);
-	WINPR_UNUSED(param);
 	WINPR_UNUSED(context);
+	const HEVC_MF_ENC_CODEC codec = (HEVC_MF_ENC_CODEC)(size_t)param;
+	const size_t c = codec_index(codec);
 
 	/* The MFT is a COM object: a thread that never joined an apartment (the encoder's) may use
 	 * it only while the process has a multithreaded apartment, which this keeps for good. A
@@ -351,9 +376,10 @@ static BOOL CALLBACK find_devices(PINIT_ONCE once, PVOID param, PVOID* context)
 	}
 
 	HEVC_MF_ENC probe = WINPR_C_ARRAY_INIT;
+	probe.codec = codec;
 	if (!load(&probe))
 	{
-		(void)_snprintf(unavailable, sizeof(unavailable),
+		(void)_snprintf(unavailable[c], sizeof(unavailable[c]),
 		                "no Media Foundation (mfplat.dll): a Windows N edition needs the Media "
 		                "Feature Pack");
 		unload(&probe);
@@ -366,40 +392,44 @@ static BOOL CALLBACK find_devices(PINIT_ONCE once, PVOID param, PVOID* context)
 	{
 		for (UINT32 i = 0; i < count; i++)
 		{
-			if (deviceCount < HEVC_MF_DEVICES)
-				encoder_name(acts[i], deviceNames[deviceCount++], 256);
+			if (deviceCount[c] < HEVC_MF_DEVICES)
+				encoder_name(codec, acts[i], deviceNames[c][deviceCount[c]++], 256);
 			IMFActivate_Release(acts[i]);
 		}
 		CoTaskMemFree(acts);
 	}
 	unload(&probe);
 	if (FAILED(hr))
-		(void)_snprintf(unavailable, sizeof(unavailable),
-		                "MFTEnumEx for hardware HEVC encoders failed: 0x%08" PRIX32, (UINT32)hr);
-	else if (deviceCount == 0)
-		(void)_snprintf(unavailable, sizeof(unavailable),
-		                "no hardware HEVC encoder MFT: the GPU's driver offers none");
+		(void)_snprintf(unavailable[c], sizeof(unavailable[c]),
+		                "MFTEnumEx for hardware %s encoders failed: 0x%08" PRIX32,
+		                codec_name(codec), (UINT32)hr);
+	else if (deviceCount[c] == 0)
+		(void)_snprintf(unavailable[c], sizeof(unavailable[c]),
+		                "no hardware %s encoder MFT: the GPU's driver offers none",
+		                codec_name(codec));
 	return TRUE;
 }
 
-static void devices(void)
+static void devices(HEVC_MF_ENC_CODEC codec)
 {
-	(void)InitOnceExecuteOnce(&devicesOnce, find_devices, nullptr, nullptr);
+	(void)InitOnceExecuteOnce(&devicesOnce[codec_index(codec)], find_devices, (PVOID)(size_t)codec,
+	                          nullptr);
 }
 
-size_t hevc_mf_enc_list(char names[][256], size_t max)
+size_t hevc_mf_enc_list(HEVC_MF_ENC_CODEC codec, char names[][256], size_t max)
 {
-	devices();
-	const size_t n = MIN(max, deviceCount);
+	devices(codec);
+	const size_t c = codec_index(codec);
+	const size_t n = MIN(max, deviceCount[c]);
 	for (size_t x = 0; x < n; x++)
-		(void)_snprintf(names[x], 256, "%s", deviceNames[x]);
+		(void)_snprintf(names[x], 256, "%s", deviceNames[c][x]);
 	return n;
 }
 
-const char* hevc_mf_enc_unavailable(void)
+const char* hevc_mf_enc_unavailable(HEVC_MF_ENC_CODEC codec)
 {
-	devices();
-	return unavailable;
+	devices(codec);
+	return unavailable[codec_index(codec)];
 }
 
 /* the device @p device (an id of hevc_mf_enc_list(), < 0: the first) */
@@ -411,7 +441,8 @@ static BOOL find_encoder(HEVC_MF_ENC* enc, INT32 device)
 	if (FAILED(hr) || (count == 0))
 	{
 		WLog_Print(enc->log, WLOG_DEBUG,
-		           "Media Foundation: no hardware HEVC encoder (0x%08" PRIX32 ")", (UINT32)hr);
+		           "Media Foundation: no hardware %s encoder (0x%08" PRIX32 ")",
+		           codec_name(enc->codec), (UINT32)hr);
 		CoTaskMemFree(acts);
 		return FALSE;
 	}
@@ -426,11 +457,11 @@ static BOOL find_encoder(HEVC_MF_ENC* enc, INT32 device)
 	CoTaskMemFree(acts);
 	if (!enc->activate)
 	{
-		WLog_Print(enc->log, WLOG_DEBUG, "Media Foundation: no hardware HEVC encoder %" PRId32,
-		           device);
+		WLog_Print(enc->log, WLOG_DEBUG, "Media Foundation: no hardware %s encoder %" PRId32,
+		           codec_name(enc->codec), device);
 		return FALSE;
 	}
-	encoder_name(enc->activate, enc->name, sizeof(enc->name));
+	encoder_name(enc->codec, enc->activate, enc->name, sizeof(enc->name));
 	return TRUE;
 }
 
@@ -480,7 +511,7 @@ static void configure_rate(HEVC_MF_ENC* enc, HEVC_MF_ENC_RATE rate, UINT32 qp)
 		              "AVEncCommonQuality");
 }
 
-/* what libfreerdp/primitives makes: BT.709, full range, as the other HEVC encoders' VUI says */
+/* what libfreerdp/primitives makes: BT.709, full range, as the other encoders' VUI says */
 static void set_colour(IMFMediaType* type)
 {
 	(void)IMFMediaType_SetUINT32(type, &sMF_MT_VIDEO_NOMINAL_RANGE, HEVC_MF_RANGE_0_255);
@@ -574,8 +605,11 @@ static BOOL configure(HEVC_MF_ENC* enc, HEVC_MF_ENC_RATE rate, UINT32 qp)
 		if (FAILED(enc->MFCreateMediaType(&type)))
 			return FALSE;
 		(void)IMFMediaType_SetGUID(type, &sMF_MT_MAJOR_TYPE, &sMFMediaType_Video);
-		(void)IMFMediaType_SetGUID(type, &sMF_MT_SUBTYPE, &sMFVideoFormat_HEVC);
-		(void)IMFMediaType_SetUINT32(type, &sMF_MT_MPEG2_PROFILE, HEVC_MF_PROFILE_MAIN);
+		const BOOL h264 = (enc->codec == HEVC_MF_ENC_H264);
+		(void)IMFMediaType_SetGUID(type, &sMF_MT_SUBTYPE,
+		                           h264 ? &sMFVideoFormat_H264 : &sMFVideoFormat_HEVC);
+		(void)IMFMediaType_SetUINT32(type, &sMF_MT_MPEG2_PROFILE,
+		                             h264 ? H264_MF_PROFILE_HIGH : HEVC_MF_PROFILE_MAIN);
 		if (enc->meanBitRate > 0)
 			(void)IMFMediaType_SetUINT32(type, &sMF_MT_AVG_BITRATE, enc->meanBitRate);
 		(void)IMFMediaType_SetUINT64(type, &sMF_MT_FRAME_SIZE, size);
@@ -589,14 +623,15 @@ static BOOL configure(HEVC_MF_ENC* enc, HEVC_MF_ENC_RATE rate, UINT32 qp)
 		if (SUCCEEDED(hr))
 			break;
 		if (colour)
-			WLog_Print(enc->log, WLOG_DEBUG, "%s: SetOutputType HEVC BT.709 full range: 0x%08" PRIX32,
-			           enc->name, (UINT32)hr);
+			WLog_Print(enc->log, WLOG_DEBUG, "%s: SetOutputType %s BT.709 full range: 0x%08" PRIX32,
+			           enc->name, codec_name(enc->codec), (UINT32)hr);
 	}
 	if (FAILED(hr))
 	{
-		WLog_Print(enc->log, WLOG_WARN,
-		           "%s refuses HEVC Main %" PRIu32 "x%" PRIu32 ": 0x%08" PRIX32, enc->name,
-		           enc->width, enc->height, (UINT32)hr);
+		WLog_Print(enc->log, WLOG_WARN, "%s refuses %s %s %" PRIu32 "x%" PRIu32 ": 0x%08" PRIX32,
+		           enc->name, codec_name(enc->codec),
+		           (enc->codec == HEVC_MF_ENC_H264) ? "High" : "Main", enc->width, enc->height,
+		           (UINT32)hr);
 		return FALSE;
 	}
 	if (!set_input_type(enc, size, frameRate))
@@ -616,19 +651,20 @@ static BOOL configure(HEVC_MF_ENC* enc, HEVC_MF_ENC_RATE rate, UINT32 qp)
 	return TRUE;
 }
 
-HEVC_MF_ENC* hevc_mf_enc_new(wLog* log, UINT32 width, UINT32 height, HEVC_MF_ENC_RATE rate,
-                             UINT32 kbps, UINT32 qp, INT32 device)
+HEVC_MF_ENC* hevc_mf_enc_new(wLog* log, HEVC_MF_ENC_CODEC codec, UINT32 width, UINT32 height,
+                             HEVC_MF_ENC_RATE rate, UINT32 kbps, UINT32 qp, INT32 device)
 {
 	/* NV12 has a chroma sample for every 2x2 block */
 	if ((width == 0) || (height == 0) || (width % 2) || (height % 2) || (width > 16384) ||
 	    (height > 16384) || ((rate == HEVC_MF_ENC_VBR) && (kbps == 0)) ||
 	    ((rate == HEVC_MF_ENC_CQP) && ((qp == 0) || (qp > 51))))
 		return nullptr;
-	devices();
+	devices(codec);
 	HEVC_MF_ENC* enc = calloc(1, sizeof(HEVC_MF_ENC));
 	if (!enc)
 		return nullptr;
 	enc->log = log;
+	enc->codec = codec;
 	enc->width = width;
 	enc->height = height;
 	enc->kbps = (rate == HEVC_MF_ENC_VBR) ? kbps : 0;
@@ -748,15 +784,16 @@ static BOOL out_reserve(HEVC_MF_ENC* enc, size_t size)
 	return TRUE;
 }
 
-/* which NAL unit types the Annex B access unit has: bit n for type n (types 0..63) */
-static UINT64 nal_types(const BYTE* data, size_t size)
+/* which NAL unit types the Annex B access unit has: bit n for type n (HEVC 0..63, H.264 0..31) */
+static UINT64 nal_types(HEVC_MF_ENC_CODEC codec, const BYTE* data, size_t size)
 {
 	UINT64 types = 0;
 	for (size_t i = 0; i + 3 < size; i++)
 	{
 		if ((data[i] == 0) && (data[i + 1] == 0) && (data[i + 2] == 1))
 		{
-			types |= 1ull << ((data[i + 3] >> 1) & 0x3f);
+			const BYTE h = data[i + 3];
+			types |= 1ull << ((codec == HEVC_MF_ENC_H264) ? (h & 0x1f) : ((h >> 1) & 0x3f));
 			i += 2;
 		}
 	}
@@ -770,10 +807,19 @@ static BOOL is_annex_b(const BYTE* data, size_t size)
 }
 
 #define NAL_BIT(t) (1ull << (t))
-#define NAL_PARAMETER_SETS (NAL_BIT(HEVC_NAL_VPS) | NAL_BIT(HEVC_NAL_SPS) | NAL_BIT(HEVC_NAL_PPS))
 
-static BOOL is_irap(UINT64 types)
+/* the parameter sets a key picture needs in band: VPS, SPS and PPS; H.264: SPS and PPS */
+static UINT64 parameter_sets(HEVC_MF_ENC_CODEC codec)
 {
+	if (codec == HEVC_MF_ENC_H264)
+		return NAL_BIT(H264_NAL_SPS) | NAL_BIT(H264_NAL_PPS);
+	return NAL_BIT(HEVC_NAL_VPS) | NAL_BIT(HEVC_NAL_SPS) | NAL_BIT(HEVC_NAL_PPS);
+}
+
+static BOOL is_irap(HEVC_MF_ENC_CODEC codec, UINT64 types)
+{
+	if (codec == HEVC_MF_ENC_H264)
+		return (types & NAL_BIT(H264_NAL_IDR)) != 0;
 	for (unsigned t = HEVC_NAL_IRAP_FIRST; t <= HEVC_NAL_IRAP_LAST; t++)
 	{
 		if (types & NAL_BIT(t))
@@ -873,17 +919,17 @@ static BOOL collect(HEVC_MF_ENC* enc)
 	 * that keeps them in its output type only gets them put in front. */
 	UINT32 clean = 0;
 	(void)IMFSample_GetUINT32(ob.pSample, &sMFSampleExtension_CleanPoint, &clean);
-	const UINT64 types = nal_types(data, len);
-	const BOOL key = clean || is_irap(types);
-	const BOOL insert = key && ((types & NAL_PARAMETER_SETS) != NAL_PARAMETER_SETS) && enc->seqHdr;
-	const UINT64 have = types | (insert ? nal_types(enc->seqHdr, enc->seqHdrSize) : 0);
-	if ((enc->frames == 0) &&
-	    (!key || ((have & NAL_PARAMETER_SETS) != NAL_PARAMETER_SETS) || !is_annex_b(data, len)))
+	const UINT64 sets = parameter_sets(enc->codec);
+	const UINT64 types = nal_types(enc->codec, data, len);
+	const BOOL key = clean || is_irap(enc->codec, types);
+	const BOOL insert = key && ((types & sets) != sets) && enc->seqHdr;
+	const UINT64 have = types | (insert ? nal_types(enc->codec, enc->seqHdr, enc->seqHdrSize) : 0);
+	if ((enc->frames == 0) && (!key || ((have & sets) != sets) || !is_annex_b(data, len)))
 	{
-		WLog_Print(enc->log, WLOG_WARN,
-		           "%s: the first access unit is no IDR picture with VPS, SPS and PPS (NAL types "
-		           "0x%016" PRIX64 ")",
-		           enc->name, have);
+		WLog_Print(
+		    enc->log, WLOG_WARN,
+		    "%s: the first access unit is no IDR picture with %s (NAL types 0x%016" PRIX64 ")",
+		    enc->name, (enc->codec == HEVC_MF_ENC_H264) ? "SPS and PPS" : "VPS, SPS and PPS", have);
 		(void)IMFMediaBuffer_Unlock(buf);
 		goto fail;
 	}

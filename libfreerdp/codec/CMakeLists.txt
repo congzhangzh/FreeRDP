@@ -302,16 +302,17 @@ if(WITH_HEVC_VAAPI)
 endif()
 # Hardware HEVC 4:2:0 8-bit on Windows: a GPU's encoder behind Media Foundation (an asynchronous
 # hardware MFT, e.g. the NVIDIA HEVC Encoder MFT), the next encoder (x265, Kvazaar) the fallback and
-# the one for 4:4:4 and 10 bits. mfplat.dll is loaded at run time; on where AV1's MF encoder is.
+# the one for 4:4:4 and 10 bits. The same driver makes H.264 with the GPU's H.264 encoder MFT,
+# before Microsoft's software one. mfplat.dll is loaded at run time; on where AV1's MF encoder is.
 cmake_dependent_option(
-  WITH_HEVC_MF "[HEVC] encode 4:2:0 8-bit with a Media Foundation hardware encoder when the GPU can"
+  WITH_HEVC_MF "[HEVC] encode HEVC 4:2:0 8-bit and H.264 with a Media Foundation hardware encoder when the GPU can"
   ON "WITH_GFX_AZURE;WIN32" OFF
 )
 if(WITH_HEVC_MF)
   add_compile_definitions(WITH_HEVC_MF_ENCODE)
   list(APPEND CODEC_SRCS hevc_mf_enc.c hevc_mf_enc.h h264_mf_hevc.c)
   list(APPEND CODEC_LIBS ole32 oleaut32)
-  message(STATUS "HEVC encoder: Media Foundation hardware first (4:2:0 8-bit)")
+  message(STATUS "HEVC (4:2:0 8-bit) and H.264 encoders: Media Foundation hardware first")
 endif()
 # Hardware HEVC 4:2:0 8-bit on Windows through D3D12 Video Encode (FFmpeg's hevc_d3d12va): the thin
 # path to the GPU, before Media Foundation. Needs an FFmpeg built with d3d12va and that encoder.

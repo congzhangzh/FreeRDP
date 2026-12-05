@@ -392,7 +392,7 @@ char** freerdp_hevc_hardware_list(size_t* count)
 #endif
 #if defined(WITH_HEVC_MF_ENCODE)
 	{
-		const size_t mf = hevc_mf_enc_list(&names[n], ARRAYSIZE(names) - n);
+		const size_t mf = hevc_mf_enc_list(HEVC_MF_ENC_HEVC, &names[n], ARRAYSIZE(names) - n);
 		for (size_t x = n; x < n + mf; x++)
 			apis[x] = "Media Foundation";
 		n += mf;
