@@ -385,8 +385,9 @@ static void h264_last_decode_picture(H264_CONTEXT* h264)
 	if (h264->decoderNamed)
 		return;
 	h264->decoderNamed = TRUE;
-	freerdp_decode_choice_proven(h264->choice,
-	                             h264->decoderHardware == FREERDP_DECODE_HARDWARE_YES);
+	/* the picture's depth: a decoder opened for 10 bits (the client can) also takes 8-bit */
+	freerdp_decode_choice_proven_depth(
+	    h264->choice, h264->decoderHardware == FREERDP_DECODE_HARDWARE_YES, h264->bitDepth);
 	h264->lastDecode.hardware = freerdp_decode_choice_hardware(h264->choice);
 	h264->lastDecode.note = freerdp_decode_choice_note(h264->choice);
 }

@@ -411,6 +411,52 @@ static void test_choice(void)
 		freerdp_decode_choice_free(c);
 	}
 
+	/* The client opens HEVC for up to 10 bits wherever it can decode them (gfx.c), and the
+	 * server may still send 8-bit: the INFO line names what the first picture had (the macOS
+	 * session said "HEVC 10-bit decoder: VideoToolbox" on an 8-bit stream) */
+	{
+		const FREERDP_VIDEO_PROFILE hevc = profile(FREERDP_VIDEO_CODEC_HEVC, 420, 10);
+		FAKE_MACHINE m = { 0, { FREERDP_DECODER_VIDEOTOOLBOX } };
+		FREERDP_DECODE_CHOICE* c = freerdp_decode_choice_new_ex(
+		    nullptr, FREERDP_DECODE_PLATFORM_MACOS, &hevc, FALSE, FALSE);
+		const FREERDP_DECODER_ENTRY* e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e && (e->id == FREERDP_DECODER_VIDEOTOOLBOX));
+		log_reset();
+		freerdp_decode_choice_proven_depth(c, TRUE, 8);
+		CHECK(g_info == 1);
+		(void)printf("HEVC opened for 10 bits, 8-bit stream: %s\n", g_lastInfo);
+		CHECK(strcmp(g_lastInfo, "HEVC decoder: VideoToolbox on the fake GPU (hardware)") == 0);
+		/* the decoder is still the one opened for 10 bits: a reset keeps the choice */
+		CHECK(freerdp_decode_choice_profile(c)->bitDepth == 10);
+
+		/* the same decoder on a 10-bit stream says so */
+		freerdp_decode_choice_restart(c);
+		e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e && (e->id == FREERDP_DECODER_VIDEOTOOLBOX));
+		freerdp_decode_choice_proven_depth(c, TRUE, 10);
+		CHECK(g_info == 2);
+		CHECK(strcmp(g_lastInfo, "HEVC 10-bit decoder: VideoToolbox on the fake GPU (hardware)") ==
+		      0);
+		freerdp_decode_choice_free(c);
+
+		/* 4:4:4: "HEVC 4:4:4 decoder", not "HEVC 4:4:4 10-bit decoder", on an 8-bit stream */
+		const FREERDP_VIDEO_PROFILE hevc444 = profile(FREERDP_VIDEO_CODEC_HEVC, 444, 10);
+		c = freerdp_decode_choice_new_ex(nullptr, FREERDP_DECODE_PLATFORM_MACOS, &hevc444, FALSE,
+		                                 FALSE);
+		e = freerdp_decode_choice_select(c, fake_probe, &m);
+		CHECK(e && (e->id == FREERDP_DECODER_VIDEOTOOLBOX));
+		log_reset();
+		freerdp_decode_choice_proven_depth(c, TRUE, 8);
+		CHECK(strcmp(g_lastInfo, "HEVC 4:4:4 decoder: VideoToolbox on the fake GPU (hardware)") ==
+		      0);
+		/* 0: the profile's depth, as freerdp_decode_choice_proven() */
+		freerdp_decode_choice_restart(c);
+		e = freerdp_decode_choice_select(c, fake_probe, &m);
+		freerdp_decode_choice_proven_depth(c, TRUE, 0);
+		CHECK(strstr(g_lastInfo, "HEVC 4:4:4 10-bit decoder: VideoToolbox") == g_lastInfo);
+		freerdp_decode_choice_free(c);
+	}
+
 	/* Microsoft MF counts as hardware only with proof */
 	{
 		const FREERDP_VIDEO_PROFILE h264 = profile(FREERDP_VIDEO_CODEC_H264, 420, 8);
