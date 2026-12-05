@@ -1457,10 +1457,6 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 }
 
 #if defined(WITH_QUIC)
-/* QUIC's port before one port served TCP, RDP-UDP and QUIC: bare /quic answers older clients
- * there too, for a while */
-#define SHADOW_QUIC_OLD_PORT 3387
-
 /* one QUIC socket on host and qport (every address for nullptr); a failure says who holds it */
 WINPR_ATTR_NODISCARD
 static BOOL shadow_quic_open_port(rdpShadowServer* server, const char* host, UINT32 qport)
@@ -1482,20 +1478,12 @@ static BOOL shadow_quic_open_port(rdpShadowServer* server, const char* host, UIN
 }
 
 /* 0 (bare /quic): the TCP port, one port for TCP, RDP-UDP and QUIC (libfreerdp shares a port
- * its TCP listener uses), and SHADOW_QUIC_OLD_PORT for the clients that still dial it */
+ * its TCP listener uses) */
 WINPR_ATTR_NODISCARD
 static BOOL shadow_quic_open(rdpShadowServer* server, const char* host)
 {
 	const UINT32 qport = freerdp_settings_get_uint32(server->settings, FreeRDP_QuicPort);
-	if (qport != 0)
-		return shadow_quic_open_port(server, host, qport);
-	if (!shadow_quic_open_port(server, host, server->port))
-		return FALSE;
-	if ((server->port != SHADOW_QUIC_OLD_PORT) &&
-	    !shadow_quic_open_port(server, host, SHADOW_QUIC_OLD_PORT))
-		WLog_INFO(TAG, "QUIC: older clients dial UDP %d, which this server cannot serve",
-		          SHADOW_QUIC_OLD_PORT);
-	return TRUE;
+	return shadow_quic_open_port(server, host, (qport != 0) ? qport : server->port);
 }
 #endif
 

@@ -97,10 +97,7 @@
 #define SESMAN_SHADOW "freerdp-shadow-cli"
 #endif
 #define SOCKET_NAME "freerdp-sesman-shadow.sock"
-/* --quic without a port: the TCP one (--port), where a client's bare /quic goes. QUIC's port before
- * one port served both: with --udp the session manager also answers QUIC there, for a while, so
- * that older clients still reach it (its second door) */
-#define SESMAN_QUIC_OLD_PORT 3387
+/* --quic without a port: the TCP one (--port), where a client's bare /quic goes */
 #define SHADOW_UNIT "freerdp-sesman-shadow"
 #define GNOME_UNIT "freerdp-sesman-gnome"
 #define PLASMA_UNIT "freerdp-sesman-plasma"
@@ -1571,10 +1568,10 @@ typedef struct
 	int err[SESMAN_BIND_MAX];           /* and its errno (EADDRNOTAVAIL: not here yet) */
 #if defined(WITH_SHADOW_SESMAN_UDP)
 	freerdp_udp_listener* udp;
-	/* the TCP port's, and with --quic its port and the old one, each once */
-	UINT16 udpPort[3];
+	/* the TCP port's, and --quic's port if another */
+	UINT16 udpPort[2];
 	size_t udpPorts;
-	bool udpPortOpen[SESMAN_BIND_MAX][3];
+	bool udpPortOpen[SESMAN_BIND_MAX][2];
 #endif
 } Listeners;
 
@@ -1921,8 +1918,7 @@ static void usage(const char* self)
 	    "  --quic[=<port>]          each user's shadow server also serves RDP over QUIC on\n"
 	    "                           this UDP port (the TCP one: one port for TCP, RDP's UDP\n"
 	    "                           and QUIC), on --bind's addresses (not with --socket).\n"
-	    "                           With --udp the session manager relays it, and also\n"
-	    "                           answers on UDP 3387 for clients of the releases before.\n"
+	    "                           With --udp the session manager relays it.\n"
 	    "                           A TCP connection starts that server, so a client's first\n"
 	    "                           one is TCP: until a server serves QUIC, the session\n"
 	    "                           manager refuses QUIC, the client goes to TCP at once. One\n"
@@ -2136,15 +2132,8 @@ int main(int argc, char** argv)
 		if (cfg.quicRelay)
 		{
 			const long quicPort = strtol(cfg.quicPort, NULL, 10);
-			const long ports[] = { quicPort, SESMAN_QUIC_OLD_PORT };
-			for (size_t p = 0; p < sizeof(ports) / sizeof(ports[0]); p++)
-			{
-				bool known = false;
-				for (size_t q = 0; q < ls.udpPorts; q++)
-					known = known || (ls.udpPort[q] == (UINT16)ports[p]);
-				if (!known)
-					ls.udpPort[ls.udpPorts++] = (UINT16)ports[p];
-			}
+			if (quicPort != port) /* --quic's own port */
+				ls.udpPort[ls.udpPorts++] = (UINT16)quicPort;
 #if defined(WITH_SESMAN_QUIC)
 			/* until a shadow server serves QUIC, a client is refused at once (sesman_quic.h) */
 			if (sesman_quic_init())
@@ -2200,9 +2189,9 @@ int main(int argc, char** argv)
 	else
 		listeners_log_start(&cfg, &ls);
 	if (cfg.quicRelay)
-		logmsg("QUIC: on UDP %s (and %d for older clients), relayed to the first user's "
-		       "shadow server that serves it (after a first TCP connection starts it)",
-		       cfg.quicPort, SESMAN_QUIC_OLD_PORT);
+		logmsg("QUIC: on UDP %s, relayed to the first user's shadow server that serves it (after "
+		       "a first TCP connection starts it)",
+		       cfg.quicPort);
 	else if (cfg.quic[0])
 		logmsg("QUIC: each user's shadow server also listens on UDP %s on %s (after a first TCP "
 		       "connection starts it)",
