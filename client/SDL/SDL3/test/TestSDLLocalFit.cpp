@@ -123,6 +123,26 @@ static bool test_shadow_fit()
 	return true;
 }
 
+static bool test_one_to_one()
+{
+	/* the NUC's zero-copy round: /size:1280x720 without /dynamic-resolution is a fitted view,
+	 * but at the session's own size nothing is scaled: the GPU's video can be shown */
+	CHECK(sdl::hidpi::isOneToOne(sdl::hidpi::fit(1280, 720, 1280, 720, true)));
+	CHECK(sdl::hidpi::isOneToOne(sdl::hidpi::fit(1280, 720, 1280, 720, false)));
+	/* the user makes the window a little smaller, or larger: scaled */
+	CHECK(!sdl::hidpi::isOneToOne(sdl::hidpi::fit(1280, 720, 1100, 700, true)));
+	CHECK(!sdl::hidpi::isOneToOne(sdl::hidpi::fit(1280, 720, 1281, 721, true)));
+	/* a window wider than the session, the same height: the smaller ratio is 1, so pixel
+	 * for pixel, centred with bars beside */
+	const auto wide = sdl::hidpi::fit(1280, 720, 1400, 720, true);
+	CHECK(sdl::hidpi::isOneToOne(wide) && near(wide.offsetX, 60.0f) && near(wide.offsetY, 0.0f));
+	/* stretched (/smart-sizing) only when both axes match */
+	CHECK(!sdl::hidpi::isOneToOne(sdl::hidpi::fit(1280, 720, 1400, 720, false)));
+	/* no session or no window yet: fit() says 1:1 */
+	CHECK(sdl::hidpi::isOneToOne(sdl::hidpi::fit(0, 0, 1280, 720, true)));
+	return true;
+}
+
 static sdl::hidpi::DrawInput session(int32_t sw, int32_t sh, int32_t aw, int32_t ah)
 {
 	sdl::hidpi::DrawInput in;
@@ -237,8 +257,8 @@ static bool test_view_names()
 
 int main()
 {
-	if (!test_browser() || !test_stretch() || !test_empty() || !test_shadow_fit() || !test_draw() ||
-	    !test_pan() || !test_view_names())
+	if (!test_browser() || !test_stretch() || !test_empty() || !test_shadow_fit() ||
+	    !test_one_to_one() || !test_draw() || !test_pan() || !test_view_names())
 		return -1;
 	(void)printf("TestSDLLocalFit: OK\n");
 	return 0;

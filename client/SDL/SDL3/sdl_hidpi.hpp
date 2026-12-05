@@ -145,6 +145,11 @@ namespace sdl::hidpi
 	[[nodiscard]] Fit fit(int32_t sessionWidth, int32_t sessionHeight, int32_t windowWidth,
 	                      int32_t windowHeight, bool keepAspect);
 
+	/** @return true when a fit draws the session pixel for pixel: the window has the session's
+	 * size (a fixed-size window, /size without /dynamic-resolution, fits the session but at its
+	 * own size scales nothing), offsets or not */
+	[[nodiscard]] bool isOneToOne(const Fit& f);
+
 	/** How a session that is not the size the client asked for is shown (/sdl-view): a
 	 * server that keeps its own size (a Windows or Mac shadow server, one without Display
 	 * Control), or the moment between a layout sent and the server's answer. */
