@@ -974,15 +974,18 @@ static BOOL testHEVCBitDepthOption(void)
 			goto fail;
 		}
 		{
-			H264_CONTEXT* henc = h264_context_new(TRUE);
-			const BOOL tenEnc =
-			    henc && h264_context_set_option(henc, H264_CONTEXT_OPTION_HEVC, TRUE) &&
-			    h264_context_set_option(henc, H264_CONTEXT_OPTION_HEVC_BIT_DEPTH, 10);
-			h264_context_free(henc);
-			if (freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I420_10BIT, TRUE) != tenEnc)
+			/* an HEVC encoder as the server makes it (freerdp_hevc_context_new): a build without
+			 * an H.264 encoder (no OpenH264) has no h264_context_new(TRUE) to switch to HEVC */
+			FREERDP_HEVC_CONTEXT* henc = freerdp_hevc_context_new(TRUE);
+			const BOOL tenEnc = henc && freerdp_hevc_context_set_option(
+			                                henc, FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH, 10);
+			freerdp_hevc_context_free(henc);
+			const BOOL probe =
+			    freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I420_10BIT, TRUE);
+			if (probe != tenEnc)
 			{
 				(void)fprintf(stderr, "[%s] encoder probe says %d, an HEVC compressor %d\n",
-				              __func__, !tenEnc, tenEnc);
+				              __func__, probe, tenEnc);
 				goto fail;
 			}
 		}
