@@ -582,10 +582,11 @@ static BOOL transport_can_retry(const rdpContext* context, BOOL status)
 }
 
 #if defined(WITH_QUIC)
-/* QUIC first (UDP FreeRDP_QuicPort), TCP when nothing answers there. The certificate is verified
+/* QUIC first (UDP FreeRDP_QuicPort, 0: the connection's own port, which the server shares
+ * between TCP, RDP-UDP and QUIC), TCP when nothing answers there. The certificate is verified
  * here, as a TLS handshake would, before X.224 or anything else of RDP is sent. */
 static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const char* hostname,
-                                                 DWORD timeout, BOOL* fatal)
+                                                 UINT16 port, DWORD timeout, BOOL* fatal)
 {
 	rdpContext* context = transport_get_context(transport);
 	WINPR_ASSERT(context);
@@ -593,7 +594,9 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	WINPR_ASSERT(settings);
 	WINPR_ASSERT(fatal);
 
-	const UINT32 qport = freerdp_settings_get_uint32(settings, FreeRDP_QuicPort);
+	UINT32 qport = freerdp_settings_get_uint32(settings, FreeRDP_QuicPort);
+	if (qport == 0)
+		qport = port;
 	if ((qport == 0) || (qport > UINT16_MAX))
 		return nullptr;
 
@@ -825,7 +828,7 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 		if (!isProxyConnection && freerdp_settings_get_bool(settings, FreeRDP_QuicTransport))
 		{
 			BOOL fatal = FALSE;
-			layer = transport_connect_quic(transport, hostname, timeout, &fatal);
+			layer = transport_connect_quic(transport, hostname, port, timeout, &fatal);
 			if (fatal)
 				return FALSE; /* QUIC answered, but its certificate was refused: no TCP retry */
 		}
