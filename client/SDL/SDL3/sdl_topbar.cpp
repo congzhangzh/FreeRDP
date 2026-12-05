@@ -188,13 +188,25 @@ void SdlTopBarPainter::draw(sdl::topbar::TopBar& bar, int width, int height, flo
 	std::ignore = SDL_GetRenderDrawColor(_renderer, &r, &g, &b, &a);
 	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, SDL_BLENDMODE_BLEND);
 
-	logLayout(bar);
-	fill(_renderer, bar.bar(), 0x10, 0x14, 0x18, 0xE8);
-	drawItems(bar.items(), bar.hovered(), bar.asking());
-	if (bar.menuOpen())
+	if (bar.open())
 	{
-		fill(_renderer, bar.menu(), 0x10, 0x14, 0x18, 0xF0);
-		drawItems(bar.menuItems(), bar.menuHovered(), false);
+		logLayout(bar);
+		fill(_renderer, bar.bar(), 0x10, 0x14, 0x18, 0xE8);
+		drawItems(bar.items(), bar.hovered(), bar.asking());
+		if (bar.menuOpen())
+		{
+			fill(_renderer, bar.menu(), 0x10, 0x14, 0x18, 0xF0);
+			drawItems(bar.menuItems(), bar.menuHovered(), false);
+		}
+	}
+	/* the note, the bar shown or not */
+	if (!bar.noteText().empty())
+	{
+		sdl::topbar::Item note;
+		note.text = bar.noteText();
+		note.rect = bar.noteRect();
+		fill(_renderer, note.rect, 0x10, 0x14, 0x18, 0xF0);
+		drawItems({ note }, std::nullopt, false);
 	}
 
 	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, mode);

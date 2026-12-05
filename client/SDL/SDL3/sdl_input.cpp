@@ -18,7 +18,6 @@
  */
 
 #include "sdl_input.hpp"
-#include "sdl_topbar_model.hpp"
 #include "sdl_disp.hpp"
 #include "sdl_context.hpp"
 #include "sdl_utils.hpp"
@@ -579,7 +578,45 @@ bool sdlInput::extract(const std::string& token, uint32_t& key, uint32_t& value)
 	return freerdp_extract_key_value(token.c_str(), &key, &value);
 }
 
+namespace
+{
+	sdl::grab::Key tapKey(SDL_Scancode code)
+	{
+		switch (code)
+		{
+			case SDL_SCANCODE_LCTRL:
+			case SDL_SCANCODE_RCTRL:
+				return sdl::grab::Key::Ctrl;
+			case SDL_SCANCODE_LALT:
+			case SDL_SCANCODE_RALT:
+				return sdl::grab::Key::Alt;
+			default:
+				return sdl::grab::Key::Other;
+		}
+	}
+} // namespace
+
 bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+{
+	/* while grabbed, a lone Ctrl+Alt tap releases the grab; the tap itself reaches the server
+	 * (its Ctrl and Alt are let go of with the rest) */
+	const bool tap =
+	    _grabbed && _tap.key(tapKey(ev.scancode), ev.scancode, ev.type == SDL_EVENT_KEY_DOWN);
+	const bool rc = handleKey(ev);
+	if (tap)
+	{
+#if defined(__APPLE__)
+		const char* why = "a lone Ctrl+Option tap";
+#else
+		const char* why = "a lone Ctrl+Alt tap";
+#endif
+		if (!setGrab(ev.windowID, false, why))
+			return false;
+	}
+	return rc;
+}
+
+bool sdlInput::handleKey(const SDL_KeyboardEvent& ev)
 {
 	UINT32 rdp_scancode = scancode_to_rdp(ev.scancode);
 #if defined(_WIN32)
@@ -594,26 +631,33 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
 	 * before a modifier. */
 	const SDL_Keymod mods = ev.mod;
 
-	/* the top bar's Alt+Shift+Enter, before the hotkeys (their default mask, right Shift, would
-	 * take it for full screen): none of it reaches the server */
-	if ((_barKey != SDL_SCANCODE_UNKNOWN) && (ev.scancode == _barKey))
+	/* the client's own keys, before the hotkeys (their mask, right Shift by default, needs a
+	 * right Shift): Alt+Shift+Enter is full screen and back, Alt+Shift+G the grab, with either
+	 * Shift. None of them, their repeats or their release reaches the server. */
+	if ((_ownKey != SDL_SCANCODE_UNKNOWN) && (ev.scancode == _ownKey))
 	{
 		if (ev.type == SDL_EVENT_KEY_UP)
-			_barKey = SDL_SCANCODE_UNKNOWN;
+			_ownKey = SDL_SCANCODE_UNKNOWN;
 		return true;
 	}
-	if ((ev.type == SDL_EVENT_KEY_DOWN) && !ev.repeat &&
-	    sdl::topbar::TopBar::isKey((mods & SDL_KMOD_ALT) != 0, (mods & SDL_KMOD_SHIFT) != 0,
-	                               (mods & SDL_KMOD_CTRL) != 0, (mods & SDL_KMOD_GUI) != 0,
-	                               (ev.scancode == SDL_SCANCODE_RETURN) ||
-	                                   (ev.scancode == SDL_SCANCODE_KP_ENTER)))
+	if (_hotkeysEnabled && (ev.type == SDL_EVENT_KEY_DOWN) && !ev.repeat)
 	{
-		if (!keyboard_sync_state())
-			return false;
-		if (_sdl->topBarKey())
+		const sdl::grab::Mods own{ (mods & SDL_KMOD_ALT) != 0, (mods & SDL_KMOD_SHIFT) != 0,
+			                       (mods & SDL_KMOD_CTRL) != 0, (mods & SDL_KMOD_GUI) != 0 };
+		if (sdl::grab::isFullscreenKey(own, (ev.scancode == SDL_SCANCODE_RETURN) ||
+		                                        (ev.scancode == SDL_SCANCODE_KP_ENTER)))
 		{
-			_barKey = ev.scancode;
-			return true;
+			_ownKey = ev.scancode;
+			WLog_Print(_sdl->getWLog(), WLOG_INFO, "Alt+Shift+Enter pressed, %s full screen",
+			           _sdl->fullscreen() ? "leaving" : "entering");
+			if (!keyboard_sync_state())
+				return false;
+			return _sdl->toggleFullscreen();
+		}
+		if (sdl::grab::isGrabKey(own, ev.scancode == SDL_SCANCODE_G))
+		{
+			_ownKey = ev.scancode;
+			return toggleGrab(ev.windowID, "Alt+Shift+G");
 		}
 	}
 
@@ -650,9 +694,7 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
 			{
 				WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s+<%s> pressed, toggling grab state",
 				           masktostr(_hotkeyModmask).c_str(), sdl_scancode_name(_hotkeyGrab));
-				if (!keyboard_sync_state())
-					return false;
-				return keyboard_grab(ev.windowID, !_sdl->grabKeyboard());
+				return toggleGrab(ev.windowID, "the grab hotkey");
 			}
 			if (ev.scancode == _hotkeyDisconnect)
 			{
@@ -697,6 +739,15 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
 #endif
 
 	auto scancode = freerdp_keyboard_remap_key(_remapTable, rdp_scancode);
+	if (!sendKey(ev, scancode, mods))
+		return false;
+	/* what the server holds down, let go of when the grab is released */
+	_held.key(scancode, ev.type == SDL_EVENT_KEY_DOWN);
+	return true;
+}
+
+bool sdlInput::sendKey(const SDL_KeyboardEvent& ev, UINT32 scancode, SDL_Keymod mods)
+{
 #if defined(WITH_DEBUG_KBD)
 	{
 		const BOOL ex = RDP_SCANCODE_EXTENDED(scancode);
@@ -729,20 +780,6 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
 	                             "key event");
 }
 
-bool sdlInput::keyboard_grab(Uint32 windowID, bool enable)
-{
-	const auto window = _sdl->getWindowForId(windowID);
-	if (!window)
-		return false;
-
-	auto settings = _sdl->context()->settings;
-	auto kbd_enabled = freerdp_settings_get_bool(settings, FreeRDP_GrabKeyboard);
-	auto status = enable && kbd_enabled;
-	if (!_sdl->setGrabKeyboard(status))
-		WLog_Print(_sdl->getWLog(), WLOG_WARN, "Failed to ungrab keyboard");
-	return window->grabKeyboard(status);
-}
-
 bool sdlInput::mouse_focus(Uint32 windowID)
 {
 	if (_lastWindowID != windowID)
@@ -751,26 +788,138 @@ bool sdlInput::mouse_focus(Uint32 windowID)
 		auto window = _sdl->getWindowForId(windowID);
 		if (!window)
 			return _sdl->getRailChannelContext().ownsWindow(windowID);
-		if (!mouse_grab(windowID, true))
-			return false;
 		window->raise();
 	}
 	return true;
 }
 
-bool sdlInput::mouse_grab(Uint32 windowID, bool enable)
+bool sdlInput::grabbed() const
 {
-	auto cfg_enabled = freerdp_settings_get_bool(_sdl->context()->settings, FreeRDP_GrabMouse);
-	auto status = enable && cfg_enabled;
+	return _grabbed;
+}
+
+bool sdlInput::toggleGrab(Uint32 windowID, const char* why)
+{
+	if (!keyboard_sync_state())
+		return false;
+	return setGrab(windowID, !_grabbed, why);
+}
+
+bool sdlInput::setGrab(Uint32 windowID, bool on, const char* why)
+{
+	auto settings = _sdl->context()->settings;
+	if (!on)
+	{
+		if (!_grabbed)
+			return true;
+		/* the grab may have stayed with another window than the key's */
+		if (auto window = _sdl->getWindowForId(_grabWindow))
+		{
+			std::ignore = window->grabKeyboard(false);
+			std::ignore = window->grabMouse(false);
+		}
+		_grabbed = false;
+		_grabWindow = 0;
+		_tap.reset();
+		std::ignore = _sdl->setGrabKeyboard(false);
+		std::ignore = _sdl->setGrabMouse(false);
+		WLog_Print(_sdl->getWLog(), WLOG_INFO, "grab: released by %s", why);
+		return releaseHeld();
+	}
 
 	auto window = _sdl->getWindowForId(windowID);
 	if (!window)
 	{
-		WLog_Print(_sdl->getWLog(), WLOG_WARN, "Failed to grab mouse for window %" PRIu32,
-		           windowID);
-		return false;
+		WLog_Print(_sdl->getWLog(), WLOG_WARN,
+		           "grab: no session window %" PRIu32 " to grab (%s), nothing grabbed", windowID,
+		           why);
+		return true;
 	}
-	return _sdl->setGrabMouse(status);
+	if (_grabbed && (_grabWindow != windowID))
+	{
+		if (auto old = _sdl->getWindowForId(_grabWindow))
+		{
+			std::ignore = old->grabKeyboard(false);
+			std::ignore = old->grabMouse(false);
+		}
+	}
+	/* /grab-keyboard:off still keeps the keyboard; the mouse is the key's own choice */
+	const bool keyboard = freerdp_settings_get_bool(settings, FreeRDP_GrabKeyboard);
+	/* across the screens of /multimon in full screen the pointer goes from window to window:
+	 * confined to one it could never reach the others */
+	const bool confine = _sdl->confinesPointer();
+	if (!window->grabKeyboard(keyboard) || !window->grabMouse(confine))
+		WLog_Print(_sdl->getWLog(), WLOG_WARN, "grab: refused: %s", SDL_GetError());
+	_grabbed = true;
+	_grabWindow = windowID;
+	_tap.reset();
+	std::ignore = _sdl->setGrabKeyboard(keyboard);
+	std::ignore = _sdl->setGrabMouse(confine);
+#if defined(__APPLE__)
+	const char* release = "Ctrl+Option";
+#else
+	const char* release = "Ctrl+Alt";
+#endif
+	WLog_Print(_sdl->getWLog(), WLOG_INFO,
+	           "grab: keyboard %s, mouse %s, by %s; a lone %s tap or Alt+Shift+G releases it "
+	           "(SDL holds: keyboard %d, mouse %d)",
+	           keyboard ? "grabbed" : "not grabbed (/grab-keyboard:off)",
+	           confine ? "confined to the window" : "free across the screens", why, release,
+	           SDL_GetWindowKeyboardGrab(window->window()) ? 1 : 0,
+	           SDL_GetWindowMouseGrab(window->window()) ? 1 : 0);
+	_sdl->topBarNote(std::string(keyboard ? "Keyboard and mouse grabbed" : "Mouse grabbed") +
+	                 " \xC2\xB7 " + release + " releases");
+	return true;
+}
+
+bool sdlInput::regrab(Uint32 windowID)
+{
+	if (!_grabbed)
+		return true;
+	return setGrab(windowID, true, "the windows changing");
+}
+
+void sdlInput::buttonSent(uint16_t flag, bool extended, bool down, int32_t x, int32_t y,
+                          bool relative)
+{
+	_held.button(flag, extended, down);
+	_buttonX = x;
+	_buttonY = y;
+	_buttonRelative = relative;
+}
+
+bool sdlInput::releaseHeld()
+{
+	if (_held.empty())
+		return true;
+	const auto keys = _held.takeKeys();
+	const auto buttons = _held.takeButtons();
+	bool rc = true;
+	for (const auto key : keys)
+		rc &= sdl::utils::inputSent(
+		    _sdl->context(), _sdl->getWLog(),
+		    freerdp_input_send_keyboard_event_ex(_sdl->context()->input, FALSE, FALSE, key),
+		    "key release");
+	/* relative: no move with the release */
+	const auto x = _buttonRelative ? 0 : _buttonX;
+	const auto y = _buttonRelative ? 0 : _buttonY;
+	for (const auto& b : buttons)
+	{
+		if (b.extended)
+			rc &= sdl::utils::inputSent(_sdl->context(), _sdl->getWLog(),
+			                            freerdp_client_send_extended_button_event(
+			                                _sdl->common(), _buttonRelative, b.flag, x, y),
+			                            "button release");
+		else
+			rc &= sdl::utils::inputSent(
+			    _sdl->context(), _sdl->getWLog(),
+			    freerdp_client_send_button_event(_sdl->common(), _buttonRelative, b.flag, x, y),
+			    "button release");
+	}
+	WLog_Print(_sdl->getWLog(), WLOG_INFO,
+	           "grab: let go of %" PRIuz " key(s) and %" PRIuz " button(s) the server held down",
+	           keys.size(), buttons.size());
+	return rc;
 }
 
 sdlInput::sdlInput(SdlContext* sdl)

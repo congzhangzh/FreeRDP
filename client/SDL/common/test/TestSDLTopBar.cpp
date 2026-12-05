@@ -82,20 +82,13 @@ static int checkHidden()
 	return 0;
 }
 
-/* Alt+Shift+Enter shows and hides it; shown unpinned, it hides hideMs (3 s) later unless the
- * pointer is on it; a pinned bar hidden by the key is unpinned */
-static int checkKey()
+/* No key of its own (Alt+Shift+Enter is full screen, Boss Cong 2026-12-04): shown by a full
+ * screen change, unpinned it hides hideMs (3 s) later unless the pointer is on it */
+static int checkShown()
 {
 	CHECK(TopBar::hideMs == 3000);
-	CHECK(TopBar::isKey(true, true, false, false, true));
-	CHECK(!TopBar::isKey(true, false, false, false, true)); /* Alt+Enter: the server's */
-	CHECK(!TopBar::isKey(false, true, false, false, true)); /* Shift+Enter */
-	CHECK(!TopBar::isKey(true, true, true, false, true));   /* Ctrl too */
-	CHECK(!TopBar::isKey(true, true, false, true, true));   /* the GUI key too */
-	CHECK(!TopBar::isKey(true, true, false, false, false)); /* not Enter */
-
 	auto bar = laidOut();
-	CHECK(bar.toggle(10000) && bar.open() && !bar.pinned());
+	CHECK(bar.reveal(10000) && bar.open() && !bar.pinned());
 	CHECK(bar.drawsBar(true));
 	/* the pointer not on it: hides 3 s later, not before */
 	CHECK(bar.deadline() == 10000 + TopBar::hideMs);
@@ -105,20 +98,39 @@ static int checkKey()
 	CHECK(!bar.open() && !bar.drawsBar(true));
 
 	/* the pointer comes onto it: stays */
-	CHECK(bar.toggle(20000));
+	CHECK(bar.reveal(20000));
 	const auto box = bar.bar();
 	std::ignore = bar.motion(box.x + 1.0F, midY(box), 20500);
 	CHECK(!bar.deadline());
 	CHECK(!bar.tick(30000));
 	CHECK(bar.open());
-	/* the key again: hidden at once */
-	CHECK(bar.toggle(30001) && !bar.open());
+	return 0;
+}
 
-	/* pinned (/sdl-topbar:pin): the key hides it, unpinned; again shows it unpinned */
-	auto pinned = laidOut(true);
-	CHECK(pinned.toggle(0) && !pinned.open() && !pinned.pinned());
-	CHECK(pinned.toggle(100) && pinned.open() && !pinned.pinned());
-	CHECK(pinned.deadline() == 100 + TopBar::hideMs);
+/* The grab's note: drawn under the bar's row, the bar shown or not, gone noteMs later */
+static int checkNote()
+{
+	auto bar = laidOut();
+	CHECK(bar.noteText().empty() && !bar.drawsBar(true));
+	bar.note("Keyboard and mouse grabbed \xC2\xB7 Ctrl+Alt releases", 1000);
+	bar.layout(measure);
+	CHECK(!bar.open() && bar.drawsBar(true) && !bar.drawsBar(false));
+	const auto r = bar.noteRect();
+	CHECK((r.w > 0.0F) && (r.h > 0.0F) && (r.y >= bar.bar().h));
+	CHECK(std::fabs((r.x + r.w / 2.0F) - 640.0F) <= 1.0F);
+	/* a note takes no click: the session gets it */
+	CHECK(!bar.takes(r.x + 1.0F, midY(r)));
+	CHECK(bar.deadline() == 1000 + TopBar::noteMs);
+	CHECK(!bar.tick(1000 + TopBar::noteMs - 1));
+	CHECK(bar.tick(1000 + TopBar::noteMs));
+	CHECK(bar.noteText().empty() && !bar.drawsBar(true) && !bar.deadline());
+
+	/* with the bar shown, each keeps its own time */
+	CHECK(bar.reveal(5000));
+	bar.note("x", 5000);
+	CHECK(bar.deadline() == 5000 + TopBar::noteMs);
+	CHECK(bar.tick(5000 + TopBar::noteMs) && bar.open() && bar.noteText().empty());
+	CHECK(bar.tick(5000 + TopBar::hideMs) && !bar.open());
 	return 0;
 }
 
@@ -140,7 +152,7 @@ static int checkFullscreenReveal()
 static int checkHide()
 {
 	auto bar = laidOut();
-	std::ignore = bar.toggle(0);
+	std::ignore = bar.reveal(0);
 	const auto box = bar.bar();
 	CHECK(bar.covers(box.x + 1.0F, midY(box)));
 	CHECK(!bar.covers(box.x + 1.0F, box.y + box.h + 1.0F));
@@ -161,7 +173,7 @@ static int checkHide()
 
 	/* the pointer leaving the window counts as leaving the bar */
 	auto left = laidOut();
-	std::ignore = left.toggle(0);
+	std::ignore = left.reveal(0);
 	std::ignore = left.leave(50);
 	CHECK(left.tick(50 + TopBar::hideMs));
 	CHECK(!left.open());
@@ -376,7 +388,7 @@ static int checkEachWindow()
 {
 	auto bar = laidOut();
 	CHECK(!bar.drawsBar(true) && !bar.drawsBar(false));
-	std::ignore = bar.toggle(0);
+	std::ignore = bar.reveal(0);
 	CHECK(bar.drawsBar(true) && !bar.drawsBar(false));
 	auto pinned = laidOut(true);
 	CHECK(pinned.drawsBar(true) && !pinned.drawsBar(false));
@@ -436,9 +448,9 @@ int TestSDLTopBar(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	for (auto* check :
-	     { checkHidden, checkKey, checkFullscreenReveal, checkHide, checkItems, checkDisconnect,
-	       checkScreens, checkShortPair, checkNarrow, checkEachWindow, checkPlaces })
+	for (auto* check : { checkHidden, checkShown, checkNote, checkFullscreenReveal, checkHide,
+	                     checkItems, checkDisconnect, checkScreens, checkShortPair, checkNarrow,
+	                     checkEachWindow, checkPlaces })
 	{
 		const int rc = check();
 		if (rc != 0)

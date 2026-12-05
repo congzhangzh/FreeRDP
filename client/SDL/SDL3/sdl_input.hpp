@@ -30,6 +30,7 @@
 #include <SDL3/SDL.h>
 
 #include "sdl_types.hpp"
+#include "sdl_grab_model.hpp"
 
 class sdlInput
 {
@@ -49,9 +50,18 @@ class sdlInput
 
 	[[nodiscard]] bool handleEvent(const SDL_KeyboardEvent& ev);
 
-	[[nodiscard]] bool keyboard_grab(Uint32 windowID, bool enable);
 	[[nodiscard]] bool mouse_focus(Uint32 windowID);
-	[[nodiscard]] bool mouse_grab(Uint32 windowID, bool enable);
+
+	/** The grab, the user's choice: none at the start; Alt+Shift+G (or the grab hotkey) grabs
+	 * the keyboard and confines the mouse to the window, until a lone Ctrl+Alt tap or the key
+	 * again. Every release lets go of what the server holds down. */
+	[[nodiscard]] bool setGrab(Uint32 windowID, bool on, const char* why);
+	[[nodiscard]] bool toggleGrab(Uint32 windowID, const char* why);
+	[[nodiscard]] bool grabbed() const;
+	/** The windows changed (full screen, the /multimon windows): a grab moves to windowID */
+	[[nodiscard]] bool regrab(Uint32 windowID);
+	/** A button sent to the server (PTR_FLAGS_* or, extended, PTR_XFLAGS_*), at x,y */
+	void buttonSent(uint16_t flag, bool extended, bool down, int32_t x, int32_t y, bool relative);
 
 	[[nodiscard]] static BOOL keyboard_set_indicators(rdpContext* context, UINT16 led_flags);
 	[[nodiscard]] static BOOL keyboard_set_ime_status(rdpContext* context, UINT16 imeId,
@@ -68,6 +78,10 @@ class sdlInput
 	[[nodiscard]] static bool extract(const std::string& token, uint32_t& key, uint32_t& value);
 
 	[[nodiscard]] UINT32 scancode_to_rdp(Uint32 scancode);
+	[[nodiscard]] bool handleKey(const SDL_KeyboardEvent& ev);
+	[[nodiscard]] bool sendKey(const SDL_KeyboardEvent& ev, UINT32 scancode, SDL_Keymod mods);
+	/** Lets go of the keys and buttons the server holds down */
+	[[nodiscard]] bool releaseHeld();
 
 	SdlContext* _sdl = nullptr;
 	Uint32 _lastWindowID = 0;
@@ -82,8 +96,15 @@ class sdlInput
 	uint32_t _hotkeyDisconnect = 0;
 	uint32_t _hotkeyMinimize = 0;
 	uint32_t _hotkeyInfo = 0;
-	/* the Enter of the bar's Alt+Shift+Enter while it is down: its repeats and release are the
-	 * bar's too */
-	SDL_Scancode _barKey = SDL_SCANCODE_UNKNOWN;
+	/* the key of the client's own Alt+Shift+Enter or Alt+Shift+G while it is down: its repeats
+	 * and release are the client's too */
+	SDL_Scancode _ownKey = SDL_SCANCODE_UNKNOWN;
+	bool _grabbed = false;
+	Uint32 _grabWindow = 0;
+	sdl::grab::CtrlAltTap _tap;
+	sdl::grab::Held _held;
+	int32_t _buttonX = 0; /**< where the last button was sent, for its release */
+	int32_t _buttonY = 0;
+	bool _buttonRelative = false;
 	FREERDP_REMAP_TABLE* _remapTable = nullptr;
 };

@@ -86,12 +86,24 @@ class SdlContext
 
 	[[nodiscard]] bool fullscreen() const;
 	[[nodiscard]] bool toggleFullscreen();
-	/** SDL's thread, Alt+Shift+Enter: shows or hides the bar. @return false without a bar
-	 * (/sdl-topbar:off, RemoteApp): the key is not the client's then */
-	[[nodiscard]] bool topBarKey();
-	/** SDL's thread, entering full screen: a hidden bar shows for a while */
+	/** SDL's thread, entering or leaving full screen: a hidden bar shows for a while */
 	void topBarReveal();
+	/** SDL's thread, a short note under the bar's place (the grab's "Ctrl+Alt releases") */
+	void topBarNote(const std::string& text);
+	/** SDL's thread: a window entered or left full screen, whatever asked for it (the client,
+	 * the window manager): the bar shows, a lone window's state follows */
+	void fullscreenChanged(SDL_WindowID id, bool enter);
 	[[nodiscard]] bool setFullscreen(bool enter, bool forceOriginalDisplay = false);
+	/** SDL's thread, the /multimon windows (more than one) in or out of full screen. Out: ONE
+	 * normal window on the pointer's display shows all the server's screens side by side,
+	 * scaled, the others hidden; the server's layout stays (Boss Cong, 2026-12-04). In: full
+	 * screen on every display as at the start. */
+	void multimonFullscreen(bool enter, bool forceOriginalDisplay);
+	/** /multimon out of full screen: one window shows the whole session, no layout is sent */
+	[[nodiscard]] bool multimonWindowed() const;
+	/** The grab confines the pointer to the window: not across the /multimon windows in full
+	 * screen, which the pointer goes between */
+	[[nodiscard]] bool confinesPointer() const;
 
 	[[nodiscard]] bool setMinimized();
 
@@ -353,6 +365,9 @@ class SdlContext
 	std::queue<std::vector<SDL_Rect>> _queue;
 	/* SDL */
 	bool _fullscreen = false;
+	/* /multimon out of full screen: the window kept, the others hidden */
+	bool _multimonWindowed = false;
+	SDL_WindowID _multimonKept = 0;
 	bool _resizeable = false;
 	bool _grabMouse = false;
 	bool _grabKeyboard = false;

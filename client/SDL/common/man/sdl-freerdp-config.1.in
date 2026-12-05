@@ -48,7 +48,7 @@ use \fRKEYMOD_NONE\fR to disable hotkeys
 .RS 4
 .PP
 .RS 4
-Toggles client fullscreen state\&.
+Toggles client fullscreen state. Alt+Shift+Enter (either Shift) does it as well, and nothing else; neither reaches the remote system. With /multimon on several displays, leaving full screen gives one window on the display with the keyboard showing all the remote screens side by side, scaled, the remote layout unchanged; entering it again puts every screen back on its display\&.
 .br
 
 Default
@@ -112,11 +112,13 @@ A string as defined at
 .RS 4
 .PP
 .RS 4
-Toggles keyboard and mouse grab state.
+Toggles keyboard and mouse grab state. A session starts without a grab: the pointer over a window grabs nothing. Alt+Shift+G (either Shift) toggles it as well.
 .br
-If keyboard is grabbed the local system shortcuts do no longer work and are sent to the remote system.
+If keyboard is grabbed the local system shortcuts do no longer work and are sent to the remote system (unless /grab-keyboard:off).
 .br
-If the Mouse is grabbed (optional) local gesture detection does not work and the mouse might not be able to leave the RDP window. Mouse events are not altered.\&.
+The mouse is kept in the window while grabbed (not across the /multimon windows in full screen).
+.br
+A lone Ctrl+Alt tap (Ctrl+Option on macOS: both pressed and released, no other key between) also releases the grab; Ctrl+Alt with another key reaches the remote system. Every release lets go of the keys and buttons the remote system holds down.\&.
 .br
 
 Default
