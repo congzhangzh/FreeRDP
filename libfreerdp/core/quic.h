@@ -20,9 +20,8 @@
 #ifndef FREERDP_LIB_CORE_QUIC_H
 #define FREERDP_LIB_CORE_QUIC_H
 
-/* One QUIC connection (RFC 9000, TLS 1.3 inside, ALPN "rdp-quic/1") on UDP (a client's default
- * FreeRDP_QuicPort is 3387, 0 is the connection's own port); a server may share one port between
- * RDP-UDP and QUIC (udpother.h).
+/* One QUIC connection (RFC 9000, TLS 1.3 inside, ALPN "rdp-quic/1") on UDP, by default on the
+ * connection's own port (FreeRDP_QuicPort 0): RDP-UDP and QUIC share it (udpother.h).
  *
  * Batch 1: the whole RDP connection rides ONE bidirectional stream, the client's first (id 0),
  * byte for byte as on TCP: X.224, the login, MCS, everything. QUIC's TLS replaces RDP's outer TLS:
