@@ -44,6 +44,7 @@
 #include "../rdpudp.h"
 #include "../udplistener.h"
 #include "../udplistener_internal.h"
+#include "../udpother.h"
 #include "../../crypto/certificate.h"
 
 #if defined(WITH_WINPR_TOOLS)
@@ -563,6 +564,195 @@ static BOOL a_relay_forwards_both_directions(void)
 		closesocket((SOCKET)next[0]);
 	}
 	TEST(free_again);
+
+	freerdp_udp_listener_free(listener);
+	closesocket(client);
+	return TRUE;
+}
+
+/* A client's first QUIC datagram: an Initial (0xC0-0xCF, version 1) of 1200 bytes */
+#define QUIC_INITIAL_LENGTH 1200
+static void make_quic_initial(BYTE data[QUIC_INITIAL_LENGTH])
+{
+	memset(data, 0x5A, QUIC_INITIAL_LENGTH);
+	data[0] = 0xC3;
+	data[1] = 0;
+	data[2] = 0;
+	data[3] = 0;
+	data[4] = 1;
+}
+
+/* one message or datagram within ms, else -1 */
+static int recv_within(SOCKET sockfd, BYTE* data, size_t size, DWORD ms)
+{
+	u_long nonBlocking = 1;
+	if (_ioctlsocket(sockfd, FIONBIO, &nonBlocking) != 0)
+		return -1;
+	const UINT64 end = GetTickCount64() + ms;
+	do
+	{
+		const int rc = _recv(sockfd, (char*)data, WINPR_ASSERTING_INT_CAST(int, size), 0);
+		if (rc >= 0)
+			return rc;
+		Sleep(5);
+	} while (GetTickCount64() < end);
+	return -1;
+}
+
+static UINT16 local_port(SOCKET sockfd)
+{
+	struct sockaddr_in addr = { 0 };
+	socklen_t length = sizeof(addr);
+	if (_getsockname(sockfd, (struct sockaddr*)&addr, &length) != 0)
+		return 0;
+	return ntohs(addr.sin_port);
+}
+
+/* One port for RDP-UDP and QUIC (udpother.h): what is no RDP-UDP goes to the other relay, with
+ * its sender; a new sender only with a QUIC Initial; the relay sends only to the senders it
+ * heard; it ends with its socket and another may take its place. */
+static BOOL other_datagrams_go_to_one_relay_and_back(void)
+{
+	BYTE initial[QUIC_INITIAL_LENGTH] = WINPR_C_ARRAY_INIT;
+	BYTE message[UDPOTHER_HEADER + UDPFLOW_MAX_DATAGRAM + 1] = WINPR_C_ARRAY_INIT;
+	make_quic_initial(initial);
+
+	UINT16 port = 0;
+	const SOCKET server = open_server(&port);
+	TEST(server != INVALID_SOCKET);
+	freerdp_udp_listener* listener = freerdp_udp_listener_new();
+	TEST(listener);
+	TEST(freerdp_udp_listener_open_from_socket(listener, (int)server));
+	TEST(freerdp_udp_listener_start(listener));
+
+	int pair[2] = { -1, -1 };
+	TEST(freerdp_udp_socket_pair(pair));
+	TEST(freerdp_udp_listener_set_other(listener, pair[1]));
+	int second[2] = { -1, -1 };
+	TEST(freerdp_udp_socket_pair(second));
+	TEST(!freerdp_udp_listener_set_other(listener, second[1])); /* one relay at a time */
+	closesocket((SOCKET)second[0]);
+	closesocket((SOCKET)second[1]);
+
+	const SOCKET client = open_client(port);
+	TEST(client != INVALID_SOCKET);
+
+	/* a new sender with anything but a QUIC Initial is not heard */
+	BYTE junk[1300];
+	memset(junk, 0xC3, sizeof(junk));
+	junk[4] = 2; /* QUIC version 2 */
+	TEST(_send(client, (const char*)junk, sizeof(junk), 0) == sizeof(junk));
+	TEST(_send(client, (const char*)initial, 1199, 0) == 1199); /* too short */
+	TEST(recv_within((SOCKET)pair[0], message, sizeof(message), 200) < 0);
+
+	/* its Initial: to the relay, with the sender */
+	TEST(_send(client, (const char*)initial, sizeof(initial), 0) == sizeof(initial));
+	int rc = recv_within((SOCKET)pair[0], message, sizeof(message), 2000);
+	TEST(rc == UDPOTHER_HEADER + QUIC_INITIAL_LENGTH);
+	struct sockaddr_storage from = WINPR_C_ARRAY_INIT;
+	size_t fromLength = 0;
+	TEST(udpother_decode(message, (size_t)rc, &from, &fromLength));
+	TEST(from.ss_family == AF_INET);
+	TEST(ntohs(((struct sockaddr_in*)&from)->sin_port) == local_port(client));
+	TEST(memcmp(&message[UDPOTHER_HEADER], initial, sizeof(initial)) == 0);
+
+	/* then anything from it (a short header packet) */
+	const BYTE shortHeader[20] = { 0x41, 1, 2, 3 };
+	TEST(_send(client, (const char*)shortHeader, sizeof(shortHeader), 0) == sizeof(shortHeader));
+	rc = recv_within((SOCKET)pair[0], message, sizeof(message), 2000);
+	TEST(rc == UDPOTHER_HEADER + (int)sizeof(shortHeader));
+
+	/* back to it */
+	BYTE reply[UDPOTHER_HEADER + 4] = WINPR_C_ARRAY_INIT;
+	TEST(udpother_encode(reply, (const struct sockaddr*)&from, fromLength));
+	memcpy(&reply[UDPOTHER_HEADER], "back", 4);
+	TEST(_send((SOCKET)pair[0], (const char*)reply, sizeof(reply), 0) == sizeof(reply));
+	BYTE got[16] = WINPR_C_ARRAY_INIT;
+	TEST(recv_within(client, got, sizeof(got), 2000) == 4);
+	TEST(memcmp(got, "back", 4) == 0);
+
+	/* never to a client it did not hear from */
+	UINT16 unheardPort = 0;
+	const SOCKET unheard = open_server(&unheardPort);
+	TEST(unheard != INVALID_SOCKET);
+	struct sockaddr_in to = { 0 };
+	to.sin_family = AF_INET;
+	to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	to.sin_port = htons(unheardPort);
+	TEST(udpother_encode(reply, (const struct sockaddr*)&to, sizeof(to)));
+	TEST(_send((SOCKET)pair[0], (const char*)reply, sizeof(reply), 0) == sizeof(reply));
+	TEST(recv_within(unheard, got, sizeof(got), 200) < 0);
+	closesocket(unheard);
+
+	/* the relay ends with its socket; then another may take its place */
+	closesocket((SOCKET)pair[0]);
+	BOOL taken = FALSE;
+	for (size_t x = 0; !taken && (x < 200); x++)
+	{
+		TEST(freerdp_udp_socket_pair(pair));
+		taken = freerdp_udp_listener_set_other(listener, pair[1]);
+		if (!taken)
+		{
+			closesocket((SOCKET)pair[0]);
+			closesocket((SOCKET)pair[1]);
+			Sleep(5);
+		}
+	}
+	TEST(taken);
+	/* the old routes are gone: the known client must start again with an Initial */
+	TEST(_send(client, (const char*)shortHeader, sizeof(shortHeader), 0) == sizeof(shortHeader));
+	TEST(recv_within((SOCKET)pair[0], message, sizeof(message), 200) < 0);
+	TEST(_send(client, (const char*)initial, sizeof(initial), 0) == sizeof(initial));
+	TEST(recv_within((SOCKET)pair[0], message, sizeof(message), 2000) ==
+	     UDPOTHER_HEADER + QUIC_INITIAL_LENGTH);
+
+	freerdp_udp_listener_free(listener);
+	/* the listener closed its end: the relay's other end reads the end */
+	TEST(recv_within((SOCKET)pair[0], message, sizeof(message), 2000) == 0);
+	closesocket((SOCKET)pair[0]);
+	closesocket(client);
+	return TRUE;
+}
+
+static size_t answer_no(void* custom, const BYTE* data, size_t length, BYTE* out, size_t size)
+{
+	LONG* calls = custom;
+	(void)InterlockedIncrement(calls);
+	if ((length < 5) || (data[0] != 0xC3) || (size < 2))
+		return 0;
+	memcpy(out, "no", 2);
+	return 2;
+}
+
+/* Without a relay, a new sender's QUIC Initial gets the answer (the session manager's refusal);
+ * nothing else does */
+static BOOL a_quic_initial_is_answered_without_a_relay(void)
+{
+	BYTE initial[QUIC_INITIAL_LENGTH] = WINPR_C_ARRAY_INIT;
+	make_quic_initial(initial);
+	UINT16 port = 0;
+	const SOCKET server = open_server(&port);
+	TEST(server != INVALID_SOCKET);
+	freerdp_udp_listener* listener = freerdp_udp_listener_new();
+	TEST(listener);
+	TEST(freerdp_udp_listener_open_from_socket(listener, (int)server));
+	TEST(freerdp_udp_listener_start(listener));
+	LONG calls = 0;
+	freerdp_udp_listener_set_other_answer(listener, answer_no, &calls);
+
+	const SOCKET client = open_client(port);
+	TEST(client != INVALID_SOCKET);
+	BYTE got[16] = WINPR_C_ARRAY_INIT;
+	BYTE junk[1300];
+	memset(junk, 0x11, sizeof(junk));
+	TEST(_send(client, (const char*)junk, sizeof(junk), 0) == sizeof(junk));
+	TEST(recv_within(client, got, sizeof(got), 200) < 0);
+	TEST(InterlockedCompareExchange(&calls, 0, 0) == 0);
+
+	TEST(_send(client, (const char*)initial, sizeof(initial), 0) == sizeof(initial));
+	TEST(recv_within(client, got, sizeof(got), 2000) == 2);
+	TEST(memcmp(got, "no", 2) == 0);
+	TEST(InterlockedCompareExchange(&calls, 0, 0) == 1);
 
 	freerdp_udp_listener_free(listener);
 	closesocket(client);
@@ -1637,6 +1827,10 @@ int TestUdpListener(int argc, char* argv[])
 	if (!a_relay_forwards_both_directions())
 		goto out;
 	if (!many_clients_reach_their_own_flows())
+		goto out;
+	if (!other_datagrams_go_to_one_relay_and_back())
+		goto out;
+	if (!a_quic_initial_is_answered_without_a_relay())
 		goto out;
 	if (!removing_a_relay_ends_it())
 		goto out;

@@ -156,6 +156,31 @@ typedef struct s_udp_listener_relay
 	                functions. */
 } udpListenerRelay;
 
+/* The senders the "other" relay heard from (udpother.h): it sends only to them, from the socket and
+ * local address each last used. A full table forgets the routes idle the longest past
+ * UDPLISTENER_ROUTE_IDLE_MS; a new sender finds no place before that and is not heard. */
+#define UDPLISTENER_ROUTES 256
+#define UDPLISTENER_ROUTE_IDLE_MS 120000
+
+typedef struct
+{
+	struct sockaddr_storage addr;
+	size_t addrlen;
+	SOCKET sockfd; /* the listener's socket the sender's datagrams came in on */
+	udpLocalAddress local;
+	UINT64 seen; /* GetTickCount64() of its last datagram */
+} udpListenerRoute;
+
+/* The relay for the datagrams that are no RDP-UDP (udpother.h); one per listener, served by the
+ * relay thread. Everything but ending is under the listener's lock. */
+typedef struct
+{
+	SOCKET sockfd; /* INVALID_SOCKET: none; then otherAnswer, if set, answers a new sender */
+	LONG ending;   /* the relay thread ends it; access via Interlocked functions */
+	udpListenerRoute routes[UDPLISTENER_ROUTES];
+	size_t routeCount;
+} udpListenerOther;
+
 #if defined(_WIN32)
 typedef WSAPOLLFD udpPollFd;
 #else
@@ -185,6 +210,11 @@ struct rdp_udp_listener
 	LONG
 	    relayFailed; /* Relay thread stopped due to an error; access using Interlocked functions. */
 	SOCKET relayWake[2]; /* Write to [0] to wake the thread waiting on [1]. */
+
+	/* The datagrams no RDP-UDP flow takes: freerdp_udp_listener_set_other() */
+	udpListenerOther other;
+	FreeRDP_UdpOtherAnswerFn otherAnswer;
+	void* otherAnswerCustom;
 
 	HANDLE thread;
 	HANDLE wake;
@@ -282,5 +312,31 @@ FREERDP_LOCAL void udplistener_stop_relays(freerdp_udp_listener* listener);
 
 /** Closes relay sockets after fork, similar to freerdp_udp_listener_close_after_fork(). */
 FREERDP_LOCAL void udplistener_relays_close_after_fork(freerdp_udp_listener* listener);
+
+/** Starts the relay thread if it does not run. Caller must hold the lock. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL udplistener_start_relays(freerdp_udp_listener* listener);
+
+/** Wakes the relay thread to rebuild its poll set or end a relay. */
+FREERDP_LOCAL void udplistener_wake_relays(freerdp_udp_listener* listener);
+
+/* Functions implemented in udplistener_other.c */
+
+/** A datagram that belongs to no RDP-UDP flow and is no SYN: to the "other" relay
+ *  (freerdp_udp_listener_set_other()) when its sender has a route or it is a QUIC Initial, else
+ *  to otherAnswer when no relay is set. Caller holds the lock. */
+FREERDP_LOCAL void udplistener_other_receive(freerdp_udp_listener* listener,
+                                             const udpListenerSocket* sock,
+                                             const struct sockaddr_storage* addr, size_t addrlen,
+                                             const udpLocalAddress* local, const BYTE* data,
+                                             size_t length);
+
+/** The relay thread: sends what the other relay wrote, to the clients it heard from.
+ *  @return FALSE when the relay ended (udplistener_other_end() next) */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL udplistener_other_forward(freerdp_udp_listener* listener);
+
+/** Ends the other relay: closes its socket and forgets its routes. */
+FREERDP_LOCAL void udplistener_other_end(freerdp_udp_listener* listener);
 
 #endif /* End of FREERDP_LIB_CORE_UDPLISTENER_INTERNAL_H */

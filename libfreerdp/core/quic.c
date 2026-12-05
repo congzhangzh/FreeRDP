@@ -50,9 +50,17 @@
 #include "../crypto/certificate.h"
 #include "../crypto/privatekey.h"
 #include "transport.h"
+#include "udpother.h"
 #include "quic.h"
 
 #define TAG FREERDP_TAG("core.quic")
+
+#if !defined(MSG_NOSIGNAL)
+#define MSG_NOSIGNAL 0
+#endif
+#if !defined(MSG_DONTWAIT)
+#define MSG_DONTWAIT 0
+#endif
 
 #define QUIC_SCID_LEN 18          /* our connection IDs */
 #define QUIC_MAX_CONNS 64         /* per listener */
@@ -136,6 +144,10 @@ struct rdp_quic_conn
 struct quic_engine
 {
 	BOOL server;
+	/* server: datagrams come and go through a relay socket (udpother.h), not a UDP socket of
+	 * its own; relayClosed once its other end closed */
+	BOOL relay;
+	BOOL relayClosed;
 	quicCc cc; /* server: for the clients that name none; client: its own */
 	SOCKET sock;
 	HANDLE sockEvent;
@@ -926,6 +938,18 @@ static void quic_engine_send(quicEngine* e, const ngtcp2_path* path, const uint8
 		return;
 	const int n = WINPR_ASSERTING_INT_CAST(int, len);
 	int rc = 0;
+	if (e->relay)
+	{
+		BYTE message[UDPOTHER_HEADER + QUIC_PKT];
+		if ((len > QUIC_PKT) || !udpother_encode(message, (const struct sockaddr*)path->remote.addr,
+		                                         (size_t)path->remote.addrlen))
+			return;
+		memcpy(&message[UDPOTHER_HEADER], buf, len);
+		rc = _send(e->sock, (const char*)message, n + UDPOTHER_HEADER, MSG_NOSIGNAL);
+		if (rc != n + UDPOTHER_HEADER)
+			WLog_DBG(TAG, "relay send of %d bytes: %d (error %d)", n, rc, WSAGetLastError());
+		return;
+	}
 	if (e->server)
 		rc = _sendto(e->sock, (const char*)buf, n, 0, path->remote.addr,
 		             WINPR_ASSERTING_INT_CAST(int, path->remote.addrlen));
@@ -1231,8 +1255,28 @@ static void quic_engine_receive(quicEngine* e)
 	{
 		struct sockaddr_storage from = WINPR_C_ARRAY_INIT;
 		int fromLen = sizeof(from);
-		const int n =
-		    _recvfrom(e->sock, (char*)buf, sizeof(buf), 0, (struct sockaddr*)&from, &fromLen);
+		int n = 0;
+		if (e->relay)
+		{
+			/* a message: the header naming the client, then its datagram */
+			n = _recv(e->sock, (char*)buf, sizeof(buf), MSG_DONTWAIT);
+			if (n == 0)
+			{
+				WLog_WARN(TAG, "the relay for RDP over QUIC closed: no new QUIC connections");
+				e->relayClosed = TRUE;
+				return;
+			}
+			if (n < 0)
+				return;
+			size_t len = 0;
+			if (((size_t)n <= UDPOTHER_HEADER) || !udpother_decode(buf, (size_t)n, &from, &len))
+				continue;
+			fromLen = (int)len;
+			n -= UDPOTHER_HEADER;
+			memmove(buf, &buf[UDPOTHER_HEADER], (size_t)n);
+		}
+		else
+			n = _recvfrom(e->sock, (char*)buf, sizeof(buf), 0, (struct sockaddr*)&from, &fromLen);
 		if (n <= 0)
 		{
 			const int err = (n < 0) ? WSAGetLastError() : 0;
@@ -1386,8 +1430,10 @@ static DWORD WINAPI quic_engine_thread(LPVOID arg)
 
 	for (;;)
 	{
-		HANDLE events[] = { e->stopEvent, e->sockEvent, e->wakeEvent };
-		const DWORD status = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, timeout);
+		/* a closed relay stays readable: it is not waited on any more */
+		HANDLE events[] = { e->stopEvent, e->wakeEvent, e->sockEvent };
+		const DWORD count = e->relayClosed ? 2 : ARRAYSIZE(events);
+		const DWORD status = WaitForMultipleObjects(count, events, FALSE, timeout);
 		if (status == WAIT_OBJECT_0)
 			break;
 		if (status == WAIT_FAILED)
@@ -1397,7 +1443,8 @@ static DWORD WINAPI quic_engine_thread(LPVOID arg)
 		}
 		(void)ResetEvent(e->wakeEvent);
 		(void)WSAResetEvent(e->sockEvent);
-		quic_engine_receive(e);
+		if (!e->relayClosed)
+			quic_engine_receive(e);
 		timeout = quic_engine_service(e);
 
 		/* a client engine ends with its connection */
@@ -1718,8 +1765,8 @@ static BOOL quic_engine_server_tls(quicEngine* e, const rdpSettings* settings)
 	return SSL_CTX_check_private_key(e->sslCtx) == 1;
 }
 
-rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
-                                   const rdpSettings* settings)
+/* a server engine with its TLS and congestion control, no socket yet */
+static rdpQuicListener* quic_listener_alloc(const rdpSettings* settings)
 {
 	WINPR_ASSERT(settings);
 
@@ -1728,8 +1775,46 @@ rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
 		return nullptr;
 	quicEngine* e = listener->engine = quic_engine_new(TRUE);
 	if (!e || !quic_cc_choose(settings, &e->cc) || !quic_engine_server_tls(e, settings))
-		goto fail;
+	{
+		quic_listener_free(listener);
+		return nullptr;
+	}
 	e->cc.named = FALSE; /* the server's /quic-cc is level 2: a client's name comes first */
+	return listener;
+}
+
+rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings)
+{
+	rdpQuicListener* listener = quic_listener_alloc(settings);
+	if (!listener)
+		return nullptr;
+	quicEngine* e = listener->engine;
+	e->relay = TRUE;
+	e->sock = (SOCKET)fd;
+	/* every connection's path has this one local address: the relay knows the real ones */
+	struct sockaddr_in* local = (struct sockaddr_in*)&e->local;
+	local->sin_family = AF_INET;
+	e->localLen = sizeof(*local);
+	if (!quic_engine_start(e))
+	{
+		e->sock = INVALID_SOCKET; /* the caller keeps fd */
+		quic_listener_free(listener);
+		return nullptr;
+	}
+	WLog_INFO(TAG,
+	          "listening for RDP over QUIC through a relay (ALPN %s, congestion control %s (%s) "
+	          "unless a client names one, ngtcp2 %s)",
+	          QUIC_ALPN_NAME, quic_cc_name(e->cc.code), e->cc.from, ngtcp2_version(0)->version_str);
+	return listener;
+}
+
+rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
+                                   const rdpSettings* settings)
+{
+	rdpQuicListener* listener = quic_listener_alloc(settings);
+	if (!listener)
+		return nullptr;
+	quicEngine* e = listener->engine;
 
 	{
 		char service[16] = WINPR_C_ARRAY_INIT;

@@ -142,6 +142,7 @@ set(${MODULE_PREFIX}_SRCS
     window.h
     listener.c
     listener.h
+    listener_quic.h
     peer.c
     peer.h
     display.c
@@ -182,6 +183,8 @@ if(WITH_RDPEUDP)
       udplistener.c
       udplistener_internal.h
       udplistener_relay.c
+      udplistener_other.c
+      udpother.h
       udpflow.c
       udpsocket.c
       multitransport_server.c
