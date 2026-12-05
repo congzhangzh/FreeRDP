@@ -1942,6 +1942,22 @@ BOOL freerdp_gpu_picture_export(WINPR_ATTR_UNUSED const FREERDP_GPU_PICTURE* pic
 {
 	return FALSE;
 }
+
+BOOL freerdp_gpu_picture_to_rgb(WINPR_ATTR_UNUSED const FREERDP_GPU_PICTURE* picture,
+                                WINPR_ATTR_UNUSED const RECTANGLE_16* rects,
+                                WINPR_ATTR_UNUSED UINT32 numRects, WINPR_ATTR_UNUSED BYTE* dst,
+                                WINPR_ATTR_UNUSED UINT32 dstFormat,
+                                WINPR_ATTR_UNUSED UINT32 dstStride)
+{
+	return FALSE;
+}
+
+BOOL freerdp_gpu_picture_probe(char* why, size_t size)
+{
+	if (why && (size > 0))
+		(void)_snprintf(why, size, "this build has no VA-API decoder through FFmpeg");
+	return FALSE;
+}
 #endif
 
 void free_h264_metablock(RDPGFX_H264_METABLOCK* meta)

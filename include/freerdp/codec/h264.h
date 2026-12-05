@@ -249,6 +249,24 @@ extern "C"
 	FREERDP_API BOOL freerdp_gpu_picture_export(const FREERDP_GPU_PICTURE* picture,
 	                                            FREERDP_GPU_PLANE planes[2]);
 
+	/** @brief The picture's rectangles read back and converted to RGB as the CPU path does
+	 *  (avc420_decompress): for a picture the client could not draw on the GPU, so that no
+	 *  update is lost
+	 *  @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_gpu_picture_to_rgb(const FREERDP_GPU_PICTURE* picture,
+	                                            const RECTANGLE_16* rects, UINT32 numRects,
+	                                            BYTE* dst, UINT32 dstFormat, UINT32 dstStride);
+
+	/** @brief Whether this machine's VA-API device can hand a surface over (vaExportSurfaceHandle
+	 *  of an NV12 surface), asked once before a session decides to keep its pictures on the GPU
+	 *  @param why what was found, either way, for the log
+	 *  @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_gpu_picture_probe(char* why, size_t size);
+
 	/** @brief /codec-list: ask every H.264 or HEVC decoder of this build, in the order a session
 	 *  tries them, whether it takes a 1920x1080 stream of the profile (each opened, then closed)
 	 *  @param hevc HEVC, else H.264 (AVC420; AVC444 is two of them)
