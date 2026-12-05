@@ -1330,6 +1330,10 @@ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
 			h264->decoderHardware = FREERDP_DECODE_HARDWARE_YES;
 			h264->yuv444 = FALSE;
 			h264->bitDepth = h264->gpuPicture->info.bitDepth;
+			/* the picture's size, as a read-back picture gives it: the regions are checked
+			 * against it (h264.c, a picture smaller than the surface), 0x0 refused every one */
+			h264->YUVWidth = WINPR_ASSERTING_INT_CAST(UINT32, sys->hwVideoFrame->width);
+			h264->YUVHeight = WINPR_ASSERTING_INT_CAST(UINT32, sys->hwVideoFrame->height);
 			rc = 1;
 			goto fail;
 		}
