@@ -135,9 +135,9 @@ int main(int argc, char** argv)
 #endif
 #if defined(WITH_QUIC)
 		{ "quic", COMMAND_LINE_VALUE_OPTIONAL, "[<port>|sesman]", nullptr, nullptr, -1, nullptr,
-		  "[experimental] Also listen for RDP over QUIC on UDP <port> (default: the TCP port, one "
-		  "port for TCP, RDP-UDP and QUIC; our own transport, clients ask with /quic). sesman: "
-		  "through the session manager's UDP port (it passes that)" },
+		  "[experimental] Also listen for RDP over QUIC on UDP <port> (default 3387; our own "
+		  "transport, clients ask with /quic:3387). sesman: through the session manager's UDP "
+		  "port, one port for TCP, RDP-UDP and QUIC (it passes that)" },
 		{ "quic-address", COMMAND_LINE_VALUE_REQUIRED, "<address>[,<address>...]", nullptr, nullptr,
 		  -1, nullptr,
 		  "[experimental] With /ipc-socket: the addresses QUIC listens on (IPv6 in brackets; "
