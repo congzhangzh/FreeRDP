@@ -66,6 +66,8 @@ void udplistener_stop_relays(freerdp_udp_listener* listener)
 		listener->relayWake[x] = INVALID_SOCKET;
 	}
 
+	udplistener_other_end(listener);
+
 	EnterCriticalSection(&listener->lock);
 	udpListenerRelay* relays = listener->relays;
 	listener->relays = nullptr;
@@ -95,6 +97,12 @@ void udplistener_relays_close_after_fork(freerdp_udp_listener* listener)
 		if (sockfd != INVALID_SOCKET)
 			closesocket(sockfd);
 	}
+	{
+		const SOCKET sockfd = listener->other.sockfd;
+		listener->other.sockfd = INVALID_SOCKET;
+		if (sockfd != INVALID_SOCKET)
+			closesocket(sockfd);
+	}
 	for (udpListenerRelay* relay = listener->relays; relay; relay = relay->next)
 	{
 		const SOCKET sockfd = relay->sockfd;
@@ -104,7 +112,7 @@ void udplistener_relays_close_after_fork(freerdp_udp_listener* listener)
 	}
 }
 
-static void udplistener_wake_relays(freerdp_udp_listener* listener)
+void udplistener_wake_relays(freerdp_udp_listener* listener)
 {
 	WINPR_ASSERT(listener);
 	if (_send(listener->relayWake[0], "", 0, MSG_NOSIGNAL) < 0)
@@ -206,7 +214,7 @@ static DWORD WINAPI udplistener_relay_thread(LPVOID arg)
 	while (InterlockedCompareExchange(&listener->relayStop, 0, 0) == 0)
 	{
 		EnterCriticalSection(&listener->lock);
-		size_t count = 1;
+		size_t count = 2; /* the wake-up socket and the other relay */
 		for (const udpListenerRelay* relay = listener->relays; relay; relay = relay->next)
 			count++;
 		if (count > capacity)
@@ -231,6 +239,14 @@ static DWORD WINAPI udplistener_relay_thread(LPVOID arg)
 		udpsocket_poll_set(&fds[0], listener->relayWake[1]);
 		polled[0] = nullptr;
 		size_t used = 1;
+		/* the other relay (udplistener_other.c) at [1] when there is one */
+		const BOOL other = (listener->other.sockfd != INVALID_SOCKET);
+		if (other)
+		{
+			udpsocket_poll_set(&fds[used], listener->other.sockfd);
+			polled[used++] = nullptr;
+		}
+		const size_t first = used;
 		for (udpListenerRelay* relay = listener->relays; relay; relay = relay->next)
 		{
 			udpsocket_poll_set(&fds[used], relay->sockfd);
@@ -257,7 +273,12 @@ static DWORD WINAPI udplistener_relay_thread(LPVOID arg)
 			{
 			}
 		}
-		for (size_t x = 1; x < used; x++)
+		if (other && ((InterlockedCompareExchange(&listener->other.ending, 0, 0) != 0) ||
+		              ((fds[1].revents != 0) && !udplistener_other_forward(listener))))
+			udplistener_other_end(listener);
+		else if (!other && (InterlockedCompareExchange(&listener->other.ending, 0, 0) != 0))
+			udplistener_other_end(listener);
+		for (size_t x = first; x < used; x++)
 		{
 			udpListenerRelay* relay = polled[x];
 			const BOOL ending = (InterlockedCompareExchange(&relay->ending, 0, 0) != 0);
@@ -287,9 +308,7 @@ static DWORD WINAPI udplistener_relay_thread(LPVOID arg)
 	return 0;
 }
 
-/* Caller must hold the lock. */
-WINPR_ATTR_NODISCARD
-static BOOL udplistener_start_relays(freerdp_udp_listener* listener)
+BOOL udplistener_start_relays(freerdp_udp_listener* listener)
 {
 	WINPR_ASSERT(listener);
 

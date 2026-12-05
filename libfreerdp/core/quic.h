@@ -20,7 +20,8 @@
 #ifndef FREERDP_LIB_CORE_QUIC_H
 #define FREERDP_LIB_CORE_QUIC_H
 
-/* One QUIC connection (RFC 9000, TLS 1.3 inside, ALPN "rdp-quic/1") on UDP, port 3387 by default.
+/* One QUIC connection (RFC 9000, TLS 1.3 inside, ALPN "rdp-quic/1") on UDP, by default on the
+ * connection's own port: RDP-UDP and QUIC share it (udpother.h).
  *
  * Batch 1: the whole RDP connection rides ONE bidirectional stream, the client's first (id 0),
  * byte for byte as on TCP: X.224, the login, MCS, everything. QUIC's TLS replaces RDP's outer TLS:
@@ -87,6 +88,14 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
 	                                                 const rdpSettings* settings);
+
+	/** @brief server: RDP over QUIC through a relay socket instead of a UDP socket of its own: each
+	 * message on fd is a client's datagram with a header naming the client (udpother.h), from the
+	 * UDP listener that owns the port (freerdp_udp_listener_set_other()). The listener owns fd on
+	 * success. */
+	WINPR_ATTR_MALLOC(quic_listener_free, 1)
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings);
 
 	/** @brief set while a connection waits in quic_listener_accept() */
 	WINPR_ATTR_NODISCARD
