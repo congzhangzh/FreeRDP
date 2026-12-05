@@ -26,7 +26,8 @@
  *
  * A device's flow: Activate Device, Stream List, Media Type List (the choice); then, while an
  * app reads the virtual camera (or always, when the sink can't tell), Start Streams and Sample
- * Requests, kept ceil(fps * RTT) + 1 outstanding (at most 4); each sample is decoded, scaled
+ * Requests, kept ceil(fps * (3 * RTT + 300 ms)) + 1 outstanding (at most 32, see
+ * shadow_camera_pacing_outstanding); each sample is decoded, scaled
  * into the camera's size and written to the sink. When no app has read it for 500 ms, Stop
  * Streams: the client's camera goes off, the owner stays, the still comes back.
  *
