@@ -1457,19 +1457,14 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 }
 
 #if defined(WITH_QUIC)
-/* a standalone shadow server's QUIC port without /quic:<port> */
-#define SHADOW_QUIC_DEFAULT_PORT 3387
+/* QUIC's port before one port served TCP, RDP-UDP and QUIC: bare /quic answers older clients
+ * there too, for a while */
+#define SHADOW_QUIC_OLD_PORT 3387
 
-/* one QUIC socket on host (every address for nullptr); a failure says who holds the port */
+/* one QUIC socket on host and qport (every address for nullptr); a failure says who holds it */
 WINPR_ATTR_NODISCARD
-static BOOL shadow_quic_open(rdpShadowServer* server, const char* host)
+static BOOL shadow_quic_open_port(rdpShadowServer* server, const char* host, UINT32 qport)
 {
-	/* 0 (no /quic:<port>): 3387 for now. A shadow server serving its own connections binds RDP-UDP
-	 * on its TCP port, so QUIC cannot share that port until it is relayed in-process as the
-	 * session manager relays it (sesman.c --udp); clients then dial /quic:3387. */
-	UINT32 qport = freerdp_settings_get_uint32(server->settings, FreeRDP_QuicPort);
-	if (qport == 0)
-		qport = SHADOW_QUIC_DEFAULT_PORT;
 	if (server->listener->OpenQuic &&
 	    server->listener->OpenQuic(server->listener, host, (UINT16)qport, server->settings))
 	{
@@ -1484,6 +1479,23 @@ static BOOL shadow_quic_open(rdpShadowServer* server, const char* host)
 	else
 		WLog_WARN(TAG, "QUIC: UDP %s:%" PRIu32 " cannot be opened", host ? host : "*", qport);
 	return FALSE;
+}
+
+/* 0 (bare /quic): the TCP port, one port for TCP, RDP-UDP and QUIC (libfreerdp shares a port
+ * its TCP listener uses), and SHADOW_QUIC_OLD_PORT for the clients that still dial it */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_quic_open(rdpShadowServer* server, const char* host)
+{
+	const UINT32 qport = freerdp_settings_get_uint32(server->settings, FreeRDP_QuicPort);
+	if (qport != 0)
+		return shadow_quic_open_port(server, host, qport);
+	if (!shadow_quic_open_port(server, host, server->port))
+		return FALSE;
+	if ((server->port != SHADOW_QUIC_OLD_PORT) &&
+	    !shadow_quic_open_port(server, host, SHADOW_QUIC_OLD_PORT))
+		WLog_INFO(TAG, "QUIC: older clients dial UDP %d, which this server cannot serve",
+		          SHADOW_QUIC_OLD_PORT);
+	return TRUE;
 }
 #endif
 
