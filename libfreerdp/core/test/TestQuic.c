@@ -23,6 +23,7 @@
 
 #include <winpr/crt.h>
 #include <winpr/environment.h>
+#include <winpr/interlocked.h>
 #include <winpr/sysinfo.h>
 #include <winpr/thread.h>
 #include <winpr/winsock.h>
@@ -279,6 +280,144 @@ out:
 	return rc;
 }
 
+/* A UDP relay between the client and the listener whose client side closes for a moment: the
+ * client's datagrams then meet a closed port, and its host answers ICMP "port unreachable", which
+ * a connected socket reports as an error of a later send or receive (ECONNREFUSED, on Windows
+ * WSAECONNRESET), as a route flapping on a mesh VPN does to a client far away. */
+typedef struct
+{
+	UINT16 front;   /* the port the client connects to */
+	UINT16 back;    /* the listener's */
+	size_t closeAt; /* close the client side once this many client bytes went through */
+	DWORD closedMs; /* for this long */
+	volatile LONG stop;
+	BOOL closed; /* it was closed and opened again */
+} proxyArgs;
+
+static SOCKET proxy_socket(UINT16 port)
+{
+	SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (s == INVALID_SOCKET)
+		return s;
+	struct sockaddr_in a = WINPR_C_ARRAY_INIT;
+	a.sin_family = AF_INET;
+	a.sin_port = htons(port);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(s, (struct sockaddr*)&a, sizeof(a)) != 0)
+	{
+		closesocket(s);
+		return INVALID_SOCKET;
+	}
+	return s;
+}
+
+static DWORD WINAPI proxy_thread(LPVOID arg)
+{
+	proxyArgs* a = arg;
+	BYTE buf[65536];
+	SOCKET front = proxy_socket(a->front);
+	SOCKET back = proxy_socket(0);
+	struct sockaddr_in server = WINPR_C_ARRAY_INIT;
+	server.sin_family = AF_INET;
+	server.sin_port = htons(a->back);
+	server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	struct sockaddr_in peer = WINPR_C_ARRAY_INIT;
+	BOOL havePeer = FALSE;
+	size_t fromClient = 0;
+	if ((front == INVALID_SOCKET) || (back == INVALID_SOCKET) ||
+	    (connect(back, (struct sockaddr*)&server, sizeof(server)) != 0))
+		goto out;
+
+	while (!a->stop)
+	{
+		if (!a->closed && (fromClient >= a->closeAt))
+		{
+			closesocket(front);
+			Sleep(a->closedMs);
+			front = proxy_socket(a->front);
+			if (front == INVALID_SOCKET)
+				goto out;
+			a->closed = TRUE;
+		}
+		fd_set rset;
+		FD_ZERO(&rset);
+		FD_SET(front, &rset);
+		FD_SET(back, &rset);
+		struct timeval tv = { 0, 20000 };
+		const int maxfd = (int)((front > back) ? front : back);
+		if (select(maxfd + 1, &rset, nullptr, nullptr, &tv) <= 0)
+			continue;
+		if (FD_ISSET(front, &rset))
+		{
+			struct sockaddr_in from = WINPR_C_ARRAY_INIT;
+			socklen_t fromLen = sizeof(from);
+			const int n =
+			    (int)recvfrom(front, (char*)buf, sizeof(buf), 0, (struct sockaddr*)&from, &fromLen);
+			if (n > 0)
+			{
+				peer = from;
+				havePeer = TRUE;
+				fromClient += (size_t)n;
+				(void)send(back, (const char*)buf, n, 0);
+			}
+		}
+		if (FD_ISSET(back, &rset))
+		{
+			const int n = (int)recv(back, (char*)buf, sizeof(buf), 0);
+			if ((n > 0) && havePeer)
+				(void)sendto(front, (const char*)buf, n, 0, (struct sockaddr*)&peer, sizeof(peer));
+		}
+	}
+out:
+	if (front != INVALID_SOCKET)
+		closesocket(front);
+	if (back != INVALID_SOCKET)
+		closesocket(back);
+	return 0;
+}
+
+/* the connection is up, and its port closes for a moment on the client's way: the client carries
+ * on (it dropped its connection there, silently, and the server ended it 30 s later) */
+static int run_port_closed(rdpQuicListener* listener, UINT16 port, X509* serverCert)
+{
+	int rc = -1;
+	proxyArgs args = WINPR_C_ARRAY_INIT;
+	args.back = port;
+	args.closeAt = 1024u * 1024u;
+	args.closedMs = 300;
+	HANDLE thread = nullptr;
+	for (int attempt = 0; (attempt < 10) && !thread; attempt++)
+	{
+		UINT32 r = 0;
+		(void)winpr_RAND(&r, sizeof(r));
+		args.front = (UINT16)(20000u + (r % 15000u));
+		SOCKET probe = proxy_socket(args.front);
+		if (probe == INVALID_SOCKET)
+			continue;
+		closesocket(probe);
+		thread = CreateThread(nullptr, 0, proxy_thread, &args, 0, nullptr);
+	}
+	if (!thread)
+		return -1;
+	Sleep(50);
+	if (run_echo(listener, args.front, serverCert, 0.0) != 0)
+		(void)fprintf(stderr,
+		              "the port closed for %" PRIu32 " ms: the connection did not carry on\n",
+		              args.closedMs);
+	else if (!args.closed)
+		(void)fprintf(stderr, "the relay never closed its port\n");
+	else
+	{
+		printf("the port closed for %" PRIu32 " ms in the middle: the connection carried on\n",
+		       args.closedMs);
+		rc = 0;
+	}
+	(void)InterlockedExchange(&args.stop, 1);
+	(void)WaitForSingleObject(thread, 5000);
+	(void)CloseHandle(thread);
+	return rc;
+}
+
 static BOOL same(const char* a, const char* b)
 {
 	return (!a && !b) || (a && b && (strcmp(a, b) == 0));
@@ -477,6 +616,8 @@ int TestQuic(int argc, char* argv[])
 	if (run_echo(listener, port, serverCert, 0.0) != 0)
 		goto out;
 	if (run_echo(listener, port, serverCert, 3.0) != 0)
+		goto out;
+	if (run_port_closed(listener, port, serverCert) != 0)
 		goto out;
 	if (run_cc_levels(listener, port, settings) != 0)
 		goto out;

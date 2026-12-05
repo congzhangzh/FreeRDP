@@ -148,7 +148,8 @@ struct quic_engine
 	 * its own; relayClosed once its other end closed */
 	BOOL relay;
 	BOOL relayClosed;
-	quicCc cc; /* server: for the clients that name none; client: its own */
+	UINT32 softErrors; /* client: socket errors carried through once the connection was up */
+	quicCc cc;         /* server: for the clients that name none; client: its own */
 	SOCKET sock;
 	HANDLE sockEvent;
 	HANDLE wakeEvent;
@@ -932,6 +933,28 @@ static BOOL quic_is_refused(int err)
 	return (err == WSAECONNREFUSED) || (err == WSAECONNRESET);
 }
 
+/* A client's socket error, once its connection is up: an ICMP error for an earlier datagram (port,
+ * host or network unreachable, a route that flaps on a mesh VPN, a server port closed for a
+ * moment) comes back as the error of a later send or receive on a connected socket. Before the
+ * handshake it means nothing answers there, and the client gives up at once (TCP fallback). Once
+ * the connection is up it costs that one datagram, which QUIC resends: ICMP errors are soft ([RFC
+ * 8085] 5.2), TCP carries on through them too, and the idle timeout ends a path that stays
+ * broken. Dropping the connection there left the client silent, without a word in its log, until
+ * the server's idle timeout closed it 30 s later. TRUE: carry on. */
+static BOOL quic_client_error_is_soft(quicEngine* e, int err)
+{
+	if (e->server || (e->nconns == 0) || !e->conns[0]->handshakeDone)
+		return FALSE;
+	if (e->softErrors++ == 0)
+		WLog_INFO(TAG,
+		          "UDP: the network reported error %d for a datagram; the QUIC connection "
+		          "carries on (QUIC resends what was lost)",
+		          err);
+	else
+		WLog_DBG(TAG, "UDP: network error %d, carried on (%" PRIu32 " so far)", err, e->softErrors);
+	return TRUE;
+}
+
 static void quic_engine_send(quicEngine* e, const ngtcp2_path* path, const uint8_t* buf, size_t len)
 {
 	if (quic_lose())
@@ -961,7 +984,8 @@ static void quic_engine_send(quicEngine* e, const ngtcp2_path* path, const uint8
 	/* a connected client socket reports the ICMP "port unreachable" of an earlier datagram on
 	 * the next send or receive: nothing listens there, so give up now (the caller falls back to
 	 * TCP) instead of after the handshake timeout */
-	if (!e->server && (rc < 0) && quic_is_refused(err) && (e->nconns > 0))
+	if (!e->server && (rc < 0) && quic_is_refused(err) && (e->nconns > 0) &&
+	    !quic_client_error_is_soft(e, err))
 	{
 		WLog_DBG(TAG, "UDP: connection refused (ICMP port unreachable)");
 		quic_conn_set_closed(e->conns[0]);
@@ -1250,6 +1274,7 @@ fail:
 static void quic_engine_receive(quicEngine* e)
 {
 	uint8_t buf[65536];
+	size_t softErrors = 0;
 
 	for (;;)
 	{
@@ -1287,6 +1312,14 @@ static void quic_engine_receive(quicEngine* e)
 			{
 				if ((err != WSAEWOULDBLOCK) && (err != WSAEINTR) && (e->nconns > 0))
 				{
+					/* the error was for an earlier datagram: read on, the next one may be there
+					 * (a bounded number of times: one error per ICMP message) */
+					if (quic_client_error_is_soft(e, err))
+					{
+						if (++softErrors < 64)
+							continue;
+						return;
+					}
 					/* nothing listens there (ICMP port unreachable on a connected socket) */
 					WLog_DBG(TAG, "UDP receive error %d", err);
 					quic_conn_set_closed(e->conns[0]);
