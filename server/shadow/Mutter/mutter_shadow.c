@@ -1649,6 +1649,20 @@ static void mutter_on_process(void* data)
 #define MUTTER_WHOLE_FRAME_PAUSE_MS 30
 #define MUTTER_WHOLE_FRAME_MIN_MS 500
 
+static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter);
+
+/* A button the libei pointer holds down in GNOME */
+static BOOL mutter_pointer_buttons_down(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	EnterCriticalSection(&mutter->eiLock);
+	const BOOL down =
+	    mutter->ei && mutter->pointer && mutter->pointerReady && (mutter->pointerButtons != 0);
+	LeaveCriticalSection(&mutter->eiLock);
+	return down;
+}
+
 static DWORD mutter_whole_frame_timeout(const mutterOutput* output, DWORD timeout)
 {
 	WINPR_ASSERT(output);
@@ -1667,21 +1681,49 @@ static void mutter_whole_frame_check(mutterOutput* output)
 		if (now < output->wholeFrameResumeAt)
 			return;
 		output->wholeFrameResumeAt = 0;
+		/* a button pressed during the pause: the resume replaces the pointer (below) */
+		mutter_release_pointer_buttons(output->mutter);
 		if (output->stream && (pw_stream_set_active(output->stream, true) < 0))
 			WLog_WARN(TAG, "output %" PRIu32 ": the stream does not stream again", output->index);
 		return;
+	}
+	if (output->wholeFrameWaits && !output->gapPending)
+	{
+		WLog_INFO(TAG,
+		          "output %" PRIu32 ": the whole frame that waited for the mouse buttons is not "
+		          "needed any more: a picture came",
+		          output->index);
+		output->wholeFrameWaits = FALSE;
 	}
 	if (!output->gapPending || !output->stream || (now - output->gapAt < MUTTER_GAP_WAIT_MS))
 		return;
 	if (output->wholeFrameAt && (now - output->wholeFrameAt < MUTTER_WHOLE_FRAME_MIN_MS))
 		return;
 
+	/* The stream streaming again makes Mutter replace the libei pointer (its virtual source
+	 * tells the viewports changed), and Mutter removes the old one without releasing what it
+	 * holds: a button down on it stays down in GNOME's seat, which then drops every later press
+	 * of that button as a repeat, and clicks die until our libei connection closes. So the
+	 * whole frame waits for the button-up (the client's, or the release when it leaves). */
+	if (mutter_pointer_buttons_down(output->mutter))
+	{
+		if (!output->wholeFrameWaits)
+			WLog_INFO(TAG,
+			          "output %" PRIu32 ": a whole frame waits until the mouse buttons are up "
+			          "(asking for one replaces Mutter's pointer)",
+			          output->index);
+		output->wholeFrameWaits = TRUE;
+		return;
+	}
+
 	output->gapPending = FALSE;
 	output->wholeFrameAt = now;
 	WLog_INFO(TAG,
 	          "output %" PRIu32 ": frames Mutter recorded were lost (%" PRIu64 " to %" PRIu64
-	          ") and no picture came after them: asking Mutter for a whole frame",
-	          output->index, output->gapFrom, output->gapTo);
+	          ") and no picture came after them: asking Mutter for a whole frame%s",
+	          output->index, output->gapFrom, output->gapTo,
+	          output->wholeFrameWaits ? " (it waited for the mouse buttons to be up)" : "");
+	output->wholeFrameWaits = FALSE;
 	if (pw_stream_set_active(output->stream, false) < 0)
 	{
 		WLog_WARN(TAG, "output %" PRIu32 ": the stream cannot be paused", output->index);
@@ -2181,8 +2223,6 @@ static BOOL mutter_layout_load(MUTTER_LAYOUT* layout)
  * away and starts one for each new monitor; any output may hold the client's primary (in a
  * remote desktop session a stopped stream ends only itself, not the session). The rects move
  * into the desktop (no negative positions), each output copies to its rect. */
-static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter);
-
 static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYOUT* layout)
 {
 	WINPR_ASSERT(mutter);
@@ -2943,10 +2983,10 @@ static void mutter_pointer_button(mutterShadowSubsystem* mutter, uint32_t button
 	}
 }
 
-/* Releases the buttons pressed on the pointer before a monitor change: Mutter then replaces the
- * pointer, a button-up sent to the new one does not release what the old one pressed, and the
- * button stays down in GNOME (a drag that never ends; a run showed it). A drag across a layout
- * change ends there. */
+/* Releases the buttons pressed on the pointer before a monitor change or a stream that streams
+ * again: Mutter then replaces the pointer, a button-up sent to the new one does not release what
+ * the old one pressed, and the button stays down in GNOME (a drag that never ends; a run showed
+ * it). A drag across a layout change ends there. */
 static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter)
 {
 	WINPR_ASSERT(mutter);
@@ -2959,7 +2999,8 @@ static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter)
 		{
 			if ((pressed & (1u << i)) == 0)
 				continue;
-			WLog_DBG(TAG, "button 0x%" PRIx32 " released before the monitors change", BTN_LEFT + i);
+			WLog_DBG(TAG, "button 0x%" PRIx32 " released before Mutter replaces the pointer",
+			         BTN_LEFT + i);
 			mutter_pointer_button(mutter, BTN_LEFT + i, FALSE);
 		}
 	}
