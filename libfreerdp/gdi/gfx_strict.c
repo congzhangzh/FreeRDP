@@ -71,7 +71,9 @@ static void codec_name(const GFX_STRICT* strict, UINT32 codec, char* name, size_
 			(void)_snprintf(name, size, "AV2%s", chroma_name(strict, codec, strict->av2444));
 			break;
 		case RDPGFX_CODEC_ORDER_AV1:
-			(void)_snprintf(name, size, "AV1%s", chroma_name(strict, codec, strict->av1444));
+			(void)_snprintf(name, size, "AV1%s%s", chroma_name(strict, codec, strict->av1444),
+			                (strict->av1Depth == 10) ? " 10-bit"
+			                                         : ((strict->av1Depth == 8) ? " 8-bit" : ""));
 			break;
 		case RDPGFX_CODEC_ORDER_HEVC:
 			(void)_snprintf(name, size, "HEVC%s%s", chroma_name(strict, codec, strict->hevc444),
@@ -114,6 +116,7 @@ BOOL gfx_strict_init(GFX_STRICT* strict, const rdpSettings* settings)
 	strict->hevcDepth = freerdp_settings_get_uint32(settings, FreeRDP_GfxHEVCBitDepth);
 	strict->av1444 =
 	    av1Named && (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV1Profile) == 1);
+	strict->av1Depth = freerdp_settings_get_uint32(settings, FreeRDP_GfxAV1BitDepth);
 	strict->av2444 =
 	    av2Named && (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile) == 1);
 
@@ -150,8 +153,17 @@ static BOOL caps_carry(const GFX_STRICT* strict, UINT32 codec, UINT32 version, U
 #endif
 		case RDPGFX_CODEC_ORDER_AV1:
 #if defined(WITH_GFX_AV1)
+		{
+			/* the depth by the server's own bit (a server older than it echoes the client's
+			 * SUPPORTED and NAMED, never CONFIRMED) */
+			const BOOL ten = (flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
+			if ((strict->av1Depth == 10) && !ten)
+				return FALSE;
+			if ((strict->av1Depth == 8) && ten)
+				return FALSE;
 			return (version == RDPGFX_CAPVERSION_FRDP_1) &&
 			       (!strict->av1444 || ((flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0));
+		}
 #else
 			return FALSE;
 #endif
@@ -190,7 +202,10 @@ static void describe_caps(UINT32 version, UINT32 flags, char* offers, size_t siz
 #if defined(WITH_GFX_AV1)
 	if (version == RDPGFX_CAPVERSION_FRDP_1)
 	{
-		join(offers, size, ", ", i444 ? "AV1 4:4:4 and 4:2:0" : "AV1 4:2:0");
+		const BOOL ten = (flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
+		join(offers, size, ", ",
+		     i444 ? (ten ? "AV1 4:4:4 and 4:2:0 10-bit" : "AV1 4:4:4 and 4:2:0 8-bit")
+		          : (ten ? "AV1 4:2:0 10-bit" : "AV1 4:2:0 8-bit"));
 		return;
 	}
 #endif

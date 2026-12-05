@@ -45,6 +45,7 @@ typedef struct
 	BOOL av1444;
 	BOOL av2444;
 	UINT32 hevcDepth;   /**< 0 (none named), 8 or 10 */
+	UINT32 av1Depth;    /**< 0 (none named), 8 or 10 */
 	UINT32 version;     /**< the confirmed caps set */
 	UINT32 flags;       /**< and its flags */
 	UINT32 losslessRun; /**< large lossless frames in a row */

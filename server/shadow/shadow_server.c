@@ -281,7 +281,9 @@ static BOOL shadow_server_parse_av_mode(const char* text, UINT32* mode)
 /* /codec:<codec>:<key>:<value>[,<codec>:<key>:<value>...], for the codecs built in:
  *   h264: rate-control:vbr|cqp, bitrate:<kbit/s>, qp:<0-51>
  *   av1: rate-control:vbr|cbr|cq|q, bitrate:<kbit/s>, cq-level:<0-63>, threads:<0-64>,
- *        cpu-used:<0-12>, tile-columns:<0-6> (log2)
+ *        cpu-used:<0-12>, tile-columns:<0-6> (log2), bit-depth:8|10 (left out: 8-bit unless a
+ *        client names 10-bit; 10: 10-bit to every client that decodes it; 8: 8-bit for all, a
+ *        client that names 10 is refused)
  *   av2: rate-control:vbr|cbr|cq|q, bitrate:<kbit/s>, qp:<0-255>, threads:<1-64>,
  *        cpu-used:<0-10>, tile-columns:<0-6> (log2), dpb-size:<1-16>, fixed-qp:on|off (on: every
  *        frame at qp, in q mode whatever rate-control says)
@@ -304,6 +306,7 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 	UINT32 av1Threads = server->AV1Threads;
 	UINT32 av1Speed = server->AV1Speed;
 	UINT32 av1TileColumns = server->AV1TileColumns;
+	UINT32 av1BitDepth = server->AV1BitDepth;
 #endif
 #if defined(WITH_GFX_AV2)
 	UINT32 av2Mode = (UINT32)server->AV2RateControlMode;
@@ -366,6 +369,15 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 				ok = shadow_server_parse_u32(v, 0, 12, &av1Speed);
 			else if ((v = shadow_server_after(rest, "tile-columns:")) != nullptr)
 				ok = shadow_server_parse_u32(v, 0, 6, &av1TileColumns);
+			else if ((v = shadow_server_after(rest, "bit-depth:")) != nullptr)
+			{
+				if (strcmp(v, "8") == 0)
+					av1BitDepth = 8;
+				else if (strcmp(v, "10") == 0)
+					av1BitDepth = 10;
+				else
+					ok = FALSE;
+			}
 			else
 				ok = FALSE;
 		}
@@ -439,6 +451,17 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 
 	if (!ok)
 		return FALSE;
+#if defined(WITH_GFX_AV1)
+	if ((av1BitDepth == 10) &&
+	    !freerdp_codec_supported(nullptr, FREERDP_CODEC_AV1_I420_10BIT, TRUE))
+	{
+		WLog_ERR(TAG, "av1:bit-depth:10: this server has no 10-bit AV1 encoder (libaom built "
+		              "without high bit depth, or no libaom), so it does not start: a bit depth "
+		              "you name is never swapped for another. Use av1:bit-depth:8, or leave the "
+		              "bit depth out (8-bit unless a client names 10).");
+		return FALSE;
+	}
+#endif
 #if defined(WITH_GFX_AZURE)
 	/* a bit depth named is kept or the server does not start (the owner, 2026-12-02: "once
 	 * specified, no fallback"); left out, 10-bit is a ceiling and an 8-bit encoder sends 8-bit */
@@ -462,6 +485,7 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 	server->AV1Threads = av1Threads;
 	server->AV1Speed = av1Speed;
 	server->AV1TileColumns = av1TileColumns;
+	server->AV1BitDepth = av1BitDepth;
 #endif
 #if defined(WITH_GFX_AV2)
 	server->AV2RateControlMode = (FREERDP_AV2_RATECONTROL)av2Mode;

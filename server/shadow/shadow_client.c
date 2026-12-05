@@ -54,6 +54,9 @@
 #include "shadow_autodetect.h"
 #include "shadow_stats_ipc.h"
 #include "shadow_caps_order.h"
+#if defined(WITH_GFX_AV1)
+#include "shadow_gfx_av1_caps.h"
+#endif
 #if defined(WITH_GFX_AZURE)
 #include "shadow_gfx_caps.h"
 #include "shadow_encoder_info.h"
@@ -1462,6 +1465,23 @@ static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpSha
 					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
 				if ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) != 0)
 					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
+
+				/* the depth: CONFIRMED only from here, the client's own bits cleared */
+				const BOOL i444 =
+				    (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0;
+				const BOOL encodes10 = freerdp_codec_supported(
+				    nullptr, i444 ? FREERDP_CODEC_AV1_I444_10BIT : FREERDP_CODEC_AV1_I420_10BIT,
+				    TRUE);
+				const char* why = nullptr;
+				pdu.capsSet->flags = shadow_gfx_av1_confirm_flags(
+				    currentCaps->flags, pdu.capsSet->flags, client->server->AV1BitDepth,
+				    encodes10, &why);
+				const BOOL ten = (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
+				const BOOL named = (currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_NAMED) != 0;
+				WLog_Print(WLog_Get(TAG), (named && !ten) ? WLOG_WARN : WLOG_INFO,
+				           "AV1 to this client: %s %s (%s)%s", i444 ? "4:4:4" : "4:2:0",
+				           ten ? "10-bit" : "8-bit", why ? why : "",
+				           (named && !ten) ? "; the client ends the session" : "");
 			}
 #endif
 #if defined(WITH_GFX_AV2)
@@ -2023,9 +2043,12 @@ static BOOL shadow_client_send_av1(rdpShadowClient* client, const BYTE* pSrcData
 	INT32 rc = 0;
 	RDPGFX_AVC420_BITMAP_STREAM avc420 = WINPR_C_ARRAY_INIT;
 
-	UINT32 flags = FREERDP_CODEC_AV1_I444;
-	if ((client->confirmedCaps.flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) != 0)
-		flags = FREERDP_CODEC_AV1_I420;
+	/* the chroma and the depth this client's confirm said */
+	const BOOL i444 = (client->confirmedCaps.flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0;
+	const BOOL ten = (client->confirmedCaps.flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
+	UINT32 flags = i444 ? FREERDP_CODEC_AV1_I444 : FREERDP_CODEC_AV1_I420;
+	if (ten)
+		flags = i444 ? FREERDP_CODEC_AV1_I444_10BIT : FREERDP_CODEC_AV1_I420_10BIT;
 
 	if (shadow_encoder_prepare(encoder, flags) < 0)
 	{

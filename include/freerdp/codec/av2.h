@@ -23,6 +23,7 @@
 #include <freerdp/types.h>
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/codec/decode_result.h>
+#include <freerdp/codec/decode_order.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -192,6 +193,15 @@ extern "C"
 	 */
 	WINPR_ATTR_MALLOC(freerdp_av2_context_free, 1)
 	FREERDP_API FREERDP_AV2_CONTEXT* freerdp_av2_context_new(BOOL Compressor);
+
+	/** @brief /codec-list: ask the AV2 decoders of this build, in the order a session tries
+	 *  them, whether they take an 8-bit 1920x1080 stream of @p chroma (420 or 444)
+	 *  @return the number of decoders asked (more than max: results holds the first max)
+	 *  @since version 3.35.0
+	 */
+	FREERDP_API size_t freerdp_av2_decoder_probe_all(UINT32 chroma,
+	                                                 FREERDP_DECODE_PROBE_RESULT* results,
+	                                                 size_t max);
 
 #ifdef __cplusplus
 }

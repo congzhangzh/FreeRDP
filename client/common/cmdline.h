@@ -239,7 +239,7 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "],mask:<value>,small-cache[:on|off],thin-client[:on|off],progressive[:on|"
 	  "off],frame-ack[:on|off]"
 #if defined(WITH_GFX_AV1)
-	  ",AV1[:on|off|i444|i420][:8]"
+	  ",AV1[:on|off|i444|i420][:8|10]"
 #endif
 #if defined(WITH_GFX_AV2)
 	  ",AV2[:on|off|i444|i420][:8]"
@@ -252,7 +252,9 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "RDP8 graphics pipeline. The codecs named are the ones offered, the first one preferred "
 	  "(/gfx:HEVC:i420,AV1,AVC420); naming none offers the build's own order, HEVC, AV1, AV2, "
 	  "then the others. A chroma may name a bit depth: HEVC:i444:10, HEVC:i420:8 (no 10-bit asked "
-	  "for); without one, the best this client decodes. AV1 and AV2 are 8-bit" },
+	  "for); without one, the best this client decodes. AV1:i444:10 and AV1:i420:10 ask for "
+	  "10-bit AV1 (smoother gradients, not HDR); AV1 without a depth is 8-bit unless the server "
+	  "is set up for 10. AV2 is 8-bit" },
 	{ "gfx-codec-strict", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "Ends the session rather than accept another video codec than the one /gfx names (codec, "
 	  "chroma, bit depth). Leave the codec out to let the server choose." },

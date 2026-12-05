@@ -2191,15 +2191,26 @@ static BOOL test_av1(BOOL Compressor, UINT32 flags)
 	if (Compressor)
 		return FALSE;
 #endif
+	const BOOL ten =
+	    (flags == FREERDP_CODEC_AV1_I420_10BIT) || (flags == FREERDP_CODEC_AV1_I444_10BIT);
+#if !defined(WITH_DAV1D)
+	/* 10-bit pictures are converted from dav1d's; libaom's decoder here takes 8-bit only */
+	if (ten && !Compressor)
+		return FALSE;
+#endif
 	FREERDP_AV1_CONTEXT* av1 = freerdp_av1_context_new(Compressor);
 	if (!av1)
 		return FALSE;
 	UINT32 profile = 0;
-	if (flags == FREERDP_CODEC_AV1_I444)
+	if ((flags == FREERDP_CODEC_AV1_I444) || (flags == FREERDP_CODEC_AV1_I444_10BIT))
 		profile = 1;
 	BOOL decoder = TRUE;
 	if (Compressor)
+	{
 		decoder = freerdp_av1_context_set_option(av1, FREERDP_AV1_CONTEXT_OPTION_PROFILE, profile);
+		if (decoder && ten)
+			decoder = freerdp_av1_context_set_option(av1, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH, 10);
+	}
 	freerdp_av1_context_free(av1);
 	return decoder;
 }
@@ -2292,6 +2303,10 @@ static BOOL CALLBACK codec_support_status_init(WINPR_ATTR_UNUSED PINIT_ONCE once
 	                      test_av1(encoder, FREERDP_CODEC_AV1_I420));
 	setCodecSupportStatus(FREERDP_CODEC_AV1_I444, encoder,
 	                      test_av1(encoder, FREERDP_CODEC_AV1_I444));
+	setCodecSupportStatus(FREERDP_CODEC_AV1_I420_10BIT, encoder,
+	                      test_av1(encoder, FREERDP_CODEC_AV1_I420_10BIT));
+	setCodecSupportStatus(FREERDP_CODEC_AV1_I444_10BIT, encoder,
+	                      test_av1(encoder, FREERDP_CODEC_AV1_I444_10BIT));
 #endif
 #if defined(WITH_GFX_AV2)
 	setCodecSupportStatus(FREERDP_CODEC_AV2_I420, encoder,

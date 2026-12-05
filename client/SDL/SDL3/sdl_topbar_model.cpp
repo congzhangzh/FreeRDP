@@ -67,7 +67,9 @@ namespace sdl::topbar
 		const auto colon = pair.find(": ");
 		if (colon != std::string::npos)
 			pair.replace(colon, 2, " \xC2\xB7 ");
-		for (const auto& [from, to] : { std::pair<std::string, std::string>{ " (software)", "" },
+		/* where the decoder runs is always said (the owner's decision, decode order v32,
+		 * decisions v5 #1: "dav1d (software)", never a bare name) */
+		for (const auto& [from, to] : { std::pair<std::string, std::string>{ " (software)", " (sw)" },
 		                                { " (hardware)", " (hw)" } })
 		{
 			for (auto at = pair.find(from); at != std::string::npos; at = pair.find(from, at))

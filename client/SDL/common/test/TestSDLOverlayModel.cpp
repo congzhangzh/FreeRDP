@@ -644,6 +644,89 @@ static int checkParseAbilities()
 	return 0;
 }
 
+/* Boss Cong's RTX 5070, AV1 4:4:4 (2026-12-05): the overlay must name the decoder of every AV1
+ * form, where it runs, and off the GPU why (decode order v32, decisions v5 #1): never an empty
+ * decoder, never one that says neither software nor hardware */
+static int checkAv1LiveEveryForm()
+{
+	const std::vector<std::string> names = {
+		"RDPGFX_CODECID_AV1_PICTURES",  "RDPGFX_CODECID_AV1_FAILED",
+		"RDPGFX_CODECID_AV1_NO_PICTURE", "RDPGFX_CODECID_AV1_HARDWARE",
+		"RDPGFX_CODECID_AV1_BIT_DEPTH", "RDPGFX_CODECID_AV1_CHROMA",
+		"SERVER_ENCODER_CHROMA",        "SERVER_ENCODER_BIT_DEPTH",
+		"SERVER_ENCODER_HARDWARE",
+	};
+	enum
+	{
+		PICTURES,
+		FAILED,
+		NO_PICTURE,
+		HARDWARE,
+		DEPTH,
+		CHROMA,
+		E_CHROMA,
+		E_DEPTH,
+		E_HARDWARE
+	};
+	const Names n(names);
+	struct Form
+	{
+		uint64_t chroma;
+		uint64_t depth;
+		bool hardware;
+		const char* backend;
+		const char* note;
+	};
+	const Form forms[] = {
+		{ 420, 8, true, "D3D11VA", nullptr },
+		{ 420, 10, false, "dav1d", "D3D11VA: this path decodes AV1 8-bit 4:2:0 only" },
+		{ 444, 8, false, "dav1d",
+		  "D3D11VA: NVIDIA GeForce RTX 5070 Laptop GPU has no AV1 Profile 1 (4:4:4) decoder" },
+		{ 444, 10, false, "dav1d",
+		  "D3D11VA: NVIDIA GeForce RTX 5070 Laptop GPU has no AV1 Profile 1 (4:4:4) decoder" },
+		/* a decoder that did not say its name */
+		{ 444, 8, false, "", nullptr },
+	};
+	for (const auto& f : forms)
+	{
+		Reading r;
+		r.values.assign(names.size(), 0);
+		r.values.at(PICTURES) = 30;
+		r.values.at(HARDWARE) = f.hardware ? 2 : 1;
+		r.values.at(DEPTH) = f.depth;
+		r.values.at(CHROMA) = f.chroma;
+		r.values.at(E_CHROMA) = f.chroma;
+		r.values.at(E_DEPTH) = f.depth;
+		r.values.at(E_HARDWARE) = 1;
+		r.backends = { { "AV1", f.backend } };
+		if (f.note)
+			r.notes = { { "AV1", f.note } };
+		r.strings = { { "SERVER_ENCODER_CODEC", "AV1" }, { "SERVER_ENCODER", "libaom" } };
+
+		const std::string where = f.hardware ? " (hardware)" : " (software)";
+		const std::string decoder = std::string(*f.backend ? f.backend : "unknown") + where;
+		const std::string form = std::string("AV1 ") + ((f.chroma == 444) ? "4:4:4 " : "4:2:0 ") +
+		                         std::to_string(f.depth) + "-bit";
+		/* the log's line (the bar's short form: TestSDLTopBar checkShortPair) */
+		const auto pair = sdl::overlay::livePair(n, r);
+		CHECK(pair == form + ": libaom (software) \xE2\x86\x92 " + decoder);
+		/* the overlay's Live part: the pair, and why when it is not on the GPU */
+		const auto rows = sdl::overlay::liveRows(n, r);
+		EXPECT(find(rows, "Encoder \xC2\xBB decoder"),
+		       form + ": libaom (software) \xC2\xBB " + decoder);
+		/* braces: EXPECT is an if without one, an else would bind to it */
+		if (f.note)
+		{
+			EXPECT(find(rows, "Not on the GPU"), f.note);
+		}
+		else
+		{
+			CHECK(!find(rows, "Not on the GPU"));
+		}
+	}
+	return 0;
+}
+
 /* Boss's ask: the codec and where it runs, on both ends, and both ends' abilities: the live pair
  * from the server's encoder (ASTATS_PDU_ENCODER) and the client's decoder, the server's list
  * (ASTATS_PDU_ABILITIES) with what this client cannot decode marked, and a line for a server that
@@ -991,7 +1074,7 @@ int TestSDLOverlayModel([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]
 	for (auto* check :
 	     { checkNames, checkRates, checkLabels, checkNetworkAndAudio, checkClient, checkAverages,
 	       checkLayout, checkServer, checkServerStats, checkParseAbilities, checkAbilities,
-	       checkAbilityLog, checkScreens, checkScreenPicker })
+	       checkAbilityLog, checkScreens, checkScreenPicker, checkAv1LiveEveryForm })
 	{
 		const int rc = check();
 		if (rc != 0)

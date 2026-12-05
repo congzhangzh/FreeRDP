@@ -791,6 +791,156 @@ fail:
 }
 
 /* A build that decodes in these tests must say so, the client offers AV1 only then */
+/* One form (4:2:0 or 4:4:4, 8 or 10 bits) through libaom and back: the picture's depth and chroma
+ * as the decoder says them, its backend named (the owner's RTX 5070 showed none in the overlay,
+ * 2026-12-05), the encoder's depth, and the mean squared error of a slow grey ramp (where 8
+ * bits band) */
+static BOOL testForm(UINT32 profile, UINT32 bitDepth, double* mse)
+{
+	const uint32_t width = 256;
+	const uint32_t height = 64;
+	const uint32_t format = PIXEL_FORMAT_BGRX32;
+	const uint32_t bpp = FreeRDPGetBytesPerPixel(format);
+	const uint32_t stride = width * bpp;
+	BOOL rc = FALSE;
+	uint8_t* src = calloc(stride, height);
+	uint8_t* out = calloc(stride, height);
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	FREERDP_AV1_CONTEXT* enc = freerdp_av1_context_new(TRUE);
+	FREERDP_AV1_CONTEXT* dec = freerdp_av1_context_new(FALSE);
+	if (!src || !out || !enc || !dec)
+		goto fail;
+
+	if (!freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_PROFILE, profile) ||
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH, bitDepth) ||
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_RATECONTROL,
+	                                    FREERDP_AV1_Q) ||
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL, 16))
+	{
+		(void)fprintf(stderr, "[%s] profile %" PRIu32 " %" PRIu32 "-bit refused\n", __func__,
+		              profile, bitDepth);
+		goto fail;
+	}
+	if (freerdp_av1_context_get_option(enc, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH) != bitDepth)
+		goto fail;
+	if (!freerdp_av1_context_reset(enc, width, height) ||
+	    !freerdp_av1_context_reset(dec, width, height))
+		goto fail;
+
+	/* a grey ramp a little steeper than one 8-bit step every two pixels, a tint across */
+	for (uint32_t y = 0; y < height; y++)
+	{
+		for (uint32_t x = 0; x < width; x++)
+		{
+			const BYTE v = (BYTE)(32 + (x * 160) / width);
+			const BYTE t = (BYTE)(y / 8);
+			if (!FreeRDPWriteColor(&src[y * stride + x * bpp], format,
+			                       FreeRDPGetColor(format, v, (BYTE)(v + t), v, 0xFF)))
+				goto fail;
+		}
+	}
+
+	const RECTANGLE_16 rect = { .left = 0, .top = 0, .right = width, .bottom = height };
+	uint8_t* dst = nullptr;
+	uint32_t dstsize = 0;
+	if (freerdp_av1_compress(enc, src, format, stride, width, height, &rect, &dst, &dstsize,
+	                         &meta) <= 0)
+		goto fail;
+	if (freerdp_av1_decompress(dec, dst, dstsize, out, format, stride, width, height, &rect, 1) < 0)
+		goto fail;
+
+	FREERDP_ENCODE_INFO info = WINPR_C_ARRAY_INIT;
+	FREERDP_DECODE_RESULT result = WINPR_C_ARRAY_INIT;
+	if (!freerdp_av1_context_get_encode_info(enc, &info) ||
+	    !freerdp_av1_context_get_last_decode(dec, &result))
+		goto fail;
+	const UINT32 chroma = profile ? 444 : 420;
+	(void)fprintf(stderr,
+	              "[%s] AV1 %" PRIu32 " %" PRIu32 "-bit: encoder %s %" PRIu32
+	              "-bit; decoded %s, %" PRIu32 "-bit %" PRIu32 ", %" PRIu32 " bytes\n",
+	              __func__, chroma, bitDepth, info.backend ? info.backend : "(none)", info.bitDepth,
+	              result.backend ? result.backend : "(none)", result.bitDepth, result.chroma,
+	              dstsize);
+	if ((result.status != FREERDP_DECODE_PICTURE) || !result.backend ||
+	    (result.backend[0] == '\0') || (result.bitDepth != bitDepth) || (result.chroma != chroma) ||
+	    (info.bitDepth != bitDepth) || (info.chroma != chroma))
+		goto fail;
+
+	double se = 0.0;
+	for (uint32_t y = 0; y < height; y++)
+	{
+		for (uint32_t x = 0; x < width; x++)
+		{
+			BYTE a[3] = WINPR_C_ARRAY_INIT;
+			BYTE b[3] = WINPR_C_ARRAY_INIT;
+			FreeRDPSplitColor(FreeRDPReadColor(&src[y * stride + x * bpp], format), format, &a[0],
+			                  &a[1], &a[2], nullptr, nullptr);
+			FreeRDPSplitColor(FreeRDPReadColor(&out[y * stride + x * bpp], format), format, &b[0],
+			                  &b[1], &b[2], nullptr, nullptr);
+			for (size_t c = 0; c < 3; c++)
+				se += 1.0 * (a[c] - b[c]) * (a[c] - b[c]);
+		}
+	}
+	*mse = se / (3.0 * width * height);
+	(void)fprintf(stderr, "[%s] AV1 %" PRIu32 " %" PRIu32 "-bit: MSE %.3f\n", __func__, chroma,
+	              bitDepth, *mse);
+	rc = TRUE;
+
+fail:
+	freerdp_av1_context_free(enc);
+	freerdp_av1_context_free(dec);
+	free_h264_metablock(&meta);
+	free(src);
+	free(out);
+	return rc;
+}
+
+/* Every form, 8 and 10 bits, 4:2:0 and 4:4:4: 10-bit is no worse than 8 on the ramp (the decoded
+ * surface is 8-bit RGB either way: 10 bits are fewer rounding steps, not HDR) */
+static BOOL testTenBit(void)
+{
+#if !defined(WITH_DAV1D)
+	(void)fprintf(stderr, "[%s] skipping, 10-bit AV1 decodes with dav1d only\n", __func__);
+	return TRUE;
+#else
+	if (!freerdp_codec_supported(nullptr, FREERDP_CODEC_AV1_I420_10BIT, TRUE))
+	{
+		(void)fprintf(stderr, "[%s] skipping, this libaom has no high bit depth\n", __func__);
+		return TRUE;
+	}
+	if (!freerdp_codec_supported(nullptr, FREERDP_CODEC_AV1_I420_10BIT, FALSE) ||
+	    !freerdp_codec_supported(nullptr, FREERDP_CODEC_AV1_I444_10BIT, FALSE) ||
+	    !freerdp_codec_supported(nullptr, FREERDP_CODEC_AV1_I444_10BIT, TRUE))
+	{
+		(void)fprintf(stderr, "[%s] a 10-bit form reported as not supported\n", __func__);
+		return FALSE;
+	}
+	for (UINT32 profile = 0; profile <= 1; profile++)
+	{
+		double mse8 = 0.0;
+		double mse10 = 0.0;
+		if (!testForm(profile, 8, &mse8) || !testForm(profile, 10, &mse10))
+			return FALSE;
+		/* no worse: at most 0.5 dB of PSNR below (x 1.122 of the error), some slack for the
+		 * encoder's own choices */
+		if (mse10 > (mse8 * 1.122) + 0.01)
+		{
+			(void)fprintf(stderr, "[%s] profile %" PRIu32 ": 10-bit MSE %.3f over 8-bit %.3f\n",
+			              __func__, profile, mse10, mse8);
+			return FALSE;
+		}
+	}
+	/* and an encoder refuses another depth */
+	FREERDP_AV1_CONTEXT* enc = freerdp_av1_context_new(TRUE);
+	if (!enc)
+		return FALSE;
+	const BOOL refused = !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH, 12) &&
+	                     !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH, 9);
+	freerdp_av1_context_free(enc);
+	return refused;
+#endif
+}
+
 static BOOL testSupported(void)
 {
 	const FreeRDP_CodecFlags codecs[] = { FREERDP_CODEC_AV1_I420, FREERDP_CODEC_AV1_I444 };
@@ -850,6 +1000,9 @@ int TestFreeRDPCodecAV1(int argc, char* argv[])
 		return -1;
 
 	if (!testWideText())
+		return -1;
+
+	if (!testTenBit())
 		return -1;
 
 	return 0;

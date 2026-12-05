@@ -185,7 +185,9 @@ int main(int argc, char** argv)
 		  nullptr, nullptr, -1, nullptr,
 		  "Encoder settings, bit rates in kbit/s: h264:rate-control:vbr|cqp, h264:bitrate, "
 		  "h264:qp:<0-51>; av1 and av2: rate-control:vbr|cbr|cq|q, bitrate, threads, cpu-used; "
-		  "av1: cq-level:<0-63>; av1 and av2: tile-columns:<0-6>; av2: qp:<0-255>, "
+		  "av1: cq-level:<0-63>, bit-depth:8|10 (default: 8-bit unless a client names 10; 10: "
+		  "10-bit to clients that can decode it, smoother gradients, not HDR; 8: 8-bit for all); "
+		  "av1 and av2: tile-columns:<0-6>; av2: qp:<0-255>, "
 		  "dpb-size:<1-16>, fixed-qp:on|off (every frame at qp, constant quality); hevc: "
 		  "rate-control:q|vbr, qp:<0-51> (8-bit scale), bitrate, bit-depth:8|10 (default 10: "
 		  "10-bit to clients "

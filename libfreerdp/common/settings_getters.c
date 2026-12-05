@@ -1851,6 +1851,9 @@ UINT32 freerdp_settings_get_uint32(WINPR_ATTR_UNUSED const rdpSettings* settings
 		case FreeRDP_GatewayUsageMethod:
 			return settings->GatewayUsageMethod;
 
+		case FreeRDP_GfxAV1BitDepth:
+			return settings->GfxAV1BitDepth;
+
 		case FreeRDP_GfxCapsFilter:
 			return settings->GfxCapsFilter;
 
@@ -2335,6 +2338,10 @@ BOOL freerdp_settings_set_uint32(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_GatewayUsageMethod:
 			settings->GatewayUsageMethod = cnv.c;
+			break;
+
+		case FreeRDP_GfxAV1BitDepth:
+			settings->GfxAV1BitDepth = cnv.c;
 			break;
 
 		case FreeRDP_GfxCapsFilter:

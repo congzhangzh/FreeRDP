@@ -57,6 +57,8 @@ typedef enum
 #if defined(WITH_GFX_AV1)
 	FREERDP_CODEC_AV1_I420 = 0x00000200u,
 	FREERDP_CODEC_AV1_I444 = 0x00000400u,
+	FREERDP_CODEC_AV1_I420_10BIT = 0x00020000u, /* Main 10, @since version 3.35.0 */
+	FREERDP_CODEC_AV1_I444_10BIT = 0x00040000u, /* High 10, @since version 3.35.0 */
 #endif
 #if defined(WITH_GFX_AV2)
 	FREERDP_CODEC_AV2_I420 = 0x00000800u, /* @since version 3.34.0 */

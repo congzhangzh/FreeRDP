@@ -29,7 +29,7 @@ static State twoScreens()
 	state.screensTold = true;
 	state.screens =
 	    sdl::overlay::parseScreens("1: 1280x720 at 0,0 (primary); 2: 1280x720 at 1280,0 (shared)");
-	state.live = "AV1 4:2:0 8-bit \xC2\xB7 libaom \xC2\xBB dav1d";
+	state.live = "AV1 4:2:0 8-bit \xC2\xB7 libaom (sw) \xC2\xBB dav1d (sw)";
 	return state;
 }
 
@@ -218,7 +218,7 @@ static int checkItems()
 
 	CHECK(find(bar, Action::Screens)->text == "Screens 1 of 2");
 	CHECK(find(bar, Action::View)->text == "View: fit");
-	CHECK(find(bar, Action::Info)->text == "AV1 4:2:0 8-bit \xC2\xB7 libaom \xC2\xBB dav1d");
+	CHECK(find(bar, Action::Info)->text == "AV1 4:2:0 8-bit \xC2\xB7 libaom (sw) \xC2\xBB dav1d (sw)");
 	CHECK(find(bar, Action::Fullscreen)->text == "Full screen");
 	CHECK(find(bar, Action::Usb)->text == "USB: off");
 
@@ -348,10 +348,15 @@ static int checkShortPair()
 {
 	CHECK(sdl::topbar::shortPair(
 	          "HEVC 4:4:4 10-bit: Kvazaar (software) \xC2\xBB libavcodec (software)") ==
-	      "HEVC 4:4:4 10-bit \xC2\xB7 Kvazaar \xC2\xBB libavcodec");
+	      "HEVC 4:4:4 10-bit \xC2\xB7 Kvazaar (sw) \xC2\xBB libavcodec (sw)");
 	CHECK(sdl::topbar::shortPair(
 	          "HEVC 4:4:4 8-bit: Kvazaar (software) \xC2\xBB VideoToolbox (hardware)") ==
-	      "HEVC 4:4:4 8-bit \xC2\xB7 Kvazaar \xC2\xBB VideoToolbox (hw)");
+	      "HEVC 4:4:4 8-bit \xC2\xB7 Kvazaar (sw) \xC2\xBB VideoToolbox (hw)");
+	/* his RTX 5070, AV1 4:4:4 (2026-12-05): the bar said "libaom » dav1d", neither software nor
+	 * hardware */
+	CHECK(sdl::topbar::shortPair(
+	          "AV1 4:4:4 8-bit: libaom (software) \xC2\xBB dav1d (software)") ==
+	      "AV1 4:4:4 8-bit \xC2\xB7 libaom (sw) \xC2\xBB dav1d (sw)");
 	CHECK(sdl::topbar::shortPair("HEVC 4:4:4 8-bit: Kvazaar \xC2\xBB no picture yet") ==
 	      "HEVC 4:4:4 8-bit \xC2\xB7 Kvazaar \xC2\xBB no picture yet");
 	CHECK(sdl::topbar::shortPair("").empty());

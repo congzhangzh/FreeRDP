@@ -52,6 +52,9 @@
 #include <freerdp/channels/rdpecam.h>
 #if defined(WITH_GFX_AV1)
 #include <freerdp/codec/av1.h>
+#if defined(WITH_GFX_AV2)
+#include <freerdp/codec/av2.h>
+#endif
 #include <freerdp/codec/h264.h>
 #endif
 #include <freerdp/channels/disp.h>
@@ -2227,12 +2230,27 @@ static int evaluate_result(int argc, char* argv[], int rc, rdpSettings* settings
 			               ARRAYSIZE(results));
 		}
 #endif
-		print_decoders("AV1", results,
-		               freerdp_av1_decoder_probe_all(420, results, ARRAYSIZE(results)),
+		/* "AV1", "AV1 4:4:4", "AV1 10-bit", "AV1 4:4:4 10-bit": the same titles as HEVC's */
+		for (size_t x = 0; x < 4; x++)
+		{
+			const UINT32 chroma = (x & 1) ? 444 : 420;
+			const UINT32 depth = (x & 2) ? 10 : 8;
+			char title[32] = WINPR_C_ARRAY_INIT;
+			(void)_snprintf(title, sizeof(title), "AV1%s%s", (chroma == 444) ? " 4:4:4" : "",
+			                (depth > 8) ? " 10-bit" : "");
+			print_decoders(title, results,
+			               freerdp_av1_decoder_probe_depth(chroma, depth, results,
+			                                               ARRAYSIZE(results)),
+			               ARRAYSIZE(results));
+		}
+#if defined(WITH_GFX_AV2)
+		print_decoders("AV2", results,
+		               freerdp_av2_decoder_probe_all(420, results, ARRAYSIZE(results)),
 		               ARRAYSIZE(results));
-		print_decoders("AV1 4:4:4", results,
-		               freerdp_av1_decoder_probe_all(444, results, ARRAYSIZE(results)),
+		print_decoders("AV2 4:4:4", results,
+		               freerdp_av2_decoder_probe_all(444, results, ARRAYSIZE(results)),
 		               ARRAYSIZE(results));
+#endif
 	}
 #endif
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
@@ -2987,6 +3005,7 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 				else if (option_starts_with("AV1", val))
 				{
 					uint32_t profile = 1;
+					UINT32 av1Depth = 0;
 					BOOL enabled = FALSE;
 					const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
 					if (bval == PARSE_FAIL)
@@ -2995,21 +3014,21 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						UINT32 depth = 0;
 						if (!parse_gfx_codec_mode(val, "av1", &i444, &depth))
 							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
-						else if (depth == 10)
-						{
-							WLog_ERR(TAG, "AV1 10-bit is not supported yet. Ask for AV1:i444 or "
-							              "AV1:i420 (8-bit).");
-							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
-						}
 						else
 						{
+							/* :10 the server must send 10-bit, :8 the client does not offer it,
+							 * none: 8-bit unless the server is set up for 10. Whether :10 is
+							 * decodable here is the GFX channel's question, as for HEVC. */
 							enabled = TRUE;
 							profile = i444 ? 1 : 0;
+							av1Depth = depth;
 							chromaNamed |= 1u << RDPGFX_CODEC_ORDER_AV1;
 						}
 					}
 					else
 						enabled = bval != PARSE_OFF;
+					if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxAV1BitDepth, av1Depth))
+						rc = COMMAND_LINE_ERROR;
 
 					if (enabled || (bval != PARSE_FAIL))
 					{

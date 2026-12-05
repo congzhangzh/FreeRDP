@@ -453,6 +453,15 @@ extern "C"
 		 *  control socket of the first connection it relays (sesman/sesman_udp.h)
 		 *  @since version 3.35.0 */
 		BOOL quicSesman;
+#if defined(WITH_GFX_AV1)
+		/** av1:bit-depth: 0 (the default) 8-bit unless a client names 10 (AV1:<chroma>:10); 10
+		 *  to every client that decodes it (RDPGFX_CAPS_FLAG_AV1_10BIT_SUPPORTED); 8 for everyone,
+		 *  a client that names 10 is refused. The PO, 2026-12-05: 8 by default until the cost is
+		 *  measured @since version 3.35.0 */
+		UINT32 AV1BitDepth;
+#else
+	    UINT32 reservedAV1BitDepth;
+#endif
 	};
 
 	struct rdp_shadow_surface

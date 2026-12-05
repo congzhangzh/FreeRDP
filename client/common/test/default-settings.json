@@ -229,6 +229,7 @@
 		"FreeRDP_GfxCodecAV2Profile": 1.0,
 		"FreeRDP_GfxCodecOrder": 0.0,
 		"FreeRDP_GfxHEVCBitDepth": 0.0,
+		"FreeRDP_GfxAV1BitDepth": 0.0,
 		"FreeRDP_GfxCodecChromaNamed": 0.0,
 		"FreeRDP_ShareId": 0.0,
 		"FreeRDP_PduSource": 0.0,

@@ -817,11 +817,36 @@ namespace sdl::overlay
 		return "";
 	}
 
+	/* why the decoder of the stream now is not on the GPU ("D3D11VA: <GPU> has no AV1 Profile
+	 * 1 (4:4:4) decoder"), "" when it is or the decoder does not say */
+	static std::string liveNote(const Names& names, const Reading& now)
+	{
+		const std::string codec = infoOf(now, "SERVER_ENCODER_CODEC");
+		if (codec.empty())
+			return "";
+		const auto chroma = names.get(now, "SERVER_ENCODER_CHROMA").value_or(0);
+		const std::string id = decoderId(names, now, codec, chroma);
+		if (id.empty() || !decodedWith(names, now, id, false))
+			return "";
+		for (const auto& [c, note] : now.notes)
+		{
+			if ((c == id) && !note.empty())
+				return note;
+		}
+		return "";
+	}
+
 	std::vector<Row> liveRows(const Names& names, const Reading& now)
 	{
 		std::vector<Row> rows;
 		if (const auto live = livePair(names, now, "»"); !live.empty())
+		{
 			rows.push_back({ "Encoder » decoder", live });
+			/* the owner's decision (decode order v32, decisions v5 #1): the Live part says
+			 * where the decoder runs and, off the GPU, why */
+			if (const auto note = liveNote(names, now); !note.empty())
+				rows.push_back({ "Not on the GPU", note });
+		}
 		return rows;
 	}
 

@@ -277,6 +277,7 @@ static const size_t uint32_list_indices[] = {
 	FreeRDP_GatewayPort,
 	FreeRDP_GatewayResponseTimeout,
 	FreeRDP_GatewayUsageMethod,
+	FreeRDP_GfxAV1BitDepth,
 	FreeRDP_GfxCapsFilter,
 	FreeRDP_GfxCodecAV1Profile,
 	FreeRDP_GfxCodecAV2Profile,

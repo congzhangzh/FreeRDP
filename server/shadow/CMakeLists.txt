@@ -90,6 +90,10 @@ set(SRCS
 if(WITH_GFX_AZURE)
   list(APPEND SRCS shadow_gfx_caps.c shadow_gfx_caps.h)
 endif()
+# the AV1 bit depth of a caps confirm
+if(WITH_GFX_AV1)
+  list(APPEND SRCS shadow_gfx_av1_caps.c shadow_gfx_av1_caps.h)
+endif()
 
 # RDP's UDP through the session manager (sesman/sesman_udp.h): the session manager owns the UDP
 # port and relays each tunnel to the user's shadow server with libfreerdp's relay API

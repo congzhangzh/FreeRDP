@@ -364,14 +364,21 @@ fail:
 }
 
 #if defined(WITH_GFX_AV1)
+/* the AV1 forms an encoder is made for: the chroma and the bit depth */
+#define SHADOW_AV1_CODECS                                                              \
+	(FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444 | FREERDP_CODEC_AV1_I420_10BIT | \
+	 FREERDP_CODEC_AV1_I444_10BIT)
+
 WINPR_ATTR_NODISCARD
 static int shadow_encoder_init_av1(rdpShadowEncoder* encoder, UINT32 codecs)
 {
 	WINPR_ASSERT(encoder);
 
 	UINT32 profile = 0;
-	if ((codecs & FREERDP_CODEC_AV1_I444) != 0)
+	if ((codecs & (FREERDP_CODEC_AV1_I444 | FREERDP_CODEC_AV1_I444_10BIT)) != 0)
 		profile = 1;
+	const UINT32 bitDepth =
+	    ((codecs & (FREERDP_CODEC_AV1_I420_10BIT | FREERDP_CODEC_AV1_I444_10BIT)) != 0) ? 10 : 8;
 
 	if (!encoder->av1)
 		encoder->av1 = freerdp_av1_context_new(TRUE);
@@ -379,7 +386,9 @@ static int shadow_encoder_init_av1(rdpShadowEncoder* encoder, UINT32 codecs)
 	if (!encoder->av1)
 		goto fail;
 
-	if (!freerdp_av1_context_set_option(encoder->av1, FREERDP_AV1_CONTEXT_OPTION_PROFILE, profile))
+	if (!freerdp_av1_context_set_option(encoder->av1, FREERDP_AV1_CONTEXT_OPTION_PROFILE, profile) ||
+	    !freerdp_av1_context_set_option(encoder->av1, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH,
+	                                    bitDepth))
 		goto fail;
 
 	const rdpShadowServer* server = encoder->server;
@@ -406,8 +415,8 @@ static int shadow_encoder_init_av1(rdpShadowEncoder* encoder, UINT32 codecs)
 	if (!freerdp_av1_context_reset(encoder->av1, encoder->width, encoder->height))
 		goto fail;
 
-	encoder->codecs &= ~(FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444);
-	encoder->codecs |= codecs & (FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444);
+	encoder->codecs &= ~(SHADOW_AV1_CODECS);
+	encoder->codecs |= codecs & (SHADOW_AV1_CODECS);
 	return 1;
 fail:
 	freerdp_av1_context_free(encoder->av1);
@@ -686,7 +695,7 @@ static int shadow_encoder_uninit_av1(rdpShadowEncoder* encoder)
 	freerdp_av1_context_free(encoder->av1);
 	encoder->av1 = nullptr;
 
-	encoder->codecs &= (UINT32) ~(FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444);
+	encoder->codecs &= (UINT32) ~(SHADOW_AV1_CODECS);
 	return 1;
 }
 #endif
@@ -910,8 +919,8 @@ int shadow_encoder_prepare(rdpShadowEncoder* encoder, UINT32 codecs)
 	}
 
 #if defined(WITH_GFX_AV1)
-	const UINT32 cmask = codecs & (FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444);
-	const UINT32 emask = encoder->codecs & (FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444);
+	const UINT32 cmask = codecs & (SHADOW_AV1_CODECS);
+	const UINT32 emask = encoder->codecs & (SHADOW_AV1_CODECS);
 	/* only when AV1 is asked for: preparing another codec must not touch it */
 	if ((cmask != 0) && (cmask != emask))
 	{

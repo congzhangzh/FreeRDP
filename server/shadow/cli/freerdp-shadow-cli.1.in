@@ -53,7 +53,9 @@ Select rectangle within monitor to share.
 The encoders' settings, for the codecs built in (bit rates in kbit/s):
 h264: rate-control:vbr|cqp, bitrate, qp:<0-51>;
 av1: rate-control:vbr|cbr|cq|q, bitrate, cq-level:<0-63>, threads:<0-64>, cpu-used:<0-12>,
-tile-columns:<0-6>;
+tile-columns:<0-6>, bit-depth:8|10 (left out, the default: 8-bit unless a client names 10-bit
+with /gfx:AV1:<chroma>:10; 10: 10-bit to the clients that can decode it, smoother gradients, not
+HDR; 8: 8-bit for every client, one that names 10-bit ends its session);
 av2: rate-control:vbr|cbr|cq|q, bitrate, qp:<0-255>, threads:<1-64>, cpu-used:<0-10>,
 tile-columns:<0-6>, dpb-size:<1-16>, fixed-qp:on|off (on: every frame at qp, the key and
 golden frames too, in constant quality q whatever rate-control says; off, the default: libavm

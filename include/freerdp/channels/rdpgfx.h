@@ -174,7 +174,22 @@ typedef enum WINPR_C23_ENUM_TYPE(uint32_t)
 	/* Custom extension: only valid in the RDPGFX_CAPVERSION_FRDP_1 (AV1) and
 	 * RDPGFX_CAPVERSION_FRDP_2 (AV2) capability sets, the same flags for both */
 	RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED = 0x10000000U,
-	RDPGFX_CAPS_FLAG_AV1_I444_DISABLED = 0x20000000U
+	RDPGFX_CAPS_FLAG_AV1_I444_DISABLED = 0x20000000U,
+	/* Custom extension, FRDP_1 and FRDP_2, three bits because a server's confirm starts as a copy
+	 * of the client's set (FreeRDP's shadow server up to 3.35.0 echoes every bit it does not
+	 * know): one bit that both sides set could not tell "this server sends 10-bit" from "this
+	 * server did not read the bit".
+	 * - 10BIT_SUPPORTED, client: it decodes 10-bit in every form of the codec it offers.
+	 * - 10BIT_NAMED, client: the user named 10-bit (/gfx:AV1:<chroma>:10), so a server that
+	 *   can send it must, and one that can't leaves the bit CONFIRMED out (the client ends the
+	 *   session and says why). Without it a server sends 8-bit unless set up for 10.
+	 * - 10BIT_CONFIRMED, server only: the stream is 10-bit. A server clears the two client bits in
+	 *   its confirm; a client never sets this one, so no echo makes it.
+	 * Without 10BIT_SUPPORTED a server sends 8-bit, the form every client decodes.
+	 * @since version 3.35.0 */
+	RDPGFX_CAPS_FLAG_AV1_10BIT_SUPPORTED = 0x01000000U,
+	RDPGFX_CAPS_FLAG_AV1_10BIT_NAMED = 0x00800000U,
+	RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED = 0x00400000U
 #endif
 #if defined(WITH_GFX_AZURE)
 	,

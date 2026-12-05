@@ -63,7 +63,13 @@ extern "C"
 		 *  FREERDP_AV1_Q, which has no target), and nothing changes. Before the encoder runs,
 		 *  use FREERDP_AV1_CONTEXT_OPTION_BITRATE.
 		 *  @since version 3.35.0 */
-		FREERDP_AV1_CONTEXT_OPTION_BITRATE_LIVE
+		FREERDP_AV1_CONTEXT_OPTION_BITRATE_LIVE,
+		/** an encoder's bits per sample, 8 (the default) or 10 (libaom's high bit depth, for
+		 *  both profiles; the hardware encoders keep 8-bit and step aside). FALSE when libaom was
+		 *  built without high bit depth. A decoder reads the depth from the stream, and says it
+		 *  in freerdp_av1_context_get_last_decode().
+		 *  @since version 3.35.0 */
+		FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH
 	} FREERDP_AV1_CONTEXT_OPTION;
 
 	/** Which AV1 implementation goes first (FREERDP_AV1_CONTEXT_OPTION_BACKEND). */
@@ -166,6 +172,14 @@ extern "C"
 	FREERDP_API size_t freerdp_av1_decoder_probe_all(UINT32 chroma,
 	                                                 FREERDP_DECODE_PROBE_RESULT* results,
 	                                                 size_t max);
+
+	/** @brief /codec-list: as freerdp_av1_decoder_probe_all(), for a stream of @p bitDepth
+	 *  (8 or 10)
+	 *  @since version 3.35.0
+	 */
+	FREERDP_API size_t freerdp_av1_decoder_probe_depth(UINT32 chroma, UINT32 bitDepth,
+	                                                   FREERDP_DECODE_PROBE_RESULT* results,
+	                                                   size_t max);
 
 	/** @brief create a new encoder/decoder instance for AV1 streams
 	 *

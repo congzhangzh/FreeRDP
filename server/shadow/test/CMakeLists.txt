@@ -36,6 +36,11 @@ if(WITH_GFX_AZURE)
   list(APPEND ${MODULE_PREFIX}_TESTS TestShadowGfxHevcCaps.c)
   set(TEST_SHADOW_HEVC_SRCS ../shadow_gfx_caps.c)
 endif()
+# AV1 (WITH_GFX_AV1 only): the confirm's 10-bit bit, never an echo of the client's
+if(WITH_GFX_AV1)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowGfxAV1Caps.c)
+  list(APPEND TEST_SHADOW_HEVC_SRCS ../shadow_gfx_av1_caps.c)
+endif()
 
 # shared drives (WITH_SHADOW_DRIVE only): the folder names, which mounts are this server's, and
 # a drive through a real FUSE mount against a fake client (skipped without /dev/fuse;

@@ -1156,6 +1156,26 @@ BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 he
 	       (av2->yuvdata[2] != nullptr);
 }
 
+size_t freerdp_av2_decoder_probe_all(UINT32 chroma, FREERDP_DECODE_PROBE_RESULT* results,
+                                     size_t max)
+{
+	FREERDP_AV2_CONTEXT* av2 = freerdp_av2_context_new(FALSE);
+	if (!av2)
+		return 0;
+	size_t n = 0;
+	if (freerdp_av2_context_reset(av2, 1920, 1080))
+	{
+		const FREERDP_VIDEO_PROFILE profile = { .codec = FREERDP_VIDEO_CODEC_AV2,
+			                                    .chroma = (chroma == 444) ? 444 : 420,
+			                                    .bitDepth = 8,
+			                                    .width = 1920,
+			                                    .height = 1080 };
+		n = freerdp_decode_order_probe_all(&profile, av2_decoder_probe, av2, results, max);
+	}
+	freerdp_av2_context_free(av2);
+	return n;
+}
+
 void freerdp_av2_context_free(FREERDP_AV2_CONTEXT* av2)
 {
 	if (!av2)
@@ -1327,6 +1347,13 @@ BOOL freerdp_av2_context_get_last_decode(const FREERDP_AV2_CONTEXT* av2,
 void freerdp_av2_context_free(WINPR_ATTR_UNUSED FREERDP_AV2_CONTEXT* av2)
 {
 	free(av2);
+}
+
+size_t freerdp_av2_decoder_probe_all(WINPR_ATTR_UNUSED UINT32 chroma,
+                                     WINPR_ATTR_UNUSED FREERDP_DECODE_PROBE_RESULT* results,
+                                     WINPR_ATTR_UNUSED size_t max)
+{
+	return 0;
 }
 
 FREERDP_AV2_CONTEXT* freerdp_av2_context_new(BOOL Compressor)

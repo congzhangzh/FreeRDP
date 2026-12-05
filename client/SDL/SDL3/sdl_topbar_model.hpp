@@ -207,7 +207,7 @@ namespace sdl::topbar
 	/** A screen in the menu: "2: 1280 × 800 at 1280,0 · primary" */
 	[[nodiscard]] std::string screenText(const overlay::ServerScreen& screen);
 	/** The live pair, short for the bar: "HEVC 4:4:4 10-bit: Kvazaar (software) » VideoToolbox
-	 * (hardware)" becomes "HEVC 4:4:4 10-bit · Kvazaar » VideoToolbox (hw)"; software is the
-	 * rule, hardware is said. The overlay has the long form. */
+	 * (hardware)" becomes "HEVC 4:4:4 10-bit · Kvazaar (sw) » VideoToolbox (hw)": where each end
+	 * runs is always said. The overlay has the long form. */
 	[[nodiscard]] std::string shortPair(std::string pair);
 } // namespace sdl::topbar

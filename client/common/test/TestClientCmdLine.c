@@ -586,6 +586,53 @@ static BOOL check_settings_gfx_av1_i420(rdpSettings* settings)
 	}
 	return result;
 }
+
+/* AV1:i420:8: 4:2:0, 8-bit named (the client does not offer 10-bit) */
+static BOOL check_settings_gfx_av1_i420_8(rdpSettings* settings)
+{
+	BOOL result = check_settings_gfx_av1_i420(settings);
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxAV1BitDepth) != 8)
+	{
+		TEST_FAILURE("Expected GfxAV1BitDepth = 8 for AV1:i420:8!\n");
+		result = FALSE;
+	}
+	return result;
+}
+
+/* AV1:i444:10: 4:4:4, 10-bit named (the server must send it, or the session ends) */
+static BOOL check_settings_gfx_av1_i444_10(rdpSettings* settings)
+{
+	BOOL result = check_gfx_codecs(settings, TRUE, FALSE);
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV1Profile) != 1)
+	{
+		TEST_FAILURE("Expected GfxCodecAV1Profile = 1 for AV1:i444:10!\n");
+		result = FALSE;
+	}
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxAV1BitDepth) != 10)
+	{
+		TEST_FAILURE("Expected GfxAV1BitDepth = 10 for AV1:i444:10!\n");
+		result = FALSE;
+	}
+	if ((freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecChromaNamed) &
+	     (1u << RDPGFX_CODEC_ORDER_AV1)) == 0)
+	{
+		TEST_FAILURE("Expected the AV1 chroma named for AV1:i444:10!\n");
+		result = FALSE;
+	}
+	return result;
+}
+
+/* a bare AV1: no depth named, 8-bit unless the server is set up for 10 */
+static BOOL check_settings_gfx_av1_no_depth(rdpSettings* settings)
+{
+	BOOL result = check_gfx_codecs(settings, TRUE, FALSE);
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxAV1BitDepth) != 0)
+	{
+		TEST_FAILURE("Expected GfxAV1BitDepth = 0 for a bare AV1!\n");
+		result = FALSE;
+	}
+	return result;
+}
 #endif
 
 #if defined(WITH_GFX_AV2)
@@ -1271,12 +1318,20 @@ static const test tests[] = {
 	  { "testfreerdp", "/gfx:AV1:i420", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 	{ 0,
-	  check_settings_gfx_av1_i420,
+	  check_settings_gfx_av1_i420_8,
 	  { "testfreerdp", "/gfx:AV1:i420:8", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_av1_i444_10,
+	  { "testfreerdp", "/gfx:AV1:i444:10", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_av1_no_depth,
+	  { "testfreerdp", "/gfx:AV1", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
 	  nullptr,
-	  { "testfreerdp", "/gfx:AV1:i444:10", "/v:test.freerdp.com", nullptr },
+	  { "testfreerdp", "/gfx:AV1:i444:9", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 	/* a default set before (an .rdp file) goes when the command line picks a codec */
 	{ 0,
