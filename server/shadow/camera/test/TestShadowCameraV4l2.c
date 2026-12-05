@@ -76,6 +76,14 @@ static UINT32 g_readersNow; /* what SEND_INITIAL reports */
 static size_t g_subscribes;
 static size_t g_dequeues;
 static const char* g_moduleVersion;
+/* v4l2loopback's keep_format control (v4l2loopback.c:260-261 of 0.15.4) */
+#define FAKE_CID_KEEP_FORMAT (V4L2_CID_USER_BASE | 0xf000)
+static int g_keep[FAKE_MAX]; /* keep_format: -1 no such control (not v4l2loopback), 0, 1 */
+static UINT32 g_primedWidth; /* the size a primed device keeps */
+static UINT32 g_primedHeight;
+static BOOL g_locked;     /* the format stays even with keep_format off (a reader holds it) */
+static BOOL g_noSetCtrl;  /* S_CTRL fails */
+static char g_calls[256]; /* the format calls, in order: F (S_FMT), K0 / K1 (S_CTRL) */
 
 static void fake_reset(const FakeDevice* devices, size_t count)
 {
@@ -98,6 +106,18 @@ static void fake_reset(const FakeDevice* devices, size_t count)
 	g_subscribes = 0;
 	g_dequeues = 0;
 	g_moduleVersion = nullptr;
+	for (size_t i = 0; i < FAKE_MAX; i++)
+		g_keep[i] = -1;
+	g_primedWidth = 1280;
+	g_primedHeight = 720;
+	g_locked = FALSE;
+	g_noSetCtrl = FALSE;
+	g_calls[0] = '\0';
+}
+
+static void fake_call(const char* what)
+{
+	(void)strncat(g_calls, what, sizeof(g_calls) - strlen(g_calls) - 1);
 }
 
 /* a reader starts or stops: the module queues an event */
@@ -154,7 +174,18 @@ static int fake_ioctl(int fd, unsigned long request, void* arg)
 			return 0;
 		}
 		case VIDIOC_S_FMT:
+			fake_call("F");
 			g_fmt = *(struct v4l2_format*)arg;
+			if ((g_keep[i] == 1) || g_locked)
+			{
+				/* v4l2loopback.c:945: the format is fixed, S_FMT answers the one it has */
+				struct v4l2_format* fmt = arg;
+				fmt->fmt.pix.width = g_primedWidth;
+				fmt->fmt.pix.height = g_primedHeight;
+				return 0;
+			}
+			g_primedWidth = g_fmt.fmt.pix.width;
+			g_primedHeight = g_fmt.fmt.pix.height;
 			if (g_shrink)
 			{
 				struct v4l2_format* fmt = arg;
@@ -162,6 +193,29 @@ static int fake_ioctl(int fd, unsigned long request, void* arg)
 				fmt->fmt.pix.height = 480;
 			}
 			return 0;
+		case VIDIOC_G_CTRL:
+		case VIDIOC_S_CTRL:
+		{
+			struct v4l2_control* ctrl = arg;
+			if ((g_keep[i] < 0) || (ctrl->id != FAKE_CID_KEEP_FORMAT))
+			{
+				errno = EINVAL;
+				return -1;
+			}
+			if (request == VIDIOC_G_CTRL)
+			{
+				ctrl->value = g_keep[i];
+				return 0;
+			}
+			fake_call(ctrl->value ? "K1" : "K0");
+			if (g_noSetCtrl)
+			{
+				errno = EBUSY;
+				return -1;
+			}
+			g_keep[i] = ctrl->value ? 1 : 0;
+			return 0;
+		}
 		case VIDIOC_S_PARM:
 			g_parm = *(struct v4l2_streamparm*)arg;
 			return 0;
@@ -469,6 +523,69 @@ static int test_fallback(void)
 	return 0;
 }
 
+static int test_primed(void)
+{
+	/* exclusive_caps=1 + keep_format (rdp-kit-server primes it when it appears): CAPTURE only,
+	 * no writer yet; it is ours, and its size is the server's: nothing to change */
+	const FakeDevice devices[] = {
+		{ "/dev/video0", "uvcvideo", "Integrated Camera", CAPS_CAPTURE },
+		{ "/dev/video1", "v4l2 loopback", SHADOW_CAMERA_V4L2_LABEL, CAPS_CAPTURE, TRUE },
+	};
+	fake_reset(devices, ARRAYSIZE(devices));
+	g_keep[1] = 1;
+	ShadowCameraSink* sink = shadow_camera_sink_v4l2_new(nullptr, 1280, 720, 30, &g_ops);
+	CHECK(sink);
+	CHECK((g_open[0] == 0) && (g_open[1] == 1));
+	CHECK(strcmp(g_calls, "F") == 0);
+	CHECK(g_keep[1] == 1);
+	sink->Free(sink);
+
+	/* primed with another size: keep_format off for the change, on again after it */
+	fake_reset(devices, ARRAYSIZE(devices));
+	g_keep[1] = 1;
+	sink = shadow_camera_sink_v4l2_new(nullptr, 640, 480, 15, &g_ops);
+	CHECK(sink);
+	CHECK(strcmp(g_calls, "FK0FK1") == 0);
+	CHECK((g_primedWidth == 640) && (g_primedHeight == 480) && (g_keep[1] == 1));
+	CHECK((g_parm.parm.output.timeperframe.denominator == 15));
+	sink->Free(sink);
+
+	/* the format stays (a reader holds it): refused, and keep_format is on again */
+	fake_reset(devices, ARRAYSIZE(devices));
+	g_keep[1] = 1;
+	g_locked = TRUE;
+	CHECK(!shadow_camera_sink_v4l2_new(nullptr, 640, 480, 15, &g_ops));
+	CHECK(strcmp(g_calls, "FK0FK1") == 0);
+	CHECK((g_keep[1] == 1) && (fake_open_count() == 0));
+
+	/* keep_format can't be turned off: refused, nothing else tried */
+	fake_reset(devices, ARRAYSIZE(devices));
+	g_keep[1] = 1;
+	g_noSetCtrl = TRUE;
+	CHECK(!shadow_camera_sink_v4l2_new(nullptr, 640, 480, 15, &g_ops));
+	CHECK(strcmp(g_calls, "FK0") == 0);
+	CHECK(fake_open_count() == 0);
+
+	/* CAPTURE only and not primed (keep_format 0): a writer is attached, or it is no output */
+	fake_reset(devices, ARRAYSIZE(devices));
+	g_keep[1] = 0;
+	CHECK(!shadow_camera_sink_v4l2_new(nullptr, 1280, 720, 30, &g_ops));
+	CHECK((g_calls[0] == '\0') && (fake_open_count() == 0));
+
+	/* a device that is not primed and has OUTPUT: S_FMT once, keep_format left alone */
+	const FakeDevice plain[] = {
+		{ "/dev/video1", "v4l2 loopback", SHADOW_CAMERA_V4L2_LABEL, CAPS_OUTPUT | CAPS_CAPTURE },
+	};
+	fake_reset(plain, ARRAYSIZE(plain));
+	g_keep[0] = 0;
+	sink = shadow_camera_sink_v4l2_new(nullptr, 640, 480, 15, &g_ops);
+	CHECK(sink);
+	CHECK(strcmp(g_calls, "F") == 0);
+	CHECK(g_keep[0] == 0);
+	sink->Free(sink);
+	return 0;
+}
+
 int TestShadowCameraV4l2(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -487,6 +604,8 @@ int TestShadowCameraV4l2(int argc, char* argv[])
 	if (test_usage_events() != 0)
 		return -1;
 	if (test_fallback() != 0)
+		return -1;
+	if (test_primed() != 0)
 		return -1;
 	return 0;
 }

@@ -71,6 +71,17 @@
  */
 #define V4L2LOOPBACK_EVENT_CLIENT_USAGE (V4L2_EVENT_PRIVATE_START + 0x08E00000 + 1)
 
+/*
+ * v4l2loopback's keep_format control (v4l2loopback.c of 0.15.4, lines 260-261:
+ * V4L2LOOPBACK_CID_BASE = V4L2_CID_USER_BASE | 0xf000, CID_KEEP_FORMAT = base + 0). With
+ * exclusive_caps=1, QUERYCAP says OUTPUT only while no writer is attached and keep_format is 0
+ * (lines 913-921); with keep_format 1 it says CAPTURE, writer or not, and the format is locked
+ * (lines 945, 1027). A device primed so (its format + keep_format, by rdp-kit-server's udev rule
+ * when it appears) is a camera before any writer: PipeWire, which looks at a device once, when it
+ * appears, makes its camera node then. Such a device still takes a writer: it is ours too.
+ */
+#define V4L2LOOPBACK_CID_KEEP_FORMAT (V4L2_CID_USER_BASE | 0xf000)
+
 /* at most this many events taken in one Readers() */
 #define V4L2_MAX_EVENTS_PER_POLL 64
 
@@ -126,8 +137,26 @@ static BOOL v4l2_real_module_version(char* buffer, size_t size)
 static const ShadowCameraV4l2Ops v4l2_real_ops = { v4l2_real_open, v4l2_real_ioctl, v4l2_real_write,
 	                                               v4l2_real_close, v4l2_real_module_version };
 
-/* 1: a v4l2loopback device with video output, labelled ours; 0: one not labelled ours;
- * -1: none (not v4l2loopback, no output, or QUERYCAP failed) */
+/* keep_format: 1 or 0, -1 when the device has no such control */
+static int v4l2_keep_format(const ShadowCameraV4l2Ops* ops, int fd)
+{
+	struct v4l2_control ctrl = WINPR_C_ARRAY_INIT;
+	ctrl.id = V4L2LOOPBACK_CID_KEEP_FORMAT;
+	if (ops->ioctl(fd, VIDIOC_G_CTRL, &ctrl) < 0)
+		return -1;
+	return (ctrl.value != 0) ? 1 : 0;
+}
+
+static BOOL v4l2_set_keep_format(const ShadowCameraV4l2Ops* ops, int fd, int value)
+{
+	struct v4l2_control ctrl = WINPR_C_ARRAY_INIT;
+	ctrl.id = V4L2LOOPBACK_CID_KEEP_FORMAT;
+	ctrl.value = value;
+	return ops->ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0;
+}
+
+/* 1: a v4l2loopback device with video output (or primed: keep_format), labelled ours; 0: one
+ * not labelled ours; -1: none (not v4l2loopback, no output, or QUERYCAP failed) */
 static int v4l2_probe(const ShadowCameraV4l2Ops* ops, int fd)
 {
 	struct v4l2_capability cap = WINPR_C_ARRAY_INIT;
@@ -143,7 +172,9 @@ static int v4l2_probe(const ShadowCameraV4l2Ops* ops, int fd)
 
 	const UINT32 caps =
 	    (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
-	if ((caps & V4L2_CAP_VIDEO_OUTPUT) == 0)
+	/* CAPTURE only: somebody's camera, unless the device is primed (keep_format) */
+	if (((caps & V4L2_CAP_VIDEO_OUTPUT) == 0) &&
+	    (((caps & V4L2_CAP_VIDEO_CAPTURE) == 0) || (v4l2_keep_format(ops, fd) != 1)))
 		return -1;
 	return (strcmp(card, SHADOW_CAMERA_V4L2_LABEL) == 0) ? 1 : 0;
 }
@@ -163,25 +194,59 @@ static int v4l2_open_probe(const ShadowCameraV4l2Ops* ops, const char* path, int
 	return fd;
 }
 
+/* VIDIOC_S_FMT with the sink's format; fmt holds what the device took. 0 or errno. */
+static int v4l2_s_fmt(V4l2Sink* vs, struct v4l2_format* fmt)
+{
+	memset(fmt, 0, sizeof(*fmt));
+	fmt->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+	fmt->fmt.pix.width = vs->sink.width;
+	fmt->fmt.pix.height = vs->sink.height;
+	fmt->fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+	fmt->fmt.pix.field = V4L2_FIELD_NONE;
+	fmt->fmt.pix.bytesperline = vs->sink.width * 2;
+	fmt->fmt.pix.sizeimage = (UINT32)vs->frameSize;
+	fmt->fmt.pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
+	return (vs->ops.ioctl(vs->fd, VIDIOC_S_FMT, fmt) < 0) ? errno : 0;
+}
+
+static BOOL v4l2_took_ours(const V4l2Sink* vs, const struct v4l2_format* fmt)
+{
+	return (fmt->fmt.pix.width == vs->sink.width) && (fmt->fmt.pix.height == vs->sink.height) &&
+	       (fmt->fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV);
+}
+
 static BOOL v4l2_set_format(V4l2Sink* vs)
 {
 	struct v4l2_format fmt = WINPR_C_ARRAY_INIT;
-	fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-	fmt.fmt.pix.width = vs->sink.width;
-	fmt.fmt.pix.height = vs->sink.height;
-	fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
-	fmt.fmt.pix.field = V4L2_FIELD_NONE;
-	fmt.fmt.pix.bytesperline = vs->sink.width * 2;
-	fmt.fmt.pix.sizeimage = (UINT32)vs->frameSize;
-	fmt.fmt.pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
-	if (vs->ops.ioctl(vs->fd, VIDIOC_S_FMT, &fmt) < 0)
+	int err = v4l2_s_fmt(vs, &fmt);
+
+	/* a primed device keeps its format (keep_format): one of another size (the server started
+	 * with FREERDP_SHADOW_CAMERA_SIZE) takes ours with keep_format off for the change, then on
+	 * again, so that it stays a camera after the server stops */
+	if ((err == 0) && !v4l2_took_ours(vs, &fmt) && (v4l2_keep_format(&vs->ops, vs->fd) == 1))
+	{
+		WLog_INFO(TAG,
+		          "camera: %s is primed with %" PRIu32 "x%" PRIu32 "; changing it to YUYV %" PRIu32
+		          "x%" PRIu32,
+		          vs->path, fmt.fmt.pix.width, fmt.fmt.pix.height, vs->sink.width, vs->sink.height);
+		if (v4l2_set_keep_format(&vs->ops, vs->fd, 0))
+		{
+			err = v4l2_s_fmt(vs, &fmt);
+			if (!v4l2_set_keep_format(&vs->ops, vs->fd, 1))
+				WLog_WARN(TAG,
+				          "camera: %s: keep_format could not be set again: %s; after the server "
+				          "stops, apps that look for cameras then won't see it until it is "
+				          "primed again",
+				          vs->path, strerror(errno));
+		}
+	}
+	if (err != 0)
 	{
 		WLog_ERR(TAG, "camera: %s: VIDIOC_S_FMT YUYV %" PRIu32 "x%" PRIu32 " failed: %s", vs->path,
-		         vs->sink.width, vs->sink.height, strerror(errno));
+		         vs->sink.width, vs->sink.height, strerror(err));
 		return FALSE;
 	}
-	if ((fmt.fmt.pix.width != vs->sink.width) || (fmt.fmt.pix.height != vs->sink.height) ||
-	    (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV))
+	if (!v4l2_took_ours(vs, &fmt))
 	{
 		WLog_ERR(TAG,
 		         "camera: %s took %" PRIu32 "x%" PRIu32 " instead of YUYV %" PRIu32 "x%" PRIu32
