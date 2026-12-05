@@ -114,6 +114,22 @@ extern "C"
 	                                                             const char* name, BOOL mayInteract,
 	                                                             BOOL hasCamera);
 
+/** how long an owner may give no frame while an app reads, before it gives the virtual camera
+ *  up to a camera that waits for it */
+#define SHADOW_CAMERA_OWNER_YIELD_MS 10000u
+
+	/** Whether the owner should give the virtual camera up to a camera that waits for it (one
+	 *  refused while the owner had it: the same user reconnecting while the old session hangs,
+	 *  say): only while an app reads (wanted), another camera waits, and the owner gave no frame
+	 *  for SHADOW_CAMERA_OWNER_YIELD_MS since the latest of its last frame (0: none yet), the
+	 *  start of the reading and its taking the camera. Otherwise *recheckMs, if given, is how
+	 *  soon it could, UINT32_MAX for not while nothing changes. */
+	WINPR_ATTR_NODISCARD BOOL shadow_camera_owner_should_yield(BOOL wanted, BOOL waiting,
+	                                                           UINT64 nowMs, UINT64 lastFrameMs,
+	                                                           UINT64 wantedSinceMs,
+	                                                           UINT64 ownerSinceMs,
+	                                                           UINT32* recheckMs);
+
 /** how long nobody must read the virtual camera before the client's camera stops, so that an
  *  app that closes and reopens it does not cycle the client's camera */
 #define SHADOW_CAMERA_DEMAND_DEBOUNCE_MS 500u

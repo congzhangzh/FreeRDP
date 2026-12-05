@@ -85,6 +85,8 @@ typedef struct s_camera_client CameraClient;
 
 typedef enum
 {
+	CAMERA_DEVICE_WAITING, /* refused while another camera owned the virtual camera: no channel
+	                          yet, its thread waits to be offered the camera */
 	CAMERA_DEVICE_ACTIVATING,
 	CAMERA_DEVICE_STREAM_LIST,
 	CAMERA_DEVICE_MEDIA_TYPES,
@@ -100,7 +102,9 @@ typedef struct
 	char* name;    /* the device's name, UTF-8 */
 	HANDLE thread;
 	HANDLE stopEvent;
-	HANDLE wakeEvent; /* the readers changed */
+	HANDLE wakeEvent; /* the readers changed, or the virtual camera is offered */
+	BOOL waiting;     /* in g_camera.waiting (g_camera.lock) */
+	BOOL closing;     /* camera_device_free began: it never waits again (g_camera.lock) */
 
 	/* the device's thread only, once its context is open */
 	CAMERA_DEVICE_STATE state;
@@ -164,7 +168,11 @@ typedef struct
 	UINT64 stills;
 	INT32 readers; /* the sink's, -1: it can't tell */
 	ShadowCameraDemand demand;
-	BOOL streamWanted; /* the owner's stream should run */
+	BOOL streamWanted;    /* the owner's stream should run */
+	UINT64 wantedSinceMs; /* when an app last began to read */
+	UINT64 ownerSinceMs;  /* when the owner took the camera, 0: no owner */
+	wArrayList* waiting;  /* CameraDevice*: the cameras that wait for the virtual camera, the one
+	                         offered it next last */
 } CameraServer;
 
 static INIT_ONCE g_cameraOnce = INIT_ONCE_STATIC_INIT;
@@ -255,6 +263,8 @@ static DWORD camera_update_demand_locked(void)
 	if (wanted != g_camera.streamWanted)
 	{
 		g_camera.streamWanted = wanted;
+		if (wanted)
+			g_camera.wantedSinceMs = GetTickCount64();
 		if (wanted && (readers < 0))
 			WLog_INFO(TAG, "camera: the sink can't tell its readers, the client's camera runs "
 			               "while it owns the virtual camera");
@@ -276,6 +286,82 @@ static DWORD camera_update_demand_locked(void)
 	return timeout;
 }
 
+/* ---- the cameras that wait (g_camera.lock held) ---- */
+
+static void camera_wake(void);
+
+/* the camera is free: wakes the camera that waits and came last, so that it takes it */
+static void camera_offer_locked(void)
+{
+	const size_t count = g_camera.waiting ? ArrayList_Count(g_camera.waiting) : 0;
+	if (count == 0)
+		return;
+	CameraDevice* next = ArrayList_GetItem(g_camera.waiting, count - 1);
+	if (next && next->wakeEvent)
+		(void)SetEvent(next->wakeEvent);
+}
+
+/* dev waits for the virtual camera: offered it next, or after those that wait already (first) */
+static void camera_wait_locked(CameraDevice* dev, BOOL first)
+{
+	WINPR_ASSERT(dev);
+	if (dev->waiting || dev->closing || !g_camera.waiting)
+		return;
+	const BOOL added = first ? ArrayList_Insert(g_camera.waiting, 0, dev)
+	                         : ArrayList_Append(g_camera.waiting, dev);
+	if (!added)
+		return;
+	dev->waiting = TRUE;
+	/* the still thread now watches whether the owner should give the camera up */
+	camera_wake();
+	/* the owner may have left while dev was refused */
+	if (!g_camera.owner.owner)
+		camera_offer_locked();
+}
+
+static void camera_unwait_locked(CameraDevice* dev)
+{
+	WINPR_ASSERT(dev);
+	if (!dev->waiting)
+		return;
+	ArrayList_Remove(g_camera.waiting, dev);
+	dev->waiting = FALSE;
+}
+
+/* the one offered the camera: the camera that waits and came last */
+static BOOL camera_offered_locked(const CameraDevice* dev)
+{
+	const size_t count = g_camera.waiting ? ArrayList_Count(g_camera.waiting) : 0;
+	return (count > 0) && (ArrayList_GetItem(g_camera.waiting, count - 1) == dev);
+}
+
+/* an owner that gives no frame while an app reads gives the camera up to one that waits (its
+ * client hangs, while the same user is back in a new session, say); it waits in its turn, after
+ * those that waited already. Sets *recheck to how soon to look again. */
+static void camera_yield_locked(UINT64 now, UINT32* recheck)
+{
+	CameraDevice* owner = (CameraDevice*)WINPR_CAST_CONST_PTR_AWAY(g_camera.owner.owner, void*);
+	const BOOL waiting = g_camera.waiting && (ArrayList_Count(g_camera.waiting) > 0);
+	if (!owner || !shadow_camera_owner_should_yield(
+	                  g_camera.streamWanted, waiting, now, g_camera.lastClientFrameMs,
+	                  g_camera.wantedSinceMs, g_camera.ownerSinceMs, recheck))
+		return;
+
+	WLog_INFO(TAG,
+	          "camera: \"%s\" of client %s gave no frame for %u ms while an app reads, and another "
+	          "camera waits: it gives the virtual camera up",
+	          owner->name, camera_client_name(owner->cc), SHADOW_CAMERA_OWNER_YIELD_MS);
+	(void)shadow_camera_owner_release(&g_camera.owner, owner);
+	g_camera.ownerSinceMs = 0;
+	g_camera.ownerStreaming = FALSE;
+	g_camera.stillShown = FALSE;
+	/* its thread stops its stream; it may take the camera back when offered it */
+	if (owner->wakeEvent)
+		(void)SetEvent(owner->wakeEvent);
+	camera_wait_locked(owner, TRUE);
+	camera_offer_locked();
+}
+
 static DWORD WINAPI camera_still_thread(WINPR_ATTR_UNUSED LPVOID arg)
 {
 	HANDLE events[] = { g_camera.stopEvent, g_camera.wakeEvent };
@@ -286,6 +372,8 @@ static DWORD WINAPI camera_still_thread(WINPR_ATTR_UNUSED LPVOID arg)
 
 		EnterCriticalSection(&g_camera.lock);
 		const DWORD demandTimeout = camera_update_demand_locked();
+		UINT32 yieldRecheck = UINT32_MAX;
+		camera_yield_locked(GetTickCount64(), &yieldRecheck);
 		if (g_camera.sink)
 		{
 			const UINT64 now = GetTickCount64();
@@ -306,6 +394,8 @@ static DWORD WINAPI camera_still_thread(WINPR_ATTR_UNUSED LPVOID arg)
 		}
 		if (demandTimeout < timeout)
 			timeout = demandTimeout;
+		if ((yieldRecheck != UINT32_MAX) && (yieldRecheck < timeout))
+			timeout = yieldRecheck;
 		LeaveCriticalSection(&g_camera.lock);
 
 		const DWORD status = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, timeout);
@@ -417,9 +507,33 @@ static void camera_release(CameraDevice* dev, const char* why)
 		          camera_client_name(dev->cc), why);
 		g_camera.ownerStreaming = FALSE;
 		g_camera.stillShown = FALSE;
+		g_camera.ownerSinceMs = 0;
+		camera_wake();
+		camera_offer_locked();
+	}
+	LeaveCriticalSection(&g_camera.lock);
+}
+
+/* dev asks for the virtual camera (a waiting camera, on its own thread, or a new one); a camera
+ * that waits takes it only when it is the one offered it */
+static SHADOW_CAMERA_ADMIT camera_claim(CameraDevice* dev)
+{
+	WINPR_ASSERT(dev);
+	EnterCriticalSection(&g_camera.lock);
+	SHADOW_CAMERA_ADMIT admit = SHADOW_CAMERA_ADMIT_OWNED;
+	if (!dev->waiting || camera_offered_locked(dev) || shadow_camera_owner_is(&g_camera.owner, dev))
+		admit = shadow_camera_admit(&g_camera.owner, dev, dev->name, dev->cc->client->mayInteract,
+		                            g_camera.running && (g_camera.sink != nullptr));
+	if (admit != SHADOW_CAMERA_ADMIT_OWNED)
+		camera_unwait_locked(dev);
+	if ((admit == SHADOW_CAMERA_ADMIT_GRANTED) && (g_camera.ownerSinceMs == 0))
+	{
+		g_camera.ownerSinceMs = GetTickCount64();
+		g_camera.ownerStreaming = FALSE;
 		camera_wake();
 	}
 	LeaveCriticalSection(&g_camera.lock);
+	return admit;
 }
 
 static void camera_fail(CameraDevice* dev, const char* why)
@@ -437,6 +551,11 @@ static void camera_device_free(CameraDevice* dev)
 {
 	if (!dev)
 		return;
+	/* no longer offered the camera: its events go below */
+	EnterCriticalSection(&g_camera.lock);
+	dev->closing = TRUE;
+	camera_unwait_locked(dev);
+	LeaveCriticalSection(&g_camera.lock);
 	/* joins the device's thread: no callback runs after this */
 	if (dev->thread)
 	{
@@ -899,6 +1018,8 @@ static SHADOW_CAMERA_STATS_STATE camera_stats_state(const CameraDevice* dev)
 	{
 		case CAMERA_DEVICE_FAILED:
 			return SHADOW_CAMERA_STATS_FAILED;
+		case CAMERA_DEVICE_WAITING:
+			return SHADOW_CAMERA_STATS_REFUSED;
 		case CAMERA_DEVICE_READY:
 			switch (dev->stream)
 			{
@@ -926,7 +1047,10 @@ static void camera_device_publish(CameraDevice* dev)
 	WINPR_ASSERT(dev);
 	EnterCriticalSection(&dev->cc->lock);
 	dev->shared.state = camera_stats_state(dev);
-	dev->shared.reason = (dev->state == CAMERA_DEVICE_FAILED) ? dev->failReason : nullptr;
+	dev->shared.reason = (dev->state == CAMERA_DEVICE_FAILED) ? dev->failReason
+	                     : (dev->state == CAMERA_DEVICE_WAITING)
+	                         ? "another client owns the camera, it waits for it"
+	                         : nullptr;
 	dev->shared.hasType = (dev->state == CAMERA_DEVICE_READY);
 	dev->shared.type = dev->type;
 	dev->shared.starts = dev->starts;
@@ -940,10 +1064,54 @@ static void camera_device_publish(CameraDevice* dev)
 	LeaveCriticalSection(&dev->cc->lock);
 }
 
+static BOOL camera_device_context_open(CameraDevice* dev);
+
+/* a camera that waits, on its own thread, until it is offered the virtual camera and takes it;
+ * then it opens its channel. FALSE when it stops first or may no longer have it. */
+static BOOL camera_device_wait_for_camera(CameraDevice* dev)
+{
+	for (;;)
+	{
+		HANDLE events[] = { dev->stopEvent, dev->wakeEvent };
+		const DWORD status = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE);
+		if (status != WAIT_OBJECT_0 + 1)
+			return FALSE;
+
+		const SHADOW_CAMERA_ADMIT admit = camera_claim(dev);
+		if (admit == SHADOW_CAMERA_ADMIT_OWNED)
+			continue;
+		if (admit != SHADOW_CAMERA_ADMIT_GRANTED)
+		{
+			dev->state = CAMERA_DEVICE_FAILED;
+			dev->failReason = "may no longer take the camera";
+			return FALSE;
+		}
+
+		WLog_INFO(TAG,
+		          "camera: \"%s\" of client %s, which waited, owns the virtual camera (channel %s)",
+		          dev->name, camera_client_name(dev->cc), dev->channel);
+		dev->state = CAMERA_DEVICE_ACTIVATING;
+		camera_device_publish(dev);
+		if (!camera_device_context_open(dev))
+		{
+			WLog_ERR(TAG, "camera: opening the channel of \"%s\" failed", dev->name);
+			camera_fail(dev, "open failed");
+			return FALSE;
+		}
+		return TRUE;
+	}
+}
+
 static DWORD WINAPI camera_device_thread(LPVOID arg)
 {
 	CameraDevice* dev = arg;
 	WINPR_ASSERT(dev);
+	camera_device_publish(dev);
+	if (!dev->ctx && !camera_device_wait_for_camera(dev))
+	{
+		camera_device_publish(dev);
+		return 0;
+	}
 	CameraDeviceServerContext* ctx = dev->ctx;
 	WINPR_ASSERT(ctx);
 
@@ -978,6 +1146,9 @@ static DWORD WINAPI camera_device_thread(LPVOID arg)
 			camera_fail(dev, "wait failed");
 			break;
 		}
+		else if (dev->waiting && (camera_claim(dev) == SHADOW_CAMERA_ADMIT_GRANTED))
+			WLog_INFO(TAG, "camera: \"%s\" of client %s owns the virtual camera again", dev->name,
+			          camera_client_name(dev->cc));
 		camera_device_apply_demand(dev);
 		camera_device_publish(dev);
 	}
@@ -985,7 +1156,7 @@ static DWORD WINAPI camera_device_thread(LPVOID arg)
 	return 0;
 }
 
-static BOOL camera_device_open(CameraDevice* dev)
+static BOOL camera_device_context_open(CameraDevice* dev)
 {
 	CameraClient* cc = dev->cc;
 	CameraDeviceServerContext* ctx = camera_device_server_context_new(cc->client->vcm);
@@ -1004,15 +1175,23 @@ static BOOL camera_device_open(CameraDevice* dev)
 	ctx->MediaTypeListResponse = camera_device_media_types;
 	ctx->SampleResponse = camera_device_sample;
 	ctx->SampleErrorResponse = camera_device_sample_error;
-	if ((ctx->Initialize(ctx, TRUE) != CHANNEL_RC_OK) || (ctx->Open(ctx) != CHANNEL_RC_OK))
-		return FALSE;
+	return (ctx->Initialize(ctx, TRUE) == CHANNEL_RC_OK) && (ctx->Open(ctx) == CHANNEL_RC_OK);
+}
 
+/* the device's events and thread; a device without a context waits for the camera first */
+static BOOL camera_device_start(CameraDevice* dev)
+{
 	dev->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	dev->wakeEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 	if (!dev->stopEvent || !dev->wakeEvent)
 		return FALSE;
 	dev->thread = CreateThread(nullptr, 0, camera_device_thread, dev, 0, nullptr);
 	return dev->thread != nullptr;
+}
+
+static BOOL camera_device_open(CameraDevice* dev)
+{
+	return camera_device_context_open(dev) && camera_device_start(dev);
 }
 
 static UINT camera_enum_device_added(CamDevEnumServerContext* context,
@@ -1054,11 +1233,31 @@ static UINT camera_enum_device_added(CamDevEnumServerContext* context,
 		return CHANNEL_RC_OK;
 	}
 
-	EnterCriticalSection(&g_camera.lock);
-	const SHADOW_CAMERA_ADMIT admit =
-	    shadow_camera_admit(&g_camera.owner, dev, dev->name, cc->client->mayInteract,
-	                        g_camera.running && (g_camera.sink != nullptr));
-	LeaveCriticalSection(&g_camera.lock);
+	const SHADOW_CAMERA_ADMIT admit = camera_claim(dev);
+	if (admit == SHADOW_CAMERA_ADMIT_OWNED)
+	{
+		/* it waits for the camera: offered it when the owner leaves or gives it up */
+		WLog_INFO(TAG, "camera: \"%s\" of client %s waits: another client owns the camera",
+		          dev->name, camera_client_name(cc));
+		dev->state = CAMERA_DEVICE_WAITING;
+		if (!camera_device_start(dev))
+		{
+			camera_device_free(dev);
+			return CHANNEL_RC_NO_MEMORY;
+		}
+		EnterCriticalSection(&cc->lock);
+		const BOOL kept = ArrayList_Append(cc->devices, dev);
+		LeaveCriticalSection(&cc->lock);
+		if (!kept)
+		{
+			camera_device_free(dev);
+			return CHANNEL_RC_NO_MEMORY;
+		}
+		EnterCriticalSection(&g_camera.lock);
+		camera_wait_locked(dev, FALSE);
+		LeaveCriticalSection(&g_camera.lock);
+		return CHANNEL_RC_OK;
+	}
 
 	/* the one line a refused camera gets */
 	const char* refused = nullptr;
@@ -1072,9 +1271,6 @@ static UINT camera_enum_device_added(CamDevEnumServerContext* context,
 			break;
 		case SHADOW_CAMERA_ADMIT_NO_CAMERA:
 			refused = "the server has no virtual camera";
-			break;
-		case SHADOW_CAMERA_ADMIT_OWNED:
-			refused = "another client owns the camera";
 			break;
 		case SHADOW_CAMERA_ADMIT_GRANTED:
 		default:
@@ -1158,6 +1354,9 @@ BOOL shadow_camera_server_start(WINPR_ATTR_UNUSED rdpShadowServer* server)
 	g_camera.streamWanted = FALSE;
 	if (!g_camera.clients)
 		g_camera.clients = ArrayList_New(FALSE);
+	if (!g_camera.waiting)
+		g_camera.waiting = ArrayList_New(FALSE);
+	g_camera.ownerSinceMs = 0;
 	if (sink)
 	{
 		if (!camera_image_alloc(&g_camera.frame, &g_camera.frameBuffer, sink->format, sink->width,
@@ -1235,6 +1434,9 @@ void shadow_camera_server_stop(WINPR_ATTR_UNUSED rdpShadowServer* server)
 	{
 		ArrayList_Free(g_camera.clients);
 		g_camera.clients = nullptr;
+		/* every camera that waits belongs to a client */
+		ArrayList_Free(g_camera.waiting);
+		g_camera.waiting = nullptr;
 	}
 	LeaveCriticalSection(&g_camera.lock);
 }
@@ -1279,6 +1481,8 @@ BOOL shadow_camera_client_init(rdpShadowClient* client)
 	/* a server that was not started has no camera, its clients are still kept track of */
 	if (!g_camera.clients)
 		g_camera.clients = ArrayList_New(FALSE);
+	if (!g_camera.waiting)
+		g_camera.waiting = ArrayList_New(FALSE);
 	const BOOL added = cc->devices && g_camera.clients && ArrayList_Append(g_camera.clients, cc);
 	LeaveCriticalSection(&g_camera.lock);
 	if (!added)
