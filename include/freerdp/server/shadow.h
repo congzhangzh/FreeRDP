@@ -449,6 +449,10 @@ extern "C"
 		/** /quic-address: with /ipc-socket, the addresses QUIC listens on (comma separated;
 		 *  every address without it)  @since version 3.35.0 */
 		char* quicAddress;
+		/** /quic:sesman: QUIC comes through the session manager's UDP listener, claimed on the
+		 *  control socket of the first connection it relays (sesman/sesman_udp.h)
+		 *  @since version 3.35.0 */
+		BOOL quicSesman;
 	};
 
 	struct rdp_shadow_surface
