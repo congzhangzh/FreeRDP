@@ -26,6 +26,7 @@
 #include <SDL3_ttf/SDL_ttf.h>
 
 #include "sdl_widget.hpp"
+#include "sdl_text_fit.hpp"
 #include "sdl_blend_mode_guard.hpp"
 #include "../sdl_utils.hpp"
 
@@ -151,22 +152,34 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text(const std::string& text, SDL
 	return texture;
 }
 
-static float scale(float dw, float dh)
-{
-	const auto scale = dh / dw;
-	const auto dr = dh * scale;
-	return dr;
-}
-
 std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& text,
                                                             SDL_Color fgcolor, SDL_FRect& src,
                                                             SDL_FRect& dst) const
 {
 	assert(_text_width < INT32_MAX);
 
+	/* all of the text in the widget, its aspect kept: wrapped wider and drawn smaller when it is
+	 * long (sdl_text_fit.hpp) */
+	SDL_FRect box = _rect;
+	box.x += hpadding;
+	box.w -= 2 * hpadding;
+	const auto fit =
+	    sdl::text_fit::fit(box.w, box.h,
+	                       [&](float wrap, float& w, float& h)
+	                       {
+		                       int iw = 0;
+		                       int ih = 0;
+		                       if (!TTF_GetStringSizeWrapped(_font.get(), text.c_str(), 0,
+		                                                     static_cast<int>(wrap), &iw, &ih))
+			                       return false;
+		                       w = static_cast<float>(iw);
+		                       h = static_cast<float>(ih);
+		                       return true;
+	                       });
+
 	auto surface = std::shared_ptr<SDL_Surface>(
 	    TTF_RenderText_Blended_Wrapped(_font.get(), text.c_str(), 0, fgcolor,
-	                                   static_cast<int>(_text_width)),
+	                                   static_cast<int>(fit.wrap)),
 	    SDL_DestroySurface);
 	if (!surface)
 	{
@@ -185,17 +198,9 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& t
 		return nullptr;
 	}
 
-	/* Do some magic:
-	 * - Add padding before and after text
-	 * - if text is too long only show the last elements
-	 * - if text is too short only update used space
-	 */
-	dst = _rect;
-	dst.x += hpadding;
-	dst.w -= 2 * hpadding;
-	auto dh = scale(src.w, src.h);
-	dst.h = std::min<float>(dh, dst.h);
-
+	dst = box;
+	dst.w = std::min(box.w, src.w * fit.scale);
+	dst.h = std::min(box.h, src.h * fit.scale);
 	return texture;
 }
 

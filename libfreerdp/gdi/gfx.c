@@ -39,10 +39,23 @@
 #define TAG FREERDP_TAG("gdi")
 
 /* /gfx-codec-strict ends the session: its own error code, so a script tells it from a network
- * error (the SDL client's exit code 162) */
-static void gdi_strict_end(rdpGdi* gdi)
+ * error (the SDL client's exit code 162), and its reason in the log and in
+ * FreeRDP_GfxCodecStrictReason, for the client's error dialog (the first reason wins) */
+WINPR_ATTR_FORMAT_ARG(2, 3)
+static void gdi_strict_end(rdpGdi* gdi, WINPR_FORMAT_ARG const char* fmt, ...)
 {
 	WINPR_ASSERT(gdi);
+	WINPR_ASSERT(fmt);
+	char reason[512] = WINPR_C_ARRAY_INIT;
+	va_list ap = WINPR_C_ARRAY_INIT;
+	va_start(ap, fmt);
+	(void)vsnprintf(reason, sizeof(reason), fmt, ap);
+	va_end(ap);
+	WLog_ERR(TAG, "%s", reason);
+	rdpSettings* settings = gdi->context->settings;
+	if (!freerdp_settings_get_string(settings, FreeRDP_GfxCodecStrictReason) &&
+	    !freerdp_settings_set_string(settings, FreeRDP_GfxCodecStrictReason, reason))
+		WLog_WARN(TAG, "the reason was not kept for the error dialog");
 	freerdp_set_last_error_if_not(gdi->context, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
 	(void)freerdp_abort_connect_context(gdi->context);
 }
@@ -61,12 +74,12 @@ static UINT gdi_CapsConfirm(RdpgfxClientContext* context, const RDPGFX_CAPS_CONF
 	if (gfx_strict_caps(strict, confirm->capsSet->version, confirm->capsSet->flags,
 	                    GetTickCount64(), offers, sizeof(offers)) != GFX_STRICT_MISMATCH)
 		return CHANNEL_RC_OK;
-	WLog_ERR(TAG,
-	         "This server can't send %s (it offers %s), so the session did not start: a codec "
-	         "you name is never swapped for another. Name one it offers, or leave the codec out "
-	         "to let the server choose.",
-	         strict->asked, offers);
-	gdi_strict_end(gdi);
+	gdi_strict_end(
+	    gdi,
+	    "This server can't send %s (it offers %s), so the session did not start: a codec "
+	    "you name is never swapped for another. Name one it offers, or leave the codec out "
+	    "to let the server choose.",
+	    strict->asked, offers);
 	return ERROR_CANCELLED;
 }
 
@@ -92,29 +105,30 @@ static BOOL gdi_strict_frame(rdpGdi* gdi, const RDPGFX_SURFACE_COMMAND* cmd,
 			         area, surfaceArea, strict->losslessRun);
 			return TRUE;
 		case GFX_STRICT_MISMATCH:
-			WLog_ERR(TAG,
-			         "The server switched from %s to %s (for example after a resize), so the "
-			         "session ended: you named %s with /gfx. Reconnect, or leave the codec out to "
-			         "let the server choose.",
-			         strict->asked, came, strict->asked);
-			gdi_strict_end(gdi);
+			gdi_strict_end(
+			    gdi,
+			    "The server switched from %s to %s (for example after a resize), so the "
+			    "session ended: you named %s with /gfx. Reconnect, or leave the codec out to "
+			    "let the server choose.",
+			    strict->asked, came, strict->asked);
 			return FALSE;
 		case GFX_STRICT_NOT_SENT:
 		{
 			const char* ask = gfx_strict_ask_for(cmd->codecId, came);
 			if (ask)
-				WLog_ERR(TAG,
-				         "This server doesn't send %s (it sends %s), so the session was ended "
-				         "because /gfx-codec-strict is on. Ask for /gfx:%s, or connect without "
-				         "/gfx-codec-strict.",
-				         strict->asked, came, ask);
+				gdi_strict_end(
+				    gdi,
+				    "This server doesn't send %s (it sends %s), so the session was ended "
+				    "because /gfx-codec-strict is on. Ask for /gfx:%s, or connect without "
+				    "/gfx-codec-strict.",
+				    strict->asked, came, ask);
 			else
-				WLog_ERR(TAG,
-				         "This server doesn't send %s (it sends %s), so the session was ended "
-				         "because /gfx-codec-strict is on. Ask for a codec it sends, or connect "
-				         "without /gfx-codec-strict.",
-				         strict->asked, came);
-			gdi_strict_end(gdi);
+				gdi_strict_end(
+				    gdi,
+				    "This server doesn't send %s (it sends %s), so the session was ended "
+				    "because /gfx-codec-strict is on. Ask for a codec it sends, or connect "
+				    "without /gfx-codec-strict.",
+				    strict->asked, came);
 			return FALSE;
 		}
 		case GFX_STRICT_OK:
@@ -261,9 +275,9 @@ static void gdi_gpu_log(GDI_GPU_VIDEO* video)
 	size_t used = 0;
 	for (size_t i = 0; i < GDI_GPU_READ_COUNT; i++)
 	{
-		const int rc = _snprintf(&text[used], sizeof(text) - used, "%s%s %" PRIu64 " (%" PRIu64 " px)",
-		                         i ? ", " : "", gdi_gpu_reader_names[i], video->readbacks[i],
-		                         video->readbackPx[i]);
+		const int rc = _snprintf(
+		    &text[used], sizeof(text) - used, "%s%s %" PRIu64 " (%" PRIu64 " px)", i ? ", " : "",
+		    gdi_gpu_reader_names[i], video->readbacks[i], video->readbackPx[i]);
 		if ((rc < 0) || ((size_t)rc >= sizeof(text) - used))
 			break;
 		used += (size_t)rc;
@@ -288,8 +302,7 @@ static BOOL gdi_gpu_read(rdpGdi* gdi, gdiGfxSurface* surface, const RECTANGLE_16
 	const RECTANGLE_16* rects = ok ? region16_rects(&hit, &n) : nullptr;
 	if (ok && (n > 0))
 	{
-		if (video->hooks.ReadBack &&
-		    video->hooks.ReadBack(video->hooks.context, surface, rects, n))
+		if (video->hooks.ReadBack && video->hooks.ReadBack(video->hooks.context, surface, rects, n))
 		{
 			video->readbacks[reader]++;
 			for (UINT32 i = 0; i < n; i++)
@@ -586,8 +599,8 @@ static INT32 gdi_output_rect(rdpGdi* gdi, gdiGfxSurface* surface, RECTANGLE_16* 
 		sheight = MAX(1, MIN(sheight, (UINT32)(dheight / sy)));
 	}
 
-	if (copy && !freerdp_image_scale(gdi->primary_buffer, gdi->dstFormat, gdi->stride, nXDst,
-	                                 nYDst, dwidth, dheight, surface->data, surface->format,
+	if (copy && !freerdp_image_scale(gdi->primary_buffer, gdi->dstFormat, gdi->stride, nXDst, nYDst,
+	                                 dwidth, dheight, surface->data, surface->format,
 	                                 surface->scanline, nXSrc, nYSrc, swidth, sheight))
 		return -(INT32)CHANNEL_RC_NULL_DATA;
 
@@ -1003,13 +1016,13 @@ static UINT gdi_SurfaceCommand_AV1(rdpGdi* gdi, RdpgfxClientContext* context,
 	    (decoded.bitDepth != strict->av1Depth))
 	{
 		const char* chroma = strict->av1444 ? "i444" : "i420";
-		WLog_ERR(TAG,
-		         "The server sent %" PRIu32 "-bit AV1, but you asked for %" PRIu32
-		         "-bit (AV1:%s:%" PRIu32 "), so the session ended. Connect with AV1:%s:%" PRIu32
-		         ", or leave the bit depth out (AV1:%s) to let the server choose.",
-		         decoded.bitDepth, strict->av1Depth, chroma, strict->av1Depth, chroma,
-		         decoded.bitDepth, chroma);
-		gdi_strict_end(gdi);
+		gdi_strict_end(gdi,
+		               "The server sent %" PRIu32 "-bit AV1, but you asked for %" PRIu32
+		               "-bit (AV1:%s:%" PRIu32
+		               "), so the session ended. Connect with AV1:%s:%" PRIu32
+		               ", or leave the bit depth out (AV1:%s) to let the server choose.",
+		               decoded.bitDepth, strict->av1Depth, chroma, strict->av1Depth, chroma,
+		               decoded.bitDepth, chroma);
 		return ERROR_CANCELLED;
 	}
 
@@ -1493,9 +1506,8 @@ static UINT gdi_SurfaceCommand_HEVC(rdpGdi* gdi, RdpgfxClientContext* context,
 		                                         gdi->context->settings, FreeRDP_SoftwareGdi) == 0))
 			return ERROR_INTERNAL_ERROR;
 		const gdiGfxGpuVideo* gpuVideo = gdi_gpu_hooks(gdi);
-		if (gpuVideo &&
-		    !freerdp_hevc_context_set_option(surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_GPU_PICTURE,
-		                                     gpuVideo->mode))
+		if (gpuVideo && !freerdp_hevc_context_set_option(
+		                    surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_GPU_PICTURE, gpuVideo->mode))
 			return ERROR_INTERNAL_ERROR;
 
 		if (!freerdp_hevc_context_reset(surface->hevc, surface->width, surface->height))
@@ -1570,28 +1582,29 @@ static UINT gdi_SurfaceCommand_HEVC(rdpGdi* gdi, RdpgfxClientContext* context,
 		{
 			const char* chroma = strict->hevc444 ? "i444" : "i420";
 			if (got < strict->hevcDepth)
-				WLog_ERR(TAG,
-				         "The server allows at most %" PRIu32 "-bit HEVC, but you asked for "
-				         "%" PRIu32 "-bit (HEVC:%s:%" PRIu32 "), so the session ended. Connect "
-				         "with HEVC:%s:%" PRIu32 ", or leave the bit depth out (HEVC:%s) to let "
-				         "the server choose.",
-				         got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got, chroma);
+				gdi_strict_end(
+				    gdi,
+				    "The server allows at most %" PRIu32 "-bit HEVC, but you asked for "
+				    "%" PRIu32 "-bit (HEVC:%s:%" PRIu32 "), so the session ended. Connect "
+				    "with HEVC:%s:%" PRIu32 ", or leave the bit depth out (HEVC:%s) to let "
+				    "the server choose.",
+				    got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got, chroma);
 			else
-				WLog_ERR(TAG,
-				         "The server sent %" PRIu32 "-bit HEVC, but you asked for %" PRIu32
-				         "-bit (HEVC:%s:%" PRIu32 "), so the session ended. Connect with "
-				         "HEVC:%s:%" PRIu32 ", or leave the bit depth out (HEVC:%s) to let the "
-				         "server choose.",
-				         got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got, chroma);
-			gdi_strict_end(gdi);
+				gdi_strict_end(
+				    gdi,
+				    "The server sent %" PRIu32 "-bit HEVC, but you asked for %" PRIu32
+				    "-bit (HEVC:%s:%" PRIu32 "), so the session ended. Connect with "
+				    "HEVC:%s:%" PRIu32 ", or leave the bit depth out (HEVC:%s) to let the "
+				    "server choose.",
+				    got, strict->hevcDepth, chroma, strict->hevcDepth, chroma, got, chroma);
 			return ERROR_CANCELLED;
 		}
 	}
 
 	/* a picture that stayed on the GPU goes to the client that draws it there */
 	BOOL drawnOnGpu = FALSE;
-	if (!gdi_gpu_hand_over(gdi, surface, freerdp_hevc_context_take_gpu_picture(surface->hevc),
-	                       meta, gdi_gpu_off_hevc, &drawnOnGpu))
+	if (!gdi_gpu_hand_over(gdi, surface, freerdp_hevc_context_take_gpu_picture(surface->hevc), meta,
+	                       gdi_gpu_off_hevc, &drawnOnGpu))
 		goto fail;
 
 	for (UINT32 i = 0; i < meta->numRegionRects; i++)

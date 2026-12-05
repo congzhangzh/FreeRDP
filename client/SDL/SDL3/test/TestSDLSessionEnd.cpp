@@ -18,6 +18,7 @@
  */
 
 #include <cstdio>
+#include <string>
 
 #include "../sdl_session_end.hpp"
 
@@ -50,6 +51,22 @@ int main()
 	      "another last error keeps the error info's exit code");
 	check(exitCode(ERRINFO_LOGOFF_BY_USER, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT, 12) == 12,
 	      "a reason the server gave wins over the strict last error");
+
+	/* the owner's kit test (2026-12-05): the dialog said only "ERRCONNECT_GFX_CODEC_STRICT
+	 * [0x00020020] the server didn't send the video codec asked for", cut off; it says why */
+	using sdl::session_end::dialogText;
+	const char* why = "This server can't send AV1 4:2:0 10-bit (it offers AV1 4:2:0 8-bit), so "
+	                  "the session did not start";
+	const std::string generic = "ERRCONNECT_GFX_CODEC_STRICT [0x00020020]\nthe server didn't send";
+	const auto text = dialogText(STRICT_EXIT, why, generic);
+	check(text.rfind(why, 0) == 0, "a strict end: the dialog starts with the reason");
+	check(text.find("ERRCONNECT_GFX_CODEC_STRICT, exit code 162") != std::string::npos,
+	      "a strict end: the error's name and the exit code follow");
+	check(dialogText(STRICT_EXIT, nullptr, generic) == generic,
+	      "a strict end without a reason keeps the text it had");
+	check(dialogText(STRICT_EXIT, "", generic) == generic, "an empty reason too");
+	check(dialogText(12, why, "logged off") == "logged off",
+	      "another end keeps its own text, a stale reason never shows");
 
 	if (fails == 0)
 		(void)printf("TestSDLSessionEnd: all passed\n");

@@ -64,7 +64,7 @@ enum
 	RDPGFX_DECODER_LAST_PICTURE_NS, /* a point in time: read as its age */
 	RDPGFX_DECODER_HARDWARE,
 	RDPGFX_DECODER_FALLBACKS,
-	RDPGFX_DECODER_CHROMA, /* the last one a decoder learnt: 420, 422, 444, 0 unknown */
+	RDPGFX_DECODER_CHROMA,    /* the last one a decoder learnt: 420, 422, 444, 0 unknown */
 	RDPGFX_DECODER_BIT_DEPTH, /* of the last picture: 8, 10, 0 unknown */
 	RDPGFX_DECODER_STATS
 };
@@ -713,8 +713,7 @@ static BOOL rdpgfx_named_decodable(RDPGFX_PLUGIN* gfx, UINT32 codec, char* name,
 			{
 				(void)_snprintf(name, size, "AV1%s 10-bit", i444 ? " 4:4:4" : " 4:2:0");
 				return freerdp_codec_supported(
-				    ctx, i444 ? FREERDP_CODEC_AV1_I444_10BIT : FREERDP_CODEC_AV1_I420_10BIT,
-				    FALSE);
+				    ctx, i444 ? FREERDP_CODEC_AV1_I444_10BIT : FREERDP_CODEC_AV1_I420_10BIT, FALSE);
 			}
 			what = "AV1";
 			flag = i444 ? FREERDP_CODEC_AV1_I444 : FREERDP_CODEC_AV1_I420;
@@ -814,11 +813,18 @@ static BOOL rdpgfx_named_refuse(RDPGFX_PLUGIN* gfx)
 		if ((rc > 0) && ((size_t)rc < sizeof(decodes) - have))
 			have += (size_t)rc;
 	}
-	WLog_Print(gfx->base.log, WLOG_ERROR,
-	           "This computer can't decode %s, the %s you named with /gfx, so the client did not "
-	           "start. It decodes: %sRFX. Name one of those, or leave the codec out to let the "
-	           "server choose.",
-	           asked, (named > 1) ? "codecs" : "codec", decodes);
+	char reason[512] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(
+	    reason, sizeof(reason),
+	    "This computer can't decode %s, the %s you named with /gfx, so the client did "
+	    "not start. It decodes: %sRFX. Name one of those, or leave the codec out to let "
+	    "the server choose.",
+	    asked, (named > 1) ? "codecs" : "codec", decodes);
+	WLog_Print(gfx->base.log, WLOG_ERROR, "%s", reason);
+	/* the client's error dialog says it, not only the log (the first reason wins) */
+	if (!freerdp_settings_get_string(ctx->settings, FreeRDP_GfxCodecStrictReason) &&
+	    !freerdp_settings_set_string(ctx->settings, FreeRDP_GfxCodecStrictReason, reason))
+		WLog_Print(gfx->base.log, WLOG_WARN, "the reason was not kept for the error dialog");
 	freerdp_set_last_error_if_not(ctx, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
 	(void)freerdp_abort_connect_context(ctx);
 	return TRUE;
@@ -998,10 +1004,9 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 	{
 		const BOOL i444 =
 		    freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxCodecHEVC444);
-		if (!freerdp_codec_supported(gfx->rdpcontext,
-		                             i444 ? FREERDP_CODEC_HEVC_I444_10BIT
-		                                  : FREERDP_CODEC_HEVC_I420_10BIT,
-		                             FALSE))
+		if (!freerdp_codec_supported(
+		        gfx->rdpcontext,
+		        i444 ? FREERDP_CODEC_HEVC_I444_10BIT : FREERDP_CODEC_HEVC_I420_10BIT, FALSE))
 		{
 			rdpgfx_hevc_10bit_refuse(gfx, i444);
 			return ERROR_CANCELLED;

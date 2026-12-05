@@ -437,6 +437,7 @@ static const size_t string_list_indices[] = {
 	FreeRDP_GatewayUrl,
 	FreeRDP_GatewayUsername,
 	FreeRDP_GfxCodecFirst,
+	FreeRDP_GfxCodecStrictReason,
 	FreeRDP_HomePath,
 	FreeRDP_ImeFileName,
 	FreeRDP_KerberosArmor,

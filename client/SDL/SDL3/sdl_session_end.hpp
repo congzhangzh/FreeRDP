@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include <string>
+
 #include <winpr/wtypes.h>
 
 #include <freerdp/error.h>
@@ -32,12 +34,25 @@ namespace sdl::session_end
 	 *  (@p infoExitCode, from the server's ERRINFO_*), unless the server said nothing
 	 *  (ERRINFO_SUCCESS) and the client ended the session itself because /gfx-codec-strict
 	 *  tripped (its last error). The GFX channel's caps confirm may come just after the connection
-	 *  completed (a fast machine): then the session loop ends by the abort, and the strict reason is
-	 *  only in the last error. A reason the server gave wins. */
+	 *  completed (a fast machine): then the session loop ends by the abort, and the strict reason
+	 * is only in the last error. A reason the server gave wins. */
 	[[nodiscard]] inline int exitCode(UINT32 errorInfo, UINT32 lastError, int infoExitCode)
 	{
 		if ((errorInfo == ERRINFO_SUCCESS) && (lastError == FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT))
 			return STRICT_EXIT;
 		return infoExitCode;
+	}
+
+	/** The error dialog's text: for a session /gfx-codec-strict ended, the sentence that says
+	 *  why and what to do (@p reason, FreeRDP_GfxCodecStrictReason: "This server can't send AV1
+	 *  4:2:0 10-bit (it offers AV1 4:2:0 8-bit), so the session did not start: …"), then the
+	 *  error's name, so a report still carries it; otherwise, or without a reason, @p text. */
+	[[nodiscard]] inline std::string dialogText(int exitCode, const char* reason,
+	                                            const std::string& text)
+	{
+		if ((exitCode != STRICT_EXIT) || !reason || (reason[0] == '\0'))
+			return text;
+		return std::string(reason) + "\n\n(ERRCONNECT_GFX_CODEC_STRICT, exit code " +
+		       std::to_string(STRICT_EXIT) + ")";
 	}
 } // namespace sdl::session_end

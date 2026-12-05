@@ -1536,7 +1536,12 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 					WLog_Print(getWLog(), WLOG_ERROR, "%s (%s [%" PRId32 "])",
 					           sdl::refused_login::TEXT, sdl::error::exitCodeToTag(exit_code),
 					           exit_code);
-				getDialog().showError(sdl::refused_login::message(exit_code, error_msg));
+				getDialog().showError(sdl::refused_login::message(
+				    exit_code,
+				    sdl::session_end::dialogText(
+				        exit_code,
+				        freerdp_settings_get_string(settings, FreeRDP_GfxCodecStrictReason),
+				        error_msg)));
 			}
 			break;
 		}

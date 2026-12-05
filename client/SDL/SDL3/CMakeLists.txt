@@ -260,6 +260,11 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   set_property(TARGET TestSDLRefusedLogin PROPERTY FOLDER "FreeRDP/Client/Test")
 
   # the exit code of a session that ended: /gfx-codec-strict's after an ERRINFO_SUCCESS
+  add_executable(TestSDLTextFit test/TestSDLTextFit.cpp)
+  set_target_properties(TestSDLTextFit PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLTextFit COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLTextFit)
+  set_property(TARGET TestSDLTextFit PROPERTY FOLDER "FreeRDP/Client/Test")
+
   add_executable(TestSDLSessionEnd test/TestSDLSessionEnd.cpp)
   target_link_libraries(TestSDLSessionEnd PRIVATE freerdp)
   set_target_properties(TestSDLSessionEnd PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")

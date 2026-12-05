@@ -20,6 +20,7 @@
 #include <thread>
 
 #include "sdl_connection_dialog.hpp"
+#include "sdl_text_fit.hpp"
 #include "../sdl_utils.hpp"
 #include "../sdl_context.hpp"
 #include "res/sdl3_resource_manager.hpp"
@@ -378,8 +379,9 @@ bool SDLConnectionDialog::createWindow()
 	SDL_FRect rect = { widget_width / 4.0f, vpadding, widget_width * 3.0f / 4.0f,
 		               total_height - 3ul * vpadding - widget_height };
 #else
+	/* above the button, as with the icons: the text never runs under it */
 	SDL_FRect rect = { hpadding, vpadding, widget_width - 2ul * hpadding,
-		               total_height - 2ul * vpadding };
+		               total_height - 3ul * vpadding - widget_height };
 #endif
 
 	widget_cfg_t w{ textcolor, _backgroundcolor, { _renderer, rect } };
@@ -432,26 +434,7 @@ bool SDLConnectionDialog::show(SdlConnectionDialogWrapper::MsgType type)
 
 std::string SDLConnectionDialog::print(const char* fmt, va_list ap)
 {
-	int size = -1;
-	std::string res;
-
-	do
-	{
-		res.resize(128);
-		if (size > 0)
-			res.resize(WINPR_ASSERTING_INT_CAST(uint32_t, size));
-
-		va_list copy = {};
-		va_copy(copy, ap);
-		WINPR_PRAGMA_DIAG_PUSH
-		WINPR_PRAGMA_DIAG_IGNORED_FORMAT_NONLITERAL
-		size = vsnprintf(res.data(), res.size(), fmt, copy);
-		WINPR_PRAGMA_DIAG_POP
-		va_end(copy);
-
-	} while ((size > 0) && (static_cast<size_t>(size) > res.size()));
-
-	return res;
+	return sdl::text_fit::vformat(fmt, ap);
 }
 
 bool SDLConnectionDialog::setTimer(Uint32 timeoutMS)
