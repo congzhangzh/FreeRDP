@@ -258,9 +258,23 @@ int SdlContext::join()
 	return 0;
 }
 
+void SdlContext::drainGpuVideo()
+{
+	if (_gpuVideo.mode() == SdlGpuVideo::Mode::Off)
+		return;
+	/* the first window's renderer: one GL context (several windows: TODO 2b-2) */
+	auto it = _windows.begin();
+	if (it != _windows.end())
+		_gpuVideo.drain(it->second.renderer());
+}
+
 void SdlContext::cleanup()
 {
 	std::unique_lock lock(_critical);
+	{
+		auto it = _windows.begin();
+		_gpuVideo.shutdown((it != _windows.end()) ? it->second.renderer() : nullptr);
+	}
 	_windows.clear();
 	_dialog.destroy();
 	_primary.reset();
@@ -507,6 +521,9 @@ BOOL SdlContext::postConnect(freerdp* instance)
 
 	sdl->_sdlPixelFormat = SDL_PIXELFORMAT_BGRA32;
 	if (!gdi_init(instance, PIXEL_FORMAT_BGRA32))
+		return FALSE;
+
+	if (!sdl->_gpuVideo.attach(instance->context->gdi))
 		return FALSE;
 
 	if (!sdl->createPrimary())

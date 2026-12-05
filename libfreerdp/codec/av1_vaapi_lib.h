@@ -71,6 +71,8 @@ typedef struct
 	BOOL loaded;
 	__typeof__(vaGetDisplayDRM)* vaGetDisplayDRM;
 	AV1_VA_FUNCTIONS(AV1_VA_FIELD)
+	/* optional (libva 2.1): nullptr where it is missing, the rest still loads */
+	__typeof__(vaExportSurfaceHandle)* vaExportSurfaceHandle;
 } AV1_VA_API;
 #undef AV1_VA_FIELD
 

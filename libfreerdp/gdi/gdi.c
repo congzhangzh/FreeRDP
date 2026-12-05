@@ -1541,6 +1541,7 @@ void gdi_free(freerdp* instance)
 	{
 		gdi_bitmap_free_ex(gdi->primary);
 		gdi_DeleteDC(gdi->hdc);
+		free(gdi->gpuVideo);
 		free(gdi);
 	}
 

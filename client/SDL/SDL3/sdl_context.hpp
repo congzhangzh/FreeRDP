@@ -38,6 +38,7 @@
 #include <sdl_common_utils.hpp>
 
 #include "sdl_window.hpp"
+#include "sdl_gpu_video.hpp"
 #include "sdl_disp.hpp"
 #include "sdl_clip.hpp"
 #include "sdl_input.hpp"
@@ -269,6 +270,9 @@ class SdlContext
 	/* the wheel rotation not yet sent, one axis each */
 	[[nodiscard]] SdlWheelAxis& wheelAxis(bool horizontal);
 
+	/** main thread: draw the video the decoders kept on the GPU (FREERDP_GPU_PRESENT) */
+	void drainGpuVideo();
+
   private:
 	/** /multimon: the displays placed again, the layout made from the session's displays and
 	 * each window's part of it (after a display changed, was plugged in or removed) */
@@ -396,6 +400,7 @@ class SdlContext
 	using SDLSurfacePtr = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
 
 	SDLSurfacePtr _primary;
+	SdlGpuVideo _gpuVideo{ WLog_Get(CLIENT_TAG("SDL")), SdlGpuVideo::modeFromEnv() };
 	SDL_FPoint _localScale{ 1.0f, 1.0f };
 	SDL_FPoint _localOffset{ 0.0f, 0.0f }; /* the session's top left in the window, local scale */
 	std::atomic<sdl::hidpi::View> _view{ sdl::hidpi::View::Fit };

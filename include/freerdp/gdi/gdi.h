@@ -522,6 +522,8 @@ extern "C"
 		wLog* log;
 		UINT32 geometryInstances; /**< open geometry channel instances @since version 3.34.0 */
 		void* gfxStrict; /**< /gfx-codec-strict, private to libfreerdp @since version 3.35.0 */
+		void* gpuVideo;  /**< gdi_graphics_pipeline_set_gpu_video(), private to libfreerdp
+		                    @since version 3.35.0 */
 	};
 	typedef struct rdp_gdi rdpGdi;
 
