@@ -30,7 +30,10 @@ typedef enum
 {
 	GFX_STRICT_OK,
 	GFX_STRICT_NEAR_MISS, /**< a large lossless frame that does not count yet (logged at DEBUG) */
-	GFX_STRICT_MISMATCH   /**< not what was asked for: the session ends */
+	GFX_STRICT_MISMATCH,  /**< not what was asked for: the session ends */
+	GFX_STRICT_NOT_SENT   /**< another video codec before any frame of the named one in this
+	                         session: the server does not send it at all (RDPGFX 10.x caps have
+	                         one AVC flag for 4:2:0 and 4:4:4): the session ends, not a switch */
 } GFX_STRICT_VERDICT;
 
 /* The decisions alone, no I/O: gdi/gfx.c calls them and ends the session */
@@ -46,6 +49,7 @@ typedef struct
 	UINT32 flags;       /**< and its flags */
 	UINT32 losslessRun; /**< large lossless frames in a row */
 	UINT64 graceUntil;  /**< ms: no lossless verdict before (1 s after a confirm or a reset) */
+	BOOL namedSeen;     /**< a frame of a named codec came since the confirm (this session) */
 	char asked[160];    /**< "HEVC 4:4:4 10-bit", several joined with " or " */
 } GFX_STRICT;
 
@@ -69,5 +73,10 @@ FREERDP_LOCAL void gfx_strict_reset(GFX_STRICT* strict, UINT64 now);
 FREERDP_LOCAL GFX_STRICT_VERDICT gfx_strict_frame(GFX_STRICT* strict, UINT32 codecId, UINT64 area,
                                                   UINT64 surfaceArea, UINT64 now, char* came,
                                                   size_t size);
+
+/** @return the /gfx value that asks for the codec of a frame (codecId, its name from
+ *  gfx_strict_frame()'s @p came for AV1/AV2), e.g. "AVC420", "HEVC:i444"; nullptr when /gfx has
+ *  none (RemoteFX, progressive, a lossless codec) */
+FREERDP_LOCAL const char* gfx_strict_ask_for(UINT32 codecId, const char* came);
 
 #endif /* FREERDP_LIB_GDI_GFX_STRICT_H */

@@ -241,6 +241,7 @@ GFX_STRICT_VERDICT gfx_strict_caps(GFX_STRICT* strict, UINT32 version, UINT32 fl
 
 	strict->version = version;
 	strict->flags = flags;
+	strict->namedSeen = FALSE;
 	gfx_strict_reset(strict, now);
 	for (UINT32 codec = 1; codec < 16; codec++)
 	{
@@ -348,8 +349,38 @@ GFX_STRICT_VERDICT gfx_strict_frame(GFX_STRICT* strict, UINT32 codecId, UINT64 a
 		ok = (codecId == RDPGFX_CODECID_HEVC444) == strict->hevc444;
 #endif
 	if (ok)
+	{
+		strict->namedSeen = TRUE;
 		return GFX_STRICT_OK;
+	}
 	if (size > 0)
 		(void)_snprintf(came, size, "%s", name);
-	return GFX_STRICT_MISMATCH;
+	/* "switched" only after a frame of the named codec in this session: before one, the server
+	 * does not send it (AVC444 asked, a host with AVC444 off confirms AVC and sends AVC420) */
+	return strict->namedSeen ? GFX_STRICT_MISMATCH : GFX_STRICT_NOT_SENT;
+}
+
+const char* gfx_strict_ask_for(UINT32 codecId, const char* came)
+{
+	switch (codecId)
+	{
+		case RDPGFX_CODECID_AVC420:
+			return "AVC420";
+		case RDPGFX_CODECID_AVC444:
+		case RDPGFX_CODECID_AVC444v2:
+			return "AVC444";
+#if defined(WITH_GFX_AZURE)
+		case RDPGFX_CODECID_HEVC420:
+			return "HEVC:i420";
+		case RDPGFX_CODECID_HEVC444:
+			return "HEVC:i444";
+#endif
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
+		case RDPGFX_CODECID_AV1:
+			/* one id for both, the confirmed caps tell which (frame_codec) */
+			return (came && (strcmp(came, "AV2") == 0)) ? "AV2" : "AV1";
+#endif
+		default:
+			return nullptr;
+	}
 }
