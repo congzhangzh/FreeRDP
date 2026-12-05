@@ -1892,18 +1892,24 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 	if (!testDecodeAvc444(RDPGFX_CODECID_AVC444) || !testDecodeAvc444(RDPGFX_CODECID_AVC444v2))
 		return -1;
 
-#if defined(WITH_MEDIA_FOUNDATION)
-	/* Windows ships the Media Foundation H.264 encoder, but not every edition: N editions
-	 * and Windows Server without the Media Foundation feature have none. */
+	/* Not every build or system has an H.264 encoder: Windows N editions and Windows Server
+	 * without the Media Foundation feature have none, nor has an FFmpeg built with decoders only
+	 * and no OpenH264. Skipped only when the encoder probe says so too: a probe that names an
+	 * encoder no context opens is a failure. */
 	H264_CONTEXT* encoder = h264_context_new(TRUE);
 	if (!encoder)
 	{
-		(void)fprintf(stderr, "[%s] H.264 compression tests skipped: no encoder on this system\n",
+		if (freerdp_codec_supported(nullptr, FREERDP_CODEC_AVC420, TRUE))
+		{
+			(void)fprintf(stderr, "[%s] the encoder probe says H.264, no encoder opens\n",
+			              __func__);
+			return -1;
+		}
+		(void)fprintf(stderr, "[%s] H.264 compression tests skipped: no encoder in this build\n",
 		              __func__);
 		return 0;
 	}
 	h264_context_free(encoder);
-#endif
 
 	/* Decoder-only builds cannot run the compression tests. */
 	if (!testContextOptions(TRUE, width, height))
