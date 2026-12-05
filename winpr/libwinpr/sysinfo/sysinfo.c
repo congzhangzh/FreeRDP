@@ -1007,7 +1007,13 @@ UINT64 winpr_GetTickCount64NS(void)
 	LARGE_INTEGER li = WINPR_C_ARRAY_INIT;
 	LARGE_INTEGER freq = WINPR_C_ARRAY_INIT;
 	if (QueryPerformanceFrequency(&freq) && QueryPerformanceCounter(&li))
-		ticks = li.QuadPart * 1000000000ull / freq.QuadPart;
+	{
+		/* Whole seconds and the remainder apart: QPC * 10^9 passes 2^64 after
+		 * 1845 s of uptime at a 10 MHz counter, and the clock jumped back. */
+		const UINT64 count = (UINT64)li.QuadPart;
+		const UINT64 hz = (UINT64)freq.QuadPart;
+		ticks = (count / hz) * 1000000000ull + (count % hz) * 1000000000ull / hz;
+	}
 #else
 	struct timeval tv = WINPR_C_ARRAY_INIT;
 
