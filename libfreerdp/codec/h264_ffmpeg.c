@@ -49,7 +49,12 @@
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(55, 9, 0)
 #include <libavutil/hwcontext.h>
 #if defined(WITH_FFMPEG_VAAPI_PROBE)
+#include <errno.h>
+#include <fcntl.h>
 #include <glob.h>
+#include <string.h>
+#include <unistd.h>
+#include <winpr/synch.h>
 #include <libavutil/hwcontext_vaapi.h>
 #include "av1_vaapi_lib.h"
 #endif
@@ -2587,6 +2592,85 @@ const H264_CONTEXT_SUBSYSTEM g_Subsystem_libavcodec = { "libavcodec", libavcodec
 	                                                    libavcodec_compress };
 
 #if defined(H264_WITH_VAAPI_ENCODE)
+#if defined(WITH_FFMPEG_VAAPI_PROBE)
+/* Whether a GPU here encodes H.264 through VA-API, asked through FreeRDP's own libva (loaded at run
+ * time) before FFmpeg is: once a process, with the reason when none does, in the HEVC VA-API
+ * encoder's words (hevc_vaapi_enc.c), so the doctor can say what to install. Without this, FFmpeg
+ * would be handed h264_vaapi without a device and refuse its pixel format. */
+static INIT_ONCE h264VaOnce = INIT_ONCE_STATIC_INIT;
+static BOOL h264VaFound = FALSE;
+static char h264VaWhy[256];
+
+static BOOL h264_va_usable(VADisplay dpy)
+{
+	static const VAProfile profiles[] = { VAProfileH264ConstrainedBaseline, VAProfileH264Main,
+		                                  VAProfileH264High };
+	for (size_t x = 0; x < ARRAYSIZE(profiles); x++)
+	{
+		if (av1_va_supports_profile(dpy, profiles[x], VAEntrypointEncSlice) ||
+		    av1_va_supports_profile(dpy, profiles[x], VAEntrypointEncSliceLP))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static BOOL CALLBACK h264_va_find(PINIT_ONCE once, PVOID param, PVOID* context)
+{
+	WINPR_UNUSED(once);
+	WINPR_UNUSED(param);
+	WINPR_UNUSED(context);
+	if (!av1_va_load())
+	{
+		(void)_snprintf(h264VaWhy, sizeof(h264VaWhy) - 1, "no libva.so.2 / libva-drm.so.2");
+		return TRUE;
+	}
+	int nodes = 0;
+	int firstErrno = 0;
+	int firstNode = -1;
+	for (int i = 0; (i < AV1_VA_RENDER_COUNT) && !h264VaFound; i++)
+	{
+		const int node = AV1_VA_RENDER_FIRST + i;
+		char path[64] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(path, sizeof(path) - 1, "/dev/dri/renderD%d", node);
+		/* av1_va_open() says nothing about a node it cannot open: ask first, for the reason */
+		const int fd = open(path, O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+		{
+			if ((errno != ENOENT) && (firstNode < 0))
+			{
+				firstNode = node;
+				firstErrno = errno;
+			}
+			continue;
+		}
+		close(fd);
+		nodes++;
+		int vafd = -1;
+		VADisplay dpy = nullptr;
+		char name[256] = WINPR_C_ARRAY_INIT;
+		if (av1_va_open(nullptr, node, h264_va_usable, &vafd, &dpy, name, sizeof(name)))
+		{
+			h264VaFound = TRUE;
+			av1_va_close(vafd, dpy);
+		}
+	}
+	if (h264VaFound)
+		return TRUE;
+	if (firstNode >= 0)
+		(void)_snprintf(h264VaWhy, sizeof(h264VaWhy) - 1, "/dev/dri/renderD%d: %s%s", firstNode,
+		                strerror(firstErrno),
+		                (firstErrno == EACCES) ? " (is the user in the group render?)" : "");
+	else if (nodes == 0)
+		(void)_snprintf(h264VaWhy, sizeof(h264VaWhy) - 1, "no GPU render node (/dev/dri/renderD*)");
+	else
+		(void)_snprintf(h264VaWhy, sizeof(h264VaWhy) - 1,
+		                "no GPU with a VA-API H.264 encoder (%d render node%s, vainfo shows what "
+		                "each driver can)",
+		                nodes, (nodes == 1) ? "" : "s");
+	return TRUE;
+}
+#endif
+
 /* H.264 encoded on the GPU through FFmpeg's h264_vaapi, before OpenH264 (the decided encode
  * order, 2026-12-04: hardware first, with a quality floor). An encoder only, H.264 only, and
  * only while the GPU encodes: when FFmpeg has no h264_vaapi or no render node takes it,
@@ -2612,6 +2696,18 @@ static BOOL libavcodec_vaapi_encoder_init(H264_CONTEXT* h264)
 		h264_decoder_text(h264, "no h264_vaapi encoder in this FFmpeg");
 		return FALSE;
 	}
+#if defined(WITH_FFMPEG_VAAPI_PROBE)
+	if (!InitOnceExecuteOnce(&h264VaOnce, h264_va_find, nullptr, nullptr))
+	{
+		h264_decoder_text(h264, "the VA-API H.264 probe did not run");
+		return FALSE;
+	}
+	if (!h264VaFound)
+	{
+		h264_decoder_text(h264, "%s", h264VaWhy);
+		return FALSE;
+	}
+#endif
 	if (!libavcodec_init(h264))
 	{
 		h264_decoder_text(h264, "libavcodec did not open");
