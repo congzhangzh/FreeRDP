@@ -27,6 +27,8 @@
 
 #include <winpr/crt.h>
 #include <winpr/windows.h>
+#include <winpr/cast.h>
+#include <winpr/winsock.h>
 #include <freerdp/log.h>
 
 #ifdef _WIN32
@@ -54,6 +56,9 @@
 #include "utils.h"
 #if defined(WITH_QUIC)
 #include "quic.h"
+#endif
+#if defined(WITH_QUIC) && defined(WITH_RDPEUDP_SERVER)
+#include "udplistener.h"
 #endif
 
 #define TAG FREERDP_TAG("core.listener")
@@ -437,6 +442,52 @@ BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
 #endif
 }
 
+#if defined(WITH_QUIC) && defined(WITH_RDPEUDP_SERVER)
+/* TRUE when one of this listener's TCP sockets listens on port */
+static BOOL freerdp_listener_has_tcp_port(const rdpListener* listener, UINT16 port)
+{
+	for (int x = 0; x < listener->num_sockfds; x++)
+	{
+		struct sockaddr_storage addr = WINPR_C_ARRAY_INIT;
+		int length = WINPR_ASSERTING_INT_CAST(int, sizeof(addr));
+		if (_getsockname((SOCKET)listener->sockfds[x], (struct sockaddr*)&addr, &length) != 0)
+			continue;
+		if ((addr.ss_family == AF_INET) &&
+		    (ntohs(((const struct sockaddr_in*)&addr)->sin_port) == port))
+			return TRUE;
+		if ((addr.ss_family == AF_INET6) &&
+		    (ntohs(((const struct sockaddr_in6*)&addr)->sin6_port) == port))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* One port for TCP, RDP-UDP and QUIC (udpother.h): the UDP listener RDP-UDP tunnels use owns the
+ * port and relays QUIC to an engine over a socket pair, as a session manager relays it to the
+ * shadow server it serves. */
+static BOOL freerdp_listener_open_quic_shared(rdpListener* listener, const char* bind_address,
+                                              UINT16 port, const rdpSettings* settings)
+{
+	int pair[2] = { -1, -1 };
+	if (!freerdp_udp_socket_pair(pair))
+		return FALSE;
+	if (!udplistener_share_port(bind_address, port, pair[1]))
+	{
+		closesocket((SOCKET)pair[0]);
+		closesocket((SOCKET)pair[1]);
+		return FALSE;
+	}
+	/* the UDP listener owns pair[1] now; closing pair[0] ends its relay */
+	rdpQuicListener* quic = quic_listener_new_relay(pair[0], settings);
+	if (!quic)
+		return FALSE;
+	listener->quic[listener->num_quic++] = quic;
+	WLog_INFO(TAG, "QUIC: on UDP %s:%" PRIu16 ", the port of TCP and RDP-UDP",
+	          bind_address ? bind_address : "*", port);
+	return TRUE;
+}
+#endif
+
 static BOOL freerdp_listener_open_quic(freerdp_listener* instance, const char* bind_address,
                                        UINT16 port, const rdpSettings* settings)
 {
@@ -450,6 +501,11 @@ static BOOL freerdp_listener_open_quic(freerdp_listener* instance, const char* b
 		WLog_ERR(TAG, "QUIC: at most %" PRIuz " addresses", ARRAYSIZE(listener->quic));
 		return FALSE;
 	}
+#if defined(WITH_RDPEUDP_SERVER)
+	/* on a TCP port of this listener: shared with RDP-UDP, whose tunnels come there too */
+	if (freerdp_listener_has_tcp_port(listener, port))
+		return freerdp_listener_open_quic_shared(listener, bind_address, port, settings);
+#endif
 	rdpQuicListener* quic = quic_listener_new(bind_address, port, settings);
 	if (!quic)
 		return FALSE;
