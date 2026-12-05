@@ -39,16 +39,25 @@ bool sdl_win32_disable_ime(SDL_Window* window)
 	if (!hwnd)
 		return false;
 
-	/* a NULL context: no IME for this window (and none for child windows created later, which
-	 * the session has none of) */
-	if (!ImmAssociateContextEx(hwnd, nullptr, 0))
-		return false;
-
 	HIMC himc = ImmGetContext(hwnd);
-	if (!himc)
-		return true;
-	ImmReleaseContext(hwnd, himc);
-	return false;
+	const bool before = (himc != nullptr);
+	if (himc)
+		ImmReleaseContext(hwnd, himc);
+
+	/* a NULL context: no IME for this window (and none for child windows created later, which
+	 * the session has none of). It fails where there is no IME at all (a service session, IMM
+	 * off): the window has no context then either, so the context afterwards is the answer. */
+	const BOOL detached = ImmAssociateContextEx(hwnd, nullptr, 0);
+
+	himc = ImmGetContext(hwnd);
+	const bool after = (himc != nullptr);
+	if (himc)
+		ImmReleaseContext(hwnd, himc);
+	SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION,
+	             "window %" SDL_PRIu32 ": local input context before: %s, detach %s, after: %s",
+	             SDL_GetWindowID(window), before ? "yes" : "none", detached ? "ok" : "refused",
+	             after ? "yes" : "none");
+	return !after;
 }
 
 #else
