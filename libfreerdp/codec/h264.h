@@ -36,6 +36,11 @@
 #define H264_WITH_D3D12VA
 #endif
 
+/* a VA-API picture may stay on the GPU (H264_CONTEXT_OPTION_GPU_PICTURE): h264_ffmpeg.c */
+#if defined(WITH_VIDEO_FFMPEG) && defined(WITH_FFMPEG_HWACCEL) && defined(WITH_FFMPEG_VAAPI_PROBE)
+#define H264_WITH_GPU_PICTURE
+#endif
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -140,6 +145,10 @@ extern "C"
 		 * those (h264_ffmpeg.c, VA-API); nullptr: all of it */
 		const RECTANGLE_16* decodeRects;
 		UINT32 numDecodeRects;
+		UINT32 gpuPictureMode; /**< H264_GPU_PICTURE_MODE */
+		/** the last decode's picture while it stays on the GPU (h264_context_take_gpu_picture):
+		 * with H264_GPU_PICTURE_ONLY, pYUVData does not have it */
+		FREERDP_GPU_PICTURE* gpuPicture;
 	};
 
 	/** A decoder subsystem's Init says why it declines, or on success what it runs on ("NVIDIA

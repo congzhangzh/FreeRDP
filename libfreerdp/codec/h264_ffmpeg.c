@@ -51,6 +51,8 @@
 #if defined(WITH_FFMPEG_VAAPI_PROBE)
 #include <glob.h>
 #include <libavutil/hwcontext_vaapi.h>
+#include <unistd.h>
+#include <va/va_drmcommon.h>
 #include "av1_vaapi_lib.h"
 #endif
 #if defined(WITH_FFMPEG_NVDEC_PROBE)
@@ -394,6 +396,13 @@ typedef struct
 	const uint8_t* mapPlane;
 	BYTE* mapRow; /* one chroma row, read from the mapping before it is split into U and V */
 	size_t mapRowSize;
+#if defined(H264_WITH_GPU_PICTURE)
+	/* the surface pool of the last picture kept on the GPU, held so that its address names it
+	 * until the next one: gpuPool is its number (FREERDP_GPU_PICTURE_INFO.pool) */
+	AVBufferRef* gpuPoolRef;
+	UINT64 gpuPool;
+	BOOL gpuDeclined; /* said once: why the pictures are not kept on the GPU */
+#endif
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(57, 80, 100)
 	AVBufferRef* hw_frames_ctx;
 #endif
@@ -924,6 +933,144 @@ static int libavcodec_map_regions(H264_CONTEXT* WINPR_RESTRICT h264,
 }
 #endif
 
+#if defined(H264_WITH_GPU_PICTURE)
+struct S_FREERDP_GPU_PICTURE
+{
+	AVFrame* frame; /* a reference to the decoder's VA-API frame: its surface stays out of the pool */
+	FREERDP_GPU_PICTURE_INFO info;
+};
+
+void freerdp_gpu_picture_free(FREERDP_GPU_PICTURE* picture)
+{
+	if (!picture)
+		return;
+	av_frame_free(&picture->frame);
+	free(picture);
+}
+
+BOOL freerdp_gpu_picture_get_info(const FREERDP_GPU_PICTURE* picture,
+                                  FREERDP_GPU_PICTURE_INFO* info)
+{
+	if (!picture || !info)
+		return FALSE;
+	*info = picture->info;
+	return TRUE;
+}
+
+BOOL freerdp_gpu_picture_export(const FREERDP_GPU_PICTURE* picture, FREERDP_GPU_PLANE planes[2])
+{
+	if (!picture || !planes || !picture->frame || !picture->frame->hw_frames_ctx)
+		return FALSE;
+	if (!av1_va_load() || !av1_va.vaExportSurfaceHandle)
+		return FALSE;
+	const AVHWFramesContext* fc = (const AVHWFramesContext*)picture->frame->hw_frames_ctx->data;
+	const AVVAAPIDeviceContext* dev = (const AVVAAPIDeviceContext*)fc->device_ctx->hwctx;
+
+	/* one layer per plane, each with its own fourcc (R8 + GR88, R16 + GR1616) */
+	VADRMPRIMESurfaceDescriptor d = WINPR_C_ARRAY_INIT;
+	const VAStatus st = av1_va.vaExportSurfaceHandle(
+	    dev->display, picture->info.surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+	    VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &d);
+	if (st != VA_STATUS_SUCCESS)
+		return FALSE;
+
+	BOOL ok = (d.num_layers == 2) && (d.num_objects >= 1) && (d.num_objects <= 4);
+	UINT32 dups = 0; /* planes given an fd of their own */
+	for (UINT32 l = 0; ok && (l < 2); l++)
+	{
+		const uint32_t obj = d.layers[l].object_index[0];
+		ok = (d.layers[l].num_planes == 1) && (obj < d.num_objects);
+		if (!ok)
+			break;
+		FREERDP_GPU_PLANE* p = &planes[l];
+		/* each plane its own fd, whether or not the driver gave one object for both */
+		p->fd = dup(d.objects[obj].fd);
+		ok = (p->fd >= 0);
+		if (!ok)
+			break;
+		dups++;
+		p->drmFormat = d.layers[l].drm_format;
+		p->width = l ? (picture->info.width + 1) / 2 : picture->info.width;
+		p->height = l ? (picture->info.height + 1) / 2 : picture->info.height;
+		p->offset = d.layers[l].offset[0];
+		p->pitch = d.layers[l].pitch[0];
+		p->modifier = d.objects[obj].drm_format_modifier;
+	}
+	if (!ok)
+	{
+		for (UINT32 l = 0; l < dups; l++)
+		{
+			close(planes[l].fd);
+			planes[l].fd = -1;
+		}
+	}
+	for (UINT32 o = 0; o < d.num_objects; o++)
+		close(d.objects[o].fd);
+	return ok;
+}
+
+/* The picture in hwVideoFrame stays on the GPU (h264->gpuPicture) when it can: VA-API, 4:2:0, 8
+ * or 10 bits. @return TRUE when it does */
+static BOOL libavcodec_keep_gpu_picture(H264_CONTEXT* WINPR_RESTRICT h264,
+                                        H264_CONTEXT_LIBAVCODEC* WINPR_RESTRICT sys)
+{
+	static UINT64 pools = 0; /* the pool numbers of the process */
+	const AVFrame* hw = sys->hwVideoFrame;
+	const char* why = nullptr;
+	if ((h264->gpuPictureMode == H264_GPU_PICTURE_OFF) || sys->gpuDeclined)
+		return FALSE;
+	if (h264->hevc444)
+		why = "HEVC 4:4:4";
+	else if ((hw->format != AV_PIX_FMT_VAAPI) || !hw->hw_frames_ctx)
+		why = "the picture is not a VA-API surface";
+	else
+	{
+		const AVHWFramesContext* fc = (const AVHWFramesContext*)hw->hw_frames_ctx->data;
+		if ((fc->sw_format != AV_PIX_FMT_NV12) && (fc->sw_format != AV_PIX_FMT_P010))
+			why = "the surfaces are neither NV12 nor P010";
+		else if (!av1_va_load() || !av1_va.vaExportSurfaceHandle)
+			why = "libva cannot export surfaces (vaExportSurfaceHandle)";
+	}
+	if (why)
+	{
+		sys->gpuDeclined = TRUE;
+		WLog_Print(h264->log, WLOG_WARN, "the pictures are read back from the GPU: %s", why);
+		return FALSE;
+	}
+
+	const AVHWFramesContext* fc = (const AVHWFramesContext*)hw->hw_frames_ctx->data;
+	if (!sys->gpuPoolRef || (sys->gpuPoolRef->data != hw->hw_frames_ctx->data))
+	{
+		av_buffer_unref(&sys->gpuPoolRef);
+		sys->gpuPoolRef = av_buffer_ref(hw->hw_frames_ctx);
+		if (!sys->gpuPoolRef)
+			return FALSE;
+		sys->gpuPool = __atomic_add_fetch(&pools, 1, __ATOMIC_RELAXED);
+		WLog_Print(h264->log, WLOG_DEBUG,
+		           "GPU pictures: surface pool %" PRIu64 ", %dx%d %s, %d surfaces", sys->gpuPool,
+		           fc->width, fc->height, av_get_pix_fmt_name(fc->sw_format), fc->initial_pool_size);
+	}
+
+	FREERDP_GPU_PICTURE* picture = calloc(1, sizeof(*picture));
+	if (!picture)
+		return FALSE;
+	picture->frame = av_frame_clone(hw);
+	if (!picture->frame)
+	{
+		free(picture);
+		return FALSE;
+	}
+	picture->info.pool = sys->gpuPool;
+	picture->info.surface = (UINT32)(uintptr_t)hw->data[3];
+	picture->info.width = (UINT32)hw->width;
+	picture->info.height = (UINT32)hw->height;
+	picture->info.bitDepth = (fc->sw_format == AV_PIX_FMT_P010) ? 10 : 8;
+	freerdp_gpu_picture_free(h264->gpuPicture);
+	h264->gpuPicture = picture;
+	return TRUE;
+}
+#endif
+
 static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
                                  const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize)
 {
@@ -1016,6 +1163,18 @@ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
 		const AVPixFmtDescriptor* sw = av_pix_fmt_desc_get(sys->codecDecoderContext->sw_pix_fmt);
 		if (sw && (sw->comp[0].depth > 8))
 			sys->videoFrame->format = h264->hevc444 ? AV_PIX_FMT_YUV444P10 : AV_PIX_FMT_YUV420P10;
+#if defined(H264_WITH_GPU_PICTURE)
+		/* kept on the GPU only: nothing is read back, pYUVData keeps the last picture read */
+		if (libavcodec_keep_gpu_picture(h264, sys) &&
+		    (h264->gpuPictureMode == H264_GPU_PICTURE_ONLY))
+		{
+			h264->decoderHardware = FREERDP_DECODE_HARDWARE_YES;
+			h264->yuv444 = FALSE;
+			h264->bitDepth = h264->gpuPicture->info.bitDepth;
+			rc = 1;
+			goto fail;
+		}
+#endif
 		const int mapped = libavcodec_map_regions(h264, sys);
 		if (mapped < 0)
 		{
@@ -1373,6 +1532,9 @@ static void libavcodec_uninit(H264_CONTEXT* h264)
 	}
 
 	free(sys->mapRow);
+#if defined(H264_WITH_GPU_PICTURE)
+	av_buffer_unref(&sys->gpuPoolRef);
+#endif
 	if (sys->cpuVideoFrame)
 	{
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(55, 18, 102)
@@ -2361,6 +2523,12 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(57, 80, 100)
 			sys->codecDecoderContext->hw_device_ctx = av_buffer_ref(sys->hwctx);
+#endif
+#if defined(H264_WITH_GPU_PICTURE) && (LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(58, 18, 100))
+			/* pictures held outside the decoder until drawn: the mailbox's newest one and those
+			 * a draw still reads (fences) */
+			if (h264->gpuPictureMode != H264_GPU_PICTURE_OFF)
+				sys->codecDecoderContext->extra_hw_frames = 4;
 #endif
 			sys->codecDecoderContext->opaque = (void*)h264;
 

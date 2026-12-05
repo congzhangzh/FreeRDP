@@ -410,6 +410,9 @@ INT32 h26X_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize, 
 	if (!areRectsValid(h264->log, nDstWidth, nDstHeight, regionRects, numRegionRects))
 		return -1013;
 
+	/* a picture nobody took is not shown */
+	freerdp_gpu_picture_free(h264_context_take_gpu_picture(h264));
+
 	h264->decodeRects = regionRects;
 	h264->numDecodeRects = numRegionRects;
 	status = log_decompress(h264, pSrcData, SrcSize, regionRects, numRegionRects);
@@ -424,6 +427,13 @@ INT32 h26X_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize, 
 
 	if (status < 0)
 		return status;
+
+	/* the picture stays on the GPU: the caller draws it from there */
+	if (h264->gpuPicture && (h264->gpuPictureMode == H264_GPU_PICTURE_ONLY))
+	{
+		h264_last_decode_picture(h264);
+		return 1;
+	}
 
 	if (h264->bitDepth > 8)
 	{
@@ -1673,10 +1683,39 @@ void h264_context_free(H264_CONTEXT* h264)
 
 	h264_buffers_free(h264);
 
+	freerdp_gpu_picture_free(h264->gpuPicture);
 	freerdp_decode_choice_free(h264->choice);
 	yuv_context_free(h264->yuv);
 	free(h264);
 }
+
+FREERDP_GPU_PICTURE* h264_context_take_gpu_picture(H264_CONTEXT* h264)
+{
+	if (!h264)
+		return nullptr;
+	FREERDP_GPU_PICTURE* picture = h264->gpuPicture;
+	h264->gpuPicture = nullptr;
+	return picture;
+}
+
+#if !defined(H264_WITH_GPU_PICTURE)
+/* no decoder of this build keeps a picture on the GPU: there is never one to free or export */
+void freerdp_gpu_picture_free(WINPR_ATTR_UNUSED FREERDP_GPU_PICTURE* picture)
+{
+}
+
+BOOL freerdp_gpu_picture_get_info(WINPR_ATTR_UNUSED const FREERDP_GPU_PICTURE* picture,
+                                  WINPR_ATTR_UNUSED FREERDP_GPU_PICTURE_INFO* info)
+{
+	return FALSE;
+}
+
+BOOL freerdp_gpu_picture_export(WINPR_ATTR_UNUSED const FREERDP_GPU_PICTURE* picture,
+                                WINPR_ATTR_UNUSED FREERDP_GPU_PLANE planes[2])
+{
+	return FALSE;
+}
+#endif
 
 void free_h264_metablock(RDPGFX_H264_METABLOCK* meta)
 {
@@ -1791,6 +1830,27 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 			           h264->hevc444 ? "4:4:4" : "4:2:0");
 			return FALSE;
 		}
+		case H264_CONTEXT_OPTION_GPU_PICTURE:
+		{
+			if (h264->gpuPictureMode == value)
+				return TRUE;
+			if (h264->Compressor || (value > H264_GPU_PICTURE_CHECK))
+			{
+				WLog_Print(h264->log, WLOG_WARN, "GPU picture mode %" PRIu32 ": 0-2, decoder only",
+				           value);
+				return FALSE;
+			}
+			const BOOL wasOff = (h264->gpuPictureMode == H264_GPU_PICTURE_OFF);
+			h264->gpuPictureMode = value;
+			/* off, or ONLY <-> CHECK: from the next picture on, the decoder as it is (a new one
+			 * would lose its reference pictures: the fallback mid-stream must not). On from off:
+			 * the decoder is made again with room in its surface pool for the pictures held
+			 * outside it (set before the stream starts) */
+			if (!wasOff || (value == H264_GPU_PICTURE_OFF) || !h264->subsystem)
+				return TRUE;
+			IFCALL(h264->subsystem->Uninit, h264);
+			return h264_context_init(h264);
+		}
 		default:
 			WLog_Print(h264->log, WLOG_WARN, "Unknown H264_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
@@ -1823,6 +1883,8 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
 			return h264->hevcBitDepth;
 		case H264_CONTEXT_OPTION_DECODED_BIT_DEPTH:
 			return h264->bitDepth;
+		case H264_CONTEXT_OPTION_GPU_PICTURE:
+			return h264->gpuPictureMode;
 		default:
 			WLog_Print(h264->log, WLOG_WARN, "Unknown H264_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);

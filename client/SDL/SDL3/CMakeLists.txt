@@ -44,6 +44,8 @@ set(SRCS
     sdl_channels.cpp
     sdl_window.hpp
     sdl_window.cpp
+    sdl_gpu_video.hpp
+    sdl_gpu_video.cpp
     sdl_overlay.hpp
     sdl_overlay.cpp
     sdl_overlay_model.hpp

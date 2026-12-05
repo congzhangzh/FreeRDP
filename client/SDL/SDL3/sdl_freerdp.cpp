@@ -253,6 +253,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 						} while (!cur.empty());
 
 						const auto passStart = std::chrono::steady_clock::now();
+						sdl->drainGpuVideo();
 						if (!sdl->drawToWindows(rectangles))
 							throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
 						const auto drawn = std::chrono::steady_clock::now();
@@ -766,6 +767,9 @@ int main(int argc, char* argv[])
 	    !SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1"))
 		return -1;
 #endif
+
+	/* the video drawn from the GPU needs SDL on EGL and GL, decided before any window */
+	SdlGpuVideo::setHints(SdlGpuVideo::modeFromEnv());
 
 	/* Basic SDL initialization */
 	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS))

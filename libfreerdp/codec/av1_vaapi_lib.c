@@ -52,6 +52,8 @@ static BOOL CALLBACK va_load(PINIT_ONCE once, PVOID param, PVOID* context)
 	ok = ok && av1_va.name;
 	AV1_VA_FUNCTIONS(VA_LOAD)
 #undef VA_LOAD
+	av1_va.vaExportSurfaceHandle =
+	    (__typeof__(av1_va.vaExportSurfaceHandle))dlsym(lib, "vaExportSurfaceHandle");
 	av1_va.loaded = ok;
 	return TRUE;
 }

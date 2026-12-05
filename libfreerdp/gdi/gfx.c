@@ -977,6 +977,7 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 		return ERROR_NOT_FOUND;
 	}
 
+	const gdiGfxGpuVideo* gpuVideo = (const gdiGfxGpuVideo*)gdi->gpuVideo;
 	if (!surface->h264)
 	{
 		surface->h264 = h264_context_new(FALSE);
@@ -990,6 +991,10 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 		if (!h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_HW_ACCEL,
 		                             (UINT32)freerdp_settings_get_bool(gdi->context->settings,
 		                                                               FreeRDP_SoftwareGdi) == 0))
+			return ERROR_INTERNAL_ERROR;
+
+		if (gpuVideo && !h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_GPU_PICTURE,
+		                                         gpuVideo->mode))
 			return ERROR_INTERNAL_ERROR;
 
 		if (!h264_context_reset(surface->h264, surface->width, surface->height))
@@ -1019,6 +1024,22 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 	{
 		WLog_WARN(TAG, "avc420_decompress failure: %" PRId32 ", ignoring update.", rc);
 		return CHANNEL_RC_OK;
+	}
+
+	/* a picture that stayed on the GPU goes to the client that draws it there */
+	FREERDP_GPU_PICTURE* gpuPicture = h264_context_take_gpu_picture(surface->h264);
+	if (gpuPicture)
+	{
+		if (!gpuVideo || !gpuVideo->DrawVideo ||
+		    !gpuVideo->DrawVideo(gpuVideo->context, surface, gpuPicture, meta->regionRects,
+		                         meta->numRegionRects))
+		{
+			WLog_WARN(TAG, "surface %" PRIu16 ": the video is read back from the GPU from now on",
+			          surface->surfaceId);
+			if (!h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_GPU_PICTURE,
+			                             H264_GPU_PICTURE_OFF))
+				goto fail;
+		}
 	}
 
 	for (UINT32 i = 0; i < meta->numRegionRects; i++)
@@ -1851,6 +1872,11 @@ static UINT gdi_DeleteSurface(RdpgfxClientContext* context,
 			rc = IFCALLRESULT(CHANNEL_RC_OK, context->UnmapWindowForSurface, context,
 			                  surface->windowId);
 
+		const rdpGdi* gdi = (const rdpGdi*)context->custom;
+		const gdiGfxGpuVideo* gpuVideo = gdi ? (const gdiGfxGpuVideo*)gdi->gpuVideo : nullptr;
+		if (gpuVideo && gpuVideo->SurfaceDeleted)
+			gpuVideo->SurfaceDeleted(gpuVideo->context, surface->surfaceId);
+
 #ifdef WITH_GFX_H264
 		h264_context_free(surface->h264);
 #if defined(WITH_GFX_AZURE)
@@ -2623,6 +2649,25 @@ BOOL gdi_graphics_pipeline_init_ex(rdpGdi* gdi, RdpgfxClientContext* gfx,
 	/* Last: the channel's thread runs this, and another thread may find gfx through gdi from
 	 * this moment on, so everything it uses, the lock first, must be ready. */
 	gdi->gfx = gfx;
+	return TRUE;
+}
+
+BOOL gdi_graphics_pipeline_set_gpu_video(rdpGdi* gdi, const gdiGfxGpuVideo* video)
+{
+	if (!gdi)
+		return FALSE;
+	gdiGfxGpuVideo* copy = nullptr;
+	if (video)
+	{
+		if ((video->mode != H264_GPU_PICTURE_ONLY) && (video->mode != H264_GPU_PICTURE_CHECK))
+			return FALSE;
+		copy = calloc(1, sizeof(*copy));
+		if (!copy)
+			return FALSE;
+		*copy = *video;
+	}
+	free(gdi->gpuVideo);
+	gdi->gpuVideo = copy;
 	return TRUE;
 }
 

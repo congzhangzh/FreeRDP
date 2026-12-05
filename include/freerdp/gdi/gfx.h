@@ -90,6 +90,30 @@ extern "C"
 	                                               pcRdpgfxUpdateSurfaceArea update);
 	FREERDP_API void gdi_graphics_pipeline_uninit(rdpGdi* gdi, RdpgfxClientContext* gfx);
 
+	/** A client that draws the video of the graphics pipeline from the GPU: the decoders keep
+	 *  their pictures there (H264_CONTEXT_OPTION_GPU_PICTURE) and hand them over, instead of
+	 *  reading them back into the surface's data.
+	 *  @since version 3.35.0 */
+	typedef struct
+	{
+		void* context;
+		/** H264_GPU_PICTURE_ONLY or H264_GPU_PICTURE_CHECK (surface->data has the picture too) */
+		UINT32 mode;
+		/** On the channel's thread, after a picture of @p surface was decoded: the picture
+		 *  (the callee's, to free) and the rectangles of the surface it updates.
+		 *  @return FALSE when the picture cannot be drawn on the GPU: the decoders read the
+		 *  pictures back from the next one on */
+		BOOL (*DrawVideo)(void* context, gdiGfxSurface* surface, FREERDP_GPU_PICTURE* picture,
+		                  const RECTANGLE_16* rects, UINT32 numRects);
+		/** On the channel's thread: the surface is gone, with whatever was drawn of it */
+		void (*SurfaceDeleted)(void* context, UINT16 surfaceId);
+	} gdiGfxGpuVideo;
+
+	/** @brief Draw the video of the pipeline on the GPU from now on (new surfaces), @p video
+	 *  copied; nullptr: no longer
+	 *  @since version 3.35.0 */
+	FREERDP_API BOOL gdi_graphics_pipeline_set_gpu_video(rdpGdi* gdi, const gdiGfxGpuVideo* video);
+
 #ifdef __cplusplus
 }
 #endif

@@ -81,7 +81,48 @@ extern "C"
 		H264_CONTEXT_OPTION_DECODED_BIT_DEPTH, /** get only: bits per sample of the last decoded
 		                                          picture, 0 before the first @since version 3.35.0
 		                                        */
+		H264_CONTEXT_OPTION_GPU_PICTURE,       /** decoder: a H264_GPU_PICTURE_MODE, whether a
+		                                          picture decoded on the GPU stays there for
+		                                          h264_context_take_gpu_picture(), default
+		                                          H264_GPU_PICTURE_OFF @since version 3.35.0 */
 	} H264_CONTEXT_OPTION;
+
+	/** What a decoder does with a picture it decoded on the GPU (VA-API, 4:2:0, 8 or 10 bits) */
+	typedef enum
+	{
+		H264_GPU_PICTURE_OFF = 0,   /**< read back into memory and converted to RGB (pDstData) */
+		H264_GPU_PICTURE_ONLY = 1,  /**< kept on the GPU only: pDstData is not written */
+		H264_GPU_PICTURE_CHECK = 2, /**< both: kept on the GPU and read back as with OFF, to
+		                               compare the two */
+	} H264_GPU_PICTURE_MODE;
+
+	/** A picture the decoder kept on the GPU: a reference that keeps its surface from being
+	 *  decoded into again, until freerdp_gpu_picture_free(). Any thread may free it. */
+	typedef struct S_FREERDP_GPU_PICTURE FREERDP_GPU_PICTURE;
+
+	typedef struct
+	{
+		UINT64 pool;    /**< the decoder's surface pool, never the same twice in a process: with
+		                     surface, the key of a cache of imported surfaces; a new pool means
+		                     the surfaces of the old one are gone once their pictures are freed */
+		UINT32 surface; /**< the surface in the pool (VASurfaceID) */
+		UINT32 width;   /**< the picture's size */
+		UINT32 height;
+		UINT32 bitDepth; /**< 8: NV12 (planes R8, GR88), 10: P010 (R16, GR1616, the 10 bits at the
+		                      top of each 16) */
+	} FREERDP_GPU_PICTURE_INFO;
+
+	/** One plane of a picture's surface as a dma-buf, for EGL_EXT_image_dma_buf_import */
+	typedef struct
+	{
+		int fd;           /**< the caller's to close */
+		UINT32 drmFormat; /**< DRM fourcc of the plane */
+		UINT32 width;
+		UINT32 height;
+		UINT32 offset;
+		UINT32 pitch;
+		UINT64 modifier;
+	} FREERDP_GPU_PLANE;
 
 	FREERDP_API void free_h264_metablock(RDPGFX_H264_METABLOCK* meta);
 
@@ -177,6 +218,33 @@ extern "C"
 	                                              FREERDP_ENCODE_INFO* info);
 
 	FREERDP_API void h264_context_free(H264_CONTEXT* h264);
+
+	/** @brief The picture of the last avc420_decompress() when it stayed on the GPU
+	 *  (H264_CONTEXT_OPTION_GPU_PICTURE)
+	 *
+	 *  @return the picture, the caller's to free; nullptr when the last decode left none (no
+	 *          picture, a decoder that is not VA-API, a format that cannot stay on the GPU:
+	 *          pDstData has it then) or it was taken already
+	 *  @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API FREERDP_GPU_PICTURE* h264_context_take_gpu_picture(H264_CONTEXT* h264);
+
+	FREERDP_API void freerdp_gpu_picture_free(FREERDP_GPU_PICTURE* picture);
+
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_gpu_picture_get_info(const FREERDP_GPU_PICTURE* picture,
+	                                              FREERDP_GPU_PICTURE_INFO* info);
+
+	/** @brief The picture's surface as two dma-buf planes (luma, interleaved chroma), to import
+	 *  into EGL once per (pool, surface)
+	 *  @return \b TRUE and both planes' fds (the caller closes them), \b FALSE when the driver
+	 *          cannot export the surface
+	 *  @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_gpu_picture_export(const FREERDP_GPU_PICTURE* picture,
+	                                            FREERDP_GPU_PLANE planes[2]);
 
 	/** @brief /codec-list: ask every H.264 or HEVC decoder of this build, in the order a session
 	 *  tries them, whether it takes a 1920x1080 stream of the profile (each opened, then closed)
