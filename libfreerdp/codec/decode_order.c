@@ -586,6 +586,12 @@ const FREERDP_DECODER_ENTRY* freerdp_decode_choice_select(FREERDP_DECODE_CHOICE*
 
 void freerdp_decode_choice_proven(FREERDP_DECODE_CHOICE* choice, BOOL hardware)
 {
+	freerdp_decode_choice_proven_depth(choice, hardware, 0);
+}
+
+void freerdp_decode_choice_proven_depth(FREERDP_DECODE_CHOICE* choice, BOOL hardware,
+                                        UINT32 bitDepth)
+{
 	if (!choice || (choice->current >= choice->count) || choice->proofKnown)
 		return;
 	const FREERDP_DECODER_ENTRY* e = &choice->entries[choice->current];
@@ -593,11 +599,16 @@ void freerdp_decode_choice_proven(FREERDP_DECODE_CHOICE* choice, BOOL hardware)
 	choice->proven = e->hardware && hardware;
 
 	/* "HEVC 4:2:0 10-bit decoder: D3D11VA (NVIDIA ...) (hardware; ...)": the choice's INFO line,
-	 * again only when it changed (a reset of the same stream chooses the same decoder) */
+	 * again only when it changed (a reset of the same stream chooses the same decoder). The
+	 * depth is the picture's: a decoder opened for 10 bits that decodes an 8-bit stream is
+	 * "HEVC decoder: ...", as the session's live line says. */
+	FREERDP_VIDEO_PROFILE decoded = choice->profile;
+	if (bitDepth != 0)
+		decoded.bitDepth = bitDepth;
 	char profile[64] = WINPR_C_ARRAY_INIT;
 	char text[448] = WINPR_C_ARRAY_INIT;
 	char line[512] = WINPR_C_ARRAY_INIT;
-	(void)freerdp_video_profile_text(&choice->profile, profile, sizeof(profile));
+	(void)freerdp_video_profile_text(&decoded, profile, sizeof(profile));
 	(void)_snprintf(line, sizeof(line), "%s decoder: %s%s", profile,
 	                freerdp_decode_choice_text(choice, text, sizeof(text)),
 	                (e->hardware && !hardware) ? ", its first picture is not on the GPU" : "");

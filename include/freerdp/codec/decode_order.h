@@ -242,6 +242,15 @@ extern "C"
 	 */
 	FREERDP_API void freerdp_decode_choice_proven(FREERDP_DECODE_CHOICE* choice, BOOL hardware);
 
+	/** @brief As freerdp_decode_choice_proven(), the line naming the bits per sample of the
+	 *  picture that proved it: a decoder opened for up to 10 bits (the profile's bit depth)
+	 *  decodes 8-bit streams too, and the line tells what was decoded, not what it was opened
+	 *  for. 0 keeps the profile's.
+	 *  @since version 3.35.0
+	 */
+	FREERDP_API void freerdp_decode_choice_proven_depth(FREERDP_DECODE_CHOICE* choice,
+	                                                    BOOL hardware, UINT32 bitDepth);
+
 	/** @brief The chosen decoder failed mid-stream: told at WARN, it is not tried again for this
 	 *  stream. The caller selects the next one, decodes from the next key picture and asks the
 	 *  server for one (a refresh).
