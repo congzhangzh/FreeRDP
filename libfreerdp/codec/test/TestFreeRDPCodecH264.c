@@ -14,6 +14,7 @@
 
 #if defined(WITH_GFX_AZURE)
 #include <freerdp/codec/hevc.h>
+#include <freerdp/codec/decode_order.h>
 #include "../h264.h"
 #endif
 
@@ -1457,11 +1458,26 @@ fail:
 	return rc;
 }
 
-/* OpenH264 comes after the backends of the platforms and before libavcodec */
+/* Whether OpenH264 decodes this test's H.264: the first software decoder of this build's order
+ * (decode_order.c: libavcodec before OpenH264 when both are built), with no platform backend
+ * before it (VideoToolbox, MediaCodec and Media Foundation on Windows always take the stream) */
+WINPR_ATTR_NODISCARD
+static BOOL openh264Decodes(void)
+{
 #if defined(WITH_OPENH264) && !defined(WITH_APPLE_VIDEOTOOLBOX) && !defined(WITH_MEDIACODEC) && \
     !(defined(_WIN32) && defined(WITH_MEDIA_FOUNDATION))
-#define TEST_OPENH264_DECODES
+	const FREERDP_VIDEO_PROFILE profile = { FREERDP_VIDEO_CODEC_H264, 420, 8, 64, 64 };
+	FREERDP_DECODER_ENTRY entries[32] = WINPR_C_ARRAY_INIT;
+	const size_t count =
+	    MIN(freerdp_decode_order_native(&profile, entries, ARRAYSIZE(entries)), ARRAYSIZE(entries));
+	for (size_t x = 0; x < count; x++)
+	{
+		if (!entries[x].hardware)
+			return entries[x].id == FREERDP_DECODER_OPENH264;
+	}
 #endif
+	return FALSE;
+}
 
 WINPR_ATTR_NODISCARD
 static BOOL checkLastDecode(H264_CONTEXT* h264, FREERDP_DECODE_STATUS status, BOOL keyFrame)
@@ -1482,15 +1498,13 @@ static BOOL checkLastDecode(H264_CONTEXT* h264, FREERDP_DECODE_STATUS status, BO
 		              status, keyFrame);
 		return FALSE;
 	}
-#if defined(TEST_OPENH264_DECODES)
-	if ((strcmp(result.backend, "OpenH264") != 0) ||
-	    (result.hardware != FREERDP_DECODE_HARDWARE_NO))
+	if (openh264Decodes() && ((strcmp(result.backend, "OpenH264") != 0) ||
+	                          (result.hardware != FREERDP_DECODE_HARDWARE_NO)))
 	{
-		(void)fprintf(stderr, "[%s] got backend %s hardware %d\n", __func__, result.backend,
-		              result.hardware);
+		(void)fprintf(stderr, "[%s] got backend %s hardware %d, expected OpenH264\n", __func__,
+		              result.backend, result.hardware);
 		return FALSE;
 	}
-#endif
 	return TRUE;
 }
 
@@ -1549,10 +1563,11 @@ static BOOL testLastDecode(void)
 	 * packet without a slice. */
 	const INT32 parameters =
 	    avc420_decompress(h264, solid_idr_64x64, 36, dst, format, stride, width, height, &rect, 1);
-#if defined(TEST_OPENH264_DECODES)
-	if (parameters < 0)
+	if (openh264Decodes() && (parameters < 0))
+	{
+		(void)fprintf(stderr, "[%s] OpenH264 refused the parameter sets\n", __func__);
 		goto fail;
-#endif
+	}
 	if (!checkLastDecode(h264, (parameters < 0) ? FREERDP_DECODE_FAILED : FREERDP_DECODE_NO_PICTURE,
 	                     FALSE))
 		goto fail;
