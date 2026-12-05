@@ -191,6 +191,12 @@ namespace sdl::hidpi
 		return f;
 	}
 
+	bool isOneToOne(const Fit& f)
+	{
+		/* exact: a scale of 1 is the quotient of two equal sizes, no rounding */
+		return (f.scaleX == 1.0f) && (f.scaleY == 1.0f);
+	}
+
 	std::optional<View> parseView(const std::string& value)
 	{
 		if (value == "fit")

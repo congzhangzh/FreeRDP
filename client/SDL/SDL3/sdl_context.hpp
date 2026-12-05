@@ -284,6 +284,13 @@ class SdlContext
 	[[nodiscard]] SdlWindow* overlayWindow();
 	[[nodiscard]] bool resizeToScale(SdlWindow* window);
 	[[nodiscard]] bool useLocalScale() const;
+	/** the session fitted to @p window (fit() over the window's real pixels), for a view that
+	 *  scales locally (useLocalScale()) */
+	[[nodiscard]] sdl::hidpi::Fit localFit(SdlWindow& window, int32_t sessionWidth,
+	                                       int32_t sessionHeight) const;
+	/** _gpuVideo.notShown(), and when that turned the GPU-only video off, the whole session
+	 *  asked for again (what the GPU showed is not in the GDI primary) */
+	void gpuVideoNotShown(const char* why);
 	/** how the session is drawn now (sdl::hidpi::draw) */
 	[[nodiscard]] sdl::hidpi::Draw drawMode() const;
 	/** /sdl-view:actual: the pan that shows the session's part under the pointer (window

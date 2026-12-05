@@ -50,6 +50,7 @@
 #include <freerdp/scancode.h>
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/monitor.h>
+#include <freerdp/timer.h>
 
 static_assert(sdl::session_end::STRICT_EXIT == sdl::error::CONNECT_GFX_CODEC_STRICT,
               "the strict exit code of sdl_session_end.hpp is sdl_utils.hpp's");
@@ -761,7 +762,12 @@ bool SdlContext::createWindows()
 				unsupported = "a RemoteApp session draws its windows from the CPU";
 			else if (_windows.size() > 1)
 				unsupported = "more than one window (a GL context each)";
-			else if (useLocalScale())
+			else if (useLocalScale() && !sdl::hidpi::isOneToOne(localFit(
+			                                it->second,
+			                                static_cast<int32_t>(freerdp_settings_get_uint32(
+			                                    settings, FreeRDP_DesktopWidth)),
+			                                static_cast<int32_t>(freerdp_settings_get_uint32(
+			                                    settings, FreeRDP_DesktopHeight)))))
 				unsupported = "the session is scaled to the window";
 			_gpuVideo.prepare(it->second.renderer(), unsupported);
 		}
@@ -1853,13 +1859,12 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 		if (!window.drawServerSource(surface, rects))
 			return false;
 		window.updateSurface((&window == overlayWindow()) ? &_overlay : nullptr);
-		_gpuVideo.notShown("a window shows a server screen as its source");
+		gpuVideoNotShown("a window shows a server screen as its source");
 		return true;
 	}
 
 	if (useLocalScale())
 	{
-		_gpuVideo.notShown("the session is scaled to the window");
 		/* a /multimon window keeps its place in the session for the way back */
 		if (!_multimonWindowed)
 		{
@@ -1875,25 +1880,8 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 			}
 		}
 
-		/* the whole session in the window, the aspect kept and centred (/sdl-view:fit; in the
-		 * browser the canvas following the page, setResizeable), or stretched (/smart-sizing).
-		 * On a desktop in the window's real pixels: under /sdl-hidpi:scale:N rect() is the
-		 * session's size the window asks for, not what it has. */
-		auto fitW = size.w;
-		auto fitH = size.h;
-		if (!sdl::hidpi::inBrowser)
-		{
-			int pw = 0;
-			int ph = 0;
-			if (SDL_GetWindowSizeInPixels(window.window(), &pw, &ph) && (pw > 0) && (ph > 0))
-			{
-				fitW = pw;
-				fitH = ph;
-			}
-		}
 		const auto f =
-		    sdl::hidpi::fit(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height),
-		                    fitW, fitH, drawMode() == sdl::hidpi::Draw::Fit);
+		    localFit(window, static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height));
 		/* a new fit (the session or the window changed size): clear the bars, which may hold
 		 * the last fit's picture, and draw the whole session at its new place */
 		const bool moved = _viewChanged || (f.scaleX != _localScale.x) ||
@@ -1904,9 +1892,23 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 		_localOffset = { f.offsetX, f.offsetY };
 		if (moved && !window.fill())
 			return false;
-		if (!window.drawScaledRects(surface, _localScale, _localOffset,
-		                            moved ? std::vector<SDL_Rect>{} : rects))
-			return false;
+		const std::vector<SDL_Rect> all; /* empty: the whole session */
+		const auto& todo = moved ? all : rects;
+		if (sdl::hidpi::isOneToOne(f))
+		{
+			/* the window has the session's size (/size without /dynamic-resolution): pixel
+			 * for pixel at the fit's place, the GPU's video too */
+			const SDL_Point at = { static_cast<int>(f.offsetX), static_cast<int>(f.offsetY) };
+			if (!window.drawRects(surface, at, todo))
+				return false;
+			_gpuVideo.blit(window.renderer(), window.renderTarget(), at, todo);
+		}
+		else
+		{
+			gpuVideoNotShown("the session is scaled to the window");
+			if (!window.drawScaledRects(surface, _localScale, _localOffset, todo))
+				return false;
+		}
 	}
 	else
 	{
@@ -1921,7 +1923,7 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 		}
 		else
 		{
-			_gpuVideo.notShown("the session is scaled in the window");
+			gpuVideoNotShown("the session is scaled in the window");
 			if (!window.drawMappedRects(surface, m, rects))
 				return false;
 		}
@@ -3408,6 +3410,59 @@ sdl::hidpi::Mapping SdlContext::mapping(const SdlWindow& window) const
 bool SdlContext::useLocalScale() const
 {
 	return drawMode() != sdl::hidpi::Draw::Mapped;
+}
+
+sdl::hidpi::Fit SdlContext::localFit(SdlWindow& window, int32_t sessionWidth,
+                                     int32_t sessionHeight) const
+{
+	/* the whole session in the window, the aspect kept and centred (/sdl-view:fit; in the
+	 * browser the canvas following the page, setResizeable), or stretched (/smart-sizing).
+	 * On a desktop in the window's real pixels: under /sdl-hidpi:scale:N rect() is the
+	 * session's size the window asks for, not what it has. */
+	const auto size = window.rect();
+	auto fitW = size.w;
+	auto fitH = size.h;
+	if (!sdl::hidpi::inBrowser)
+	{
+		int pw = 0;
+		int ph = 0;
+		if (SDL_GetWindowSizeInPixels(window.window(), &pw, &ph) && (pw > 0) && (ph > 0))
+		{
+			fitW = pw;
+			fitH = ph;
+		}
+	}
+	return sdl::hidpi::fit(sessionWidth, sessionHeight, fitW, fitH,
+	                       drawMode() == sdl::hidpi::Draw::Fit);
+}
+
+/* Mainloop timer, so it runs on the RDP thread: the main thread must not send a PDU itself (a
+ * redirect or reconnect there frees the transport, see sdl_rail.cpp) */
+static uint64_t refreshSessionTimer(rdpContext* ctx, [[maybe_unused]] void* userdata,
+                                    [[maybe_unused]] FreeRDP_TimerID timerID,
+                                    [[maybe_unused]] uint64_t timestamp,
+                                    [[maybe_unused]] uint64_t interval)
+{
+	if (!freerdp_is_active_state(ctx))
+		return 0;
+	const auto dw =
+	    static_cast<UINT16>(freerdp_settings_get_uint32(ctx->settings, FreeRDP_DesktopWidth));
+	const auto dh =
+	    static_cast<UINT16>(freerdp_settings_get_uint32(ctx->settings, FreeRDP_DesktopHeight));
+	const RECTANGLE_16 all = { 0, 0, dw, dh };
+	if (ctx->update && ctx->update->RefreshRect)
+		(void)ctx->update->RefreshRect(ctx, 1, &all);
+	return 0;
+}
+
+void SdlContext::gpuVideoNotShown(const char* why)
+{
+	if (!_gpuVideo.notShown(why))
+		return;
+	/* GPU only until now: the video is in the GPU's textures, not in the GDI primary the
+	 * scaled view draws from. The next pictures are read back, but only where they change. */
+	if (freerdp_timer_add(context(), 1, refreshSessionTimer, nullptr, true) == 0)
+		WLog_Print(_log, WLOG_WARN, "GPU video: could not ask for the whole session again");
 }
 
 sdl::hidpi::Draw SdlContext::drawMode() const

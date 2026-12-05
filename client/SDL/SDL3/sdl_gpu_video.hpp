@@ -80,8 +80,10 @@ class SdlGpuVideo
 	void prepare(SDL_Renderer* renderer, const char* unsupported);
 
 	/** main thread: a window drew the session in a way blit() cannot follow (scaled): from the
-	 *  next picture on, the video is read back to the CPU (said once) */
-	void notShown(const char* why);
+	 *  next picture on, the video is read back to the CPU (said once).
+	 *  @return true when this call turned the GPU-only video off: what the GPU showed before is
+	 *  not in the GDI primary, the caller asks the server to send the whole session again */
+	[[nodiscard]] bool notShown(const char* why);
 
 	/** after each gdi_init(): the decoders of this gdi hand their pictures over */
 	[[nodiscard]] bool attach(rdpGdi* gdi);
@@ -152,7 +154,7 @@ class SdlGpuVideo
 	wLog* _log;
 	std::atomic<Mode> _mode;
 	std::atomic<bool> _failed{ false }; /* the GPU path gave up: the decoders read back */
-	unsigned _delayMs = 0;              /* FREERDP_GPU_PRESENT_DELAY_MS: a slow renderer, on purpose */
+	unsigned _delayMs = 0; /* FREERDP_GPU_PRESENT_DELAY_MS: a slow renderer, on purpose */
 
 	std::mutex _lock;
 	std::condition_variable _readDone;

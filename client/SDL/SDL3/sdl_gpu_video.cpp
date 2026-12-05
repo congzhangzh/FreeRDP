@@ -432,12 +432,15 @@ bool SdlGpuVideo::attach(rdpGdi* gdi)
 #endif
 }
 
-void SdlGpuVideo::notShown(const char* why)
+bool SdlGpuVideo::notShown(const char* why)
 {
 	if ((_mode != Mode::Only) || _failed.exchange(true))
-		return;
-	WLog_Print(_log, WLOG_WARN, "GPU video: %s: the video is read back from the next picture on",
+		return false;
+	WLog_Print(_log, WLOG_WARN,
+	           "GPU video: %s: the video is read back from the next picture on, the whole session "
+	           "asked for again",
 	           why);
+	return true;
 }
 
 BOOL SdlGpuVideo::DrawVideo(void* context, gdiGfxSurface* surface, FREERDP_GPU_PICTURE* picture,
