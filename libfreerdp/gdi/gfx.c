@@ -109,6 +109,202 @@ static BOOL gdi_strict_frame(rdpGdi* gdi, const RDPGFX_SURFACE_COMMAND* cmd,
  * bounding box. */
 #define GDI_GFX_MAX_INVALID_RECTS 256
 
+/* The video a client draws from the GPU (gdi_graphics_pipeline_set_gpu_video). With
+ * H264_GPU_PICTURE_ONLY a surface's data misses what was drawn on the GPU only (gpuOnly): a CPU
+ * reader has it read back first, a CPU writer takes it out, the output shows it from the GPU. */
+typedef enum
+{
+	GDI_GPU_READ_ALPHA,
+	GDI_GPU_READ_SURFACE_TO_SURFACE,
+	GDI_GPU_READ_SURFACE_TO_CACHE,
+	GDI_GPU_READ_WINDOW,
+	GDI_GPU_READ_OUTPUT_SCALED,
+	GDI_GPU_READ_FALLBACK,
+	GDI_GPU_READ_COUNT
+} GDI_GPU_READER;
+
+static const char* const gdi_gpu_reader_names[GDI_GPU_READ_COUNT] = {
+	"alpha", "surface-to-surface", "surface-to-cache", "window (RAIL)", "scaled output", "fallback"
+};
+
+typedef struct
+{
+	gdiGfxGpuVideo hooks;
+	UINT64 readbacks[GDI_GPU_READ_COUNT]; /* read backs per CPU reader */
+	UINT64 readbackPx[GDI_GPU_READ_COUNT];
+	UINT64 readbackFailed;
+	UINT64 fallbacks; /* pictures the client could not take, converted on the CPU */
+	UINT64 lastLog;
+} GDI_GPU_VIDEO;
+
+typedef struct
+{
+	REGION16 gpuOnly;
+} GDI_GPU_SURFACE;
+
+static const gdiGfxGpuVideo* gdi_gpu_hooks(const rdpGdi* gdi)
+{
+	const GDI_GPU_VIDEO* video = gdi ? (const GDI_GPU_VIDEO*)gdi->gpuVideo : nullptr;
+	return video ? &video->hooks : nullptr;
+}
+
+static BOOL gdi_gpu_only_mode(const rdpGdi* gdi)
+{
+	const gdiGfxGpuVideo* hooks = gdi_gpu_hooks(gdi);
+	return hooks && (hooks->mode == H264_GPU_PICTURE_ONLY);
+}
+
+static void gdi_gpu_surface_free(gdiGfxSurface* surface)
+{
+	GDI_GPU_SURFACE* gpu = surface ? (GDI_GPU_SURFACE*)surface->gpu : nullptr;
+	if (!gpu)
+		return;
+	region16_uninit(&gpu->gpuOnly);
+	free(gpu);
+	surface->gpu = nullptr;
+}
+
+/* region minus rect: each rectangle of the region that the cut crosses becomes its (up to four)
+ * parts outside it */
+static BOOL gdi_region_subtract_rect(REGION16* region, const RECTANGLE_16* cut)
+{
+	if (!region16_intersects_rect(region, cut))
+		return TRUE;
+	REGION16 out;
+	region16_init(&out);
+	UINT32 n = 0;
+	const RECTANGLE_16* rects = region16_rects(region, &n);
+	BOOL ok = TRUE;
+	for (UINT32 i = 0; ok && (i < n); i++)
+	{
+		const RECTANGLE_16 r = rects[i];
+		RECTANGLE_16 hit = WINPR_C_ARRAY_INIT;
+		if (!rectangles_intersection(&r, cut, &hit))
+		{
+			ok = region16_union_rect(&out, &out, &r);
+			continue;
+		}
+		const RECTANGLE_16 parts[4] = { { r.left, r.top, r.right, hit.top },
+			                            { r.left, hit.bottom, r.right, r.bottom },
+			                            { r.left, hit.top, hit.left, hit.bottom },
+			                            { hit.right, hit.top, r.right, hit.bottom } };
+		for (size_t k = 0; ok && (k < ARRAYSIZE(parts)); k++)
+		{
+			if ((parts[k].left < parts[k].right) && (parts[k].top < parts[k].bottom))
+				ok = region16_union_rect(&out, &out, &parts[k]);
+		}
+	}
+	if (ok)
+		ok = region16_copy(region, &out);
+	region16_uninit(&out);
+	return ok;
+}
+
+/* a CPU write of rect: surface->data has it, the GPU's picture there is older */
+static BOOL gdi_gpu_cpu_wrote(gdiGfxSurface* surface, const RECTANGLE_16* rect)
+{
+	GDI_GPU_SURFACE* gpu = (GDI_GPU_SURFACE*)surface->gpu;
+	if (!gpu)
+		return TRUE;
+	return gdi_region_subtract_rect(&gpu->gpuOnly, rect);
+}
+
+/* a picture drawn on the GPU only over rects */
+static BOOL gdi_gpu_drawn(gdiGfxSurface* surface, const RECTANGLE_16* rects, UINT32 numRects)
+{
+	GDI_GPU_SURFACE* gpu = (GDI_GPU_SURFACE*)surface->gpu;
+	if (!gpu)
+	{
+		gpu = calloc(1, sizeof(GDI_GPU_SURFACE));
+		if (!gpu)
+			return FALSE;
+		region16_init(&gpu->gpuOnly);
+		surface->gpu = gpu;
+	}
+	const RECTANGLE_16 all = { 0, 0, (UINT16)MIN(UINT16_MAX, surface->width),
+		                       (UINT16)MIN(UINT16_MAX, surface->height) };
+	if (numRects == 0)
+		return region16_union_rect(&gpu->gpuOnly, &gpu->gpuOnly, &all);
+	for (UINT32 i = 0; i < numRects; i++)
+	{
+		if (!region16_union_rect(&gpu->gpuOnly, &gpu->gpuOnly, &rects[i]))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+static void gdi_gpu_log(GDI_GPU_VIDEO* video)
+{
+	const UINT64 now = GetTickCount64();
+	if (now - video->lastLog < 5000)
+		return;
+	video->lastLog = now;
+	char text[512] = WINPR_C_ARRAY_INIT;
+	size_t used = 0;
+	for (size_t i = 0; i < GDI_GPU_READ_COUNT; i++)
+	{
+		const int rc = _snprintf(&text[used], sizeof(text) - used, "%s%s %" PRIu64 " (%" PRIu64 " px)",
+		                         i ? ", " : "", gdi_gpu_reader_names[i], video->readbacks[i],
+		                         video->readbackPx[i]);
+		if ((rc < 0) || ((size_t)rc >= sizeof(text) - used))
+			break;
+		used += (size_t)rc;
+	}
+	WLog_INFO(TAG,
+	          "GPUREADBACK %s | failed %" PRIu64 " | pictures the client could not take %" PRIu64,
+	          text, video->readbackFailed, video->fallbacks);
+}
+
+/* before a CPU read of rect: what of it the GPU has only comes back into surface->data */
+static BOOL gdi_gpu_read(rdpGdi* gdi, gdiGfxSurface* surface, const RECTANGLE_16* rect,
+                         GDI_GPU_READER reader)
+{
+	GDI_GPU_SURFACE* gpu = surface ? (GDI_GPU_SURFACE*)surface->gpu : nullptr;
+	GDI_GPU_VIDEO* video = gdi ? (GDI_GPU_VIDEO*)gdi->gpuVideo : nullptr;
+	if (!gpu || !video || !rect || region16_is_empty(&gpu->gpuOnly))
+		return TRUE;
+	REGION16 hit;
+	region16_init(&hit);
+	BOOL ok = region16_intersect_rect(&hit, &gpu->gpuOnly, rect);
+	UINT32 n = 0;
+	const RECTANGLE_16* rects = ok ? region16_rects(&hit, &n) : nullptr;
+	if (ok && (n > 0))
+	{
+		if (video->hooks.ReadBack &&
+		    video->hooks.ReadBack(video->hooks.context, surface, rects, n))
+		{
+			video->readbacks[reader]++;
+			for (UINT32 i = 0; i < n; i++)
+				video->readbackPx[reader] += 1ull * (UINT32)(rects[i].right - rects[i].left) *
+				                             (UINT32)(rects[i].bottom - rects[i].top);
+			ok = gdi_region_subtract_rect(&gpu->gpuOnly, rect);
+		}
+		else
+		{
+			/* surface->data stays older there: said, counted, the GPU keeps showing it */
+			video->readbackFailed++;
+			WLog_ERR(TAG, "surface %" PRIu16 ": %s: the GPU's pixels could not be read back",
+			         surface->surfaceId, gdi_gpu_reader_names[reader]);
+		}
+		gdi_gpu_log(video);
+	}
+	region16_uninit(&hit);
+	return ok;
+}
+
+/* everything the GPU has only, back into surface->data (the GPU path ends for the surface) */
+static BOOL gdi_gpu_read_all(rdpGdi* gdi, gdiGfxSurface* surface, GDI_GPU_READER reader)
+{
+	GDI_GPU_SURFACE* gpu = surface ? (GDI_GPU_SURFACE*)surface->gpu : nullptr;
+	if (!gpu)
+		return TRUE;
+	const RECTANGLE_16* extents = region16_extents(&gpu->gpuOnly);
+	if (!extents || region16_is_empty(&gpu->gpuOnly))
+		return TRUE;
+	const RECTANGLE_16 all = *extents;
+	return gdi_gpu_read(gdi, surface, &all, reader);
+}
+
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2) || defined(WITH_GFX_H264) || \
     defined(WITH_GFX_AZURE)
 /* A decoder's verdict for the channel's statistics, the time includes the colour conversion */
@@ -200,6 +396,11 @@ WINPR_ATTR_NODISCARD
 static BOOL gdi_surface_invalidate_rect(gdiGfxSurface* surface, const RECTANGLE_16* rect)
 {
 	WINPR_ASSERT(surface);
+
+	/* every writer of surface->data comes here: what the GPU had there is older now (the GPU
+	 * path adds its rects back to gpuOnly after this) */
+	if (!gdi_gpu_cpu_wrote(surface, rect))
+		return FALSE;
 
 	REGION16* region = &surface->invalidRegion;
 	if (!region16_union_rect(region, region, rect))
@@ -295,6 +496,14 @@ static UINT gdi_ResetGraphics(RdpgfxClientContext* context,
 
 		memset(surface->data, 0xFF, (size_t)surface->scanline * surface->height);
 		region16_clear(&surface->invalidRegion);
+		/* what the GPU had of it is gone as well */
+		if (surface->gpu)
+		{
+			const gdiGfxGpuVideo* gpuVideo = gdi_gpu_hooks((const rdpGdi*)context->custom);
+			if (gpuVideo && gpuVideo->SurfaceDeleted)
+				gpuVideo->SurfaceDeleted(gpuVideo->context, surface->surfaceId);
+			region16_clear(&((GDI_GPU_SURFACE*)surface->gpu)->gpuOnly);
+		}
 	}
 
 	free(pSurfaceIds);
@@ -318,15 +527,81 @@ fail:
 }
 
 WINPR_ATTR_NODISCARD
+/* One rectangle of a surface into the output: its place there (dst, clipped at the output's
+ * edge, src cropped with it) and, with copy, its pixels into the GDI primary.
+ * @return 1 shown, 0 outside the output, < 0 an error (CHANNEL_RC_*) */
+static INT32 gdi_output_rect(rdpGdi* gdi, gdiGfxSurface* surface, RECTANGLE_16* src, double sx,
+                             double sy, BOOL copy, RECTANGLE_16* dst)
+{
+	const UINT32 nXSrc = src->left;
+	const UINT32 nYSrc = src->top;
+	const double xDst = surface->outputOriginX + nXSrc * sx;
+	const double yDst = surface->outputOriginY + nYSrc * sy;
+
+	/* A surface can be larger than the output for a while, e.g. right after the desktop
+	 * shrank and before the server sent surfaces of the new size: a part outside the
+	 * output has nothing to show. */
+	const UINT32 outWidth = (UINT32)MAX(0, gdi->width);
+	const UINT32 outHeight = (UINT32)MAX(0, gdi->height);
+	if ((xDst >= outWidth) || (yDst >= outHeight))
+		return 0;
+
+	const UINT32 nXDst = (UINT32)xDst;
+	const UINT32 nYDst = (UINT32)yDst;
+	UINT32 swidth = src->right - src->left;
+	UINT32 sheight = src->bottom - src->top;
+	UINT32 dwidth = (UINT32)(swidth * sx);
+	UINT32 dheight = (UINT32)(sheight * sy);
+
+	/* Clip at the output's edge by cropping the source as well: shrinking only the
+	 * destination would turn the clip into a scale, which squeezes the picture and fails
+	 * outright in a build without a scaler (no swscale, no cairo), and that failure ends
+	 * the graphics channel. */
+	if (dwidth > outWidth - nXDst)
+	{
+		dwidth = outWidth - nXDst;
+		swidth = MAX(1, MIN(swidth, (UINT32)(dwidth / sx)));
+	}
+	if (dheight > outHeight - nYDst)
+	{
+		dheight = outHeight - nYDst;
+		sheight = MAX(1, MIN(sheight, (UINT32)(dheight / sy)));
+	}
+
+	if (copy && !freerdp_image_scale(gdi->primary_buffer, gdi->dstFormat, gdi->stride, nXDst,
+	                                 nYDst, dwidth, dheight, surface->data, surface->format,
+	                                 surface->scanline, nXSrc, nYSrc, swidth, sheight))
+		return -(INT32)CHANNEL_RC_NULL_DATA;
+
+	if (!gdi_InvalidateRegion(gdi->primary->hdc, (INT32)nXDst, (INT32)nYDst, (INT32)dwidth,
+	                          (INT32)dheight))
+		return -(INT32)ERROR_INTERNAL_ERROR;
+
+	src->right = (UINT16)(src->left + swidth);
+	src->bottom = (UINT16)(src->top + sheight);
+	dst->left = (UINT16)nXDst;
+	dst->top = (UINT16)nYDst;
+	dst->right = (UINT16)(nXDst + dwidth);
+	dst->bottom = (UINT16)(nYDst + dheight);
+	return 1;
+}
+
 static UINT gdi_OutputUpdate(rdpGdi* gdi, gdiGfxSurface* surface)
 {
 	UINT rc = ERROR_INTERNAL_ERROR;
-	UINT32 surfaceX = 0;
-	UINT32 surfaceY = 0;
 	RECTANGLE_16 surfaceRect;
 	const RECTANGLE_16* rects = nullptr;
 	UINT32 nbRects = 0;
 	rdpUpdate* update = nullptr;
+	RECTANGLE_16* gpuSrc = nullptr;
+	RECTANGLE_16* gpuDst = nullptr;
+	RECTANGLE_16* cpuDst = nullptr;
+	UINT32 numGpu = 0;
+	UINT32 numCpu = 0;
+	REGION16 cpuRegion;
+	REGION16 gpuRegion;
+	region16_init(&cpuRegion);
+	region16_init(&gpuRegion);
 
 	WINPR_ASSERT(gdi);
 	WINPR_ASSERT(gdi->context);
@@ -336,10 +611,11 @@ static UINT gdi_OutputUpdate(rdpGdi* gdi, gdiGfxSurface* surface)
 	WINPR_ASSERT(update);
 
 	if (gdi->suppressOutput)
-		return CHANNEL_RC_OK;
+	{
+		rc = CHANNEL_RC_OK;
+		goto fail;
+	}
 
-	surfaceX = surface->outputOriginX;
-	surfaceY = surface->outputOriginY;
 	surfaceRect.left = 0;
 	surfaceRect.top = 0;
 	surfaceRect.right = (UINT16)MIN(UINT16_MAX, surface->mappedWidth);
@@ -351,73 +627,99 @@ static UINT gdi_OutputUpdate(rdpGdi* gdi, gdiGfxSurface* surface)
 	const double sx = surface->outputTargetWidth / (double)surface->mappedWidth;
 	const double sy = surface->outputTargetHeight / (double)surface->mappedHeight;
 
-	rects = region16_rects(&surface->invalidRegion, &nbRects);
-	if (!rects || (nbRects == 0))
+	if (region16_is_empty(&surface->invalidRegion))
 	{
 		rc = CHANNEL_RC_OK;
 		goto fail;
 	}
 
+	/* the parts drawn on the GPU only are shown from there (scale 1: a scaled output reads
+	 * them back and takes the CPU's way) */
+	GDI_GPU_VIDEO* video = (GDI_GPU_VIDEO*)gdi->gpuVideo;
+	GDI_GPU_SURFACE* gpu = (GDI_GPU_SURFACE*)surface->gpu;
+	const BOOL present = gdi_gpu_only_mode(gdi) && video->hooks.PresentVideo;
+	if (gpu && !region16_is_empty(&gpu->gpuOnly) && ((sx != 1.0) || (sy != 1.0) || !present))
+	{
+		if (!gdi_gpu_read_all(gdi, surface, GDI_GPU_READ_OUTPUT_SCALED))
+			goto fail;
+	}
+	if (!region16_copy(&cpuRegion, &surface->invalidRegion))
+		goto fail;
+	if (present && gpu && !region16_is_empty(&gpu->gpuOnly))
+	{
+		UINT32 ng = 0;
+		const RECTANGLE_16* g = region16_rects(&gpu->gpuOnly, &ng);
+		for (UINT32 i = 0; i < ng; i++)
+		{
+			REGION16 part;
+			region16_init(&part);
+			const BOOL ok = region16_intersect_rect(&part, &surface->invalidRegion, &g[i]) &&
+			                gdi_region_subtract_rect(&cpuRegion, &g[i]);
+			UINT32 np = 0;
+			const RECTANGLE_16* p = region16_rects(&part, &np);
+			BOOL ok2 = ok;
+			for (UINT32 k = 0; ok2 && (k < np); k++)
+				ok2 = region16_union_rect(&gpuRegion, &gpuRegion, &p[k]);
+			region16_uninit(&part);
+			if (!ok2)
+				goto fail;
+		}
+	}
+
+	rects = region16_rects(&cpuRegion, &nbRects);
+	UINT32 nbGpuRects = 0;
+	const RECTANGLE_16* gpuRects = region16_rects(&gpuRegion, &nbGpuRects);
+	if (present)
+	{
+		cpuDst = calloc(nbRects + 1, sizeof(RECTANGLE_16));
+		gpuSrc = calloc(nbGpuRects + 1, sizeof(RECTANGLE_16));
+		gpuDst = calloc(nbGpuRects + 1, sizeof(RECTANGLE_16));
+		if (!cpuDst || !gpuSrc || !gpuDst)
+			goto fail;
+	}
+
 	if (!update_begin_paint(update))
 		goto fail;
 
-	for (UINT32 i = 0; i < nbRects; i++)
+	rc = CHANNEL_RC_OK;
+	for (UINT32 i = 0; (rc == CHANNEL_RC_OK) && (i < nbRects); i++)
 	{
-		const UINT32 nXSrc = rects[i].left;
-		const UINT32 nYSrc = rects[i].top;
-		const double xDst = surfaceX + nXSrc * sx;
-		const double yDst = surfaceY + nYSrc * sy;
-
-		/* A surface can be larger than the output for a while, e.g. right after the desktop
-		 * shrank and before the server sent surfaces of the new size: a part outside the
-		 * output has nothing to show. */
-		const UINT32 outWidth = (UINT32)MAX(0, gdi->width);
-		const UINT32 outHeight = (UINT32)MAX(0, gdi->height);
-		if ((xDst >= outWidth) || (yDst >= outHeight))
-			continue;
-
-		const UINT32 nXDst = (UINT32)xDst;
-		const UINT32 nYDst = (UINT32)yDst;
-		UINT32 swidth = rects[i].right - rects[i].left;
-		UINT32 sheight = rects[i].bottom - rects[i].top;
-		UINT32 dwidth = (UINT32)(swidth * sx);
-		UINT32 dheight = (UINT32)(sheight * sy);
-
-		/* Clip at the output's edge by cropping the source as well: shrinking only the
-		 * destination would turn the clip into a scale, which squeezes the picture and fails
-		 * outright in a build without a scaler (no swscale, no cairo), and that failure ends
-		 * the graphics channel. */
-		if (dwidth > outWidth - nXDst)
+		RECTANGLE_16 src = rects[i];
+		RECTANGLE_16 dst = WINPR_C_ARRAY_INIT;
+		const INT32 shown = gdi_output_rect(gdi, surface, &src, sx, sy, TRUE, &dst);
+		if (shown < 0)
+			rc = (UINT)-shown;
+		else if ((shown > 0) && cpuDst)
+			cpuDst[numCpu++] = dst;
+	}
+	for (UINT32 i = 0; (rc == CHANNEL_RC_OK) && (i < nbGpuRects); i++)
+	{
+		RECTANGLE_16 src = gpuRects[i];
+		RECTANGLE_16 dst = WINPR_C_ARRAY_INIT;
+		const INT32 shown = gdi_output_rect(gdi, surface, &src, sx, sy, FALSE, &dst);
+		if (shown < 0)
+			rc = (UINT)-shown;
+		else if (shown > 0)
 		{
-			dwidth = outWidth - nXDst;
-			swidth = MAX(1, MIN(swidth, (UINT32)(dwidth / sx)));
+			gpuSrc[numGpu] = src;
+			gpuDst[numGpu++] = dst;
 		}
-		if (dheight > outHeight - nYDst)
-		{
-			dheight = outHeight - nYDst;
-			sheight = MAX(1, MIN(sheight, (UINT32)(dheight / sy)));
-		}
-
-		if (!freerdp_image_scale(gdi->primary_buffer, gdi->dstFormat, gdi->stride, nXDst, nYDst,
-		                         dwidth, dheight, surface->data, surface->format, surface->scanline,
-		                         nXSrc, nYSrc, swidth, sheight))
-		{
-			rc = CHANNEL_RC_NULL_DATA;
-			goto clear;
-		}
-
-		if (!gdi_InvalidateRegion(gdi->primary->hdc, (INT32)nXDst, (INT32)nYDst, (INT32)dwidth,
-		                          (INT32)dheight))
-			goto clear;
 	}
 
-	rc = CHANNEL_RC_OK;
-clear:
+	/* before the end of the paint: the main thread draws both in the same pass */
+	if ((rc == CHANNEL_RC_OK) && present)
+		video->hooks.PresentVideo(video->hooks.context, surface, gpuSrc, gpuDst, numGpu, cpuDst,
+		                          numCpu);
 
 	if (!update_end_paint(update))
 		rc = ERROR_INTERNAL_ERROR;
 
 fail:
+	free(gpuSrc);
+	free(gpuDst);
+	free(cpuDst);
+	region16_uninit(&cpuRegion);
+	region16_uninit(&gpuRegion);
 	region16_clear(&(surface->invalidRegion));
 	return rc;
 }
@@ -467,7 +769,13 @@ static UINT gdi_UpdateSurfaces(RdpgfxClientContext* context)
 		if (surface->outputMapped)
 			status = gdi_OutputUpdate(gdi, surface);
 		else if (surface->windowMapped)
-			status = gdi_WindowUpdate(context, surface);
+		{
+			/* RemoteApp windows draw from surface->data: the GPU's part comes back first */
+			if (!gdi_gpu_read_all(gdi, surface, GDI_GPU_READ_WINDOW))
+				status = ERROR_INTERNAL_ERROR;
+			else
+				status = gdi_WindowUpdate(context, surface);
+		}
 
 		if (status != CHANNEL_RC_OK)
 			break;
@@ -751,7 +1059,8 @@ static UINT gdi_SurfaceCommand_AV2(rdpGdi* gdi, RdpgfxClientContext* context,
 
 	for (UINT32 i = 0; i < meta->numRegionRects; i++)
 	{
-		if (!region16_union_rect(&(surface->invalidRegion), &(surface->invalidRegion),
+		if (!gdi_gpu_cpu_wrote(surface, &(meta->regionRects[i])) ||
+		    !region16_union_rect(&(surface->invalidRegion), &(surface->invalidRegion),
 		                         &(meta->regionRects[i])))
 			goto fail;
 	}
@@ -977,7 +1286,7 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 		return ERROR_NOT_FOUND;
 	}
 
-	const gdiGfxGpuVideo* gpuVideo = (const gdiGfxGpuVideo*)gdi->gpuVideo;
+	const gdiGfxGpuVideo* gpuVideo = gdi_gpu_hooks(gdi);
 	if (!surface->h264)
 	{
 		surface->h264 = h264_context_new(FALSE);
@@ -1028,16 +1337,32 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 
 	/* a picture that stayed on the GPU goes to the client that draws it there */
 	FREERDP_GPU_PICTURE* gpuPicture = h264_context_take_gpu_picture(surface->h264);
+	BOOL drawnOnGpu = FALSE;
 	if (gpuPicture)
 	{
-		if (!gpuVideo || !gpuVideo->DrawVideo ||
-		    !gpuVideo->DrawVideo(gpuVideo->context, surface, gpuPicture, meta->regionRects,
-		                         meta->numRegionRects))
+		drawnOnGpu = gpuVideo && gpuVideo->DrawVideo &&
+		             gpuVideo->DrawVideo(gpuVideo->context, surface, gpuPicture,
+		                                 meta->regionRects, meta->numRegionRects);
+		if (!drawnOnGpu)
 		{
+			/* nothing is lost: GPU only, this picture on the CPU and what the GPU had of the
+			 * surface back into its data; the decoders read back from the next picture on */
 			WLog_WARN(TAG, "surface %" PRIu16 ": the video is read back from the GPU from now on",
 			          surface->surfaceId);
-			if (!h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_GPU_PICTURE,
-			                             H264_GPU_PICTURE_OFF))
+			GDI_GPU_VIDEO* video = (GDI_GPU_VIDEO*)gdi->gpuVideo;
+			if (video)
+				video->fallbacks++;
+			const BOOL only = (h264_context_get_option(surface->h264,
+			                                           H264_CONTEXT_OPTION_GPU_PICTURE) ==
+			                   H264_GPU_PICTURE_ONLY);
+			BOOL ok = !only || gdi_gpu_read_all(gdi, surface, GDI_GPU_READ_FALLBACK);
+			if (ok && only)
+				ok = freerdp_gpu_picture_to_rgb(gpuPicture, meta->regionRects,
+				                                meta->numRegionRects, surface->data,
+				                                surface->format, surface->scanline);
+			freerdp_gpu_picture_free(gpuPicture);
+			if (!ok || !h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_GPU_PICTURE,
+			                                    H264_GPU_PICTURE_OFF))
 				goto fail;
 		}
 	}
@@ -1047,6 +1372,11 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 		if (!gdi_surface_invalidate_rect(surface, &(meta->regionRects[i])))
 			goto fail;
 	}
+
+	/* GPU only: surface->data misses these rects, the output shows them from the GPU */
+	if (drawnOnGpu && (gpuVideo->mode == H264_GPU_PICTURE_ONLY) &&
+	    !gdi_gpu_drawn(surface, meta->regionRects, meta->numRegionRects))
+		goto fail;
 
 	status = IFCALLRESULT(CHANNEL_RC_OK, context->UpdateSurfaceArea, context, surface->surfaceId,
 	                      meta->numRegionRects, meta->regionRects);
@@ -1398,6 +1728,15 @@ static UINT gdi_SurfaceCommand_Alpha(rdpGdi* gdi, RdpgfxClientContext* context,
 
 	if (alphaSig != 0x414C)
 		return ERROR_INVALID_DATA;
+
+	/* it changes the alpha of what is there: what the GPU has of it first */
+	{
+		const RECTANGLE_16 alphaRect = { (UINT16)cmd->left, (UINT16)cmd->top,
+			                             (UINT16)(cmd->left + cmd->width),
+			                             (UINT16)(cmd->top + cmd->height) };
+		if (!gdi_gpu_read(gdi, surface, &alphaRect, GDI_GPU_READ_ALPHA))
+			return ERROR_INTERNAL_ERROR;
+	}
 
 	if (compressed == 0)
 	{
@@ -1873,9 +2212,10 @@ static UINT gdi_DeleteSurface(RdpgfxClientContext* context,
 			                  surface->windowId);
 
 		const rdpGdi* gdi = (const rdpGdi*)context->custom;
-		const gdiGfxGpuVideo* gpuVideo = gdi ? (const gdiGfxGpuVideo*)gdi->gpuVideo : nullptr;
+		const gdiGfxGpuVideo* gpuVideo = gdi_gpu_hooks(gdi);
 		if (gpuVideo && gpuVideo->SurfaceDeleted)
 			gpuVideo->SurfaceDeleted(gpuVideo->context, surface->surfaceId);
+		gdi_gpu_surface_free(surface);
 
 #ifdef WITH_GFX_H264
 		h264_context_free(surface->h264);
@@ -2031,6 +2371,10 @@ static UINT gdi_SurfaceToSurface(RdpgfxClientContext* context,
 	if (!is_rect_valid(rectSrc, surfaceSrc->width, surfaceSrc->height))
 		goto fail;
 
+	/* the source as the GPU has it (the destinations are CPU writes) */
+	if (!gdi_gpu_read(gdi, surfaceSrc, rectSrc, GDI_GPU_READ_SURFACE_TO_SURFACE))
+		goto fail;
+
 	{
 		const UINT32 nWidth = rectSrc->right - rectSrc->left;
 		const UINT32 nHeight = rectSrc->bottom - rectSrc->top;
@@ -2131,6 +2475,9 @@ static UINT gdi_SurfaceToCache(RdpgfxClientContext* context,
 		goto fail;
 
 	if (!is_rect_valid(rect, surface->width, surface->height))
+		goto fail;
+
+	if (!gdi_gpu_read((rdpGdi*)context->custom, surface, rect, GDI_GPU_READ_SURFACE_TO_CACHE))
 		goto fail;
 
 	cacheEntry = gdi_GfxCacheEntryNew(surfaceToCache->cacheKey, (UINT32)(rect->right - rect->left),
@@ -2656,15 +3003,18 @@ BOOL gdi_graphics_pipeline_set_gpu_video(rdpGdi* gdi, const gdiGfxGpuVideo* vide
 {
 	if (!gdi)
 		return FALSE;
-	gdiGfxGpuVideo* copy = nullptr;
+	GDI_GPU_VIDEO* copy = nullptr;
 	if (video)
 	{
 		if ((video->mode != H264_GPU_PICTURE_ONLY) && (video->mode != H264_GPU_PICTURE_CHECK))
 			return FALSE;
+		/* GPU only shows the video through the client: it must read and present it */
+		if ((video->mode == H264_GPU_PICTURE_ONLY) && (!video->ReadBack || !video->PresentVideo))
+			return FALSE;
 		copy = calloc(1, sizeof(*copy));
 		if (!copy)
 			return FALSE;
-		*copy = *video;
+		copy->hooks = *video;
 	}
 	free(gdi->gpuVideo);
 	gdi->gpuVideo = copy;

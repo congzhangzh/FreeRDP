@@ -68,6 +68,8 @@ extern "C"
 		 * before the first. AV1 and AV2 share RDPGFX_CODECID_AV1: read it with
 		 * RdpgfxClientContext::ConfirmedCaps.version. @since version 3.34.0 */
 		UINT32 codecId;
+		void* gpu; /**< private to libfreerdp: what of the surface is on the GPU only
+		              @since version 3.35.0 */
 	};
 	typedef struct gdi_gfx_surface gdiGfxSurface;
 
@@ -99,14 +101,27 @@ extern "C"
 		void* context;
 		/** H264_GPU_PICTURE_ONLY or H264_GPU_PICTURE_CHECK (surface->data has the picture too) */
 		UINT32 mode;
-		/** On the channel's thread, after a picture of @p surface was decoded: the picture
-		 *  (the callee's, to free) and the rectangles of the surface it updates.
-		 *  @return FALSE when the picture cannot be drawn on the GPU: the decoders read the
-		 *  pictures back from the next one on */
+		/** On the channel's thread, after a picture of @p surface was decoded: the picture and
+		 *  the rectangles of the surface it updates.
+		 *  @return TRUE: the picture is the callee's (to free). FALSE: it cannot be drawn on
+		 *  the GPU, the picture stays the caller's (converted on the CPU, so nothing is lost)
+		 *  and the decoders read the pictures back from the next one on */
 		BOOL (*DrawVideo)(void* context, gdiGfxSurface* surface, FREERDP_GPU_PICTURE* picture,
 		                  const RECTANGLE_16* rects, UINT32 numRects);
 		/** On the channel's thread: the surface is gone, with whatever was drawn of it */
 		void (*SurfaceDeleted)(void* context, UINT16 surfaceId);
+		/** H264_GPU_PICTURE_ONLY, on the channel's thread, which waits: the rectangles of
+		 *  @p surface as the GPU has them, written into surface->data (a CPU reader needs them)
+		 *  @return FALSE when they could not be read */
+		BOOL (*ReadBack)(void* context, gdiGfxSurface* surface, const RECTANGLE_16* rects,
+		                 UINT32 numRects);
+		/** H264_GPU_PICTURE_ONLY, on the channel's thread, for each output update of a
+		 *  surface, in order: @p gpuSrc (surface) shown at @p gpuDst (output) come from the
+		 *  GPU's picture of the surface; @p cpuDst came from surface->data into the GDI
+		 *  primary (whatever the GPU was to show there is older) */
+		void (*PresentVideo)(void* context, gdiGfxSurface* surface, const RECTANGLE_16* gpuSrc,
+		                     const RECTANGLE_16* gpuDst, UINT32 numGpu,
+		                     const RECTANGLE_16* cpuDst, UINT32 numCpu);
 	} gdiGfxGpuVideo;
 
 	/** @brief Draw the video of the pipeline on the GPU from now on (new surfaces), @p video
