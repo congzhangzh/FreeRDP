@@ -400,6 +400,10 @@ bool sdlDispContext::updateMonitor(SDL_WindowID id)
 {
 	if (!freerdp_settings_get_bool(_sdl->context()->settings, FreeRDP_DynamicResolutionUpdate))
 		return true;
+	/* /multimon out of full screen: one window shows the screens scaled, the server's layout
+	 * stays as it was */
+	if (_sdl->multimonWindowed())
+		return true;
 
 	if (!_sdl->updateWindow(id))
 		return false;
@@ -513,8 +517,9 @@ bool sdlDispContext::handleEvent(const SDL_WindowEvent& ev)
 				return true;
 			return _sdl->redraw(true);
 		case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
-			return updateMonitor(ev.windowID);
 		case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+			/* whatever asked for it, the client or the window manager: the bar shows */
+			_sdl->fullscreenChanged(ev.windowID, ev.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN);
 			return updateMonitor(ev.windowID);
 
 		case SDL_EVENT_WINDOW_EXPOSED:
@@ -531,16 +536,12 @@ bool sdlDispContext::handleEvent(const SDL_WindowEvent& ev)
 		case SDL_EVENT_WINDOW_RESIZED:
 			return updateMonitor(ev.windowID);
 		case SDL_EVENT_WINDOW_MOUSE_LEAVE:
-			WINPR_ASSERT(_sdl);
-			if (!_sdl->getInputChannelContext().mouse_grab(ev.windowID, false))
-				return false;
-			return _sdl->getInputChannelContext().keyboard_grab(ev.windowID, false);
+			/* the grab is the user's (Alt+Shift+G): the pointer leaving keeps it */
+			return true;
 		case SDL_EVENT_WINDOW_MOUSE_ENTER:
+			/* nor does the pointer coming in grab anything: the local desktop's keys (Super,
+			 * Alt+Tab) stay local until the user grabs */
 			WINPR_ASSERT(_sdl);
-			if (!_sdl->getInputChannelContext().mouse_grab(ev.windowID, true))
-				return false;
-			if (!_sdl->getInputChannelContext().keyboard_grab(ev.windowID, true))
-				return false;
 			return _sdl->getInputChannelContext().keyboard_focus_in();
 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
 			return _sdl->getInputChannelContext().keyboard_focus_in();

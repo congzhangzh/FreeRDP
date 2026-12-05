@@ -30,11 +30,14 @@
 /* The bar at the top of a session window. One state for the whole client, whatever its windows:
  * pinned, it is always shown; unpinned, it hides 3 s after the pointer left it; hidden, nothing
  * of it is drawn (no handle, no strip: the top edge is the remote desktop's own, GNOME's panel,
- * the Mac menu bar, a maximized window's title). Alt+Shift+Enter shows or hides it, and entering
- * full screen shows it for those 3 s (Boss Cong, 2026-12-03). It is drawn in the window the
- * pointer is in. Each item runs one of the client's actions; what is pressed on the bar never
- * reaches the server. Nothing here draws or knows SDL: the window's painter draws what this
- * lays out, the context runs the actions, so the unit tests drive it with plain numbers. */
+ * the Mac menu bar, a maximized window's title). It follows full screen, never a key: entering or
+ * leaving it, whatever asked (the client, the window manager), shows it for those 3 s (Boss Cong,
+ * 2026-12-04; Alt+Shift+Enter is full screen and back, nothing else). It is drawn in the window
+ * the pointer is in, and so is a short note under it (the grab's "Ctrl+Alt releases"), shown
+ * for noteMs whether the bar is shown or not. Each item runs one of the client's actions; what is
+ * pressed on the bar never reaches the server. Nothing here draws or knows SDL: the window's
+ * painter draws what this lays out, the context runs the actions, so the unit tests drive it with
+ * plain numbers. */
 namespace sdl::topbar
 {
 	struct Rect
@@ -110,24 +113,26 @@ namespace sdl::topbar
 	  public:
 		static constexpr uint64_t hideMs = 3000;    /**< unpinned: after the pointer left it */
 		static constexpr uint64_t confirmMs = 3000; /**< "Disconnect? yes" waits that long */
+		static constexpr uint64_t noteMs = 2500;    /**< a note shows that long */
 
 		explicit TopBar(bool pinned = false, Place place = Place::Centre);
 		/** The window's size in pixels and its display scale */
 		void setFrame(float width, float scale);
 		[[nodiscard]] Place place() const;
 		/** What a window draws: the window the pointer is in (the bar's) the bar when it is
-		 * shown; every other window, and a hidden bar, nothing */
+		 * shown, and the note; every other window, and a hidden bar without a note, nothing */
 		[[nodiscard]] bool drawsBar(bool barsWindow) const;
 
-		/** Alt+Shift+Enter (no Ctrl, no GUI key), either Enter: the bar's key, never the
-		 * server's */
-		[[nodiscard]] static bool isKey(bool alt, bool shift, bool ctrl, bool gui, bool enter);
-		/** The bar's key: shows a hidden bar (unpinned: it hides hideMs later unless the
-		 * pointer is on it), hides a shown one, pinned too (hidden is unpinned).
-		 * @return true to redraw */
-		[[nodiscard]] bool toggle(uint64_t now);
-		/** Entering full screen: a hidden bar shows, as by its key; a shown one stays */
+		/** Full screen entered or left: a hidden bar shows (unpinned: it hides hideMs later
+		 * unless the pointer is on it); a shown one stays. @return true to redraw */
 		[[nodiscard]] bool reveal(uint64_t now);
+
+		/** A short note under the bar's place, gone noteMs later; a new one replaces it */
+		void note(std::string text, uint64_t now);
+		/** The note shown, empty for none */
+		[[nodiscard]] const std::string& noteText() const;
+		/** Where the note is drawn, after layout() */
+		[[nodiscard]] Rect noteRect() const;
 
 		void setState(State state);
 		/** Lays the items out with the painter's font */
@@ -185,6 +190,9 @@ namespace sdl::topbar
 		bool _menu = false;
 		std::optional<uint64_t> _leftAt;  /**< the open bar, unpinned */
 		std::optional<uint64_t> _askedAt; /**< "Disconnect? yes" */
+		std::string _note;
+		std::optional<uint64_t> _noteAt;
+		Rect _noteRect;
 		std::optional<size_t> _hover;
 		std::optional<size_t> _menuHover;
 		Rect _bar;

@@ -127,12 +127,7 @@ namespace sdl::topbar
 
 	bool TopBar::drawsBar(bool barsWindow) const
 	{
-		return barsWindow && _open;
-	}
-
-	bool TopBar::isKey(bool alt, bool shift, bool ctrl, bool gui, bool enter)
-	{
-		return alt && shift && !ctrl && !gui && enter;
+		return barsWindow && (_open || !_note.empty());
 	}
 
 	void TopBar::show(uint64_t now)
@@ -142,24 +137,30 @@ namespace sdl::topbar
 		_leftAt = now;
 	}
 
-	bool TopBar::toggle(uint64_t now)
-	{
-		if (_open)
-		{
-			_pinned = false;
-			close();
-		}
-		else
-			show(now);
-		return true;
-	}
-
 	bool TopBar::reveal(uint64_t now)
 	{
 		if (_open)
 			return false;
 		show(now);
 		return true;
+	}
+
+	void TopBar::note(std::string text, uint64_t now)
+	{
+		_note = std::move(text);
+		_noteAt = now;
+		if (_note.empty())
+			_noteAt.reset();
+	}
+
+	const std::string& TopBar::noteText() const
+	{
+		return _note;
+	}
+
+	Rect TopBar::noteRect() const
+	{
+		return _noteRect;
 	}
 
 	void TopBar::setState(State state)
@@ -217,6 +218,14 @@ namespace sdl::topbar
 		}
 		_items = std::move(list);
 		_bar = { x0, 0.0F, total, h };
+
+		/* the note: centred under the bar's row, the bar shown or not */
+		_noteRect = {};
+		if (!_note.empty())
+		{
+			const float w = std::ceil(measure(_note)) + 2.0F * pad;
+			_noteRect = { std::floor(std::max(0.0F, (_width - w) / 2.0F)), h + 2.0F * gap, w, h };
+		}
 
 		/* the screens: all of them first, then each, under the screens item */
 		_menuItems.clear();
@@ -376,6 +385,12 @@ namespace sdl::topbar
 			_askedAt.reset();
 			redraw = true;
 		}
+		if (reached(_noteAt, now, noteMs))
+		{
+			_note.clear();
+			_noteAt.reset();
+			redraw = true;
+		}
 		return redraw;
 	}
 
@@ -390,6 +405,7 @@ namespace sdl::topbar
 		if (_open && !_pinned)
 			earliest(_leftAt, hideMs);
 		earliest(_askedAt, confirmMs);
+		earliest(_noteAt, noteMs);
 		return next;
 	}
 

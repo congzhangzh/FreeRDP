@@ -268,16 +268,14 @@ bool SdlWindow::grabKeyboard(bool enable)
 {
 	if (!_window)
 		return false;
-	SDL_SetWindowKeyboardGrab(_window, enable);
-	return true;
+	return SDL_SetWindowKeyboardGrab(_window, enable);
 }
 
 bool SdlWindow::grabMouse(bool enable)
 {
 	if (!_window)
 		return false;
-	SDL_SetWindowMouseGrab(_window, enable);
-	return true;
+	return SDL_SetWindowMouseGrab(_window, enable);
 }
 
 void SdlWindow::setBordered(bool bordered)
@@ -312,6 +310,15 @@ void SdlWindow::fullscreen(bool enter, bool forceOriginalDisplay)
 		SDL_Rect rect = {};
 		std::ignore = SDL_GetDisplayBounds(_displayID, &rect);
 		std::ignore = SDL_SetWindowPosition(_window, rect.x, rect.y);
+		/* Wayland places windows itself and ignores the move: a window shown again (the
+		 * /multimon windows back from one window) would go full screen where the compositor put
+		 * it. The display's desktop mode names the output, as keepFullscreenDisplay does. */
+		if (sdl::utils::isWaylandDriver())
+		{
+			const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(_displayID);
+			if (mode)
+				std::ignore = SDL_SetWindowFullscreenMode(_window, mode);
+		}
 	}
 	std::ignore = SDL_SetWindowFullscreen(_window, enter);
 	std::ignore = SDL_SyncWindow(_window);

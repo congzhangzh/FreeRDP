@@ -201,17 +201,31 @@ bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_MouseButtonEvent& ev)
 	auto x = static_cast<INT32>(relative ? 0 : ev.x);
 	auto y = static_cast<INT32>(relative ? 0 : ev.y);
 
+	const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
 	if ((flags & (~PTR_FLAGS_DOWN)) != 0)
-		return sdl::utils::inputSent(
-		    sdl->context(), sdl->getWLog(),
-		    freerdp_client_send_button_event(sdl->common(), relative, flags, x, y), "mouse button");
-	else if ((xflags & (~PTR_XFLAGS_DOWN)) != 0)
-		return sdl::utils::inputSent(
-		    sdl->context(), sdl->getWLog(),
-		    freerdp_client_send_extended_button_event(sdl->common(), relative, xflags, x, y),
-		    "mouse button");
-	else
-		return TRUE;
+	{
+		if (!sdl::utils::inputSent(
+		        sdl->context(), sdl->getWLog(),
+		        freerdp_client_send_button_event(sdl->common(), relative, flags, x, y),
+		        "mouse button"))
+			return false;
+		/* what the server holds down, let go of when the grab is released */
+		sdl->getInputChannelContext().buttonSent(static_cast<uint16_t>(flags & ~PTR_FLAGS_DOWN),
+		                                         false, down, x, y, relative);
+		return true;
+	}
+	if ((xflags & (~PTR_XFLAGS_DOWN)) != 0)
+	{
+		if (!sdl::utils::inputSent(
+		        sdl->context(), sdl->getWLog(),
+		        freerdp_client_send_extended_button_event(sdl->common(), relative, xflags, x, y),
+		        "mouse button"))
+			return false;
+		sdl->getInputChannelContext().buttonSent(static_cast<uint16_t>(xflags & ~PTR_XFLAGS_DOWN),
+		                                         true, down, x, y, relative);
+		return true;
+	}
+	return true;
 }
 
 bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_TouchFingerEvent& ev)

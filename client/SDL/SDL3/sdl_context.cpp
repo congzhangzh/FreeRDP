@@ -159,12 +159,12 @@ SdlContext::SdlContext(rdpContext* context)
 	      -1, nullptr,
 	      "The bar at the top of the session window: the server's screens to pick, fit or 1:1, "
 	      "the codec pair in use (a click shows both ends' abilities), full screen, USB and "
-	      "camera, Ctrl+Alt+Del and disconnect (asked once). Alt+Shift+Enter shows or hides it "
-	      "(that key never reaches the server); entering full screen shows it. Hidden, nothing of "
+	      "camera, Ctrl+Alt+Del and disconnect (asked once). Entering or leaving full screen "
+	      "(Alt+Shift+Enter, the bar's own item, the window manager) shows it. Hidden, nothing of "
 	      "it is drawn. on (default): hidden, and once shown it hides 3 s after the pointer left "
-	      "it; its Pin keeps it shown. pin: shown and pinned from the start. off: no bar, "
-	      "Alt+Shift+Enter is the server's. left or right puts the bar against that edge, e.g. "
-	      "pin,right; the top centre is the default" });
+	      "it; its Pin keeps it shown. pin: shown and pinned from the start. off: no bar. left or "
+	      "right puts the bar against that edge, e.g. pin,right; the top centre is the "
+	      "default" });
 
 	/* Push a null element used as abort when iterating the array */
 	_args.push_back({ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr });
@@ -1746,6 +1746,9 @@ void SdlContext::applyMonitorOffset(SDL_WindowID window, float& x, float& y) con
 	auto w = getWindowForId(window);
 	if (!w)
 		return;
+	/* /multimon out of full screen: the window shows the whole session, fitted */
+	if (_multimonWindowed)
+		return;
 	if (!freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
 	{
 		/* /sdl-view:actual: the window shows the session from its pan on */
@@ -1792,13 +1795,18 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 	if (!gdi || !surface)
 		return true;
 
+	/* /multimon out of full screen: the window kept shows the whole session, the hidden ones
+	 * nothing */
+	if (_multimonWindowed && (window.id() != _multimonKept))
+		return true;
+
 	/* following the server: a screen without a server monitor shows nothing */
-	if (window.parked())
+	if (!_multimonWindowed && window.parked())
 		return true;
 
 	auto size = window.rect();
 
-	if (window.serverSource())
+	if (!_multimonWindowed && window.serverSource())
 	{
 		if (!surface)
 			return true;
@@ -1810,15 +1818,19 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 
 	if (useLocalScale())
 	{
-		window.setOffsetX(0);
-		window.setOffsetY(0);
-		if (gdi->width < size.w)
+		/* a /multimon window keeps its place in the session for the way back */
+		if (!_multimonWindowed)
 		{
-			window.setOffsetX((size.w - gdi->width) / 2);
-		}
-		if (gdi->height < size.h)
-		{
-			window.setOffsetY((size.h - gdi->height) / 2);
+			window.setOffsetX(0);
+			window.setOffsetY(0);
+			if (gdi->width < size.w)
+			{
+				window.setOffsetX((size.w - gdi->width) / 2);
+			}
+			if (gdi->height < size.h)
+			{
+				window.setOffsetY((size.h - gdi->height) / 2);
+			}
 		}
 
 		/* the whole session in the window, the aspect kept and centred (/sdl-view:fit; in the
@@ -1875,6 +1887,12 @@ SdlWindow* SdlContext::overlayWindow()
 	/* RemoteApp windows are the server's, so v1 has no overlay there */
 	if (_rail.enabled() || _windows.empty())
 		return nullptr;
+	/* /multimon out of full screen: the one window shown */
+	if (_multimonWindowed)
+	{
+		if (auto kept = getWindowForId(_multimonKept))
+			return kept;
+	}
 	/* following the server, a screen without a server monitor is hidden */
 	for (auto& entry : _windows)
 	{
@@ -1973,18 +1991,24 @@ void SdlContext::topBarSchedule()
 		_topBarDue = *due;
 }
 
-bool SdlContext::topBarKey()
+void SdlContext::topBarNote(const std::string& text)
 {
 	if (!_topBar)
-		return false;
-	if (_topBar->toggle(SDL_GetTicks()))
-	{
-		WLog_Print(_log, WLOG_INFO, "top bar: %s by Alt+Shift+Enter",
-		           _topBar->open() ? "shown" : "hidden");
-		topBarRedraw();
-	}
+		return;
+	_topBar->note(text, SDL_GetTicks());
+	topBarRedraw();
 	topBarSchedule();
-	return true;
+}
+
+void SdlContext::fullscreenChanged(SDL_WindowID id, bool enter)
+{
+	/* a lone window follows what the window manager did; the /multimon windows are the
+	 * client's to move together */
+	if ((_windows.size() == 1) && getWindowForId(id))
+		_fullscreen = enter;
+	/* the window has its new size: its picture again, nothing waits for the server's next */
+	std::ignore = redrawView();
+	topBarReveal();
 }
 
 void SdlContext::topBarReveal()
@@ -1993,7 +2017,7 @@ void SdlContext::topBarReveal()
 		return;
 	if (_topBar->reveal(SDL_GetTicks()))
 	{
-		WLog_Print(_log, WLOG_INFO, "top bar: shown on entering full screen");
+		WLog_Print(_log, WLOG_INFO, "top bar: shown on a full screen change");
 		topBarRedraw();
 	}
 	topBarSchedule();
@@ -3339,6 +3363,9 @@ bool SdlContext::useLocalScale() const
 
 sdl::hidpi::Draw SdlContext::drawMode() const
 {
+	/* /multimon out of full screen: all the screens in one window, scaled, the aspect kept */
+	if (_multimonWindowed)
+		return sdl::hidpi::Draw::Fit;
 	const auto settings = context()->settings;
 	sdl::hidpi::DrawInput in;
 	in.smartSizing = freerdp_settings_get_bool(settings, FreeRDP_SmartSizing);
@@ -3659,6 +3686,19 @@ std::vector<SDL_Rect> SdlContext::pop()
 
 bool SdlContext::setFullscreen(bool enter, bool forceOriginalDisplay)
 {
+	/* /multimon with a window on each of several displays: they go together, on SDL's thread
+	 * (no window: the whole set) */
+	const auto settings = context()->settings;
+	if (freerdp_settings_get_bool(settings, FreeRDP_UseMultimon) &&
+	    !freerdp_settings_get_bool(settings, FreeRDP_SpanMonitors) && !_rail.enabled() &&
+	    (_windows.size() > 1))
+	{
+		if (!sdl_push_user_event(SDL_EVENT_USER_WINDOW_FULLSCREEN, nullptr, enter,
+		                         forceOriginalDisplay))
+			return false;
+		_fullscreen = enter;
+		return true;
+	}
 	for (const auto& window : _windows)
 	{
 		if (!sdl_push_user_event(SDL_EVENT_USER_WINDOW_FULLSCREEN, &window.second, enter,
@@ -3667,6 +3707,111 @@ bool SdlContext::setFullscreen(bool enter, bool forceOriginalDisplay)
 	}
 	_fullscreen = enter;
 	return true;
+}
+
+bool SdlContext::multimonWindowed() const
+{
+	return _multimonWindowed;
+}
+
+bool SdlContext::confinesPointer() const
+{
+	return !(freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon) &&
+	         !_multimonWindowed && (_windows.size() > 1));
+}
+
+void SdlContext::multimonFullscreen(bool enter, bool forceOriginalDisplay)
+{
+	if (enter)
+	{
+		const bool was = _multimonWindowed;
+		_multimonWindowed = false;
+		if (was)
+		{
+			if (auto kept = getWindowForId(_multimonKept))
+				kept->resizeable(false);
+			for (auto& entry : _windows)
+				std::ignore = SDL_ShowWindow(entry.second.window());
+			WLog_Print(_log, WLOG_INFO,
+			           "full screen: back on all %" PRIuz
+			           " displays, the server's layout as it was",
+			           _windows.size());
+		}
+		/* each window on its own display again, as at the start */
+		for (auto& entry : _windows)
+			entry.second.fullscreen(true, forceOriginalDisplay || was);
+		_viewChanged = true;
+		if (was)
+		{
+			/* the keys stay with the window they were in: a window shown again may take them */
+			if (auto kept = getWindowForId(_multimonKept))
+				kept->raise();
+			std::ignore = getInputChannelContext().regrab(_multimonKept);
+			std::ignore = redrawView();
+		}
+		return;
+	}
+	if (_multimonWindowed)
+		return;
+
+	/* the window with the keyboard stays, on its display (focus follows the click: the screen the
+	 * user works on), else the pointer's: hiding the one with the keys would leave the next
+	 * Alt+Shift+Enter nowhere to go (Wayland gives no focus back on request) */
+	SDL_WindowID keep = 0;
+	for (auto* w : { SDL_GetKeyboardFocus(), SDL_GetMouseFocus() })
+	{
+		const auto id = w ? SDL_GetWindowID(w) : 0;
+		if ((keep == 0) && (id != 0) && getWindowForId(id))
+			keep = id;
+	}
+	if (keep == 0)
+		keep = _windows.begin()->first;
+
+	_multimonWindowed = true;
+	_multimonKept = keep;
+	_viewChanged = true;
+	for (auto& entry : _windows)
+	{
+		entry.second.fullscreen(false, false);
+		if (entry.first != keep)
+			std::ignore = SDL_HideWindow(entry.second.window());
+	}
+
+	/* a normal window: framed, resizable, the whole session's shape in most of its display */
+	auto& kept = _windows.at(keep);
+	kept.setBordered(true);
+	kept.resizeable(true);
+	SDL_Rect area = {};
+	const auto display = SDL_GetDisplayForWindow(kept.window());
+	if (!SDL_GetDisplayUsableBounds(display, &area) || (area.w <= 0) || (area.h <= 0))
+		std::ignore = SDL_GetDisplayBounds(display, &area);
+	int sw = 0;
+	int sh = 0;
+	if (auto gdi = context()->gdi)
+	{
+		sw = static_cast<int>(gdi->width);
+		sh = static_cast<int>(gdi->height);
+	}
+	if ((area.w > 0) && (area.h > 0) && (sw > 0) && (sh > 0))
+	{
+		const double fit = std::min(0.8 * area.w / sw, 0.8 * area.h / sh);
+		const int w = std::max(1, static_cast<int>(std::lround(sw * fit)));
+		const int h = std::max(1, static_cast<int>(std::lround(sh * fit)));
+		std::ignore = SDL_SetWindowSize(kept.window(), w, h);
+		std::ignore = SDL_SetWindowPosition(kept.window(), area.x + (area.w - w) / 2,
+		                                    area.y + (area.h - h) / 2);
+		std::ignore = SDL_SyncWindow(kept.window());
+	}
+	WLog_Print(_log, WLOG_INFO,
+	           "full screen: left, one window on display %" PRIu32 " shows the session's %dx%d "
+	           "scaled, %" PRIuz " other window(s) hidden; the server's layout stays",
+	           display, sw, sh, _windows.size() - 1);
+	/* the keys go to the window kept: the hidden one may have had them, and then nothing would
+	 * (Wayland: the next Alt+Shift+Enter never came) */
+	kept.raise();
+	topBarAttach(keep);
+	std::ignore = getInputChannelContext().regrab(keep);
+	std::ignore = redrawView();
 }
 
 bool SdlContext::setMinimized()

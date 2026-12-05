@@ -325,9 +325,12 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 						const bool forceOriginalDisplay = windowEvent.user.data2 != nullptr;
 						if (window)
 							window->fullscreen(enter, forceOriginalDisplay);
-						/* entering full screen shows the bar, hidden again 3 s later */
-						if (enter)
-							sdl->topBarReveal();
+						else
+							sdl->multimonFullscreen(enter, forceOriginalDisplay);
+						/* a full screen change shows the bar, hidden again 3 s later; SDL's
+						 * own events (sdl_disp.cpp) show it too, for one the window manager
+						 * made */
+						sdl->topBarReveal();
 					}
 					break;
 					case SDL_EVENT_USER_WINDOW_MINIMIZE:
