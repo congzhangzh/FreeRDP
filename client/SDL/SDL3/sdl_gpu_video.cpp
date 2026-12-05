@@ -1339,6 +1339,112 @@ void SdlGpuVideo::drain(SDL_Renderer* renderer)
 #endif
 }
 
+#if defined(SDL_GPU_VIDEO_EGL)
+/* blit()'s way, on a known pattern: our GL texture (row 0 = the surface's top row, R G B A),
+ * wrapped for SDL, a part of it drawn at an offset into a target, read back. Empty: it holds */
+static std::string blitSelfTest(SdlGpuVideo::Gl& gl, SDL_Renderer* renderer)
+{
+	constexpr int kSize = 64;
+	std::vector<uint8_t> pattern(4 * kSize * kSize);
+	for (int y = 0; y < kSize; y++)
+	{
+		for (int x = 0; x < kSize; x++)
+		{
+			uint8_t* p = &pattern[4ull * (1ull * y * kSize + x)];
+			p[0] = static_cast<uint8_t>(x * 4);
+			p[1] = static_cast<uint8_t>(y * 4);
+			p[2] = 0x80;
+			p[3] = 0xFF;
+		}
+	}
+	GLint prevFbo = 0;
+	gl.glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+	SDL_Texture* prevTarget = SDL_GetRenderTarget(renderer);
+	SdlGpuVideo::Gl::Target t;
+	gl.glGenTextures(1, &t.tex);
+	gl.glBindTexture(GL_TEXTURE_2D, t.tex);
+	gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+	                pattern.data());
+	gl.glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+	gl.glActiveTexture(GL_TEXTURE0);
+
+	std::string fail;
+	SDL_PropertiesID props = SDL_CreateProperties();
+	std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+	                                    SDL_PIXELFORMAT_ABGR8888);
+	std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, kSize);
+	std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, kSize);
+	std::ignore =
+	    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_OPENGLES2_TEXTURE_NUMBER, t.tex);
+	t.sdl = SDL_CreateTextureWithProperties(renderer, props);
+	SDL_DestroyProperties(props);
+	SDL_Texture* dst = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_BGRA32,
+	                                     SDL_TEXTUREACCESS_TARGET, kSize, kSize);
+	SDL_Surface* read = nullptr;
+	const SDL_Rect part = { 8, 16, 24, 20 }; /* of the pattern */
+	const SDL_Point at = { 4, 6 };            /* in the target */
+	if (!t.sdl)
+		fail = std::string("SDL does not take a GL texture: ") + SDL_GetError();
+	else if (!dst)
+		fail = std::string("no target texture: ") + SDL_GetError();
+	else
+	{
+		std::ignore = SDL_SetTextureBlendMode(t.sdl, SDL_BLENDMODE_NONE);
+		std::ignore = SDL_SetTextureScaleMode(t.sdl, SDL_SCALEMODE_NEAREST);
+		const SDL_FRect src = { static_cast<float>(part.x), static_cast<float>(part.y),
+			                    static_cast<float>(part.w), static_cast<float>(part.h) };
+		const SDL_FRect to = { static_cast<float>(at.x), static_cast<float>(at.y), src.w, src.h };
+		const SDL_Rect back = { at.x, at.y, part.w, part.h };
+		if (!SDL_SetRenderTarget(renderer, dst) ||
+		    !SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0) || !SDL_RenderClear(renderer) ||
+		    !SDL_RenderTexture(renderer, t.sdl, &src, &to))
+			fail = std::string("draw: ") + SDL_GetError();
+		else if (!(read = SDL_RenderReadPixels(renderer, &back)))
+			fail = std::string("read: ") + SDL_GetError();
+	}
+	if (read)
+	{
+		SDL_Surface* rgba = SDL_ConvertSurface(read, SDL_PIXELFORMAT_RGBA32);
+		if (!rgba)
+			fail = std::string("convert: ") + SDL_GetError();
+		for (int y = 0; rgba && fail.empty() && (y < part.h); y++)
+		{
+			for (int x = 0; x < part.w; x++)
+			{
+				const auto* p = static_cast<const uint8_t*>(rgba->pixels) +
+				                1ll * y * rgba->pitch + 4ll * x;
+				const int ex = (part.x + x) * 4;
+				const int ey = (part.y + y) * 4;
+				if ((p[0] != ex) || (p[1] != ey) || (p[2] != 0x80))
+				{
+					char text[160] = {};
+					std::ignore =
+					    snprintf(text, sizeof(text),
+					             "pixel %d,%d is %u,%u,%u, expected %d,%d,128 (rows flipped, "
+					             "offset or channels wrong)",
+					             x, y, p[0], p[1], p[2], ex, ey);
+					fail = text;
+					break;
+				}
+			}
+		}
+		SDL_DestroySurface(rgba);
+		SDL_DestroySurface(read);
+	}
+	std::ignore = SDL_SetRenderTarget(renderer, prevTarget);
+	if (dst)
+		SDL_DestroyTexture(dst);
+	dropTarget(gl, t);
+	std::ignore = SDL_FlushRenderer(renderer);
+	return fail;
+}
+#endif
+
 void SdlGpuVideo::prepare(SDL_Renderer* renderer, const char* unsupported)
 {
 	if (_mode == Mode::Off)
@@ -1369,37 +1475,17 @@ void SdlGpuVideo::prepare(SDL_Renderer* renderer, const char* unsupported)
 	}
 	if (_mode == Mode::Only)
 	{
-		/* SDL must take our texture (blit()): tried once on a small one */
-		GLint prevFbo = 0;
-		_gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
-		Gl::Target t;
-		auto& gl = *_gl;
-		gl.glGenTextures(1, &t.tex);
-		gl.glBindTexture(GL_TEXTURE_2D, t.tex);
-		gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-		SDL_PropertiesID props = SDL_CreateProperties();
-		std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
-		                                    SDL_PIXELFORMAT_ABGR8888);
-		std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, 64);
-		std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, 64);
-		std::ignore = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_OPENGLES2_TEXTURE_NUMBER,
-		                                    t.tex);
-		t.sdl = SDL_CreateTextureWithProperties(renderer, props);
-		SDL_DestroyProperties(props);
-		const bool ok = t.sdl != nullptr;
-		if (!ok)
-			WLog_Print(_log, WLOG_WARN,
-			           "GPU video: off, SDL does not take a GL texture (%s): the pictures are "
-			           "read back",
-			           SDL_GetError());
-		dropTarget(gl, t);
-		gl.glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
-		gl.glActiveTexture(GL_TEXTURE0);
-		if (!ok)
+		const std::string fail = blitSelfTest(*_gl, renderer);
+		if (!fail.empty())
 		{
+			WLog_Print(_log, WLOG_WARN,
+			           "GPU video: off, blit self-test FAILED: %s: the pictures are read back",
+			           fail.c_str());
 			_mode = Mode::Off;
 			return;
 		}
+		WLog_Print(_log, WLOG_INFO,
+		           "GPU video: blit self-test ok (a GL texture through SDL, offset, rows, colours)");
 	}
 #else
 	WINPR_UNUSED(renderer);
