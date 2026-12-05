@@ -1819,12 +1819,10 @@ BOOL h264_context_reset(H264_CONTEXT* h264, UINT32 width, UINT32 height)
 	return yuv_context_reset(h264->yuv, width, height);
 }
 
-H264_CONTEXT* h264_context_new(BOOL Compressor)
-{
-	return h264_context_new_ex(Compressor, FALSE, FALSE);
-}
-
-H264_CONTEXT* h264_context_new_ex(BOOL Compressor, BOOL hevc, BOOL hevc444)
+/* hwAccel: H264_CONTEXT_OPTION_HW_ACCEL from the start, so the first choice of subsystem, made
+ * here, is made with it: an encoder whose only H.264 encoder is a GPU's (the release kit's Linux
+ * host: FFmpeg's h264_vaapi, no OpenH264) cannot be made with it off and turned on afterwards */
+static H264_CONTEXT* h264_context_create(BOOL Compressor, BOOL hevc, BOOL hevc444, BOOL hwAccel)
 {
 	H264_CONTEXT* h264 = (H264_CONTEXT*)calloc(1, sizeof(H264_CONTEXT));
 	if (!h264)
@@ -1839,6 +1837,7 @@ H264_CONTEXT* h264_context_new_ex(BOOL Compressor, BOOL hevc, BOOL hevc444)
 	h264->hevc444 = hevc444;
 	h264->hevcBitDepth = 8;
 	h264->Compressor = Compressor;
+	h264->hwAccel = hwAccel;
 	if (Compressor)
 	{
 		/* Default compressor settings, may be changed by caller */
@@ -1861,6 +1860,21 @@ fail:
 	h264_context_free(h264);
 	WINPR_PRAGMA_DIAG_POP
 	return nullptr;
+}
+
+H264_CONTEXT* h264_context_new(BOOL Compressor)
+{
+	return h264_context_create(Compressor, FALSE, FALSE, FALSE);
+}
+
+H264_CONTEXT* h264_context_new_hw(BOOL Compressor, BOOL hwAccel)
+{
+	return h264_context_create(Compressor, FALSE, FALSE, hwAccel);
+}
+
+H264_CONTEXT* h264_context_new_ex(BOOL Compressor, BOOL hevc, BOOL hevc444)
+{
+	return h264_context_create(Compressor, hevc, hevc444, FALSE);
 }
 
 void h264_context_free(H264_CONTEXT* h264)
@@ -2176,7 +2190,8 @@ static BOOL CALLBACK codec_support_status_init(WINPR_ATTR_UNUSED PINIT_ONCE once
 
 #if defined(WITH_GFX_H264)
 	{
-		H264_CONTEXT* h264 = h264_context_new(encoder);
+		/* an encoder as the server makes one, the GPU allowed (h264_context_new_hw) */
+		H264_CONTEXT* h264 = h264_context_new_hw(encoder, encoder);
 		const BOOL supported = h264 != nullptr;
 		h264_context_free(h264);
 

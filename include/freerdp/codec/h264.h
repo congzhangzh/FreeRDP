@@ -196,6 +196,17 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API H264_CONTEXT* h264_context_new(BOOL Compressor);
 
+	/** @brief As h264_context_new(), with H264_CONTEXT_OPTION_HW_ACCEL set from the start, so the
+	 *  subsystem chosen when the context is made already may be the GPU's. An encoder that wants
+	 *  the GPU is made with it: where the GPU's is the only H.264 encoder, one made with
+	 *  h264_context_new() fails before the option could be set.
+	 *
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_MALLOC(h264_context_free, 1)
+	WINPR_ATTR_NODISCARD
+	FREERDP_API H264_CONTEXT* h264_context_new_hw(BOOL Compressor, BOOL hwAccel);
+
 #ifdef __cplusplus
 }
 #endif

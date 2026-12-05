@@ -263,7 +263,7 @@ static void floor_h264_free(void* enc, void* dec)
 static BOOL floor_h264_open(FLOOR_CODEC* c, const rdpShadowServer* server, BOOL software,
                             UINT32 kbps, const char** why)
 {
-	H264_CONTEXT* enc = h264_context_new(TRUE);
+	H264_CONTEXT* enc = h264_context_new_hw(TRUE, (server && server->h264HwAccel) ? TRUE : FALSE);
 	H264_CONTEXT* dec = h264_context_new(FALSE);
 	c->enc = enc;
 	c->dec = dec;

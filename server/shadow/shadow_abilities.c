@@ -288,7 +288,7 @@ static void shadow_abilities_h264(const rdpShadowServer* server, SHADOW_ABILITY_
                                   const SHADOW_ABILITY_SWITCHES* switches, const BYTE* frame)
 {
 	FREERDP_ENCODE_INFO info = WINPR_C_ARRAY_INIT;
-	H264_CONTEXT* h264 = h264_context_new(TRUE);
+	H264_CONTEXT* h264 = h264_context_new_hw(TRUE, server->h264HwAccel);
 	const char* why = nullptr;
 	BOOL rc = h264 != nullptr;
 	/* as shadow_encoder_init_h264 */
