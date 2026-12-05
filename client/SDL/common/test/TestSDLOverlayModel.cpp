@@ -723,6 +723,14 @@ static int checkAv1LiveEveryForm()
 		{
 			CHECK(!find(rows, "Not on the GPU"));
 		}
+		if (f.depth > 8)
+		{
+			EXPECT(find(rows, "10-bit"), "smoother gradients, not HDR");
+		}
+		else
+		{
+			CHECK(!find(rows, "10-bit"));
+		}
 	}
 	return 0;
 }
@@ -785,9 +793,10 @@ static int checkAbilities()
 	rows = sdl::overlay::abilityRows(n, r, can, 30);
 	CHECK(!find(rows, "Live") && !find(rows, "Encoder » decoder"));
 	rows = sdl::overlay::liveRows(n, r);
-	CHECK(rows.size() == 1);
+	CHECK(rows.size() == 2);
 	EXPECT(find(rows, "Encoder » decoder"),
 	       "HEVC 4:4:4 10-bit: Kvazaar (software) » libavcodec (software)");
+	EXPECT(find(rows, "10-bit"), "smoother gradients, not HDR");
 	CHECK(sdl::overlay::livePair(n, r) ==
 	      "HEVC 4:4:4 10-bit: Kvazaar (software) → libavcodec (software)");
 	rows = sdl::overlay::clientAbilityRows(n, r, can);

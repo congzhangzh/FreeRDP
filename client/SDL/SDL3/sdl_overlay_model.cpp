@@ -846,6 +846,9 @@ namespace sdl::overlay
 			 * where the decoder runs and, off the GPU, why */
 			if (const auto note = liveNote(names, now); !note.empty())
 				rows.push_back({ "Not on the GPU", note });
+			/* the PO's words: what 10 bits give, no overclaim (the surface stays 8-bit RGB) */
+			if (live.find(" 10-bit:") != std::string::npos)
+				rows.push_back({ "10-bit", "smoother gradients, not HDR" });
 		}
 		return rows;
 	}

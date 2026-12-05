@@ -171,7 +171,7 @@ namespace sdl::overlay
 	 *  now ("Encoder » decoder", "HEVC 4:4:4 10-bit: Kvazaar (software) » libavcodec
 	 *  (software)"); none before the server tells its encoder. Then, when that decoder is not
 	 *  on the GPU and says why, "Not on the GPU": "D3D11VA: <GPU> has no AV1 Profile 1 (4:4:4)
-	 *  decoder". */
+	 *  decoder". A 10-bit stream adds "10-bit": "smoother gradients, not HDR". */
 	[[nodiscard]] std::vector<Row> liveRows(const Names& names, const Reading& now);
 
 	/** The server part's ability rows: "This server can", one row per
