@@ -78,6 +78,8 @@ set(SRCS
     sdl_wayland.cpp
     sdl_win32.hpp
     sdl_win32.cpp
+    sdl_win32_ime.hpp
+    sdl_win32_ime.cpp
     sdl_x11.hpp
     sdl_x11.cpp
 )
@@ -161,7 +163,7 @@ list(
 )
 
 if(WIN32)
-  list(APPEND LIBS advapi32)
+  list(APPEND LIBS advapi32 imm32)
 endif()
 
 if(NOT WITH_SDL_LINK_SHARED)
@@ -267,6 +269,19 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   set_target_properties(TestSDLServerLayout PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLServerLayout COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLServerLayout)
   set_property(TARGET TestSDLServerLayout PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  # the real SDL on Windows: the session's windows have no local input method (a CJK IME)
+  if(WIN32)
+    add_executable(TestSDLWin32Ime test/TestSDLWin32Ime.cpp sdl_win32_ime.cpp)
+    if(NOT WITH_SDL_LINK_SHARED)
+      target_link_libraries(TestSDLWin32Ime PRIVATE SDL3::SDL3-static imm32)
+    else()
+      target_link_libraries(TestSDLWin32Ime PRIVATE SDL3::SDL3 imm32)
+    endif()
+    set_target_properties(TestSDLWin32Ime PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+    add_test(NAME TestSDLWin32Ime COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLWin32Ime)
+    set_property(TARGET TestSDLWin32Ime PROPERTY FOLDER "FreeRDP/Client/Test")
+  endif()
 endif()
 
 add_subdirectory(man)

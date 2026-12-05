@@ -26,6 +26,7 @@
 #include "sdl_overlay.hpp"
 #include "sdl_topbar.hpp"
 #include "sdl_probe_events.hpp"
+#include "sdl_win32_ime.hpp"
 
 #include <freerdp/utils/string.h>
 
@@ -129,7 +130,12 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
 	_window = SDL_CreateWindowWithProperties(props);
 	SDL_DestroyProperties(props);
 	if (_window)
+	{
 		setWindowHiDpi(_window, setting);
+		/* the keys go to the remote's input method, not to a local one (Windows) */
+		if (!sdl_win32_disable_ime(_window))
+			SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "the local input method stays on");
+	}
 	SDL_SetHint(SDL_HINT_APP_NAME, "");
 	std::ignore = SDL_SyncWindow(_window);
 
@@ -1213,6 +1219,8 @@ SdlWindow::SdlWindow(SDL_Window* parent, const SDL_Rect& rect, bool transparent,
 	SDL_DestroyProperties(props);
 	if (_window)
 	{
+		if (!sdl_win32_disable_ime(_window))
+			SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "the local input method stays on");
 		std::ignore = SDL_SyncWindow(_window);
 		_renderer = SDL_CreateRenderer(_window, nullptr);
 		_displayID = SDL_GetDisplayForWindow(_window);
