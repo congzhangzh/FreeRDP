@@ -5324,6 +5324,8 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	 * connection (no socket) comes straight from the client */
 	if (server->ipcSocket && (sockfd >= 0) && !shadow_sesman_udp_accept(sockfd, &sesmanUdpCtl))
 		return FALSE;
+	/* before the connection offers its tunnel: one answer at a time on its control socket */
+	shadow_sesman_udp_claim_quic(server, sesmanUdpCtl);
 #endif
 
 	if (!freerdp_peer_context_new_ex(peer, server->settings))

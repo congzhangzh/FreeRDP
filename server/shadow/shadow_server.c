@@ -971,7 +971,8 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 		{
 			if (!freerdp_settings_set_bool(settings, FreeRDP_QuicTransport, TRUE))
 				return fail_at(arg, COMMAND_LINE_ERROR);
-			if (arg->Value)
+			server->quicSesman = arg->Value && (strcmp(arg->Value, "sesman") == 0);
+			if (arg->Value && !server->quicSesman)
 			{
 				const long val = strtol(arg->Value, nullptr, 0);
 				if ((errno != 0) || (val <= 0) || (val > UINT16_MAX) ||
@@ -1460,7 +1461,10 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 WINPR_ATTR_NODISCARD
 static BOOL shadow_quic_open(rdpShadowServer* server, const char* host)
 {
-	const UINT32 qport = freerdp_settings_get_uint32(server->settings, FreeRDP_QuicPort);
+	/* 0 (no /quic:<port>): the TCP port, one number for TCP, RDP-UDP and QUIC */
+	UINT32 qport = freerdp_settings_get_uint32(server->settings, FreeRDP_QuicPort);
+	if (qport == 0)
+		qport = server->port;
 	if (server->listener->OpenQuic &&
 	    server->listener->OpenQuic(server->listener, host, (UINT16)qport, server->settings))
 	{
@@ -1521,6 +1525,12 @@ static void shadow_quic_open_ipc(rdpShadowServer* server)
 {
 	if (!freerdp_settings_get_bool(server->settings, FreeRDP_QuicTransport))
 		return;
+	if (server->quicSesman)
+	{
+		/* claimed with the first connection the session manager relays (shadow_client.c) */
+		WLog_INFO(TAG, "QUIC: through the session manager's UDP port, from its first connection");
+		return;
+	}
 	if (!server->quicAddress)
 	{
 		(void)shadow_quic_open(server, nullptr);

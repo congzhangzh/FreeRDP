@@ -133,8 +133,46 @@ static void* parent(void* arg)
 {
 	Parent* p = arg;
 	p->rc = sesman_udp_read_offer(p->ctl, p->hash, &p->fd);
-	(void)sesman_udp_answer(p->ctl, p->rc == 1);
+	(void)sesman_udp_answer(p->ctl, (p->rc == 1) || (p->rc == 2));
 	return NULL;
+}
+
+/* a QUIC claim: "QUIC" and one message socket, told from a tunnel's offer; "QUIZ" is neither */
+static int test_claim(void)
+{
+	int ctl[2];
+	int pair[2];
+	CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, ctl) == 0);
+	CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
+
+	Parent p = { .ctl = ctl[0], .fd = -1 };
+	memset(p.hash, 0xAB, sizeof(p.hash));
+	pthread_t t;
+	CHECK(pthread_create(&t, NULL, parent, &p) == 0);
+	const bool claimed = sesman_udp_claim_quic(ctl[1], pair[1], 2000);
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(claimed);
+	CHECK(p.rc == 2);
+	CHECK(p.hash[0] == 0xAB); /* untouched */
+	CHECK((fcntl(p.fd, F_GETFD) & FD_CLOEXEC) != 0);
+	CHECK(write(pair[0], "dg", 2) == 2);
+	char dg[4] = { 0 };
+	CHECK(read(p.fd, dg, sizeof(dg)) == 2);
+	close(p.fd);
+
+	int fd = -1;
+	uint8_t h[SESMAN_UDP_HASH_LEN];
+	CHECK(send_fds(ctl[1], "QUIZ", 4, pair[1], 1) == 0);
+	CHECK(sesman_udp_read_offer(ctl[0], h, &fd) == -1);
+	CHECK(fd == -1);
+	CHECK(send_fds(ctl[1], "QUIC", 4, -1, 0) == 0);
+	CHECK(sesman_udp_read_offer(ctl[0], h, &fd) == -1);
+
+	close(ctl[0]);
+	close(ctl[1]);
+	close(pair[0]);
+	close(pair[1]);
+	return 0;
 }
 
 static int test_offer(void)
@@ -206,6 +244,8 @@ int TestSesmanUdp(int argc, char* argv[])
 	if (test_preamble() != 0)
 		return -1;
 	if (test_offer() != 0)
+		return -1;
+	if (test_claim() != 0)
 		return -1;
 	return 0;
 }

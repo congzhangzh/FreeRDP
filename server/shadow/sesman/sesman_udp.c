@@ -159,9 +159,11 @@ int sesman_udp_read_preamble(int stream, int timeoutMs, int* ctl)
 	return 1;
 }
 
-bool sesman_udp_offer(int ctl, const uint8_t hash[SESMAN_UDP_HASH_LEN], int fd, int timeoutMs)
+/* one message with fd, then the session manager's one-byte answer */
+static bool sesman_udp_offer_message(int ctl, const void* data, size_t length, int fd,
+                                     int timeoutMs)
 {
-	if (!send_with_fd(ctl, hash, SESMAN_UDP_HASH_LEN, fd))
+	if (!send_with_fd(ctl, data, length, fd))
 		return false;
 	if (!wait_readable(ctl, timeoutMs))
 		return false;
@@ -171,6 +173,17 @@ bool sesman_udp_offer(int ctl, const uint8_t hash[SESMAN_UDP_HASH_LEN], int fd, 
 		rc = recv(ctl, &answer, 1, 0);
 	while ((rc < 0) && (errno == EINTR));
 	return (rc == 1) && (answer == 1);
+}
+
+bool sesman_udp_offer(int ctl, const uint8_t hash[SESMAN_UDP_HASH_LEN], int fd, int timeoutMs)
+{
+	return sesman_udp_offer_message(ctl, hash, SESMAN_UDP_HASH_LEN, fd, timeoutMs);
+}
+
+bool sesman_udp_claim_quic(int ctl, int fd, int timeoutMs)
+{
+	return sesman_udp_offer_message(ctl, SESMAN_UDP_QUIC_CLAIM, SESMAN_UDP_QUIC_CLAIM_LEN, fd,
+	                                timeoutMs);
 }
 
 int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd)
@@ -192,13 +205,18 @@ int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd)
 	const bool message = (*fd >= 0) &&
 	                     (getsockopt(*fd, SOL_SOCKET, SO_TYPE, &type, &typeLen) == 0) &&
 	                     ((type == SOCK_SEQPACKET) || (type == SOCK_DGRAM));
-	if ((rc != SESMAN_UDP_HASH_LEN) || (flags & (MSG_TRUNC | MSG_CTRUNC)) || (fds != 1) || !message)
+	const bool claim = (rc == SESMAN_UDP_QUIC_CLAIM_LEN) &&
+	                   (memcmp(got, SESMAN_UDP_QUIC_CLAIM, SESMAN_UDP_QUIC_CLAIM_LEN) == 0);
+	if (((rc != SESMAN_UDP_HASH_LEN) && !claim) || (flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+	    (fds != 1) || !message)
 	{
 		if (*fd >= 0)
 			(void)close(*fd);
 		*fd = -1;
 		return -1;
 	}
+	if (claim)
+		return 2;
 	memcpy(hash, got, SESMAN_UDP_HASH_LEN);
 	return 1;
 }
