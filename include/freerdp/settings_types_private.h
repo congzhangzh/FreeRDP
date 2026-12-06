@@ -197,7 +197,10 @@ struct rdp_settings
 	SETTINGS_DEPRECATED(ALIGN64 char* QuicCongestionControl);   /** 517
 		                                                         * @since version 3.35.0
 		                                                         */
-	UINT64 padding0576[576 - 518];                              /* 518 */
+	SETTINGS_DEPRECATED(ALIGN64 char* QuicWebTransportOrigins); /** 518
+	                                                            * @since version 3.35.0
+	                                                            */
+	UINT64 padding0576[576 - 519];                              /* 519 */
 	UINT64 padding0640[640 - 576];                              /* 576 */
 
 	/*
