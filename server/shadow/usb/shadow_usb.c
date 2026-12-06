@@ -34,6 +34,7 @@
 #include <freerdp/server/urbdrc.h>
 
 #include "shadow_usb.h"
+#include "shadow_usb_desc.h"
 #include "../shadow_usb_helper.h"
 #include "../shadow_client.h"
 
@@ -124,6 +125,7 @@ typedef struct
 	BYTE* configs[8];    /* full configuration descriptors as read, by bConfigurationValue 1..8 */
 	size_t configLength[8];
 	BYTE currentConfig;
+	BOOL superSpeedTold; /* logged that its descriptor says USB 3 */
 	UINT32 configHandle;
 	UINT32 pipes[32];
 } ShadowUsbDevice;
@@ -868,6 +870,22 @@ static void on_completion(UrbdrcServerContext* context, UINT32 UsbDevice,
 			if (!req->in)
 				data = nullptr;
 			break;
+	}
+
+	/* GET_DESCRIPTOR(DEVICE): a USB 3 device's answer as on a USB 2 port, the port it has here */
+	BYTE device[18] = WINPR_C_ARRAY_INIT;
+	if ((status == 0) && data && (req->setup[0] == 0x80) && (req->setup[1] == 6) &&
+	    (req->setup[3] == 1) && (actual <= sizeof(device)))
+	{
+		memcpy(device, data, actual);
+		if (shadow_usb_device_descriptor_high_speed(device, actual))
+		{
+			if (!dev->superSpeedTold)
+				WLog_INFO(TAG, "USB device %" PRIu32 " is a USB 3 device: attached at high speed",
+				          UsbDevice);
+			dev->superSpeedTold = TRUE;
+			data = device;
+		}
 	}
 
 	const UINT32 seqnum = req->seqnum;

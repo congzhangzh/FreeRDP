@@ -29,6 +29,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowAbilities.c
     TestShadowScreens.c
     TestShadowPacing.c
+    TestShadowUsbDescriptor.c
 )
 
 # HEVC (WITH_GFX_AZURE only): the caps confirm keeps HEVC to clients that offered it
