@@ -230,7 +230,7 @@ static void testOptions()
 	const char* all[] = { "sdl-freerdp",
 		                  "/control:/run/user/1/a,b.sock",
 		                  "/control-defaults:/home/me/.ctl",
-		                  "/control-allow:nuc:3389,10.0.0.5",
+		                  "/control-allow:nuc:3389,192.0.2.5",
 		                  "-control-allow:[::1]:3390",
 		                  "--control-lease:0.5",
 		                  "/cert:ignore" };
@@ -247,17 +247,17 @@ static void testOptions()
 	if (t && t->size() == 3)
 	{
 		CHECK((*t)[0].host == "nuc" && (*t)[0].port == 3389);
-		CHECK((*t)[1].host == "10.0.0.5" && (*t)[1].port == 0);
+		CHECK((*t)[1].host == "192.0.2.5" && (*t)[1].port == 0);
 		CHECK((*t)[2].host == "::1" && (*t)[2].port == 3390);
 		CHECK(allows(*t, "NUC", 3389));
 		CHECK(!allows(*t, "nuc", 3388));
-		CHECK(allows(*t, "10.0.0.5", 12345));
-		CHECK(!allows(*t, "10.0.0.50", 3389));
+		CHECK(allows(*t, "192.0.2.5", 12345));
+		CHECK(!allows(*t, "192.0.2.50", 3389));
 		CHECK(allows(*t, "[::1]", 3390));
 		CHECK(allows(*t, "::1", 3390));
 		CHECK(!allows(*t, "nuc.example", 3389));
 		CHECK(targetText((*t)[2]) == "[::1]:3390");
-		CHECK(targetText((*t)[1]) == "10.0.0.5");
+		CHECK(targetText((*t)[1]) == "192.0.2.5");
 	}
 	CHECK(allows({}, "nuc", 3389) == false);
 	CHECK(parseAllow({ "fe80::1" }, error).has_value()); /* a bare IPv6 address: any port */
