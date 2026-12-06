@@ -201,7 +201,7 @@ if(WITH_QUIC)
   include(WarnExperimental)
   warn_experimental("RDP over QUIC" "-DWITH_QUIC=OFF")
   # ngtcp2 itself is found in libfreerdp/CMakeLists.txt (a static libfreerdp records it there)
-  list(APPEND ${MODULE_PREFIX}_SRCS quic.c quic.h)
+  list(APPEND ${MODULE_PREFIX}_SRCS quic.c quic.h h3wt.c h3wt.h h3wt_tables.h)
 endif()
 
 freerdp_module_add(${${MODULE_PREFIX}_SRCS})

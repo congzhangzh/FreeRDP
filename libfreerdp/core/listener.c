@@ -699,7 +699,9 @@ static BOOL freerdp_listener_check_quic(freerdp_listener* instance, rdpQuicListe
 			return FALSE;
 		}
 
-		WLog_INFO(TAG, "RDP over QUIC from %s", client->hostname);
+		WLog_INFO(TAG, "RDP over %s from %s",
+		          quic_conn_is_webtransport(conn) ? "WebTransport (a browser)" : "QUIC",
+		          client->hostname);
 		const BOOL peer_accepted = IFCALLRESULT(FALSE, instance->PeerAccepted, instance, client);
 		if (!peer_accepted)
 		{
