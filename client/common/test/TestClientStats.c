@@ -227,7 +227,7 @@ static const char* string_value(const rdpContext* context, const char* name)
 
 static BOOL check_string_names(void)
 {
-	TEST_CHECK(freerdp_client_stats_string_max_index() == 8);
+	TEST_CHECK(freerdp_client_stats_string_max_index() == 9);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(0), "SERVER_HOSTNAME") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(1), "SERVER_CERT_CN") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(2), "SERVER_CONNECTION_ID") == 0);
@@ -236,8 +236,9 @@ static BOOL check_string_names(void)
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(5), "SERVER_ABILITIES") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(6), "SERVER_SCREENS") == 0);
 	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(7), "TRANSPORT") == 0);
+	TEST_CHECK(strcmp(freerdp_client_stats_string_name_for_index(8), "SERVER_WEBTRANSPORT") == 0);
 	TEST_CHECK(
-	    strcmp(freerdp_client_stats_string_name_for_index(8), "FREERDP_CLIENT_STATS_UNUSED") == 0);
+	    strcmp(freerdp_client_stats_string_name_for_index(9), "FREERDP_CLIENT_STATS_UNUSED") == 0);
 	TEST_CHECK(!freerdp_client_stats_string_value_for_index(nullptr, 0));
 	return TRUE;
 }
@@ -386,6 +387,14 @@ static BOOL check_server_gfx(rdpContext* context)
 	TEST_CHECK(!string_value(context, "TRANSPORT"));
 	(void)strcpy(context->metrics->Transport, "QUIC (UDP 192.0.2.5:3387, BBRv3)");
 	TEST_CHECK(strcmp(string_value(context, "TRANSPORT"), "QUIC (UDP 192.0.2.5:3387, BBRv3)") == 0);
+
+	/* where a browser reaches the server over WebTransport: nothing until the server told */
+	TEST_CHECK(!string_value(context, "SERVER_WEBTRANSPORT"));
+	(void)strcpy(context->metrics->ServerWebTransport, "port=3389 host=- sha256=ab");
+	TEST_CHECK(!string_value(context, "SERVER_WEBTRANSPORT"));
+	context->metrics->ServerWebTransportUpdates = 1;
+	TEST_CHECK(strcmp(string_value(context, "SERVER_WEBTRANSPORT"), "port=3389 host=- sha256=ab") ==
+	           0);
 
 	/* the server's screens (ASTATS_PDU_SCREENS): nothing until it told */
 	TEST_CHECK(!string_value(context, "SERVER_SCREENS"));

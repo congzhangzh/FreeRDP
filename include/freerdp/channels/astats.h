@@ -88,6 +88,12 @@
  *    length, that many bytes of UTF-8 text, a whole sentence for the user ("USB: alice may not
  *    attach devices on this server (group freerdp-usb)"). A client shows it once and logs it;
  *    an older one skips it. Since 2026-12.
+ *  - ASTATS_PDU_WEBTRANSPORT, server to client, after login: where a browser reaches this
+ *    server over WebTransport (QUIC with /quic-web), so a web client saves it and connects so
+ *    next time without a gateway: UINT16 port (UDP), UINT8 count (at most
+ *    ASTATS_MAX_WT_HASHES), count SHA-256 hashes of 32 bytes (the certificates a page pins,
+ *    oldest first), then a name: UINT8 length, that many bytes of the host name browsers use
+ *    (length 0: the name the client already reached the server by). Since 2026-12.
  * A reader skips PDU types and ids it does not know, so new ones are added without a new
  * version.
  * @{ */
@@ -116,6 +122,7 @@ typedef enum
 
 /* the longest text an ASTATS_PDU_NOTICE carries; a longer one is cut */
 #define ASTATS_NOTICE_MAX 255u
+#define ASTATS_PDU_WEBTRANSPORT 9u
 
 /* ASTATS_PDU_PICKED's result: never renumbered, new ones appended */
 typedef enum
@@ -219,6 +226,18 @@ typedef struct
 	BYTE count; /**< 1 to ASTATS_MAX_SCREENS */
 	BYTE ids[ASTATS_MAX_SCREENS];
 } ASTATS_PICK;
+
+/* the most hashes an ASTATS_PDU_WEBTRANSPORT carries (a year of 13-day certificates) */
+#define ASTATS_MAX_WT_HASHES 40u
+
+/** ASTATS_PDU_WEBTRANSPORT: where a browser reaches this server over WebTransport */
+typedef struct
+{
+	UINT16 port;                           /**< UDP */
+	BYTE count;                            /**< hashes, 1 to ASTATS_MAX_WT_HASHES */
+	BYTE hashes[ASTATS_MAX_WT_HASHES][32]; /**< SHA-256, oldest certificate first */
+	char host[ASTATS_NAME_MAX + 1];        /**< "" : the name the client reached the server by */
+} ASTATS_WEBTRANSPORT;
 
 /** @} */
 

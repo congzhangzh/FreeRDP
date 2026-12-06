@@ -227,6 +227,28 @@ static inline BOOL astats_write_notice(wStream* s, BYTE area, const char* text)
 
 /* a name for the client's overlay: up to ASTATS_NAME_MAX bytes kept, the rest skipped, control
  * characters shown as '?' */
+/** a WEBTRANSPORT PDU: the UDP port, the certificate hashes, the host name ("" : none) */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_write_webtransport(wStream* s, const ASTATS_WEBTRANSPORT* wt)
+{
+	WINPR_ASSERT(s);
+	WINPR_ASSERT(wt);
+	if ((wt->port == 0) || (wt->count == 0) || (wt->count > ASTATS_MAX_WT_HASHES))
+		return FALSE;
+	const size_t host = astats_name_length(wt->host);
+	if (!Stream_EnsureRemainingCapacity(s, 4 + 2 + 1 + 32ull * wt->count + 1 + host))
+		return FALSE;
+	Stream_Write_UINT16(s, ASTATS_PDU_WEBTRANSPORT);
+	Stream_Write_UINT16(s, ASTATS_VERSION);
+	Stream_Write_UINT16(s, wt->port);
+	Stream_Write_UINT8(s, wt->count);
+	for (size_t x = 0; x < wt->count; x++)
+		Stream_Write(s, wt->hashes[x], 32);
+	Stream_Write_UINT8(s, (UINT8)host);
+	Stream_Write(s, wt->host, host);
+	return TRUE;
+}
+
 WINPR_ATTR_NODISCARD
 static inline BOOL astats_read_name(wStream* s, char* name, size_t size)
 {
@@ -269,6 +291,7 @@ typedef struct
 	BYTE pickedResult;
 	BYTE noticeArea; /* NOTICE: ASTATS_NOTICE_*, and its text (control characters as '?') */
 	char notice[ASTATS_NOTICE_MAX + 1];
+	ASTATS_WEBTRANSPORT webTransport;
 } ASTATS_PDU;
 
 /* one SCREENS entry: its length byte, the fields this reader knows, the rest skipped */
@@ -440,9 +463,56 @@ static inline BOOL astats_read(wStream* s, ASTATS_PDU* pdu)
 			}
 			return TRUE;
 		}
+		case ASTATS_PDU_WEBTRANSPORT:
+		{
+			ASTATS_WEBTRANSPORT* wt = &pdu->webTransport;
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 3))
+				return FALSE;
+			Stream_Read_UINT16(s, wt->port);
+			Stream_Read_UINT8(s, wt->count);
+			if ((wt->port == 0) || (wt->count == 0) || (wt->count > ASTATS_MAX_WT_HASHES) ||
+			    !Stream_CheckAndLogRequiredLengthOfSize(CHANNELS_TAG("astats"), s, wt->count,
+			                                            32ull))
+				return FALSE;
+			for (size_t x = 0; x < wt->count; x++)
+				Stream_Read(s, wt->hashes[x], 32);
+			return astats_read_name(s, wt->host, sizeof(wt->host));
+		}
 		default:
 			return TRUE;
 	}
+}
+
+/** WEBTRANSPORT as a line for a web client: "port=3389 host=- sha256=<hex>,<hex>"
+ *  (host "-": none; a host name has no space); line holds at least 7 + 6 + 63 + 8 + 40 * 65 */
+static inline BOOL astats_webtransport_text(const ASTATS_WEBTRANSPORT* wt, char* line, size_t size)
+{
+	WINPR_ASSERT(wt);
+	WINPR_ASSERT(line);
+	char host[ASTATS_NAME_MAX + 1] = WINPR_C_ARRAY_INIT;
+	for (size_t x = 0; (x < sizeof(host) - 1) && wt->host[x]; x++)
+		host[x] = (wt->host[x] == ' ') ? '_' : wt->host[x];
+	const int head =
+	    _snprintf(line, size, "port=%" PRIu16 " host=%s sha256=", wt->port, host[0] ? host : "-");
+	if ((head <= 0) || ((size_t)head >= size))
+		return FALSE;
+	size_t at = (size_t)head;
+	for (size_t x = 0; (x < wt->count) && (x < ASTATS_MAX_WT_HASHES); x++)
+	{
+		/* a comma before all but the first, 64 hex digits, the NUL */
+		if (at + (x ? 1 : 0) + 64 + 1 > size)
+			return FALSE;
+		if (x > 0)
+			line[at++] = ',';
+		for (size_t y = 0; y < 32; y++)
+		{
+			static const char hex[] = "0123456789abcdef";
+			line[at++] = hex[wt->hashes[x][y] >> 4];
+			line[at++] = hex[wt->hashes[x][y] & 0x0f];
+		}
+		line[at] = '\0';
+	}
+	return TRUE;
 }
 
 /* a name in an abilities line: ';', '(' and ')' would break its split, shown as '_' */

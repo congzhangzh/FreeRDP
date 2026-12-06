@@ -41,8 +41,10 @@
 #include <winpr/path.h>
 #include <winpr/thread.h>
 #include <winpr/string.h>
+#include <winpr/synch.h>
 
 #include <freerdp/log.h>
+#include <freerdp/webtransport.h>
 
 #include "wtcerts.h"
 
@@ -238,10 +240,49 @@ static BOOL wtcerts_folder(const char* dir)
 	return TRUE;
 }
 
+/* one renewal at a time in a process: the QUIC listener and the server telling its clients
+ * may look at once, and their temporary files have the process's id in their names */
+static INIT_ONCE wtcertsOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION wtcertsLock;
+
+static BOOL CALLBACK wtcerts_once(WINPR_ATTR_UNUSED PINIT_ONCE once, WINPR_ATTR_UNUSED PVOID param,
+                                  WINPR_ATTR_UNUSED PVOID* context)
+{
+	return InitializeCriticalSectionAndSpinCount(&wtcertsLock, 4000);
+}
+
+static BOOL wtcerts_ensure_locked(const char* dir, INT64 now, wtCertChain* chain);
+
 BOOL wtcerts_ensure(const char* dir, INT64 now, wtCertChain* chain)
 {
 	WINPR_ASSERT(chain);
 	wtcerts_free(chain);
+	if (!InitOnceExecuteOnce(&wtcertsOnce, wtcerts_once, nullptr, nullptr))
+		return FALSE;
+	EnterCriticalSection(&wtcertsLock);
+	const BOOL ok = wtcerts_ensure_locked(dir, now, chain);
+	LeaveCriticalSection(&wtcertsLock);
+	return ok;
+}
+
+size_t freerdp_webtransport_hashes(const char* dir, BYTE (*hashes)[32], size_t max)
+{
+	if (!hashes || (max == 0))
+		return 0;
+	wtCertChain* chain = calloc(1, sizeof(*chain));
+	size_t n = 0;
+	if (chain && wtcerts_ensure(dir, (INT64)time(nullptr), chain))
+	{
+		for (; (n < chain->n) && (n < max); n++)
+			memcpy(hashes[n], chain->c[n].hash, sizeof(hashes[n]));
+	}
+	wtcerts_free(chain);
+	free(chain);
+	return n;
+}
+
+static BOOL wtcerts_ensure_locked(const char* dir, INT64 now, wtCertChain* chain)
+{
 	if (!dir || !*dir || !wtcerts_folder(dir))
 		return FALSE;
 

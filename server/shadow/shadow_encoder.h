@@ -154,6 +154,7 @@ struct rdp_shadow_encoder
 	const char* sessionBackend[SHADOW_ENCODER_KINDS];
 	SHADOW_SCREENS_TOLD screensTold;   /* the server's screens told the client (shadow_screens.c) */
 	UINT64 abilitiesTold;      /* the abilities generation told (shadow_abilities.c), 0 none */
+	BOOL webTransportTold;     /* WebTransport told, or nothing to tell (shadow_webtransport.c) */
 	BOOL gfxFrameOut;          /* the frame being encoded went out */
 	UINT64 gfxSendNs; /* this encode's time in its GFX sends (shadow_client_gfx_frame_command) */
 

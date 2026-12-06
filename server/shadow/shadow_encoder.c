@@ -27,6 +27,7 @@
 
 #include "shadow_abilities.h"
 #include "shadow_screens.h"
+#include "shadow_webtransport.h"
 #include "shadow.h"
 
 #include "shadow_encoder.h"
@@ -1117,6 +1118,7 @@ void shadow_encoder_info_check(rdpShadowClient* client)
 	/* and what the server can encode, from the probe thread, and its screens */
 	shadow_abilities_check(client);
 	shadow_screens_check(client);
+	shadow_webtransport_check(client);
 }
 
 /* The server's screens as the subsystem lists them now, told when the channel opens and again

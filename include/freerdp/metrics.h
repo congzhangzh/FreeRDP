@@ -105,6 +105,12 @@ extern "C"
 		UINT32 ServerNoticeArea;
 		char ServerNotice[256];
 		UINT32 ServerNotices;
+		/** where a browser reaches this server over WebTransport (ASTATS_PDU_WEBTRANSPORT), for
+		 *  a web client to save: "port=3389 host=- sha256=<hex>,<hex>" (host "-": the name it
+		 *  reached the server by). ServerWebTransportUpdates counts the PDUs received, written
+		 *  last: 0 while the server told none. @since version 3.35.0 */
+		char ServerWebTransport[3072];
+		UINT32 ServerWebTransportUpdates;
 	};
 	typedef struct rdp_metrics rdpMetrics;
 

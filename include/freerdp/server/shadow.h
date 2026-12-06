@@ -458,6 +458,12 @@ extern "C"
 		 *  control socket of the first connection it relays (sesman/sesman_udp.h)
 		 *  @since version 3.35.0 */
 		BOOL quicSesman;
+		/** /quic-web-port, /quic-web-host: where browsers reach WebTransport when it is not the
+		 *  server's own QUIC port (a session manager's port, a port forward), told to web
+		 *  clients (ASTATS_PDU_WEBTRANSPORT); 0 / nullptr: the server's own port, and the name
+		 *  the client reached the server by  @since version 3.35.0 */
+		UINT32 quicWebPort;
+		char* quicWebHost;
 #if defined(WITH_GFX_AV1)
 		/** av1:bit-depth: 0 (the default) 8-bit unless a client names 10 (AV1:<chroma>:10); 10
 		 *  to every client that decodes it (RDPGFX_CAPS_FLAG_AV1_10BIT_SUPPORTED); 8 for everyone,

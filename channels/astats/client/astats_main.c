@@ -120,6 +120,21 @@ static UINT astats_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 				WLog_INFO(TAG, "server can: %s", (shown > 0) ? line : "no video codec");
 				break;
 			}
+			case ASTATS_PDU_WEBTRANSPORT:
+			{
+				char line[sizeof(metrics->ServerWebTransport)] = WINPR_C_ARRAY_INIT;
+				if (!astats_webtransport_text(&pdu->webTransport, line, sizeof(line)))
+					break;
+				/* the line first, the count last: a reader that sees it go up sees the line */
+				(void)_snprintf(metrics->ServerWebTransport, sizeof(metrics->ServerWebTransport),
+				                "%s", line);
+				metrics->ServerWebTransportUpdates++;
+				WLog_INFO(TAG,
+				          "the server takes browsers over WebTransport on UDP %" PRIu16 " (%" PRIu8
+				          " certificate hashes)",
+				          pdu->webTransport.port, pdu->webTransport.count);
+				break;
+			}
 			case ASTATS_PDU_SCREENS:
 			{
 				char line[sizeof(metrics->ServerScreens)] = WINPR_C_ARRAY_INIT;

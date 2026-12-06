@@ -62,6 +62,12 @@ extern "C"
 	FREERDP_API BOOL astats_server_context_abilities(astats_server_context* context,
 	                                                 const ASTATS_ABILITY* abilities, size_t count);
 
+	/** sends ASTATS_PDU_WEBTRANSPORT: where a browser reaches this server over WebTransport
+	 *  (its UDP port, the certificate hashes a page pins, the host name or ""). FALSE while the
+	 *  channel is not open. @since version 3.35.0 */
+	FREERDP_API BOOL astats_server_context_webtransport(astats_server_context* context,
+	                                                    const ASTATS_WEBTRANSPORT* wt);
+
 	/** sends ASTATS_PDU_SCREENS: the server's screens (count entries, at most
 	 *  ASTATS_MAX_SCREENS) as this connection's list number list (from 1, one more at each new
 	 *  list), when the channel opens and when they change. FALSE while the channel is not

@@ -145,8 +145,15 @@ int main(int argc, char** argv)
 		{ "quic-web", COMMAND_LINE_VALUE_REQUIRED, "<origin>[,<origin>...]", nullptr, nullptr, -1,
 		  nullptr,
 		  "[experimental] With /quic: browsers on these pages (e.g. https://rdp.example.org) may "
-		  "connect over WebTransport, on the same UDP port. Off unless named. The log shows the "
-		  "SHA-256 the page pins (a new certificate every 12 days)" },
+		  "connect over WebTransport, on the same UDP port. Off unless named. Its certificates "
+		  "are kept a year ahead beside the server's own (shadow/webtransport, hashes.json), and "
+		  "a web client is told them in a session, so it connects so next time by itself" },
+		{ "quic-web-port", COMMAND_LINE_VALUE_REQUIRED, "<port>", nullptr, nullptr, -1, nullptr,
+		  "[experimental] With /quic-web: the UDP port browsers reach, when it is not this "
+		  "server's own (/quic:sesman: the session manager's port; a port forward)" },
+		{ "quic-web-host", COMMAND_LINE_VALUE_REQUIRED, "<name>", nullptr, nullptr, -1, nullptr,
+		  "[experimental] With /quic-web: the host name browsers reach, when it is not the name "
+		  "a web client already uses for this server" },
 		{ "quic-cc", COMMAND_LINE_VALUE_REQUIRED, "bbr|cubic|reno", nullptr, nullptr, -1, nullptr,
 		  "[experimental] QUIC congestion control the picture is sent with, for clients that name "
 		  "none: bbr unless named (a client's /quic-cc comes first). bbr keeps the picture smooth "

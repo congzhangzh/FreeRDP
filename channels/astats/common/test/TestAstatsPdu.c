@@ -65,11 +65,11 @@ int TestAstatsPdu(int argc, char* argv[])
 
 	/* an unknown type: read, nothing in it */
 	{
-		const BYTE unknown[] = { 9, 0, 1, 0, 1, 2, 3 };
+		const BYTE unknown[] = { 0xfe, 0, 1, 0, 1, 2, 3 };
 		wStream sbuffer = { 0 };
 		wStream* u = Stream_StaticConstInit(&sbuffer, unknown, sizeof(unknown));
 		CHECK(astats_read(u, &pdu));
-		CHECK((pdu.pduType == 9) && (pdu.count == 0));
+		CHECK((pdu.pduType == 0xfe) && (pdu.count == 0));
 	}
 
 	/* a header cut short, a HELLO cut short, a report claiming too many values */
@@ -227,10 +227,10 @@ int TestAstatsPdu(int argc, char* argv[])
 	/* an old reader: type 4 is a type it does not know, read as nothing, and the next PDU
 	 * still reads (each PDU is its own channel message) */
 	{
-		const BYTE unknown[] = { 9, 0, 1, 0, 2, 12, 0xa4, 1, 8, 1, 1, 1, 'X', 1, 'y' };
+		const BYTE unknown[] = { 0xfe, 0, 1, 0, 2, 12, 0xa4, 1, 8, 1, 1, 1, 'X', 1, 'y' };
 		wStream sbuffer = { 0 };
 		CHECK(astats_read(Stream_StaticConstInit(&sbuffer, unknown, sizeof(unknown)), &pdu));
-		CHECK((pdu.pduType == 9) && (pdu.abilityCount == 0) && (pdu.count == 0));
+		CHECK((pdu.pduType == 0xfe) && (pdu.abilityCount == 0) && (pdu.count == 0));
 	}
 
 	/* the abilities line: chroma and depth spelled, ", off" for what the settings do not
@@ -495,6 +495,72 @@ int TestAstatsPdu(int argc, char* argv[])
 		Stream_ResetPosition(s);
 		CHECK(!astats_write_report(s, values, ARRAYSIZE(values)));
 		CHECK(astats_write_report(s, values, ASTATS_MAX_VALUES));
+	}
+
+	/* WEBTRANSPORT: the port, the hashes, the host; cut short refused; a page's line */
+	{
+		ASTATS_WEBTRANSPORT* wt = calloc(1, sizeof(*wt));
+		char* line = calloc(1, 3072);
+		CHECK(wt && line);
+		wt->port = 3388;
+		wt->count = 2;
+		memset(wt->hashes[0], 0xab, 32);
+		memset(wt->hashes[1], 0x01, 32);
+		Stream_ResetPosition(s);
+		CHECK(astats_write_webtransport(s, wt));
+		const size_t full = 4 + 2 + 1 + 64 + 1;
+		CHECK(Stream_GetPosition(s) == full);
+		{
+			const BYTE head[] = { 9, 0, 1, 0, 0x3c, 0x0d, 2, 0xab };
+			CHECK(memcmp(Stream_Buffer(s), head, sizeof(head)) == 0);
+		}
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu));
+		CHECK((pdu.pduType == ASTATS_PDU_WEBTRANSPORT) && (pdu.webTransport.port == 3388));
+		CHECK((pdu.webTransport.count == 2) && (pdu.webTransport.hashes[1][31] == 0x01));
+		CHECK(pdu.webTransport.host[0] == '\0');
+		CHECK(astats_webtransport_text(&pdu.webTransport, line, 3072));
+		CHECK(strncmp(line, "port=3388 host=- sha256=abab", 28) == 0);
+		CHECK(strlen(line) == 24 + 64 + 1 + 64);
+		CHECK(line[24 + 64] == ',');
+		for (size_t cut = 1; cut < full; cut++)
+		{
+			Stream_ResetPosition(s);
+			Stream_SetLength(s, full - cut);
+			CHECK(!astats_read(s, &pdu));
+		}
+
+		/* a host, and the whole list of a year */
+		(void)strcpy(wt->host, "rdp.example.org");
+		wt->count = ASTATS_MAX_WT_HASHES;
+		Stream_ResetPosition(s);
+		CHECK(astats_write_webtransport(s, wt));
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu) && (pdu.webTransport.count == ASTATS_MAX_WT_HASHES));
+		CHECK(strcmp(pdu.webTransport.host, "rdp.example.org") == 0);
+		CHECK(astats_webtransport_text(&pdu.webTransport, line, 3072));
+		CHECK(strstr(line, " host=rdp.example.org sha256=") != nullptr);
+		CHECK(!astats_webtransport_text(&pdu.webTransport, line, 200)); /* too small: refused */
+
+		/* no port, no hash, too many: refused, by the writer and the reader */
+		wt->count = 0;
+		CHECK(!astats_write_webtransport(s, wt));
+		wt->count = ASTATS_MAX_WT_HASHES + 1;
+		CHECK(!astats_write_webtransport(s, wt));
+		wt->count = 1;
+		wt->port = 0;
+		CHECK(!astats_write_webtransport(s, wt));
+		{
+			const BYTE tooMany[] = { 9, 0, 1, 0, 0x3c, 0x0d, ASTATS_MAX_WT_HASHES + 1 };
+			const BYTE noPort[] = { 9, 0, 1, 0, 0, 0, 1 };
+			wStream sbuffer = { 0 };
+			CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, tooMany, sizeof(tooMany)), &pdu));
+			CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, noPort, sizeof(noPort)), &pdu));
+		}
+		free(wt);
+		free(line);
 	}
 	rc = 0;
 fail:

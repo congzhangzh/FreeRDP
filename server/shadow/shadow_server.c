@@ -20,6 +20,7 @@
 
 #include <freerdp/config.h>
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
 
@@ -733,6 +734,33 @@ static BOOL shadow_server_load_config(rdpShadowServer* server, int argc, char** 
 	return rc;
 }
 
+/* /quic-web-host: a name or address as a URL holds it, nothing else (no scheme, port, path):
+ * letters, digits, '-' and '.', or an IPv6 address in brackets */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_web_host_ok(const char* v)
+{
+	const size_t n = v ? strlen(v) : 0;
+	if ((n == 0) || (n > 63))
+		return FALSE;
+	if (v[0] == '[')
+	{
+		if ((n < 4) || (v[n - 1] != ']'))
+			return FALSE;
+		for (size_t x = 1; x + 1 < n; x++)
+		{
+			if (!isxdigit((unsigned char)v[x]) && (v[x] != ':') && (v[x] != '.'))
+				return FALSE;
+		}
+		return TRUE;
+	}
+	for (size_t x = 0; x < n; x++)
+	{
+		if (!isalnum((unsigned char)v[x]) && (v[x] != '-') && (v[x] != '.'))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** argv,
                                      COMMAND_LINE_ARGUMENT_A* cargs)
 {
@@ -1079,6 +1107,23 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 			if (!arg->Value || (strstr(arg->Value, "://") == nullptr))
 				return fail_at(arg, COMMAND_LINE_ERROR_UNEXPECTED_VALUE);
 			if (!freerdp_settings_set_string(settings, FreeRDP_QuicWebTransportOrigins, arg->Value))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
+		CommandLineSwitchCase(arg, "quic-web-port")
+		{
+			errno = 0;
+			const long val = arg->Value ? strtol(arg->Value, nullptr, 10) : 0;
+			if ((errno != 0) || (val <= 0) || (val > UINT16_MAX))
+				return fail_at(arg, COMMAND_LINE_ERROR_UNEXPECTED_VALUE);
+			server->quicWebPort = (UINT32)val;
+		}
+		CommandLineSwitchCase(arg, "quic-web-host")
+		{
+			if (!shadow_web_host_ok(arg->Value))
+				return fail_at(arg, COMMAND_LINE_ERROR_UNEXPECTED_VALUE);
+			free(server->quicWebHost);
+			server->quicWebHost = _strdup(arg->Value);
+			if (!server->quicWebHost)
 				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
 		CommandLineSwitchCase(arg, "quic-cc")
@@ -2409,6 +2454,8 @@ void shadow_server_free(rdpShadowServer* server)
 	server->ipcSocket = nullptr;
 	free(server->quicAddress);
 	server->quicAddress = nullptr;
+	free(server->quicWebHost);
+	server->quicWebHost = nullptr;
 	free(server->statsIpcPath);
 	server->statsIpcPath = nullptr;
 	free(server->CodecFirst);

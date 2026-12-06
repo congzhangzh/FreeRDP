@@ -43,6 +43,8 @@ set(SRCS
     shadow_encode_floor.h
     shadow_screens.c
     shadow_screens.h
+    shadow_webtransport.c
+    shadow_webtransport.h
     shadow_encoder.h
     shadow_link_rate.c
     shadow_link_rate.h
