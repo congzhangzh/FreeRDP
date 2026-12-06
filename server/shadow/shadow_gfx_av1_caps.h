@@ -50,4 +50,16 @@ FREERDP_LOCAL UINT32 shadow_gfx_av1_confirm_flags(UINT32 offered, UINT32 confirm
 
 #endif
 
+#if defined(WITH_GFX_AV2)
+
+/** @brief As shadow_gfx_av1_confirm_flags(), for an AV2 (RDPGFX_CAPVERSION_FRDP_2) confirm: the
+ *  same three bits in AV2's own set, and av2:bit-depth for @p serverDepth
+ *  (rdpShadowServer::AV2BitDepth); @p encodes10 a 10-bit AV2 encoder (libavm) */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL UINT32 shadow_gfx_av2_confirm_flags(UINT32 offered, UINT32 confirm,
+                                                  UINT32 serverDepth, BOOL encodes10,
+                                                  const char** why);
+
+#endif
+
 #endif /* FREERDP_SERVER_SHADOW_GFX_AV1_CAPS_H */

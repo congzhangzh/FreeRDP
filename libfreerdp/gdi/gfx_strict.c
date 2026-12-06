@@ -68,7 +68,9 @@ static void codec_name(const GFX_STRICT* strict, UINT32 codec, char* name, size_
 	switch (codec)
 	{
 		case RDPGFX_CODEC_ORDER_AV2:
-			(void)_snprintf(name, size, "AV2%s", chroma_name(strict, codec, strict->av2444));
+			(void)_snprintf(name, size, "AV2%s%s", chroma_name(strict, codec, strict->av2444),
+			                (strict->av2Depth == 10) ? " 10-bit"
+			                                         : ((strict->av2Depth == 8) ? " 8-bit" : ""));
 			break;
 		case RDPGFX_CODEC_ORDER_AV1:
 			(void)_snprintf(name, size, "AV1%s%s", chroma_name(strict, codec, strict->av1444),
@@ -119,6 +121,7 @@ BOOL gfx_strict_init(GFX_STRICT* strict, const rdpSettings* settings)
 	strict->av1Depth = freerdp_settings_get_uint32(settings, FreeRDP_GfxAV1BitDepth);
 	strict->av2444 =
 	    av2Named && (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile) == 1);
+	strict->av2Depth = freerdp_settings_get_uint32(settings, FreeRDP_GfxAV2BitDepth);
 
 	UINT32 order = freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder);
 	for (size_t x = 0; x < RDPGFX_CODEC_ORDER_MAX_SLOTS; x++, order >>= 4)
@@ -169,8 +172,16 @@ static BOOL caps_carry(const GFX_STRICT* strict, UINT32 codec, UINT32 version, U
 #endif
 		case RDPGFX_CODEC_ORDER_AV2:
 #if defined(WITH_GFX_AV2)
+		{
+			/* as AV1, the server's own bit in its own set */
+			const BOOL ten = (flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
+			if ((strict->av2Depth == 10) && !ten)
+				return FALSE;
+			if ((strict->av2Depth == 8) && ten)
+				return FALSE;
 			return (version == RDPGFX_CAPVERSION_FRDP_2) &&
 			       (!strict->av2444 || ((flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0));
+		}
 #else
 			return FALSE;
 #endif
@@ -212,7 +223,10 @@ static void describe_caps(UINT32 version, UINT32 flags, char* offers, size_t siz
 #if defined(WITH_GFX_AV2)
 	if (version == RDPGFX_CAPVERSION_FRDP_2)
 	{
-		join(offers, size, ", ", i444 ? "AV2 4:4:4 and 4:2:0" : "AV2 4:2:0");
+		const BOOL ten = (flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
+		join(offers, size, ", ",
+		     i444 ? (ten ? "AV2 4:4:4 and 4:2:0 10-bit" : "AV2 4:4:4 and 4:2:0 8-bit")
+		          : (ten ? "AV2 4:2:0 10-bit" : "AV2 4:2:0 8-bit"));
 		return;
 	}
 #endif

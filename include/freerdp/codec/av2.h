@@ -67,7 +67,11 @@ extern "C"
 		 *  no key frame. FALSE for FREERDP_AV2_Q (a quality, no target; fixed qp too), and
 		 *  nothing changes. Before the encoder runs, use FREERDP_AV2_CONTEXT_OPTION_BITRATE.
 		 *  @since version 3.35.0 */
-		FREERDP_AV2_CONTEXT_OPTION_BITRATE_LIVE
+		FREERDP_AV2_CONTEXT_OPTION_BITRATE_LIVE,
+		/** the encoder's bits per sample, 8 (the default) or 10: 10-bit pictures from RGB,
+		 *  BT.709 full range, in the same two profiles (they are libavm's 10-bit ones).
+		 *  @since version 3.36.0 */
+		FREERDP_AV2_CONTEXT_OPTION_BIT_DEPTH
 	} FREERDP_AV2_CONTEXT_OPTION;
 
 	/** @brief Set a codec option
@@ -202,6 +206,14 @@ extern "C"
 	FREERDP_API size_t freerdp_av2_decoder_probe_all(UINT32 chroma,
 	                                                 FREERDP_DECODE_PROBE_RESULT* results,
 	                                                 size_t max);
+
+	/** @brief /codec-list: as freerdp_av2_decoder_probe_all(), for a stream of @p bitDepth
+	 *  (8 or 10)
+	 *  @since version 3.36.0
+	 */
+	FREERDP_API size_t freerdp_av2_decoder_probe_depth(UINT32 chroma, UINT32 bitDepth,
+	                                                   FREERDP_DECODE_PROBE_RESULT* results,
+	                                                   size_t max);
 
 #ifdef __cplusplus
 }

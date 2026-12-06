@@ -412,13 +412,8 @@ static size_t probe_built(const FREERDP_CODEC_FORM* form, FREERDP_DECODE_PROBE_R
 			return 0;
 #endif
 		case FREERDP_VIDEO_CODEC_AV2:
-			if (p->bitDepth > 8)
-			{
-				*none = "AV2 10-bit is not implemented yet";
-				return 0;
-			}
 #if defined(WITH_GFX_AV2)
-			return freerdp_av2_decoder_probe_all(p->chroma, results, max);
+			return freerdp_av2_decoder_probe_depth(p->chroma, p->bitDepth, results, max);
 #else
 			*none = "AV2 is not in this build";
 			return 0;
@@ -490,14 +485,11 @@ static void encode_probe_av(const FREERDP_CODEC_FORM* form, const char* backend,
 	}
 	if (_stricmp(backend, "libavm") == 0)
 	{
-		if (ten)
-		{
-			(void)_snprintf(text, size, "AV2 10-bit is not implemented yet");
-			return;
-		}
 #if defined(WITH_GFX_AV2)
-		*takes = freerdp_codec_supported(
-		    nullptr, i444 ? FREERDP_CODEC_AV2_I444 : FREERDP_CODEC_AV2_I420, TRUE);
+		const FreeRDP_CodecFlags flag =
+		    i444 ? (ten ? FREERDP_CODEC_AV2_I444_10BIT : FREERDP_CODEC_AV2_I444)
+		         : (ten ? FREERDP_CODEC_AV2_I420_10BIT : FREERDP_CODEC_AV2_I420);
+		*takes = freerdp_codec_supported(nullptr, flag, TRUE);
 		if (!*takes)
 			(void)_snprintf(text, size, "this libavm does not encode %s", form->name);
 #else

@@ -40,6 +40,7 @@ typedef struct
 	UINT32 av2TileColumns;
 	UINT32 av2DpbSize;
 	BOOL av2FixedQP;
+	UINT32 av2BitDepth;
 #endif
 #if defined(WITH_GFX_AZURE)
 	FREERDP_HEVC_RATECONTROL hevcMode;
@@ -72,6 +73,7 @@ static void get_fields(const rdpShadowServer* server, FIELDS* fields)
 	fields->av2TileColumns = server->AV2TileColumns;
 	fields->av2DpbSize = server->AV2DpbSize;
 	fields->av2FixedQP = server->AV2FixedQP;
+	fields->av2BitDepth = server->AV2BitDepth;
 #endif
 #if defined(WITH_GFX_AZURE)
 	fields->hevcMode = server->HEVCRateControlMode;
@@ -279,6 +281,16 @@ static void av2_owner(FIELDS* f)
 	f->av2BitRate = 3000;
 }
 
+static void av2_depth8(FIELDS* f)
+{
+	f->av2BitDepth = 8;
+}
+
+static void av2_depth10(FIELDS* f)
+{
+	f->av2BitDepth = 10;
+}
+
 static void av2_fixed(FIELDS* f)
 {
 	f->av2QP = 130;
@@ -446,6 +458,15 @@ int TestShadowCodecOptions(int argc, char* argv[])
 	ok = expect("av2 fixed qp", "/codec:av2:fixed-qp:on,av2:qp:130", TRUE, av2_fixed) && ok;
 	ok = expect("av2 fixed qp off", "/codec:av2:fixed-qp:on,av2:fixed-qp:off", TRUE, nullptr) && ok;
 	ok = expect("av2 fixed qp yes", "/codec:av2:fixed-qp:yes", FALSE, nullptr) && ok;
+	ok = expect("av2 bit-depth 8", "/codec:av2:bit-depth:8", TRUE, av2_depth8) && ok;
+	ok = expect("av2 bit-depth 9", "/codec:av2:bit-depth:9", FALSE, nullptr) && ok;
+	{
+		/* 10 named needs a 10-bit AV2 encoder, else the server does not start */
+		const BOOL ten = freerdp_codec_supported(nullptr, FREERDP_CODEC_AV2_I420_10BIT, TRUE);
+		ok = expect("av2 bit-depth 10", "/codec:av2:bit-depth:10", ten,
+		            ten ? av2_depth10 : nullptr) &&
+		     ok;
+	}
 #else
 	ok &= expect("av2 not built in", "/codec:av2:bitrate:500", FALSE, nullptr);
 #endif

@@ -467,6 +467,14 @@ extern "C"
 #else
 	    UINT32 reservedAV1BitDepth;
 #endif
+#if defined(WITH_GFX_AV2)
+		/** av2:bit-depth, as AV1BitDepth: 0 (the default) 8-bit unless a client names 10
+		 *  (AV2:<chroma>:10); 10 to every client that decodes it; 8 for everyone, a client that
+		 *  names 10 is refused @since version 3.36.0 */
+		UINT32 AV2BitDepth;
+#else
+	    UINT32 reservedAV2BitDepth;
+#endif
 	};
 
 	struct rdp_shadow_surface

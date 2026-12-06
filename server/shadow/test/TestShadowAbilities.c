@@ -54,6 +54,14 @@ static int check_flags(void)
 	s.av1High = TRUE;
 	CHECK(shadow_abilities_flags(&s, "AV1", 444, 8) == ASTATS_ABILITY_ON);
 	CHECK(shadow_abilities_flags(&s, "AV2", 420, 8) == 0);
+	s.av2 = TRUE;
+	CHECK(shadow_abilities_flags(&s, "AV2", 420, 8) == ASTATS_ABILITY_ON);
+	CHECK(shadow_abilities_flags(&s, "AV2", 420, 10) == 0); /* av2:bit-depth:8 */
+	s.av210 = TRUE;
+	CHECK(shadow_abilities_flags(&s, "AV2", 420, 10) == ASTATS_ABILITY_ON);
+	CHECK(shadow_abilities_flags(&s, "AV2", 444, 10) == 0); /* profile low */
+	s.av2High = TRUE;
+	CHECK(shadow_abilities_flags(&s, "AV2", 444, 10) == ASTATS_ABILITY_ON);
 	s.h264 = TRUE;
 	CHECK(shadow_abilities_flags(&s, "H.264", 420, 8) == ASTATS_ABILITY_ON);
 	CHECK(shadow_abilities_flags(&s, "H.264", 444, 8) == 0);

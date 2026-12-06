@@ -59,7 +59,7 @@ HDR; 8: 8-bit for every client, one that names 10-bit ends its session);
 av2: rate-control:vbr|cbr|cq|q, bitrate, qp:<0-255>, threads:<1-64>, cpu-used:<0-10>,
 tile-columns:<0-6>, dpb-size:<1-16>, fixed-qp:on|off (on: every frame at qp, the key and
 golden frames too, in constant quality q whatever rate-control says; off, the default: libavm
-codes those finer);
+codes those finer), bit-depth:8|10 (as av1's, the client naming it with /gfx:AV2:<chroma>:10);
 hevc: rate-control:q|vbr (q, the default: constant quality at qp), qp:<0-51> (default 22, 8-bit scale),
 bitrate, bit-depth:8|10 (default 10: 10-bit to clients that can decode it, 8-bit to the others;
 8: 8-bit for every client). A key it does not name keeps its default; a wrong key or value

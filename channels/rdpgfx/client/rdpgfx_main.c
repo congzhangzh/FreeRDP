@@ -726,6 +726,12 @@ static BOOL rdpgfx_named_decodable(RDPGFX_PLUGIN* gfx, UINT32 codec, char* name,
 #if defined(WITH_GFX_AV2)
 			i444 =
 			    chroma && (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile) == 1);
+			if (freerdp_settings_get_uint32(settings, FreeRDP_GfxAV2BitDepth) == 10)
+			{
+				(void)_snprintf(name, size, "AV2%s 10-bit", i444 ? " 4:4:4" : " 4:2:0");
+				return freerdp_codec_supported(
+				    ctx, i444 ? FREERDP_CODEC_AV2_I444_10BIT : FREERDP_CODEC_AV2_I420_10BIT, FALSE);
+			}
 			what = "AV2";
 			flag = i444 ? FREERDP_CODEC_AV2_I444 : FREERDP_CODEC_AV2_I420;
 			break;
@@ -1313,6 +1319,20 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 			capsSet->flags = caps10Flags | (i444 ? RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED
 			                                     : RDPGFX_CAPS_FLAG_AV1_I444_DISABLED);
 
+			/* 10-bit, the same three bits as AV1's in their own set: offered when every form
+			 * offered decodes it, unless AV2:<chroma>:8 was named; named with AV2:<chroma>:10 */
+			const UINT32 depth =
+			    freerdp_settings_get_uint32(gfx->rdpcontext->settings, FreeRDP_GfxAV2BitDepth);
+			const BOOL ten =
+			    (depth != 8) &&
+			    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_AV2_I420_10BIT, FALSE) &&
+			    (!i444 ||
+			     freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_AV2_I444_10BIT, FALSE));
+			if (ten)
+				capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_10BIT_SUPPORTED;
+			if (ten && (depth == 10))
+				capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_10BIT_NAMED;
+
 			if (!freerdp_image_scaling_supported())
 				capsSet->flags |= RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE;
 		}
@@ -1412,7 +1432,12 @@ static UINT rdpgfx_recv_caps_confirm_pdu(GENERIC_CHANNEL_CALLBACK* callback, wSt
 #endif
 #if defined(WITH_GFX_AV2)
 	if (capsSet.version == RDPGFX_CAPVERSION_FRDP_2)
+	{
 		gfx->allowedCodecs[RDPGFX_CODECID_AV1] = TRUE;
+		WLog_Print(gfx->base.log, WLOG_INFO, "AV2 confirmed by server: %s",
+		           ((capsSet.flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0) ? "10-bit"
+		                                                                         : "8-bit");
+	}
 #endif
 
 #if defined(WITH_GFX_AZURE)

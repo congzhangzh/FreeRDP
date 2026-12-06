@@ -362,6 +362,7 @@ static const struct settings_str_entry settings_map[] = {
 	  "FreeRDP_GatewayResponseTimeout" },
 	{ FreeRDP_GatewayUsageMethod, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GatewayUsageMethod" },
 	{ FreeRDP_GfxAV1BitDepth, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxAV1BitDepth" },
+	{ FreeRDP_GfxAV2BitDepth, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxAV2BitDepth" },
 	{ FreeRDP_GfxCapsFilter, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxCapsFilter" },
 	{ FreeRDP_GfxCodecAV1Profile, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxCodecAV1Profile" },
 	{ FreeRDP_GfxCodecAV2Profile, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_GfxCodecAV2Profile" },

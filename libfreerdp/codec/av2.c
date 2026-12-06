@@ -94,6 +94,7 @@ struct S_FREERDP_AV2_CONTEXT
 	UINT32 tileColumns; /* FREERDP_AV2_CONTEXT_OPTION_TILE_COLUMNS, log2 */
 	UINT32 dpbSize;     /* FREERDP_AV2_CONTEXT_OPTION_DPB_SIZE, 0: libavm's */
 	BOOL fixedQp;       /* FREERDP_AV2_CONTEXT_OPTION_FIXED_QP */
+	UINT32 bitDepth;    /* FREERDP_AV2_CONTEXT_OPTION_BIT_DEPTH, 8 or 10 */
 	UINT64 framesEncoded; /* freerdp_av2_context_get_encode_info() */
 #endif
 	avm_codec_flags_t flags;
@@ -287,6 +288,17 @@ BOOL freerdp_av2_context_set_option(FREERDP_AV2_CONTEXT* av2, FREERDP_AV2_CONTEX
 			break;
 		case FREERDP_AV2_CONTEXT_OPTION_LAST_QP:
 			return FALSE; /* read only */
+		case FREERDP_AV2_CONTEXT_OPTION_BIT_DEPTH:
+			/* libavm has no 8-bit only build: its pictures are 16-bit inside, and both
+			 * profiles in use (MAIN_420_10_IP0, MAIN_444_10_IP1) carry 10-bit */
+			if (!av2->encoder || ((value != 8) && (value != 10)))
+				return FALSE;
+			if (value == av2->bitDepth)
+				return TRUE;
+			av2->bitDepth = value;
+			av2->ecfg.g_bit_depth = (value == 10) ? AVM_BITS_10 : AVM_BITS_8;
+			av2->ecfg.g_input_bit_depth = value;
+			break;
 		default:
 			WLog_Print(av2->log, WLOG_ERROR, "Unknown FREERDP_AV2_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
@@ -361,6 +373,10 @@ UINT32 freerdp_av2_context_get_option(FREERDP_AV2_CONTEXT* av2, FREERDP_AV2_CONT
 			if (!av2->encoder)
 				return 0;
 			return av2->fixedQp ? 1 : 0;
+		case FREERDP_AV2_CONTEXT_OPTION_BIT_DEPTH:
+			if (!av2->encoder)
+				return 0;
+			return av2->bitDepth;
 		case FREERDP_AV2_CONTEXT_OPTION_LAST_QP:
 		{
 			int qindex = 0;
@@ -424,6 +440,27 @@ INT32 freerdp_av2_compress(FREERDP_AV2_CONTEXT* av2, const BYTE* pSrcData, DWORD
 
 	avm_image_t* img = &buffer;
 	pstatus_t rec = -1;
+	const BOOL ten = av2->bitDepth > 8;
+	if (ten)
+	{
+		/* 16-bit samples, the value in the low bits, straight from RGB, rounded once (as AV1's
+		 * and HEVC's 10-bit encoders) */
+		const BOOL i444 = (av2->profile == 1);
+		const fn_RGBToYUV16_8u_t convert =
+		    i444 ? primitives->RGBToI444P16_8u : primitives->RGBToI420P16_8u;
+		img->fmt = i444 ? AVM_IMG_FMT_I44416 : AVM_IMG_FMT_I42016;
+		img->x_chroma_shift = i444 ? 0 : 1;
+		img->y_chroma_shift = i444 ? 0 : 1;
+		if ((av2->profile > 1) || !convert)
+		{
+			WLog_Print(av2->log, WLOG_ERROR, "Unsupported AV2 10-bit profile %" PRIu32,
+			           av2->profile);
+			return -1;
+		}
+		rec = convert(pSrcData, SrcFormat, nSrcStep, av2->yuvdata, av2->yuvStride, av2->bitDepth,
+		              &roi);
+	}
+	else
 #if defined(WITH_LIBYUV)
 	/* ARGBToI420()/ARGBToI444() always read pSrcData as packed BGRA8888 regardless of
 	 * SrcFormat, so the fast path only applies for that layout; anything else must go
@@ -482,7 +519,7 @@ INT32 freerdp_av2_compress(FREERDP_AV2_CONTEXT* av2, const BYTE* pSrcData, DWORD
 		WLog_Print(av2->log, WLOG_ERROR, "RGB to YUV conversion failed: %d", rec);
 		return -1;
 	}
-	img->bit_depth = 8;
+	img->bit_depth = ten ? av2->bitDepth : 8;
 	img->d_w = img->r_w = img->w = roi.width;
 	img->d_h = img->r_h = img->h = roi.height;
 	img->stride[0] = WINPR_ASSERTING_INT_CAST(int, av2->yuvStride[0]);
@@ -639,6 +676,27 @@ static INT32 av2_convert(FREERDP_AV2_CONTEXT* av2, av2_planes* planes, BYTE* pDs
                          DWORD DstFormat, UINT32 nDstStep, UINT32 nDstWidth, UINT32 nDstHeight,
                          const RECTANGLE_16* regionRects, UINT32 numRegionRect)
 {
+	/* 10 bits: converted from the 16-bit samples, BT.709 full range, as the encoder made them
+	 * (the 10-bit HEVC and AV1 decoders do the same) */
+	if (planes->highbd && (planes->bpc == 10))
+	{
+		const UINT32 w = MIN(planes->width, nDstWidth);
+		const UINT32 h = MIN(planes->height, nDstHeight);
+		if (!areRectsValid(av2->log, w, h, regionRects, numRegionRect))
+			return -2;
+		const RECTANGLE_16 rect = { 0, 0, WINPR_ASSERTING_INT_CAST(UINT16, w),
+			                        WINPR_ASSERTING_INT_CAST(UINT16, h) };
+		const primitives_t* prims = primitives_get();
+		const fn_YUV16ToRGB_8u_t convert =
+		    !prims ? nullptr : (planes->i444 ? prims->I444P16ToRGB_8u : prims->I420P16ToRGB_8u);
+		if (!convert || (convert(planes->data, planes->stride, 10, pDstData, nDstStep, DstFormat,
+		                         &rect) != PRIMITIVES_SUCCESS))
+		{
+			WLog_Print(av2->log, WLOG_ERROR, "10-bit YUV to RGB conversion failed");
+			return -1;
+		}
+		return TRUE;
+	}
 	if (!av2_planes_to_8bit(av2, planes))
 	{
 		WLog_Print(av2->log, WLOG_ERROR, "AV2 picture with %" PRIu32 " bit samples not supported",
@@ -704,8 +762,7 @@ static INT32 av2_convert(FREERDP_AV2_CONTEXT* av2, av2_planes* planes, BYTE* pDs
 
 /* freerdp_decode_probe_fn: AV2 has one decoder in a build, libavm or dav2d (decode_order.c) */
 static BOOL av2_decoder_probe(void* context, const FREERDP_DECODER_ENTRY* entry,
-                              WINPR_ATTR_UNUSED const FREERDP_VIDEO_PROFILE* profile, char* text,
-                              size_t size)
+                              const FREERDP_VIDEO_PROFILE* profile, char* text, size_t size)
 {
 	const FREERDP_AV2_CONTEXT* av2 = context;
 	WINPR_ASSERT(av2);
@@ -720,6 +777,16 @@ static BOOL av2_decoder_probe(void* context, const FREERDP_DECODER_ENTRY* entry,
 		(void)_snprintf(text, size, "not in this build");
 		return FALSE;
 	}
+#if defined(AV2_DECODER_DAV2D)
+	/* libavm's 10-bit pictures are proven here; dav2d's are not */
+	if (profile && (profile->bitDepth > 8))
+	{
+		(void)_snprintf(text, size, "10-bit untested with dav2d");
+		return FALSE;
+	}
+#else
+	WINPR_UNUSED(profile);
+#endif
 	return av2->initialized;
 }
 
@@ -907,6 +974,7 @@ INT32 freerdp_av2_decompress(FREERDP_AV2_CONTEXT* av2, const BYTE* pSrcData, UIN
 			                  .i444 = (fmt == AVM_IMG_FMT_I444) };
 		av2->chroma = planes.i444 ? 444 : 420;
 		av2->lastDecode.chroma = av2->chroma;
+		av2->lastDecode.bitDepth = (planes.bpc > 8) ? 10 : 8;
 
 		const INT32 crc = av2_convert(av2, &planes, pDstData, DstFormat, nDstStep, nDstWidth,
 		                              nDstHeight, regionRects, numRegionRect);
@@ -965,6 +1033,7 @@ BOOL freerdp_av2_context_get_encode_info(const FREERDP_AV2_CONTEXT* av2, FREERDP
 		i.hardware = FREERDP_DECODE_HARDWARE_NO;
 	}
 	i.chroma = (av2->profile == 1) ? 444 : 420;
+	i.bitDepth = (av2->bitDepth > 8) ? 10 : 8;
 	i.frames = av2->framesEncoded;
 #endif
 	*info = i;
@@ -1038,6 +1107,18 @@ BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 he
 		    !av2_avm_control(av2, AV2E_SET_ROW_MT, "AV2E_SET_ROW_MT", 1) ||
 		    !av2_avm_control(av2, AV2E_SET_TILE_COLUMNS, "AV2E_SET_TILE_COLUMNS",
 		                     (int)av2->tileColumns))
+			return FALSE;
+		/* 10-bit: the sequence header says how the samples were made (RGBToI4x0P16_8u,
+		 * BT.709 full range), for a decoder that converts on its own */
+		if ((av2->bitDepth > 8) &&
+		    (!av2_avm_control(av2, AV2E_SET_COLOR_PRIMARIES, "AV2E_SET_COLOR_PRIMARIES",
+		                      AVM_CICP_CP_BT_709) ||
+		     !av2_avm_control(av2, AV2E_SET_TRANSFER_CHARACTERISTICS,
+		                      "AV2E_SET_TRANSFER_CHARACTERISTICS", AVM_CICP_TC_BT_709) ||
+		     !av2_avm_control(av2, AV2E_SET_MATRIX_COEFFICIENTS, "AV2E_SET_MATRIX_COEFFICIENTS",
+		                      AVM_CICP_MC_BT_709) ||
+		     !av2_avm_control(av2, AV2E_SET_COLOR_RANGE, "AV2E_SET_COLOR_RANGE",
+		                      AVM_CR_FULL_RANGE)))
 			return FALSE;
 		/* Q: the quantizer of every frame; CQ: the best it may get, a bit rate on top */
 		if (((av2->ecfg.rc_end_usage == AVM_Q) || (av2->ecfg.rc_end_usage == AVM_CQ)) &&
@@ -1137,7 +1218,12 @@ BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 he
 	}
 
 	av2->yuvWidth = width;
+	/* an encoder at 10 bits keeps 16-bit samples */
 	av2->yuvStride[0] = width;
+#if defined(AV2_ENCODER_LIBAVM)
+	if (av2->encoder && (av2->bitDepth > 8))
+		av2->yuvStride[0] = 2 * width;
+#endif
 
 	const size_t pad = av2->yuvStride[0] % 16;
 	if (pad != 0)
@@ -1159,6 +1245,12 @@ BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 he
 size_t freerdp_av2_decoder_probe_all(UINT32 chroma, FREERDP_DECODE_PROBE_RESULT* results,
                                      size_t max)
 {
+	return freerdp_av2_decoder_probe_depth(chroma, 8, results, max);
+}
+
+size_t freerdp_av2_decoder_probe_depth(UINT32 chroma, UINT32 bitDepth,
+                                       FREERDP_DECODE_PROBE_RESULT* results, size_t max)
+{
 	FREERDP_AV2_CONTEXT* av2 = freerdp_av2_context_new(FALSE);
 	if (!av2)
 		return 0;
@@ -1167,7 +1259,7 @@ size_t freerdp_av2_decoder_probe_all(UINT32 chroma, FREERDP_DECODE_PROBE_RESULT*
 	{
 		const FREERDP_VIDEO_PROFILE profile = { .codec = FREERDP_VIDEO_CODEC_AV2,
 			                                    .chroma = (chroma == 444) ? 444 : 420,
-			                                    .bitDepth = 8,
+			                                    .bitDepth = (bitDepth > 8) ? 10 : 8,
 			                                    .width = 1920,
 			                                    .height = 1080 };
 		n = freerdp_decode_order_probe_all(&profile, av2_decoder_probe, av2, results, max);
@@ -1239,6 +1331,7 @@ FREERDP_AV2_CONTEXT* freerdp_av2_context_new(BOOL Compressor)
 		ctx->ecfg.g_profile = AV2_PROFILE_MAIN_420_10_IP0;
 		ctx->ecfg.g_bit_depth = AVM_BITS_8;
 		ctx->ecfg.g_input_bit_depth = 8;
+		ctx->bitDepth = 8;
 		ctx->ecfg.g_timebase.num = 1;
 		ctx->ecfg.g_timebase.den = AV2_AVM_TIMEBASE;
 		ctx->speed = UINT32_MAX;
@@ -1352,6 +1445,14 @@ void freerdp_av2_context_free(WINPR_ATTR_UNUSED FREERDP_AV2_CONTEXT* av2)
 size_t freerdp_av2_decoder_probe_all(WINPR_ATTR_UNUSED UINT32 chroma,
                                      WINPR_ATTR_UNUSED FREERDP_DECODE_PROBE_RESULT* results,
                                      WINPR_ATTR_UNUSED size_t max)
+{
+	return 0;
+}
+
+size_t freerdp_av2_decoder_probe_depth(WINPR_ATTR_UNUSED UINT32 chroma,
+                                       WINPR_ATTR_UNUSED UINT32 bitDepth,
+                                       WINPR_ATTR_UNUSED FREERDP_DECODE_PROBE_RESULT* results,
+                                       WINPR_ATTR_UNUSED size_t max)
 {
 	return 0;
 }

@@ -3020,6 +3020,7 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 				else if (option_starts_with("AV2", val))
 				{
 					uint32_t profile = 1;
+					UINT32 av2Depth = 0;
 					BOOL enabled = FALSE;
 					const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
 					if (bval == PARSE_FAIL)
@@ -3028,21 +3029,20 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 						UINT32 depth = 0;
 						if (!parse_gfx_codec_mode(val, "av2", &i444, &depth))
 							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
-						else if (depth == 10)
-						{
-							WLog_ERR(TAG, "AV2 10-bit is not supported yet. Ask for AV2:i444 or "
-							              "AV2:i420 (8-bit).");
-							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
-						}
 						else
 						{
+							/* as AV1: :10 the server must send 10-bit, :8 the client does not
+							 * offer it, none: 8-bit unless the server is set up for 10 */
 							enabled = TRUE;
 							profile = i444 ? 1 : 0;
+							av2Depth = depth;
 							chromaNamed |= 1u << RDPGFX_CODEC_ORDER_AV2;
 						}
 					}
 					else
 						enabled = bval != PARSE_OFF; /* a bare AV2 turns it on */
+					if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxAV2BitDepth, av2Depth))
+						rc = COMMAND_LINE_ERROR;
 
 					if (enabled || (bval != PARSE_FAIL))
 					{

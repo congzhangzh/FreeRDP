@@ -90,8 +90,8 @@ set(SRCS
 if(WITH_GFX_AZURE)
   list(APPEND SRCS shadow_gfx_caps.c shadow_gfx_caps.h)
 endif()
-# the AV1 bit depth of a caps confirm
-if(WITH_GFX_AV1)
+# the AV1 and AV2 bit depth of a caps confirm
+if(WITH_GFX_AV1 OR WITH_GFX_AV2)
   list(APPEND SRCS shadow_gfx_av1_caps.c shadow_gfx_av1_caps.h)
 endif()
 

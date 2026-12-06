@@ -71,7 +71,7 @@ BYTE shadow_abilities_flags(const SHADOW_ABILITY_SWITCHES* switches, const char*
 	const BOOL i444 = (chroma == 444);
 	BOOL on = FALSE;
 	if (strcmp(codec, "AV2") == 0)
-		on = switches->av2 && (!i444 || switches->av2High) && (bitDepth <= 8);
+		on = switches->av2 && (!i444 || switches->av2High) && ((bitDepth <= 8) || switches->av210);
 	else if (strcmp(codec, "AV1") == 0)
 		on = switches->av1 && (!i444 || switches->av1High) && ((bitDepth <= 8) || switches->av110);
 	else if (strcmp(codec, "HEVC") == 0)
@@ -124,6 +124,11 @@ static void shadow_abilities_switches(const rdpShadowServer* server,
 		.av110 = server->AV1BitDepth != 8,
 #else
 		.av110 = FALSE,
+#endif
+#if defined(WITH_GFX_AV2)
+		.av210 = server->AV2BitDepth != 8,
+#else
+		.av210 = FALSE,
 #endif
 		.h264 = freerdp_settings_get_bool(settings, FreeRDP_GfxH264),
 		.avc444 = freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444) ||
@@ -178,7 +183,7 @@ static void shadow_abilities_found(SHADOW_ABILITY_LIST* list,
 
 #if defined(WITH_GFX_AV2)
 static void shadow_abilities_av2(SHADOW_ABILITY_LIST* list, const SHADOW_ABILITY_SWITCHES* switches,
-                                 BOOL i444)
+                                 BOOL i444, BYTE bitDepth)
 {
 	FREERDP_ENCODE_INFO info = WINPR_C_ARRAY_INIT;
 	FREERDP_AV2_CONTEXT* av2 = freerdp_av2_context_new(TRUE);
@@ -190,6 +195,11 @@ static void shadow_abilities_av2(SHADOW_ABILITY_LIST* list, const SHADOW_ABILITY
 		why = "profile refused";
 		rc = FALSE;
 	}
+	if (rc && !freerdp_av2_context_set_option(av2, FREERDP_AV2_CONTEXT_OPTION_BIT_DEPTH, bitDepth))
+	{
+		why = "no encoder for the depth";
+		rc = FALSE;
+	}
 	/* libavm opens at the reset */
 	if (rc && !freerdp_av2_context_reset(av2, PROBE_WIDTH, PROBE_HEIGHT))
 	{
@@ -198,7 +208,7 @@ static void shadow_abilities_av2(SHADOW_ABILITY_LIST* list, const SHADOW_ABILITY
 	}
 	if (rc)
 		rc = freerdp_av2_context_get_encode_info(av2, &info);
-	shadow_abilities_found(list, switches, "AV2", i444 ? 444 : 420, 8, rc, &info, why);
+	shadow_abilities_found(list, switches, "AV2", i444 ? 444 : 420, bitDepth, rc, &info, why);
 	freerdp_av2_context_free(av2);
 }
 #endif
@@ -357,8 +367,9 @@ void shadow_abilities_probe(const rdpShadowServer* server, SHADOW_ABILITY_LIST* 
 
 	/* the order the server prefers them in (shadow_encoder_info.h) */
 #if defined(WITH_GFX_AV2)
-	shadow_abilities_av2(list, &switches, FALSE);
-	shadow_abilities_av2(list, &switches, TRUE);
+	/* each form as the line names it: 4:2:0 and 4:4:4, 8 and 10-bit */
+	for (size_t x = 0; x < 4; x++)
+		shadow_abilities_av2(list, &switches, (x & 1) != 0, (x & 2) ? 10 : 8);
 #endif
 #if defined(WITH_GFX_AV1)
 	/* each form as the line names it: 4:2:0 and 4:4:4, 8 and 10-bit */

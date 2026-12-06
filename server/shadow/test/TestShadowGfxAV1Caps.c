@@ -16,10 +16,13 @@
  * limitations under the License.
  */
 
-/* The AV1 depth of a GFX caps confirm (shadow_gfx_av1_confirm_flags): 10-bit only by the server's
- * own bit, never by an echo of the client's, and 8 by default (the PO, 2026-12-05) */
+/* The AV1 and AV2 depth of a GFX caps confirm (shadow_gfx_av1_confirm_flags,
+ * shadow_gfx_av2_confirm_flags): 10-bit only by the server's own bit, never by an echo of the
+ * client's, and 8 by default (the PO, 2026-12-05); AV2 decides as AV1 does, in its own set */
 
 #include <stdio.h>
+
+#include <freerdp/config.h>
 
 #include <winpr/wtypes.h>
 #include <freerdp/channels/rdpgfx.h>
@@ -63,28 +66,44 @@ static const av1_case cases[] = {
 	{ "4:2:0 only, named", SUP | NAMED | I444OFF, 0, TRUE, TRUE },
 };
 
-int TestShadowGfxAV1Caps(int argc, char* argv[])
-{
-	WINPR_UNUSED(argc);
-	WINPR_UNUSED(argv);
+typedef UINT32 (*confirm_fn)(UINT32 offered, UINT32 confirm, UINT32 serverDepth, BOOL encodes10,
+                             const char** why);
 
+static int check_codec(const char* codec, confirm_fn fn)
+{
 	int rc = 0;
 	for (size_t x = 0; x < ARRAYSIZE(cases); x++)
 	{
 		const av1_case* c = &cases[x];
 		const char* why = nullptr;
 		/* the confirm starts as a copy of the offered set, as shadow_client.c makes it */
-		const UINT32 confirm =
-		    shadow_gfx_av1_confirm_flags(c->offered, c->offered, c->serverDepth, c->encodes10, &why);
+		const UINT32 confirm = fn(c->offered, c->offered, c->serverDepth, c->encodes10, &why);
 		const BOOL ten = (confirm & CONF) != 0;
 		const BOOL clientBitsGone = (confirm & (SUP | NAMED)) == 0;
 		const BOOL othersKept = (confirm & ~(SUP | NAMED | CONF)) == (c->offered & ~(SUP | NAMED | CONF));
 		const BOOL ok = (ten == c->ten) && clientBitsGone && othersKept && why && (why[0] != '\0');
-		(void)fprintf(stderr, "%s: %s: confirm 0x%08" PRIx32 ", %s-bit (want %s) - %s\n",
-		              ok ? "ok" : "FAIL", c->name, confirm, ten ? "10" : "8", c->ten ? "10" : "8",
-		              why ? why : "(no reason)");
+		(void)fprintf(stderr, "%s: %s %s: confirm 0x%08" PRIx32 ", %s-bit (want %s) - %s\n",
+		              ok ? "ok" : "FAIL", codec, c->name, confirm, ten ? "10" : "8",
+		              c->ten ? "10" : "8", why ? why : "(no reason)");
 		if (!ok)
 			rc = -1;
 	}
+	return rc;
+}
+
+int TestShadowGfxAV1Caps(int argc, char* argv[])
+{
+	WINPR_UNUSED(argc);
+	WINPR_UNUSED(argv);
+
+	int rc = 0;
+#if defined(WITH_GFX_AV1)
+	if (check_codec("AV1", shadow_gfx_av1_confirm_flags) != 0)
+		rc = -1;
+#endif
+#if defined(WITH_GFX_AV2)
+	if (check_codec("AV2", shadow_gfx_av2_confirm_flags) != 0)
+		rc = -1;
+#endif
 	return rc;
 }

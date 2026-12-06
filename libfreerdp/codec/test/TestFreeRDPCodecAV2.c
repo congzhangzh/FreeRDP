@@ -83,15 +83,17 @@ fail:
 
 /* The chroma subsampling the decoder learnt from its last picture: 420 or 444 */
 WINPR_ATTR_NODISCARD
-static BOOL checkChroma(const FREERDP_AV2_CONTEXT* dec, UINT32 chroma)
+static BOOL checkChroma(const FREERDP_AV2_CONTEXT* dec, UINT32 chroma, UINT32 bitDepth)
 {
 	FREERDP_DECODE_RESULT result = WINPR_C_ARRAY_INIT;
 	if (!freerdp_av2_context_get_last_decode(dec, &result))
 		return FALSE;
-	if (result.chroma != chroma)
+	if ((result.chroma != chroma) || (result.bitDepth != bitDepth))
 	{
-		(void)fprintf(stderr, "[%s] chroma %" PRIu32 ", expected %" PRIu32 "\n", __func__,
-		              result.chroma, chroma);
+		(void)fprintf(stderr,
+		              "[%s] chroma %" PRIu32 " %" PRIu32 "-bit, expected %" PRIu32 " %" PRIu32
+		              "-bit\n",
+		              __func__, result.chroma, result.bitDepth, chroma, bitDepth);
 		return FALSE;
 	}
 	return TRUE;
@@ -101,9 +103,10 @@ static BOOL checkChroma(const FREERDP_AV2_CONTEXT* dec, UINT32 chroma)
  * YUV444 (profile option 1): the chroma differs within each 2x2 block. A YUV444 conversion,
  * that treats the first chroma sample of a 2x2 block as the average of the block (as done for
  * AVC444), corrupts the first pixel of each 2x2 block.
- * YUV420 (profile option 0): the colour changes per 8x8 block, which 4:2:0 keeps. */
+ * YUV420 (profile option 0): the colour changes per 8x8 block, which 4:2:0 keeps.
+ * bitDepth 10: the stream is 10-bit (16-bit planes into libavm) and the decoder says so. */
 WINPR_ATTR_NODISCARD
-static BOOL testColours(uint32_t profile, uint32_t width, uint32_t height)
+static BOOL testColours(uint32_t profile, uint32_t bitDepth, uint32_t width, uint32_t height)
 {
 	const uint32_t format = PIXEL_FORMAT_BGRX32;
 	const uint32_t bpp = FreeRDPGetBytesPerPixel(format);
@@ -121,6 +124,7 @@ static BOOL testColours(uint32_t profile, uint32_t width, uint32_t height)
 	    !freerdp_av2_context_reset(dec, width, height))
 		goto fail;
 	if (!freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_PROFILE, profile) ||
+	    !freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_BIT_DEPTH, bitDepth) ||
 	    !freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_RATECONTROL,
 	                                    FREERDP_AV2_VBR) ||
 	    !freerdp_av2_context_set_option(enc, FREERDP_AV2_CONTEXT_OPTION_BITRATE, 100000))
@@ -147,7 +151,7 @@ static BOOL testColours(uint32_t profile, uint32_t width, uint32_t height)
 		goto fail;
 	if (freerdp_av2_decompress(dec, dst, dstsize, out, format, stride, width, height, &rect, 1) < 0)
 		goto fail;
-	if (!checkChroma(dec, (profile == 1) ? 444 : 420))
+	if (!checkChroma(dec, (profile == 1) ? 444 : 420, bitDepth))
 		goto fail;
 
 	int maxDiff = 0;
@@ -171,8 +175,9 @@ static BOOL testColours(uint32_t profile, uint32_t width, uint32_t height)
 		}
 	}
 
-	(void)fprintf(stderr, "[%s] %s %" PRIu32 "x%" PRIu32 ": maximum colour difference %d\n",
-	              __func__, (profile == 1) ? "YUV444" : "YUV420", width, height, maxDiff);
+	(void)fprintf(stderr,
+	              "[%s] %s %" PRIu32 "-bit %" PRIu32 "x%" PRIu32 ": maximum colour difference %d\n",
+	              __func__, (profile == 1) ? "YUV444" : "YUV420", bitDepth, width, height, maxDiff);
 	rc = maxDiff <= 32;
 
 fail:
@@ -266,7 +271,7 @@ static BOOL testSequence(uint32_t width, uint32_t height, uint32_t frames)
 		                           1) < 0)
 			goto fail;
 		/* the encoder starts with a key frame, the frames after it refer to it */
-		if (!checkLastDecode(dec, FREERDP_DECODE_PICTURE, f == 0) || !checkChroma(dec, 420))
+		if (!checkLastDecode(dec, FREERDP_DECODE_PICTURE, f == 0) || !checkChroma(dec, 420, 8))
 			goto fail;
 
 		int maxDiff = 0;
@@ -603,7 +608,9 @@ fail:
 /* A build that decodes in these tests must say so, the client offers AV2 only then */
 static BOOL testSupported(void)
 {
-	const FreeRDP_CodecFlags codecs[] = { FREERDP_CODEC_AV2_I420, FREERDP_CODEC_AV2_I444 };
+	const FreeRDP_CodecFlags codecs[] = { FREERDP_CODEC_AV2_I420, FREERDP_CODEC_AV2_I444,
+		                                  FREERDP_CODEC_AV2_I420_10BIT,
+		                                  FREERDP_CODEC_AV2_I444_10BIT };
 	for (size_t x = 0; x < ARRAYSIZE(codecs); x++)
 	{
 		for (BOOL encoder = FALSE; encoder <= TRUE; encoder++)
@@ -641,10 +648,11 @@ int TestFreeRDPCodecAV2(int argc, char* argv[])
 			return -1;
 	}
 
-	if (!testColours(0, 64, 64))
-		return -1;
-	if (!testColours(1, 64, 64))
-		return -1;
+	for (UINT32 depth = 8; depth <= 10; depth += 2)
+	{
+		if (!testColours(0, depth, 64, 64) || !testColours(1, depth, 64, 64))
+			return -1;
+	}
 	if (!testSequence(64, 64, 4))
 		return -1;
 	if (!testTuning(128, 64))

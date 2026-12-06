@@ -287,7 +287,7 @@ static BOOL shadow_server_parse_av_mode(const char* text, UINT32* mode)
  *        client that names 10 is refused)
  *   av2: rate-control:vbr|cbr|cq|q, bitrate:<kbit/s>, qp:<0-255>, threads:<1-64>,
  *        cpu-used:<0-10>, tile-columns:<0-6> (log2), dpb-size:<1-16>, fixed-qp:on|off (on: every
- *        frame at qp, in q mode whatever rate-control says)
+ *        frame at qp, in q mode whatever rate-control says), bit-depth:8|10 (as av1's)
  *   hevc: rate-control:q|vbr, qp:<0-51> (8-bit scale), bitrate:<kbit/s>, bit-depth:8|10 (10: 10-bit
  * to the clients that decode it, 8-bit to the others; 8: 8-bit for every client) The same value
  * comes from FREERDP_SHADOW_CODEC (the environment, the configuration file). 0 for av1 cq-level and
@@ -318,6 +318,7 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 	UINT32 av2TileColumns = server->AV2TileColumns;
 	UINT32 av2DpbSize = server->AV2DpbSize;
 	BOOL av2FixedQP = server->AV2FixedQP;
+	UINT32 av2BitDepth = server->AV2BitDepth;
 #endif
 #if defined(WITH_GFX_AZURE)
 	FREERDP_HEVC_RATECONTROL hevcMode = server->HEVCRateControlMode;
@@ -409,6 +410,15 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 				else
 					ok = FALSE;
 			}
+			else if ((v = shadow_server_after(rest, "bit-depth:")) != nullptr)
+			{
+				if (strcmp(v, "8") == 0)
+					av2BitDepth = 8;
+				else if (strcmp(v, "10") == 0)
+					av2BitDepth = 10;
+				else
+					ok = FALSE;
+			}
 			else
 				ok = FALSE;
 		}
@@ -463,6 +473,18 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 		return FALSE;
 	}
 #endif
+#if defined(WITH_GFX_AV2)
+	if ((av2BitDepth == 10) &&
+	    !freerdp_codec_supported(nullptr, FREERDP_CODEC_AV2_I420_10BIT, TRUE))
+	{
+		WLog_ERR(TAG,
+		         "av2:bit-depth:10: this server has no 10-bit AV2 encoder (no libavm encoder), "
+		         "so it does not start: a bit depth you name is never swapped for another. "
+		         "Use av2:bit-depth:8, or leave the bit depth out (8-bit unless a client "
+		         "names 10).");
+		return FALSE;
+	}
+#endif
 #if defined(WITH_GFX_AZURE)
 	/* a bit depth named is kept or the server does not start (the owner, 2026-12-02: "once
 	 * specified, no fallback"); left out, 10-bit is a ceiling and an 8-bit encoder sends 8-bit */
@@ -497,6 +519,7 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 	server->AV2TileColumns = av2TileColumns;
 	server->AV2DpbSize = av2DpbSize;
 	server->AV2FixedQP = av2FixedQP;
+	server->AV2BitDepth = av2BitDepth;
 #endif
 #if defined(WITH_GFX_AZURE)
 	server->HEVCRateControlMode = hevcMode;

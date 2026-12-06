@@ -661,7 +661,7 @@ static void test_codec_system(void)
 	CHECK(strcmp(freerdp_codec_label("dav1d", FALSE, "ignored", label, sizeof(label)),
 	             "dav1d (software)") == 0);
 
-	/* every form answers for every decoder of the order; AV2 10-bit is not implemented yet */
+	/* every form answers for every decoder of the order, AV2 10-bit too */
 	for (size_t x = 0; forms && (x < 14); x++)
 	{
 		FREERDP_DECODE_PROBE_RESULT r[32] = WINPR_C_ARRAY_INIT;
@@ -672,8 +672,7 @@ static void test_codec_system(void)
 		{
 			CHECK(r[y].entry.id == e[y].id);
 			CHECK(r[y].takes || (r[y].text[0] != '\0'));
-			if ((x == 11) || (x == 13))
-				CHECK(!r[y].takes && strstr(r[y].text, "not implemented yet"));
+			CHECK(!strstr(r[y].text, "not implemented yet"));
 		}
 	}
 }

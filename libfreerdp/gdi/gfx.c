@@ -1132,6 +1132,26 @@ static UINT gdi_SurfaceCommand_AV2(rdpGdi* gdi, RdpgfxClientContext* context,
 		return CHANNEL_RC_OK;
 	}
 
+	/* AV2:<chroma>:8 or :10 named: the confirm said the depth, the decoded picture says it
+	 * again, and the two must agree (as AV1) */
+	const GFX_STRICT* strict = (const GFX_STRICT*)gdi->gfxStrict;
+	FREERDP_DECODE_RESULT decoded = WINPR_C_ARRAY_INIT;
+	if (strict && (strict->av2Depth != 0) &&
+	    freerdp_av2_context_get_last_decode(surface->av2, &decoded) &&
+	    (decoded.status == FREERDP_DECODE_PICTURE) && (decoded.bitDepth != 0) &&
+	    (decoded.bitDepth != strict->av2Depth))
+	{
+		const char* chroma = strict->av2444 ? "i444" : "i420";
+		gdi_strict_end(gdi,
+		               "The server sent %" PRIu32 "-bit AV2, but you asked for %" PRIu32
+		               "-bit (AV2:%s:%" PRIu32
+		               "), so the session ended. Connect with AV2:%s:%" PRIu32
+		               ", or leave the bit depth out (AV2:%s) to let the server choose.",
+		               decoded.bitDepth, strict->av2Depth, chroma, strict->av2Depth, chroma,
+		               decoded.bitDepth, chroma);
+		return ERROR_CANCELLED;
+	}
+
 	for (UINT32 i = 0; i < meta->numRegionRects; i++)
 	{
 		if (!gdi_gpu_cpu_wrote(surface, &(meta->regionRects[i])) ||

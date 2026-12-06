@@ -37,6 +37,7 @@ typedef struct
 	BOOL hevc444;
 	BOOL hevc10; /* hevc:bit-depth 10 */
 	BOOL av110;  /* av1:bit-depth not 8: a client may get 10-bit AV1 (named, or bit-depth:10) */
+	BOOL av210;  /* av2:bit-depth not 8: the same for AV2 */
 	BOOL h264;
 	BOOL avc444; /* AVC444 or AVC444v2 */
 } SHADOW_ABILITY_SWITCHES;

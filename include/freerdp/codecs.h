@@ -61,8 +61,10 @@ typedef enum
 	FREERDP_CODEC_AV1_I444_10BIT = 0x00040000u, /* High 10, @since version 3.35.0 */
 #endif
 #if defined(WITH_GFX_AV2)
-	FREERDP_CODEC_AV2_I420 = 0x00000800u, /* @since version 3.34.0 */
-	FREERDP_CODEC_AV2_I444 = 0x00001000u, /* @since version 3.34.0 */
+	FREERDP_CODEC_AV2_I420 = 0x00000800u,       /* @since version 3.34.0 */
+	FREERDP_CODEC_AV2_I444 = 0x00001000u,       /* @since version 3.34.0 */
+	FREERDP_CODEC_AV2_I420_10BIT = 0x00080000u, /* @since version 3.36.0 */
+	FREERDP_CODEC_AV2_I444_10BIT = 0x00100000u, /* @since version 3.36.0 */
 #endif
 #if defined(WITH_GFX_AZURE)
 	FREERDP_CODEC_HEVC_I420 = 0x00002000u,       /* @since version 3.34.0 */

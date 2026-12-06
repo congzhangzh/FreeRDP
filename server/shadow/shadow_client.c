@@ -1543,6 +1543,26 @@ static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpSha
 					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
 				if ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) != 0)
 					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
+
+				/* the depth, as AV1's in its own set: CONFIRMED only from here */
+				const BOOL i444 = (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0;
+				const BOOL encodes10 = freerdp_codec_supported(
+				    nullptr, i444 ? FREERDP_CODEC_AV2_I444_10BIT : FREERDP_CODEC_AV2_I420_10BIT,
+				    TRUE);
+				const char* why = nullptr;
+				pdu.capsSet->flags =
+				    shadow_gfx_av2_confirm_flags(currentCaps->flags, pdu.capsSet->flags,
+				                                 client->server->AV2BitDepth, encodes10, &why);
+				const BOOL ten = (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
+				const BOOL named = (currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_NAMED) != 0;
+				if (named && !ten)
+				{
+					shadow_client_refuse(client, why ? why : "the client named 10-bit AV2");
+					*rc = CHANNEL_RC_OK; /* handled: no confirm, the client's thread ends it */
+					return TRUE;
+				}
+				WLog_INFO(TAG, "AV2 to this client: %s %s (%s)", i444 ? "4:4:4" : "4:2:0",
+				          ten ? "10-bit" : "8-bit", why ? why : "");
 			}
 #endif
 			*rc = shadow_client_send_caps_confirm(context, client, &pdu);
@@ -2176,9 +2196,12 @@ static BOOL shadow_client_send_av2(rdpShadowClient* client, const BYTE* pSrcData
 	RDPGFX_AVC420_BITMAP_STREAM avc420 = WINPR_C_ARRAY_INIT;
 	RECTANGLE_16 regionRect = WINPR_C_ARRAY_INIT;
 
-	UINT32 flags = FREERDP_CODEC_AV2_I444;
-	if ((client->confirmedCaps.flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) != 0)
-		flags = FREERDP_CODEC_AV2_I420;
+	/* the chroma and the depth this client's confirm said */
+	const BOOL i444 = (client->confirmedCaps.flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0;
+	const BOOL ten = (client->confirmedCaps.flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
+	UINT32 flags = i444 ? FREERDP_CODEC_AV2_I444 : FREERDP_CODEC_AV2_I420;
+	if (ten)
+		flags = i444 ? FREERDP_CODEC_AV2_I444_10BIT : FREERDP_CODEC_AV2_I420_10BIT;
 
 	if (shadow_encoder_prepare(encoder, flags) < 0)
 	{

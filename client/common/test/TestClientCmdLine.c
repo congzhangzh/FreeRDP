@@ -639,7 +639,53 @@ static BOOL check_settings_gfx_av1_no_depth(rdpSettings* settings)
 /* AV2 picked: AV2 alone is offered */
 static BOOL check_settings_gfx_av2(rdpSettings* settings)
 {
-	return check_gfx_codecs(settings, FALSE, TRUE);
+	BOOL result = check_gfx_codecs(settings, FALSE, TRUE);
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxAV2BitDepth) != 0)
+	{
+		TEST_FAILURE("Expected GfxAV2BitDepth = 0 when no depth is named!\n");
+		result = FALSE;
+	}
+	return result;
+}
+
+/* AV2:i444:10: 4:4:4, 10-bit named (the server must send it, or the session ends) */
+static BOOL check_settings_gfx_av2_i444_10(rdpSettings* settings)
+{
+	BOOL result = check_gfx_codecs(settings, FALSE, TRUE);
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile) != 1)
+	{
+		TEST_FAILURE("Expected GfxCodecAV2Profile = 1 for AV2:i444:10!\n");
+		result = FALSE;
+	}
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxAV2BitDepth) != 10)
+	{
+		TEST_FAILURE("Expected GfxAV2BitDepth = 10 for AV2:i444:10!\n");
+		result = FALSE;
+	}
+	if ((freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecChromaNamed) &
+	     (1u << RDPGFX_CODEC_ORDER_AV2)) == 0)
+	{
+		TEST_FAILURE("Expected the AV2 chroma named for AV2:i444:10!\n");
+		result = FALSE;
+	}
+	return result;
+}
+
+/* AV2:i420:8: 4:2:0, 8-bit named (the client does not offer 10-bit) */
+static BOOL check_settings_gfx_av2_i420_8(rdpSettings* settings)
+{
+	BOOL result = check_gfx_codecs(settings, FALSE, TRUE);
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile) != 0)
+	{
+		TEST_FAILURE("Expected GfxCodecAV2Profile = 0 for AV2:i420:8!\n");
+		result = FALSE;
+	}
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxAV2BitDepth) != 8)
+	{
+		TEST_FAILURE("Expected GfxAV2BitDepth = 8 for AV2:i420:8!\n");
+		result = FALSE;
+	}
+	return result;
 }
 
 /* AV2:off picks nothing: only AV2 goes, AV1 stays as it was */
@@ -1352,6 +1398,14 @@ static const test tests[] = {
 	{ 0,
 	  check_settings_gfx_av2_off,
 	  { "testfreerdp", "/gfx:AV2:off", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_av2_i444_10,
+	  { "testfreerdp", "/gfx:AV2:i444:10", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_av2_i420_8,
+	  { "testfreerdp", "/gfx:AV2:i420:8", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #endif
 /* the HEVC checks are defined with the strict ones, in a build with AV1 or AV2 */
