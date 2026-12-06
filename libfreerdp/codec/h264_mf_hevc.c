@@ -53,6 +53,7 @@ typedef struct
 	UINT32 bitRate;
 	UINT64 lastTick; /* of the last picture, for the driver's rate control */
 	BOOL named;      /* the log has named the encoder */
+	BOOL i444;       /* the open encoder makes HEVC 4:4:4 */
 	BOOL picked;     /* the encoder is chosen: a reopen (a new size, a new rate) stays on it */
 	INT32 device;    /* its id in hevc_mf_enc_list() */
 } H264_CONTEXT_MF_HEVC;
@@ -65,7 +66,7 @@ static HEVC_MF_ENC_CODEC mfhevc_codec(const H264_CONTEXT* h264)
 /* the form in the log lines */
 static const char* mfhevc_form(const H264_CONTEXT* h264)
 {
-	return h264->hevc ? "HEVC 4:2:0" : "H.264";
+	return !h264->hevc ? "H.264" : h264->hevc444 ? "HEVC 4:4:4" : "HEVC 4:2:0";
 }
 
 static UINT32 mfhevc_qp(const H264_CONTEXT* h264)
@@ -80,8 +81,8 @@ static BOOL mfhevc_changed(const H264_CONTEXT* h264, const H264_CONTEXT_MF_HEVC*
 {
 	if (!sys->enc)
 		return TRUE;
-	if ((sys->width != h264->width) || (sys->height != h264->height) ||
-	    (sys->rateControl != h264->RateControlMode))
+	if ((sys->i444 != (h264->hevc && h264->hevc444)) || (sys->width != h264->width) ||
+	    (sys->height != h264->height) || (sys->rateControl != h264->RateControlMode))
 		return TRUE;
 	if (h264->RateControlMode == H264_RATECONTROL_VBR)
 		return sys->bitRate != h264->BitRate;
@@ -103,9 +104,9 @@ static BOOL mfhevc_open(H264_CONTEXT* h264, H264_CONTEXT_MF_HEVC* sys)
 	const INT32 end = sys->picked ? (sys->device + 1) : (INT32)count;
 	for (INT32 d = first; !sys->enc && (d < end); d++)
 	{
-		sys->enc =
-		    hevc_mf_enc_new(h264->log, mfhevc_codec(h264), h264->width, h264->height,
-		                    vbr ? HEVC_MF_ENC_VBR : HEVC_MF_ENC_CQP, kbps, mfhevc_qp(h264), d);
+		sys->enc = hevc_mf_enc_new(
+		    h264->log, mfhevc_codec(h264), h264->hevc && h264->hevc444, h264->width, h264->height,
+		    vbr ? HEVC_MF_ENC_VBR : HEVC_MF_ENC_CQP, kbps, mfhevc_qp(h264), d);
 		if (sys->enc)
 		{
 			sys->picked = TRUE;
@@ -118,6 +119,7 @@ static BOOL mfhevc_open(H264_CONTEXT* h264, H264_CONTEXT_MF_HEVC* sys)
 	}
 	if (!sys->enc)
 		return FALSE;
+	sys->i444 = h264->hevc && h264->hevc444;
 	sys->width = h264->width;
 	sys->height = h264->height;
 	sys->rateControl = h264->RateControlMode;
@@ -148,8 +150,8 @@ static void mfhevc_uninit(H264_CONTEXT* h264)
 static void mfhevc_declined(H264_CONTEXT* h264, const char* why)
 {
 	h264_decoder_text(h264, "%s", why);
-	static LONG said[2] = WINPR_C_ARRAY_INIT;
-	if (InterlockedCompareExchange(&said[h264->hevc ? 0 : 1], 1, 0) == 0)
+	static LONG said[3] = WINPR_C_ARRAY_INIT;
+	if (InterlockedCompareExchange(&said[!h264->hevc ? 1 : h264->hevc444 ? 2 : 0], 1, 0) == 0)
 		WLog_Print(h264->log, WLOG_INFO,
 		           "%s encoder: Media Foundation not used (%s), the next encoder takes it",
 		           mfhevc_form(h264), why);
@@ -213,12 +215,12 @@ static BOOL mfhevc_init(H264_CONTEXT* h264)
 {
 	WINPR_ASSERT(h264);
 
-	/* an HEVC 4:2:0 8-bit encoder only */
+	/* an HEVC 8-bit encoder only: 4:2:0 (NV12 in), or 4:4:4 where the GPU's MFT takes AYUV */
 	if (!h264->Compressor || !h264->hevc)
 		return FALSE;
-	if (h264->hevc444 || (h264->hevcBitDepth != 8))
+	if (h264->hevcBitDepth != 8)
 	{
-		h264_decoder_text(h264, "4:2:0 8-bit only");
+		h264_decoder_text(h264, "8-bit only");
 		return FALSE;
 	}
 	if (mfhevc_off(h264))
@@ -262,10 +264,10 @@ static int mfhevc_compress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE** WINPR
 		return -1;
 	if (!sys->named)
 	{
-		static LONG said[2] = WINPR_C_ARRAY_INIT;
+		static LONG said[3] = WINPR_C_ARRAY_INIT;
 		sys->named = TRUE;
 		/* the encoder once a process; the server names the encoder of each connection */
-		if (InterlockedCompareExchange(&said[h264->hevc ? 0 : 1], 1, 0) == 0)
+		if (InterlockedCompareExchange(&said[!h264->hevc ? 1 : h264->hevc444 ? 2 : 0], 1, 0) == 0)
 			WLog_Print(h264->log, WLOG_INFO, "%s encoder: Media Foundation %s (hardware)",
 			           mfhevc_form(h264), hevc_mf_enc_name(sys->enc));
 	}

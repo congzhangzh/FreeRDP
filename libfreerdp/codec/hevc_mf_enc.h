@@ -53,19 +53,22 @@ typedef enum
 	HEVC_MF_ENC_CQP  /**< constant quantizer: QP, 1 to 51 */
 } HEVC_MF_ENC_RATE;
 
-/** @param device an id of hevc_mf_enc_list() for @p codec, < 0: the first
+/** @param i444 HEVC only: Main 4:4:4 from full resolution planes (AYUV into the MFT), else
+ *         4:2:0 (NV12); an MFT without AYUV input refuses it
+ *  @param device an id of hevc_mf_enc_list() for @p codec, < 0: the first
  *  @return the encoder, or nullptr when there is no such device or it refuses this size or rate
  *          (the reason is logged on @p log) */
-HEVC_MF_ENC* hevc_mf_enc_new(wLog* log, HEVC_MF_ENC_CODEC codec, UINT32 width, UINT32 height,
-                             HEVC_MF_ENC_RATE rate, UINT32 kbps, UINT32 qp, INT32 device);
+HEVC_MF_ENC* hevc_mf_enc_new(wLog* log, HEVC_MF_ENC_CODEC codec, BOOL i444, UINT32 width,
+                             UINT32 height, HEVC_MF_ENC_RATE rate, UINT32 kbps, UINT32 qp,
+                             INT32 device);
 
 void hevc_mf_enc_free(HEVC_MF_ENC* enc);
 
 /** The encoder's name (UTF-8): the MFT's friendly name. */
 const char* hevc_mf_enc_name(const HEVC_MF_ENC* enc);
 
-/** Encode one frame (I420), shown @p durationMs after the last one (0: unknown); @p key asks for
- * an IDR picture.
+/** Encode one frame (I420; I444 for a 4:4:4 encoder), shown @p durationMs after the last one (0:
+ * unknown); @p key asks for an IDR picture.
  *
  * @return 1 and @p ppData / @p pSize set (valid until the next call) for an access unit,
  *         or < 0 when the encoder failed: it is then of no further use. */

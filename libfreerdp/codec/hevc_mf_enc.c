@@ -72,6 +72,10 @@ static const GUID sMFVideoFormat_HEVC = { /* 'HEVC' */
 static const GUID sMFVideoFormat_NV12 = {
 	0x3231564e, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
 };
+/* 'AYUV': one packed plane, V U Y A bytes, full colour (DXGI_FORMAT_AYUV) */
+static const GUID sMFVideoFormat_AYUV = {
+	0x56555941, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+};
 static const GUID sMF_MT_MAJOR_TYPE = {
 	0x48eba18e, 0xf8c9, 0x4687, { 0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f }
 };
@@ -165,6 +169,7 @@ static const GUID sCODECAPI_AVEncVideoForceKeyFrame = {
 #define HEVC_MF_RC_QUALITY 3       /* eAVEncCommonRateControlMode_Quality */
 #define HEVC_MF_RC_LOW_DELAY_VBR 4 /* eAVEncCommonRateControlMode_LowDelayVBR */
 #define HEVC_MF_PROFILE_MAIN 1     /* eAVEncH265VProfile_Main_420_8 */
+#define HEVC_MF_PROFILE_MAIN444 6  /* eAVEncH265VProfile_Main_444_8 */
 #define H264_MF_PROFILE_HIGH 100   /* eAVEncH264VProfile_High, as FFmpeg's h264_vaapi makes */
 #define HEVC_MF_INTERLACE_PROGRESSIVE 2
 #define HEVC_MF_RANGE_0_255 1         /* MFNominalRange_0_255 */
@@ -214,6 +219,7 @@ struct S_HEVC_MF_ENC
 	char name[256];
 	UINT32 width;
 	UINT32 height;
+	BOOL i444; /* HEVC Main 4:4:4 from AYUV, else 4:2:0 from NV12 */
 
 	HMODULE mfplat;
 	BOOL started;
@@ -636,25 +642,30 @@ static BOOL set_input_type(HEVC_MF_ENC* enc, UINT64 size, UINT64 frameRate)
 	for (int colour = 1; colour >= 0; colour--)
 	{
 		IMFMediaType* type = nullptr;
-		BOOL nv12 = FALSE;
-		for (DWORD i = 0; !nv12; i++)
+		const GUID* wanted = enc->i444 ? &sMFVideoFormat_AYUV : &sMFVideoFormat_NV12;
+		const char* wantedName = enc->i444 ? "AYUV" : "NV12";
+		BOOL found = FALSE;
+		for (DWORD i = 0; !found; i++)
 		{
 			if (FAILED(IMFTransform_GetInputAvailableType(enc->mft, 0, i, &type)))
 				break;
 			GUID sub = WINPR_C_ARRAY_INIT;
-			nv12 = SUCCEEDED(IMFMediaType_GetGUID(type, &sMF_MT_SUBTYPE, &sub)) &&
-			       IsEqualGUID(&sub, &sMFVideoFormat_NV12);
-			if (!nv12)
+			found = SUCCEEDED(IMFMediaType_GetGUID(type, &sMF_MT_SUBTYPE, &sub)) &&
+			        IsEqualGUID(&sub, wanted);
+			if (!found)
 				RELEASE(type);
 		}
-		if (!nv12)
+		if (!found)
 		{
-			WLog_Print(enc->log, WLOG_WARN, "%s takes no NV12", enc->name);
+			/* 4:4:4: the MFT has no full colour input, so it can't make Main 4:4:4 */
+			WLog_Print(enc->log, enc->i444 ? WLOG_DEBUG : WLOG_WARN, "%s takes no %s", enc->name,
+			           wantedName);
 			return FALSE;
 		}
 		(void)IMFMediaType_SetUINT64(type, &sMF_MT_FRAME_SIZE, size);
 		(void)IMFMediaType_SetUINT64(type, &sMF_MT_FRAME_RATE, frameRate);
-		(void)IMFMediaType_SetUINT32(type, &sMF_MT_DEFAULT_STRIDE, enc->width);
+		(void)IMFMediaType_SetUINT32(type, &sMF_MT_DEFAULT_STRIDE,
+		                             enc->i444 ? enc->width * 4 : enc->width);
 		(void)IMFMediaType_SetUINT32(type, &sMF_MT_INTERLACE_MODE, HEVC_MF_INTERLACE_PROGRESSIVE);
 		/* an encoder that refuses the colours gets the type without */
 		if (colour)
@@ -663,9 +674,8 @@ static BOOL set_input_type(HEVC_MF_ENC* enc, UINT64 size, UINT64 frameRate)
 		RELEASE(type);
 		if (SUCCEEDED(hr))
 			return TRUE;
-		WLog_Print(enc->log, colour ? WLOG_DEBUG : WLOG_WARN,
-		           "%s: SetInputType NV12%s: 0x%08" PRIX32, enc->name,
-		           colour ? " BT.709 full range" : "", (UINT32)hr);
+		WLog_Print(enc->log, colour ? WLOG_DEBUG : WLOG_WARN, "%s: SetInputType %s%s: 0x%08" PRIX32,
+		           enc->name, wantedName, colour ? " BT.709 full range" : "", (UINT32)hr);
 	}
 	return FALSE;
 }
@@ -720,7 +730,9 @@ static BOOL configure(HEVC_MF_ENC* enc, HEVC_MF_ENC_RATE rate, UINT32 qp)
 		(void)IMFMediaType_SetGUID(type, &sMF_MT_SUBTYPE,
 		                           h264 ? &sMFVideoFormat_H264 : &sMFVideoFormat_HEVC);
 		(void)IMFMediaType_SetUINT32(type, &sMF_MT_MPEG2_PROFILE,
-		                             h264 ? H264_MF_PROFILE_HIGH : HEVC_MF_PROFILE_MAIN);
+		                             h264        ? H264_MF_PROFILE_HIGH
+		                             : enc->i444 ? HEVC_MF_PROFILE_MAIN444
+		                                         : HEVC_MF_PROFILE_MAIN);
 		if (enc->meanBitRate > 0)
 			(void)IMFMediaType_SetUINT32(type, &sMF_MT_AVG_BITRATE, enc->meanBitRate);
 		(void)IMFMediaType_SetUINT64(type, &sMF_MT_FRAME_SIZE, size);
@@ -741,8 +753,10 @@ static BOOL configure(HEVC_MF_ENC* enc, HEVC_MF_ENC_RATE rate, UINT32 qp)
 	{
 		WLog_Print(enc->log, WLOG_WARN, "%s refuses %s %s %" PRIu32 "x%" PRIu32 ": 0x%08" PRIX32,
 		           enc->name, codec_name(enc->codec),
-		           (enc->codec == HEVC_MF_ENC_H264) ? "High" : "Main", enc->width, enc->height,
-		           (UINT32)hr);
+		           (enc->codec == HEVC_MF_ENC_H264) ? "High"
+		           : enc->i444                      ? "Main 4:4:4"
+		                                            : "Main",
+		           enc->width, enc->height, (UINT32)hr);
 		return FALSE;
 	}
 	if (!set_input_type(enc, size, frameRate))
@@ -753,7 +767,10 @@ static BOOL configure(HEVC_MF_ENC* enc, HEVC_MF_ENC_RATE rate, UINT32 qp)
 		return FALSE;
 	enc->providesSamples = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
 	                                        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
-	enc->outputSize = info.cbSize ? info.cbSize : enc->width * enc->height * 3 / 2;
+	/* the most a picture may take when the encoder doesn't say: its raw size */
+	const DWORD raw =
+	    enc->i444 ? (enc->width * enc->height * 3) : (enc->width * enc->height * 3 / 2);
+	enc->outputSize = info.cbSize ? info.cbSize : raw;
 
 	if (FAILED(IMFTransform_ProcessMessage(enc->mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
 	    FAILED(IMFTransform_ProcessMessage(enc->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)))
@@ -762,12 +779,14 @@ static BOOL configure(HEVC_MF_ENC* enc, HEVC_MF_ENC_RATE rate, UINT32 qp)
 	return TRUE;
 }
 
-HEVC_MF_ENC* hevc_mf_enc_new(wLog* log, HEVC_MF_ENC_CODEC codec, UINT32 width, UINT32 height,
-                             HEVC_MF_ENC_RATE rate, UINT32 kbps, UINT32 qp, INT32 device)
+HEVC_MF_ENC* hevc_mf_enc_new(wLog* log, HEVC_MF_ENC_CODEC codec, BOOL i444, UINT32 width,
+                             UINT32 height, HEVC_MF_ENC_RATE rate, UINT32 kbps, UINT32 qp,
+                             INT32 device)
 {
-	/* NV12 has a chroma sample for every 2x2 block */
-	if ((width == 0) || (height == 0) || (width % 2) || (height % 2) || (width > 16384) ||
-	    (height > 16384) || ((rate == HEVC_MF_ENC_VBR) && (kbps == 0)) ||
+	/* NV12 has a chroma sample for every 2x2 block; HEVC 4:4:4 alone takes full colour */
+	if ((i444 && (codec != HEVC_MF_ENC_HEVC)) || (width == 0) || (height == 0) || (width % 2) ||
+	    (height % 2) || (width > 16384) || (height > 16384) ||
+	    ((rate == HEVC_MF_ENC_VBR) && (kbps == 0)) ||
 	    ((rate == HEVC_MF_ENC_CQP) && ((qp == 0) || (qp > 51))))
 		return nullptr;
 	devices(codec);
@@ -776,6 +795,7 @@ HEVC_MF_ENC* hevc_mf_enc_new(wLog* log, HEVC_MF_ENC_CODEC codec, UINT32 width, U
 		return nullptr;
 	enc->log = log;
 	enc->codec = codec;
+	enc->i444 = i444;
 	enc->width = width;
 	enc->height = height;
 	enc->kbps = (rate == HEVC_MF_ENC_VBR) ? kbps : 0;
@@ -836,7 +856,7 @@ static BOOL feed(HEVC_MF_ENC* enc, const BYTE* const planes[3], const UINT32 str
 {
 	const UINT32 w = enc->width;
 	const UINT32 h = enc->height;
-	const DWORD size = w * h * 3 / 2;
+	const DWORD size = enc->i444 ? (w * h * 4) : (w * h * 3 / 2);
 	IMFMediaBuffer* buf = nullptr;
 	IMFSample* sample = nullptr;
 	BYTE* p = nullptr;
@@ -845,6 +865,25 @@ static BOOL feed(HEVC_MF_ENC* enc, const BYTE* const planes[3], const UINT32 str
 	if (FAILED(enc->MFCreateMemoryBuffer(size, &buf)) ||
 	    FAILED(IMFMediaBuffer_Lock(buf, &p, nullptr, nullptr)))
 		goto fail;
+	if (enc->i444)
+	{
+		/* full resolution planes into AYUV: V U Y A bytes */
+		for (UINT32 y = 0; y < h; y++)
+		{
+			const BYTE* py = &planes[0][1ull * y * strides[0]];
+			const BYTE* pu = &planes[1][1ull * y * strides[1]];
+			const BYTE* pv = &planes[2][1ull * y * strides[2]];
+			BYTE* d = &p[4ull * y * w];
+			for (UINT32 x = 0; x < w; x++)
+			{
+				d[4 * x] = pv[x];
+				d[4 * x + 1] = pu[x];
+				d[4 * x + 2] = py[x];
+				d[4 * x + 3] = 0xFF;
+			}
+		}
+		goto filled;
+	}
 	for (UINT32 y = 0; y < h; y++)
 		memcpy(&p[1ull * y * w], &planes[0][1ull * y * strides[0]], w);
 	BYTE* uv = &p[1ull * w * h];
@@ -859,6 +898,7 @@ static BOOL feed(HEVC_MF_ENC* enc, const BYTE* const planes[3], const UINT32 str
 			d[2 * x + 1] = v[x];
 		}
 	}
+filled:
 	(void)IMFMediaBuffer_Unlock(buf);
 	(void)IMFMediaBuffer_SetCurrentLength(buf, size);
 	if (FAILED(enc->MFCreateSample(&sample)) || FAILED(IMFSample_AddBuffer(sample, buf)))

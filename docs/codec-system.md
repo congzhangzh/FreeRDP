@@ -184,10 +184,12 @@ Measured against the rules above, before any change:
   lists AV2 10-bit, and prints nothing for a backend the build lacks. The server's list names devices, not forms:
   no software round, no H.264, no D3D12 AV1, no VideoToolbox, every line labelled 4:2:0. With no hardware encoder it
   prints one line and exits with an error, although the software round can serve every form.
-- **Rule 2, every adapter.** Only AV1 decoding (D3D11VA, VA-API) and VA-API H.264/HEVC decoding (with a build
-  option) walk every GPU. D3D12 and Media Foundation encoding, and D3D11VA, D3D12VA, Media Foundation and NVDEC
-  H.264/HEVC decoding, use one device.
-- **Rule 1, every form the API can express.** Media Foundation HEVC encoding takes NV12 only (no AYUV, Y410, P010);
+- **Rule 2, every adapter.** AV1 decoding (D3D11VA, VA-API) and VA-API H.264/HEVC decoding (with a build option)
+  walk every GPU; since 2026-12-06 so do D3D11VA and D3D12VA H.264/HEVC decoding, D3D12 HEVC encoding and Media
+  Foundation H.264/HEVC encoding, the high-performance GPU first (one enumerator, `dxgi_adapters.c`). Media
+  Foundation H.264/HEVC decoding, NVDEC and the AV1 encoders still use one device.
+- **Rule 1, every form the API can express.** Media Foundation HEVC encoding takes NV12, and AYUV for 4:4:4 8-bit
+  since 2026-12-06 where the GPU's encoder accepts it (no Y410 or P010 yet: no 10-bit);
   Media Foundation AV1 encoding refuses 10-bit; D3D12 AV1 encoding refuses 10-bit; VA-API encoding is 4:2:0 8-bit;
   VA-API AV1 decoding is 8-bit 4:2:0.
 - **Never a lower form.** The server sends 8-bit HEVC when 10-bit was asked, 4:4:4 falls to 4:2:0, and a missing AV2
@@ -214,3 +216,4 @@ Measured against the rules above, before any change:
 | 2026-12-06 | The server's encoders follow the lists too: H.264 and HEVC encoders are tried as list 2 orders them (hardware round, then software); on Windows Microsoft's software H.264 encoder now comes after OpenH264 and libavcodec. The server's `/codec-list` lists all 14 forms with every encoder of the order and its answer, the software round included, and exits 0 (it exited 47). The AV1 encoders' per-form answers and the server's codec order come next |
 | 2026-12-06 | AV1's GPU encoders (D3D12, Media Foundation, VA-API) answer per form in the server's `/codec-list` (4:2:0 8-bit only, the quality floor, a device that opens) and are passed by when an override leaves them out of list 2; D3D12 AV1 is no longer hidden. The server's default codec order is list 3, HEVC → AV1 → AV2, then the others (it was AV2 → AV1 → HEVC); it ranks only, and with the default `/gfx-client-order` the client still picks the capability set |
 | 2026-12-06 | Summary: the best codec by content, with the chroma and bit-depth tips, and hardware decode by GPU, measured 2026-12-06 |
+| 2026-12-06 | Windows, rule 2: D3D11VA and D3D12VA decoding, D3D12 HEVC encoding and Media Foundation H.264/HEVC encoding try every GPU, the high-performance one first, and say which GPU took a form (`/codec-list`, the decoder's name); a GPU that declines is named with its reason. Rule 1: Media Foundation encodes HEVC 4:4:4 8-bit (AYUV in, Main 4:4:4 out) where the GPU's encoder takes AYUV. Not yet measured on hardware |
