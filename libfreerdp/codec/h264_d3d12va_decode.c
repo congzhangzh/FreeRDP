@@ -40,8 +40,9 @@
  * are the DXVA GUIDs of the same names */
 WINPR_STATIC_ASSERT(sizeof(DXVA_HEVC_GUID) == sizeof(GUID));
 
-/* FFmpeg's d3d12va_device_create opens DXGI's adapter 0 when given no device string */
-static void adapter0_name(char* adapter, size_t size)
+/* the name of the GPU at EnumAdapters1 place @p index (FFmpeg's device string; 0 when it was
+ * given none) */
+static void adapter_name(UINT index, char* adapter, size_t size)
 {
 	adapter[0] = '\0';
 	IDXGIFactory1* factory = nullptr;
@@ -49,7 +50,7 @@ static void adapter0_name(char* adapter, size_t size)
 		return;
 	IDXGIAdapter1* a = nullptr;
 	DXGI_ADAPTER_DESC1 desc = WINPR_C_ARRAY_INIT;
-	if (SUCCEEDED(IDXGIFactory1_EnumAdapters1(factory, 0, &a)) && a &&
+	if (SUCCEEDED(IDXGIFactory1_EnumAdapters1(factory, index, &a)) && a &&
 	    SUCCEEDED(IDXGIAdapter1_GetDesc1(a, &desc)))
 	{
 		if (WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, adapter, (int)size, nullptr,
@@ -62,10 +63,10 @@ static void adapter0_name(char* adapter, size_t size)
 }
 
 BOOL h264_d3d12va_decode_probe(void* videoDevice, BOOL hevc, UINT32 bitDepth, UINT32 width,
-                               UINT32 height, char* adapter, size_t adapterSize)
+                               UINT32 height, UINT adapterIndex, char* adapter, size_t adapterSize)
 {
 	WINPR_ASSERT(adapter && (adapterSize > 0));
-	adapter0_name(adapter, adapterSize);
+	adapter_name(adapterIndex, adapter, adapterSize);
 	if (!videoDevice)
 		return FALSE;
 

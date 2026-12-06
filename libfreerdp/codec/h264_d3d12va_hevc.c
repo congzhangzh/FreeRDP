@@ -53,12 +53,16 @@
 #include <libavutil/opt.h>
 
 #include "h264.h"
+#include "dxgi_adapters.h"
 
 #define D3D12VA_HEVC_GOP 16384 /* IDR pictures when asked for, not by count */
 #define D3D12VA_HEVC_FRAME_RATE 30
 
 typedef struct
 {
+	BOOL picked;    /* the GPU is chosen: a reopen (a new size, a new rate) stays on it */
+	size_t adapter; /* its place in adapters[] */
+	char adapterName[128];
 	AVBufferRef* device;
 	AVBufferRef* frames;
 	AVCodecContext* ctx;
@@ -78,9 +82,11 @@ typedef struct
 	BOOL named; /* the log has named the encoder */
 } H264_CONTEXT_D3D12VA_HEVC;
 
-/* the adapter FFmpeg's D3D12 device takes (its default: the first one), once a process */
+/* the GPUs, the high-performance one first (docs/codec-system.md rule 2: every GPU is tried),
+ * once a process */
 static INIT_ONCE adapterOnce = INIT_ONCE_STATIC_INIT;
-static char adapterName[256] = "D3D12 adapter 0";
+static FREERDP_DXGI_ADAPTER adapters[FREERDP_DXGI_ADAPTERS_MAX];
+static size_t adapterCount;
 static char unavailable[256];
 
 static BOOL CALLBACK find_adapter(PINIT_ONCE once, PVOID param, PVOID* context)
@@ -94,28 +100,10 @@ static BOOL CALLBACK find_adapter(PINIT_ONCE once, PVOID param, PVOID* context)
 		                "this build's FFmpeg has no hevc_d3d12va encoder");
 		return TRUE;
 	}
-	IDXGIFactory1* factory = nullptr;
-	if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&factory)))
-	{
-		(void)_snprintf(unavailable, sizeof(unavailable), "no DXGI factory");
-		return TRUE;
-	}
-	IDXGIAdapter1* adapter = nullptr;
-	if (SUCCEEDED(IDXGIFactory1_EnumAdapters1(factory, 0, &adapter)))
-	{
-		DXGI_ADAPTER_DESC1 desc = WINPR_C_ARRAY_INIT;
-		if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) &&
-		    (WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, adapterName,
-		                         (int)sizeof(adapterName), nullptr, nullptr) <= 0))
-			(void)_snprintf(adapterName, sizeof(adapterName), "D3D12 adapter 0");
-		if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-			(void)_snprintf(unavailable, sizeof(unavailable), "the first adapter is %s, no GPU",
-			                adapterName);
-		IDXGIAdapter1_Release(adapter);
-	}
-	else
-		(void)_snprintf(unavailable, sizeof(unavailable), "no graphics adapter");
-	IDXGIFactory1_Release(factory);
+	adapterCount = freerdp_dxgi_adapters(adapters, ARRAYSIZE(adapters));
+	if (adapterCount == 0)
+		(void)_snprintf(unavailable, sizeof(unavailable),
+		                "no graphics adapter, only software ones");
 	return TRUE;
 }
 
@@ -130,8 +118,10 @@ size_t hevc_d3d12va_list(char names[][256], size_t max)
 	const char* why = d3d12va_unavailable();
 	if ((max == 0) || (why && (why[0] != '\0')))
 		return 0;
-	(void)_snprintf(names[0], 256, "%s", adapterName);
-	return 1;
+	size_t n = 0;
+	for (; (n < adapterCount) && (n < max); n++)
+		(void)_snprintf(names[n], 256, "%s", adapters[n].name);
+	return n;
 }
 
 static UINT32 d3d12va_qp(const H264_CONTEXT* h264)
@@ -177,9 +167,12 @@ static const char* d3d12va_err(int err, char* buf, size_t size)
 
 /* a new encoder (an IDR picture next) for the context's size and rate control; why it can't in
  * @p why */
-static BOOL d3d12va_open(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, char* why,
-                         size_t whySize)
+static BOOL d3d12va_open_on(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys,
+                            const FREERDP_DXGI_ADAPTER* adapter, char* why, size_t whySize)
 {
+	const char* adapterName = adapter->name;
+	char device[16] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(device, sizeof(device), "%u", adapter->index);
 	char err[64] = WINPR_C_ARRAY_INIT;
 	d3d12va_close(sys);
 	const UINT32 w = h264->width;
@@ -194,7 +187,7 @@ static BOOL d3d12va_open(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, cha
 		return FALSE;
 	}
 
-	int rc = av_hwdevice_ctx_create(&sys->device, AV_HWDEVICE_TYPE_D3D12VA, nullptr, nullptr, 0);
+	int rc = av_hwdevice_ctx_create(&sys->device, AV_HWDEVICE_TYPE_D3D12VA, device, nullptr, 0);
 	if (rc < 0)
 	{
 		(void)_snprintf(why, whySize, "no D3D12 device: %s", d3d12va_err(rc, err, sizeof(err)));
@@ -293,6 +286,38 @@ fail:
 	return FALSE;
 }
 
+/* the first GPU whose encoder opens for this form, size and rate; once one has, a reopen stays
+ * on it. Declined: each GPU's reason. */
+static BOOL d3d12va_open(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, char* why,
+                         size_t whySize)
+{
+	why[0] = '\0';
+	const size_t first = sys->picked ? sys->adapter : 0;
+	const size_t end = sys->picked ? (sys->adapter + 1) : adapterCount;
+	for (size_t x = first; x < end; x++)
+	{
+		char one[256] = WINPR_C_ARRAY_INIT;
+		if (d3d12va_open_on(h264, sys, &adapters[x], one, sizeof(one)))
+		{
+			sys->picked = TRUE;
+			sys->adapter = x;
+			(void)_snprintf(sys->adapterName, sizeof(sys->adapterName), "%s", adapters[x].name);
+			why[0] = '\0';
+			return TRUE;
+		}
+		char entry[400] = WINPR_C_ARRAY_INIT;
+		/* "<GPU> refuses …" names it already */
+		if (strstr(one, adapters[x].name))
+			(void)_snprintf(entry, sizeof(entry), "%s", one);
+		else
+			(void)_snprintf(entry, sizeof(entry), "%s: %s", adapters[x].name, one);
+		(void)winpr_str_append(entry, why, whySize, "; ");
+	}
+	if (!why[0])
+		(void)_snprintf(why, whySize, "no graphics adapter");
+	return FALSE;
+}
+
 static void d3d12va_uninit(H264_CONTEXT* h264)
 {
 	WINPR_ASSERT(h264);
@@ -362,6 +387,9 @@ static BOOL d3d12va_init(H264_CONTEXT* h264)
 		return FALSE;
 	}
 	h264->encoderHardware = FREERDP_DECODE_HARDWARE_YES;
+	/* the GPU that takes it, for /codec-list ("hardware, <GPU>") */
+	if (sys->picked)
+		h264_decoder_text(h264, "%s", sys->adapterName);
 	return TRUE;
 }
 
@@ -463,7 +491,7 @@ static int d3d12va_encode(H264_CONTEXT* h264, H264_CONTEXT_D3D12VA_HEVC* sys, co
 	{
 		/* EAGAIN too: one picture in flight, so every frame has its access unit now */
 		WLog_Print(h264->log, WLOG_WARN, "HEVC %s encoder: D3D12VA %s failed: %s",
-		           d3d12va_form(sys->i444), adapterName, d3d12va_err(rc, err, sizeof(err)));
+		           d3d12va_form(sys->i444), sys->adapterName, d3d12va_err(rc, err, sizeof(err)));
 		return -1;
 	}
 
@@ -534,7 +562,7 @@ static int d3d12va_compress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE** WINP
 		 * connection */
 		if (InterlockedCompareExchange(&said[sys->i444 ? 1 : 0], 1, 0) == 0)
 			WLog_Print(h264->log, WLOG_INFO, "HEVC %s encoder: D3D12VA %s (hardware)",
-			           d3d12va_form(sys->i444), adapterName);
+			           d3d12va_form(sys->i444), sys->adapterName);
 	}
 	return d3d12va_encode(h264, sys, pSrcYuv, pStride, ppDstData, pDstSize);
 }

@@ -45,6 +45,7 @@
 #include <strmif.h>
 #include <dxgi.h>
 
+#include "dxgi_adapters.h"
 #include "hevc_mf_enc.h"
 
 /* the GUIDs, spelled out (like h264_mf.c, av1_mf.c) so no Media Foundation import library is
@@ -58,9 +59,6 @@ static const GUID sMFMediaType_Video = {
 /* the adapter an MFT works on (MFTEnum2), a LUID blob; mfapi.h, not in mingw's */
 static const GUID sMFT_ENUM_ADAPTER_LUID = {
 	0x1d39518c, 0xe220, 0x4da8, { 0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1 }
-};
-static const GUID sIID_IDXGIFactory1 = {
-	0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 }
 };
 static const GUID sMFVideoFormat_H264 = {
 	0x34363248, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } /* 'H264' */
@@ -207,7 +205,6 @@ typedef HRESULT(__stdcall* pfnMFTEnum2)(GUID guidCategory, UINT32 Flags,
                                         UINT32* pnumMFTActivate);
 typedef HRESULT(__stdcall* pfnMFCreateAttributes)(IMFAttributes** ppMFAttributes,
                                                   UINT32 cInitialSize);
-typedef HRESULT(__stdcall* pfnCreateDXGIFactory1)(REFIID riid, void** ppFactory);
 typedef HRESULT(__stdcall* pfnCoIncrementMTAUsage)(void** pCookie);
 
 struct S_HEVC_MF_ENC
@@ -228,7 +225,11 @@ struct S_HEVC_MF_ENC
 	pfnMFTEnumEx MFTEnumEx;
 	pfnMFTEnum2 MFTEnum2;                     /* Windows 10 1703 on, else nullptr */
 	pfnMFCreateAttributes MFCreateAttributes; /* with MFTEnum2 */
-	char offAdapter[512]; /* set when the encoders came in merit order, not the adapter's: why */
+	char offAdapter[512]; /* set when the encoders came in merit order, not the GPUs': why */
+	/* the GPUs the encoders were listed for (enum_encoders), and each encoder's GPU (gpuOf, an
+	 * index of gpus; SIZE_MAX in merit order) */
+	FREERDP_DXGI_ADAPTER gpus[FREERDP_DXGI_ADAPTERS_MAX];
+	size_t gpuOf[HEVC_MF_DEVICES];
 
 	IMFActivate* activate;
 	IMFTransform* mft;
@@ -367,89 +368,92 @@ static void encoder_name(HEVC_MF_ENC_CODEC codec, IMFActivate* act, char* buf, s
 		(void)_snprintf(buf, size, "hardware %s encoder MFT", codec_name(codec));
 }
 
-/* The GPU the rest of the order uses: DXGI's first adapter, the one FFmpeg's D3D12 device takes
- * (D3D12VA HEVC and AV1). On a laptop with two GPUs MFTEnumEx's merit order may put the other
- * GPU's encoder first; its pictures would then cross between the GPUs. Found once a process. */
-static INIT_ONCE adapterOnce = INIT_ONCE_STATIC_INIT;
-static BOOL adapterFound = FALSE;
-static LUID adapterLuid;
-static char adapterName[256] = "the first graphics adapter";
-
-static BOOL CALLBACK find_adapter(WINPR_ATTR_UNUSED PINIT_ONCE once, WINPR_ATTR_UNUSED PVOID param,
-                                  WINPR_ATTR_UNUSED PVOID* context)
-{
-	/* Windows' own dxgi.dll only, never one beside the program */
-	HMODULE dxgi = LoadLibraryExA("dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-	if (!dxgi)
-		return TRUE;
-	pfnCreateDXGIFactory1 create =
-	    GetProcAddressAs(dxgi, "CreateDXGIFactory1", pfnCreateDXGIFactory1);
-	IDXGIFactory1* factory = nullptr;
-	if (create && SUCCEEDED(create(&sIID_IDXGIFactory1, (void**)&factory)))
-	{
-		IDXGIAdapter1* adapter = nullptr;
-		if (SUCCEEDED(IDXGIFactory1_EnumAdapters1(factory, 0, &adapter)))
-		{
-			DXGI_ADAPTER_DESC1 desc = WINPR_C_ARRAY_INIT;
-			if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) &&
-			    !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
-			{
-				adapterLuid = desc.AdapterLuid;
-				adapterFound = TRUE;
-				if (WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, adapterName,
-				                        (int)sizeof(adapterName), nullptr, nullptr) <= 0)
-					(void)_snprintf(adapterName, sizeof(adapterName), "the first graphics adapter");
-			}
-			IDXGIAdapter1_Release(adapter);
-		}
-		IDXGIFactory1_Release(factory);
-	}
-	FreeLibrary(dxgi);
-	return TRUE;
-}
-
-/* the hardware encoders on the first adapter (MFTEnum2 with its LUID); when there are none, or
- * this Windows cannot say, all of them in merit order, and enc->offAdapter says why */
+/* the hardware encoders of every GPU, the high-performance one first (MFTEnum2 with each GPU's
+ * LUID; docs/codec-system.md rule 2: every GPU is tried), each GPU's in its merit order, at most
+ * HEVC_MF_DEVICES. When this Windows cannot say (no MFTEnum2) or no GPU lists one: all of them
+ * in merit order, and enc->offAdapter says why. */
 static HRESULT enum_encoders(HEVC_MF_ENC* enc, IMFActivate*** acts, UINT32* count)
 {
 	MFT_REGISTER_TYPE_INFO outInfo = { sMFMediaType_Video, (enc->codec == HEVC_MF_ENC_H264)
 		                                                       ? sMFVideoFormat_H264
 		                                                       : sMFVideoFormat_HEVC };
 	const UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-	(void)InitOnceExecuteOnce(&adapterOnce, find_adapter, nullptr, nullptr);
+	const size_t gpus = freerdp_dxgi_adapters(enc->gpus, ARRAYSIZE(enc->gpus));
+	*acts = nullptr;
+	*count = 0;
+	for (size_t x = 0; x < ARRAYSIZE(enc->gpuOf); x++)
+		enc->gpuOf[x] = SIZE_MAX;
 	enc->offAdapter[0] = '\0';
-	if (!adapterFound)
+	if (gpus == 0)
 		(void)_snprintf(enc->offAdapter, sizeof(enc->offAdapter),
 		                "merit order: no hardware graphics adapter found");
 	else if (!enc->MFTEnum2 || !enc->MFCreateAttributes)
 		(void)_snprintf(enc->offAdapter, sizeof(enc->offAdapter),
-		                "merit order: this Windows has no MFTEnum2 to ask for %s", adapterName);
+		                "merit order: this Windows has no MFTEnum2 to ask each GPU");
 	else
 	{
-		IMFAttributes* attrs = nullptr;
-		HRESULT hr = enc->MFCreateAttributes(&attrs, 1);
-		if (SUCCEEDED(hr))
-			hr = IMFAttributes_SetBlob(attrs, &sMFT_ENUM_ADAPTER_LUID, (const UINT8*)&adapterLuid,
-			                           sizeof(adapterLuid));
-		if (SUCCEEDED(hr))
-			hr = enc->MFTEnum2(sMFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outInfo, attrs, acts,
-			                   count);
-		RELEASE(attrs);
-		if (SUCCEEDED(hr) && (*count > 0))
-			return hr;
-		if (SUCCEEDED(hr))
+		IMFActivate** all = (IMFActivate**)CoTaskMemAlloc(sizeof(IMFActivate*) * HEVC_MF_DEVICES);
+		UINT32 n = 0;
+		HRESULT failed = S_OK;
+		for (size_t g = 0; all && (g < gpus); g++)
+		{
+			const LUID luid = { .LowPart = enc->gpus[g].luidLow,
+				                .HighPart = enc->gpus[g].luidHigh };
+			IMFAttributes* attrs = nullptr;
+			IMFActivate** one = nullptr;
+			UINT32 k = 0;
+			HRESULT hr = enc->MFCreateAttributes(&attrs, 1);
+			if (SUCCEEDED(hr))
+				hr = IMFAttributes_SetBlob(attrs, &sMFT_ENUM_ADAPTER_LUID, (const UINT8*)&luid,
+				                           sizeof(luid));
+			if (SUCCEEDED(hr))
+				hr = enc->MFTEnum2(sMFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outInfo, attrs,
+				                   &one, &k);
+			RELEASE(attrs);
+			if (FAILED(hr))
+			{
+				failed = hr;
+				continue;
+			}
+			for (UINT32 i = 0; i < k; i++)
+			{
+				if (n < HEVC_MF_DEVICES)
+				{
+					enc->gpuOf[n] = g;
+					all[n++] = one[i];
+				}
+				else
+					IMFActivate_Release(one[i]);
+			}
+			CoTaskMemFree(one);
+		}
+		if (all && (n > 0))
+		{
+			*acts = all;
+			*count = n;
+			return S_OK;
+		}
+		CoTaskMemFree(all);
+		if (FAILED(failed))
 			(void)_snprintf(enc->offAdapter, sizeof(enc->offAdapter),
-			                "merit order: no hardware %s encoder on %s", codec_name(enc->codec),
-			                adapterName);
+			                "merit order: MFTEnum2 failed: 0x%08" PRIX32, (UINT32)failed);
 		else
 			(void)_snprintf(enc->offAdapter, sizeof(enc->offAdapter),
-			                "merit order: MFTEnum2 for %s failed: 0x%08" PRIX32, adapterName,
-			                (UINT32)hr);
-		CoTaskMemFree(*acts);
-		*acts = nullptr;
-		*count = 0;
+			                "merit order: no GPU lists a hardware %s encoder",
+			                codec_name(enc->codec));
 	}
 	return enc->MFTEnumEx(sMFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outInfo, acts, count);
+}
+
+/* "<encoder MFT> (<GPU>)", or the MFT alone in merit order */
+static void encoder_label(HEVC_MF_ENC* enc, IMFActivate* act, size_t i, char* buf, size_t size)
+{
+	char mft[160] = WINPR_C_ARRAY_INIT;
+	encoder_name(enc->codec, act, mft, sizeof(mft));
+	if ((i < ARRAYSIZE(enc->gpuOf)) && (enc->gpuOf[i] < ARRAYSIZE(enc->gpus)))
+		(void)_snprintf(buf, size, "%s (%s)", mft, enc->gpus[enc->gpuOf[i]].name);
+	else
+		(void)_snprintf(buf, size, "%s", mft);
 }
 
 static BOOL CALLBACK find_devices(PINIT_ONCE once, PVOID param, PVOID* context)
@@ -490,7 +494,10 @@ static BOOL CALLBACK find_devices(PINIT_ONCE once, PVOID param, PVOID* context)
 		for (UINT32 i = 0; i < count; i++)
 		{
 			if (deviceCount[c] < HEVC_MF_DEVICES)
-				encoder_name(codec, acts[i], deviceNames[c][deviceCount[c]++], 256);
+			{
+				encoder_label(&probe, acts[i], i, deviceNames[c][deviceCount[c]], 256);
+				deviceCount[c]++;
+			}
 			IMFActivate_Release(acts[i]);
 		}
 		CoTaskMemFree(acts);
@@ -558,7 +565,7 @@ static BOOL find_encoder(HEVC_MF_ENC* enc, INT32 device)
 		           codec_name(enc->codec), device);
 		return FALSE;
 	}
-	encoder_name(enc->codec, enc->activate, enc->name, sizeof(enc->name));
+	encoder_label(enc, enc->activate, pick, enc->name, sizeof(enc->name));
 	if (enc->offAdapter[0])
 	{
 		/* Windows' _snprintf leaves no terminator when it cuts: the last byte is kept for it */

@@ -53,6 +53,8 @@ typedef struct
 	UINT32 bitRate;
 	UINT64 lastTick; /* of the last picture, for the driver's rate control */
 	BOOL named;      /* the log has named the encoder */
+	BOOL picked;     /* the encoder is chosen: a reopen (a new size, a new rate) stays on it */
+	INT32 device;    /* its id in hevc_mf_enc_list() */
 } H264_CONTEXT_MF_HEVC;
 
 static HEVC_MF_ENC_CODEC mfhevc_codec(const H264_CONTEXT* h264)
@@ -93,8 +95,27 @@ static BOOL mfhevc_open(H264_CONTEXT* h264, H264_CONTEXT_MF_HEVC* sys)
 	sys->enc = nullptr;
 	const BOOL vbr = (h264->RateControlMode == H264_RATECONTROL_VBR);
 	const UINT32 kbps = vbr ? MAX(h264->BitRate / 1000u, 1u) : 0;
-	sys->enc = hevc_mf_enc_new(h264->log, mfhevc_codec(h264), h264->width, h264->height,
-	                           vbr ? HEVC_MF_ENC_VBR : HEVC_MF_ENC_CQP, kbps, mfhevc_qp(h264), -1);
+	/* every GPU's encoders, the high-performance GPU's first (docs/codec-system.md rule 2): the
+	 * first that opens for this size and rate control */
+	char names[16][256] = WINPR_C_ARRAY_INIT;
+	const size_t count = hevc_mf_enc_list(mfhevc_codec(h264), names, ARRAYSIZE(names));
+	const INT32 first = sys->picked ? sys->device : 0;
+	const INT32 end = sys->picked ? (sys->device + 1) : (INT32)count;
+	for (INT32 d = first; !sys->enc && (d < end); d++)
+	{
+		sys->enc =
+		    hevc_mf_enc_new(h264->log, mfhevc_codec(h264), h264->width, h264->height,
+		                    vbr ? HEVC_MF_ENC_VBR : HEVC_MF_ENC_CQP, kbps, mfhevc_qp(h264), d);
+		if (sys->enc)
+		{
+			sys->picked = TRUE;
+			sys->device = d;
+		}
+		else
+			WLog_Print(h264->log, WLOG_DEBUG,
+			           "%s encoder: Media Foundation %s refuses %" PRIu32 "x%" PRIu32 ", the next",
+			           mfhevc_form(h264), names[d], h264->width, h264->height);
+	}
 	if (!sys->enc)
 		return FALSE;
 	sys->width = h264->width;
@@ -177,10 +198,13 @@ static BOOL mfhevc_open_first(H264_CONTEXT* h264)
 	if ((h264->width > 0) && (h264->height > 0) && !mfhevc_open(h264, sys))
 	{
 		mfhevc_uninit(h264);
-		mfhevc_declined(h264, "the GPU refuses this size or rate control, said above");
+		mfhevc_declined(h264, "no GPU's encoder takes this size or rate control, said above");
 		return FALSE;
 	}
 	h264->encoderHardware = FREERDP_DECODE_HARDWARE_YES;
+	/* the encoder and its GPU, for /codec-list ("hardware, <GPU>") */
+	if (sys->enc)
+		h264_decoder_text(h264, "%s", hevc_mf_enc_name(sys->enc));
 	return TRUE;
 }
 

@@ -31,12 +31,13 @@
  *  @param videoDevice AVD3D12VADeviceContext's ID3D12VideoDevice (void* here, so this header
  *         needs no Windows one)
  *  @param hevc HEVC, else H.264 (@p bitDepth counts for HEVC only)
- *  @param adapter the name of DXGI's adapter 0, the one FFmpeg opens without a device string
- *         (UTF-8, "" when it does not say)
+ *  @param adapterIndex the GPU of @p videoDevice: its IDXGIFactory1::EnumAdapters1 place, the
+ *         device string FFmpeg was given (0 when it was given none)
+ *  @param adapter that GPU's name (UTF-8, "" when it does not say)
  *  @return TRUE when the GPU says it decodes it */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL h264_d3d12va_decode_probe(void* videoDevice, BOOL hevc, UINT32 bitDepth,
-                                             UINT32 width, UINT32 height, char* adapter,
-                                             size_t adapterSize);
+                                             UINT32 width, UINT32 height, UINT adapterIndex,
+                                             char* adapter, size_t adapterSize);
 
 #endif /* FREERDP_LIB_CODEC_H264_D3D12VA_DECODE_H */

@@ -46,6 +46,10 @@
 #include <libavutil/hwcontext_d3d12va.h>
 #include "h264_d3d12va_decode.h"
 #endif
+#if defined(H264_WITH_D3D11VA) || defined(H264_FFMPEG_D3D12VA)
+#define H264_FFMPEG_DXGI_WALK
+#include "dxgi_adapters.h"
+#endif
 
 #ifdef WITH_FFMPEG_HWACCEL
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(55, 9, 0)
@@ -420,6 +424,10 @@ typedef struct
 	BOOL useHwDecoder;
 	BOOL useHwEncoder;
 	BOOL requireHw; /* the D3D11VA subsystem: the GPU's decoder or none (the next takes over) */
+#endif
+#if defined(H264_FFMPEG_DXGI_WALK)
+	UINT dxgiAdapter; /* the GPU of the D3D11VA/D3D12VA device: its EnumAdapters1 place (0, FFmpeg's
+	                   * default, unless the walk took another) */
 #endif
 } H264_CONTEXT_LIBAVCODEC;
 
@@ -2482,19 +2490,44 @@ static void d3d11va_declined(H264_CONTEXT* h264, const char* why)
 	hw_declined(h264, why);
 }
 
-/* The decoder's name for the log and the client's overlay, "D3D11VA (<adapter>)": one GPU per
- * process (FFmpeg's default adapter), set once, valid for the process's lifetime */
-static char d3d11vaName[192] = "D3D11VA";
-static INIT_ONCE d3d11vaNamed = INIT_ONCE_STATIC_INIT;
-
-static BOOL CALLBACK d3d11va_name(WINPR_ATTR_UNUSED PINIT_ONCE once, PVOID param,
-                                  WINPR_ATTR_UNUSED PVOID* context)
+/* The decoder's names for the log and the client's overlay, "D3D11VA (<adapter>)", one per GPU
+ * (its EnumAdapters1 place), each set once and valid for the process's lifetime: the stats keep
+ * the pointer past the context */
+typedef struct
 {
-	const char* adapter = (const char*)param;
-	if (adapter && adapter[0])
-		(void)_snprintf(d3d11vaName, sizeof(d3d11vaName), "D3D11VA (%s)", adapter);
+	INIT_ONCE once;
+	const char* api;
+	const char* adapter;
+	char name[192];
+} H264_DXGI_NAME;
+
+static BOOL CALLBACK dxgi_name(WINPR_ATTR_UNUSED PINIT_ONCE once, PVOID param,
+                               WINPR_ATTR_UNUSED PVOID* context)
+{
+	H264_DXGI_NAME* n = (H264_DXGI_NAME*)param;
+	if (n->adapter && n->adapter[0])
+		(void)_snprintf(n->name, sizeof(n->name), "%s (%s)", n->api, n->adapter);
+	else
+		(void)_snprintf(n->name, sizeof(n->name), "%s", n->api);
+	n->adapter = nullptr;
 	return TRUE;
 }
+
+/* the name of the API on the adapter at index (the last slot for an index past the table) */
+static const char* dxgi_named(H264_DXGI_NAME* names, size_t count, const char* api, UINT index,
+                              const char* adapter)
+{
+	H264_DXGI_NAME* n = &names[(index < count) ? index : (count - 1)];
+	if (index >= count)
+		adapter = nullptr; /* a shared slot: the API alone */
+	n->api = api;
+	n->adapter = adapter;
+	if (!InitOnceExecuteOnce(&n->once, dxgi_name, n, nullptr))
+		return api;
+	return n->name;
+}
+
+static H264_DXGI_NAME d3d11vaNames[FREERDP_DXGI_ADAPTERS_MAX + 1] = WINPR_C_ARRAY_INIT;
 
 /* the GPU behind FFmpeg's device decodes this stream's profile (H.264; HEVC Main, Main 10, Main
  * 4:4:4, Main 10 4:4:4): else the D3D11VA subsystem declines, naming what the GPU has. Level 4
@@ -2524,28 +2557,16 @@ static BOOL d3d11va_usable(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys)
 		return FALSE;
 	}
 	h264_decoder_text(h264, "%s", adapter[0] ? adapter : "");
-	if (!InitOnceExecuteOnce(&d3d11vaNamed, d3d11va_name, adapter, nullptr))
-		return FALSE;
-	h264->decoderName = d3d11vaName;
+	h264->decoderName =
+	    dxgi_named(d3d11vaNames, ARRAYSIZE(d3d11vaNames), "D3D11VA", sys->dxgiAdapter, adapter);
 	WLog_Print(h264->log, WLOG_DEBUG, "%s decoder: %s, DXVA %s profiles: %s",
-	           hevc ? "HEVC" : "H.264", d3d11vaName, hevc ? "HEVC" : "H.264", profiles);
+	           hevc ? "HEVC" : "H.264", h264->decoderName, hevc ? "HEVC" : "H.264", profiles);
 	return TRUE;
 }
 #endif
 
 #if defined(H264_FFMPEG_D3D12VA)
-/* "D3D12VA (<adapter>)": FFmpeg's adapter 0, set once, valid for the process's lifetime */
-static char d3d12vaName[192] = "D3D12VA";
-static INIT_ONCE d3d12vaNamed = INIT_ONCE_STATIC_INIT;
-
-static BOOL CALLBACK d3d12va_name(WINPR_ATTR_UNUSED PINIT_ONCE once, PVOID param,
-                                  WINPR_ATTR_UNUSED PVOID* context)
-{
-	const char* adapter = (const char*)param;
-	if (adapter && adapter[0])
-		(void)_snprintf(d3d12vaName, sizeof(d3d12vaName), "D3D12VA (%s)", adapter);
-	return TRUE;
-}
+static H264_DXGI_NAME d3d12vaNames[FREERDP_DXGI_ADAPTERS_MAX + 1] = WINPR_C_ARRAY_INIT;
 
 /* the GPU behind FFmpeg's D3D12VA device decodes this 4:2:0 stream (codec, depth, size): else
  * the decoder declines at level 4, naming the GPU. FFmpeg checks the same when it sets its
@@ -2559,7 +2580,7 @@ static BOOL d3d12va_usable(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys)
 	const BOOL hevc = h264->hevc;
 	const UINT32 bitDepth = (hevc && (h264->hevcBitDepth > 8)) ? 10 : 8;
 	if (!d || !h264_d3d12va_decode_probe(d->video_device, hevc, bitDepth, h264->width, h264->height,
-	                                     adapter, sizeof(adapter)))
+	                                     sys->dxgiAdapter, adapter, sizeof(adapter)))
 	{
 		char why[256] = WINPR_C_ARRAY_INIT;
 		(void)_snprintf(why, sizeof(why), "level 4: %s has no D3D12 %s%s decoder",
@@ -2569,12 +2590,73 @@ static BOOL d3d12va_usable(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys)
 		return FALSE;
 	}
 	h264_decoder_text(h264, "%s", adapter[0] ? adapter : "");
-	if (!InitOnceExecuteOnce(&d3d12vaNamed, d3d12va_name, adapter, nullptr))
-		return FALSE;
-	h264->decoderName = d3d12vaName;
+	h264->decoderName =
+	    dxgi_named(d3d12vaNames, ARRAYSIZE(d3d12vaNames), "D3D12VA", sys->dxgiAdapter, adapter);
 	WLog_Print(h264->log, WLOG_DEBUG, "%s decoder: %s, D3D12 Video Decode", hevc ? "HEVC" : "H.264",
-	           d3d12vaName);
+	           h264->decoderName);
 	return TRUE;
+}
+#endif
+
+#if defined(H264_FFMPEG_DXGI_WALK)
+/* docs/codec-system.md rule 2: D3D11VA and D3D12VA try every GPU, the high-performance one first,
+ * and take the first whose decoder has the stream's profile; FFmpeg's device string is the
+ * adapter's EnumAdapters1 place. Declined: each GPU's reason, in one line. */
+static BOOL dxgi_walk(H264_CONTEXT* h264, H264_CONTEXT_LIBAVCODEC* sys, enum AVHWDeviceType type)
+{
+	FREERDP_DXGI_ADAPTER adapters[FREERDP_DXGI_ADAPTERS_MAX] = WINPR_C_ARRAY_INIT;
+	const size_t count = freerdp_dxgi_adapters(adapters, ARRAYSIZE(adapters));
+	char* const callerText = h264->probeText;
+	const size_t callerSize = h264->probeTextSize;
+	char why[512] = WINPR_C_ARRAY_INIT;
+	BOOL found = FALSE;
+
+	for (size_t x = 0; (x < count) && !found; x++)
+	{
+		char device[16] = WINPR_C_ARRAY_INIT;
+		char one[384] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(device, sizeof(device), "%u", adapters[x].index);
+		const int ret = av_hwdevice_ctx_create(&sys->hwctx, type, device, nullptr, 0);
+		if (ret < 0)
+		{
+			sys->hwctx = nullptr;
+			(void)_snprintf(one, sizeof(one), "%s: no %s device (%s)", adapters[x].name,
+			                av_hwdevice_get_type_name(type), av_err2str(ret));
+		}
+		else
+		{
+			sys->dxgiAdapter = adapters[x].index;
+			h264->probeText = one;
+			h264->probeTextSize = sizeof(one);
+#if defined(H264_WITH_D3D11VA)
+			if (type == AV_HWDEVICE_TYPE_D3D11VA)
+				found = d3d11va_usable(h264, sys);
+#endif
+#if defined(H264_FFMPEG_D3D12VA)
+			if (type == AV_HWDEVICE_TYPE_D3D12VA)
+				found = d3d12va_usable(h264, sys);
+#endif
+			h264->probeText = callerText;
+			h264->probeTextSize = callerSize;
+			if (found)
+			{
+				/* the GPU it took, for /codec-list: "NVIDIA GeForce RTX 5070 Laptop GPU" */
+				h264_decoder_text(h264, "%s", one);
+				WLog_Print(h264->log, WLOG_DEBUG, "%s: GPU %" PRIuz " of %" PRIuz " takes it, %s",
+				           av_hwdevice_get_type_name(type), x + 1, count, adapters[x].name);
+				break;
+			}
+			av_buffer_unref(&sys->hwctx);
+		}
+		/* "level 4: <GPU> has no …" already names the GPU */
+		(void)winpr_str_append(one[0] ? one : adapters[x].name, why, sizeof(why), "; ");
+	}
+	if (found)
+		return TRUE;
+	if (count == 0)
+		(void)_snprintf(why, sizeof(why), "level 4: no graphics adapter");
+	hw_declined(h264, why);
+	return FALSE;
 }
 #endif
 
@@ -2726,6 +2808,20 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 			if (sys->requireHw && (type == AV_HWDEVICE_TYPE_CUDA) && !nvdec_driver(h264))
 				goto EXCEPTION;
 #endif
+			BOOL walked = FALSE;
+#if defined(H264_FFMPEG_DXGI_WALK)
+			if (!sys->hwctx && sys->requireHw &&
+			    ((type == AV_HWDEVICE_TYPE_D3D11VA)
+#if defined(H264_FFMPEG_D3D12VA)
+			     || (type == AV_HWDEVICE_TYPE_D3D12VA)
+#endif
+			         ))
+			{
+				if (!dxgi_walk(h264, sys, type))
+					goto EXCEPTION;
+				walked = TRUE;
+			}
+#endif
 			if (!sys->hwctx)
 			{
 				int ret =
@@ -2750,13 +2846,16 @@ static BOOL libavcodec_init_ex(H264_CONTEXT* h264, FREERDP_DECODER_ID id)
 				}
 			}
 #if defined(H264_WITH_D3D11VA)
-			if (sys->requireHw && (type == AV_HWDEVICE_TYPE_D3D11VA) && !d3d11va_usable(h264, sys))
+			if (!walked && sys->requireHw && (type == AV_HWDEVICE_TYPE_D3D11VA) &&
+			    !d3d11va_usable(h264, sys))
 				goto EXCEPTION;
 #endif
 #if defined(H264_FFMPEG_D3D12VA)
-			if (sys->requireHw && (type == AV_HWDEVICE_TYPE_D3D12VA) && !d3d12va_usable(h264, sys))
+			if (!walked && sys->requireHw && (type == AV_HWDEVICE_TYPE_D3D12VA) &&
+			    !d3d12va_usable(h264, sys))
 				goto EXCEPTION;
 #endif
+			WINPR_UNUSED(walked);
 #if defined(WITH_FFMPEG_NVDEC_PROBE)
 			if (sys->requireHw && (type == AV_HWDEVICE_TYPE_CUDA) && !nvdec_usable(h264, sys))
 				goto EXCEPTION;
