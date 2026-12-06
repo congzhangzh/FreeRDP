@@ -1365,21 +1365,14 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 				goto fail_capture;
 #endif
 			copied = winpr_GetTickCount64NS() - waitStart - waited;
-			count = ArrayList_Count(server->clients);
 			subsystem->common.captureStartNs = captureStart;
 			subsystem->common.captureNs = winpr_GetTickCount64NS() - captureStart - waited;
 			/* the next frame is captured while they encode this one */
 			shadow_subsystem_frame_publish(&subsystem->common);
 
-			if (count == 1)
-			{
-				rdpShadowClient* client = nullptr;
-				client = (rdpShadowClient*)ArrayList_GetItem(server->clients, 0);
-
-				if (client)
-					subsystem->common.captureFrameRate =
-					    shadow_encoder_preferred_fps(client->encoder);
-			}
+			/* the fastest client's pace, with any number of clients: a slow one skips frames */
+			subsystem->common.captureFrameRate = shadow_subsystem_capture_rate(
+			    &subsystem->common, subsystem->common.captureFrameRate);
 		}
 	}
 

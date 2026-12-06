@@ -50,6 +50,8 @@ set(SRCS
     shadow_bind.h
     shadow_udp_holder.c
     shadow_udp_holder.h
+    shadow_pacing.c
+    shadow_pacing.h
     shadow_rfx_dirty.c
     shadow_rfx_dirty.h
     shadow_capture.c

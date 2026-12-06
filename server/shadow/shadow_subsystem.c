@@ -25,6 +25,7 @@
 #include "shadow.h"
 
 #include "shadow_subsystem.h"
+#include "shadow_pacing.h"
 
 #define TAG SERVER_TAG("shadow")
 
@@ -541,6 +542,26 @@ void shadow_subsystem_frame_publish(rdpShadowSubsystem* subsystem)
 {
 	shadow_multiclient_wait(subsystem->updateEvent);
 	shadow_multiclient_publish(subsystem->updateEvent);
+}
+
+UINT32 shadow_subsystem_capture_rate(rdpShadowSubsystem* subsystem, UINT32 current)
+{
+	if (!subsystem || !subsystem->server || !subsystem->server->clients)
+		return current;
+
+	UINT32 suggestions[64] = WINPR_C_ARRAY_INIT;
+	size_t count = 0;
+	wArrayList* clients = subsystem->server->clients;
+	ArrayList_Lock(clients);
+	const size_t n = ArrayList_Count(clients);
+	for (size_t i = 0; (i < n) && (count < ARRAYSIZE(suggestions)); i++)
+	{
+		rdpShadowClient* client = (rdpShadowClient*)ArrayList_GetItem(clients, i);
+		if (client && client->encoder)
+			suggestions[count++] = shadow_encoder_preferred_fps(client->encoder);
+	}
+	ArrayList_Unlock(clients);
+	return shadow_pacing_capture_rate(suggestions, count, current);
 }
 
 void shadow_subsystem_frame_wait(rdpShadowSubsystem* subsystem)

@@ -125,6 +125,10 @@ struct rdp_shadow_encoder
 	UINT64 udpHeldTick;
 	BOOL udpQueueHeld;
 	BOOL everAcked; /* the client acknowledged a frame at least once */
+	/* the last time anything came from the client (shadow_client_gone): the connection's bytes
+	 * read so far then, and when they last grew (ms, 0: not yet looked) */
+	UINT64 heardBytes;
+	UINT64 heardTick;
 	BOOL warnedNoAck;
 	UINT64 statsLogged;
 	SHADOW_GFX_STATS gfxStats; /* the 5 s line */

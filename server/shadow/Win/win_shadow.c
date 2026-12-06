@@ -723,34 +723,13 @@ static DWORD WINAPI win_shadow_subsystem_thread(LPVOID arg)
 			if (copy)
 				win_shadow_surface_copy(subsystem);
 
-			/* Follow the encoder capture rate suggestion, like the X11 and Mac
-			 * subsystems do: shadow_encoder_create_frame_id() lowers the
-			 * preferred fps while frames are still in flight (not yet
-			 * acknowledged by the client). This subsystem hardcoded the
-			 * capture rate and never read the suggestion, so a slow client
-			 * could not throttle the capture and in-flight frames (latency)
-			 * accumulated without bound. Use the lowest suggestion of all
-			 * connected clients. */
-			UINT32 captureFrameRate = UINT32_MAX;
-			ArrayList_Lock(subsystem->base.server->clients);
-			const UINT32 clientCount = ArrayList_Count(subsystem->base.server->clients);
-			for (UINT32 index = 0; index < clientCount; index++)
-			{
-				const rdpShadowClient* client =
-				    (rdpShadowClient*)ArrayList_GetItem(subsystem->base.server->clients, index);
-
-				if (client && client->encoder)
-				{
-					const UINT32 suggestion = shadow_encoder_preferred_fps(client->encoder);
-					if (suggestion < captureFrameRate)
-						captureFrameRate = suggestion;
-				}
-			}
-			ArrayList_Unlock(subsystem->base.server->clients);
-
-			if ((captureFrameRate == UINT32_MAX) || (captureFrameRate < 1))
-				captureFrameRate = subsystem->base.captureFrameRate;
-			subsystem->base.captureFrameRate = captureFrameRate;
+			/* Follow the clients' capture rate suggestions (shadow_encoder_create_frame_id()
+			 * lowers a client's while its frames are in flight): the fastest client's, so that a
+			 * slow or stalled one, which skips frames, does not slow the others. */
+			subsystem->base.captureFrameRate =
+			    shadow_subsystem_capture_rate(&subsystem->base, subsystem->base.captureFrameRate);
+			if (subsystem->base.captureFrameRate < 1)
+				subsystem->base.captureFrameRate = 1;
 
 			dwInterval = 1000 / subsystem->base.captureFrameRate;
 			frameTime += dwInterval;

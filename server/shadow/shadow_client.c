@@ -52,6 +52,7 @@
 #include "shadow_layout.h"
 #include "shadow_rfx_dirty.h"
 #include "shadow_autodetect.h"
+#include "shadow_pacing.h"
 #include "shadow_stats_ipc.h"
 #include "shadow_caps_order.h"
 #if defined(WITH_GFX_AV1)
@@ -4832,6 +4833,42 @@ static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS*
 	encoder->heldSince = 0;
 	return TRUE;
 }
+/* TRUE when the client is gone (shadow_pacing_client_gone): its frames wait for acknowledgements
+ * and nothing came from it for SHADOW_PACING_GONE_MS, on its connection (input, RTT answers) or as
+ * a frame acknowledgement (which a UDP tunnel may carry). Logged once, with what was heard last. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_gone(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	rdpShadowEncoder* encoder = client->encoder;
+	if (!encoder)
+		return FALSE;
+
+	const UINT64 now = GetTickCount64();
+	UINT64 inBytes = 0;
+	if (!freerdp_get_stats(client->context.rdp, &inBytes, nullptr, nullptr, nullptr))
+		return FALSE;
+	if ((encoder->heardTick == 0) || (inBytes != encoder->heardBytes))
+	{
+		encoder->heardBytes = inBytes;
+		encoder->heardTick = now;
+	}
+	const BOOL ackLast = encoder->lastAckTick > encoder->heardTick;
+	const UINT64 heard = ackLast ? encoder->lastAckTick : encoder->heardTick;
+	const UINT32 inFlight = shadow_encoder_inflight_frames(encoder);
+	if (!shadow_pacing_client_gone(now, heard, inFlight, client->suppressOutput,
+	                               SHADOW_PACING_GONE_MS))
+		return FALSE;
+
+	WLog_WARN(TAG,
+	          "Client %s (%s): nothing heard for %" PRIu64 " s (the last: %s), %" PRIu32
+	          " frames in flight: disconnected (it can reconnect)",
+	          client->context.peer ? client->context.peer->hostname : "?",
+	          (client->sockfd >= 0) ? "TCP" : "QUIC", (now - heard) / 1000,
+	          ackLast ? "a frame acknowledgement" : "data on its connection", inFlight);
+	return TRUE;
+}
+
 
 WINPR_ATTR_NODISCARD
 static DWORD WINAPI shadow_client_thread(LPVOID arg)
@@ -4993,6 +5030,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			timeout = MIN(timeout,
 			              shadow_gfx_stats_wait_ms(server->statsIpc != nullptr, server->statsPeriod,
 			                                       client->encoder->statsLogged, GetTickCount64()));
+		/* frames in flight: look at least every second whether the client is gone */
+		if (client->activated && (shadow_encoder_inflight_frames(client->encoder) > 0))
+			timeout = MIN(timeout, 1000);
 		if (inputThread.updatePending)
 			timeout = 0;
 		status = WaitForMultipleObjects(nCount, events, FALSE, timeout);
@@ -5154,6 +5194,11 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			WLog_ERR(TAG, "Failed to check FreeRDP file descriptor");
 			goto fail;
 		}
+		/* a client that stopped reading without closing: TCP does not end it (nothing waits in
+		 * its send queue), so the server does */
+		if (client->activated && shadow_client_gone(client))
+			goto fail;
+
 
 		if (!shadow_client_autodetect_poll(client))
 		{

@@ -827,6 +827,14 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API UINT32 shadow_encoder_inflight_frames(rdpShadowEncoder* encoder);
 
+	/** The capture rate for a subsystem that follows its clients' suggestions
+	 *  (shadow_encoder_preferred_fps()): the highest one of the connected clients, so that a slow
+	 *  or stalled client does not slow the others (it skips frames instead).
+	 *  @param current the rate to keep when no client suggests one
+	 *  @since version 3.34.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API UINT32 shadow_subsystem_capture_rate(rdpShadowSubsystem* subsystem, UINT32 current);
+
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL shadow_screen_resize(rdpShadowScreen* screen);
 
