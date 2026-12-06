@@ -1,0 +1,437 @@
+/*
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * freerdp-shadow-sesman: plugs a client's USB device into vhci-hcd for a shadow server
+ *
+ * Copyright 2026 Cong Zhang
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* struct ucred */
+#endif
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "sesman_usb.h"
+#include "../shadow_usb_helper.h"
+
+#define USBIP_SPEED_SUPER 5
+
+typedef struct
+{
+	int fd; /* -1: a free slot */
+	uid_t uid;
+	pid_t pid;
+	char user[64];
+	int ports[SESMAN_USB_PORTS_MAX];
+	size_t portCount;
+} UsbConn;
+
+typedef struct
+{
+	uid_t uid;
+	uint64_t at[SESMAN_USB_RATE_MAX]; /* the latest attaches, oldest first, 0: none */
+} UsbRate;
+
+struct SesmanUsb
+{
+	char vhci[256];
+	sesman_usb_check_fn peer;
+	sesman_usb_check_fn grant;
+	void* custom;
+	sesman_usb_log_fn log;
+	int listener;
+	UsbConn conns[SESMAN_USB_CONNS_MAX];
+	UsbRate rates[SESMAN_USB_CONNS_MAX];
+};
+
+static void nolog(const char* fmt, ...)
+{
+	(void)fmt;
+}
+
+static uint64_t now_ms(void)
+{
+	struct timespec ts = { 0 };
+	(void)clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ((uint64_t)ts.tv_sec * 1000u) + ((uint64_t)ts.tv_nsec / 1000000u);
+}
+
+SesmanUsb* sesman_usb_new(const char* vhci, sesman_usb_check_fn peer, sesman_usb_check_fn grant,
+                          void* custom, sesman_usb_log_fn log)
+{
+	SesmanUsb* usb = calloc(1, sizeof(SesmanUsb));
+	if (!usb)
+		return NULL;
+	(void)snprintf(usb->vhci, sizeof(usb->vhci), "%s",
+	               vhci ? vhci : "/sys/devices/platform/vhci_hcd.0");
+	usb->peer = peer;
+	usb->grant = grant;
+	usb->custom = custom;
+	usb->log = log ? log : nolog;
+	usb->listener = -1;
+	for (size_t x = 0; x < SESMAN_USB_CONNS_MAX; x++)
+		usb->conns[x].fd = -1;
+	return usb;
+}
+
+static bool sysfs_write(const SesmanUsb* usb, const char* file, const char* text, char* why,
+                        size_t size)
+{
+	char path[320];
+	(void)snprintf(path, sizeof(path), "%s/%s", usb->vhci, file);
+	const int fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+	{
+		(void)snprintf(why, size, "the server cannot open %s: %s", path, strerror(errno));
+		return false;
+	}
+	const size_t len = strlen(text);
+	const ssize_t n = write(fd, text, len);
+	const int err = errno;
+	close(fd);
+	if (n != (ssize_t)len)
+	{
+		(void)snprintf(why, size, "the server could not write '%s' to %s: %s", text, path,
+		               (n < 0) ? strerror(err) : "short write");
+		return false;
+	}
+	return true;
+}
+
+static void unplug(SesmanUsb* usb, UsbConn* c, size_t index)
+{
+	char text[16];
+	char why[300] = "";
+	(void)snprintf(text, sizeof(text), "%d", c->ports[index]);
+	if (sysfs_write(usb, "detach", text, why, sizeof(why)))
+		usb->log("USB: %s (shadow pid %d): vhci port %d unplugged", c->user, (int)c->pid,
+		         c->ports[index]);
+	else
+		usb->log("USB: %s (shadow pid %d): %s", c->user, (int)c->pid, why);
+	c->ports[index] = c->ports[--c->portCount];
+}
+
+static void conn_close(SesmanUsb* usb, UsbConn* c, bool detach)
+{
+	while (detach && (c->portCount > 0))
+		unplug(usb, c, c->portCount - 1);
+	c->portCount = 0;
+	if (c->fd >= 0)
+		close(c->fd);
+	c->fd = -1;
+}
+
+void sesman_usb_free(SesmanUsb* usb)
+{
+	if (!usb)
+		return;
+	for (size_t x = 0; x < SESMAN_USB_CONNS_MAX; x++)
+		conn_close(usb, &usb->conns[x], true);
+	if (usb->listener >= 0)
+		close(usb->listener);
+	free(usb);
+}
+
+void sesman_usb_close_after_fork(SesmanUsb* usb)
+{
+	if (!usb)
+		return;
+	for (size_t x = 0; x < SESMAN_USB_CONNS_MAX; x++)
+		conn_close(usb, &usb->conns[x], false);
+	if (usb->listener >= 0)
+		close(usb->listener);
+	usb->listener = -1;
+}
+
+int sesman_usb_listen(SesmanUsb* usb, const char* path)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	if (!usb || !path || (strlen(path) >= sizeof(addr.sun_path)))
+		return -1;
+	strcpy(addr.sun_path, path);
+	const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0)
+		return -1;
+	(void)unlink(path);
+	const mode_t old = umask(0);
+	const int rc = bind(fd, (struct sockaddr*)&addr, sizeof(addr));
+	umask(old);
+	if ((rc < 0) || (chmod(path, 0666) < 0) || (listen(fd, 16) < 0))
+	{
+		close(fd);
+		return -1;
+	}
+	usb->listener = fd;
+	return fd;
+}
+
+size_t sesman_usb_fds(const SesmanUsb* usb, int* fds, size_t max)
+{
+	size_t n = 0;
+	if (!usb)
+		return 0;
+	if ((usb->listener >= 0) && (n < max))
+		fds[n++] = usb->listener;
+	for (size_t x = 0; (x < SESMAN_USB_CONNS_MAX) && (n < max); x++)
+	{
+		if (usb->conns[x].fd >= 0)
+			fds[n++] = usb->conns[x].fd;
+	}
+	return n;
+}
+
+int sesman_usb_free_port(const char* vhci, int speed, const int* taken, size_t count)
+{
+	char path[320];
+	(void)snprintf(path, sizeof(path), "%s/status", vhci);
+	FILE* f = fopen(path, "re");
+	if (!f)
+		return -1;
+	const char* want = (speed == USBIP_SPEED_SUPER) ? "ss" : "hs";
+	char line[256];
+	int port = -1;
+	while ((port < 0) && fgets(line, sizeof(line), f))
+	{
+		char hub[8] = "";
+		int p = 0;
+		int state = 0;
+		/* "hs  0000 004 000 00000000 000000 0-0": 004 is VDEV_ST_NULL, a free port */
+		if ((sscanf(line, "%7s %d %d", hub, &p, &state) != 3) || (strcmp(hub, want) != 0) ||
+		    (state != 4))
+			continue;
+		bool used = false;
+		for (size_t x = 0; x < count; x++)
+			used = used || (taken[x] == p);
+		if (!used)
+			port = p;
+	}
+	(void)fclose(f);
+	return port;
+}
+
+/* every port some connection holds: one a free status line still shows may be on its way */
+static size_t taken_ports(const SesmanUsb* usb, int* out, size_t max)
+{
+	size_t n = 0;
+	for (size_t x = 0; x < SESMAN_USB_CONNS_MAX; x++)
+	{
+		const UsbConn* c = &usb->conns[x];
+		for (size_t y = 0; (c->fd >= 0) && (y < c->portCount) && (n < max); y++)
+			out[n++] = c->ports[y];
+	}
+	return n;
+}
+
+static bool rate_ok(SesmanUsb* usb, uid_t uid)
+{
+	const uint64_t now = now_ms();
+	UsbRate* r = NULL;
+	UsbRate* oldest = &usb->rates[0];
+	for (size_t x = 0; x < SESMAN_USB_CONNS_MAX; x++)
+	{
+		UsbRate* e = &usb->rates[x];
+		if ((e->at[SESMAN_USB_RATE_MAX - 1] != 0) && (e->uid == uid))
+			r = e;
+		if (e->at[SESMAN_USB_RATE_MAX - 1] < oldest->at[SESMAN_USB_RATE_MAX - 1])
+			oldest = e;
+	}
+	if (!r)
+	{
+		r = oldest;
+		memset(r, 0, sizeof(*r));
+		r->uid = uid;
+	}
+	if ((r->at[0] != 0) && (now - r->at[0] < SESMAN_USB_RATE_MS))
+		return false;
+	memmove(&r->at[0], &r->at[1], sizeof(r->at[0]) * (SESMAN_USB_RATE_MAX - 1));
+	r->at[SESMAN_USB_RATE_MAX - 1] = now ? now : 1;
+	return true;
+}
+
+static void attach(SesmanUsb* usb, UsbConn* c, const char* line, int sock, char* answer,
+                   size_t size)
+{
+	int speed = 0;
+	unsigned long devid = 0;
+	char ids[16] = "";
+	char why[300] = "";
+	if ((sock < 0) || (sscanf(line, "ATTACH %d %lu %15s", &speed, &devid, ids) != 3) ||
+	    (speed < 1) || (speed > USBIP_SPEED_SUPER) || (devid > UINT32_MAX))
+	{
+		(void)snprintf(answer, size, "NO the request is malformed");
+		return;
+	}
+	if (!usb->grant || !usb->grant(usb->custom, c->uid, c->pid, why, sizeof(why)))
+	{
+		(void)snprintf(answer, size, "NO %s", why[0] ? why : "no grant");
+		usb->log("USB: %s (shadow pid %d) refused %s: %s", c->user, (int)c->pid, ids,
+		         why[0] ? why : "no grant");
+		return;
+	}
+	if (c->portCount >= SESMAN_USB_PORTS_MAX)
+	{
+		(void)snprintf(answer, size, "NO this session has %d devices plugged in already",
+		               SESMAN_USB_PORTS_MAX);
+		return;
+	}
+	if (!rate_ok(usb, c->uid))
+	{
+		(void)snprintf(answer, size, "NO more than %d devices in %u s: wait a little",
+		               SESMAN_USB_RATE_MAX, SESMAN_USB_RATE_MS / 1000u);
+		usb->log("USB: %s (shadow pid %d) refused %s: rate limit", c->user, (int)c->pid, ids);
+		return;
+	}
+	int taken[SESMAN_USB_CONNS_MAX * SESMAN_USB_PORTS_MAX];
+	const size_t count = taken_ports(usb, taken, sizeof(taken) / sizeof(taken[0]));
+	const int port = sesman_usb_free_port(usb->vhci, speed, taken, count);
+	if (port < 0)
+	{
+		(void)snprintf(answer, size, "NO no free vhci port (is vhci-hcd loaded?)");
+		usb->log("USB: %s (shadow pid %d) refused %s: no free port on %s", c->user, (int)c->pid,
+		         ids, usb->vhci);
+		return;
+	}
+	/* "<port> <sockfd> <devid> <speed>": the fd number is ours; vhci-hcd takes its own
+	 * reference to the socket, ours is closed by the caller */
+	char text[64];
+	(void)snprintf(text, sizeof(text), "%d %d %lu %d", port, sock, devid, speed);
+	if (!sysfs_write(usb, "attach", text, why, sizeof(why)))
+	{
+		(void)snprintf(answer, size, "NO %s", why);
+		usb->log("USB: %s (shadow pid %d) %s: %s", c->user, (int)c->pid, ids, why);
+		return;
+	}
+	c->ports[c->portCount++] = port;
+	(void)snprintf(answer, size, "OK %d", port);
+	usb->log("USB: %s (shadow pid %d) attached %s on vhci port %d", c->user, (int)c->pid, ids,
+	         port);
+}
+
+static void detach(SesmanUsb* usb, UsbConn* c, const char* line, char* answer, size_t size)
+{
+	int port = -1;
+	if (sscanf(line, "DETACH %d", &port) != 1)
+	{
+		(void)snprintf(answer, size, "NO the request is malformed");
+		return;
+	}
+	for (size_t x = 0; x < c->portCount; x++)
+	{
+		if (c->ports[x] == port)
+		{
+			unplug(usb, c, x);
+			(void)snprintf(answer, size, "OK");
+			return;
+		}
+	}
+	(void)snprintf(answer, size, "NO port %d is not this session's", port);
+	usb->log("USB: %s (shadow pid %d) asked to unplug port %d, not its own: refused", c->user,
+	         (int)c->pid, port);
+}
+
+static void accept_one(SesmanUsb* usb)
+{
+	/* non-blocking: a shadow server that sends and never reads stalls nobody but itself */
+	const int fd = accept4(usb->listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+	if (fd < 0)
+		return;
+	struct ucred cred = { 0 };
+	socklen_t len = sizeof(cred);
+	char why[300] = "";
+	UsbConn* slot = NULL;
+	for (size_t x = 0; (x < SESMAN_USB_CONNS_MAX) && !slot; x++)
+		slot = (usb->conns[x].fd < 0) ? &usb->conns[x] : NULL;
+	if ((getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0) || !slot)
+	{
+		close(fd);
+		return;
+	}
+	if (!usb->peer || !usb->peer(usb->custom, cred.uid, cred.pid, why, sizeof(why)))
+	{
+		char answer[SHADOW_USB_HELPER_LINE];
+		(void)snprintf(answer, sizeof(answer), "NO %s", why[0] ? why : "not a shadow server");
+		(void)shadow_usb_helper_send(fd, answer, -1);
+		usb->log("USB: uid %u pid %d refused: %s", (unsigned)cred.uid, (int)cred.pid,
+		         why[0] ? why : "not a shadow server");
+		close(fd);
+		return;
+	}
+	memset(slot, 0, sizeof(*slot));
+	slot->fd = fd;
+	slot->uid = cred.uid;
+	slot->pid = cred.pid;
+	struct passwd pw;
+	struct passwd* found = NULL;
+	char buf[4096];
+	if ((getpwuid_r(cred.uid, &pw, buf, sizeof(buf), &found) == 0) && found)
+		(void)snprintf(slot->user, sizeof(slot->user), "%s", pw.pw_name);
+	else
+		(void)snprintf(slot->user, sizeof(slot->user), "uid %u", (unsigned)cred.uid);
+}
+
+void sesman_usb_ready(SesmanUsb* usb, int fd)
+{
+	if (!usb || (fd < 0))
+		return;
+	if (fd == usb->listener)
+	{
+		accept_one(usb);
+		return;
+	}
+	UsbConn* c = NULL;
+	for (size_t x = 0; (x < SESMAN_USB_CONNS_MAX) && !c; x++)
+		c = (usb->conns[x].fd == fd) ? &usb->conns[x] : NULL;
+	if (!c)
+		return;
+
+	char line[SHADOW_USB_HELPER_LINE];
+	int sock = -1;
+	if (!shadow_usb_helper_recv(fd, line, sizeof(line), &sock))
+	{
+		/* the session ended (or the shadow server did): its devices go with it */
+		conn_close(usb, c, true);
+		return;
+	}
+	char answer[SHADOW_USB_HELPER_LINE];
+	char why[300] = "";
+	if (strncmp(line, "ATTACH ", 7) == 0)
+		attach(usb, c, line, sock, answer, sizeof(answer));
+	else if (strncmp(line, "DETACH ", 7) == 0)
+		detach(usb, c, line, answer, sizeof(answer));
+	else if (strcmp(line, "PING") == 0)
+	{
+		if (usb->grant && usb->grant(usb->custom, c->uid, c->pid, why, sizeof(why)))
+			(void)snprintf(answer, sizeof(answer), "OK %s may attach devices", c->user);
+		else
+			(void)snprintf(answer, sizeof(answer), "NO %s", why[0] ? why : "no grant");
+	}
+	else
+		(void)snprintf(answer, sizeof(answer), "NO unknown request");
+	if (sock >= 0)
+		close(sock);
+	if (!shadow_usb_helper_send(fd, answer, -1))
+		conn_close(usb, c, true);
+}

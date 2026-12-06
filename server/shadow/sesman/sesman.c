@@ -67,6 +67,8 @@
 #include "sesman_bind.h"
 #include "sesman_env.h"
 #include "sesman_peer.h"
+#include "sesman_usb.h"
+#include "../shadow_usb_helper.h"
 #include "sesman_tcp.h"
 #if defined(WITH_SESMAN_QUIC)
 #include "sesman_quic.h"
@@ -139,6 +141,10 @@ typedef struct
 	char quicAddress[16 + SESMAN_BIND_MAX * (SESMAN_BIND_HOST_MAX + 3)];
 	SesmanBindList binds;      /* --bind's addresses (one for any without it) */
 	SesmanMissing missing;     /* --missing-address: an address that cannot be bound yet */
+	bool usb;                  /* plugs in the clients' USB devices for the shadow servers */
+	const char* usbUsers;      /* --usb-users: also these users, besides SESMAN_USB_GROUP's */
+	const char* usbVhci;       /* --usb-vhci: vhci-hcd's sysfs folder (tests) */
+	const char* usbSocket;     /* --usb-socket: where the shadow servers ask (tests) */
 } Config;
 
 static void logmsg(const char* fmt, ...)
@@ -1057,6 +1063,10 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	char env[SESMAN_ENV_MAX][SESMAN_ENV_LEN];
 	const size_t envCount = sesman_shadow_env(environ, env, SESMAN_ENV_MAX, env_dropped);
 
+	/* USB from clients: the shadow server asks us to plug devices in (sesman_usb.h) */
+	char usbEnv[160];
+	(void)snprintf(usbEnv, sizeof(usbEnv), "--setenv=" SHADOW_USB_HELPER_ENV "=%s",
+	               cfg->usb ? cfg->usbSocket : "");
 	char* argv[32 + 16 + SESMAN_ENV_MAX] = { "systemd-run",
 		                                     machine,
 		                                     "--user",
@@ -1064,8 +1074,9 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 		                                     "--collect",
 		                                     "--unit=" SHADOW_UNIT,
 		                                     "--setenv=WLOG_APPENDER=journald",
+		                                     usbEnv,
 		                                     virtualMonitor };
-	int argc = 8;
+	int argc = 9;
 	argv[argc++] = headless;
 	if (wayland[0])
 		argv[argc++] = wayland;
@@ -2016,6 +2027,143 @@ static void quic_door_read(int fd)
 }
 #endif
 
+/* ---------------------------------------------------------------------- */
+/* USB from clients (sesman_usb.h)                                         */
+/* ---------------------------------------------------------------------- */
+
+static SesmanUsb* g_usb;
+
+/* Only a shadow server we started asks: the installed program, in the unit we start in the
+ * user's manager. Read as root: /proc/<pid>/exe of another user. */
+static bool usb_peer(void* custom, uid_t uid, pid_t pid, char* why, size_t size)
+{
+	const Config* cfg = custom;
+	char link[64];
+	char exe[PATH_MAX];
+	(void)snprintf(link, sizeof(link), "/proc/%d/exe", (int)pid);
+	const ssize_t n = readlink(link, exe, sizeof(exe) - 1);
+	if (n <= 0)
+	{
+		(void)snprintf(why, size, "pid %d: its program cannot be read", (int)pid);
+		return false;
+	}
+	exe[n] = '\0';
+	char* deleted = strstr(exe, " (deleted)"); /* an update replaced it on disk */
+	if (deleted)
+		*deleted = '\0';
+	char want[PATH_MAX];
+	if (!realpath(cfg->shadow, want) || (strcmp(exe, want) != 0))
+	{
+		(void)snprintf(why, size, "pid %d is %s, not the shadow server %s", (int)pid, exe,
+		               cfg->shadow);
+		return false;
+	}
+
+	char path[64];
+	(void)snprintf(path, sizeof(path), "/proc/%d/cgroup", (int)pid);
+	FILE* f = fopen(path, "re");
+	char line[512] = "";
+	if (f)
+	{
+		/* the unified hierarchy's line, "0::/user.slice/.../user@<uid>.service/.../<unit>" */
+		while (fgets(line, sizeof(line), f) && (strncmp(line, "0::", 3) != 0))
+			line[0] = '\0';
+		(void)fclose(f);
+	}
+	line[strcspn(line, "\n")] = '\0';
+	char manager[64];
+	(void)snprintf(manager, sizeof(manager), "/user@%u.service/", (unsigned)uid);
+	const char* unit = "/" SHADOW_UNIT ".service";
+	const size_t len = strlen(line);
+	if (!strstr(line, manager) || (len < strlen(unit)) ||
+	    (strcmp(line + len - strlen(unit), unit) != 0))
+	{
+		(void)snprintf(why, size, "pid %d is not in the unit %s of uid %u (%s)", (int)pid,
+		               SHADOW_UNIT ".service", (unsigned)uid, line);
+		return false;
+	}
+	return true;
+}
+
+static bool name_in_list(const char* list, const char* name)
+{
+	const size_t len = strlen(name);
+	for (const char* p = list; p && *p;)
+	{
+		const size_t n = strcspn(p, ", ");
+		if ((n == len) && (strncmp(p, name, n) == 0))
+			return true;
+		p += n;
+		p += strspn(p, ", ");
+	}
+	return false;
+}
+
+/* The group database NOW, not the groups of any process: a user added to the group is served at
+ * the next device, with no sign-out */
+static bool usb_grant(void* custom, uid_t uid, pid_t pid, char* why, size_t size)
+{
+	const Config* cfg = custom;
+	(void)pid;
+	struct passwd pw;
+	struct passwd* found = NULL;
+	char buf[4096];
+	if ((getpwuid_r(uid, &pw, buf, sizeof(buf), &found) != 0) || !found)
+	{
+		(void)snprintf(why, size, "uid %u has no account", (unsigned)uid);
+		return false;
+	}
+	if (name_in_list(cfg->usbUsers, pw.pw_name))
+		return true;
+	const struct group* gr = getgrnam(SESMAN_USB_GROUP);
+	if (gr)
+	{
+		gid_t groups[256];
+		int n = 256;
+		if (getgrouplist(pw.pw_name, pw.pw_gid, groups, &n) >= 0)
+		{
+			for (int x = 0; x < n; x++)
+			{
+				if (groups[x] == gr->gr_gid)
+					return true;
+			}
+		}
+	}
+	(void)snprintf(why, size, "%s may not attach devices on this server (group %s)", pw.pw_name,
+	               SESMAN_USB_GROUP);
+	return false;
+}
+
+static void usb_start(Config* cfg)
+{
+	if (!cfg->usb)
+		return;
+	g_usb = sesman_usb_new(cfg->usbVhci, usb_peer, usb_grant, cfg, logmsg);
+	if (g_usb)
+	{
+		/* the socket's folder: root's, readable by all (the socket itself is 0666) */
+		char dir[256];
+		(void)snprintf(dir, sizeof(dir), "%s", cfg->usbSocket);
+		char* slash = strrchr(dir, '/');
+		if (slash && (slash != dir))
+		{
+			*slash = '\0';
+			(void)mkdir(dir, 0755);
+		}
+		if (sesman_usb_listen(g_usb, cfg->usbSocket) >= 0)
+		{
+			logmsg("USB from clients: shadow servers ask on %s (users of group %s%s%s)",
+			       cfg->usbSocket, SESMAN_USB_GROUP, cfg->usbUsers ? ", and " : "",
+			       cfg->usbUsers ? cfg->usbUsers : "");
+			return;
+		}
+		logmsg("USB from clients: cannot listen on %s: %s", cfg->usbSocket, strerror(errno));
+		sesman_usb_free(g_usb);
+		g_usb = NULL;
+	}
+	cfg->usb = false;
+}
+
 static void usage(const char* self)
 {
 	fprintf(
@@ -2048,6 +2196,9 @@ static void usage(const char* self)
 	    "                           manager refuses QUIC, the client goes to TCP at once. One\n"
 	    "                           user at a time: the first one's server serves it, the\n"
 	    "                           others stay on TCP\n"
+	    "  --usb-users <user>[,...] may also plug in USB devices from their clients (besides\n"
+	    "                           the group " SESMAN_USB_GROUP ", read at each device)\n"
+	    "  --no-usb                 no USB from clients through the session manager\n"
 	    "%s",
 	    self, UDP_USAGE);
 }
@@ -2057,7 +2208,9 @@ int main(int argc, char** argv)
 	Config cfg = { .port = "3389",
 		           .shadow = SESMAN_SHADOW,
 		           .headlessSize = "1920x1080",
-		           .tcpCongestion = "system" };
+		           .tcpCongestion = "system",
+		           .usb = true,
+		           .usbSocket = SHADOW_USB_HELPER_SOCKET };
 	static const struct option options[] = { { "port", required_argument, NULL, 'p' },
 		                                     { "bind", required_argument, NULL, 'b' },
 		                                     { "socket", required_argument, NULL, 'u' },
@@ -2070,6 +2223,10 @@ int main(int argc, char** argv)
 		                                     { "tcp-congestion", required_argument, NULL, 'C' },
 		                                     { "quic", optional_argument, NULL, 'Q' },
 		                                     { "missing-address", required_argument, NULL, 'M' },
+		                                     { "usb-users", required_argument, NULL, 'S' },
+		                                     { "usb-vhci", required_argument, NULL, 'V' },
+		                                     { "usb-socket", required_argument, NULL, 'K' },
+		                                     { "no-usb", no_argument, NULL, 'N' },
 		                                     { "help", no_argument, NULL, 'h' },
 		                                     { NULL, 0, NULL, 0 } };
 	bool tcpAsked = false;
@@ -2107,6 +2264,18 @@ int main(int argc, char** argv)
 					logmsg("--headless-desktop '%s': gnome, plasma (kde) or sway", optarg);
 					return 2;
 				}
+				break;
+			case 'S':
+				cfg.usbUsers = optarg;
+				break;
+			case 'V':
+				cfg.usbVhci = optarg;
+				break;
+			case 'K':
+				cfg.usbSocket = optarg;
+				break;
+			case 'N':
+				cfg.usb = false;
 				break;
 			case 'C':
 				if (!sesman_tcp_cc_valid(optarg))
@@ -2339,12 +2508,14 @@ int main(int argc, char** argv)
 	}
 #endif
 
+	usb_start(&cfg);
 	uint64_t nextTry = now_ms() + SESMAN_BIND_RETRY_S * 1000u;
 	for (;;)
 	{
 		/* the listeners, and with --udp the connections' control sockets */
-		struct pollfd fds[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX];
-		size_t slotOf[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX];
+		struct pollfd
+		    fds[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX + SESMAN_USB_CONNS_MAX + 1];
+		size_t slotOf[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX + SESMAN_USB_CONNS_MAX + 1];
 		nfds_t n = 0;
 		for (size_t x = 0; x < ls.count; x++)
 		{
@@ -2374,6 +2545,16 @@ int main(int argc, char** argv)
 			fds[n++] = (struct pollfd){ .fd = g_quicDoor.fd[x], .events = POLLIN };
 		}
 #endif
+		const nfds_t doors = n;
+		{
+			int usbFds[SESMAN_USB_CONNS_MAX + 1];
+			const size_t count = sesman_usb_fds(g_usb, usbFds, SESMAN_USB_CONNS_MAX + 1);
+			for (size_t x = 0; x < count; x++)
+			{
+				slotOf[n] = x;
+				fds[n++] = (struct pollfd){ .fd = usbFds[x], .events = POLLIN };
+			}
+		}
 		const bool waits = listeners_waiting(&ls);
 		const uint64_t now = now_ms();
 		int timeout = !waits ? -1 : (now >= nextTry) ? 0 : (int)(nextTry - now);
@@ -2398,8 +2579,11 @@ int main(int argc, char** argv)
 			if (fds[x].revents)
 				udp_slot_ready(udp, &g_udpSlots[slotOf[x]]);
 #endif
+		for (nfds_t x = doors; x < n; x++)
+			if (fds[x].revents)
+				sesman_usb_ready(g_usb, fds[x].fd);
 #if defined(WITH_SESMAN_QUIC)
-		for (nfds_t x = relays; x < n; x++)
+		for (nfds_t x = relays; x < doors; x++)
 			if (fds[x].revents & POLLIN)
 				quic_door_read(fds[x].fd);
 		quic_door_tick(&g_quicDoor, &cfg);
@@ -2467,6 +2651,7 @@ int main(int argc, char** argv)
 			if (pid == 0)
 			{
 				listeners_close(&ls);
+				sesman_usb_close_after_fork(g_usb);
 #if defined(WITH_SHADOW_SESMAN_UDP)
 				/* none of the parent's UDP is the child's: the shared UDP socket (it runs as the
 				 * user soon) and the other connections' control sockets */

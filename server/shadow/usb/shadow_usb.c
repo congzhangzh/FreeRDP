@@ -34,6 +34,10 @@
 #include <freerdp/server/urbdrc.h>
 
 #include "shadow_usb.h"
+#include "../shadow_usb_helper.h"
+#include "../shadow_client.h"
+
+#include <freerdp/channels/astats.h>
 
 #define TAG SERVER_TAG("shadow.usb")
 
@@ -77,6 +81,8 @@ static BOOL usb_enabled(void)
 #if defined(__linux__)
 
 #include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -132,6 +138,11 @@ typedef struct
 	UINT32 nextRequestId;
 	char vhci[256];
 	char* allow;
+	char helper[108]; /* the session manager's socket (FREERDP_SHADOW_USB_HELPER), "": none */
+	int helperConn;   /* this session's connection to it, -1: none yet */
+	CRITICAL_SECTION helperLock;
+	BOOL helperLockReady;
+	char refused[SHADOW_USB_HELPER_LINE]; /* the last reason told, so each is told once */
 } UsbClient;
 
 static struct
@@ -164,10 +175,12 @@ static BOOL sysfs_write(const char* dir, const char* file, const char* text)
 	FILE* fp = fopen(path, "w");
 	if (!fp)
 	{
+		const int err = errno; /* the caller reads it: the log must not change it */
 		WLog_ERR(TAG,
 		         "%s: %s. USB from clients needs vhci-hcd loaded and write access to its attach "
 		         "and detach files for this server's user (the host's admin turns it on: README)",
-		         path, strerror(errno));
+		         path, strerror(err));
+		errno = err;
 		return FALSE;
 	}
 	const BOOL ok = (fputs(text, fp) >= 0);
@@ -207,6 +220,104 @@ static int vhci_free_port(const char* vhci)
 	return port;
 }
 
+/* Once per cause and session: why a device was not plugged in */
+static void usb_refused(UsbClient* uc, const char* why)
+{
+	if (strcmp(uc->refused, why) == 0)
+		return;
+	(void)_snprintf(uc->refused, sizeof(uc->refused), "%s", why);
+	WLog_WARN(TAG, "USB: %s", why);
+	/* and on the client, once: never a silent refusal */
+	char text[SHADOW_USB_HELPER_LINE + 8] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(text, sizeof(text), "USB: %s", why);
+	shadow_client_notice(uc->client, ASTATS_NOTICE_USB, text);
+}
+
+/* Started by the session manager: it plugs the device in (it is root, we need no write access to
+ * vhci-hcd). "OK <port>" -> port, else -1 and the reason told once. */
+static int helper_attach(UsbClient* uc, ShadowUsbDevice* dev, int sock, int speed)
+{
+	char line[SHADOW_USB_HELPER_LINE] = WINPR_C_ARRAY_INIT;
+	char answer[SHADOW_USB_HELPER_LINE] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(line, sizeof(line), "ATTACH %d %" PRIu32 " %04" PRIx16 ":%04" PRIx16, speed,
+	                (UINT32)((1u << 16) | (dev->UsbDevice & 0xFFFF)), dev->vid, dev->pid);
+	int port = -1;
+	EnterCriticalSection(&uc->helperLock);
+	if (uc->helperConn < 0)
+		uc->helperConn = shadow_usb_helper_connect(uc->helper);
+	if (uc->helperConn < 0)
+	{
+		(void)_snprintf(answer, sizeof(answer),
+		                "the session manager does not answer on %s (%s): devices cannot be "
+		                "plugged in",
+		                uc->helper, strerror(errno));
+	}
+	else if (shadow_usb_helper_request(uc->helperConn, line, sock, answer, sizeof(answer)))
+		port = atoi(answer + 2);
+	else if (!answer[0])
+	{
+		(void)_snprintf(answer, sizeof(answer), "NO the session manager closed the connection");
+		(void)close(uc->helperConn);
+		uc->helperConn = -1;
+	}
+	LeaveCriticalSection(&uc->helperLock);
+	if (port < 0)
+		usb_refused(uc, (strncmp(answer, "NO ", 3) == 0) ? answer + 3 : answer);
+	return port;
+}
+
+static BOOL helper_detach(UsbClient* uc, int port)
+{
+	char line[32] = WINPR_C_ARRAY_INIT;
+	char answer[SHADOW_USB_HELPER_LINE] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(line, sizeof(line), "DETACH %d", port);
+	EnterCriticalSection(&uc->helperLock);
+	const BOOL ok = (uc->helperConn >= 0) &&
+	                shadow_usb_helper_request(uc->helperConn, line, -1, answer, sizeof(answer));
+	LeaveCriticalSection(&uc->helperLock);
+	if (!ok)
+		WLog_WARN(TAG, "USB: port %d: %s", port, answer[0] ? answer : "no session manager");
+	return ok;
+}
+
+/* Without the session manager this server writes vhci-hcd itself, as its user, with the groups
+ * its process got at login: why that was refused, in words for the user */
+static void usb_access_reason(char* why, size_t size, const char* path, int err)
+{
+	struct passwd pw = WINPR_C_ARRAY_INIT;
+	struct passwd* found = nullptr;
+	char buf[4096] = WINPR_C_ARRAY_INIT;
+	const struct group* gr = getgrnam(SHADOW_USB_GROUP);
+	if ((getpwuid_r(getuid(), &pw, buf, sizeof(buf), &found) != 0) || !found || !gr)
+	{
+		(void)_snprintf(why, size, "this server may not write %s (%s)", path, strerror(err));
+		return;
+	}
+	BOOL inDatabase = FALSE;
+	gid_t groups[256] = WINPR_C_ARRAY_INIT;
+	int n = ARRAYSIZE(groups);
+	if (getgrouplist(pw.pw_name, pw.pw_gid, groups, &n) >= 0)
+	{
+		for (int x = 0; x < n; x++)
+			inDatabase = inDatabase || (groups[x] == gr->gr_gid);
+	}
+	BOOL inProcess = (getegid() == gr->gr_gid);
+	n = getgroups(ARRAYSIZE(groups), groups);
+	for (int x = 0; x < n; x++)
+		inProcess = inProcess || (groups[x] == gr->gr_gid);
+
+	if (inDatabase && !inProcess)
+		(void)_snprintf(why, size,
+		                "%s was added after this login; reboot or run `loginctl terminate-user "
+		                "%s` (it ends all of %s's sessions), then connect again",
+		                SHADOW_USB_GROUP, pw.pw_name, pw.pw_name);
+	else if (!inDatabase)
+		(void)_snprintf(why, size, "%s may not attach devices on this server (group %s)",
+		                pw.pw_name, SHADOW_USB_GROUP);
+	else
+		(void)_snprintf(why, size, "this server may not write %s (%s)", path, strerror(err));
+}
+
 static BOOL vhci_attach(UsbClient* uc, ShadowUsbDevice* dev, BOOL highSpeed)
 {
 	int sv[2] = { -1, -1 };
@@ -216,20 +327,41 @@ static BOOL vhci_attach(UsbClient* uc, ShadowUsbDevice* dev, BOOL highSpeed)
 		return FALSE;
 	}
 
-	const int port = vhci_free_port(uc->vhci);
-	if (port < 0)
+	const int speed = highSpeed ? USBIP_SPEED_HIGH : USBIP_SPEED_FULL;
+	int port = -1;
+	if (uc->helper[0])
 	{
-		WLog_ERR(TAG, "no free port on %s", uc->vhci);
-		goto fail;
+		port = helper_attach(uc, dev, sv[1], speed);
+		if (port < 0)
+			goto fail;
 	}
+	else
+	{
+		port = vhci_free_port(uc->vhci);
+		if (port < 0)
+		{
+			WLog_ERR(TAG, "no free port on %s", uc->vhci);
+			goto fail;
+		}
 
-	/* "<port> <sockfd> <devid> <speed>": vhci-hcd takes its own reference to the socket */
-	char text[64] = WINPR_C_ARRAY_INIT;
-	(void)_snprintf(text, sizeof(text), "%d %d %" PRIu32 " %d", port, sv[1],
-	                (UINT32)((1u << 16) | (dev->UsbDevice & 0xFFFF)),
-	                highSpeed ? USBIP_SPEED_HIGH : USBIP_SPEED_FULL);
-	if (!sysfs_write(uc->vhci, "attach", text))
-		goto fail;
+		/* "<port> <sockfd> <devid> <speed>": vhci-hcd takes its own reference to the socket */
+		char text[64] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(text, sizeof(text), "%d %d %" PRIu32 " %d", port, sv[1],
+		                (UINT32)((1u << 16) | (dev->UsbDevice & 0xFFFF)), speed);
+		if (!sysfs_write(uc->vhci, "attach", text))
+		{
+			const int err = errno;
+			if ((err == EACCES) || (err == EPERM))
+			{
+				char path[320] = WINPR_C_ARRAY_INIT;
+				char why[SHADOW_USB_HELPER_LINE] = WINPR_C_ARRAY_INIT;
+				(void)_snprintf(path, sizeof(path), "%s/attach", uc->vhci);
+				usb_access_reason(why, sizeof(why), path, err);
+				usb_refused(uc, why);
+			}
+			goto fail;
+		}
+	}
 
 	(void)close(sv[1]);
 	const int flags = fcntl(sv[0], F_GETFL);
@@ -238,8 +370,8 @@ static BOOL vhci_attach(UsbClient* uc, ShadowUsbDevice* dev, BOOL highSpeed)
 	dev->port = port;
 	dev->attached = TRUE;
 	dev->sockEvent = CreateFileDescriptorEvent(nullptr, FALSE, FALSE, dev->sock, WINPR_FD_READ);
-	WLog_INFO(TAG, "device %04" PRIx16 ":%04" PRIx16 " plugged into %s port %d", dev->vid, dev->pid,
-	          uc->vhci, port);
+	WLog_INFO(TAG, "device %04" PRIx16 ":%04" PRIx16 " plugged into %s port %d%s", dev->vid,
+	          dev->pid, uc->vhci, port, uc->helper[0] ? " by the session manager" : "");
 	return dev->sockEvent != nullptr;
 
 fail:
@@ -270,7 +402,7 @@ static void device_unplug(UsbClient* uc, ShadowUsbDevice* dev)
 	{
 		char text[16] = WINPR_C_ARRAY_INIT;
 		(void)_snprintf(text, sizeof(text), "%d", dev->port);
-		if (sysfs_write(uc->vhci, "detach", text))
+		if (uc->helper[0] ? helper_detach(uc, dev->port) : sysfs_write(uc->vhci, "detach", text))
 			WLog_INFO(TAG, "device %04" PRIx16 ":%04" PRIx16 " unplugged from port %d", dev->vid,
 			          dev->pid, dev->port);
 		dev->attached = FALSE;
@@ -823,6 +955,11 @@ static void usb_client_free(UsbClient* uc)
 	if (uc->stop)
 		(void)CloseHandle(uc->stop);
 	free(uc->allow);
+	/* the session manager unplugs what this connection still holds */
+	if (uc->helperConn >= 0)
+		(void)close(uc->helperConn);
+	if (uc->helperLockReady)
+		DeleteCriticalSection(&uc->helperLock);
 	free(uc);
 }
 
@@ -861,6 +998,12 @@ BOOL shadow_usb_client_init(rdpShadowClient* client)
 	                (vhci && *vhci) ? vhci : "/sys/devices/platform/vhci_hcd.0");
 	const char* allow = getenv("FREERDP_SHADOW_USB_ALLOW");
 	uc->allow = _strdup(allow ? allow : "");
+	const char* helper = getenv(SHADOW_USB_HELPER_ENV);
+	(void)_snprintf(uc->helper, sizeof(uc->helper), "%s", helper ? helper : "");
+	uc->helperConn = -1;
+	uc->helperLockReady = InitializeCriticalSectionAndSpinCount(&uc->helperLock, 4000);
+	if (!uc->helperLockReady)
+		goto fail;
 	uc->devices = ArrayList_New(FALSE);
 	uc->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	uc->urbdrc = urbdrc_server_context_new(client->vcm);
