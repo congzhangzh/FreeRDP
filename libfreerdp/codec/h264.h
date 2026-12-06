@@ -158,6 +158,13 @@ extern "C"
 	 *  GeForce RTX 5070 Laptop GPU"), for the decoder choice's line; nothing outside a choice */
 	FREERDP_LOCAL void h264_decoder_text(H264_CONTEXT* h264, WINPR_FORMAT_ARG const char* fmt, ...);
 
+	/** /codec-list: whether a backend of list 2 ("VA-API", "Kvazaar") encodes a form, by the same
+	 *  try as a session's, then closed again
+	 *  @return FALSE when this build has no subsystem for the backend */
+	FREERDP_LOCAL BOOL h264_encoder_probe_backend(const char* backend, BOOL hevc, BOOL hevc444,
+	                                              UINT32 bitDepth, BOOL* takes, char* text,
+	                                              size_t size);
+
 	/** the subsystem's Compress, counting the pictures for h264_context_get_encode_info() */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL INT32 h264_subsystem_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv,
