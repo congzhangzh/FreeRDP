@@ -464,6 +464,7 @@ static const size_t string_list_indices[] = {
 	FreeRDP_ProxyUsername,
 	FreeRDP_QuicCongestionControl,
 	FreeRDP_QuicWebTransportOrigins,
+	FreeRDP_QuicWebTransportCertDir,
 	FreeRDP_RDP2TCPArgs,
 	FreeRDP_ReaderName,
 	FreeRDP_RedirectionAcceptedCert,

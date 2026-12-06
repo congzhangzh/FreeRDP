@@ -582,6 +582,8 @@ static const struct settings_str_entry settings_map[] = {
 	  "FreeRDP_QuicCongestionControl" },
 	{ FreeRDP_QuicWebTransportOrigins, FREERDP_SETTINGS_TYPE_STRING,
 	  "FreeRDP_QuicWebTransportOrigins" },
+	{ FreeRDP_QuicWebTransportCertDir, FREERDP_SETTINGS_TYPE_STRING,
+	  "FreeRDP_QuicWebTransportCertDir" },
 	{ FreeRDP_RDP2TCPArgs, FREERDP_SETTINGS_TYPE_STRING, "FreeRDP_RDP2TCPArgs" },
 	{ FreeRDP_ReaderName, FREERDP_SETTINGS_TYPE_STRING, "FreeRDP_ReaderName" },
 	{ FreeRDP_RedirectionAcceptedCert, FREERDP_SETTINGS_TYPE_STRING,

@@ -55,6 +55,7 @@
 #include "udpother.h"
 #include "quic.h"
 #include "h3wt.h"
+#include "wtcerts.h"
 
 #define TAG FREERDP_TAG("core.quic")
 
@@ -77,8 +78,6 @@
 #define QUIC_KEEP_ALIVE (10ULL * NGTCP2_SECONDS) /* RDP sessions sit idle; keep NAT bindings */
 #define QUIC_CLOSE_LINGER_MS 2000 /* after Close(): wait this long for the last bytes' ACKs */
 #define QUIC_WT_SIDE 4 /* WebTransport: our small streams (control, QPACK x2, the answer) */
-#define QUIC_WT_CERT_SECONDS (13 * 24 * 3600) /* browsers pin a certificate of at most 14 days */
-#define QUIC_WT_RENEW_MS (12ULL * 24 * 3600 * 1000) /* a new one a day before */
 #define H3_STREAM_CREATION_ERROR 0x0103
 
 static const uint8_t quic_alpn[] = "\x0a" QUIC_ALPN_NAME;
@@ -1600,13 +1599,18 @@ static int quic_alpn_select(WINPR_ATTR_UNUSED SSL* ssl, const unsigned char** ou
 /* Browsers take a self-signed certificate for WebTransport only when the page pins its SHA-256
  * (serverCertificateHashes), and only ECDSA P-256 valid for at most 14 days: a certificate the
  * system trusts is the other way, and a CA the user installed is refused for WebTransport
- * (Chromium 156: "certificate unknown"). One per process, so every listener (IPv4, IPv6) shows the
- * same hash; a new one a day before it ends. Its hash is logged: the page needs it. */
+ * (Chromium 156: "certificate unknown"). With a folder (FreeRDP_QuicWebTransportCertDir) they
+ * come from its chain, a year ahead (wtcerts.h), the same list across restarts, which the page
+ * pins whole. Without one, one certificate per process, a new one a day before it ends. Either
+ * way one for the whole process, so every listener (IPv4, IPv6) shows the same. */
 static INIT_ONCE quicWtOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION quicWtLock;
-static X509* quicWtCert = nullptr;
-static EVP_PKEY* quicWtKey = nullptr;
-static UINT64 quicWtRenewAt = 0;
+static wtCertChain quicWtChain;   /* the folder's chain, or this process's one certificate */
+static char* quicWtDir = nullptr; /* the folder; nullptr: one certificate per process */
+static UINT64 quicWtCheckAt = 0;  /* GetTickCount64() of the next look at the folder */
+
+#define QUIC_WT_CHECK_MS (3600ULL * 1000) /* the folder is looked at hourly */
+#define QUIC_WT_MARGIN_S (24LL * 3600)    /* a certificate with less left is replaced */
 
 static BOOL CALLBACK quic_wt_once(WINPR_ATTR_UNUSED PINIT_ONCE once, WINPR_ATTR_UNUSED PVOID param,
                                   WINPR_ATTR_UNUSED PVOID* context)
@@ -1614,94 +1618,107 @@ static BOOL CALLBACK quic_wt_once(WINPR_ATTR_UNUSED PINIT_ONCE once, WINPR_ATTR_
 	return InitializeCriticalSectionAndSpinCount(&quicWtLock, 4000);
 }
 
-/* Chrome takes no certificate without extensions, even pinned by its hash (TLS alert 46,
- * CERTIFICATE_VERIFY_FAILED: its parser wants the extensions field). A browser checks no name for
- * a pinned certificate, so a fixed name in the reserved .invalid domain serves every address and
- * tells nothing about the host. */
-#define QUIC_WT_CERT_SAN "DNS:freerdp-webtransport.invalid"
-
-WINPR_ATTR_NODISCARD
-static BOOL quic_wt_cert_san(X509* x)
+static BOOL quic_wt_same(const wtCertChain* a, const wtCertChain* b)
 {
-	X509_EXTENSION* ext =
-	    X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, QUIC_WT_CERT_SAN);
-	const BOOL ok = ext && (X509_add_ext(x, ext, -1) == 1);
-	X509_EXTENSION_free(ext);
-	return ok;
-}
-
-static BOOL quic_wt_cert_make(X509** cert, EVP_PKEY** key)
-{
-	UINT64 serial = 0;
-	EVP_PKEY* k = EVP_EC_gen("P-256");
-	X509* x = X509_new();
-	X509_NAME* name = x ? X509_get_subject_name(x) : nullptr;
-	BOOL ok = k && x && name && (RAND_bytes((BYTE*)&serial, sizeof(serial)) == 1) &&
-	          (X509_set_version(x, 2) == 1) &&
-	          (ASN1_INTEGER_set_uint64(X509_get_serialNumber(x), serial >> 1) == 1) &&
-	          X509_gmtime_adj(X509_getm_notBefore(x), -60) &&
-	          X509_gmtime_adj(X509_getm_notAfter(x), QUIC_WT_CERT_SECONDS) &&
-	          (X509_set_pubkey(x, k) == 1) &&
-	          (X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-	                                      (const unsigned char*)"FreeRDP WebTransport", -1, -1,
-	                                      0) == 1) &&
-	          (X509_set_issuer_name(x, name) == 1) && quic_wt_cert_san(x) &&
-	          (X509_sign(x, k, EVP_sha256()) > 0);
-	if (!ok)
-	{
-		X509_free(x);
-		EVP_PKEY_free(k);
+	if (a->n != b->n)
 		return FALSE;
-	}
-
-	BYTE md[EVP_MAX_MD_SIZE] = WINPR_C_ARRAY_INIT;
-	unsigned int mdlen = 0;
-	char hex[2 * EVP_MAX_MD_SIZE + 1] = WINPR_C_ARRAY_INIT;
-	if (X509_digest(x, EVP_sha256(), md, &mdlen) == 1)
+	for (size_t x = 0; x < a->n; x++)
 	{
-		for (unsigned int y = 0; y < mdlen; y++)
-			(void)_snprintf(&hex[2 * y], 3, "%02x", md[y]);
+		if (memcmp(a->c[x].hash, b->c[x].hash, sizeof(a->c[x].hash)) != 0)
+			return FALSE;
 	}
-	WLog_INFO(
-	    TAG,
-	    "WebTransport: the browsers' certificate (ECDSA P-256, %d days), SHA-256 %s: the page "
-	    "pins this hash; a new one (and hash) a day before it ends",
-	    QUIC_WT_CERT_SECONDS / (24 * 3600), hex);
-	*cert = x;
-	*key = k;
 	return TRUE;
 }
 
-/* the current certificate and key, new references */
-static BOOL quic_wt_cert_get(X509** cert, EVP_PKEY** key)
+static void quic_wt_log(INT64 now)
+{
+	const wtCert* cur = wtcerts_current(&quicWtChain, now);
+	char hex[2 * sizeof(cur->hash) + 1] = WINPR_C_ARRAY_INIT;
+	for (size_t x = 0; cur && (x < sizeof(cur->hash)); x++)
+		(void)_snprintf(&hex[2 * x], 3, "%02x", cur->hash[x]);
+	if (quicWtDir)
+		WLog_INFO(TAG,
+		          "WebTransport: the browsers' certificates in %s: %" PRIuz
+		          ", a year ahead, renewed by themselves; the pages pin the whole list (%s "
+		          "there, or the server tells it in a session); the one now: SHA-256 %s",
+		          quicWtDir, quicWtChain.n, WTCERTS_HASHES_FILE, hex);
+	else
+		WLog_INFO(TAG,
+		          "WebTransport: the browsers' certificate (ECDSA P-256, 13 days), SHA-256 %s: the "
+		          "page pins this hash; a new one at each start and every 12 days (no folder to "
+		          "keep them in)",
+		          hex);
+}
+
+/* under quicWtLock: the chain fresh enough for a handshake now */
+static BOOL quic_wt_refresh(void)
+{
+	const INT64 now = (INT64)time(nullptr);
+	const wtCert* cur = wtcerts_current(&quicWtChain, now);
+	if (cur && (GetTickCount64() < quicWtCheckAt) && (cur->notAfter > now + QUIC_WT_MARGIN_S))
+		return TRUE;
+
+	BOOL changed = FALSE;
+	if (quicWtDir)
+	{
+		wtCertChain fresh = WINPR_C_ARRAY_INIT;
+		if (wtcerts_ensure(quicWtDir, now, &fresh))
+		{
+			changed = !quic_wt_same(&fresh, &quicWtChain);
+			wtcerts_free(&quicWtChain);
+			quicWtChain = fresh;
+		}
+		else
+		{
+			wtcerts_free(&fresh);
+			WLog_ERR(TAG, "WebTransport: no certificate in %s: one for this process only",
+			         quicWtDir);
+			free(quicWtDir);
+			quicWtDir = nullptr;
+		}
+	}
+	if (!quicWtDir && (!cur || (cur->notAfter <= now + QUIC_WT_MARGIN_S)))
+	{
+		wtCert c = WINPR_C_ARRAY_INIT;
+		if (wtcerts_make(now - 60, &c.cert, &c.key))
+		{
+			wtcerts_free(&quicWtChain);
+			quicWtChain.c[0] = c;
+			quicWtChain.n = 1;
+			unsigned int len = 0;
+			(void)X509_digest(c.cert, EVP_sha256(), quicWtChain.c[0].hash, &len);
+			quicWtChain.c[0].notBefore = now - 60;
+			quicWtChain.c[0].notAfter = now - 60 + WTCERTS_VALID_S;
+			changed = TRUE;
+		}
+	}
+	quicWtCheckAt = GetTickCount64() + QUIC_WT_CHECK_MS;
+	if (changed)
+		quic_wt_log(now);
+	return wtcerts_current(&quicWtChain, now) != nullptr;
+}
+
+/* the certificate a browser gets now (new references); dir: the folder, once per process */
+static BOOL quic_wt_cert_get(const char* dir, X509** cert, EVP_PKEY** key)
 {
 	if (!InitOnceExecuteOnce(&quicWtOnce, quic_wt_once, nullptr, nullptr))
 		return FALSE;
 	BOOL ok = FALSE;
 	EnterCriticalSection(&quicWtLock);
-	if (!quicWtCert || (GetTickCount64() >= quicWtRenewAt))
+	if (dir && dir[0] && !quicWtDir && (quicWtChain.n == 0))
+		quicWtDir = _strdup(dir);
+	const wtCert* c =
+	    quic_wt_refresh() ? wtcerts_current(&quicWtChain, (INT64)time(nullptr)) : nullptr;
+	if (c && (X509_up_ref(c->cert) == 1))
 	{
-		X509* x = nullptr;
-		EVP_PKEY* k = nullptr;
-		if (quic_wt_cert_make(&x, &k))
+		if (EVP_PKEY_up_ref(c->key) == 1)
 		{
-			X509_free(quicWtCert);
-			EVP_PKEY_free(quicWtKey);
-			quicWtCert = x;
-			quicWtKey = k;
-			quicWtRenewAt = GetTickCount64() + QUIC_WT_RENEW_MS;
-		}
-	}
-	if (quicWtCert && (X509_up_ref(quicWtCert) == 1))
-	{
-		if (EVP_PKEY_up_ref(quicWtKey) == 1)
-		{
-			*cert = quicWtCert;
-			*key = quicWtKey;
+			*cert = c->cert;
+			*key = c->key;
 			ok = TRUE;
 		}
 		else
-			X509_free(quicWtCert);
+			X509_free(c->cert);
 	}
 	LeaveCriticalSection(&quicWtLock);
 	return ok;
@@ -1725,7 +1742,7 @@ static int quic_client_hello(SSL* ssl, int* al, WINPR_ATTR_UNUSED void* arg)
 
 	X509* cert = nullptr;
 	EVP_PKEY* key = nullptr;
-	const BOOL ok = quic_wt_cert_get(&cert, &key);
+	const BOOL ok = quic_wt_cert_get(nullptr, &cert, &key);
 	if (ok)
 		SSL_certs_clear(ssl);
 	const BOOL used =
@@ -2373,10 +2390,11 @@ static BOOL quic_engine_server_tls(quicEngine* e, const rdpSettings* settings)
 	SSL_CTX_set_alpn_select_cb(e->sslCtx, quic_alpn_select, e);
 	if (e->wtOrigins)
 	{
-		/* made now, so its hash is in the log from the start */
+		/* made or loaded now, so the list is in the log from the start */
 		X509* wc = nullptr;
 		EVP_PKEY* wk = nullptr;
-		if (!quic_wt_cert_get(&wc, &wk))
+		if (!quic_wt_cert_get(
+		        freerdp_settings_get_string(settings, FreeRDP_QuicWebTransportCertDir), &wc, &wk))
 		{
 			WLog_ERR(TAG, "WebTransport: no certificate for the browsers");
 			return FALSE;

@@ -2104,6 +2104,24 @@ static BOOL shadow_server_check_peer_restrictions(freerdp_listener* listener)
 	return TRUE;
 }
 
+/* /quic-web: the browsers' certificates kept beside the server's own
+ * (<config>/shadow/webtransport), a year ahead, so a page's saved list holds across restarts
+ * (libfreerdp/core/wtcerts.h) */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_init_webtransport(rdpShadowServer* server)
+{
+	rdpSettings* settings = server->settings;
+	const char* origins = freerdp_settings_get_string(settings, FreeRDP_QuicWebTransportOrigins);
+	const char* dir = freerdp_settings_get_string(settings, FreeRDP_QuicWebTransportCertDir);
+	if (!origins || !origins[0] || (dir && dir[0]))
+		return TRUE;
+	char* path = GetCombinedPathV(server->ConfigPath, "shadow%cwebtransport", PathGetSeparatorA(0));
+	const BOOL ok =
+	    path && freerdp_settings_set_string(settings, FreeRDP_QuicWebTransportCertDir, path);
+	free(path);
+	return ok;
+}
+
 int shadow_server_init(rdpShadowServer* server)
 {
 	int status = 0;
@@ -2127,6 +2145,9 @@ int shadow_server_init(rdpShadowServer* server)
 		goto fail;
 
 	if (!shadow_server_init_certificate(server))
+		goto fail;
+
+	if (!shadow_server_init_webtransport(server))
 		goto fail;
 
 	server->listener = freerdp_listener_new();

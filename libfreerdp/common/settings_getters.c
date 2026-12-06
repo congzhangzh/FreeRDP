@@ -3130,6 +3130,9 @@ const char* freerdp_settings_get_string(WINPR_ATTR_UNUSED const rdpSettings* set
 		case FreeRDP_QuicWebTransportOrigins:
 			return settings->QuicWebTransportOrigins;
 
+		case FreeRDP_QuicWebTransportCertDir:
+			return settings->QuicWebTransportCertDir;
+
 		case FreeRDP_RDP2TCPArgs:
 			return settings->RDP2TCPArgs;
 
@@ -3491,6 +3494,9 @@ char* freerdp_settings_get_string_writable(rdpSettings* settings, FreeRDP_Settin
 
 		case FreeRDP_QuicWebTransportOrigins:
 			return settings->QuicWebTransportOrigins;
+
+		case FreeRDP_QuicWebTransportCertDir:
+			return settings->QuicWebTransportCertDir;
 
 		case FreeRDP_RDP2TCPArgs:
 			return settings->RDP2TCPArgs;
@@ -3865,6 +3871,9 @@ BOOL freerdp_settings_set_string_(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_QuicWebTransportOrigins:
 			return update_string_(&settings->QuicWebTransportOrigins, cnv.c, len);
+
+		case FreeRDP_QuicWebTransportCertDir:
+			return update_string_(&settings->QuicWebTransportCertDir, cnv.c, len);
 
 		case FreeRDP_RDP2TCPArgs:
 			return update_string_(&settings->RDP2TCPArgs, cnv.c, len);
@@ -4258,6 +4267,9 @@ BOOL freerdp_settings_set_string_copy_(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_QuicWebTransportOrigins:
 			return update_string_copy_(&settings->QuicWebTransportOrigins, cnv.cc, len, cleanup);
+
+		case FreeRDP_QuicWebTransportCertDir:
+			return update_string_copy_(&settings->QuicWebTransportCertDir, cnv.cc, len, cleanup);
 
 		case FreeRDP_RDP2TCPArgs:
 			return update_string_copy_(&settings->RDP2TCPArgs, cnv.cc, len, cleanup);

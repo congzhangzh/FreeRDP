@@ -384,6 +384,7 @@
 		"FreeRDP_ServerLicenseProductName": "FreeRDP-licensing-server",
 		"FreeRDP_QuicCongestionControl": null,
 		"FreeRDP_QuicWebTransportOrigins": null,
+		"FreeRDP_QuicWebTransportCertDir": null,
 		"FreeRDP_AlternateShell": null,
 		"FreeRDP_ShellWorkingDirectory": null,
 		"FreeRDP_ClientAddress": null,
