@@ -1583,6 +1583,12 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 		    error_msg);
 		if (sdl::refused_login::matches(exit_code))
 			reason = std::string(sdl::refused_login::TEXT) + " (" + reason + ")";
+		/* a connection that broke says why first ("QUIC: nothing heard from the server for
+		 * 30 s"), then the code's text */
+		const char* transportEnd = freerdp_get_transport_end_reason(context());
+		if (transportEnd && (exit_code != sdl::error::SUCCESS) &&
+		    (exit_code != sdl::error::DISCONNECT_BY_USER) && (exit_code != sdl::error::LOGOFF))
+			reason = std::string(transportEnd) + (reason.empty() ? "" : ": " + reason);
 		/* one line: the name, then what it means */
 		for (auto& c : reason)
 		{
@@ -3776,6 +3782,25 @@ static SSIZE_T control_retry(freerdp* instance, const char* what, size_t current
 	return WINPR_ASSERTING_INT_CAST(SSIZE_T, delay);
 }
 
+/* a server's redirect goes only where the door allows */
+static BOOL control_redirect(freerdp* instance)
+{
+	WINPR_ASSERT(instance);
+	auto sdl = get_context(instance->context);
+	auto control = sdl->control();
+	if (!control)
+		return TRUE;
+	auto settings = instance->context->settings;
+	const char* host = freerdp_settings_get_string(settings, FreeRDP_ServerHostname);
+	std::string why;
+	if (control->allows(host ? host : "", freerdp_settings_get_uint32(settings, FreeRDP_ServerPort),
+	                    why))
+		return TRUE;
+	WLog_Print(sdl->getWLog(), WLOG_ERROR, "/control: the server redirects: %s", why.c_str());
+	freerdp_set_last_error_if_not(instance->context, FREERDP_ERROR_CONNECT_CANCELLED);
+	return FALSE;
+}
+
 void SdlContext::setControl(sdl::control::Session* control)
 {
 	_control = control;
@@ -3790,6 +3815,7 @@ void SdlContext::setControl(sdl::control::Session* control)
 	instance->PresentGatewayMessage = control_gateway_message;
 	instance->ChooseSmartcard = control_choose_smartcard;
 	instance->RetryDialog = control_retry;
+	instance->Redirect = control_redirect;
 	_overlay.setSink([control](const std::string& json, const std::string& transport)
 	                 { control->stats(json, transport); });
 }
@@ -3797,6 +3823,11 @@ void SdlContext::setControl(sdl::control::Session* control)
 bool SdlContext::headless() const
 {
 	return _control != nullptr;
+}
+
+sdl::control::Session* SdlContext::control() const
+{
+	return _control;
 }
 
 bool SdlContext::isConnected() const

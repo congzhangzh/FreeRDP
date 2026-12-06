@@ -199,6 +199,11 @@ endif()
 
 target_link_libraries(${MODULE_NAME} PRIVATE ${LIBS})
 
+# /control's test hooks (FREERDP_SDL_CONTROL_TEST_STUCK_STOP) exist only in test builds
+if(BUILD_TESTING AND NOT EMSCRIPTEN)
+  target_compile_definitions(${MODULE_NAME} PRIVATE SDL_CONTROL_TEST_HOOKS)
+endif()
+
 if(EMSCRIPTEN)
   # JavaScript side of the browser clipboard in sdl_clip.cpp and of the page's monitors in
   # sdl_context.cpp
