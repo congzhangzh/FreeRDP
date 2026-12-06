@@ -37,6 +37,7 @@
 #define SESMAN_USB_RATE_MAX 8
 #define SESMAN_USB_RATE_MS 10000u
 #define SESMAN_USB_GROUP SHADOW_USB_GROUP
+#define SESMAN_USB_OWNERS "/run/freerdp-sesman/usb-owners"
 
 /* Fills why (one line for the user: "alice may not attach devices on this server (group
  * freerdp-usb)") and returns false to refuse. */
@@ -50,6 +51,10 @@ typedef struct SesmanUsb SesmanUsb;
 SesmanUsb* sesman_usb_new(const char* vhci, sesman_usb_check_fn peer, sesman_usb_check_fn grant,
                           void* custom, sesman_usb_log_fn log);
 void sesman_usb_free(SesmanUsb* usb);
+
+/* where to record each attached port's owner, for the system's polkit rule (rdp-kit-server's):
+ * <dir>/<vhci folder name>.<port> holds the owner's uid. NULL (the default): no records */
+bool sesman_usb_set_owners(SesmanUsb* usb, const char* dir);
 
 /* Listens on path (a SOCK_SEQPACKET socket, mode 0666: the peer check decides); its fd or -1 */
 int sesman_usb_listen(SesmanUsb* usb, const char* path);

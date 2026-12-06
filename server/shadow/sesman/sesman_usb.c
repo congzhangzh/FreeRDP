@@ -58,6 +58,7 @@ typedef struct
 struct SesmanUsb
 {
 	char vhci[256];
+	char owners[256]; /* "": no owner records */
 	sesman_usb_check_fn peer;
 	sesman_usb_check_fn grant;
 	void* custom;
@@ -121,6 +122,49 @@ static bool sysfs_write(const SesmanUsb* usb, const char* file, const char* text
 	return true;
 }
 
+/* <owners>/<vhci folder name>.<port>: the system's polkit rule (rdp-kit-server's) lets the uid
+ * in it open the device's disks without an administrator's password: a session from a client
+ * has no seat, so udisks asks for one ("-other-seat") for every disk, the client's own too */
+static bool owner_path(const SesmanUsb* usb, int port, char* path, size_t size)
+{
+	if (!usb->owners[0])
+		return false;
+	const char* name = strrchr(usb->vhci, '/');
+	name = name ? name + 1 : usb->vhci;
+	const int n = snprintf(path, size, "%s/%s.%d", usb->owners, name, port);
+	return (n > 0) && ((size_t)n < size);
+}
+
+static void owner_forget(const SesmanUsb* usb, int port)
+{
+	char path[384];
+	if (owner_path(usb, port, path, sizeof(path)) && (unlink(path) != 0) && (errno != ENOENT))
+		usb->log("USB: cannot remove %s: %s", path, strerror(errno));
+}
+
+/* written before the device is plugged in: udisks and the desktop act as soon as it appears */
+static void owner_record(const SesmanUsb* usb, int port, uid_t uid)
+{
+	char path[384];
+	char tmp[400];
+	if (!owner_path(usb, port, path, sizeof(path)))
+		return;
+	(void)snprintf(tmp, sizeof(tmp), "%s.new", path);
+	const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+	char text[32];
+	const int len = snprintf(text, sizeof(text), "%u\n", (unsigned)uid);
+	bool ok = (fd >= 0) && (fchmod(fd, 0644) == 0) && (write(fd, text, (size_t)len) == len);
+	const int err = errno;
+	if (fd >= 0)
+		ok = (close(fd) == 0) && ok;
+	if (ok && (rename(tmp, path) == 0))
+		return;
+	usb->log("USB: cannot record port %d's owner in %s (the device's disks will ask for an "
+	         "administrator's password): %s",
+	         port, path, strerror(ok ? errno : err));
+	(void)unlink(tmp);
+}
+
 static void unplug(SesmanUsb* usb, UsbConn* c, size_t index)
 {
 	char text[16];
@@ -131,6 +175,7 @@ static void unplug(SesmanUsb* usb, UsbConn* c, size_t index)
 		         c->ports[index]);
 	else
 		usb->log("USB: %s (shadow pid %d): %s", c->user, (int)c->pid, why);
+	owner_forget(usb, c->ports[index]);
 	c->ports[index] = c->ports[--c->portCount];
 }
 
@@ -142,6 +187,22 @@ static void conn_close(SesmanUsb* usb, UsbConn* c, bool detach)
 	if (c->fd >= 0)
 		close(c->fd);
 	c->fd = -1;
+}
+
+bool sesman_usb_set_owners(SesmanUsb* usb, const char* dir)
+{
+	if (!usb)
+		return false;
+	usb->owners[0] = '\0';
+	if (!dir || !dir[0])
+		return true;
+	const int n = snprintf(usb->owners, sizeof(usb->owners), "%s", dir);
+	if ((n <= 0) || ((size_t)n >= sizeof(usb->owners)))
+	{
+		usb->owners[0] = '\0';
+		return false;
+	}
+	return true;
 }
 
 void sesman_usb_free(SesmanUsb* usb)
@@ -318,8 +379,10 @@ static void attach(SesmanUsb* usb, UsbConn* c, const char* line, int sock, char*
 	 * reference to the socket, ours is closed by the caller */
 	char text[64];
 	(void)snprintf(text, sizeof(text), "%d %d %lu %d", port, sock, devid, speed);
+	owner_record(usb, port, c->uid);
 	if (!sysfs_write(usb, "attach", text, why, sizeof(why)))
 	{
+		owner_forget(usb, port);
 		(void)snprintf(answer, size, "NO %s", why);
 		usb->log("USB: %s (shadow pid %d) %s: %s", c->user, (int)c->pid, ids, why);
 		return;

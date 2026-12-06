@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -180,6 +181,15 @@ int TestSesmanUsb(int argc, char* argv[])
 	ok &= check("free port none", sesman_usb_free_port("/nonexistent", 3, NULL, 0) == -1);
 
 	SesmanUsb* usb = sesman_usb_new(dir, peer, grant, NULL, logcap);
+	/* each attached port's owner, for the system's polkit rule: <owners>/<vhci name>.<port> */
+	char owners[512];
+	(void)snprintf(owners, sizeof(owners), "%s/owners", dir);
+	ok &= check("owners dir", mkdir(owners, 0755) == 0);
+	ok &= check("owners set", sesman_usb_set_owners(usb, owners));
+	const char* vname = strrchr(dir, '/') + 1;
+	char rec[640];
+	char want[32];
+	(void)snprintf(want, sizeof(want), "%u\n", (unsigned)getuid());
 	char sock[512];
 	(void)snprintf(sock, sizeof(sock), "%s/usb.sock", dir);
 	ok &= check("listen", usb && (sesman_usb_listen(usb, sock) >= 0));
@@ -206,6 +216,9 @@ int TestSesmanUsb(int argc, char* argv[])
 	read_file(dir, "attach", text, sizeof(text));
 	ok &= check("attach text", (sscanf(text, "%d %d %lu %d", &port, &fd, &devid, &speed) == 4) &&
 	                               (port == 1) && (fd >= 0) && (devid == 65541) && (speed == 3));
+	(void)snprintf(rec, sizeof(rec), "%s.1", vname);
+	read_file(owners, rec, text, sizeof(text));
+	ok &= check("owner recorded", strcmp(text, want) == 0);
 
 	/* a port held is not given again, though the status file still says free */
 	ok &= check("attach 2",
@@ -219,6 +232,10 @@ int TestSesmanUsb(int argc, char* argv[])
 	            ask(usb, a, "DETACH 2", answer, sizeof(answer)) && (strcmp(answer, "OK") == 0));
 	read_file(dir, "detach", text, sizeof(text));
 	ok &= check("detach text", strcmp(text, "2") == 0);
+	(void)snprintf(rec, sizeof(rec), "%s/%s.2", owners, vname);
+	ok &= check("owner gone on detach", access(rec, F_OK) != 0);
+	(void)snprintf(rec, sizeof(rec), "%s/%s.11", owners, vname);
+	ok &= check("owner kept for 11", access(rec, F_OK) == 0);
 	ok &= check("detach not own",
 	            ask(usb, a, "DETACH 0", answer, sizeof(answer)) && (strncmp(answer, "NO", 2) == 0));
 
@@ -244,8 +261,17 @@ int TestSesmanUsb(int argc, char* argv[])
 	ok &= check("refused log", strstr(g_log, "refused 0781:5591") != NULL);
 	g_grant = true;
 
-	/* the rate limit: 3 attaches so far, 5 more pass, the 9th within 10 s does not */
-	for (int x = 0; x < 5; x++)
+	/* a failed attach (no attach file) leaves no record for the port it tried: 2, free again */
+	(void)snprintf(rec, sizeof(rec), "%s/attach", dir);
+	(void)unlink(rec);
+	ok &= check("attach fails", attach(usb, b, 3, answer, sizeof(answer)) &&
+	                                (strncmp(answer, "NO the server cannot open", 25) == 0));
+	(void)snprintf(rec, sizeof(rec), "%s/%s.2", owners, vname);
+	ok &= check("no record after a failed attach", access(rec, F_OK) != 0);
+	write_file(dir, "attach", "");
+
+	/* the rate limit: 4 attaches so far, 4 more pass, the 9th within 10 s does not */
+	for (int x = 0; x < 4; x++)
 		ok &= check("rate pass",
 		            attach(usb, b, 3, answer, sizeof(answer)) && (strncmp(answer, "OK", 2) == 0));
 	ok &= check("rate limit", attach(usb, b, 3, answer, sizeof(answer)) &&
@@ -270,10 +296,16 @@ int TestSesmanUsb(int argc, char* argv[])
 	ok &= check("end unplugs 1", strstr(g_log, "vhci port 1 unplugged") != NULL);
 	ok &= check("end unplugs 11", strstr(g_log, "vhci port 11 unplugged") != NULL);
 	ok &= check("end keeps b's", strstr(g_log, "port 3 unplugged") == NULL);
+	(void)snprintf(rec, sizeof(rec), "%s/%s.11", owners, vname);
+	ok &= check("owner gone at end", access(rec, F_OK) != 0);
+	(void)snprintf(rec, sizeof(rec), "%s/%s.3", owners, vname);
+	ok &= check("b's owner kept", access(rec, F_OK) == 0);
 
 	close(b);
 	serve(usb);
 	sesman_usb_free(usb);
+	/* b's ports were unplugged by free: no record left */
+	ok &= check("no records left", rmdir(owners) == 0);
 	char path[512];
 	for (const char* const* f =
 	         (const char* const[]){ "status", "attach", "detach", "usb.sock", NULL };

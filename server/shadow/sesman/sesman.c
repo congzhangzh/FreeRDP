@@ -145,6 +145,7 @@ typedef struct
 	const char* usbUsers;      /* --usb-users: also these users, besides SESMAN_USB_GROUP's */
 	const char* usbVhci;       /* --usb-vhci: vhci-hcd's sysfs folder (tests) */
 	const char* usbSocket;     /* --usb-socket: where the shadow servers ask (tests) */
+	const char* usbOwners;     /* --usb-owners: each port's owner, for the polkit rule (tests) */
 } Config;
 
 static void logmsg(const char* fmt, ...)
@@ -2141,6 +2142,14 @@ static void usb_start(Config* cfg)
 	g_usb = sesman_usb_new(cfg->usbVhci, usb_peer, usb_grant, cfg, logmsg);
 	if (g_usb)
 	{
+		/* each port's owner (root's folder, readable by all): rdp-kit-server's polkit rule lets
+		 * that user open the device's disks without an administrator's password */
+		if (cfg->usbOwners[0])
+		{
+			(void)mkdir(cfg->usbOwners, 0755);
+			if (!sesman_usb_set_owners(g_usb, cfg->usbOwners))
+				logmsg("USB from clients: --usb-owners '%s' is too long", cfg->usbOwners);
+		}
 		/* the socket's folder: root's, readable by all (the socket itself is 0666) */
 		char dir[256];
 		(void)snprintf(dir, sizeof(dir), "%s", cfg->usbSocket);
@@ -2210,7 +2219,8 @@ int main(int argc, char** argv)
 		           .headlessSize = "1920x1080",
 		           .tcpCongestion = "system",
 		           .usb = true,
-		           .usbSocket = SHADOW_USB_HELPER_SOCKET };
+		           .usbSocket = SHADOW_USB_HELPER_SOCKET,
+		           .usbOwners = SESMAN_USB_OWNERS };
 	static const struct option options[] = { { "port", required_argument, NULL, 'p' },
 		                                     { "bind", required_argument, NULL, 'b' },
 		                                     { "socket", required_argument, NULL, 'u' },
@@ -2226,6 +2236,7 @@ int main(int argc, char** argv)
 		                                     { "usb-users", required_argument, NULL, 'S' },
 		                                     { "usb-vhci", required_argument, NULL, 'V' },
 		                                     { "usb-socket", required_argument, NULL, 'K' },
+		                                     { "usb-owners", required_argument, NULL, 'O' },
 		                                     { "no-usb", no_argument, NULL, 'N' },
 		                                     { "help", no_argument, NULL, 'h' },
 		                                     { NULL, 0, NULL, 0 } };
@@ -2273,6 +2284,9 @@ int main(int argc, char** argv)
 				break;
 			case 'K':
 				cfg.usbSocket = optarg;
+				break;
+			case 'O':
+				cfg.usbOwners = optarg;
 				break;
 			case 'N':
 				cfg.usb = false;
