@@ -84,25 +84,100 @@ def find_door():
     return found[0]
 
 
+class WinPipe:
+    """Windows: the pipe opened for overlapped I/O. A plain open() handle is synchronous, and
+    Windows runs one call at a time on it: a write waits until the reader thread's ReadFile ends,
+    which is when the client says something, so call() would hang. Overlapped, a read and a write
+    go at the same time."""
+
+    def __init__(self, name):
+        import ctypes
+        from ctypes import wintypes
+
+        self.ctypes = ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                  wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        k.CreateFileW.restype = wintypes.HANDLE
+        k.CreateEventW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+        k.CreateEventW.restype = wintypes.HANDLE
+        io = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID)
+        k.ReadFile.argtypes = io
+        k.WriteFile.argtypes = io
+        k.GetOverlappedResult.argtypes = (wintypes.HANDLE, wintypes.LPVOID, ctypes.POINTER(wintypes.DWORD),
+                                          wintypes.BOOL)
+        k.CancelIoEx.argtypes = (wintypes.HANDLE, wintypes.LPVOID)
+        k.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k.GetNamedPipeServerProcessId.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG))
+        self.k = k
+        generic_rw, open_existing, flag_overlapped = 0xC0000000, 3, 0x40000000
+        handle = k.CreateFileW(name, generic_rw, 0, None, open_existing, flag_overlapped, None)
+        if handle in (None, wintypes.HANDLE(-1).value):
+            raise OSError(ctypes.get_last_error(), "cannot open %s" % name)
+        self.handle = handle
+
+    def _io(self, call, buffer, size):
+        from ctypes import wintypes
+
+        ctypes = self.ctypes
+
+        class OVERLAPPED(ctypes.Structure):
+            _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                        ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE)]
+
+        ov = OVERLAPPED()
+        ov.hEvent = self.k.CreateEventW(None, True, False, None)
+        done = wintypes.DWORD(0)
+        try:
+            if not call(self.handle, buffer, size, None, ctypes.byref(ov)):
+                error = ctypes.get_last_error()
+                if error != 997:  # ERROR_IO_PENDING
+                    return None if error == 109 else -error  # ERROR_BROKEN_PIPE: the end
+            if not self.k.GetOverlappedResult(self.handle, ctypes.byref(ov), ctypes.byref(done), True):
+                error = ctypes.get_last_error()
+                return None if error in (109, 995) else -error  # broken pipe, cancelled (closed)
+            return done.value
+        finally:
+            self.k.CloseHandle(ov.hEvent)
+
+    def read(self, size=65536):
+        buffer = self.ctypes.create_string_buffer(size)
+        n = self._io(self.k.ReadFile, buffer, size)
+        if n is None:
+            return b""
+        if n < 0:
+            raise OSError(-n, "ReadFile failed")
+        return buffer.raw[:n]
+
+    def write(self, data):
+        n = self._io(self.k.WriteFile, data, len(data))
+        if n is None or n < 0 or n != len(data):
+            raise OSError(-(n or 0), "WriteFile failed: the client closed the door")
+
+    def server_pid(self):
+        from ctypes import wintypes
+
+        server = wintypes.ULONG(0)
+        if not self.k.GetNamedPipeServerProcessId(self.handle, self.ctypes.byref(server)):
+            raise SystemExit("GetNamedPipeServerProcessId failed: error %d" % self.ctypes.get_last_error())
+        return server.value
+
+    def close(self):
+        if self.handle:
+            self.k.CancelIoEx(self.handle, None)
+            self.k.CloseHandle(self.handle)
+            self.handle = None
+
+
 def check_pipe_server(pipe, name):
     """Windows: refuse a pipe whose server is not the process its name says (a squatter)."""
     m = re.search(r"sdl-freerdp-(\d+)\.control$", name)
     if not m:
         print("note: %s has no pid in its name: the server is not checked" % name, file=sys.stderr)
         return
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    get = kernel32.GetNamedPipeServerProcessId
-    get.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG))
-    get.restype = wintypes.BOOL
-    server = wintypes.ULONG(0)
-    if not get(msvcrt.get_osfhandle(pipe.fileno()), ctypes.byref(server)):
-        raise SystemExit("GetNamedPipeServerProcessId failed: error %d" % ctypes.get_last_error())
-    if server.value != int(m.group(1)):
-        raise SystemExit("%s is served by pid %d, not %s: not the client's pipe" % (name, server.value, m.group(1)))
+    server = pipe.server_pid()
+    if server != int(m.group(1)):
+        raise SystemExit("%s is served by pid %d, not %s: not the client's pipe" % (name, server, m.group(1)))
 
 
 class Door:
@@ -113,7 +188,7 @@ class Door:
         self.pipe = None
         if WINDOWS:
             name = pipe_name(path)
-            self.pipe = open(name, "r+b", buffering=0)
+            self.pipe = WinPipe(name)
             check_pipe_server(self.pipe, name)
             return
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -125,7 +200,6 @@ class Door:
     def write(self, data):
         if self.pipe:
             self.pipe.write(data)
-            self.pipe.flush()
         else:
             self.sock.sendall(data)
 
