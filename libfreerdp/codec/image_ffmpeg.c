@@ -48,6 +48,10 @@ typedef int (*pSws_scale)(struct SwsContext* c, const uint8_t* const srcSlice[],
                           const int srcStride[], int srcSliceY, int srcSliceH, uint8_t* const dst[],
                           const int dstStride[]);
 typedef void (*pSws_freeContext)(struct SwsContext* c);
+typedef const int* (*pSws_getCoefficients)(int colorspace);
+typedef int (*pSws_setColorspaceDetails)(struct SwsContext* c, const int inv_table[4], int srcRange,
+                                         const int table[4], int dstRange, int brightness,
+                                         int contrast, int saturation);
 typedef int (*pAv_image_fill_linesizes)(int linesizes[4], int pix_fmt, int width);
 typedef int (*pAv_image_fill_pointers)(uint8_t* data[4], int pix_fmt, int height, uint8_t* ptr,
                                        const int linesizes[4]);
@@ -58,6 +62,8 @@ typedef struct
 	pSws_getContext getContext;
 	pSws_scale scale;
 	pSws_freeContext freeContext;
+	pSws_getCoefficients getCoefficients;           /* optional */
+	pSws_setColorspaceDetails setColorspaceDetails; /* optional */
 	BOOL initialized;
 	BOOL available;
 } SWSCALE_LIBRARY;
@@ -129,6 +135,13 @@ static BOOL swscale_load_library(const char* name)
 	g_swscale.scale = (pSws_scale)(void*)GetProcAddress(g_swscale.lib, "sws_scale");
 	g_swscale.freeContext =
 	    (pSws_freeContext)(void*)GetProcAddress(g_swscale.lib, "sws_freeContext");
+
+	/* optional: without them freerdp_sws_set_bt709_full() says no and the callers keep their own
+	 * conversion */
+	g_swscale.getCoefficients =
+	    (pSws_getCoefficients)(void*)GetProcAddress(g_swscale.lib, "sws_getCoefficients");
+	g_swscale.setColorspaceDetails =
+	    (pSws_setColorspaceDetails)(void*)GetProcAddress(g_swscale.lib, "sws_setColorspaceDetails");
 
 	if (!g_swscale.getContext || !g_swscale.scale || !g_swscale.freeContext)
 	{
@@ -215,6 +228,16 @@ void freerdp_sws_freeContext(struct SwsContext* ctx)
 
 	WINPR_ASSERT(g_swscale.freeContext);
 	g_swscale.freeContext(ctx);
+}
+
+BOOL freerdp_sws_set_bt709_full(struct SwsContext* ctx)
+{
+	if (!ctx || !freerdp_swscale_available() || !g_swscale.getCoefficients ||
+	    !g_swscale.setColorspaceDetails)
+		return FALSE;
+	const int* coef = g_swscale.getCoefficients(FREERDP_SWS_CS_ITU709);
+	return coef &&
+	       (g_swscale.setColorspaceDetails(ctx, coef, 1, coef, 1, 0, 1 << 16, 1 << 16) >= 0);
 }
 
 /* =============================================================================

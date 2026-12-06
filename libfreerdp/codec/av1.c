@@ -85,6 +85,7 @@
 #if defined(WITH_AV1_VAAPI_ENCODE)
 #include "av1_vaapi_enc.h"
 #endif
+#include "yuv_swscale.h"
 
 #if defined(WITH_LIBAOM) || defined(WITH_DAV1D)
 
@@ -113,6 +114,10 @@ struct S_FREERDP_AV1_CONTEXT
 #if defined(WITH_AV1_FFMPEG)
 	AV1_FFMPEG* ff; /* FREERDP_AV1_FFMPEG: the whole stream through FFmpeg (av1_ffmpeg.h) */
 	bool ffTried;
+#endif
+#if defined(FREERDP_YUV_SWSCALE)
+	YUV_SWSCALE* sws; /* 8-bit 4:2:0 to RGB through libswscale, made at first use */
+	bool swsTried;
 #endif
 #if defined(WITH_LIBAOM)
 	aom_codec_ctx_t ctx;
@@ -1259,6 +1264,22 @@ static INT32 av1_convert_planar(FREERDP_AV1_CONTEXT* av1, BOOL i444, const BYTE*
 		return -2;
 
 	pstatus_t rec = -1;
+#if defined(FREERDP_YUV_SWSCALE)
+	/* 4:2:0: libswscale, about 4 times as fast as the primitives on this one thread
+	 * (yuv_swscale.h); 4:4:4 stays with the primitives, twice as fast as swscale there */
+	if (!i444 && yuv_swscale_takes(DstFormat))
+	{
+		if (!av1->swsTried)
+		{
+			av1->swsTried = true;
+			av1->sws = yuv_swscale_new();
+		}
+		const RECTANGLE_16 full = { 0, 0, WINPR_ASSERTING_INT_CAST(UINT16, nWidth),
+			                        WINPR_ASSERTING_INT_CAST(UINT16, nHeight) };
+		if (yuv_swscale_420(av1->sws, planes, strides, &full, pDstData, nDstStep, DstFormat))
+			return TRUE;
+	}
+#endif
 #if defined(WITH_LIBYUV)
 	/* J420ToARGB()/J444ToARGB() always write pDstData as packed BGRA8888 regardless of
 	 * DstFormat, so the fast path only applies for that layout; anything else must go
@@ -2382,6 +2403,9 @@ void freerdp_av1_context_free(FREERDP_AV1_CONTEXT* av1)
 {
 	if (!av1)
 		return;
+#if defined(FREERDP_YUV_SWSCALE)
+	yuv_swscale_free(av1->sws);
+#endif
 
 #if defined(WITH_AV1_FFMPEG)
 	av1_ffmpeg_free(av1->ff);
