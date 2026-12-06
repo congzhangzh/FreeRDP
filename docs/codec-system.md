@@ -1,6 +1,6 @@
 # The codec system: design and expected results
 
-Status: design agreed 2026-12-06. This file lives with the code and is updated at every step. The table in §6 holds
+Status: design agreed 2026-12-06 (v2). This file lives with the code and is updated at every step. The table in §6 holds
 the expected result next to the measured one.
 
 ## 1. Goal
@@ -93,8 +93,8 @@ GPU; a Mac with Apple silicon. Each cell names the backend expected to win. Soft
 | 4 | HEVC 4:2:0 10 | D3D12 / MF hw ✅ | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | VideoToolbox 🔎 | VideoToolbox 🔎 |
 | 5 | HEVC 4:4:4 8 | MF hw \* | D3D11VA ✅ | NVENC 🔎 | NVDEC 🔎 | *Kvazaar* 🔎 | *libavcodec* 🔎 |
 | 6 | HEVC 4:4:4 10 | MF hw \* | D3D11VA ✅ | NVENC 🔎 | NVDEC 🔎 | *Kvazaar* 🔎 | *libavcodec* 🔎 |
-| 7 | AV1 4:2:0 8 | MF hw ✅ (D3D12 \*) | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | *SVT-AV1 / libaom* 🔎 | VideoToolbox on M3 or later, else *dav1d* 🔎 |
-| 8 | AV1 4:2:0 10 | MF hw ✅ (D3D12 \*) | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | *SVT-AV1 / libaom* 🔎 | VideoToolbox on M3 or later, else *dav1d* 🔎 |
+| 7 | AV1 4:2:0 8 | D3D12 🔎, else MF hw ✅ | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | *SVT-AV1 / libaom* 🔎 | VideoToolbox on M3 or later, else *dav1d* 🔎 |
+| 8 | AV1 4:2:0 10 | D3D12 🔎, else MF hw ✅ | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | *SVT-AV1 / libaom* 🔎 | VideoToolbox on M3 or later, else *dav1d* 🔎 |
 | 9 | AV1 4:4:4 8 | *SVT-AV1 / libaom* | *dav1d* ✅ | *SVT-AV1 / libaom* | *dav1d* | *SVT-AV1 / libaom* | *dav1d* |
 | 10 | AV1 4:4:4 10 | *SVT-AV1 / libaom* | *dav1d* ✅ | *SVT-AV1 / libaom* | *dav1d* | *SVT-AV1 / libaom* | *dav1d* |
 | 11 | AV2 4:2:0 8 | *libavm* | *libavm* ✅ | *libavm* | *libavm* | *libavm* | *libavm* |
@@ -112,10 +112,10 @@ Measured (2026-12-06, the Windows laptop above): driver decode profiles (dxdiag)
 1. **Every backend implements every form its API can express.** Gap found: the Windows MF HEVC encoder offers no
    4:4:4, although the NVIDIA MFT accepts AYUV/Y410 (rows 5-6).
 2. **Probes walk every adapter.** Gap found: the Windows HEVC encoder tries only DXGI's first adapter.
-3. **One code path both picks the backend and prints `/codec-list`** for all 14 forms × both rounds. Gap found: the
-   server's list omits H.264.
-4. **Every backend of §3.2 is in the build for its OS**, and a CI check fails any build that misses one. Gap found:
-   D3D12 AV1 encode is not built on Windows.
+3. **One code path both picks the backend and prints `/codec-list`** for all 14 forms × both rounds. Gaps found: the
+   server's list omits H.264, and omits D3D12 AV1, which the encoder tries first (the list prints only the MF path).
+4. **Every backend of §3.2 is in the build for its OS**, and a CI check fails any build that misses one. The Windows
+   build already checks D3D12 HEVC and AV1 this way; extend the check to every backend.
 5. **A test loop compares `/codec-list` and the live decoder/encoder with §6** on real machines. A row where the
    hardware can but we say no, without a reason, is a bug.
 
@@ -124,3 +124,4 @@ Measured (2026-12-06, the Windows laptop above): driver decode profiles (dxdiag)
 | Date | Change |
 |---|---|
 | 2026-12-06 | v1: the design (§2-§5); expected results (§6); four Windows conformance gaps (§7) |
+| 2026-12-06 | v2: D3D12 AV1 encode IS built on Windows; the gap is that `/codec-list` hides it (§7.3); whether it opens at run time is still to be proven (§6 rows 7-8) |
