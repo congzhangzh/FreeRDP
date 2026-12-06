@@ -199,26 +199,38 @@ AV1_D3D12VA* av1_d3d12va_new(wLog* log, UINT32 width, UINT32 height, AV1_D3D12VA
 		goto fail;
 	(void)av_opt_set_int(c->priv_data, "async_depth", 1, 0);
 	const INT64 bitRate = 1000ll * MAX(kbps, 1u);
+	const char* mode = "CQP";
 	switch (rate)
 	{
 		case AV1_D3D12VA_CBR:
-			(void)av_opt_set(c->priv_data, "rc_mode", "CBR", 0);
+			mode = "CBR";
 			c->bit_rate = bitRate;
 			c->rc_max_rate = bitRate;
 			c->rc_buffer_size = (int)MIN(bitRate, INT32_MAX);
 			break;
 		case AV1_D3D12VA_VBR:
-			(void)av_opt_set(c->priv_data, "rc_mode", "VBR", 0);
+			mode = "VBR";
 			c->bit_rate = bitRate;
 			c->rc_max_rate = 2 * bitRate;
 			c->rc_buffer_size = (int)MIN(bitRate, INT32_MAX);
 			break;
 		case AV1_D3D12VA_CQP:
 		default:
-			(void)av_opt_set(c->priv_data, "rc_mode", "CQP", 0);
-			(void)av_opt_set_int(c->priv_data, "qp", MIN(MAX(qindex, 1u), 255u), 0);
+			/* the AV1 qindex (0-255) as global_quality, which FFmpeg's AV1 D3D12 encoder takes
+			 * as is (d3d12va_encode.c, without AV_CODEC_FLAG_QSCALE): its "qp" option stops at
+			 * 52, HEVC's range, and a larger value was refused and replaced by its default */
+			c->global_quality = (int)MIN(MAX(qindex, 1u), 255u);
 			break;
 	}
+	rc = av_opt_set(c->priv_data, "rc_mode", mode, 0);
+	if (rc < 0)
+	{
+		(void)_snprintf(why, whySize, "rate control %s not taken: %s", mode,
+		                av1_d3d12va_err(rc, err, sizeof(err)));
+		goto fail;
+	}
+	if (rate == AV1_D3D12VA_CQP)
+		WLog_Print(log, WLOG_DEBUG, "AV1 D3D12VA: CQP at qindex %d", c->global_quality);
 	rc = avcodec_open2(c, codec, nullptr);
 	if (rc < 0)
 	{
