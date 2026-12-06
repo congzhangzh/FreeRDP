@@ -42,6 +42,7 @@
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 
@@ -52,6 +53,7 @@
 #include "transport.h"
 #include "udpother.h"
 #include "quic.h"
+#include "h3wt.h"
 
 #define TAG FREERDP_TAG("core.quic")
 
@@ -73,6 +75,10 @@
 #define QUIC_IDLE_TIMEOUT (30ULL * NGTCP2_SECONDS)
 #define QUIC_KEEP_ALIVE (10ULL * NGTCP2_SECONDS) /* RDP sessions sit idle; keep NAT bindings */
 #define QUIC_CLOSE_LINGER_MS 2000 /* after Close(): wait this long for the last bytes' ACKs */
+#define QUIC_WT_SIDE 4 /* WebTransport: our small streams (control, QPACK x2, the answer) */
+#define QUIC_WT_CERT_SECONDS (13 * 24 * 3600) /* browsers pin a certificate of at most 14 days */
+#define QUIC_WT_RENEW_MS (12ULL * 24 * 3600 * 1000) /* a new one a day before */
+#define H3_STREAM_CREATION_ERROR 0x0103
 
 static const uint8_t quic_alpn[] = "\x0a" QUIC_ALPN_NAME;
 
@@ -110,6 +116,30 @@ struct rdp_quic_conn
 	BOOL closeSent;
 	UINT64 closeDeadline;
 
+	/* WebTransport (a browser, ALPN h3; h3wt.h), the I/O thread only. The CONNECT request opens
+	 * the session; the one bidi stream the browser opens for it becomes sid below. */
+	BOOL h3Known;
+	int64_t wtConnect; /* the CONNECT request's stream, -1 */
+	int64_t wtCand;    /* the browser's stream whose header (0x41 + session) is not all here, -1 */
+	BOOL wtAnswered;
+	BOOL wtAccepted;
+	BOOL wtEnd; /* the browser ended the session (or broke it): RDP gets its end at once */
+	BYTE wtHead[16];
+	size_t wtHeadLen;
+	BYTE* wtReq; /* the CONNECT stream's bytes not parsed yet */
+	size_t wtReqLen;
+	struct
+	{
+		int64_t sid;
+		BYTE data[96]; /* ngtcp2 points into it until it is acknowledged: never reused */
+		size_t len;
+		size_t sent;
+		BOOL fin;
+		BOOL finSent;
+		BOOL skip; /* blocked for this flush */
+	} side[QUIC_WT_SIDE];
+	size_t nside;
+
 	CRITICAL_SECTION lock; /* everything below */
 	struct sockaddr_storage remote;
 	int remoteLen;
@@ -122,6 +152,7 @@ struct rdp_quic_conn
 	BOOL queued; /* server: handed to the accept queue */
 	BOOL closed;
 	BOOL appClosed;
+	BOOL h3;       /* server: a browser over WebTransport, set before sid */
 	char why[160]; /* why it closed, for people; the first reason stays */
 
 	BYTE* rx;
@@ -171,6 +202,8 @@ struct quic_engine
 
 	X509* cert; /* server: our certificate and chain */
 	STACK_OF(X509) * chain;
+
+	char* wtOrigins; /* server: the pages allowed WebTransport (/quic-web); nullptr: none, no h3 */
 };
 
 struct rdp_quic_listener
@@ -380,6 +413,8 @@ static rdpQuicConn* quic_conn_new(quicEngine* engine)
 	c->engine = engine;
 	c->sid = -1;
 	c->peerCc = -1;
+	c->wtConnect = -1;
+	c->wtCand = -1;
 	if (!InitializeCriticalSectionAndSpinCount(&c->lock, 4000))
 	{
 		free(c);
@@ -415,6 +450,7 @@ static void quic_conn_free(rdpQuicConn* c)
 		c->txHead = next;
 	}
 	free(c->rx);
+	free(c->wtReq);
 	X509_free(c->cert);
 	sk_X509_pop_free(c->chain, X509_free);
 	if (c->readEvent)
@@ -467,6 +503,15 @@ static void quic_conn_set_closed_why(rdpQuicConn* c, WINPR_FORMAT_ARG const char
 	}
 	LeaveCriticalSection(&c->lock);
 	quic_conn_set_closed(c);
+}
+
+BOOL quic_conn_is_webtransport(rdpQuicConn* conn)
+{
+	WINPR_ASSERT(conn);
+	EnterCriticalSection(&conn->lock);
+	const BOOL h3 = conn->h3;
+	LeaveCriticalSection(&conn->lock);
+	return h3;
 }
 
 BOOL quic_conn_get_certificate(rdpQuicConn* conn, X509** cert, STACK_OF(X509) * *chain)
@@ -749,6 +794,11 @@ static int quic_cb_new_cid(WINPR_ATTR_UNUSED ngtcp2_conn* conn, ngtcp2_cid* cid,
 	return 0;
 }
 
+/* WebTransport, below the receive path */
+static BOOL quic_conn_h3(rdpQuicConn* c);
+static BOOL quic_wt_start(rdpQuicConn* c);
+static int quic_wt_stream_open(ngtcp2_conn* conn, rdpQuicConn* c, int64_t stream_id);
+
 static int quic_cb_handshake_completed(ngtcp2_conn* conn, void* user_data)
 {
 	rdpQuicConn* c = user_data;
@@ -785,9 +835,15 @@ static int quic_cb_handshake_completed(ngtcp2_conn* conn, void* user_data)
 		}
 	}
 
+	if (e->server && quic_conn_h3(c) && !quic_wt_start(c))
+	{
+		X509_free(cert);
+		sk_X509_pop_free(chain, X509_free);
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+	}
 	if (e->server)
-		WLog_INFO(TAG, "QUIC connection: congestion control %s (%s)", quic_cc_name(c->cc.code),
-		          c->cc.from);
+		WLog_INFO(TAG, "QUIC connection%s: congestion control %s (%s)",
+		          c->h3 ? " (a browser, WebTransport)" : "", quic_cc_name(c->cc.code), c->cc.from);
 	const ngtcp2_cid* dcid = e->server ? nullptr : ngtcp2_conn_get_dcid2(conn);
 
 	EnterCriticalSection(&c->lock);
@@ -807,6 +863,9 @@ static int quic_cb_stream_open(ngtcp2_conn* conn, int64_t stream_id, void* user_
 {
 	rdpQuicConn* c = user_data;
 
+	if (quic_conn_h3(c))
+		return quic_wt_stream_open(conn, c, stream_id);
+
 	EnterCriticalSection(&c->lock);
 	const BOOL take = (c->sid < 0) && (stream_id == 0) && (c->engine && c->engine->server);
 	if (take)
@@ -822,17 +881,10 @@ static int quic_cb_stream_open(ngtcp2_conn* conn, int64_t stream_id, void* user_
 	return 0;
 }
 
-static int quic_cb_recv_stream_data(WINPR_ATTR_UNUSED ngtcp2_conn* conn, uint32_t flags,
-                                    int64_t stream_id, WINPR_ATTR_UNUSED uint64_t offset,
-                                    const uint8_t* data, size_t datalen, void* user_data,
-                                    WINPR_ATTR_UNUSED void* stream_user_data)
+/* RDP's bytes for quic_layer_read(); c->lock held */
+static int quic_conn_rx_append(rdpQuicConn* c, const uint8_t* data, size_t datalen, BOOL fin)
 {
-	rdpQuicConn* c = user_data;
 	int rc = 0;
-
-	EnterCriticalSection(&c->lock);
-	if (stream_id != c->sid)
-		goto out;
 	if (datalen > 0)
 	{
 		if (c->rxStart > 0)
@@ -858,12 +910,287 @@ static int quic_cb_recv_stream_data(WINPR_ATTR_UNUSED ngtcp2_conn* conn, uint32_
 		memcpy(&c->rx[c->rxEnd], data, datalen);
 		c->rxEnd += datalen;
 	}
-	if (flags & NGTCP2_STREAM_DATA_FLAG_FIN)
+	if (fin)
 		c->rxFin = TRUE;
 	(void)SetEvent(c->readEvent);
 out:
+	return rc;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* WebTransport: a browser (ALPN h3). h3wt.c parses, this wires it to the connection.           */
+/* ------------------------------------------------------------------------------------------ */
+
+/* the client chose h3 (only offered with /quic-web): decided once ALPN is */
+static BOOL quic_conn_h3(rdpQuicConn* c)
+{
+	if (c->h3Known)
+		return c->h3;
+	if (!c->engine || !c->engine->server || !c->engine->wtOrigins || !c->ssl)
+		return FALSE;
+	const unsigned char* alpn = nullptr;
+	unsigned int len = 0;
+	SSL_get0_alpn_selected(c->ssl, &alpn, &len);
+	if (!alpn || (len == 0))
+		return FALSE; /* not yet */
+	const BOOL h3 = (len == strlen(H3WT_ALPN)) && (memcmp(alpn, H3WT_ALPN, len) == 0);
+	EnterCriticalSection(&c->lock);
+	c->h3 = h3;
+	LeaveCriticalSection(&c->lock);
+	c->h3Known = TRUE;
+	return h3;
+}
+
+/* a few bytes on one of our small streams; data stays until the connection goes */
+static BOOL quic_wt_side_add(rdpQuicConn* c, int64_t sid, const BYTE* data, size_t len, BOOL fin)
+{
+	if ((c->nside >= ARRAYSIZE(c->side)) || (len > sizeof(c->side[0].data)))
+		return FALSE;
+	const size_t x = c->nside++;
+	memset(&c->side[x], 0, sizeof(c->side[x]));
+	c->side[x].sid = sid;
+	memcpy(c->side[x].data, data, len);
+	c->side[x].len = len;
+	c->side[x].fin = fin;
+	return TRUE;
+}
+
+/* the browser ended the session, or broke it: RDP reads the end now, not after an idle timeout */
+WINPR_ATTR_FORMAT_ARG(2, 3)
+static void quic_wt_end(rdpQuicConn* c, WINPR_FORMAT_ARG const char* fmt, ...)
+{
+	if (c->wtEnd)
+		return;
+	c->wtEnd = TRUE;
+	EnterCriticalSection(&c->lock);
+	if (c->why[0] == '\0')
+	{
+		va_list ap = WINPR_C_ARRAY_INIT;
+		va_start(ap, fmt);
+		(void)vsnprintf(c->why, sizeof(c->why), fmt, ap);
+		va_end(ap);
+	}
+	WLog_INFO(TAG, "%s", c->why);
+	c->rxFin = TRUE;
+	(void)SetEvent(c->readEvent);
+	LeaveCriticalSection(&c->lock);
+}
+
+/* our control stream and the two QPACK streams, once the handshake is done */
+static BOOL quic_wt_start(rdpQuicConn* c)
+{
+	BYTE b[64] = WINPR_C_ARRAY_INIT;
+	const size_t n = h3wt_control_stream(b, sizeof(b));
+	static const BYTE enc = 0x02; /* QPACK encoder stream: we never send on it */
+	static const BYTE dec = 0x03; /* QPACK decoder stream: nothing to acknowledge, no table */
+	int64_t id = -1;
+	if ((n == 0) || (ngtcp2_conn_open_uni_stream(c->conn, &id, nullptr) != 0) ||
+	    !quic_wt_side_add(c, id, b, n, FALSE))
+		return FALSE;
+	if ((ngtcp2_conn_open_uni_stream(c->conn, &id, nullptr) != 0) ||
+	    !quic_wt_side_add(c, id, &enc, 1, FALSE))
+		return FALSE;
+	if ((ngtcp2_conn_open_uni_stream(c->conn, &id, nullptr) != 0) ||
+	    !quic_wt_side_add(c, id, &dec, 1, FALSE))
+		return FALSE;
+	return TRUE;
+}
+
+static int quic_wt_stream_open(ngtcp2_conn* conn, rdpQuicConn* c, int64_t stream_id)
+{
+	if ((stream_id & 0x3) == 0x2)
+		return 0; /* the browser's control and QPACK streams: read and dropped */
+	if ((stream_id & 0x3) != 0x0)
+		return 0; /* our own: not announced here */
+	if (c->wtConnect < 0)
+	{
+		c->wtConnect = stream_id; /* the first request stream: the CONNECT */
+		return 0;
+	}
+	if (c->wtAccepted && (c->wtCand < 0) && (c->sid < 0))
+	{
+		c->wtCand = stream_id;
+		c->wtHeadLen = 0;
+		return 0;
+	}
+	/* one session, one stream: RDP needs no more */
+	WLog_WARN(TAG, "WebTransport: stream %" PRId64 " refused (one session, one stream)", stream_id);
+	(void)ngtcp2_conn_shutdown_stream(conn, 0, stream_id, H3_STREAM_CREATION_ERROR);
+	return 0;
+}
+
+/* the CONNECT stream: the request, then capsules until the session ends */
+static int quic_wt_connect_data(rdpQuicConn* c, const uint8_t* data, size_t len, BOOL fin)
+{
+	if (len > 0)
+	{
+		if (c->wtReqLen + len > H3WT_MAX_HEADERS + 64)
+		{
+			quic_wt_end(c, "WebTransport: the browser sent too much on its request stream");
+			return 0;
+		}
+		BYTE* req = realloc(c->wtReq, c->wtReqLen + len);
+		if (!req)
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+		c->wtReq = req;
+		memcpy(&c->wtReq[c->wtReqLen], data, len);
+		c->wtReqLen += len;
+	}
+
+	size_t off = 0;
+	while (!c->wtEnd && (off < c->wtReqLen))
+	{
+		h3wtRequest req = WINPR_C_ARRAY_INIT;
+		size_t used = 0;
+		const h3wtFrame f =
+		    h3wt_connect_stream_next(&c->wtReq[off], c->wtReqLen - off, &used, &req);
+		if (f == H3WT_NEED_MORE)
+			break;
+		off += used;
+		switch (f)
+		{
+			case H3WT_REQUEST:
+			{
+				if (c->wtAnswered)
+					break; /* trailers: nothing for us */
+				c->wtAnswered = TRUE;
+				char why[96] = WINPR_C_ARRAY_INIT;
+				const h3wtAnswer a =
+				    h3wt_request_check(&req, c->engine->wtOrigins, why, sizeof(why));
+				BYTE b[96] = WINPR_C_ARRAY_INIT;
+				const size_t n = h3wt_response(b, sizeof(b), a);
+				if ((n == 0) || !quic_wt_side_add(c, c->wtConnect, b, n, a != H3WT_ACCEPT))
+					return NGTCP2_ERR_CALLBACK_FAILURE;
+				if (a == H3WT_ACCEPT)
+				{
+					c->wtAccepted = TRUE;
+					WLog_INFO(TAG, "WebTransport session from the page %s (%s)", req.origin,
+					          req.authority);
+				}
+				else
+					WLog_WARN(TAG,
+					          "WebTransport request refused with %d: %s (page %s, path %s, "
+					          "allowed: %s)",
+					          (int)a, why, req.origin[0] ? req.origin : "none",
+					          req.path[0] ? req.path : "none", c->engine->wtOrigins);
+				break;
+			}
+			case H3WT_CLOSE:
+				quic_wt_end(c, "WebTransport: the browser closed the session");
+				break;
+			case H3WT_ERROR:
+				quic_wt_end(c, "WebTransport: a malformed request from the browser");
+				break;
+			case H3WT_SKIP:
+			default:
+				break;
+		}
+	}
+	if (off > 0)
+	{
+		memmove(c->wtReq, &c->wtReq[off], c->wtReqLen - off);
+		c->wtReqLen -= off;
+	}
+	if (fin)
+		quic_wt_end(c, "WebTransport: the browser ended the session");
+	return 0;
+}
+
+/* the browser's stream for the session: its header, then RDP */
+static int quic_wt_candidate_data(ngtcp2_conn* conn, rdpQuicConn* c, int64_t stream_id,
+                                  const uint8_t* data, size_t len, BOOL fin)
+{
+	const size_t take = MIN(len, sizeof(c->wtHead) - c->wtHeadLen);
+	memcpy(&c->wtHead[c->wtHeadLen], data, take);
+	c->wtHeadLen += take;
+
+	UINT64 signal = 0;
+	UINT64 session = 0;
+	const size_t hdr = h3wt_stream_header(c->wtHead, c->wtHeadLen, &signal, &session);
+	if (hdr == 0)
+	{
+		if ((c->wtHeadLen < sizeof(c->wtHead)) && !fin)
+			return 0;
+		WLog_WARN(TAG, "WebTransport: stream %" PRId64 " has no stream header", stream_id);
+		(void)ngtcp2_conn_shutdown_stream(conn, 0, stream_id, H3_STREAM_CREATION_ERROR);
+		c->wtCand = -1;
+		return 0;
+	}
+	if ((signal != H3WT_BIDI_SIGNAL) || (session != (UINT64)c->wtConnect))
+	{
+		WLog_WARN(TAG,
+		          "WebTransport: stream %" PRId64 " is not for this session (signal 0x%" PRIx64
+		          ", session %" PRIu64 ")",
+		          stream_id, signal, session);
+		(void)ngtcp2_conn_shutdown_stream(conn, 0, stream_id, H3_STREAM_CREATION_ERROR);
+		c->wtCand = -1;
+		return 0;
+	}
+
+	/* the header is ours: its bytes go back to flow control now, RDP's when RDP reads them */
+	(void)ngtcp2_conn_extend_max_stream_offset(conn, stream_id, hdr);
+	ngtcp2_conn_extend_max_offset(conn, hdr);
+	c->wtCand = -1;
+	EnterCriticalSection(&c->lock);
+	c->sid = stream_id;
+	int rc = quic_conn_rx_append(c, &c->wtHead[hdr], c->wtHeadLen - hdr, FALSE);
+	if (rc == 0)
+		rc = quic_conn_rx_append(c, &data[take], len - take, fin);
+	LeaveCriticalSection(&c->lock);
+	return rc;
+}
+
+static int quic_wt_recv(ngtcp2_conn* conn, rdpQuicConn* c, uint32_t flags, int64_t stream_id,
+                        const uint8_t* data, size_t datalen)
+{
+	const BOOL fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
+	if (stream_id == c->wtCand)
+		return quic_wt_candidate_data(conn, c, stream_id, data, datalen, fin);
+
+	/* everything else is read here at once: give its credit back at once */
+	(void)ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
+	ngtcp2_conn_extend_max_offset(conn, datalen);
+	if (stream_id == c->wtConnect)
+		return quic_wt_connect_data(c, data, datalen, fin);
+	return 0; /* the browser's control and QPACK streams: nothing we need */
+}
+
+static int quic_cb_stream_reset(WINPR_ATTR_UNUSED ngtcp2_conn* conn, int64_t stream_id,
+                                WINPR_ATTR_UNUSED uint64_t final_size, uint64_t app_error_code,
+                                void* user_data, WINPR_ATTR_UNUSED void* stream_user_data)
+{
+	rdpQuicConn* c = user_data;
+	if (!quic_conn_h3(c))
+		return 0;
+	if (stream_id == c->wtConnect)
+		quic_wt_end(c, "WebTransport: the browser reset the session (error 0x%" PRIx64 ")",
+		            app_error_code);
+	else if (stream_id == c->sid)
+		quic_wt_end(c, "WebTransport: the browser reset the RDP stream (error 0x%" PRIx64 ")",
+		            app_error_code);
+	return 0;
+}
+
+static int quic_cb_recv_stream_data(ngtcp2_conn* conn, uint32_t flags, int64_t stream_id,
+                                    WINPR_ATTR_UNUSED uint64_t offset, const uint8_t* data,
+                                    size_t datalen, void* user_data,
+                                    WINPR_ATTR_UNUSED void* stream_user_data)
+{
+	rdpQuicConn* c = user_data;
+
+	/* sid is written on this thread only: reading it here needs no lock */
+	if ((stream_id != c->sid) && quic_conn_h3(c))
+		return quic_wt_recv(conn, c, flags, stream_id, data, datalen);
+
+	int rc = 0;
+	EnterCriticalSection(&c->lock);
+	if (stream_id == c->sid)
+		rc = quic_conn_rx_append(c, data, datalen, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0);
 	LeaveCriticalSection(&c->lock);
 	/* flow control credit is given back when RDP has read the bytes (quic_layer_read) */
+	if ((rc == 0) && (stream_id == c->sid) && (flags & NGTCP2_STREAM_DATA_FLAG_FIN) &&
+	    quic_conn_h3(c))
+		quic_wt_end(c, "WebTransport: the browser ended the RDP stream");
 	return rc;
 }
 
@@ -933,6 +1260,7 @@ static void quic_callbacks(ngtcp2_callbacks* cb, BOOL server)
 	cb->recv_stream_data = quic_cb_recv_stream_data;
 	cb->acked_stream_data_offset = quic_cb_acked_stream_data_offset;
 	cb->extend_max_stream_data = quic_cb_extend_max_stream_data;
+	cb->stream_reset = quic_cb_stream_reset;
 }
 
 static void quic_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, DWORD handshakeTimeout,
@@ -1039,14 +1367,39 @@ static BOOL quic_conn_flush(quicEngine* e, rdpQuicConn* c, UINT64 ts)
 	size_t sent = 0;
 	c->blocked = FALSE;
 
+	for (size_t x = 0; x < c->nside; x++)
+		c->side[x].skip = FALSE;
+
 	while (sent < quantum)
 	{
 		int64_t sid = -1;
 		ngtcp2_vec vec = WINPR_C_ARRAY_INIT;
 		size_t vcnt = 0;
+		uint32_t wflags = NGTCP2_WRITE_STREAM_FLAG_MORE;
+
+		/* WebTransport's small streams (SETTINGS, the answer) before RDP's */
+		size_t side = SIZE_MAX;
+		for (size_t x = 0; x < c->nside; x++)
+		{
+			if (!c->side[x].skip &&
+			    ((c->side[x].sent < c->side[x].len) || (c->side[x].fin && !c->side[x].finSent)))
+			{
+				side = x;
+				break;
+			}
+		}
+		if (side != SIZE_MAX)
+		{
+			sid = c->side[side].sid;
+			vec.base = &c->side[side].data[c->side[side].sent];
+			vec.len = c->side[side].len - c->side[side].sent;
+			vcnt = (vec.len > 0) ? 1 : 0;
+			if (c->side[side].fin)
+				wflags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+		}
 
 		EnterCriticalSection(&c->lock);
-		if ((c->sid >= 0) && !c->blocked && (c->txSent < c->txEnd))
+		if ((side == SIZE_MAX) && (c->sid >= 0) && !c->blocked && (c->txSent < c->txEnd))
 		{
 			UINT64 off = c->txHeadOffset;
 			for (quicChunk* k = c->txHead; k; k = k->next)
@@ -1065,10 +1418,16 @@ static BOOL quic_conn_flush(quicEngine* e, rdpQuicConn* c, UINT64 ts)
 		LeaveCriticalSection(&c->lock);
 
 		ngtcp2_ssize ndatalen = -1;
-		const ngtcp2_ssize n = ngtcp2_conn_writev_stream(c->conn, &ps.path, &pi, buf, sizeof(buf),
-		                                                 &ndatalen, NGTCP2_WRITE_STREAM_FLAG_MORE,
-		                                                 sid, vcnt ? &vec : nullptr, vcnt, ts);
-		if ((sid >= 0) && (ndatalen > 0))
+		const ngtcp2_ssize n =
+		    ngtcp2_conn_writev_stream(c->conn, &ps.path, &pi, buf, sizeof(buf), &ndatalen, wflags,
+		                              sid, vcnt ? &vec : nullptr, vcnt, ts);
+		if ((side != SIZE_MAX) && (ndatalen >= 0))
+		{
+			c->side[side].sent += (size_t)ndatalen;
+			if (c->side[side].fin && (c->side[side].sent == c->side[side].len))
+				c->side[side].finSent = TRUE;
+		}
+		else if ((sid >= 0) && (ndatalen > 0))
 		{
 			EnterCriticalSection(&c->lock);
 			c->txSent += (UINT64)ndatalen;
@@ -1078,6 +1437,23 @@ static BOOL quic_conn_flush(quicEngine* e, rdpQuicConn* c, UINT64 ts)
 		{
 			if (n == NGTCP2_ERR_WRITE_MORE)
 				continue;
+			if (side != SIZE_MAX)
+			{
+				if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED)
+					c->side[side].skip = TRUE; /* the next flush tries again */
+				else if ((n == NGTCP2_ERR_STREAM_SHUT_WR) || (n == NGTCP2_ERR_STREAM_NOT_FOUND))
+				{
+					/* the browser reset it: nothing more to send there */
+					c->side[side].sent = c->side[side].len;
+					c->side[side].finSent = TRUE;
+				}
+				else
+				{
+					WLog_ERR(TAG, "ngtcp2_conn_writev_stream: %s", ngtcp2_strerror((int)n));
+					return FALSE;
+				}
+				continue;
+			}
 			if ((sid >= 0) &&
 			    ((n == NGTCP2_ERR_STREAM_DATA_BLOCKED) || (n == NGTCP2_ERR_STREAM_SHUT_WR)))
 			{
@@ -1190,22 +1566,160 @@ static rdpQuicConn* quic_engine_find(quicEngine* e, const uint8_t* dcid, size_t 
 	return nullptr;
 }
 
-static int quic_alpn_select(WINPR_ATTR_UNUSED SSL* ssl, const unsigned char** out,
-                            unsigned char* outlen, const unsigned char* in, unsigned int inlen,
-                            WINPR_ATTR_UNUSED void* arg)
+/* a protocol in an ALPN list (length-prefixed names) */
+static BOOL quic_alpn_find(const unsigned char* in, size_t inlen, const char* name,
+                           const unsigned char** out, unsigned char* outlen)
 {
-	const size_t want = sizeof(quic_alpn) - 2;
-	for (unsigned int x = 0; x < inlen; x += 1u + in[x])
+	const size_t want = strlen(name);
+	for (size_t x = 0; x < inlen; x += 1u + in[x])
 	{
-		if ((in[x] == want) && (x + 1u + want <= inlen) &&
-		    (memcmp(&in[x + 1], QUIC_ALPN_NAME, want) == 0))
+		if ((in[x] == want) && (x + 1u + want <= inlen) && (memcmp(&in[x + 1], name, want) == 0))
 		{
 			*out = &in[x + 1];
 			*outlen = (unsigned char)want;
-			return SSL_TLSEXT_ERR_OK;
+			return TRUE;
 		}
 	}
+	return FALSE;
+}
+
+/* rdp-quic/1 (our client); with /quic-web also h3 (a browser) */
+static int quic_alpn_select(WINPR_ATTR_UNUSED SSL* ssl, const unsigned char** out,
+                            unsigned char* outlen, const unsigned char* in, unsigned int inlen,
+                            void* arg)
+{
+	const quicEngine* e = arg;
+	if (quic_alpn_find(in, inlen, QUIC_ALPN_NAME, out, outlen))
+		return SSL_TLSEXT_ERR_OK;
+	if (e && e->wtOrigins && quic_alpn_find(in, inlen, H3WT_ALPN, out, outlen))
+		return SSL_TLSEXT_ERR_OK;
 	return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+/* Browsers take a self-signed certificate for WebTransport only when the page pins its SHA-256
+ * (serverCertificateHashes), and only ECDSA P-256 valid for at most 14 days: a certificate the
+ * system trusts is the other way, and a CA the user installed is refused for WebTransport
+ * (Chromium 156: "certificate unknown"). One per process, so every listener (IPv4, IPv6) shows the
+ * same hash; a new one a day before it ends. Its hash is logged: the page needs it. */
+static INIT_ONCE quicWtOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION quicWtLock;
+static X509* quicWtCert = nullptr;
+static EVP_PKEY* quicWtKey = nullptr;
+static UINT64 quicWtRenewAt = 0;
+
+static BOOL CALLBACK quic_wt_once(WINPR_ATTR_UNUSED PINIT_ONCE once, WINPR_ATTR_UNUSED PVOID param,
+                                  WINPR_ATTR_UNUSED PVOID* context)
+{
+	return InitializeCriticalSectionAndSpinCount(&quicWtLock, 4000);
+}
+
+static BOOL quic_wt_cert_make(X509** cert, EVP_PKEY** key)
+{
+	UINT64 serial = 0;
+	EVP_PKEY* k = EVP_EC_gen("P-256");
+	X509* x = X509_new();
+	X509_NAME* name = x ? X509_get_subject_name(x) : nullptr;
+	BOOL ok = k && x && name && (RAND_bytes((BYTE*)&serial, sizeof(serial)) == 1) &&
+	          (X509_set_version(x, 2) == 1) &&
+	          (ASN1_INTEGER_set_uint64(X509_get_serialNumber(x), serial >> 1) == 1) &&
+	          X509_gmtime_adj(X509_getm_notBefore(x), -60) &&
+	          X509_gmtime_adj(X509_getm_notAfter(x), QUIC_WT_CERT_SECONDS) &&
+	          (X509_set_pubkey(x, k) == 1) &&
+	          (X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+	                                      (const unsigned char*)"FreeRDP WebTransport", -1, -1,
+	                                      0) == 1) &&
+	          (X509_set_issuer_name(x, name) == 1) && (X509_sign(x, k, EVP_sha256()) > 0);
+	if (!ok)
+	{
+		X509_free(x);
+		EVP_PKEY_free(k);
+		return FALSE;
+	}
+
+	BYTE md[EVP_MAX_MD_SIZE] = WINPR_C_ARRAY_INIT;
+	unsigned int mdlen = 0;
+	char hex[2 * EVP_MAX_MD_SIZE + 1] = WINPR_C_ARRAY_INIT;
+	if (X509_digest(x, EVP_sha256(), md, &mdlen) == 1)
+	{
+		for (unsigned int y = 0; y < mdlen; y++)
+			(void)_snprintf(&hex[2 * y], 3, "%02x", md[y]);
+	}
+	WLog_INFO(
+	    TAG,
+	    "WebTransport: the browsers' certificate (ECDSA P-256, %d days), SHA-256 %s: the page "
+	    "pins this hash; a new one (and hash) a day before it ends",
+	    QUIC_WT_CERT_SECONDS / (24 * 3600), hex);
+	*cert = x;
+	*key = k;
+	return TRUE;
+}
+
+/* the current certificate and key, new references */
+static BOOL quic_wt_cert_get(X509** cert, EVP_PKEY** key)
+{
+	if (!InitOnceExecuteOnce(&quicWtOnce, quic_wt_once, nullptr, nullptr))
+		return FALSE;
+	BOOL ok = FALSE;
+	EnterCriticalSection(&quicWtLock);
+	if (!quicWtCert || (GetTickCount64() >= quicWtRenewAt))
+	{
+		X509* x = nullptr;
+		EVP_PKEY* k = nullptr;
+		if (quic_wt_cert_make(&x, &k))
+		{
+			X509_free(quicWtCert);
+			EVP_PKEY_free(quicWtKey);
+			quicWtCert = x;
+			quicWtKey = k;
+			quicWtRenewAt = GetTickCount64() + QUIC_WT_RENEW_MS;
+		}
+	}
+	if (quicWtCert && (X509_up_ref(quicWtCert) == 1))
+	{
+		if (EVP_PKEY_up_ref(quicWtKey) == 1)
+		{
+			*cert = quicWtCert;
+			*key = quicWtKey;
+			ok = TRUE;
+		}
+		else
+			X509_free(quicWtCert);
+	}
+	LeaveCriticalSection(&quicWtLock);
+	return ok;
+}
+
+/* a client that offers h3 and not rdp-quic/1 is a browser: it gets the ECDSA certificate */
+static int quic_client_hello(SSL* ssl, int* al, WINPR_ATTR_UNUSED void* arg)
+{
+	const unsigned char* ext = nullptr;
+	size_t n = 0;
+	if (!SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext,
+	                               &n) ||
+	    (n < 2))
+		return SSL_CLIENT_HELLO_SUCCESS;
+	const size_t listLen = MIN(n - 2, ((size_t)ext[0] << 8) | ext[1]);
+	const unsigned char* o = nullptr;
+	unsigned char ol = 0;
+	if (quic_alpn_find(&ext[2], listLen, QUIC_ALPN_NAME, &o, &ol) ||
+	    !quic_alpn_find(&ext[2], listLen, H3WT_ALPN, &o, &ol))
+		return SSL_CLIENT_HELLO_SUCCESS; /* our client: the server certificate */
+
+	X509* cert = nullptr;
+	EVP_PKEY* key = nullptr;
+	const BOOL ok = quic_wt_cert_get(&cert, &key);
+	if (ok)
+		SSL_certs_clear(ssl);
+	const BOOL used =
+	    ok && (SSL_use_certificate(ssl, cert) == 1) && (SSL_use_PrivateKey(ssl, key) == 1);
+	X509_free(cert);
+	EVP_PKEY_free(key);
+	if (!used)
+	{
+		*al = SSL_AD_INTERNAL_ERROR;
+		return SSL_CLIENT_HELLO_ERROR;
+	}
+	return SSL_CLIENT_HELLO_SUCCESS;
 }
 
 static BOOL quic_conn_init_tls(quicEngine* e, rdpQuicConn* c, const char* sni)
@@ -1294,6 +1808,16 @@ static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, i
 	ngtcp2_transport_params tp;
 	quic_callbacks(&cb, TRUE);
 	quic_settings(&st, &tp, 10000, c->cc.code);
+	if (e->wtOrigins)
+	{
+		/* set before ALPN tells a browser from our client: every connection may be one. A browser
+		 * opens the CONNECT stream and the session's stream, and its control and two QPACK
+		 * streams; HTTP/3 datagrams must be allowed (RDP sends none) */
+		tp.initial_max_streams_bidi = 2;
+		tp.initial_max_streams_uni = 4;
+		tp.initial_max_stream_data_uni = 64u * 1024u;
+		tp.max_datagram_frame_size = 65535;
+	}
 	tp.original_dcid = hd.dcid;
 	tp.original_dcid_present = 1;
 
@@ -1414,6 +1938,7 @@ static DWORD quic_engine_service(quicEngine* e)
 		const BOOL appClosed = c->appClosed;
 		const BOOL closed = c->closed;
 		const BOOL drained = (c->txAcked == c->txEnd);
+		const BOOL queued = c->queued;
 		LeaveCriticalSection(&c->lock);
 
 		if (!closed)
@@ -1442,6 +1967,15 @@ static DWORD quic_engine_service(quicEngine* e)
 						quic_conn_set_closed_why(c, "QUIC: %s", ngtcp2_strerror(rv));
 					continue; /* removed below on the next pass */
 				}
+			}
+
+			if (c->wtEnd && !queued)
+			{
+				/* no RDP yet to see the end: the connection goes now, not at its idle timeout */
+				(void)quic_conn_flush(e, c, now); /* a refusal's answer, if any */
+				quic_conn_send_close(e, c, 0);
+				quic_conn_set_closed(c);
+				continue;
 			}
 
 			if (appClosed)
@@ -1577,6 +2111,7 @@ static void quic_engine_free(quicEngine* e)
 	SSL_CTX_free(e->sslCtx);
 	X509_free(e->cert);
 	sk_X509_pop_free(e->chain, X509_free);
+	free(e->wtOrigins);
 	DeleteCriticalSection(&e->lock);
 	free(e);
 }
@@ -1817,7 +2352,21 @@ static BOOL quic_engine_server_tls(quicEngine* e, const rdpSettings* settings)
 	e->sslCtx = SSL_CTX_new(TLS_server_method());
 	if (!e->sslCtx)
 		return FALSE;
-	SSL_CTX_set_alpn_select_cb(e->sslCtx, quic_alpn_select, nullptr);
+	SSL_CTX_set_alpn_select_cb(e->sslCtx, quic_alpn_select, e);
+	if (e->wtOrigins)
+	{
+		/* made now, so its hash is in the log from the start */
+		X509* wc = nullptr;
+		EVP_PKEY* wk = nullptr;
+		if (!quic_wt_cert_get(&wc, &wk))
+		{
+			WLog_ERR(TAG, "WebTransport: no certificate for the browsers");
+			return FALSE;
+		}
+		X509_free(wc);
+		EVP_PKEY_free(wk);
+		SSL_CTX_set_client_hello_cb(e->sslCtx, quic_client_hello, e);
+	}
 
 	EVP_PKEY* pkey = freerdp_key_get_evp_pkey(key);
 	const int krc = pkey ? SSL_CTX_use_PrivateKey(e->sslCtx, pkey) : 0;
@@ -1859,6 +2408,18 @@ static rdpQuicListener* quic_listener_alloc(const rdpSettings* settings)
 	if (!listener)
 		return nullptr;
 	quicEngine* e = listener->engine = quic_engine_new(TRUE);
+	const char* origins = freerdp_settings_get_string(settings, FreeRDP_QuicWebTransportOrigins);
+	if (e && origins && (origins[0] != '\0'))
+	{
+		e->wtOrigins = _strdup(origins);
+		if (!e->wtOrigins)
+		{
+			quic_listener_free(listener);
+			return nullptr;
+		}
+		WLog_INFO(TAG, "WebTransport on (ALPN %s, path %s) for the pages %s", H3WT_ALPN, H3WT_PATH,
+		          origins);
+	}
 	if (!e || !quic_cc_choose(settings, &e->cc) || !quic_engine_server_tls(e, settings))
 	{
 		quic_listener_free(listener);

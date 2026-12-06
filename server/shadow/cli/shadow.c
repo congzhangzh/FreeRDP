@@ -142,6 +142,11 @@ int main(int argc, char** argv)
 		  -1, nullptr,
 		  "[experimental] With /ipc-socket: the addresses QUIC listens on (IPv6 in brackets; "
 		  "every address without it). A session manager passes its own" },
+		{ "quic-web", COMMAND_LINE_VALUE_REQUIRED, "<origin>[,<origin>...]", nullptr, nullptr, -1,
+		  nullptr,
+		  "[experimental] With /quic: browsers on these pages (e.g. https://rdp.example.org) may "
+		  "connect over WebTransport, on the same UDP port. Off unless named. The log shows the "
+		  "SHA-256 the page pins (a new certificate every 12 days)" },
 		{ "quic-cc", COMMAND_LINE_VALUE_REQUIRED, "bbr|cubic|reno", nullptr, nullptr, -1, nullptr,
 		  "[experimental] QUIC congestion control the picture is sent with, for clients that name "
 		  "none: bbr unless named (a client's /quic-cc comes first). bbr keeps the picture smooth "

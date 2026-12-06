@@ -1073,6 +1073,14 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 			if (!server->quicAddress)
 				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
+		CommandLineSwitchCase(arg, "quic-web")
+		{
+			/* origins, as browsers send them: scheme://host[:port], no path */
+			if (!arg->Value || (strstr(arg->Value, "://") == nullptr))
+				return fail_at(arg, COMMAND_LINE_ERROR_UNEXPECTED_VALUE);
+			if (!freerdp_settings_set_string(settings, FreeRDP_QuicWebTransportOrigins, arg->Value))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
 		CommandLineSwitchCase(arg, "quic-cc")
 		{
 			/* the names quic.c knows (quic_cc_parse()): any other is refused here */

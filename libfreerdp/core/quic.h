@@ -55,6 +55,12 @@ extern "C"
 
 	FREERDP_LOCAL void quic_conn_unref(rdpQuicConn* conn);
 
+	/** @brief server: the client is a browser over WebTransport (ALPN h3, /quic-web). Its stream
+	 * carries RDP as a TCP connection would, with RDP's own TLS inside: the browser's FreeRDP does
+	 * not know it runs over QUIC. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_conn_is_webtransport(rdpQuicConn* conn);
+
 	/** @brief the certificate the handshake carried: the server's on a client connection, our own
 	 * on a server connection. Both are new references (X509_free, sk_X509_pop_free). */
 	WINPR_ATTR_NODISCARD

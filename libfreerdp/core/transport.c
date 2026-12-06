@@ -700,6 +700,9 @@ BOOL transport_attach_quic(rdpTransport* transport, rdpQuicConn* conn)
 	WINPR_ASSERT(transport);
 	WINPR_ASSERT(conn);
 
+	/* a browser (WebTransport) runs RDP's own TLS inside, as over TCP: the TLS accept is the usual
+	 * one. Our client's is QUIC's own (transport_default_accept_tls()). */
+	const BOOL browser = quic_conn_is_webtransport(conn);
 	rdpTransportLayer* layer = quic_conn_new_layer(conn, transport);
 	if (!layer)
 	{
@@ -711,7 +714,7 @@ BOOL transport_attach_quic(rdpTransport* transport, rdpQuicConn* conn)
 		transport_layer_free(layer);
 		return FALSE;
 	}
-	transport->quic = TRUE;
+	transport->quic = !browser;
 	return TRUE;
 }
 #endif
