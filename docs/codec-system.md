@@ -1,6 +1,6 @@
 # The codec system: design and expected results
 
-Status: design agreed 2026-12-06 (v2). This file lives with the code and is updated at every step. The table in §6 holds
+Status: design agreed 2026-12-06 (v3). This file lives with the code and is updated at every step. The table in §6 holds
 the expected result next to the measured one.
 
 ## 1. Goal
@@ -68,6 +68,15 @@ Each backend has one small interface: `forms()` (what its API can express), `pro
 reason, and `open(form, adapter)`. Adding a backend means one file plus one list entry. Per-GPU or per-OS special cases
 are not allowed outside a backend's own file.
 
+**One label style everywhere** a backend is named: the client's and the server's `/codec-list`, the statistics
+overlay, the statistics JSON and the control door:
+
+    <backend> (hardware, <GPU name>)      e.g.  D3D11VA (hardware, NVIDIA GeForce RTX 5070 Laptop GPU)
+    <backend> (software)                  e.g.  dav1d (software)
+
+In JSON the same fact is a field: `"kind": "hardware" | "software"`, plus `"device"` for hardware. In a list, a backend
+that cannot do the form keeps its label and adds the reason: `D3D12VA (hardware, ...): no, <reason>`.
+
 The BACKEND_ORDER and SERVER_CODEC_ORDER lists can be overridden at run time (a server setting, a client option),
 without a rebuild.
 
@@ -124,4 +133,5 @@ Measured (2026-12-06, the Windows laptop above): driver decode profiles (dxdiag)
 | Date | Change |
 |---|---|
 | 2026-12-06 | v1: the design (§2-§5); expected results (§6); four Windows conformance gaps (§7) |
+| 2026-12-06 | v3: one hardware/software label style in every list, overlay, JSON and the control door (§4) |
 | 2026-12-06 | v2: D3D12 AV1 encode IS built on Windows; the gap is that `/codec-list` hides it (§7.3); whether it opens at run time is still to be proven (§6 rows 7-8) |
