@@ -52,6 +52,16 @@ int main()
 	check(exitCode(ERRINFO_LOGOFF_BY_USER, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT, 12) == 12,
 	      "a reason the server gave wins over the strict last error");
 
+	/* a server that can't send the form /gfx named refuses (ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED);
+	 * the client said which form: the strict exit and its sentence; without a named form the
+	 * error info's own code */
+	check(exitCode(ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT,
+	               77) == STRICT_EXIT,
+	      "a refused named form: the strict exit code (162)");
+	check(exitCode(ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED,
+	               MAKE_FREERDP_ERROR(ERRINFO, ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED), 77) == 77,
+	      "the same error info without a named form keeps its own exit code");
+
 	/* the owner's kit test (2026-12-05): the dialog said only "ERRCONNECT_GFX_CODEC_STRICT
 	 * [0x00020020] the server didn't send the video codec asked for", cut off; it says why */
 	using sdl::session_end::dialogText;
