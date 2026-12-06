@@ -150,11 +150,12 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "default: the GPU's when one takes the stream (the devices <id> of /codec-list in this "
 	  "order, or any), the software one as fallback; software: the software decoder (the GPU's "
 	  "only when none is built in)" },
+#endif
 	{ "codec-list", COMMAND_LINE_VALUE_FLAG | COMMAND_LINE_PRINT, nullptr, nullptr, nullptr, -1,
 	  nullptr,
-	  "List this machine's hardware video decoders with the ids of /codec-first, then every "
-	  "decoder of each codec in the order a session tries them with its answer, and exit" },
-#endif
+	  "List this machine's hardware video decoders with the ids of /codec-first, then, for each "
+	  "of the 14 forms (codec, chroma, bit depth), every decoder in the order a session tries "
+	  "them, hardware then software, with its answer, and exit" },
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "codec-cache", COMMAND_LINE_VALUE_REQUIRED, "[rfx|nsc|jpeg]", nullptr, nullptr, -1, nullptr,
 	  "[DEPRECATED, use /cache:codec:[rfx|nsc|jpeg]] Bitmap codec cache" },

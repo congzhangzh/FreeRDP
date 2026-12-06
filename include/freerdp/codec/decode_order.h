@@ -129,6 +129,14 @@ extern "C"
 	                                        const FREERDP_VIDEO_PROFILE* profile,
 	                                        FREERDP_DECODER_ENTRY* entries, size_t max);
 
+	/** @brief A decoder by its name in the order ("D3D11VA", "dav1d", any case)
+	 *  @param hardware receives whether it is a hardware decoder, may be \b nullptr
+	 *  @return FREERDP_DECODER_NONE for a name FreeRDP does not know
+	 *  @since version 3.36.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API FREERDP_DECODER_ID freerdp_decoder_from_name(const char* name, BOOL* hardware);
+
 	/** @brief Whether this build has a decoder for a codec (the build decides what can be tried)
 	 *  @since version 3.34.0
 	 */
