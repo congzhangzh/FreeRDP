@@ -166,8 +166,9 @@ int main(int argc, char** argv)
 		  "On by default; -gfx-client-order: the server's own order (/gfx-codec-order)" },
 		{ "gfx-codec-order", COMMAND_LINE_VALUE_REQUIRED, "<codec>[,<codec>...]", nullptr, nullptr,
 		  -1, nullptr,
-		  "The order the GFX codecs are tried in, of av2, av1, hevc, avc444, avc420, rfx, "
-		  "progressive, planar: the ones given first, the others after them in this order. It "
+		  "The order the GFX codecs are tried in, of hevc, av1, av2, avc444, avc420, rfx, "
+		  "progressive, planar: the ones given first, the others after them in this order (the "
+		  "first three are the codec system's server order, FREERDP_CODEC_ORDER server=). It "
 		  "only ranks: the /gfx-<codec> switches and the client decide which can be used. With "
 		  "/gfx-client-order (the default) the client picks the capability set and this order "
 		  "ranks the codecs that set allows" },

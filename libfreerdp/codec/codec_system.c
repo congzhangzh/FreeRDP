@@ -33,6 +33,7 @@
 #include <freerdp/codec/h264.h>
 #include <freerdp/codecs.h>
 #include "h264.h"
+#include "av1_encode_probe.h"
 #if defined(WITH_GFX_AV1)
 #include <freerdp/codec/av1.h>
 #endif
@@ -230,6 +231,27 @@ const char* freerdp_codec_backend_order(FREERDP_DECODE_PLATFORM platform,
 			return orders[x].list;
 	}
 	return "";
+}
+
+BOOL freerdp_codec_backend_listed(FREERDP_CODEC_DIRECTION direction, const char* name)
+{
+	const size_t len = name ? strlen(name) : 0;
+	if (len == 0)
+		return FALSE;
+	for (int round = FREERDP_CODEC_ROUND_HARDWARE; round <= FREERDP_CODEC_ROUND_SOFTWARE; round++)
+	{
+		const char* list = freerdp_codec_backend_order(freerdp_decode_platform_native(), direction,
+		                                               (FREERDP_CODEC_ROUND)round);
+		for (const char* p = list; p && *p;)
+		{
+			const char* comma = strchr(p, ',');
+			const size_t n = comma ? (size_t)(comma - p) : strlen(p);
+			if ((n == len) && (_strnicmp(p, name, n) == 0))
+				return TRUE;
+			p += n + (comma ? 1 : 0);
+		}
+	}
+	return FALSE;
 }
 
 const char* freerdp_codec_server_order(void)
@@ -443,8 +465,8 @@ size_t freerdp_codec_decode_probe_form(const FREERDP_CODEC_FORM* form,
 	return n;
 }
 
-/* AV1 and AV2 encoders are not wrapped yet (the next step): the software one answers from the
- * codec's support check, a GPU's says where its devices are listed */
+/* AV1 and AV2 encoders: the software ones answer from the codec's support check, a GPU's from
+ * its own probe (av1.c, the same conditions and device as a session's) */
 static void encode_probe_av(const FREERDP_CODEC_FORM* form, const char* backend, BOOL* takes,
                             char* text, size_t size)
 {
@@ -483,20 +505,12 @@ static void encode_probe_av(const FREERDP_CODEC_FORM* form, const char* backend,
 #endif
 		return;
 	}
-	BOOL built = FALSE;
-#if defined(WITH_AV1_D3D12VA)
-	built |= _stricmp(backend, "D3D12VA") == 0;
+#if defined(WITH_GFX_AV1)
+	if ((form->profile.codec == FREERDP_VIDEO_CODEC_AV1) &&
+	    av1_encoder_probe_backend(backend, p->chroma, p->bitDepth, takes, text, size))
+		return;
 #endif
-#if defined(WITH_AV1_MF)
-	built |= _stricmp(backend, "MediaFoundation-hardware") == 0;
-#endif
-#if defined(WITH_AV1_VAAPI_ENCODE)
-	built |= _stricmp(backend, "VA-API") == 0;
-#endif
-	(void)_snprintf(text, size, "%s",
-	                built ? "its devices are listed above; the answer per form comes with the AV1 "
-	                        "encoders' step"
-	                      : "not in this build");
+	(void)_snprintf(text, size, "not in this build");
 }
 
 size_t freerdp_codec_encode_probe_form(const FREERDP_CODEC_FORM* form,

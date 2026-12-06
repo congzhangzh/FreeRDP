@@ -26,6 +26,8 @@
 #include <winpr/interlocked.h>
 
 #include <freerdp/codec/encode_floor.h>
+#include <freerdp/codec/codec_system.h>
+#include "av1_encode_probe.h"
 
 #include <freerdp/codec/av1.h>
 #include <freerdp/codec/decode_order.h>
@@ -691,8 +693,9 @@ static void av1_mf_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 height)
 #if defined(WITH_AV1_D3D12VA)
 	av1_d3d12va_free(av1->d3d12);
 	av1->d3d12 = nullptr;
+	/* list 2 (codec_system.c): an override that leaves D3D12VA out passes it by */
 	if ((av1->backend != FREERDP_AV1_BACKEND_SOFTWARE) && (av1->ecfg.g_profile == 0) &&
-	    (av1->bitDepth == 8))
+	    (av1->bitDepth == 8) && freerdp_codec_backend_listed(FREERDP_CODEC_ENCODE, "D3D12VA"))
 	{
 		char d3d12Why[256] = WINPR_C_ARRAY_INIT;
 		if (!av1_encoder_floor_declined("D3D12VA", d3d12Why, sizeof(d3d12Why)))
@@ -728,6 +731,8 @@ static void av1_mf_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 height)
 #endif
 	if (av1->backend == FREERDP_AV1_BACKEND_SOFTWARE)
 		why = "/codec-first:software";
+	else if (!freerdp_codec_backend_listed(FREERDP_CODEC_ENCODE, "MediaFoundation-hardware"))
+		why = "left out of the encoder order";
 	else if (av1->ecfg.g_profile != 0)
 		why = "4:4:4";
 	else if (av1->bitDepth > 8)
@@ -806,6 +811,8 @@ static void av1_vaapi_enc_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 h
 	AV1_VAAPI_ENC_RATE rate = AV1_VAAPI_ENC_CQP;
 	if (av1->backend == FREERDP_AV1_BACKEND_SOFTWARE)
 		why = "/codec-first:software";
+	else if (!freerdp_codec_backend_listed(FREERDP_CODEC_ENCODE, "VA-API"))
+		why = "left out of the encoder order";
 	else if (av1->ecfg.g_profile != 0)
 		why = "4:4:4";
 	else if (av1->bitDepth > 8)
@@ -2647,4 +2654,81 @@ char** freerdp_av1_hardware_list(BOOL encoder, size_t* count)
 	}
 	*count = n;
 	return list;
+}
+
+/* /codec-list: one AV1 GPU encoder about one form, by the conditions a session's start uses
+ * (av1_mf_start, av1_vaapi_enc_start): 4:2:0 8-bit only, the quality floor, then a device */
+BOOL av1_encoder_probe_backend(const char* backend, UINT32 chroma, UINT32 bitDepth, BOOL* takes,
+                               char* text, size_t size)
+{
+	WINPR_ASSERT(backend);
+	WINPR_ASSERT(takes);
+	WINPR_ASSERT(text);
+	*takes = FALSE;
+	text[0] = '\0';
+	const char* floorName = nullptr;
+	BOOL built = FALSE;
+#if defined(WITH_AV1_D3D12VA)
+	if (_stricmp(backend, "D3D12VA") == 0)
+	{
+		built = TRUE;
+		floorName = "D3D12VA";
+	}
+#endif
+#if defined(WITH_AV1_MF)
+	if (_stricmp(backend, "MediaFoundation-hardware") == 0)
+	{
+		built = TRUE;
+		floorName = "Media Foundation";
+	}
+#endif
+#if defined(WITH_AV1_VAAPI_ENCODE)
+	if (_stricmp(backend, "VA-API") == 0)
+	{
+		built = TRUE;
+		floorName = "VA-API";
+	}
+#endif
+	if (!built)
+		return FALSE;
+	if ((chroma != 420) || (bitDepth != 8))
+	{
+		(void)_snprintf(text, size, "4:2:0 8-bit only");
+		return TRUE;
+	}
+	char measured[192] = WINPR_C_ARRAY_INIT;
+	if (freerdp_encoder_floor_declined(FREERDP_VIDEO_CODEC_AV1, 420, 8, floorName, measured,
+	                                   sizeof(measured)))
+	{
+		(void)_snprintf(text, size, "under the quality floor: %s", measured);
+		return TRUE;
+	}
+#if defined(WITH_AV1_D3D12VA)
+	if (_stricmp(backend, "D3D12VA") == 0)
+	{
+		char why[192] = WINPR_C_ARRAY_INIT;
+		AV1_D3D12VA* enc =
+		    av1_d3d12va_new(WLog_Get(TAG), 1920, 1080, AV1_D3D12VA_CBR, 4000, 0, why, sizeof(why));
+		*takes = enc != nullptr;
+		(void)_snprintf(text, size, "%s", enc ? av1_d3d12va_name(enc) : why);
+		av1_d3d12va_free(enc);
+		return TRUE;
+	}
+#endif
+	char names[16][256] = WINPR_C_ARRAY_INIT;
+	size_t n = 0;
+#if defined(WITH_AV1_MF)
+	if (_stricmp(backend, "MediaFoundation-hardware") == 0)
+		n = av1_mf_list(names, ARRAYSIZE(names));
+#endif
+#if defined(WITH_AV1_VAAPI_ENCODE)
+	if (_stricmp(backend, "VA-API") == 0)
+		n = av1_vaapi_enc_list(names, ARRAYSIZE(names));
+#endif
+	*takes = n > 0;
+	if (n > 0)
+		(void)_snprintf(text, size, "%s%s", names[0], (n > 1) ? " (and more devices above)" : "");
+	else
+		(void)_snprintf(text, size, "no device with an AV1 encoder");
+	return TRUE;
 }

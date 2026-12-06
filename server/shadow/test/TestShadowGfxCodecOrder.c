@@ -6,6 +6,7 @@
 #include <winpr/wtypes.h>
 #include <winpr/cmdline.h>
 #include <freerdp/server/shadow.h>
+#include <freerdp/codec/codec_system.h>
 
 /* The option as freerdp-shadow-cli has it (server/shadow/cli/shadow.c): the table belongs to the
  * program, so this tests the parsing of the option and the order it gives, not the program's
@@ -18,8 +19,9 @@ static COMMAND_LINE_ARGUMENT_A options[] = {
 
 #define N SHADOW_GFX_CODEC_COUNT
 
-static const SHADOW_GFX_CODEC defaults[N] = { SHADOW_GFX_CODEC_AV2,         SHADOW_GFX_CODEC_AV1,
-	                                          SHADOW_GFX_CODEC_HEVC,        SHADOW_GFX_CODEC_AVC444,
+/* the codec system's server order (list 3: HEVC, AV1, AV2), then the others */
+static const SHADOW_GFX_CODEC defaults[N] = { SHADOW_GFX_CODEC_HEVC,        SHADOW_GFX_CODEC_AV1,
+	                                          SHADOW_GFX_CODEC_AV2,         SHADOW_GFX_CODEC_AVC444,
 	                                          SHADOW_GFX_CODEC_AVC420,      SHADOW_GFX_CODEC_RFX,
 	                                          SHADOW_GFX_CODEC_PROGRESSIVE, SHADOW_GFX_CODEC_PLANAR,
 	                                          SHADOW_GFX_CODEC_NONE };
@@ -96,8 +98,8 @@ int TestShadowGfxCodecOrder(int argc, char* argv[])
 	/* listed first, the others after them in the default order */
 	{
 		const SHADOW_GFX_CODEC two[N] = { SHADOW_GFX_CODEC_PROGRESSIVE, SHADOW_GFX_CODEC_RFX,
-			                              SHADOW_GFX_CODEC_AV2,         SHADOW_GFX_CODEC_AV1,
-			                              SHADOW_GFX_CODEC_HEVC,        SHADOW_GFX_CODEC_AVC444,
+			                              SHADOW_GFX_CODEC_HEVC,        SHADOW_GFX_CODEC_AV1,
+			                              SHADOW_GFX_CODEC_AV2,         SHADOW_GFX_CODEC_AVC444,
 			                              SHADOW_GFX_CODEC_AVC420,      SHADOW_GFX_CODEC_PLANAR,
 			                              SHADOW_GFX_CODEC_NONE };
 		ok &= expect("progressive,rfx", "/gfx-codec-order:progressive,rfx", TRUE, two);
@@ -135,6 +137,20 @@ int TestShadowGfxCodecOrder(int argc, char* argv[])
 	ok &= expect("unknown", "/gfx-codec-order:vp9", FALSE, nullptr);
 	ok &= expect("one unknown", "/gfx-codec-order:planar,uncompressed", FALSE, nullptr);
 	ok &= expect("no value", "/gfx-codec-order", FALSE, nullptr);
+
+	/* list 3 changed at run time (FREERDP_CODEC_ORDER server=...): the new default order */
+	{
+		char why[256] = { 0 };
+		const SHADOW_GFX_CODEC av1First[N] = {
+			SHADOW_GFX_CODEC_AV1,         SHADOW_GFX_CODEC_HEVC,   SHADOW_GFX_CODEC_AV2,
+			SHADOW_GFX_CODEC_AVC444,      SHADOW_GFX_CODEC_AVC420, SHADOW_GFX_CODEC_RFX,
+			SHADOW_GFX_CODEC_PROGRESSIVE, SHADOW_GFX_CODEC_PLANAR, SHADOW_GFX_CODEC_NONE
+		};
+		ok &= freerdp_codec_order_override("server=AV1,HEVC", why, sizeof(why));
+		ok &= expect("server=AV1,HEVC", nullptr, TRUE, av1First);
+		ok &= freerdp_codec_order_override("", why, sizeof(why));
+		ok &= expect("restored", nullptr, TRUE, defaults);
+	}
 
 	return ok ? 0 : -1;
 }

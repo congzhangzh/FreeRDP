@@ -112,6 +112,14 @@ extern "C"
 	FREERDP_API const char* freerdp_codec_label(const char* backend, BOOL hardware,
 	                                            const char* device, char* buffer, size_t size);
 
+	/** @brief Whether this platform's order (either round) names a backend: a backend an override
+	 *  left out is not tried
+	 *  @since version 3.36.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_codec_backend_listed(FREERDP_CODEC_DIRECTION direction,
+	                                              const char* name);
+
 	/** @brief An encoder backend by its name in the order ("VA-API", "Kvazaar", any case)
 	 *  @param hardware receives whether it is a hardware encoder, may be \b nullptr
 	 *  @return TRUE when FreeRDP knows the name (built or not)

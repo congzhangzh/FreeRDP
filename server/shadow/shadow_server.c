@@ -509,8 +509,8 @@ static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value
 	return TRUE;
 }
 
-/* The GFX codecs by the names /gfx uses for them, in the default order of
- * rdpShadowServer::GfxCodecOrder */
+/* The GFX codecs by the names /gfx uses for them; the default order of
+ * rdpShadowServer::GfxCodecOrder is list 3's codecs first (shadow_server_default_codec_order) */
 static const struct
 {
 	const char* name;
@@ -566,6 +566,42 @@ static BOOL shadow_gfx_codec_built(SHADOW_GFX_CODEC codec)
 	}
 }
 
+/* The codecs of list 3 (codec_system.c, SERVER_CODEC_ORDER: HEVC, AV1, AV2), then the others
+ * in the table's order */
+static size_t shadow_server_default_codec_order(SHADOW_GFX_CODEC* order, size_t size)
+{
+	size_t n = 0;
+	const char* list = freerdp_codec_server_order();
+	for (const char* p = list; p && *p;)
+	{
+		const char* comma = strchr(p, ',');
+		const size_t len = comma ? (size_t)(comma - p) : strlen(p);
+		for (size_t x = 0; x < ARRAYSIZE(shadow_gfx_codecs); x++)
+		{
+			const char* name = shadow_gfx_codecs[x].name;
+			/* H.264 is the AVC444 and AVC420 entries */
+			const BOOL match =
+			    ((strlen(name) == len) && (_strnicmp(name, p, len) == 0)) ||
+			    ((len == 5) && (_strnicmp(p, "H.264", 5) == 0) && (strncmp(name, "avc", 3) == 0));
+			BOOL have = FALSE;
+			for (size_t y = 0; y < n; y++)
+				have |= order[y] == shadow_gfx_codecs[x].codec;
+			if (match && !have && (n < size))
+				order[n++] = shadow_gfx_codecs[x].codec;
+		}
+		p += len + (comma ? 1 : 0);
+	}
+	for (size_t x = 0; x < ARRAYSIZE(shadow_gfx_codecs); x++)
+	{
+		BOOL have = FALSE;
+		for (size_t y = 0; y < n; y++)
+			have |= order[y] == shadow_gfx_codecs[x].codec;
+		if (!have && (n < size))
+			order[n++] = shadow_gfx_codecs[x].codec;
+	}
+	return n;
+}
+
 /* The listed codecs first, then the others in the default order */
 static void shadow_server_set_codec_order(rdpShadowServer* server, const SHADOW_GFX_CODEC* listed,
                                           size_t count)
@@ -573,19 +609,21 @@ static void shadow_server_set_codec_order(rdpShadowServer* server, const SHADOW_
 	WINPR_ASSERT(server);
 	WINPR_ASSERT(listed || (count == 0));
 
+	SHADOW_GFX_CODEC defaults[ARRAYSIZE(shadow_gfx_codecs)] = WINPR_C_ARRAY_INIT;
+	const size_t ndefaults = shadow_server_default_codec_order(defaults, ARRAYSIZE(defaults));
 	size_t n = 0;
-	for (size_t x = 0; x < count; x++)
+	for (size_t x = 0; (x < count) && (n < ARRAYSIZE(server->GfxCodecOrder)); x++)
 		server->GfxCodecOrder[n++] = listed[x];
-	for (size_t x = 0; x < ARRAYSIZE(shadow_gfx_codecs); x++)
+	for (size_t x = 0; x < ndefaults; x++)
 	{
 		BOOL found = FALSE;
 		for (size_t y = 0; y < count; y++)
 		{
-			if (listed[y] == shadow_gfx_codecs[x].codec)
+			if (listed[y] == defaults[x])
 				found = TRUE;
 		}
-		if (!found)
-			server->GfxCodecOrder[n++] = shadow_gfx_codecs[x].codec;
+		if (!found && (n < ARRAYSIZE(server->GfxCodecOrder)))
+			server->GfxCodecOrder[n++] = defaults[x];
 	}
 	while (n < ARRAYSIZE(server->GfxCodecOrder))
 		server->GfxCodecOrder[n++] = SHADOW_GFX_CODEC_NONE;
