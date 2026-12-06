@@ -39,6 +39,7 @@
 #include <freerdp/codec/color.h>
 #include <freerdp/codec/h264.h>
 #include <freerdp/codec/hevc.h>
+#include <freerdp/codecs.h>
 
 /* A desktop: a gradient, rows of "text" (short dark bars), and a window that moves and whose
  * content changes, so every frame has a region that changed and most of it stays. */
@@ -146,6 +147,14 @@ int TestFreeRDPCodecHevcVaapi(int argc, char* argv[])
 	{
 		(void)fprintf(stderr, "frames > 0, 64 <= width, height <= 8192\n");
 		return -1;
+	}
+
+	/* no HEVC 4:2:0 encoder at all (no GPU render node and no software encoder built in): nothing
+	 * to test; a probe run asked for numbers and still fails */
+	if (!probe && !freerdp_codec_supported(nullptr, FREERDP_CODEC_HEVC_I420, TRUE))
+	{
+		(void)printf("no HEVC 4:2:0 encoder in this build or on this machine: skipped\n");
+		return 0;
 	}
 
 	int rc = -1;
