@@ -1725,6 +1725,18 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecAV2, av2))
 			return ERROR_INTERNAL_ERROR;
 	}
+#else
+	/* built without AV2: the client's AV2 caps (RDPGFX_CAPVERSION_FRDP_2, 0x00020000, declared
+	 * only in AV2 builds) are passed by as unknown; say so, as above */
+	for (UINT32 x = 0; x < capsAdvertise->capsSetCount; x++)
+	{
+		if (capsAdvertise->capsSets[x].version == 0x00020000u)
+		{
+			WLog_INFO(TAG, "AV2: the client offers it, this server is built without AV2: the "
+			               "next codec in the order");
+			break;
+		}
+	}
 #endif
 #if defined(WITH_GFX_AZURE)
 	{

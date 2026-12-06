@@ -78,7 +78,9 @@ static void gdi_strict_on_error_info(void* ctx, const ErrorInfoEventArgs* e)
 	               "This server can't send %s, which you asked for with /gfx, so it refused the "
 	               "session (its log says why). Connect without naming it, or use another server.",
 	               strict->asked);
-	/* the error info set the last error first: the strict one tells the exit code */
+	/* the error info set the last error first: the strict one tells the exit code (cleared
+	 * first, so the change is not logged as a clash) */
+	freerdp_set_last_error_log(context, FREERDP_ERROR_SUCCESS);
 	freerdp_set_last_error_log(context, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
 }
 
