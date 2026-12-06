@@ -247,12 +247,21 @@ bool SdlOverlay::openIpc(const char* path)
 #endif
 }
 
+void SdlOverlay::setSink(Sink sink)
+{
+#if defined(__EMSCRIPTEN__)
+	WINPR_UNUSED(sink);
+#else
+	_sink = std::move(sink);
+#endif
+}
+
 bool SdlOverlay::ipcOn() const
 {
 #if defined(__EMSCRIPTEN__)
 	return false;
 #else
-	return _ipc != nullptr;
+	return (_ipc != nullptr) || static_cast<bool>(_sink);
 #endif
 }
 
@@ -656,7 +665,7 @@ void SdlOverlay::publish(const sdl::overlay::View& view, const sdl::overlay::Rea
 	WINPR_UNUSED(view);
 	WINPR_UNUSED(reading);
 #else
-	if (!_ipc)
+	if (!_ipc && !_sink)
 		return;
 	sdl::stats::Snapshot snapshot;
 	snapshot.seq = ++_ipcSeq;
@@ -673,7 +682,19 @@ void SdlOverlay::publish(const sdl::overlay::View& view, const sdl::overlay::Rea
 	snapshot.client = &_left;
 	snapshot.server = &_server;
 	snapshot.realtime = &_right;
-	_ipc->publish(sdl::stats::toJson(snapshot));
+	auto json = sdl::stats::toJson(snapshot);
+	if (_sink)
+	{
+		std::string transport;
+		for (const auto& [key, v] : reading.strings)
+		{
+			if (key == "TRANSPORT")
+				transport = v;
+		}
+		_sink(json, transport);
+	}
+	if (_ipc)
+		_ipc->publish(std::move(json));
 #endif
 }
 

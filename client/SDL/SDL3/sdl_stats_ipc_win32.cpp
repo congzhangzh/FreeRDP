@@ -20,6 +20,7 @@
 #include <windows.h>
 #include <sddl.h>
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -94,6 +95,12 @@ namespace
 		bool pending = false; /* a ConnectNamedPipe or a WriteFile is under way */
 		std::string line;
 		uint64_t seq = 0;
+		/* a two-way door: its reads, apart from the writes */
+		uint64_t id = 0;
+		OVERLAPPED rov = {};
+		bool reading = false;
+		char buffer[4096] = {};
+		std::string in;
 	};
 
 	void closeInstance(Instance& instance)
@@ -107,11 +114,19 @@ namespace
 				DWORD n = 0;
 				(void)GetOverlappedResult(instance.pipe, &instance.ov, &n, TRUE);
 			}
+			if (instance.reading)
+			{
+				(void)CancelIoEx(instance.pipe, &instance.rov);
+				DWORD n = 0;
+				(void)GetOverlappedResult(instance.pipe, &instance.rov, &n, TRUE);
+			}
 			(void)DisconnectNamedPipe(instance.pipe);
 			CloseHandle(instance.pipe);
 		}
 		if (instance.ov.hEvent)
 			CloseHandle(instance.ov.hEvent);
+		if (instance.rov.hEvent)
+			CloseHandle(instance.rov.hEvent);
 		instance = Instance{};
 	}
 } // namespace
@@ -134,8 +149,8 @@ struct SdlStatsIpc::Impl
 			LocalFree(sd);
 	}
 
-	/* a new instance of the pipe, waiting for a reader */
-	bool listen(bool first, std::string& error)
+	/* a new instance of the pipe, waiting for a reader; twoWay: a door that also reads */
+	bool listen(bool first, bool twoWay, std::string& error)
 	{
 		auto owner = std::make_unique<Instance>();
 		Instance& instance = *owner;
@@ -145,13 +160,24 @@ struct SdlStatsIpc::Impl
 			error = lastError("CreateEvent");
 			return false;
 		}
-		const DWORD open = PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED |
+		if (twoWay)
+		{
+			instance.rov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+			if (!instance.rov.hEvent)
+			{
+				error = lastError("CreateEvent");
+				closeInstance(instance);
+				return false;
+			}
+		}
+		const DWORD open = (twoWay ? PIPE_ACCESS_DUPLEX : PIPE_ACCESS_OUTBOUND) |
+		                   FILE_FLAG_OVERLAPPED |
 		                   (first ? static_cast<DWORD>(FILE_FLAG_FIRST_PIPE_INSTANCE) : 0);
 		SetLastError(ERROR_SUCCESS);
 		instance.pipe = CreateNamedPipeW(
 		    name.c_str(), open,
 		    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-		    static_cast<DWORD>(SdlStatsIpc::maxReaders), outBuffer, 0, 0, &sa);
+		    static_cast<DWORD>(SdlStatsIpc::maxReaders), outBuffer, twoWay ? outBuffer : 0, 0, &sa);
 		/* Windows refuses a first instance of a name that exists (ERROR_ACCESS_DENIED); Wine 11
 		 * creates it and only says ERROR_ALREADY_EXISTS: refuse that too */
 		if (first && (instance.pipe != INVALID_HANDLE_VALUE) &&
@@ -193,12 +219,14 @@ struct SdlStatsIpc::Impl
 	}
 };
 
-std::string SdlStatsIpc::defaultPath([[maybe_unused]] std::string& error)
+std::string SdlStatsIpc::defaultPath([[maybe_unused]] std::string& error, const char* kind)
 {
-	return pipePrefix + "sdl-freerdp-" + std::to_string(GetCurrentProcessId()) + ".stats";
+	return pipePrefix + "sdl-freerdp-" + std::to_string(GetCurrentProcessId()) + "." +
+	       (kind ? kind : "stats");
 }
 
-std::unique_ptr<SdlStatsIpc> SdlStatsIpc::open(const std::string& path, std::string& error)
+std::unique_ptr<SdlStatsIpc> SdlStatsIpc::openWith(const std::string& path, std::string& error,
+                                                   Handler handler, std::string greeting)
 {
 	if (path.empty())
 	{
@@ -217,6 +245,9 @@ std::unique_ptr<SdlStatsIpc> SdlStatsIpc::open(const std::string& path, std::str
 	std::unique_ptr<SdlStatsIpc> ipc(new SdlStatsIpc(full));
 	auto& impl = *ipc->_impl;
 	impl.name = widen(full);
+	ipc->_handler = std::move(handler);
+	if (ipc->_handler)
+		ipc->_greeting = greeting + "\n";
 
 	/* only this user (and SYSTEM) may open the pipe or create an instance of its name */
 	if (!tokenUser(GetCurrentProcess(), impl.user))
@@ -248,7 +279,7 @@ std::unique_ptr<SdlStatsIpc> SdlStatsIpc::open(const std::string& path, std::str
 		error = lastError("CreateEvent");
 		return nullptr;
 	}
-	if (!impl.listen(true, error))
+	if (!impl.listen(true, ipc->_handler != nullptr, error))
 	{
 		error = full + ": " + error;
 		return nullptr;
@@ -304,6 +335,19 @@ void SdlStatsIpc::run()
 {
 	auto& impl = *_impl;
 	auto& readers = impl.readers;
+	/* the bytes still to write on a two-way door, for flush() */
+	const auto countUnsent = [this, &readers]()
+	{
+		if (!_handler)
+			return;
+		std::scoped_lock lock(_mutex);
+		size_t n = 0;
+		for (const auto& reader : readers)
+			n += reader->pending ? reader->line.size() : 0;
+		for (const auto& kv : _replies)
+			n += kv.second.size();
+		_unsent = n;
+	};
 
 	while (!_stop)
 	{
@@ -311,20 +355,37 @@ void SdlStatsIpc::run()
 		if (!impl.listening && (readers.size() < maxReaders))
 		{
 			std::string ignored;
-			(void)impl.listen(false, ignored); /* tried again on the next wake */
+			(void)impl.listen(false, _handler != nullptr,
+			                  ignored); /* tried again on the next wake */
 		}
 
-		/* each reader that is done with its line gets the newest one */
+		/* each reader that is done with its line gets the newest one, or on a two-way door the
+		 * replies meant for it */
 		std::vector<size_t> gone;
 		{
 			std::scoped_lock lock(_mutex);
 			for (size_t x = 0; x < readers.size(); x++)
 			{
 				auto& reader = *readers.at(x);
-				if (reader.pending || (reader.seq >= _latestSeq))
+				if (reader.pending)
 					continue;
-				reader.line = _latest;
-				reader.seq = _latestSeq;
+				if (_handler)
+				{
+					auto next = takeReplies(reader.id);
+					if (next.empty())
+					{
+						reader.line.clear();
+						continue;
+					}
+					reader.line = std::move(next);
+				}
+				else
+				{
+					if (reader.seq >= _latestSeq)
+						continue;
+					reader.line = _latest;
+					reader.seq = _latestSeq;
+				}
 				if (WriteFile(reader.pipe, reader.line.data(),
 				              static_cast<DWORD>(reader.line.size()), nullptr, &reader.ov) ||
 				    (GetLastError() == ERROR_IO_PENDING))
@@ -338,6 +399,26 @@ void SdlStatsIpc::run()
 			closeInstance(*readers.at(*it));
 			readers.erase(readers.begin() + static_cast<std::ptrdiff_t>(*it));
 		}
+		gone.clear();
+
+		/* a two-way door: each reader has a read under way */
+		for (size_t x = 0; _handler && (x < readers.size()); x++)
+		{
+			auto& reader = *readers.at(x);
+			if (reader.reading)
+				continue;
+			if (ReadFile(reader.pipe, reader.buffer, sizeof(reader.buffer), nullptr, &reader.rov) ||
+			    (GetLastError() == ERROR_IO_PENDING))
+				reader.reading = true; /* done at once or not: the event tells */
+			else
+				gone.push_back(x); /* ERROR_BROKEN_PIPE: the reader left */
+		}
+		for (auto it = gone.rbegin(); it != gone.rend(); ++it)
+		{
+			closeInstance(*readers.at(*it));
+			readers.erase(readers.begin() + static_cast<std::ptrdiff_t>(*it));
+		}
+		countUnsent();
 		_readers = readers.size();
 
 		std::vector<HANDLE> handles = { impl.wake };
@@ -347,6 +428,8 @@ void SdlStatsIpc::run()
 		{
 			if (reader->pending)
 				handles.push_back(reader->ov.hEvent);
+			if (reader->reading)
+				handles.push_back(reader->rov.hEvent);
 		}
 		/* without a listening instance (it failed) look again soon */
 		const DWORD timeout = (impl.listening || (readers.size() >= maxReaders)) ? INFINITE : 100;
@@ -369,7 +452,29 @@ void SdlStatsIpc::run()
 			if (!GetOverlappedResult(reader.pipe, &reader.ov, &n, FALSE) ||
 			    (n != reader.line.size()))
 				gone.push_back(x);
+			else if (_handler)
+				reader.line.clear();
 		}
+		/* finished reads: whole lines to the handler, the end closes the reader */
+		for (size_t x = 0; _handler && (x < readers.size()); x++)
+		{
+			auto& reader = *readers.at(x);
+			if (!reader.reading || !HasOverlappedIoCompleted(&reader.rov))
+				continue;
+			DWORD n = 0;
+			reader.reading = false;
+			if (!GetOverlappedResult(reader.pipe, &reader.rov, &n, FALSE) || (n == 0))
+			{
+				if (std::find(gone.begin(), gone.end(), x) == gone.end())
+					gone.push_back(x);
+				continue;
+			}
+			reader.in.append(reader.buffer, n);
+			if (!lines(reader.id, reader.in) &&
+			    (std::find(gone.begin(), gone.end(), x) == gone.end()))
+				gone.push_back(x);
+		}
+		std::sort(gone.begin(), gone.end());
 		for (auto it = gone.rbegin(); it != gone.rend(); ++it)
 		{
 			closeInstance(*readers.at(*it));
@@ -391,11 +496,30 @@ void SdlStatsIpc::run()
 			if (connected && sameUser(instance.pipe, sidOf(impl.user)))
 			{
 				(void)ResetEvent(instance.ov.hEvent);
+				if (_handler)
+				{
+					std::scoped_lock lock(_mutex);
+					instance.id = _nextReader++;
+					_replies[instance.id] = _greeting + _replies[instance.id];
+				}
 				readers.push_back(std::move(owner));
 			}
 			else
 				closeInstance(instance);
 		}
+		{
+			/* the replies of readers that left go nowhere */
+			std::scoped_lock lock(_mutex);
+			for (auto it = _replies.begin(); it != _replies.end();)
+			{
+				const auto id = it->first;
+				const bool here =
+				    std::any_of(readers.begin(), readers.end(),
+				                [id](const std::unique_ptr<Instance>& r) { return r->id == id; });
+				it = here ? std::next(it) : _replies.erase(it);
+			}
+		}
+		countUnsent();
 		_readers = readers.size();
 	}
 }

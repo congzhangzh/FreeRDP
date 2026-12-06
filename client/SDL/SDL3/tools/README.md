@@ -45,3 +45,39 @@ can't tell) and the client's `devices` (state, `owner`, media type, and `CAMERA_
 period: plain names count the period, `_TOTAL` since the device joined, `_NOW` at the period's
 end); its refused cameras are listed with their reason. `--camera` prints them as one row per
 device.
+
+## sdl-control.py: drive the real client (AI in the loop)
+
+`sdl-freerdp /control[:<path>|stdio]` starts no session: it waits for commands from a program of
+the same user, one JSON line each, and answers each with one JSON line (`"schema":
+"freerdp-sdl-control"`, `"version": 1` in the first line, the `hello`). A command is
+`{"id": 1, "cmd": "connect", "args": ["/v:host", "/u:me", "/p:..."]}` or the same as text for a
+person (`connect /v:host /u:me`); its reply carries the id and `"ok"`, with `"error"` when not ok.
+
+| Command | Reply |
+|---|---|
+| `codecs` | what `/codec-list` prints, as data: the hardware `devices`, then per codec its `decoders` in the order a session tries them (`hardware`, `takes`, `text`) |
+| `state` | `idle`, `connecting`, `connected` or `ended`; the session number, the host and port, the `transport` the statistics name (`TCP`, `QUIC (UDP ..., BBRv3)`), and once ended `exit_code`, `exit_tag` and a one-line `reason` |
+| `stats` | the newest `/sdl-stats-ipc` line of the session (the same schema), or `null` |
+| `connect <args>` | the arguments of a normal start; the reply comes once they were read (`connecting`); poll `state` for `connected` or `ended` |
+| `disconnect` | the reply comes once the session has ended |
+| `quit` | `"bye": true`, then the client ends with exit code 0 |
+
+A connect runs without a window (no display at all: SDL draws off screen), without dialogs and
+without grabbing input. What a dialog would ask fails the connect with the reason (an untrusted
+certificate: give `/cert:ignore` or `/cert:tofu`; NLA without `/u` and `/p`). Arguments given
+with `/control` itself are put before each connect's (`sdl-freerdp /cert:ignore /control:stdio`);
+a host there is refused. One session at a time. No reply and no log line repeats a connect's
+arguments: they may hold a password.
+
+The door has the rules of `/sdl-stats-ipc` (this user only, 0600 socket, a path or pipe name in use
+is refused); without a path it is `sdl-freerdp-<pid>.control.sock` beside the stats socket, on
+Windows `\\.\pipe\sdl-freerdp-<pid>.control`. Several programs may hold it at once. With
+`/control:stdio` the commands come on stdin and the replies on stdout, which then carries nothing
+else (the log goes to stderr); the end of stdin quits.
+
+`sdl-control.py relay [DOOR]` joins the door to stdin and stdout, so an agent drives a client that
+runs on another machine over ssh: `ssh host python3 sdl-control.py relay`. `sdl-control.py call
+[DOOR] state` sends one command; `sdl-control.py run "ssh host sdl-freerdp /cert:ignore" codecs`
+starts a client with `/control:stdio` for one. As a module, `Control.door(path)` or
+`Control.start(argv)` gives `call(cmd, args)` and `wait_state(states, timeout)`.

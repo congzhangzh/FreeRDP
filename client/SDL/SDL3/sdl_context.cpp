@@ -34,6 +34,7 @@
 #include "sdl_prefs.hpp"
 #include "sdl_refused_login.hpp"
 #include "sdl_session_end.hpp"
+#include "sdl_control.hpp"
 
 #include <sdl_common_utils.hpp>
 #include <scoped_guard.hpp>
@@ -65,6 +66,7 @@ static constexpr auto sdl_topbar = "sdl-topbar";
 static constexpr auto server_screens = "server-screens";
 #if !defined(__EMSCRIPTEN__)
 static constexpr auto sdl_stats_ipc = "sdl-stats-ipc";
+static constexpr auto sdl_control = "control";
 #endif
 
 SdlContext::SdlContext(rdpContext* context)
@@ -111,6 +113,17 @@ SdlContext::SdlContext(rdpContext* context)
 	                  "sdl-freerdp-<pid>.stats.sock in XDG_RUNTIME_DIR or TMPDIR, on Windows "
 	                  "\\\\.\\pipe\\sdl-freerdp-<pid>.stats; logged at start), whether the "
 	                  "overlay shows or not" });
+	/* main() takes it before the command line is read: here for /help only */
+	_args.push_back({ sdl_control, COMMAND_LINE_VALUE_OPTIONAL, "<path>|stdio", nullptr, nullptr,
+	                  -1, nullptr,
+	                  "Start no session: wait for commands, one JSON line each, from a program of "
+	                  "this user (codecs, state, stats, connect <arguments>, disconnect, quit), on "
+	                  "a local socket (default: sdl-freerdp-<pid>.control.sock beside the "
+	                  "/sdl-stats-ipc socket; on Windows the pipe "
+	                  "\\\\.\\pipe\\sdl-freerdp-<pid>.control) or on stdin and stdout "
+	                  "(stdio: the log then goes to stderr). A connect runs without a window or a "
+	                  "dialog; its arguments are those of a normal start, after the other "
+	                  "arguments given here" });
 #endif
 
 	_args.push_back(
@@ -558,6 +571,8 @@ BOOL SdlContext::postConnect(freerdp* instance)
 	 * that can't show is no reason to fail the connection. */
 	if (!sdl->_overlay.connected())
 		WLog_Print(sdl->getWLog(), WLOG_WARN, "the overlay could not start, the session goes on");
+	if (sdl->_control)
+		sdl->_control->connected();
 	return TRUE;
 }
 
@@ -702,6 +717,13 @@ bool SdlContext::createWindows()
 		/* RemoteApp: the desktop only shows when needed (drawToWindows). */
 		if (freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode))
 			flags |= SDL_WINDOW_HIDDEN;
+
+		/* /control: never shown, never full screen */
+		if (headless())
+		{
+			flags |= SDL_WINDOW_HIDDEN;
+			flags &= ~static_cast<Uint32>(SDL_WINDOW_FULLSCREEN);
+		}
 
 		auto did = WINPR_ASSERTING_INT_CAST(SDL_DisplayID, id);
 		auto window = SdlWindow::create(did, title, flags, w, h);
@@ -1536,12 +1558,16 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 					WLog_Print(getWLog(), WLOG_ERROR, "%s (%s [%" PRId32 "])",
 					           sdl::refused_login::TEXT, sdl::error::exitCodeToTag(exit_code),
 					           exit_code);
-				getDialog().showError(sdl::refused_login::message(
-				    exit_code,
-				    sdl::session_end::dialogText(
-				        exit_code,
-				        freerdp_settings_get_string(settings, FreeRDP_GfxCodecStrictReason),
-				        error_msg)));
+				/* /control: the reason goes to the door, no dialog waits for a click */
+				if (!_control)
+					getDialog().showError(sdl::refused_login::message(
+					    exit_code,
+					    sdl::session_end::dialogText(
+					        exit_code,
+					        freerdp_settings_get_string(settings, FreeRDP_GfxCodecStrictReason),
+					        error_msg)));
+				else
+					showError = false;
 			}
 			break;
 		}
@@ -1549,6 +1575,25 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 
 	if (!showError)
 		getDialog().show(false);
+
+	if (_control)
+	{
+		std::string reason = sdl::session_end::dialogText(
+		    exit_code, freerdp_settings_get_string(settings, FreeRDP_GfxCodecStrictReason),
+		    error_msg);
+		if (sdl::refused_login::matches(exit_code))
+			reason = std::string(sdl::refused_login::TEXT) + " (" + reason + ")";
+		/* one line: the name, then what it means */
+		for (auto& c : reason)
+		{
+			if ((c == '\n') || (c == '\r'))
+				c = ' ';
+		}
+		if (reason.empty())
+			reason = (exit_code == sdl::error::SUCCESS) ? "the session ended"
+			                                            : sdl::error::exitCodeToTag(exit_code);
+		_control->ended(exit_code, sdl::error::exitCodeToTag(exit_code), reason);
+	}
 
 	_exitCode = exit_code;
 	std::ignore = sdl_push_user_event(SDL_EVENT_USER_QUIT);
@@ -3285,6 +3330,13 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 			if (!sdl->_overlay.openIpc(arg->Value))
 				return -2;
 		}
+		else if (strcmp(arg->Name, sdl_control) == 0)
+		{
+			/* main() takes /control before the command line is read; in a connect's own
+			 * arguments it means nothing */
+			WLog_Print(sdl->getWLog(), WLOG_ERROR, "/control comes first on the command line");
+			return -2;
+		}
 #endif
 	}
 	return 0;
@@ -3523,9 +3575,10 @@ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
 	bool firstShow = false;
 	for (auto& window : _windows)
 	{
-		/* a parked window (no server monitor, or closed by the user) stays hidden */
+		/* a parked window (no server monitor, or closed by the user) stays hidden, and with
+		 * /control every window */
 		if ((SDL_GetWindowFlags(window.second.window()) & SDL_WINDOW_HIDDEN) &&
-		    !window.second.parked())
+		    !window.second.parked() && !headless())
 		{
 			SDL_ShowWindow(window.second.window());
 			SDL_RaiseWindow(window.second.window());
@@ -3627,6 +3680,123 @@ bool SdlContext::redraw(bool suppress) const
 void SdlContext::setConnected(bool val)
 {
 	_connected = val;
+}
+
+/* /control: what a dialog would ask fails the connect, the reason logged */
+static BOOL control_authenticate(freerdp* instance, char** username, char** password,
+                                 WINPR_ATTR_UNUSED char** domain, rdp_auth_reason reason)
+{
+	WINPR_ASSERT(instance);
+	const bool have = username && *username && (strlen(*username) > 0) && password && *password &&
+	                  (strlen(*password) > 0);
+	switch (reason)
+	{
+		case AUTH_TLS:
+		case AUTH_RDP:
+		case AUTH_RDSTLS:
+			/* the server's own logon screen may ask */
+			return TRUE;
+		default:
+			break;
+	}
+	if (have)
+		return TRUE;
+	WLog_Print(get_context(instance->context)->getWLog(), WLOG_ERROR,
+	           "/control: the server asks for a user name and password: give /u and /p with "
+	           "connect");
+	return FALSE;
+}
+
+static DWORD control_verify_certificate(freerdp* instance, const char* host, UINT16 port,
+                                        WINPR_ATTR_UNUSED const char* common_name,
+                                        WINPR_ATTR_UNUSED const char* subject,
+                                        WINPR_ATTR_UNUSED const char* issuer,
+                                        WINPR_ATTR_UNUSED const char* fingerprint,
+                                        WINPR_ATTR_UNUSED DWORD flags)
+{
+	WINPR_ASSERT(instance);
+	WLog_Print(get_context(instance->context)->getWLog(), WLOG_ERROR,
+	           "/control: the certificate of %s:%" PRIu16
+	           " is not trusted, and no one may be asked: give /cert:ignore or /cert:tofu with "
+	           "connect",
+	           host ? host : "?", port);
+	return 0;
+}
+
+static DWORD control_verify_changed_certificate(
+    freerdp* instance, const char* host, UINT16 port, WINPR_ATTR_UNUSED const char* common_name,
+    WINPR_ATTR_UNUSED const char* subject, WINPR_ATTR_UNUSED const char* issuer,
+    WINPR_ATTR_UNUSED const char* fingerprint, WINPR_ATTR_UNUSED const char* old_subject,
+    WINPR_ATTR_UNUSED const char* old_issuer, WINPR_ATTR_UNUSED const char* old_fingerprint,
+    WINPR_ATTR_UNUSED DWORD flags)
+{
+	WINPR_ASSERT(instance);
+	WLog_Print(get_context(instance->context)->getWLog(), WLOG_ERROR,
+	           "/control: the certificate of %s:%" PRIu16
+	           " changed, and no one may be asked: give /cert:ignore with connect",
+	           host ? host : "?", port);
+	return 0;
+}
+
+static BOOL control_gateway_message(freerdp* instance, WINPR_ATTR_UNUSED UINT32 type,
+                                    WINPR_ATTR_UNUSED BOOL isDisplayMandatory,
+                                    BOOL isConsentMandatory, WINPR_ATTR_UNUSED size_t length,
+                                    WINPR_ATTR_UNUSED const WCHAR* message)
+{
+	if (!isConsentMandatory)
+		return TRUE;
+	WLog_Print(get_context(instance->context)->getWLog(), WLOG_ERROR,
+	           "/control: the gateway asks for consent, and no one may give it");
+	return FALSE;
+}
+
+static BOOL control_choose_smartcard(freerdp* instance, WINPR_ATTR_UNUSED SmartcardCertInfo** list,
+                                     WINPR_ATTR_UNUSED DWORD count, WINPR_ATTR_UNUSED DWORD* choice,
+                                     WINPR_ATTR_UNUSED BOOL gateway)
+{
+	WLog_Print(get_context(instance->context)->getWLog(), WLOG_ERROR,
+	           "/control: a smart card would have to be chosen, and no one may choose");
+	return FALSE;
+}
+
+/* sdl_retry_dialog without its dialog */
+static SSIZE_T control_retry(freerdp* instance, const char* what, size_t current,
+                             WINPR_ATTR_UNUSED void* userarg)
+{
+	WINPR_ASSERT(instance);
+	auto settings = instance->context->settings;
+	if (!freerdp_settings_get_bool(settings, FreeRDP_AutoReconnectionEnabled))
+		return -1;
+	if (current >= freerdp_settings_get_uint32(settings, FreeRDP_AutoReconnectMaxRetries))
+		return -1;
+	const size_t delay = freerdp_settings_get_uint32(settings, FreeRDP_TcpConnectTimeout);
+	WLog_Print(get_context(instance->context)->getWLog(), WLOG_INFO,
+	           "/control: [%s] retry %" PRIuz ", in %" PRIuz " ms", what ? what : "?", current + 1,
+	           delay);
+	return WINPR_ASSERTING_INT_CAST(SSIZE_T, delay);
+}
+
+void SdlContext::setControl(sdl::control::Session* control)
+{
+	_control = control;
+	if (!_control)
+		return;
+	_connectionDialog = false;
+	auto instance = context()->instance;
+	WINPR_ASSERT(instance);
+	instance->AuthenticateEx = control_authenticate;
+	instance->VerifyCertificateEx = control_verify_certificate;
+	instance->VerifyChangedCertificateEx = control_verify_changed_certificate;
+	instance->PresentGatewayMessage = control_gateway_message;
+	instance->ChooseSmartcard = control_choose_smartcard;
+	instance->RetryDialog = control_retry;
+	_overlay.setSink([control](const std::string& json, const std::string& transport)
+	                 { control->stats(json, transport); });
+}
+
+bool SdlContext::headless() const
+{
+	return _control != nullptr;
 }
 
 bool SdlContext::isConnected() const

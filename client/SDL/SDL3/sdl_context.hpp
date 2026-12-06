@@ -50,6 +50,11 @@
 
 #include "dialogs/sdl_connection_dialog_wrapper.hpp"
 
+namespace sdl::control
+{
+	class Session;
+}
+
 class SdlContext
 {
   public:
@@ -72,6 +77,14 @@ class SdlContext
 
 	void setConnected(bool val);
 	[[nodiscard]] bool isConnected() const;
+
+	/** /control, before the session starts: no visible window, no dialog (what one would ask
+	 * fails the connect, the reason logged), no input grab; the session tells control how it
+	 * stands and gives it the statistics */
+	void setControl(sdl::control::Session* control);
+
+	/** @return the session runs for /control: nothing shows */
+	[[nodiscard]] bool headless() const;
 	[[nodiscard]] bool abortConnect() const;
 	/* The user asked to stop (a termination signal, a quit, the disconnect hotkey, a window
 	 * closed): async-signal-safe, it only sets a lock-free flag. */
@@ -467,6 +480,7 @@ class SdlContext
 	std::thread _thread;
 	std::vector<COMMAND_LINE_ARGUMENT_A> _args;
 	std::optional<bool> _connectionDialog;
+	sdl::control::Session* _control = nullptr;
 	/* /sdl-astats: the server's statistics channel, on unless -sdl-astats */
 	bool _astats = true;
 	std::optional<bool> _allowScreenSaver;
