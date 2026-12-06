@@ -9,6 +9,8 @@
 #include <freerdp/log.h>
 #include <freerdp/codec/yuv.h>
 
+#include "yuv_swscale.h"
+
 #define TAG FREERDP_TAG("codec")
 
 #if !defined(YUV_TILE_SIZE)
@@ -64,6 +66,10 @@ struct S_YUV_CONTEXT
 	YUV_ENCODE_WORK_PARAM* work_enc_params;
 	YUV_PROCESS_WORK_PARAM* work_dec_params;
 	YUV_COMBINE_WORK_PARAM* work_combined_params;
+#if defined(FREERDP_YUV_SWSCALE)
+	YUV_SWSCALE* sws; /* 4:2:0 decode through libswscale, made at first use */
+	BOOL swsTried;
+#endif
 };
 
 WINPR_ATTR_NODISCARD
@@ -265,6 +271,9 @@ void yuv_context_free(YUV_CONTEXT* context)
 		winpr_aligned_free(context->work_enc_params);
 		winpr_aligned_free(context->work_dec_params);
 	}
+#if defined(FREERDP_YUV_SWSCALE)
+	yuv_swscale_free(context->sws);
+#endif
 	winpr_aligned_free(context);
 }
 
@@ -637,12 +646,56 @@ BOOL yuv444_context_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
 	                   srcYuvHeight, DstFormat, dest, nDstStep, regionRects, numRegionRects);
 }
 
+#if defined(FREERDP_YUV_SWSCALE)
+/* libswscale converts 4:2:0 on one thread about twice as fast as the primitives on the pool
+ * (yuv_swscale.h). A rectangle it does not take (an odd left or top edge) goes to the pool as
+ * before, so the result is always complete. FALSE: swscale is not used for this call. */
+static BOOL swscale_decode(YUV_CONTEXT* WINPR_RESTRICT context,
+                           const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
+                           UINT32 yuvHeight, DWORD DstFormat, BYTE* WINPR_RESTRICT dest,
+                           UINT32 nDstStep, const RECTANGLE_16* WINPR_RESTRICT regionRects,
+                           UINT32 numRegionRects, BOOL* WINPR_RESTRICT ok)
+{
+	if (context->encoder || !yuv_swscale_takes(DstFormat) ||
+	    (primitives_flags(primitives_get()) & PRIM_FLAGS_HAVE_EXTGPU))
+		return FALSE;
+	if (!context->swsTried)
+	{
+		context->swsTried = TRUE;
+		context->sws = yuv_swscale_new();
+	}
+	if (!context->sws)
+		return FALSE;
+
+	*ok = TRUE;
+	for (UINT32 x = 0; x < numRegionRects; x++)
+	{
+		const RECTANGLE_16 r = clamp(context, &regionRects[x], yuvHeight);
+		if (rectangle_is_empty(&r))
+			continue;
+		if (yuv_swscale_420(context->sws, (const BYTE* const*)pYUVData, iStride, &r, dest, nDstStep,
+		                    DstFormat))
+			continue;
+		if (!pool_decode(context, yuv420_process_work_callback, pYUVData, iStride, yuvHeight,
+		                 DstFormat, dest, nDstStep, &r, 1))
+			*ok = FALSE;
+	}
+	return TRUE;
+}
+#endif
+
 BOOL yuv420_context_decode(YUV_CONTEXT* WINPR_RESTRICT context,
                            const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
                            UINT32 yuvHeight, DWORD DstFormat, BYTE* WINPR_RESTRICT dest,
                            UINT32 nDstStep, const RECTANGLE_16* WINPR_RESTRICT regionRects,
                            UINT32 numRegionRects)
 {
+#if defined(FREERDP_YUV_SWSCALE)
+	BOOL ok = FALSE;
+	if (swscale_decode(context, pYUVData, iStride, yuvHeight, DstFormat, dest, nDstStep,
+	                   regionRects, numRegionRects, &ok))
+		return ok;
+#endif
 	return pool_decode(context, yuv420_process_work_callback, pYUVData, iStride, yuvHeight,
 	                   DstFormat, dest, nDstStep, regionRects, numRegionRects);
 }

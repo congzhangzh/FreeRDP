@@ -23,7 +23,8 @@
 #include <winpr/wtypes.h>
 #include <freerdp/config.h>
 
-#if defined(WITH_SWSCALE)
+/* WITH_VIDEO_FFMPEG links libswscale too (h264_ffmpeg.c), so the direct calls below are there */
+#if defined(WITH_SWSCALE) || defined(WITH_VIDEO_FFMPEG)
 
 #if defined(WITH_SWSCALE_LOADING)
 
@@ -110,6 +111,9 @@ enum AVPixelFormat
 #define SWS_LANCZOS 0x200
 #define SWS_SPLINE 0x400
 
+/* libswscale/swscale.h's SWS_CS_ITU709 */
+#define FREERDP_SWS_CS_ITU709 1
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -145,6 +149,12 @@ extern "C"
 	 * @brief Free swscale context (wrapper for sws_freeContext)
 	 */
 	void freerdp_sws_freeContext(struct SwsContext* ctx);
+
+	/**
+	 * @brief Make @p ctx convert with FreeRDP's YUV matrix: BT.709, full range in and out
+	 * (prim_internal.h). FALSE when this swscale cannot (the caller keeps its own conversion).
+	 */
+	BOOL freerdp_sws_set_bt709_full(struct SwsContext* ctx);
 
 	/**
 	 * @brief Initialize and load the avutil library at runtime
@@ -214,6 +224,14 @@ extern "C"
 	static inline void freerdp_sws_freeContext(struct SwsContext* ctx)
 	{
 		sws_freeContext(ctx);
+	}
+
+	static inline BOOL freerdp_sws_set_bt709_full(struct SwsContext* ctx)
+	{
+		if (!ctx)
+			return FALSE;
+		const int* coef = sws_getCoefficients(SWS_CS_ITU709);
+		return coef && (sws_setColorspaceDetails(ctx, coef, 1, coef, 1, 0, 1 << 16, 1 << 16) >= 0);
 	}
 
 	static inline BOOL freerdp_avutil_init(void)

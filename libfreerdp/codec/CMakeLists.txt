@@ -439,6 +439,11 @@ if(WITH_OPENH264)
   endif(NOT WITH_OPENH264_LOADING)
 endif()
 
+if(WITH_SWSCALE OR WITH_VIDEO_FFMPEG)
+  # 4:2:0 to RGB through libswscale, for the H.264/HEVC and AV1 decoders (yuv_swscale.h)
+  set(CODEC_SRCS ${CODEC_SRCS} yuv_swscale.c yuv_swscale.h)
+endif()
+
 if(WITH_SWSCALE)
   if(WITH_SWSCALE_LOADING)
     set(CODEC_SRCS ${CODEC_SRCS} image_ffmpeg.c image_ffmpeg.h)

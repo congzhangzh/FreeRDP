@@ -899,6 +899,10 @@ static BOOL testDecodeHEVCModes(void)
 		if (!hevc_mode_expected(modes[m].i444, modes[m].bitDepth, want, stride, format))
 			goto next;
 
+		/* 8-bit 4:2:0 may be converted by libswscale (yuv_swscale.h), which rounds up to 2
+		 * levels away from the primitives that made the expected picture; the other forms
+		 * are converted by the primitives and must match exactly */
+		const int tol = (!modes[m].i444 && (modes[m].bitDepth == 8)) ? 2 : 0;
 		ok = TRUE;
 		for (UINT32 y = 0; ok && (y < size); y++)
 		{
@@ -906,7 +910,8 @@ static BOOL testDecodeHEVCModes(void)
 			{
 				const BYTE* a = &dst[y * stride + x * 4];
 				const BYTE* b = &want[y * stride + x * 4];
-				if ((a[0] != b[0]) || (a[1] != b[1]) || (a[2] != b[2]))
+				if ((abs(a[0] - b[0]) > tol) || (abs(a[1] - b[1]) > tol) ||
+				    (abs(a[2] - b[2]) > tol))
 				{
 					(void)fprintf(
 					    stderr,
