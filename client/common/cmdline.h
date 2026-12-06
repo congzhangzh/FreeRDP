@@ -232,7 +232,7 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "Geometry tracking channel" },
 	{ "gestures", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "Consume multitouch input locally" },
-	{ "gfx", COMMAND_LINE_VALUE_OPTIONAL,
+	{ "gfx", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
 	  "[[progressive[:on|off]|RFX[:on|off]"
 #ifdef WITH_GFX_H264
 	  "|AVC420[:on|off]AVC444[:on|off]"
@@ -249,9 +249,10 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 #if defined(WITH_GFX_AZURE)
 	  ",HEVC[:on|off|i420|i444][:8|10]"
 #endif
-	  "]",
-	  nullptr, nullptr, -1, nullptr,
-	  "RDP8 graphics pipeline. The codecs named are the ones offered, the first one preferred "
+	  "]|off",
+	  BoolValueTrue, nullptr, -1, nullptr,
+	  "RDP8 graphics pipeline (-gfx or /gfx:off: none). The codecs named are the ones offered, the "
+	  "first one preferred "
 	  "(/gfx:HEVC:i420,AV1,AVC420); naming none offers the build's own order, HEVC, AV1, AV2, "
 	  "then the others. A chroma may name a bit depth: HEVC:i444:10, HEVC:i420:8 (no 10-bit asked "
 	  "for); without one, the best this client decodes. AV1:i444:10 and AV1:i420:10 ask for "
@@ -263,8 +264,9 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "Ends the session rather than accept another video codec than the one /gfx names (codec, "
 	  "chroma, bit depth). Leave the codec out to let the server choose." },
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
-	{ "gfx-h264", COMMAND_LINE_VALUE_OPTIONAL, "[[AVC420|AVC444],mask:<value>]", nullptr, nullptr,
-	  -1, nullptr, "[DEPRECATED, use /gfx:avc420] RDP8.1 graphics pipeline using H264 codec" },
+	{ "gfx-h264", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
+	  "[[AVC420|AVC444],mask:<value>]", BoolValueTrue, nullptr, -1, nullptr,
+	  "[DEPRECATED, use /gfx:avc420] RDP8.1 graphics pipeline using H264 codec" },
 #endif
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "gfx-progressive", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,

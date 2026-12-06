@@ -1037,6 +1037,16 @@ static void setup_devices_from_rdp_file(rdpSettings* settings)
 	(void)freerdp_settings_set_bool(settings, FreeRDP_RedirectSerialPorts, TRUE);
 }
 
+static BOOL check_gfx_off(rdpSettings* settings)
+{
+	return check_bool(settings, FreeRDP_SupportGraphicsPipeline, FALSE);
+}
+
+static BOOL check_gfx_on(rdpSettings* settings)
+{
+	return check_bool(settings, FreeRDP_SupportGraphicsPipeline, TRUE);
+}
+
 /* an .rdp file's audiocapturemode:i:1 sets this before the command line */
 static void setup_mic_from_rdp_file(rdpSettings* settings)
 {
@@ -1295,6 +1305,38 @@ static const test tests[] = {
 	  nullptr,
 	  { "testfreerdp", "-mic:off", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
+	/* GFX: -gfx is off like every other switch (freerdp-tk's "GFX off" sends it) */
+	{ 0,
+	  check_gfx_off,
+	  { "testfreerdp", "-gfx", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_gfx_off,
+	  { "testfreerdp", "/gfx:off", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_gfx_on,
+	  { "testfreerdp", "/gfx", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_gfx_on,
+	  { "testfreerdp", "+gfx", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_gfx_on,
+	  { "testfreerdp", "/gfx:on", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0, check_gfx_on, { "testfreerdp", "/v:test.freerdp.com", nullptr }, { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "-gfx:AVC420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#if defined(WITH_GFX_H264)
+	{ 0,
+	  check_gfx_off,
+	  { "testfreerdp", "-gfx-h264", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
 	/* every device switch: a minus is off, never on; a minus with a value is refused */
 	{ 0,
 	  check_sound_off,
