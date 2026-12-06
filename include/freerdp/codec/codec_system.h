@@ -88,7 +88,8 @@ extern "C"
 	FREERDP_API const char* freerdp_codec_server_order(void);
 
 	/** @brief Change lists 2 and 3 at run time, without a rebuild, for this platform:
-	 *  "decode-hardware=D3D12VA,D3D11VA;decode-software=dav1d,libavcodec;server=AV1,HEVC,AV2".
+	 *  "decode-hardware=D3D12VA,D3D11VA;decode-software=dav1d,libavcodec;server=AV1,HEVC,AV2";
+	 *  the encoders' lists are "encode-hardware=..." and "encode-software=...".
 	 *  Each key replaces its whole list. Every name must be a backend of that round (a decoder the
 	 *  table knows, hardware or software as the key says) or a codec: otherwise nothing changes and
 	 *  why says what was wrong. The FREERDP_CODEC_ORDER environment variable is read the same way
@@ -110,6 +111,35 @@ extern "C"
 	 */
 	FREERDP_API const char* freerdp_codec_label(const char* backend, BOOL hardware,
 	                                            const char* device, char* buffer, size_t size);
+
+	/** @brief An encoder backend by its name in the order ("VA-API", "Kvazaar", any case)
+	 *  @param hardware receives whether it is a hardware encoder, may be \b nullptr
+	 *  @return TRUE when FreeRDP knows the name (built or not)
+	 *  @since version 3.36.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_codec_encoder_known(const char* name, BOOL* hardware);
+
+	/** @brief One backend's answer for a form, for /codec-list
+	 *  @since version 3.36.0
+	 */
+	typedef struct
+	{
+		char backend[32]; /**< its name in the order */
+		BOOL hardware;
+		BOOL takes;     /**< the probe took the form */
+		char text[192]; /**< what it runs on, or why it declined */
+	} FREERDP_CODEC_PROBE_RESULT;
+
+	/** @brief One form's encoders for the server's /codec-list: every encoder of this platform's
+	 *  order that encodes the form's codec, hardware round then software round, with its answer
+	 *  from the same probe a session uses; an encoder this build lacks answers "not in this build"
+	 *  @return the number of encoders (more than max: results holds the first max)
+	 *  @since version 3.36.0
+	 */
+	FREERDP_API size_t freerdp_codec_encode_probe_form(const FREERDP_CODEC_FORM* form,
+	                                                   FREERDP_CODEC_PROBE_RESULT* results,
+	                                                   size_t max);
 
 	/** @brief One form's decoders for /codec-list: every decoder of this platform's order,
 	 *  hardware round then software round, with its answer from the same probe a session uses;

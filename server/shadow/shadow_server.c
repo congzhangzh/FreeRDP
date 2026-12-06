@@ -34,6 +34,7 @@
 #include <freerdp/log.h>
 #include <freerdp/version.h>
 #include <freerdp/codec/hevc.h>
+#include <freerdp/codec/codec_system.h>
 
 #include <winpr/tools/makecert.h>
 
@@ -1288,38 +1289,63 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 		CommandLineSwitchEnd(arg)
 	} while ((arg = CommandLineFindNextArgumentA(arg)) != nullptr);
 
-#if defined(WITH_GFX_AV1)
 	/* like the subsystems: a list, then exit */
 	arg = CommandLineFindArgumentA(cargs, "codec-list");
 	if (arg && (arg->Flags & COMMAND_LINE_ARGUMENT_PRESENT))
 	{
 		size_t count = 0;
+#if defined(WITH_GFX_AV1)
 		char** list = freerdp_av1_hardware_list(TRUE, &count);
 		if (!list)
 			return fail_at(arg, COMMAND_LINE_ERROR);
+#endif
 		size_t hevcCount = 0;
 #if defined(WITH_GFX_AZURE)
 		char** hevcList = freerdp_hevc_hardware_list(&hevcCount);
 		if (!hevcList)
 		{
+#if defined(WITH_GFX_AV1)
 			freerdp_av1_hardware_list_free(list, count);
+#endif
 			return fail_at(arg, COMMAND_LINE_ERROR);
 		}
 #endif
 		if (count + hevcCount == 0)
 			printf("no hardware video encoder\n");
 		/* AV1's first, with the ids of /codec-first; then HEVC 4:2:0's, hardware first by itself */
+#if defined(WITH_GFX_AV1)
 		for (size_t x = 0; x < count; x++)
 			printf("%s\n", list[x]);
 		freerdp_av1_hardware_list_free(list, count);
+#endif
 #if defined(WITH_GFX_AZURE)
 		for (size_t x = 0; x < hevcCount; x++)
 			printf("%s\n", hevcList[x]);
 		freerdp_hevc_hardware_list_free(hevcList, hevcCount);
 #endif
+		/* then every form, every encoder of its order with its answer (the same try as a
+		 * session's): the loop's trace, so the software round shows too */
+		const FREERDP_CODEC_FORM* forms = nullptr;
+		const size_t nforms = freerdp_codec_forms(&forms);
+		for (size_t f = 0; forms && (f < nforms); f++)
+		{
+			FREERDP_CODEC_PROBE_RESULT results[32] = WINPR_C_ARRAY_INIT;
+			const size_t n =
+			    freerdp_codec_encode_probe_form(&forms[f], results, ARRAYSIZE(results));
+			printf("%s (form %" PRIu32 ") encoders, in order:\n", forms[f].name, forms[f].number);
+			if (n == 0)
+				printf("  none for this platform\n");
+			for (size_t x = 0; (x < n) && (x < ARRAYSIZE(results)); x++)
+			{
+				const FREERDP_CODEC_PROBE_RESULT* r = &results[x];
+				char label[128] = WINPR_C_ARRAY_INIT;
+				printf("  - %s: %s%s%s\n",
+				       freerdp_codec_label(r->backend, r->hardware, nullptr, label, sizeof(label)),
+				       r->takes ? "yes" : "no", r->text[0] ? ", " : "", r->text);
+			}
+		}
 		status = COMMAND_LINE_STATUS_PRINT;
 	}
-#endif
 
 	/* like /codec-list: the quality floor of the hardware encoders, measured, then exit; no
 	 * capture, no port, so it runs anywhere (an ssh session on Windows too) */

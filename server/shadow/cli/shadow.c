@@ -206,11 +206,12 @@ int main(int argc, char** argv)
 		  "the default: the GPU's when one takes the stream (the devices <id> of /codec-list in "
 		  "this order, or any), libaom as fallback; software: libaom. The GPU keeps /codec's "
 		  "rate control, cq and q as its quality 100 - cq-level x 5 / 8" },
-		{ "codec-list", COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, nullptr,
-		  "List this machine's hardware video encoders and exit: AV1's with the ids of "
-		  "/codec-first, "
-		  "then HEVC 4:2:0's (used first for HEVC 4:2:0 8-bit)" },
 #endif
+		{ "codec-list", COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, nullptr,
+		  "List this machine's hardware video encoders (AV1's with the ids of /codec-first, then "
+		  "HEVC 4:2:0's), then, for each of the 14 forms (codec, chroma, bit depth), every "
+		  "encoder in the order a session tries them, hardware then software, with its answer, "
+		  "and exit" },
 		{ "encode-floor", COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, nullptr,
 		  "Measure the quality floor of this machine's hardware video encoders and exit: each "
 		  "against the software encoder of its form at the same real bit rate, as the server does "
@@ -284,6 +285,9 @@ int main(int argc, char** argv)
 	if ((status = shadow_server_parse_command_line(server, argc, argv, shadow_args)) < 0)
 	{
 		status = shadow_server_command_line_status_print(server, argc, argv, status, shadow_args);
+		/* a list, the help or the version was asked for and printed: that is success */
+		if ((status <= COMMAND_LINE_STATUS_PRINT) && (status > COMMAND_LINE_STATUS_PRINT_LAST))
+			status = 0;
 		goto fail;
 	}
 

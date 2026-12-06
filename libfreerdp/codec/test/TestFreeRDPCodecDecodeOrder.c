@@ -582,7 +582,38 @@ static void test_codec_system(void)
 	char why[256] = WINPR_C_ARRAY_INIT;
 	/* a wrong list changes nothing and says why */
 	CHECK(!freerdp_codec_order_override("decode-hardware=dav1d", why, sizeof(why)));
-	CHECK(strstr(why, "software decoder") != nullptr);
+	CHECK(strstr(why, "software backend") != nullptr);
+	/* the encoders' lists: their own names, their own rounds */
+	CHECK(!freerdp_codec_order_override("encode-hardware=Kvazaar", why, sizeof(why)));
+	CHECK(strstr(why, "software backend") != nullptr);
+	CHECK(!freerdp_codec_order_override("encode-software=dav1d", why, sizeof(why)));
+	CHECK(strstr(why, "not an encoder") != nullptr);
+	CHECK(freerdp_codec_order_override("encode-software=Kvazaar,x265", why, sizeof(why)));
+	CHECK(strcmp(freerdp_codec_backend_order(freerdp_decode_platform_native(), FREERDP_CODEC_ENCODE,
+	                                         FREERDP_CODEC_ROUND_SOFTWARE),
+	             "Kvazaar,x265") == 0);
+	CHECK(freerdp_codec_order_override("", why, sizeof(why)));
+	CHECK(strcmp(freerdp_codec_backend_order(FREERDP_DECODE_PLATFORM_LINUX, FREERDP_CODEC_ENCODE,
+	                                         FREERDP_CODEC_ROUND_HARDWARE),
+	             "VA-API,NVENC") == 0);
+	BOOL hw = FALSE;
+	CHECK(freerdp_codec_encoder_known("nvenc", &hw) && hw);
+	CHECK(freerdp_codec_encoder_known("libaom", &hw) && !hw);
+	CHECK(!freerdp_codec_encoder_known("dav1d", nullptr));
+	/* every form has an encode list on every platform's native order */
+	const FREERDP_CODEC_FORM* all = nullptr;
+	const size_t nall = freerdp_codec_forms(&all);
+	for (size_t x = 0; all && (x < nall); x++)
+	{
+		FREERDP_CODEC_PROBE_RESULT r[32] = WINPR_C_ARRAY_INIT;
+		const size_t n = freerdp_codec_encode_probe_form(&all[x], r, ARRAYSIZE(r));
+		CHECK(n > 0);
+		for (size_t y = 0; (y < n) && (y < ARRAYSIZE(r)); y++)
+		{
+			CHECK(r[y].backend[0] != '\0');
+			CHECK(r[y].takes || (r[y].text[0] != '\0'));
+		}
+	}
 	CHECK(!freerdp_codec_order_override("decode-software=VA-API", why, sizeof(why)));
 	CHECK(!freerdp_codec_order_override("decode-hardware=Nope", why, sizeof(why)));
 	CHECK(strstr(why, "\"Nope\"") != nullptr);

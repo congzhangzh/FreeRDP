@@ -38,6 +38,7 @@
 #include <freerdp/log.h>
 #include <freerdp/codec/region.h>
 #include <freerdp/codecs.h>
+#include <freerdp/codec/codec_system.h>
 
 #include "h264.h"
 
@@ -1698,69 +1699,181 @@ static BOOL h264_subsystem_hardware_encoder(const H264_CONTEXT_SUBSYSTEM* subsys
 	return FALSE;
 }
 
-/* The encoder: the first subsystem, in the registration order, whose Init takes the form. An
- * Init that declines a form it could make says why through h264_decoder_text(). A hardware
- * encoder under the quality floor for the form (encode_floor.h) is passed by. */
+/* The encoders of list 2 (codec_system.c, BACKEND_ORDER) and the subsystems that implement them
+ * in this build: a backend may be several (VA-API: HEVC and H.264, each its own) */
+static const struct
+{
+	const char* backend;
+	const H264_CONTEXT_SUBSYSTEM* subsystem;
+} h264Encoders[] = {
+#ifdef WITH_MEDIACODEC
+	{ "MediaCodec", &g_Subsystem_mediacodec },
+#endif
+#ifdef WITH_HEVC_D3D12VA_ENCODE
+	{ "D3D12VA", &g_Subsystem_D3D12VA_HEVC },
+#endif
+#ifdef WITH_HEVC_MF_ENCODE
+	{ "MediaFoundation-hardware", &g_Subsystem_MF_H264 },
+	{ "MediaFoundation-hardware", &g_Subsystem_MF_HEVC },
+#endif
+#if defined(_WIN32) && defined(WITH_MEDIA_FOUNDATION)
+	{ "MediaFoundation", &g_Subsystem_MF },
+#endif
+#ifdef WITH_APPLE_VIDEOTOOLBOX
+	{ "VideoToolbox", &g_Subsystem_VideoToolbox },
+#endif
+#ifdef WITH_HEVC_VAAPI_ENCODE
+	{ "VA-API", &g_Subsystem_VAAPI_HEVC },
+#endif
+#if defined(H264_WITH_VAAPI_ENCODE)
+	{ "VA-API", &g_Subsystem_VAAPI_H264 },
+#endif
+#ifdef WITH_X265
+	{ "x265", &g_Subsystem_x265 },
+#endif
+#ifdef WITH_KVAZAAR
+	{ "Kvazaar", &g_Subsystem_Kvazaar },
+#endif
+#ifdef WITH_OPENH264
+	{ "OpenH264", &g_Subsystem_OpenH264 },
+#endif
+#ifdef WITH_VIDEO_FFMPEG
+	{ "libavcodec", &g_Subsystem_libavcodec },
+#endif
+#ifdef WITH_H264_WEBCODECS
+	{ "WebCodecs", &g_Subsystem_WebCodecs },
+#endif
+	{ nullptr, nullptr }
+};
+
+/* One encoder's try, the same for a session and for /codec-list: passed by when it failed during
+ * this stream or the quality floor declines it; then its Init. FALSE with why empty: passed by
+ * without a word (software only). */
+WINPR_ATTR_NODISCARD
+static BOOL h264_encoder_try(H264_CONTEXT* h264, const H264_CONTEXT_SUBSYSTEM* subsystem, char* why,
+                             size_t size)
+{
+	why[0] = '\0';
+	for (size_t i = 0; (i < MAX_SUBSYSTEMS) && (i < 32); i++)
+	{
+		if ((subSystems[i] == subsystem) && ((h264->failedEncoders & (1u << i)) != 0))
+		{
+			(void)_snprintf(why, size, "failed during this stream");
+			return FALSE;
+		}
+	}
+	if (h264_subsystem_hardware_encoder(subsystem))
+	{
+		const FREERDP_VIDEO_CODEC codec =
+		    h264->hevc ? FREERDP_VIDEO_CODEC_HEVC : FREERDP_VIDEO_CODEC_H264;
+		const UINT32 chroma = (h264->hevc && h264->hevc444) ? 444 : 420;
+		const UINT32 depth = h264->hevc ? h264->hevcBitDepth : 8;
+		/* software only (the quality floor's reference): passed by without a word */
+		if (h264->encoderSoftwareOnly)
+			return FALSE;
+		if (freerdp_encoder_floor_declined(codec, chroma, depth, subsystem->name, why, size) &&
+		    why[0])
+			return FALSE;
+		why[0] = '\0';
+	}
+	h264->probeText = why;
+	h264->probeTextSize = size;
+	const BOOL rc = subsystem->Init(h264);
+	h264->probeText = nullptr;
+	h264->probeTextSize = 0;
+	if (!rc)
+		h264->decoderName = nullptr;
+	return rc;
+}
+
+/* The encoder: list 2's hardware round, then its software round; in each the first backend whose
+ * subsystem's Init takes the form. An Init that declines a form it could make says why through
+ * h264_decoder_text(). A hardware encoder under the quality floor for the form (encode_floor.h)
+ * is passed by. */
 WINPR_ATTR_NODISCARD
 static BOOL h264_encoder_select(H264_CONTEXT* h264)
 {
 	char passed[512] = WINPR_C_ARRAY_INIT;
-	for (size_t i = 0; i < MAX_SUBSYSTEMS; i++)
+	for (int round = FREERDP_CODEC_ROUND_HARDWARE; round <= FREERDP_CODEC_ROUND_SOFTWARE; round++)
 	{
-		const H264_CONTEXT_SUBSYSTEM* subsystem = subSystems[i];
-
-		if (!subsystem || !subsystem->Init)
-			break;
-		char entry[300] = WINPR_C_ARRAY_INIT;
-		if ((i < 32) && ((h264->failedEncoders & (1u << i)) != 0))
+		const char* list = freerdp_codec_backend_order(
+		    freerdp_decode_platform_native(), FREERDP_CODEC_ENCODE, (FREERDP_CODEC_ROUND)round);
+		for (const char* p = list; p && *p;)
 		{
-			(void)_snprintf(entry, sizeof(entry), "%s (failed during this stream)",
-			                subsystem->name);
-			(void)winpr_str_append(entry, passed, sizeof(passed), ", ");
-			continue;
-		}
-
-		char why[256] = WINPR_C_ARRAY_INIT;
-		if (h264_subsystem_hardware_encoder(subsystem))
-		{
-			const FREERDP_VIDEO_CODEC codec =
-			    h264->hevc ? FREERDP_VIDEO_CODEC_HEVC : FREERDP_VIDEO_CODEC_H264;
-			const UINT32 chroma = (h264->hevc && h264->hevc444) ? 444 : 420;
-			const UINT32 depth = h264->hevc ? h264->hevcBitDepth : 8;
-			/* software only (the quality floor's reference): passed by without a word */
-			if (h264->encoderSoftwareOnly)
-				continue;
-			if (!freerdp_encoder_floor_declined(codec, chroma, depth, subsystem->name, why,
-			                                    sizeof(why)))
-				why[0] = '\0';
-			if (why[0])
+			const char* comma = strchr(p, ',');
+			const size_t n = comma ? (size_t)(comma - p) : strlen(p);
+			for (size_t e = 0; h264Encoders[e].backend; e++)
 			{
-				(void)_snprintf(entry, sizeof(entry), "%s (%s)", subsystem->name, why);
-				(void)winpr_str_append(entry, passed, sizeof(passed), ", ");
-				continue;
+				if ((strlen(h264Encoders[e].backend) != n) ||
+				    (_strnicmp(h264Encoders[e].backend, p, n) != 0))
+					continue;
+				const H264_CONTEXT_SUBSYSTEM* subsystem = h264Encoders[e].subsystem;
+				char why[256] = WINPR_C_ARRAY_INIT;
+				if (h264_encoder_try(h264, subsystem, why, sizeof(why)))
+				{
+					h264->subsystem = subsystem;
+					h264_encoder_order_log(h264, subsystem->name, passed);
+					return TRUE;
+				}
+				if (why[0])
+				{
+					char entry[300] = WINPR_C_ARRAY_INIT;
+					(void)_snprintf(entry, sizeof(entry), "%s (%s)", subsystem->name, why);
+					(void)winpr_str_append(entry, passed, sizeof(passed), ", ");
+				}
 			}
+			p += n + (comma ? 1 : 0);
 		}
-		h264->probeText = why;
-		h264->probeTextSize = sizeof(why);
-		const BOOL rc = subsystem->Init(h264);
-		h264->probeText = nullptr;
-		h264->probeTextSize = 0;
-		if (rc)
-		{
-			h264->subsystem = subsystem;
-			h264_encoder_order_log(h264, subsystem->name, passed);
-			return TRUE;
-		}
-		if (why[0])
-		{
-			(void)_snprintf(entry, sizeof(entry), "%s (%s)", subsystem->name, why);
-			(void)winpr_str_append(entry, passed, sizeof(passed), ", ");
-		}
-		h264->decoderName = nullptr;
 	}
 
 	h264_encoder_order_log(h264, nullptr, passed);
 	return FALSE;
+}
+
+BOOL h264_encoder_probe_backend(const char* backend, BOOL hevc, BOOL hevc444, UINT32 bitDepth,
+                                BOOL* takes, char* text, size_t size)
+{
+	WINPR_ASSERT(backend);
+	WINPR_ASSERT(takes);
+	WINPR_ASSERT(text);
+	*takes = FALSE;
+	text[0] = '\0';
+	if (!InitOnceExecuteOnce(&subsystems_once, h264_register_subsystems, nullptr, nullptr))
+		return FALSE;
+	H264_CONTEXT* h264 = (H264_CONTEXT*)calloc(1, sizeof(H264_CONTEXT));
+	if (!h264)
+		return FALSE;
+	h264->log = WLog_Get(TAG);
+	h264->Compressor = TRUE;
+	h264->hwAccel = TRUE;
+	h264->BitRate = 1000000;
+	h264->FrameRate = 30;
+	h264->width = 1920;
+	h264->height = 1080;
+	h264->hevc = hevc;
+	h264->hevc444 = hevc && hevc444;
+	h264->hevcBitDepth = (hevc && (bitDepth > 8)) ? 10 : 8;
+	BOOL built = FALSE;
+	for (size_t e = 0; h264Encoders[e].backend && !*takes; e++)
+	{
+		if (_stricmp(h264Encoders[e].backend, backend) != 0)
+			continue;
+		built = TRUE;
+		const H264_CONTEXT_SUBSYSTEM* subsystem = h264Encoders[e].subsystem;
+		char why[192] = WINPR_C_ARRAY_INIT;
+		if (h264_encoder_try(h264, subsystem, why, sizeof(why)))
+		{
+			*takes = TRUE;
+			IFCALL(subsystem->Uninit, h264);
+		}
+		/* the last subsystem's words, or the one that took it */
+		if (why[0] || *takes)
+			(void)_snprintf(text, size, "%s", why);
+	}
+	if (built && !*takes && !text[0])
+		(void)_snprintf(text, size, "does not encode this form");
+	free(h264);
+	return built;
 }
 
 WINPR_ATTR_NODISCARD

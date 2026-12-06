@@ -31,6 +31,8 @@
 #include <freerdp/log.h>
 #include <freerdp/codec/codec_system.h>
 #include <freerdp/codec/h264.h>
+#include <freerdp/codecs.h>
+#include "h264.h"
 #if defined(WITH_GFX_AV1)
 #include <freerdp/codec/av1.h>
 #endif
@@ -64,8 +66,9 @@ static const FREERDP_CODEC_FORM forms[] = {
 /* List 2, BACKEND_ORDER (docs/codec-system.md §3.2): per platform, direction and round, the
  * backends' names in order. Reordering or dropping a backend is editing a string here. The
  * software round is the same everywhere: our chosen libraries first, the system's own last.
- * Encode joins in the next step (the server's encoders wrapped as backends). */
+ * A backend this build lacks stays in the list: /codec-list says "not in this build". */
 #define SOFTWARE_DECODE "libavcodec,OpenH264,dav1d,libaom,libavm,dav2d"
+#define SOFTWARE_ENCODE "x265,Kvazaar,OpenH264,libavcodec,SVT-AV1,libaom,libavm"
 static const struct
 {
 	FREERDP_DECODE_PLATFORM platform;
@@ -96,8 +99,75 @@ static const struct
 	  "WebCodecs" },
 	{ FREERDP_DECODE_PLATFORM_BROWSER, FREERDP_CODEC_DECODE, FREERDP_CODEC_ROUND_SOFTWARE,
 	  SOFTWARE_DECODE },
+
+	/* encoders: D3D12 Video Encode, then the GPU's Media Foundation transforms; Microsoft's
+	 * software transform after our libraries */
+	{ FREERDP_DECODE_PLATFORM_WINDOWS, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_HARDWARE,
+	  "D3D12VA,MediaFoundation-hardware" },
+	{ FREERDP_DECODE_PLATFORM_WINDOWS, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_SOFTWARE,
+	  SOFTWARE_ENCODE ",MediaFoundation" },
+	/* VA-API (Intel, AMD), NVIDIA's own kit last */
+	{ FREERDP_DECODE_PLATFORM_LINUX, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_HARDWARE,
+	  "VA-API,NVENC" },
+	{ FREERDP_DECODE_PLATFORM_LINUX, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_SOFTWARE,
+	  SOFTWARE_ENCODE },
+	{ FREERDP_DECODE_PLATFORM_MACOS, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_HARDWARE,
+	  "VideoToolbox" },
+	{ FREERDP_DECODE_PLATFORM_MACOS, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_SOFTWARE,
+	  SOFTWARE_ENCODE },
+	{ FREERDP_DECODE_PLATFORM_ANDROID, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_HARDWARE,
+	  "MediaCodec" },
+	{ FREERDP_DECODE_PLATFORM_ANDROID, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_SOFTWARE,
+	  SOFTWARE_ENCODE },
+	{ FREERDP_DECODE_PLATFORM_BROWSER, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_HARDWARE,
+	  "WebCodecs" },
+	{ FREERDP_DECODE_PLATFORM_BROWSER, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_SOFTWARE,
+	  SOFTWARE_ENCODE },
 };
 #undef SOFTWARE_DECODE
+#undef SOFTWARE_ENCODE
+
+/* The encoders FreeRDP knows, built or not, and the codecs each can encode */
+#define E_H264 (1u << FREERDP_VIDEO_CODEC_H264)
+#define E_HEVC (1u << FREERDP_VIDEO_CODEC_HEVC)
+#define E_AV1 (1u << FREERDP_VIDEO_CODEC_AV1)
+#define E_AV2 (1u << FREERDP_VIDEO_CODEC_AV2)
+static const struct
+{
+	const char* name;
+	BOOL hardware;
+	UINT32 codecs;
+} encoders[] = {
+	{ "D3D12VA", TRUE, E_HEVC | E_AV1 },
+	{ "MediaFoundation-hardware", TRUE, E_H264 | E_HEVC | E_AV1 },
+	{ "VA-API", TRUE, E_H264 | E_HEVC | E_AV1 },
+	{ "NVENC", TRUE, E_H264 | E_HEVC | E_AV1 },
+	{ "VideoToolbox", TRUE, E_H264 | E_HEVC },
+	{ "MediaCodec", TRUE, E_H264 | E_HEVC },
+	{ "WebCodecs", TRUE, E_H264 },
+	{ "x265", FALSE, E_HEVC },
+	{ "Kvazaar", FALSE, E_HEVC },
+	{ "OpenH264", FALSE, E_H264 },
+	{ "libavcodec", FALSE, E_H264 | E_HEVC },
+	{ "SVT-AV1", FALSE, E_AV1 },
+	{ "libaom", FALSE, E_AV1 },
+	{ "libavm", FALSE, E_AV2 },
+	{ "MediaFoundation", FALSE, E_H264 },
+};
+
+BOOL freerdp_codec_encoder_known(const char* name, BOOL* hardware)
+{
+	for (size_t x = 0; name && (x < ARRAYSIZE(encoders)); x++)
+	{
+		if (_stricmp(encoders[x].name, name) == 0)
+		{
+			if (hardware)
+				*hardware = encoders[x].hardware;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
 
 /* List 3, SERVER_CODEC_ORDER (docs/codec-system.md §3.3): the AV2 family last */
 #define SERVER_CODEC_ORDER "HEVC,AV1,AV2"
@@ -106,6 +176,10 @@ static const struct
 
 /* the run-time lists of this platform: [direction][round], and the server's */
 static char overrideList[2][2][LIST_SIZE];
+/* the keys of an override, in the order of overrideList's [direction][round], then the server's */
+static const char* keys[] = { "decode-hardware", "decode-software", "encode-hardware",
+	                          "encode-software", "server" };
+#define KEY_SERVER 4
 static BOOL overridden[2][2];
 static char overrideServer[LIST_SIZE];
 static BOOL serverOverridden;
@@ -186,7 +260,7 @@ static BOOL list_valid(const char* list, size_t len, int key, char* why, size_t 
 		if (n >= sizeof(name))
 			return say(why, size, "a name too long in \"%.*s\"", list, len);
 		memcpy(name, p, n);
-		if (key == 2)
+		if (key == KEY_SERVER)
 		{
 			if ((_stricmp(name, "HEVC") != 0) && (_stricmp(name, "AV1") != 0) &&
 			    (_stricmp(name, "AV2") != 0) && (_stricmp(name, "H.264") != 0))
@@ -194,14 +268,20 @@ static BOOL list_valid(const char* list, size_t len, int key, char* why, size_t 
 		}
 		else
 		{
+			const BOOL encode = key >= 2;
+			const BOOL wantHardware = (key % 2) == 0;
 			BOOL hardware = FALSE;
-			if (freerdp_decoder_from_name(name, &hardware) == FREERDP_DECODER_NONE)
-				return say(why, size, "\"%.*s\" is not a decoder FreeRDP knows", p, n);
-			if (hardware != (key == 0))
+			if (encode ? !freerdp_codec_encoder_known(name, &hardware)
+			           : (freerdp_decoder_from_name(name, &hardware) == FREERDP_DECODER_NONE))
 				return say(why, size,
-				           (key == 0)
-				               ? "\"%.*s\" is a software decoder, not one of the hardware round"
-				               : "\"%.*s\" is a hardware decoder, not one of the software round",
+				           encode ? "\"%.*s\" is not an encoder FreeRDP knows"
+				                  : "\"%.*s\" is not a decoder FreeRDP knows",
+				           p, n);
+			if (hardware != wantHardware)
+				return say(why, size,
+				           wantHardware
+				               ? "\"%.*s\" is a software backend, not one of the hardware round"
+				               : "\"%.*s\" is a hardware backend, not one of the software round",
 				           p, n);
 		}
 		p += n + (comma ? 1 : 0);
@@ -213,9 +293,8 @@ BOOL freerdp_codec_order_override(const char* spec, char* why, size_t size)
 {
 	if (why && (size > 0))
 		why[0] = '\0';
-	char lists[3][LIST_SIZE] = WINPR_C_ARRAY_INIT;
-	BOOL set[3] = WINPR_C_ARRAY_INIT;
-	static const char* keys[] = { "decode-hardware", "decode-software", "server" };
+	char lists[ARRAYSIZE(keys)][LIST_SIZE] = WINPR_C_ARRAY_INIT;
+	BOOL set[ARRAYSIZE(keys)] = WINPR_C_ARRAY_INIT;
 	for (const char* p = spec ? spec : ""; *p;)
 	{
 		const char* semi = strchr(p, ';');
@@ -225,15 +304,16 @@ BOOL freerdp_codec_order_override(const char* spec, char* why, size_t size)
 			return say(why, size, "\"%.*s\" has no '='", p, n);
 		const size_t klen = (size_t)(eq - p);
 		int key = -1;
-		for (int k = 0; k < 3; k++)
+		for (int k = 0; k < (int)ARRAYSIZE(keys); k++)
 		{
 			if ((strlen(keys[k]) == klen) && (_strnicmp(p, keys[k], klen) == 0))
 				key = k;
 		}
 		if (key < 0)
 			return say(why, size,
-			           "\"%.*s\" is not a list (decode-hardware, decode-software, server)", p,
-			           klen);
+			           "\"%.*s\" is not a list (decode-hardware, decode-software, encode-hardware, "
+			           "encode-software, server)",
+			           p, klen);
 		const char* value = eq + 1;
 		const size_t vlen = n - klen - 1;
 		if (vlen >= LIST_SIZE)
@@ -247,21 +327,21 @@ BOOL freerdp_codec_order_override(const char* spec, char* why, size_t size)
 	}
 	/* all valid: applied together (an empty spec restores every built-in list) */
 	const BOOL restore = !spec || !spec[0];
-	for (int k = 0; k < 2; k++)
+	for (int k = 0; k < KEY_SERVER; k++)
 	{
 		if (restore)
-			overridden[FREERDP_CODEC_DECODE][k] = FALSE;
+			overridden[k / 2][k % 2] = FALSE;
 		else if (set[k])
 		{
-			(void)_snprintf(overrideList[FREERDP_CODEC_DECODE][k], LIST_SIZE, "%s", lists[k]);
-			overridden[FREERDP_CODEC_DECODE][k] = TRUE;
+			(void)_snprintf(overrideList[k / 2][k % 2], LIST_SIZE, "%s", lists[k]);
+			overridden[k / 2][k % 2] = TRUE;
 		}
 	}
 	if (restore)
 		serverOverridden = FALSE;
-	else if (set[2])
+	else if (set[KEY_SERVER])
 	{
-		(void)_snprintf(overrideServer, sizeof(overrideServer), "%s", lists[2]);
+		(void)_snprintf(overrideServer, sizeof(overrideServer), "%s", lists[KEY_SERVER]);
 		serverOverridden = TRUE;
 	}
 	return TRUE;
@@ -361,4 +441,110 @@ size_t freerdp_codec_decode_probe_form(const FREERDP_CODEC_FORM* form,
 			                            : "not in this build"));
 	}
 	return n;
+}
+
+/* AV1 and AV2 encoders are not wrapped yet (the next step): the software one answers from the
+ * codec's support check, a GPU's says where its devices are listed */
+static void encode_probe_av(const FREERDP_CODEC_FORM* form, const char* backend, BOOL* takes,
+                            char* text, size_t size)
+{
+	const FREERDP_VIDEO_PROFILE* p = &form->profile;
+	const BOOL i444 = p->chroma == 444;
+	const BOOL ten = p->bitDepth > 8;
+	*takes = FALSE;
+	if (_stricmp(backend, "libaom") == 0)
+	{
+#if defined(WITH_GFX_AV1)
+		const FreeRDP_CodecFlags flag =
+		    i444 ? (ten ? FREERDP_CODEC_AV1_I444_10BIT : FREERDP_CODEC_AV1_I444)
+		         : (ten ? FREERDP_CODEC_AV1_I420_10BIT : FREERDP_CODEC_AV1_I420);
+		*takes = freerdp_codec_supported(nullptr, flag, TRUE);
+		if (!*takes)
+			(void)_snprintf(text, size, "this libaom does not encode %s", form->name);
+#else
+		(void)_snprintf(text, size, "not in this build");
+#endif
+		return;
+	}
+	if (_stricmp(backend, "libavm") == 0)
+	{
+		if (ten)
+		{
+			(void)_snprintf(text, size, "AV2 10-bit is not implemented yet");
+			return;
+		}
+#if defined(WITH_GFX_AV2)
+		*takes = freerdp_codec_supported(
+		    nullptr, i444 ? FREERDP_CODEC_AV2_I444 : FREERDP_CODEC_AV2_I420, TRUE);
+		if (!*takes)
+			(void)_snprintf(text, size, "this libavm does not encode %s", form->name);
+#else
+		(void)_snprintf(text, size, "not in this build");
+#endif
+		return;
+	}
+	BOOL built = FALSE;
+#if defined(WITH_AV1_D3D12VA)
+	built |= _stricmp(backend, "D3D12VA") == 0;
+#endif
+#if defined(WITH_AV1_MF)
+	built |= _stricmp(backend, "MediaFoundation-hardware") == 0;
+#endif
+#if defined(WITH_AV1_VAAPI_ENCODE)
+	built |= _stricmp(backend, "VA-API") == 0;
+#endif
+	(void)_snprintf(text, size, "%s",
+	                built ? "its devices are listed above; the answer per form comes with the AV1 "
+	                        "encoders' step"
+	                      : "not in this build");
+}
+
+size_t freerdp_codec_encode_probe_form(const FREERDP_CODEC_FORM* form,
+                                       FREERDP_CODEC_PROBE_RESULT* results, size_t max)
+{
+	if (!form)
+		return 0;
+	const FREERDP_VIDEO_CODEC codec = form->profile.codec;
+	size_t count = 0;
+	for (int round = FREERDP_CODEC_ROUND_HARDWARE; round <= FREERDP_CODEC_ROUND_SOFTWARE; round++)
+	{
+		const char* list = freerdp_codec_backend_order(
+		    freerdp_decode_platform_native(), FREERDP_CODEC_ENCODE, (FREERDP_CODEC_ROUND)round);
+		for (const char* p = list; p && *p;)
+		{
+			const char* comma = strchr(p, ',');
+			const size_t n = comma ? (size_t)(comma - p) : strlen(p);
+			char name[32] = WINPR_C_ARRAY_INIT;
+			if (n < sizeof(name))
+				memcpy(name, p, n);
+			p += n + (comma ? 1 : 0);
+			size_t e = 0;
+			for (; e < ARRAYSIZE(encoders); e++)
+			{
+				if (_stricmp(encoders[e].name, name) == 0)
+					break;
+			}
+			if ((e >= ARRAYSIZE(encoders)) || ((encoders[e].codecs & (1u << codec)) == 0))
+				continue;
+			if (results && (count < max))
+			{
+				FREERDP_CODEC_PROBE_RESULT* r = &results[count];
+				memset(r, 0, sizeof(*r));
+				(void)_snprintf(r->backend, sizeof(r->backend), "%s", encoders[e].name);
+				r->hardware = encoders[e].hardware;
+				if ((codec == FREERDP_VIDEO_CODEC_H264) || (codec == FREERDP_VIDEO_CODEC_HEVC))
+				{
+					if (!h264_encoder_probe_backend(
+					        encoders[e].name, codec == FREERDP_VIDEO_CODEC_HEVC,
+					        form->profile.chroma == 444, form->profile.bitDepth, &r->takes, r->text,
+					        sizeof(r->text)))
+						(void)_snprintf(r->text, sizeof(r->text), "not in this build");
+				}
+				else
+					encode_probe_av(form, encoders[e].name, &r->takes, r->text, sizeof(r->text));
+			}
+			count++;
+		}
+	}
+	return count;
 }
