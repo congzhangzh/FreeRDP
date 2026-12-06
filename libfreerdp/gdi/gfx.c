@@ -34,6 +34,7 @@
 #include <freerdp/utils/gfx.h>
 
 #include "gfx_strict.h"
+#include <freerdp/event.h>
 #include <math.h>
 
 #define TAG FREERDP_TAG("gdi")
@@ -58,6 +59,27 @@ static void gdi_strict_end(rdpGdi* gdi, WINPR_FORMAT_ARG const char* fmt, ...)
 		WLog_WARN(TAG, "the reason was not kept for the error dialog");
 	freerdp_set_last_error_if_not(gdi->context, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
 	(void)freerdp_abort_connect_context(gdi->context);
+}
+
+/* The server refused the session because it can't send the form /gfx named (its
+ * ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED, the shadow server's shadow_client_refuse): the user reads
+ * which form and what to do, in the strict dialog, with the strict exit code; a refusal is final,
+ * it never reconnects (client_auto_reconnect_ex retries a network loss only) */
+static void gdi_strict_on_error_info(void* ctx, const ErrorInfoEventArgs* e)
+{
+	rdpContext* context = ctx;
+	if (!context || !e || (e->code != ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED))
+		return;
+	rdpGdi* gdi = context->gdi;
+	const GFX_STRICT* strict = gdi ? (const GFX_STRICT*)gdi->gfxStrict : nullptr;
+	if (!strict)
+		return;
+	gdi_strict_end(gdi,
+	               "This server can't send %s, which you asked for with /gfx, so it refused the "
+	               "session (its log says why). Connect without naming it, or use another server.",
+	               strict->asked);
+	/* the error info set the last error first: the strict one tells the exit code */
+	freerdp_set_last_error_log(context, FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT);
 }
 
 /* the confirmed caps carry none of the codecs asked for: the session does not start */
@@ -3030,7 +3052,11 @@ BOOL gdi_graphics_pipeline_init_ex(rdpGdi* gdi, RdpgfxClientContext* gfx,
 	{
 		GFX_STRICT* strict = calloc(1, sizeof(GFX_STRICT));
 		if (strict && gfx_strict_init(strict, gdi->context->settings))
+		{
 			gdi->gfxStrict = strict;
+			if (PubSub_SubscribeErrorInfo(gdi->context->pubSub, gdi_strict_on_error_info) < 0)
+				WLog_WARN(TAG, "a server's refusal will not say which form it refused");
+		}
 		else
 			free(strict);
 	}
@@ -3117,6 +3143,8 @@ void gdi_graphics_pipeline_uninit(rdpGdi* gdi, RdpgfxClientContext* gfx)
 {
 	if (gdi)
 	{
+		if (gdi->gfxStrict && gdi->context)
+			(void)PubSub_UnsubscribeErrorInfo(gdi->context->pubSub, gdi_strict_on_error_info);
 		free(gdi->gfxStrict);
 		gdi->gfxStrict = nullptr;
 	}

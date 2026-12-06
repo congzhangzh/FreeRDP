@@ -40,6 +40,11 @@ namespace sdl::session_end
 	{
 		if ((errorInfo == ERRINFO_SUCCESS) && (lastError == FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT))
 			return STRICT_EXIT;
+		/* the server refused the form /gfx named (ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED), and the
+		 * client said which one (gdi/gfx.c): the strict exit, its sentence in the dialog */
+		if ((errorInfo == ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED) &&
+		    (lastError == FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT))
+			return STRICT_EXIT;
 		return infoExitCode;
 	}
 
