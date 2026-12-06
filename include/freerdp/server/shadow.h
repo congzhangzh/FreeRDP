@@ -245,6 +245,11 @@ extern "C"
 		 *  0 without one; information only, never confirmed
 		 *  @since version 3.35.0 */
 		UINT32 hevcFlags;
+		/** why the server refused this client (a form it named that the server can't send),
+		 *  empty while it is not refused; the client's thread sends
+		 *  ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED and closes
+		 *  @since version 3.35.0 */
+		char refusedReason[256];
 	};
 
 	/** Whether a subsystem can share all monitors (rdpShadowSubsystem::allMonitors): its capture

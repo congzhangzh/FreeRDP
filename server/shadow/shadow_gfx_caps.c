@@ -161,4 +161,26 @@ const char* shadow_gfx_hevc_chroma_why_str(SHADOW_HEVC_CHROMA_WHY why)
 	}
 }
 
+const char* shadow_gfx_hevc_named_refusal(UINT32 hevcFlags, BOOL clientNamed444, BOOL hevc444,
+                                          BOOL encodesHevc, UINT32 serverDepth, BOOL encodes10)
+{
+	const BOOL naming = (hevcFlags & RDPGFX_CAPS_FLAG_HEVC_NAMING) != 0;
+	const BOOL depthNamed = naming && ((hevcFlags & RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED) != 0);
+	const BOOL chromaNamed = naming && ((hevcFlags & RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED) != 0);
+	const BOOL named10 = depthNamed && ((hevcFlags & RDPGFX_CAPS_FLAG_HEVC_10BIT) != 0);
+	if (!clientNamed444 && !depthNamed && !chromaNamed)
+		return nullptr; /* nothing named: the server's choice, never a refusal */
+	if (!encodesHevc)
+		return "the client named HEVC, this server has no HEVC encoder";
+	if (clientNamed444 && !hevc444)
+		return "the client named HEVC 4:4:4, this server can't send 4:4:4";
+	if (named10 && (serverDepth < 10))
+		return "the client named 10-bit HEVC, this server is set to 8-bit HEVC";
+	if (named10 && !encodes10)
+		return hevc444
+		           ? "the client named 10-bit HEVC, this server has no HEVC 4:4:4 10-bit encoder"
+		           : "the client named 10-bit HEVC, this server has no HEVC 10-bit encoder";
+	return nullptr;
+}
+
 #endif /* WITH_GFX_AZURE */

@@ -816,6 +816,41 @@ static BOOL shadow_socket_should_retry(void)
  * may hold them back), then our side is half-closed (FIN after the data), then whatever the client
  * still sends is read and dropped until it closes, at most SHADOW_REFUSED_LINGER_MS. The usual
  * teardown follows. Runs on the client's own thread (PostConnect). */
+static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd);
+
+/* A form the client named can't be sent (the owner: sent or refused, never lowered): said once at
+ * WARN with the reason, then the client's own thread ends the connection with
+ * ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED (shadow_client_send_refusal). Any thread. */
+static void shadow_client_refuse(rdpShadowClient* client, const char* reason)
+{
+	WINPR_ASSERT(client);
+	if (client->refusedReason[0])
+		return;
+	(void)_snprintf(client->refusedReason, sizeof(client->refusedReason), "%s",
+	                reason ? reason : "a form the client named can't be sent");
+	const freerdp_peer* peer = client->context.peer;
+	WLog_WARN(TAG, "refusing %s: %s", (peer && peer->hostname) ? peer->hostname : "a client",
+	          client->refusedReason);
+	if (!MessageQueue_PostQuit(client->MsgQueue, 0))
+		WLog_WARN(TAG, "refusing a client: its thread could not be told");
+}
+
+/* the client's thread, at the end of a refused session: the reason code, then the disconnect
+ * sequence, so the client says why instead of reconnecting */
+static void shadow_client_send_refusal(rdpShadowClient* client, freerdp_peer* peer)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(peer);
+	if (!client->refusedReason[0] || !peer->connected)
+		return;
+	freerdp_set_error_info(peer->context->rdp, ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED);
+	WINPR_ASSERT(peer->Close);
+	if (!peer->Close(peer))
+		WLog_WARN(TAG, "failed to send the disconnect sequence to the refused client");
+	else
+		shadow_client_linger_refused(peer, client->sockfd);
+}
+
 static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd)
 {
 	WINPR_ASSERT(peer);
@@ -1478,10 +1513,14 @@ static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpSha
 				    encodes10, &why);
 				const BOOL ten = (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
 				const BOOL named = (currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_NAMED) != 0;
-				WLog_Print(WLog_Get(TAG), (named && !ten) ? WLOG_WARN : WLOG_INFO,
-				           "AV1 to this client: %s %s (%s)%s", i444 ? "4:4:4" : "4:2:0",
-				           ten ? "10-bit" : "8-bit", why ? why : "",
-				           (named && !ten) ? "; the client ends the session" : "");
+				if (named && !ten)
+				{
+					shadow_client_refuse(client, why ? why : "the client named 10-bit AV1");
+					*rc = CHANNEL_RC_OK; /* handled: no confirm, the client's thread ends it */
+					return TRUE;
+				}
+				WLog_INFO(TAG, "AV1 to this client: %s %s (%s)", i444 ? "4:4:4" : "4:2:0",
+				          ten ? "10-bit" : "8-bit", why ? why : "");
 			}
 #endif
 #if defined(WITH_GFX_AV2)
@@ -1664,8 +1703,12 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 #endif
 #if defined(WITH_GFX_AV2)
 	{
-		BOOL av2 = freerdp_codec_supported(&client->context, FREERDP_CODEC_AV2_I420, TRUE) &&
-		           freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV2);
+		const BOOL encodesAv2 =
+		    freerdp_codec_supported(&client->context, FREERDP_CODEC_AV2_I420, TRUE);
+		BOOL av2 = encodesAv2 && freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV2);
+		if (!encodesAv2 && freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV2))
+			WLog_INFO(TAG, "AV2: the client offers it, this server has no AV2 encoder: the next "
+			               "codec in the order");
 		if (av2)
 		{
 			const UINT32 profile =
@@ -1700,6 +1743,18 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 		    wanted444, client->server->GfxHevc444Named,
 		    freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I444, TRUE), named444,
 		    client->server->GfxHevcOpen444, &why);
+		const char* refusal = shadow_gfx_hevc_named_refusal(
+		    client->hevcFlags, named444, hevc444,
+		    freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I420, TRUE),
+		    client->server->HEVCBitDepth,
+		    freerdp_codec_supported(
+		        &client->context,
+		        hevc444 ? FREERDP_CODEC_HEVC_I444_10BIT : FREERDP_CODEC_HEVC_I420_10BIT, TRUE));
+		if (refusal)
+		{
+			shadow_client_refuse(client, refusal);
+			return CHANNEL_RC_OK;
+		}
 		if (hevc)
 		{
 			const BOOL byClient =
@@ -5299,6 +5354,8 @@ fail:
 		shadow_multiclient_release_subscriber(UpdateSubscriber);
 		UpdateSubscriber = nullptr;
 	}
+
+	shadow_client_send_refusal(client, peer);
 
 	if (peer->connected && subsystem->ClientDisconnect)
 	{

@@ -216,6 +216,56 @@ static int test_client_named(void)
 #undef NAMED
 #undef MARK
 
+/* A named form is sent or refused, never lowered; an open one is the server's choice */
+static int test_named_refusal(void)
+{
+	const UINT32 N = RDPGFX_CAPS_FLAG_HEVC_NAMING;
+	const UINT32 D = RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED;
+	const UINT32 C = RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED;
+	const UINT32 T = RDPGFX_CAPS_FLAG_HEVC_10BIT;
+	const struct
+	{
+		const char* what;
+		UINT32 flags;
+		BOOL named444;
+		BOOL hevc444;
+		BOOL encodesHevc;
+		UINT32 serverDepth;
+		BOOL encodes10;
+		BOOL refused;
+	} cases[] = {
+		{ "open, no 10-bit encoder: 8-bit, the server's choice", N | T, FALSE, FALSE, TRUE, 10,
+		  FALSE, FALSE },
+		{ "open, no HEVC at all: another codec, the server's choice", N | T, FALSE, FALSE, FALSE,
+		  10, FALSE, FALSE },
+		{ "old FRDP_3 without NAMING: 10-bit is information only", T | D, FALSE, FALSE, TRUE, 10,
+		  FALSE, FALSE },
+		{ "named 10, encoder makes it: sent", N | D | T, FALSE, FALSE, TRUE, 10, TRUE, FALSE },
+		{ "named 10, no 10-bit encoder: refused", N | D | T, FALSE, FALSE, TRUE, 10, FALSE, TRUE },
+		{ "named 10, server set to 8-bit: refused", N | D | T, FALSE, FALSE, TRUE, 8, TRUE, TRUE },
+		{ "named 8, no 10-bit encoder: sent", N | D, FALSE, FALSE, TRUE, 10, FALSE, FALSE },
+		{ "named 4:4:4, chosen 4:4:4: sent", N | C, TRUE, TRUE, TRUE, 10, FALSE, FALSE },
+		{ "named 4:4:4, no 4:4:4: refused", N | C, TRUE, FALSE, TRUE, 10, FALSE, TRUE },
+		{ "named 4:4:4 (inferred), no 4:4:4: refused", 0, TRUE, FALSE, TRUE, 10, FALSE, TRUE },
+		{ "named 4:4:4 10, no 4:4:4 10-bit encoder: refused", N | C | D | T, TRUE, TRUE, TRUE, 10,
+		  FALSE, TRUE },
+		{ "named 4:2:0, no HEVC at all: refused", N | C, FALSE, FALSE, FALSE, 10, FALSE, TRUE },
+	};
+	int rc = 0;
+	for (size_t x = 0; x < ARRAYSIZE(cases); x++)
+	{
+		const char* why = shadow_gfx_hevc_named_refusal(cases[x].flags, cases[x].named444,
+		                                                cases[x].hevc444, cases[x].encodesHevc,
+		                                                cases[x].serverDepth, cases[x].encodes10);
+		const BOOL ok = ((why != nullptr) == cases[x].refused);
+		(void)fprintf(stderr, "%s: %s: %s\n", ok ? "ok" : "WRONG", cases[x].what,
+		              why ? why : "not refused");
+		if (!ok)
+			rc = -1;
+	}
+	return rc;
+}
+
 int TestShadowGfxHevcCaps(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -223,6 +273,8 @@ int TestShadowGfxHevcCaps(int argc, char* argv[])
 
 	int rc = test_chroma();
 	if (test_client_named() != 0)
+		rc = -1;
+	if (test_named_refusal() != 0)
 		rc = -1;
 	for (size_t x = 0; x < ARRAYSIZE(cases); x++)
 	{
