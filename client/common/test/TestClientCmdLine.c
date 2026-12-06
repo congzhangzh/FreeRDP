@@ -4,6 +4,8 @@
 #include <freerdp/client/cmdline.h>
 #include <freerdp/settings.h>
 #include <freerdp/channels/rdpgfx.h>
+#include <freerdp/channels/audin.h>
+#include <freerdp/channels/rdpsnd.h>
 #if defined(WITH_GFX_AV1)
 #include <freerdp/codec/av1.h>
 #endif
@@ -916,6 +918,131 @@ typedef struct
 	setup_settings_pr setup_settings;
 } test;
 
+/* the microphone: on = audin listed (AudioCapture follows it when the channels load); off = no
+ * audin and AudioCapture off, which would load audin by itself (an .rdp file sets it) */
+static BOOL check_mic(const rdpSettings* settings, BOOL on, const char* arg)
+{
+	const ADDIN_ARGV* audin = freerdp_dynamic_channel_collection_find(settings, AUDIN_CHANNEL_NAME);
+	const BOOL capture = freerdp_settings_get_bool(settings, FreeRDP_AudioCapture);
+	if (on ? (audin == nullptr) : ((audin != nullptr) || capture))
+	{
+		TEST_FAILURE("microphone: audin %s, AudioCapture %d, expected %s\n",
+		             audin ? "loaded" : "not loaded", capture, on ? "on" : "off");
+		return FALSE;
+	}
+	if (arg && ((audin->argc != 2) || (strcmp(audin->argv[1], arg) != 0)))
+	{
+		TEST_FAILURE("microphone: audin argument %s, expected %s\n",
+		             (audin->argc > 1) ? audin->argv[1] : "(none)", arg);
+		return FALSE;
+	}
+	if (on && !arg && (audin->argc != 1))
+	{
+		TEST_FAILURE("microphone: %d audin arguments, expected none\n", audin->argc);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL check_mic_on(rdpSettings* settings)
+{
+	return check_mic(settings, TRUE, nullptr);
+}
+
+static BOOL check_mic_on_alsa(rdpSettings* settings)
+{
+	return check_mic(settings, TRUE, "sys:alsa");
+}
+
+static BOOL check_mic_off(rdpSettings* settings)
+{
+	return check_mic(settings, FALSE, nullptr);
+}
+
+static BOOL check_bool(const rdpSettings* settings, FreeRDP_Settings_Keys_Bool key, BOOL expected)
+{
+	if (freerdp_settings_get_bool(settings, key) != expected)
+	{
+		TEST_FAILURE("%s is %d, expected %d\n", freerdp_settings_get_name_for_key(key), !expected,
+		             expected);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL check_sound_off(rdpSettings* settings)
+{
+	if (freerdp_static_channel_collection_find(settings, RDPSND_CHANNEL_NAME) ||
+	    freerdp_dynamic_channel_collection_find(settings, RDPSND_CHANNEL_NAME))
+	{
+		TEST_FAILURE("rdpsnd still listed after -sound\n");
+		return FALSE;
+	}
+	return check_bool(settings, FreeRDP_AudioPlayback, FALSE);
+}
+
+static BOOL check_sound_on(rdpSettings* settings)
+{
+	if (!freerdp_static_channel_collection_find(settings, RDPSND_CHANNEL_NAME))
+	{
+		TEST_FAILURE("rdpsnd not listed after /sound\n");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL check_device(rdpSettings* settings, UINT32 type, FreeRDP_Settings_Keys_Bool key,
+                         BOOL on)
+{
+	const BOOL listed = freerdp_device_collection_find_type(settings, type) != nullptr;
+	if (listed != on)
+	{
+		TEST_FAILURE("%s device %s, expected %s\n", freerdp_rdpdr_dtyp_string(type),
+		             listed ? "listed" : "not listed", on ? "listed" : "none");
+		return FALSE;
+	}
+	return on || check_bool(settings, key, FALSE);
+}
+
+static BOOL check_devices_off(rdpSettings* settings)
+{
+	return check_device(settings, RDPDR_DTYP_SMARTCARD, FreeRDP_RedirectSmartCards, FALSE) &&
+	       check_device(settings, RDPDR_DTYP_PRINT, FreeRDP_RedirectPrinters, FALSE) &&
+	       check_device(settings, RDPDR_DTYP_SERIAL, FreeRDP_RedirectSerialPorts, FALSE);
+}
+
+static BOOL check_smartcard_on(rdpSettings* settings)
+{
+	return check_device(settings, RDPDR_DTYP_SMARTCARD, FreeRDP_RedirectSmartCards, TRUE);
+}
+
+static BOOL check_channels_flags_off(rdpSettings* settings)
+{
+	return check_bool(settings, FreeRDP_SupportSSHAgentChannel, FALSE) &&
+	       check_bool(settings, FreeRDP_SupportEchoChannel, FALSE) &&
+	       check_bool(settings, FreeRDP_SupportVideoOptimized, FALSE) &&
+	       check_bool(settings, FreeRDP_SupportGeometryTracking, FALSE);
+}
+
+static BOOL check_ssh_agent_on(rdpSettings* settings)
+{
+	return check_bool(settings, FreeRDP_SupportSSHAgentChannel, TRUE);
+}
+
+/* an .rdp file (redirectsmartcards, redirectprinters, redirectcomports) sets these first */
+static void setup_devices_from_rdp_file(rdpSettings* settings)
+{
+	(void)freerdp_settings_set_bool(settings, FreeRDP_RedirectSmartCards, TRUE);
+	(void)freerdp_settings_set_bool(settings, FreeRDP_RedirectPrinters, TRUE);
+	(void)freerdp_settings_set_bool(settings, FreeRDP_RedirectSerialPorts, TRUE);
+}
+
+/* an .rdp file's audiocapturemode:i:1 sets this before the command line */
+static void setup_mic_from_rdp_file(rdpSettings* settings)
+{
+	(void)freerdp_settings_set_bool(settings, FreeRDP_AudioCapture, TRUE);
+}
+
 // NOLINTBEGIN(bugprone-suspicious-missing-comma)
 /* /gfx:progressive,RFX: in that order, those two offered, nothing else */
 static BOOL check_settings_gfx_codec_order(rdpSettings* settings)
@@ -1104,6 +1231,125 @@ static const test tests[] = {
 	{ COMMAND_LINE_STATUS_PRINT,
 	  check_settings_smartcard_no_redirection,
 	  { "testfreerdp", "/list:monitor", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	/* the microphone: every form of the switch; a minus never switches it on */
+	{ 0, check_mic_off, { "testfreerdp", "/v:test.freerdp.com", nullptr }, { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_on,
+	  { "testfreerdp", "/microphone", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_on,
+	  { "testfreerdp", "+microphone", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_on,
+	  { "testfreerdp", "/mic", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_on,
+	  { "testfreerdp", "/microphone:on", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_on_alsa,
+	  { "testfreerdp", "/microphone:sys:alsa", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_on_alsa,
+	  { "testfreerdp", "+mic:sys:alsa", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_off,
+	  { "testfreerdp", "-microphone", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_off,
+	  { "testfreerdp", "-mic", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_off,
+	  { "testfreerdp", "/microphone:off", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_off,
+	  { "testfreerdp", "/mic:OFF", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_off,
+	  { "testfreerdp", "/microphone:sys:alsa", "-microphone", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_on,
+	  { "testfreerdp", "-microphone", "/microphone", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_mic_off,
+	  { "testfreerdp", "-microphone", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT },
+	  setup_mic_from_rdp_file },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "-microphone:sys:alsa", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "-mic:off", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	/* every device switch: a minus is off, never on; a minus with a value is refused */
+	{ 0,
+	  check_sound_off,
+	  { "testfreerdp", "-sound", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_sound_off,
+	  { "testfreerdp", "/sound:sys:alsa", "/audio:off", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_sound_on,
+	  { "testfreerdp", "-sound", "+sound", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_devices_off,
+	  { "testfreerdp", "-smartcard", "-printer", "-serial", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT },
+	  setup_devices_from_rdp_file },
+	{ 0,
+	  check_devices_off,
+	  { "testfreerdp", "/smartcard", "/printer", "/tty:COM1,/dev/null", "-smartcard", "-printer",
+	    "-tty", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_smartcard_on,
+	  { "testfreerdp", "/smartcard", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_channels_flags_off,
+	  { "testfreerdp", "-ssh-agent", "-echo", "-video", "-geometry", "/v:test.freerdp.com",
+	    nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_ssh_agent_on,
+	  { "testfreerdp", "/ssh-agent", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "-usb:id:0781:5591", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "-drive:home," DRIVE_REDIRECT_PATH, "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "-sound:sys:alsa", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "-clipboard:direction-to:all", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "-dvc:rdpecam", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 	{ 0,
 	  check_settings_smartcard_no_redirection,

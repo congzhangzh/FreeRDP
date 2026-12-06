@@ -182,7 +182,8 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "Dynamic virtual channel" },
 	{ "dynamic-resolution", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "Send resolution updates when the window is resized" },
-	{ "echo", COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, "echo", "Echo channel" },
+	{ "echo", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, "echo",
+	  "Echo channel" },
 	{ "encryption", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 	  "Encryption (experimental)" },
 	{ "encryption-methods", COMMAND_LINE_VALUE_REQUIRED, "[40,][56,][128,][FIPS]", nullptr, nullptr,
@@ -227,7 +228,7 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "[DEPRECATED, use /gateway:d:<domain>] Gateway domain" },
 #endif
 	{ "gdi", COMMAND_LINE_VALUE_REQUIRED, "sw|hw", nullptr, nullptr, -1, nullptr, "GDI rendering" },
-	{ "geometry", COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, nullptr,
+	{ "geometry", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "Geometry tracking channel" },
 	{ "gestures", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "Consume multitouch input locally" },
@@ -372,9 +373,11 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "Specify maximum time in milliseconds spend treating packets" },
 	{ "menu-anims", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "menu animations" },
-	{ "microphone", COMMAND_LINE_VALUE_OPTIONAL,
-	  "[sys:<sys>,][dev:<dev>,][format:<format>,][rate:<rate>,][channel:<channel>]", nullptr,
-	  nullptr, -1, "mic", "Audio input (microphone)" },
+	{ "microphone", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
+	  "[sys:<sys>,][dev:<dev>,][format:<format>,][rate:<rate>,][channel:<channel>]|off",
+	  BoolValueFalse, nullptr, -1, "mic",
+	  "Audio input (microphone). -microphone or /microphone:off: no microphone, whatever an .rdp "
+	  "file or an earlier /microphone asked for" },
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "smartcard-list", COMMAND_LINE_VALUE_FLAG | COMMAND_LINE_PRINT, nullptr, nullptr, nullptr, -1,
 	  nullptr, "[DEPRECATED, use /list:smartcard] List smartcard information" },
@@ -397,8 +400,9 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  " * relative:   send relative mouse movements if supported by server\n"
 	  " * grab:       grab the mouse if within the window" },
 #if defined(CHANNEL_TSMF_CLIENT)
-	{ "multimedia", COMMAND_LINE_VALUE_OPTIONAL, "[sys:<sys>,][dev:<dev>,][decoder:<decoder>]",
-	  nullptr, nullptr, -1, "mmr", "[DEPRECATED], use /video] Redirect multimedia (video)" },
+	{ "multimedia", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
+	  "[sys:<sys>,][dev:<dev>,][decoder:<decoder>]", BoolValueFalse, nullptr, -1, "mmr",
+	  "[DEPRECATED], use /video] Redirect multimedia (video)" },
 #endif
 	{ "multimon", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL, "on|off|force",
 	  BoolValueFalse, nullptr, -1, nullptr, "Use multiple monitors" },
@@ -449,8 +453,8 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "Password. Pass /p without arguments to silences interactive password prompts if no "
 	  "credentials are required for the connection." },
 #if defined(CHANNEL_PARALLEL_CLIENT)
-	{ "parallel", COMMAND_LINE_VALUE_OPTIONAL, "<name>[,<path>]", nullptr, nullptr, -1, nullptr,
-	  "Redirect parallel device" },
+	{ "parallel", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL, "<name>[,<path>]",
+	  BoolValueFalse, nullptr, -1, nullptr, "Redirect parallel device (-parallel: none)" },
 #endif
 	{ "parent-window", COMMAND_LINE_VALUE_REQUIRED, "<window-id>", nullptr, nullptr, -1, nullptr,
 	  "Parent window id" },
@@ -468,8 +472,9 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "suppress output when minimized" },
 	{ "print-reconnect-cookie", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1,
 	  nullptr, "Print base64 reconnect cookie after connecting" },
-	{ "printer", COMMAND_LINE_VALUE_OPTIONAL, "<name>[,<driver>[,default]]", nullptr, nullptr, -1,
-	  nullptr, "Redirect printer device" },
+	{ "printer", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
+	  "<name>[,<driver>[,default]]", BoolValueFalse, nullptr, -1, nullptr,
+	  "Redirect printer device (-printer: none)" },
 	{ "proxy", COMMAND_LINE_VALUE_REQUIRED,
 	  "[ignore|[<proto>://][<user>:<password>@]<host>[:<port>]]", nullptr, nullptr, -1, nullptr,
 	  "Proxy settings: override env. var (see also environment variable below). Protocol "
@@ -521,8 +526,9 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "[DEPRECATED, use /sec:tls] TLS protocol security" },
 #endif
 #if defined(CHANNEL_SERIAL_CLIENT)
-	{ "serial", COMMAND_LINE_VALUE_OPTIONAL, "<name>[,<path>[,<driver>[,permissive]]]", nullptr,
-	  nullptr, -1, "tty", "Redirect serial device" },
+	{ "serial", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
+	  "<name>[,<path>[,<driver>[,permissive]]]", BoolValueFalse, nullptr, -1, "tty",
+	  "Redirect serial device (-serial: none)" },
 #endif
 	{ "server-name", COMMAND_LINE_VALUE_REQUIRED, "<name>", nullptr, nullptr, -1, nullptr,
 	  "User-specified server name to use for validation (TLS, Kerberos)" },
@@ -535,24 +541,26 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	{ "smart-sizing", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
 	  "<width>x<height>|on|off", BoolValueFalse, nullptr, -1, nullptr,
 	  "Scale remote desktop to window size" },
-	{ "smartcard", COMMAND_LINE_VALUE_OPTIONAL, "<str>[,<str>...]", nullptr, nullptr, -1, nullptr,
-	  "Redirect the smartcard devices containing any of the <str> in their names." },
+	{ "smartcard", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL, "<str>[,<str>...]",
+	  BoolValueFalse, nullptr, -1, nullptr,
+	  "Redirect the smartcard devices containing any of the <str> in their names (-smartcard: "
+	  "none)." },
 	{ "smartcard-logon", COMMAND_LINE_VALUE_OPTIONAL,
 	  "[[cert:<path>|cert:<base64(PEM)>],[key:<path>|key:<base64(PEM)>],pin:<pin>,csp:<csp "
 	  "name>,reader:<reader>,card:<card>]",
 	  nullptr, nullptr, -1, nullptr,
 	  "Activates Smartcard (optional certificate) Logon authentication." },
-	{ "sound", COMMAND_LINE_VALUE_OPTIONAL,
+	{ "sound", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
 	  "[sys:<sys>,][dev:<dev>,][format:<format>,][rate:<rate>,][channel:<channel>,][latency:<"
-	  "latency>,][quality:<quality>]",
-	  nullptr, nullptr, -1, "audio",
+	  "latency>,][quality:<quality>]|off",
+	  BoolValueFalse, nullptr, -1, "audio",
 	  "Audio output (sound). <format> is a format tag (e.g. 0x704F) or its WAVE_FORMAT_ "
 	  "name with or without the prefix (e.g. opus, pcm, alaw, aac_ms)" },
 	{ "span", COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, nullptr,
 	  "Span screen over multiple monitors" },
 	{ "spn-class", COMMAND_LINE_VALUE_REQUIRED, "<service-class>", nullptr, nullptr, -1, nullptr,
 	  "SPN authentication service class" },
-	{ "ssh-agent", COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, "ssh-agent",
+	{ "ssh-agent", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, "ssh-agent",
 	  "SSH Agent forwarding channel" },
 	{ "sspi-module", COMMAND_LINE_VALUE_REQUIRED, "<SSPI module path>", nullptr, nullptr, -1,
 	  nullptr, "SSPI shared library module file path" },
@@ -618,7 +626,7 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "Static virtual channel" },
 	{ "version", COMMAND_LINE_VALUE_FLAG | COMMAND_LINE_PRINT_VERSION, nullptr, nullptr, nullptr,
 	  -1, nullptr, "Print version" },
-	{ "video", COMMAND_LINE_VALUE_FLAG, nullptr, nullptr, nullptr, -1, nullptr,
+	{ "video", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "Video optimized remoting channel" },
 	{ "prevent-session-lock", COMMAND_LINE_VALUE_OPTIONAL, "<time in sec>", nullptr, nullptr, -1,
 	  nullptr,

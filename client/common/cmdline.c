@@ -1172,6 +1172,62 @@ static BOOL dvc_args_valid(size_t count, const char* const* argv)
 }
 
 WINPR_ATTR_NODISCARD
+/** -x or /x:off of a switch that is also a bool (BoolValueFalse is nullptr) */
+static BOOL switch_off(const COMMAND_LINE_ARGUMENT_A* arg)
+{
+	return (arg->Value == BoolValueFalse) ||
+	       ((arg->Value != BoolValueTrue) && option_equals(arg->Value, "off"));
+}
+
+/** the options of /x:<options>; nullptr (the defaults) for /x, +x and /x:on */
+static const char* switch_value(const COMMAND_LINE_ARGUMENT_A* arg)
+{
+	if ((arg->Value == BoolValueTrue) || option_equals(arg->Value, "on"))
+		return nullptr;
+	return arg->Value;
+}
+
+/** -serial, -parallel, -smartcard, -printer (or :off): none of that kind, whatever an .rdp file
+ * or an earlier switch listed. 1 handled (off), 0 not off, -1 failed */
+static int device_switch_off(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
+{
+	if (!switch_off(arg))
+		return 0;
+	UINT32 type = 0;
+	FreeRDP_Settings_Keys_Bool key = FreeRDP_RedirectPrinters;
+	if (option_equals(arg->Name, "serial"))
+	{
+		type = RDPDR_DTYP_SERIAL;
+		key = FreeRDP_RedirectSerialPorts;
+	}
+	else if (option_equals(arg->Name, "parallel"))
+	{
+		type = RDPDR_DTYP_PARALLEL;
+		key = FreeRDP_RedirectParallelPorts;
+	}
+	else if (option_equals(arg->Name, "smartcard"))
+	{
+		type = RDPDR_DTYP_SMARTCARD;
+		key = FreeRDP_RedirectSmartCards;
+	}
+	else if (option_equals(arg->Name, "printer"))
+	{
+		type = RDPDR_DTYP_PRINT;
+		key = FreeRDP_RedirectPrinters;
+	}
+	else
+		return -1;
+
+	for (RDPDR_DEVICE* dev = freerdp_device_collection_find_type(settings, type); dev;
+	     dev = freerdp_device_collection_find_type(settings, type))
+	{
+		if (!freerdp_device_collection_del(settings, dev))
+			return -1;
+		freerdp_device_free(dev);
+	}
+	return freerdp_settings_set_bool(settings, key, FALSE) ? 1 : -1;
+}
+
 static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LINE_ARGUMENT_A* arg)
 {
 	rdpSettings* settings = (rdpSettings*)context;
@@ -1258,8 +1314,11 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 #if defined(CHANNEL_SERIAL_CLIENT)
 	CommandLineSwitchCase(arg, "serial")
 	{
+		const int off = device_switch_off(settings, arg);
+		if (off != 0)
+			return (off < 0) ? fail_at(arg, COMMAND_LINE_ERROR) : CHANNEL_RC_OK;
 		size_t count = 0;
-		char** ptr = CommandLineParseCommaSeparatedValuesEx(arg->Name, arg->Value, &count);
+		char** ptr = CommandLineParseCommaSeparatedValuesEx(arg->Name, switch_value(arg), &count);
 		if (!freerdp_client_add_device_channel(settings, count, (const char* const*)ptr))
 			status = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 		CommandLineParserFree(ptr);
@@ -1270,8 +1329,11 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 #if defined(CHANNEL_PARALLEL_CLIENT)
 	CommandLineSwitchCase(arg, "parallel")
 	{
+		const int off = device_switch_off(settings, arg);
+		if (off != 0)
+			return (off < 0) ? fail_at(arg, COMMAND_LINE_ERROR) : CHANNEL_RC_OK;
 		size_t count = 0;
-		char** ptr = CommandLineParseCommaSeparatedValuesEx(arg->Name, arg->Value, &count);
+		char** ptr = CommandLineParseCommaSeparatedValuesEx(arg->Name, switch_value(arg), &count);
 		if (!freerdp_client_add_device_channel(settings, count, (const char* const*)ptr))
 			status = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 		CommandLineParserFree(ptr);
@@ -1281,8 +1343,11 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 #endif
 	CommandLineSwitchCase(arg, "smartcard")
 	{
+		const int off = device_switch_off(settings, arg);
+		if (off != 0)
+			return (off < 0) ? fail_at(arg, COMMAND_LINE_ERROR) : CHANNEL_RC_OK;
 		size_t count = 0;
-		char** ptr = CommandLineParseCommaSeparatedValuesEx(arg->Name, arg->Value, &count);
+		char** ptr = CommandLineParseCommaSeparatedValuesEx(arg->Name, switch_value(arg), &count);
 		if (!freerdp_client_add_device_channel(settings, count, (const char* const*)ptr))
 			status = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 		CommandLineParserFree(ptr);
@@ -1291,8 +1356,11 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 	}
 	CommandLineSwitchCase(arg, "printer")
 	{
+		const int off = device_switch_off(settings, arg);
+		if (off != 0)
+			return (off < 0) ? fail_at(arg, COMMAND_LINE_ERROR) : CHANNEL_RC_OK;
 		size_t count = 0;
-		char** ptr = CommandLineParseCommaSeparatedValuesEx(arg->Name, arg->Value, &count);
+		char** ptr = CommandLineParseCommaSeparatedValuesEx(arg->Name, switch_value(arg), &count);
 		if (!freerdp_client_add_device_channel(settings, count, (const char* const*)ptr))
 			status = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 		CommandLineParserFree(ptr);
@@ -1350,9 +1418,22 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 	}
 	CommandLineSwitchCase(arg, "sound")
 	{
+		/* the last form wins: -sound or /sound:off takes it away again */
+		const BOOL staticListed =
+		    freerdp_static_channel_collection_del(settings, RDPSND_CHANNEL_NAME);
+		const BOOL dynamicListed =
+		    freerdp_client_del_dynamic_channel(settings, RDPSND_CHANNEL_NAME);
+		WINPR_UNUSED(staticListed);
+		WINPR_UNUSED(dynamicListed);
+		if (switch_off(arg))
+		{
+			if (!freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, FALSE))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+			return CHANNEL_RC_OK;
+		}
 		size_t count = 0;
 		char** ptr =
-		    CommandLineParseCommaSeparatedValuesEx(RDPSND_CHANNEL_NAME, arg->Value, &count);
+		    CommandLineParseCommaSeparatedValuesEx(RDPSND_CHANNEL_NAME, switch_value(arg), &count);
 		if (!freerdp_client_add_static_channel(settings, count, (const char* const*)ptr))
 			status = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 		if (!freerdp_client_add_dynamic_channel(settings, count, (const char* const*)ptr))
@@ -1372,19 +1453,37 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 #endif
 	CommandLineSwitchCase(arg, "microphone")
 	{
-		size_t count = 0;
-		char** ptr = CommandLineParseCommaSeparatedValuesEx(AUDIN_CHANNEL_NAME, arg->Value, &count);
-		if (!freerdp_client_add_dynamic_channel(settings, count, (const char* const*)ptr))
-			status = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
-		CommandLineParserFree(ptr);
-		if (status)
-			return fail_at(arg, status);
+		/* the last form wins: an earlier /microphone or an .rdp file's audiocapturemode is undone
+		 * by -microphone (BoolValueFalse) or /microphone:off; -microphone:<value> was refused
+		 * before parsing (minus_args_valid) */
+		const BOOL listed = freerdp_client_del_dynamic_channel(settings, AUDIN_CHANNEL_NAME);
+		WINPR_UNUSED(listed);
+		if (switch_off(arg))
+		{
+			if (!freerdp_settings_set_bool(settings, FreeRDP_AudioCapture, FALSE))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
+		else
+		{
+			size_t count = 0;
+			char** ptr = CommandLineParseCommaSeparatedValuesEx(AUDIN_CHANNEL_NAME,
+			                                                    switch_value(arg), &count);
+			if (!freerdp_client_add_dynamic_channel(settings, count, (const char* const*)ptr))
+				status = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+			CommandLineParserFree(ptr);
+			if (status)
+				return fail_at(arg, status);
+		}
 	}
 #if defined(CHANNEL_TSMF_CLIENT)
 	CommandLineSwitchCase(arg, "multimedia")
 	{
+		const BOOL listed = freerdp_client_del_dynamic_channel(settings, "tsmf");
+		WINPR_UNUSED(listed);
+		if (switch_off(arg))
+			return CHANNEL_RC_OK;
 		size_t count = 0;
-		char** ptr = CommandLineParseCommaSeparatedValuesEx("tsmf", arg->Value, &count);
+		char** ptr = CommandLineParseCommaSeparatedValuesEx("tsmf", switch_value(arg), &count);
 		if (!freerdp_client_add_dynamic_channel(settings, count, (const char* const*)ptr))
 			status = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 		CommandLineParserFree(ptr);
@@ -6574,6 +6673,43 @@ static void warn_credential_args(const COMMAND_LINE_ARGUMENT_A* args)
 }
 
 WINPR_ATTR_NODISCARD
+/** -<switch>:<value>: off, or on with these options? The parser keeps the value and drops the
+ * minus, which would switch it on (a microphone, a drive, a USB device): refused, never guessed.
+ * A minus switches a bool off and takes no value. */
+WINPR_ATTR_NODISCARD
+static BOOL minus_args_valid(int argc, char* argv[], const COMMAND_LINE_ARGUMENT_A* args)
+{
+	for (int i = 1; i < argc; i++)
+	{
+		const char* a = argv[i];
+		const char* colon = a ? strchr(a, ':') : nullptr;
+		if (!a || (a[0] != '-') || !colon)
+			continue;
+		const size_t len = WINPR_ASSERTING_INT_CAST(size_t, colon - a - 1);
+		for (const COMMAND_LINE_ARGUMENT_A* o = args; o && o->Name; o++)
+		{
+			const BOOL name = (strlen(o->Name) == len) && (strncmp(o->Name, &a[1], len) == 0);
+			const BOOL alias =
+			    o->Alias && (strlen(o->Alias) == len) && (strncmp(o->Alias, &a[1], len) == 0);
+			if (name || alias)
+			{
+				if (o->Flags & COMMAND_LINE_VALUE_BOOL)
+					WLog_ERR(TAG,
+					         "'%s': a minus switches /%s off and takes no value; use -%s for off, "
+					         "or /%s:<options>",
+					         a, o->Name, o->Name, o->Name);
+				else
+					WLog_ERR(TAG,
+					         "'%s': /%s has no minus form; leave it out for none, or use "
+					         "/%s:<options>",
+					         a, o->Name, o->Name);
+				return FALSE;
+			}
+		}
+	}
+	return TRUE;
+}
+
 static int freerdp_client_settings_parse_command_line_arguments_int(
     rdpSettings* settings, int argc, char* argv[], BOOL allowUnknown,
     COMMAND_LINE_ARGUMENT_A* largs, WINPR_ATTR_UNUSED size_t count,
@@ -6631,6 +6767,9 @@ static int freerdp_client_settings_parse_command_line_arguments_int(
 		if (freerdp_client_settings_parse_assistance_file(settings, argc, argv) < 0)
 			return COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 	}
+
+	if (!minus_args_valid(argc, argv, largs))
+		return COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 
 	CommandLineClearArgumentsA(largs);
 	status = CommandLineParseArgumentsA(argc, argv, largs, flags, settings,
