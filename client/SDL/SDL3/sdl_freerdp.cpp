@@ -721,6 +721,10 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
 			error = "no host: give /v:<host>";
 			return -1;
 		}
+		/* a server off the allow list: refused before anything else starts (SDL, a window) */
+		if (!control->allows(host, freerdp_settings_get_uint32(settings, FreeRDP_ServerPort),
+		                     error))
+			return -1;
 		/* nothing shows: no full screen either */
 		if (!freerdp_settings_set_bool(settings, FreeRDP_Fullscreen, FALSE) ||
 		    !freerdp_settings_set_bool(settings, FreeRDP_UseMultimon, FALSE))
@@ -853,10 +857,6 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
 
 	if (control)
 	{
-		const char* host = freerdp_settings_get_string(settings, FreeRDP_ServerHostname);
-		if (!control->allows(host ? host : "",
-		                     freerdp_settings_get_uint32(settings, FreeRDP_ServerPort), error))
-			return -1;
 		control->attach(sdl);
 		control->starting(freerdp_settings_get_string(settings, FreeRDP_ServerHostname),
 		                  freerdp_settings_get_uint32(settings, FreeRDP_ServerPort));
