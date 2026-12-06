@@ -1,0 +1,126 @@
+# The codec system: design and expected results
+
+Status: design agreed 2026-12-06. This file lives with the code and is updated at every step. The table in §6 holds
+the expected result next to the measured one.
+
+## 1. Goal
+
+One design covers encoding and decoding on Windows, Linux and macOS, in the client and in the server. Its complexity
+stays constant: adding an OS, a GPU or a codec never adds special cases. It is easy to understand, because the client
+prints why it chose each codec backend, and easy to adjust, because changing the order means editing a list.
+
+## 2. Four ideas
+
+- **Form:** a codec × bit depth × chroma.
+- **Backend:** one implementation behind one API (D3D11VA, Media Foundation, VA-API, VideoToolbox, dav1d, ...).
+- **Round:** hardware first, then software.
+- **Order:** a list that says which backend is tried first.
+
+## 3. Three lists: the only places to adjust
+
+### 3.1 FORMS: the support set, fixed at build time
+
+| # | Codec | Chroma | Depth |
+|---|---|---|---|
+| 1 | H.264 | 4:2:0 (AVC420) | 8 |
+| 2 | H.264 | AVC444 (two 4:2:0 streams) | 8 |
+| 3 | HEVC | 4:2:0 | 8 |
+| 4 | HEVC | 4:2:0 | 10 |
+| 5 | HEVC | 4:4:4 | 8 |
+| 6 | HEVC | 4:4:4 | 10 |
+| 7 | AV1 | 4:2:0 | 8 |
+| 8 | AV1 | 4:2:0 | 10 |
+| 9 | AV1 | 4:4:4 | 8 |
+| 10 | AV1 | 4:4:4 | 10 |
+| 11 | AV2 | 4:2:0 | 8 |
+| 12 | AV2 | 4:2:0 | 10 |
+| 13 | AV2 | 4:4:4 | 8 |
+| 14 | AV2 | 4:4:4 | 10 |
+
+### 3.2 BACKEND_ORDER: per OS, per direction, per round
+
+| OS | Round 1: hardware (every GPU, strongest first) | Round 2: software |
+|---|---|---|
+| Windows, decode | D3D11VA → D3D12VA → Media Foundation (hardware) | dav1d (AV1), libavcodec (H.264, HEVC), libavm (AV2) → Media Foundation (software) |
+| Windows, encode | D3D12 → Media Foundation (hardware) | OpenH264 / libavcodec (H.264), Kvazaar (HEVC), SVT-AV1 / libaom (AV1), libavm (AV2) → Media Foundation (software) |
+| Linux, decode | VA-API → (Vulkan Video, later) → NVIDIA Video Codec SDK (NVDEC) | the same libraries |
+| Linux, encode | VA-API → (Vulkan Video, later) → NVIDIA Video Codec SDK (NVENC) | the same libraries |
+| macOS, decode and encode | VideoToolbox | the same libraries |
+
+Vendor SDKs: only NVIDIA's, and only last in the Linux hardware round. On Linux, VA-API on NVIDIA GPUs decodes only,
+and Vulkan Video encode is young and missing on older systems. Intel and AMD GPUs reach VA-API first. Windows and macOS
+use no vendor SDK; on macOS, VideoToolbox is the vendor's own path.
+
+### 3.3 SERVER_CODEC_ORDER
+
+HEVC → AV1 → AV2. The AV2 family comes last.
+
+## 4. One loop: the same for encode, decode and `/codec-list`
+
+    for round in (hardware, software):
+        for adapter in adapters(round):            # every GPU, strongest first; software: the CPU
+            for backend in BACKEND_ORDER[os][direction][round]:
+                if backend.built and backend.probe(form, adapter) == yes:
+                    return backend                 # /codec-list prints every step: yes / no + reason
+    refuse(form, reasons)                          # never a lower form
+
+Each backend has one small interface: `forms()` (what its API can express), `probe(form, adapter)` → yes / no +
+reason, and `open(form, adapter)`. Adding a backend means one file plus one list entry. Per-GPU or per-OS special cases
+are not allowed outside a backend's own file.
+
+The BACKEND_ORDER and SERVER_CODEC_ORDER lists can be overridden at run time (a server setting, a client option),
+without a rebuild.
+
+## 5. Negotiation: which form a session uses
+
+- The client offers every form it can decode. With no codec option, that is all 14, since the software round covers
+  them all. There is no on/off switch for any codec family.
+- A codec or form named by the user (`/gfx:...`) is followed: it is sent, or the session is refused with the reason.
+  It is never silently lowered.
+- Otherwise the server picks by SERVER_CODEC_ORDER among the forms both sides can do. The depth is 8-bit unless asked.
+- If the chosen backend fails mid-stream, the next backend in the loop continues from the next key picture.
+
+## 6. Expected results (✅ measured, 🔎 expected from documentation, \* needs the conformance work in §7)
+
+Example machines: a Windows laptop with an NVIDIA RTX 5070 Laptop GPU and an AMD Radeon 610M; a Linux PC with an NVIDIA
+GPU; a Mac with Apple silicon. Each cell names the backend expected to win. Software backends are in *italics*.
+
+| # | Form | Windows NVIDIA encode | Windows NVIDIA decode | Linux NVIDIA encode | Linux NVIDIA decode | macOS encode | macOS decode |
+|---|---|---|---|---|---|---|---|
+| 1 | H.264 4:2:0 | MF hw ✅ | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | VideoToolbox 🔎 | VideoToolbox 🔎 |
+| 2 | H.264 AVC444 | MF hw ✅ | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | VideoToolbox 🔎 | VideoToolbox 🔎 |
+| 3 | HEVC 4:2:0 8 | D3D12 ✅ | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | VideoToolbox 🔎 | VideoToolbox 🔎 |
+| 4 | HEVC 4:2:0 10 | D3D12 / MF hw ✅ | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | VideoToolbox 🔎 | VideoToolbox 🔎 |
+| 5 | HEVC 4:4:4 8 | MF hw \* | D3D11VA ✅ | NVENC 🔎 | NVDEC 🔎 | *Kvazaar* 🔎 | *libavcodec* 🔎 |
+| 6 | HEVC 4:4:4 10 | MF hw \* | D3D11VA ✅ | NVENC 🔎 | NVDEC 🔎 | *Kvazaar* 🔎 | *libavcodec* 🔎 |
+| 7 | AV1 4:2:0 8 | MF hw ✅ (D3D12 \*) | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | *SVT-AV1 / libaom* 🔎 | VideoToolbox on M3 or later, else *dav1d* 🔎 |
+| 8 | AV1 4:2:0 10 | MF hw ✅ (D3D12 \*) | D3D11VA ✅ | NVENC 🔎 | VA-API or NVDEC 🔎 | *SVT-AV1 / libaom* 🔎 | VideoToolbox on M3 or later, else *dav1d* 🔎 |
+| 9 | AV1 4:4:4 8 | *SVT-AV1 / libaom* | *dav1d* ✅ | *SVT-AV1 / libaom* | *dav1d* | *SVT-AV1 / libaom* | *dav1d* |
+| 10 | AV1 4:4:4 10 | *SVT-AV1 / libaom* | *dav1d* ✅ | *SVT-AV1 / libaom* | *dav1d* | *SVT-AV1 / libaom* | *dav1d* |
+| 11 | AV2 4:2:0 8 | *libavm* | *libavm* ✅ | *libavm* | *libavm* | *libavm* | *libavm* |
+| 12 | AV2 4:2:0 10 | *libavm* 🔎 | *libavm* 🔎 | *libavm* 🔎 | *libavm* 🔎 | *libavm* 🔎 | *libavm* 🔎 |
+| 13 | AV2 4:4:4 8 | *libavm* | *libavm* ✅ | *libavm* | *libavm* | *libavm* | *libavm* |
+| 14 | AV2 4:4:4 10 | *libavm* 🔎 | *libavm* 🔎 | *libavm* 🔎 | *libavm* 🔎 | *libavm* 🔎 | *libavm* 🔎 |
+
+No current GPU encodes or decodes rows 9-14 in hardware, so they are software everywhere by design.
+
+Measured (2026-12-06, the Windows laptop above): driver decode profiles (dxdiag), hardware Media Foundation transforms
+(MFTEnumEx), the vendors' support tables and the client's `/codec-list` all agree on the decode column.
+
+## 7. Conformance: what the code must meet, and how it is checked
+
+1. **Every backend implements every form its API can express.** Gap found: the Windows MF HEVC encoder offers no
+   4:4:4, although the NVIDIA MFT accepts AYUV/Y410 (rows 5-6).
+2. **Probes walk every adapter.** Gap found: the Windows HEVC encoder tries only DXGI's first adapter.
+3. **One code path both picks the backend and prints `/codec-list`** for all 14 forms × both rounds. Gap found: the
+   server's list omits H.264.
+4. **Every backend of §3.2 is in the build for its OS**, and a CI check fails any build that misses one. Gap found:
+   D3D12 AV1 encode is not built on Windows.
+5. **A test loop compares `/codec-list` and the live decoder/encoder with §6** on real machines. A row where the
+   hardware can but we say no, without a reason, is a bug.
+
+## 8. Change log
+
+| Date | Change |
+|---|---|
+| 2026-12-06 | v1: the design (§2-§5); expected results (§6); four Windows conformance gaps (§7) |
