@@ -131,6 +131,25 @@ without a rebuild.
 - Otherwise the server picks by SERVER_CODEC_ORDER among the forms both sides can do. The depth is 8-bit unless asked.
 - If the chosen backend fails mid-stream, the next backend in the loop continues from the next key picture.
 
+### 5.1 Asking for a depth: the client's `/gfx` and the server's `/codec`, side by side
+
+Two options, in two styles, because they say two different things: the client asks for **one form for its own
+session**; the server sets **a rule for every client**, next to its other encoder settings (`qp`, `bitrate`).
+
+| | Client: `/gfx:<CODEC>:<chroma>:<depth>` | Server: `/codec:<codec>:bit-depth:<depth>` |
+|---|---|---|
+| Example | `/gfx:AV2:i444:10` | `/codec:av2:bit-depth:10` |
+| What it is | A request: this codec, this chroma, this depth | A rule, in the encoder's `<codec>:<key>:<value>` list |
+| Whom it affects | This one session | Every client that connects |
+| Left out | The best this client decodes (HEVC); 8-bit unless the server is set for 10 (AV1, AV2) | AV1, AV2: 8-bit unless a client names 10. HEVC: 10-bit to every client that decodes it |
+| `8` | Asks for 8-bit | 8-bit for every client |
+| `10` | Asks for 10-bit | 10-bit to every client that decodes it |
+| When they disagree | The client's named form wins: sent, or the session is refused with the reason (never lowered). The server set to 8 refuses a client that names 10 | |
+| If it cannot be met | The session ends and says why (with `/gfx-codec-strict`, also on a picture of another form) | The server does not start (no 10-bit encoder for `bit-depth:10`) |
+
+The same holds for `HEVC`, `AV1` and `AV2`. The chroma is asked for only by the client (`i420`, `i444`); the server
+sends 4:4:4 to a client that offers it, when its encoder makes it.
+
 ## 6. Expected results (✅ measured, 🔎 expected from documentation, \* needs the conformance work in §7)
 
 Example machines: a Windows laptop with an NVIDIA RTX 5070 Laptop GPU and an AMD Radeon 610M; a Linux PC with an NVIDIA
@@ -218,4 +237,5 @@ Measured against the rules above, before any change:
 | 2026-12-06 | AV1's GPU encoders (D3D12, Media Foundation, VA-API) answer per form in the server's `/codec-list` (4:2:0 8-bit only, the quality floor, a device that opens) and are passed by when an override leaves them out of list 2; D3D12 AV1 is no longer hidden. The server's default codec order is list 3, HEVC → AV1 → AV2, then the others (it was AV2 → AV1 → HEVC); it ranks only, and with the default `/gfx-client-order` the client still picks the capability set |
 | 2026-12-06 | Summary: the best codec by content, with the chroma and bit-depth tips, and hardware decode by GPU, measured 2026-12-06 |
 | 2026-12-06 | Windows, rule 2: D3D11VA and D3D12VA decoding, D3D12 HEVC encoding and Media Foundation H.264/HEVC encoding try every GPU, the high-performance one first, and say which GPU took a form (`/codec-list`, the decoder's name); a GPU that declines is named with its reason. Rule 1: Media Foundation encodes HEVC 4:4:4 8-bit (AYUV in, Main 4:4:4 out) where the GPU's encoder takes AYUV. Not yet measured on hardware |
+| 2026-12-06 | §5.1: the client's `/gfx:<CODEC>:<chroma>:<depth>` and the server's `/codec:<codec>:bit-depth:<depth>` side by side (one form for one session, a rule for every client); the help of both points to it |
 | 2026-12-06 | AV2 10-bit (rows 12 and 14), as AV1 10-bit: libavm encodes and decodes 4:2:0 and 4:4:4 at 10 bits (BT.709 full range); the client offers it in AV2's capability set and names it with `AV2:<chroma>:10`; the server sends it to a client that named it, or to every client that decodes it with `/codec:av2:bit-depth:10`, 8-bit by default, and refuses a named depth it cannot send; dav2d stays 8-bit (its 10-bit output is untested) |

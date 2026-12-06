@@ -192,9 +192,11 @@ int main(int argc, char** argv)
 		  "dpb-size:<1-16>, fixed-qp:on|off (every frame at qp, constant quality), bit-depth:8|10 "
 		  "(as av1's); hevc: "
 		  "rate-control:q|vbr, qp:<0-51> (8-bit scale), bitrate, bit-depth:8|10 (default 10: "
-		  "10-bit to clients "
-		  "that can decode it, 8-bit to the others) (a codec not built in is refused; or "
-		  "FREERDP_SHADOW_CODEC from the environment or the configuration file, keys over keys)" },
+		  "10-bit to clients that can decode it, 8-bit to the others). bit-depth is a rule for "
+		  "every client; one client asks for one form with /gfx:<CODEC>:<chroma>:<depth> "
+		  "(docs/codec-system.md, 5.1). A codec not built in is refused; the same value can "
+		  "come from FREERDP_SHADOW_CODEC in the environment or the configuration file, the "
+		  "command line's keys over theirs" },
 		{ "gfx-stats-period", COMMAND_LINE_VALUE_REQUIRED, "<seconds>", nullptr, nullptr, -1,
 		  nullptr,
 		  "Write the GFX counters of each client (captured, sent, held, acknowledged, encode "

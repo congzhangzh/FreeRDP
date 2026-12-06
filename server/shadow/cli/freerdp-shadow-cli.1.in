@@ -62,7 +62,9 @@ golden frames too, in constant quality q whatever rate-control says; off, the de
 codes those finer), bit-depth:8|10 (as av1's, the client naming it with /gfx:AV2:<chroma>:10);
 hevc: rate-control:q|vbr (q, the default: constant quality at qp), qp:<0-51> (default 22, 8-bit scale),
 bitrate, bit-depth:8|10 (default 10: 10-bit to clients that can decode it, 8-bit to the others;
-8: 8-bit for every client). A key it does not name keeps its default; a wrong key or value
+8: 8-bit for every client). bit-depth is a rule for every client; one client asks for one
+form for its own session with /gfx:<CODEC>:<chroma>:<depth> (/gfx:AV2:i444:10 next to
+/codec:av2:bit-depth:10: docs/codec-system.md, 5.1). A key it does not name keeps its default; a wrong key or value
 is an error and changes nothing. The same value can come from FREERDP_SHADOW_CODEC in the
 configuration file and in the environment: the file's keys first, the environment's over them,
 the command line's over both; a wrong value there is logged and passed over. E.g.

@@ -243,7 +243,7 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  ",AV1[:on|off|i444|i420][:8|10]"
 #endif
 #if defined(WITH_GFX_AV2)
-	  ",AV2[:on|off|i444|i420][:8]"
+	  ",AV2[:on|off|i444|i420][:8|10]"
 #endif
 #if defined(WITH_GFX_AZURE)
 	  ",HEVC[:on|off|i420|i444][:8|10]"
@@ -255,7 +255,9 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "then the others. A chroma may name a bit depth: HEVC:i444:10, HEVC:i420:8 (no 10-bit asked "
 	  "for); without one, the best this client decodes. AV1:i444:10 and AV1:i420:10 ask for "
 	  "10-bit AV1 (smoother gradients, not HDR); AV1 without a depth is 8-bit unless the server "
-	  "is set up for 10. AV2 takes the same depths as AV1" },
+	  "is set up for 10. AV2 takes the same depths as AV1. This asks for one form for this "
+	  "session; the server's own rule for all clients is its /codec:<codec>:bit-depth "
+	  "(docs/codec-system.md, 5.1)" },
 	{ "gfx-codec-strict", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "Ends the session rather than accept another video codec than the one /gfx names (codec, "
 	  "chroma, bit depth). Leave the codec out to let the server choose." },
