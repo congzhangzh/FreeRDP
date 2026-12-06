@@ -15,6 +15,8 @@ set(CODEC_SRCS
     dsp.c
     decode_order.c
     codec_system.c
+    render_node.c
+    render_node.h
     dxgi_adapters.c
     dxgi_adapters.h
     encode_floor.c

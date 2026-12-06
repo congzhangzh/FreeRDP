@@ -35,6 +35,7 @@
 #include <libswscale/swscale.h>
 
 #include "h264.h"
+#include "render_node.h"
 #if defined(H264_WITH_D3D11VA)
 #include <libavutil/hwcontext_d3d11va.h>
 #include "dxva_hevc.h"
@@ -3144,9 +3145,15 @@ static BOOL CALLBACK h264_va_find(PINIT_ONCE once, PVOID param, PVOID* context)
 static BOOL libavcodec_vaapi_encoder_init(H264_CONTEXT* h264)
 {
 	WINPR_ASSERT(h264);
+	/* an H.264 encoder only: silent for HEVC, as Media Foundation's pair, so the words of the
+	 * HEVC VA-API encoder before it stay on the form's row */
 	if (!h264->Compressor || h264->hevc)
+		return FALSE;
+	/* the device first: without a GPU, nothing below applies */
+	char node[64] = WINPR_C_ARRAY_INIT;
+	if (!freerdp_render_node_present(node, sizeof(node)))
 	{
-		h264_decoder_text(h264, "an H.264 encoder only");
+		h264_decoder_text(h264, "%s", node);
 		return FALSE;
 	}
 	/* not asked for (video.c's encoders turn H264_CONTEXT_OPTION_HW_ACCEL off): named, so a

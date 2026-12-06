@@ -40,6 +40,7 @@
 
 #include "h264.h"
 #include "hevc_vaapi_enc.h"
+#include "render_node.h"
 
 typedef struct
 {
@@ -131,6 +132,13 @@ static BOOL vaapi_init(H264_CONTEXT* h264)
 	/* an HEVC 4:2:0 8-bit encoder only */
 	if (!h264->Compressor || !h264->hevc)
 		return FALSE;
+	/* the device before the form: without a GPU, a form limit would imply one */
+	char node[64] = WINPR_C_ARRAY_INIT;
+	if (!freerdp_render_node_present(node, sizeof(node)))
+	{
+		vaapi_declined(h264, node);
+		return FALSE;
+	}
 	if (h264->hevc444 || (h264->hevcBitDepth != 8))
 	{
 		h264_decoder_text(h264, "4:2:0 8-bit only");

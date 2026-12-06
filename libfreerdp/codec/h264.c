@@ -41,6 +41,7 @@
 #include <freerdp/codec/codec_system.h>
 
 #include "h264.h"
+#include "render_node.h"
 
 #define TAG FREERDP_TAG("codec")
 
@@ -1525,6 +1526,9 @@ static BOOL h264_decoder_probe(void* context, const FREERDP_DECODER_ENTRY* entry
 		(void)_snprintf(text, size, "not in this build");
 		return FALSE;
 	}
+	/* VA-API: the device before the form, as the encoders */
+	if ((entry->id == FREERDP_DECODER_VAAPI) && !freerdp_render_node_present(text, size))
+		return FALSE;
 	h264->decoderWanted = entry->id;
 	h264->decoderName = nullptr;
 	h264->decoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
@@ -1870,8 +1874,16 @@ BOOL h264_encoder_probe_backend(const char* backend, BOOL hevc, BOOL hevc444, UI
 		if (why[0] || *takes)
 			(void)_snprintf(text, size, "%s", why);
 	}
+	/* every subsystem of the backend passed it by without a word: none of them makes this codec
+	 * or form here (VA-API's HEVC encoder, without FFmpeg's h264_vaapi for H.264) */
 	if (built && !*takes && !text[0])
-		(void)_snprintf(text, size, "does not encode this form");
+	{
+		if (hevc)
+			(void)_snprintf(text, size, "no %s encoder for HEVC %s %" PRIu32 "-bit in this build",
+			                backend, hevc444 ? "4:4:4" : "4:2:0", (bitDepth > 8) ? 10u : 8u);
+		else
+			(void)_snprintf(text, size, "no %s encoder for H.264 in this build", backend);
+	}
 	free(h264);
 	return built;
 }

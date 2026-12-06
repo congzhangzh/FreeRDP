@@ -28,6 +28,7 @@
 #include <freerdp/codec/encode_floor.h>
 #include <freerdp/codec/codec_system.h>
 #include "av1_encode_probe.h"
+#include "render_node.h"
 
 #include <freerdp/codec/av1.h>
 #include <freerdp/codec/decode_order.h>
@@ -814,6 +815,7 @@ static UINT32 av1_cq_level_qindex(UINT32 cq)
  * when the GPU refuses or fails. FREERDP_AV1_BACKEND_SOFTWARE keeps libaom. */
 static void av1_vaapi_enc_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 height)
 {
+	char nodeWhy[64] = WINPR_C_ARRAY_INIT;
 	av1_vaapi_enc_free(av1->vaapiEnc);
 	av1->vaapiEnc = nullptr;
 
@@ -826,6 +828,8 @@ static void av1_vaapi_enc_start(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 h
 		why = "/codec-first:software";
 	else if (!freerdp_codec_backend_listed(FREERDP_CODEC_ENCODE, "VA-API"))
 		why = "left out of the encoder order";
+	else if (!freerdp_render_node_present(nodeWhy, sizeof(nodeWhy)))
+		why = nodeWhy; /* before the form: no GPU, whatever the form */
 	else if (av1->ecfg.g_profile != 0)
 		why = "4:4:4";
 	else if (av1->bitDepth > 8)
@@ -1594,7 +1598,9 @@ static BOOL av1_decoder_probe(void* context, const FREERDP_DECODER_ENTRY* entry,
 		case FREERDP_DECODER_VAAPI:
 			if (!av1->vaapi)
 			{
-				(void)_snprintf(text, size, "no VA-API device with an AV1 decoder");
+				/* no GPU at all, or none that decodes AV1 */
+				if (freerdp_render_node_present(text, size))
+					(void)_snprintf(text, size, "no VA-API device with an AV1 decoder");
 				return FALSE;
 			}
 			if (profile->chroma != 420)
@@ -2748,7 +2754,8 @@ char** freerdp_av1_hardware_list(BOOL encoder, size_t* count)
 }
 
 /* /codec-list: one AV1 GPU encoder about one form, by the conditions a session's start uses
- * (av1_mf_start, av1_vaapi_enc_start): 4:2:0 8-bit only, the quality floor, then a device */
+ * (av1_mf_start, av1_vaapi_enc_start): VA-API's render node first (no GPU, whatever the form),
+ * then 4:2:0 8-bit only, the quality floor, then a device */
 BOOL av1_encoder_probe_backend(const char* backend, UINT32 chroma, UINT32 bitDepth, BOOL* takes,
                                char* text, size_t size)
 {
@@ -2782,6 +2789,10 @@ BOOL av1_encoder_probe_backend(const char* backend, UINT32 chroma, UINT32 bitDep
 #endif
 	if (!built)
 		return FALSE;
+#if defined(WITH_AV1_VAAPI_ENCODE)
+	if ((_stricmp(backend, "VA-API") == 0) && !freerdp_render_node_present(text, size))
+		return TRUE;
+#endif
 	if ((chroma != 420) || (bitDepth != 8))
 	{
 		(void)_snprintf(text, size, "4:2:0 8-bit only");

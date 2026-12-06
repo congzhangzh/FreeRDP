@@ -25,6 +25,7 @@ set(TESTS
     TestFreeRDPCodecProbe.c
     TestFreeRDPCodecAvProbe.c
     TestFreeRDPCodecDecodeOrder.c
+    TestFreeRDPCodecRenderNode.c
 )
 
 if(NOT BUILD_TESTING_NO_H264)
