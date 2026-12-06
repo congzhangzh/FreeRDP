@@ -242,6 +242,23 @@ if(WITH_AV1_MF)
   list(APPEND CODEC_LIBS ole32 oleaut32)
   message(STATUS "AV1 encoder: Media Foundation hardware first")
 endif()
+# AV1 decode through FFmpeg (libavcodec: libdav1d, or the av1 decoder with a hwaccel), chosen at
+# run time by FREERDP_AV1_FFMPEG=<sw|vaapi|d3d11va|d3d12va|cuda|videotoolbox>[:device]; without it
+# the decode order is unchanged. OFF: FreeRDP's own backends stay first until FFmpeg's path is
+# proven at least as fast with the same pixels.
+cmake_dependent_option(WITH_AV1_FFMPEG "[AV1] decode through FFmpeg when FREERDP_AV1_FFMPEG is set" OFF
+                       "WITH_FFMPEG;WITH_GFX_AV1" OFF
+)
+if(WITH_AV1_FFMPEG)
+  add_compile_definitions(WITH_AV1_FFMPEG)
+  list(APPEND CODEC_SRCS av1_ffmpeg.c av1_ffmpeg.h)
+  include_directories(SYSTEM ${FFMPEG_INCLUDE_DIRS})
+  list(APPEND CODEC_LIBS ${FFMPEG_LIBRARIES})
+  if(WIN32)
+    list(APPEND CODEC_LIBS d3d11)
+  endif()
+  message(STATUS "AV1 decoder: FFmpeg when FREERDP_AV1_FFMPEG names it")
+endif()
 # Hardware AV1 on Windows through D3D12 Video Encode (FFmpeg's av1_d3d12va): the thin path to the
 # GPU, before Media Foundation (the decided encode order, 2026-12-04). 4:2:0 8-bit; libaom stays the
 # fallback and the 4:4:4 encoder. Needs an FFmpeg built with d3d12va and that encoder.
