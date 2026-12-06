@@ -26,7 +26,10 @@ Marks: ✅ measured (2026-12-06) · 🔎 from vendor documentation or inferred �
 The server's default order **HEVC → AV1 → AV2** (§3.3) follows from this: HEVC 4:4:4 is the one sharp form that GPUs
 decode, AV1 is next, and AV2 is last because no hardware decodes it.
 
-**Hardware decode by GPU, measured 2026-12-06** (1080p for the RTX; 720p for the Intel HD 500):
+**Hardware decode by GPU, measured 2026-12-06** (1080p for the RTX; 720p for the Intel HD 500). The RTX times are
+FFmpeg 8.1.3's decoder with its D3D11VA hardware path, per frame from packet in to the picture in system memory; most of
+that time is the copy back to memory (AV1 4:2:0 8-bit: 0.21 ms decode + 2.16 ms copy), so zero-copy display is where the
+next gain is. The client's own Windows AV1 path is not yet timed the same way ❓.
 
 | GPU | HEVC 4:2:0 8 / 10 | HEVC 4:4:4 8 / 10 | AV1 4:2:0 8 / 10 | AV1 4:4:4 | AV2 |
 |---|---|---|---|---|---|
@@ -239,3 +242,4 @@ Measured against the rules above, before any change:
 | 2026-12-06 | Windows, rule 2: D3D11VA and D3D12VA decoding, D3D12 HEVC encoding and Media Foundation H.264/HEVC encoding try every GPU, the high-performance one first, and say which GPU took a form (`/codec-list`, the decoder's name); a GPU that declines is named with its reason. Rule 1: Media Foundation encodes HEVC 4:4:4 8-bit (AYUV in, Main 4:4:4 out) where the GPU's encoder takes AYUV. Not yet measured on hardware |
 | 2026-12-06 | §5.1: the client's `/gfx:<CODEC>:<chroma>:<depth>` and the server's `/codec:<codec>:bit-depth:<depth>` side by side (one form for one session, a rule for every client); the help of both points to it |
 | 2026-12-06 | AV2 10-bit (rows 12 and 14), as AV1 10-bit: libavm encodes and decodes 4:2:0 and 4:4:4 at 10 bits (BT.709 full range); the client offers it in AV2's capability set and names it with `AV2:<chroma>:10`; the server sends it to a client that named it, or to every client that decodes it with `/codec:av2:bit-depth:10`, 8-bit by default, and refuses a named depth it cannot send; dav2d stays 8-bit (its 10-bit output is untested) |
+| 2026-12-06 | The summary's RTX decode times are FFmpeg's D3D11VA path, most of it the copy back to memory; the client's own AV1 path is not yet timed (as the product plan's public summary v5) |
