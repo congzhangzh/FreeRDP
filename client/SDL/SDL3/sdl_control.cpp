@@ -1035,20 +1035,21 @@ namespace sdl::control
 			                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner,
 			                    nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS)
 				return fail("cannot read who may read it");
+			BYTE systemBuf[SECURITY_MAX_SID_SIZE] = {};
+			BYTE adminsBuf[SECURITY_MAX_SID_SIZE] = {};
+			DWORD systemLen = sizeof(systemBuf);
+			DWORD adminsLen = sizeof(adminsBuf);
+			(void)CreateWellKnownSid(WinLocalSystemSid, nullptr, systemBuf, &systemLen);
+			(void)CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adminsBuf, &adminsLen);
 			std::string why;
-			if (!owner || !EqualSid(owner, me))
-				why = "not owned by this user: refused";
+			/* an elevated administrator's files belong to Administrators (the token's default
+			 * owner), who may read it anyway: the access list below trusts them too */
+			if (!owner || (!EqualSid(owner, me) && !EqualSid(owner, adminsBuf)))
+				why = "owned by neither this user nor Administrators: refused";
 			else if (!dacl)
 				why = "everyone may read it (no access list): refused";
 			else
 			{
-				BYTE systemBuf[SECURITY_MAX_SID_SIZE] = {};
-				BYTE adminsBuf[SECURITY_MAX_SID_SIZE] = {};
-				DWORD systemLen = sizeof(systemBuf);
-				DWORD adminsLen = sizeof(adminsBuf);
-				(void)CreateWellKnownSid(WinLocalSystemSid, nullptr, systemBuf, &systemLen);
-				(void)CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adminsBuf,
-				                         &adminsLen);
 				for (DWORD x = 0; why.empty() && (x < dacl->AceCount); x++)
 				{
 					void* ace = nullptr;
