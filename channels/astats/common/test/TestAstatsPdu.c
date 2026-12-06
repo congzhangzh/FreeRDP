@@ -456,6 +456,39 @@ int TestAstatsPdu(int argc, char* argv[])
 		CHECK(strstr(astats_pick_result_text(9), "does not know") != nullptr);
 	}
 
+	/* NOTICE: written and read back, control characters shown as '?', a long text cut on a
+	 * character's start, a PDU cut short refused */
+	{
+		Stream_ResetPosition(s);
+		CHECK(astats_write_notice(s, ASTATS_NOTICE_USB, "USB: ok\n"));
+		{
+			const BYTE bytes[] = { 8, 0, 1, 0, 1, 8, 'U', 'S', 'B', ':', ' ', 'o', 'k', '\n' };
+			CHECK(Stream_GetPosition(s) == sizeof(bytes));
+			CHECK(memcmp(Stream_Buffer(s), bytes, sizeof(bytes)) == 0);
+		}
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu));
+		CHECK((pdu.pduType == ASTATS_PDU_NOTICE) && (pdu.noticeArea == ASTATS_NOTICE_USB));
+		CHECK(strcmp(pdu.notice, "USB: ok?") == 0);
+		Stream_ResetPosition(s);
+		Stream_SetLength(s, 10);
+		CHECK(!astats_read(s, &pdu));
+
+		/* 254 ASCII bytes then a 2-byte character: cut before it, at 254 */
+		char longText[300] = { 0 };
+		memset(longText, 'a', 254);
+		longText[254] = (char)0xC3;
+		longText[255] = (char)0xA9;
+		Stream_ResetPosition(s);
+		CHECK(astats_write_notice(s, ASTATS_NOTICE_SERVER, longText));
+		CHECK(Stream_GetPosition(s) == 6 + 254);
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu));
+		CHECK(strlen(pdu.notice) == 254);
+	}
+
 	/* the writer refuses more than a report may carry */
 	{
 		ASTATS_VALUE values[ASTATS_MAX_VALUES + 1] = { 0 };

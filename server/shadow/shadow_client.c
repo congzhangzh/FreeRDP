@@ -410,6 +410,28 @@ static inline void shadow_client_free_queued_message(void* obj)
 	}
 }
 
+void shadow_client_notice(rdpShadowClient* client, BYTE area, const char* text)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(text);
+#if defined(CHANNEL_ASTATS_SERVER)
+	EnterCriticalSection(&client->vcmLock);
+	rdpShadowEncoder* encoder = client->encoder;
+	if (encoder && encoder->astats)
+	{
+		encoder->noticePending = !astats_server_context_notice(encoder->astats, area, text);
+		if (encoder->noticePending)
+		{
+			encoder->noticeArea = area;
+			(void)_snprintf(encoder->notice, sizeof(encoder->notice), "%s", text);
+		}
+	}
+	LeaveCriticalSection(&client->vcmLock);
+#else
+	WINPR_UNUSED(area);
+#endif
+}
+
 static void shadow_client_context_free(freerdp_peer* peer, rdpContext* context)
 {
 	rdpShadowClient* client = (rdpShadowClient*)context;
@@ -5164,6 +5186,18 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 					{
 						EnterCriticalSection(&client->vcmLock);
 						astats_server_context_check(client->encoder->astats);
+						LeaveCriticalSection(&client->vcmLock);
+					}
+					/* a notice that came before the channel opened */
+					if (client->encoder->noticePending &&
+					    astats_server_context_is_open(client->encoder->astats))
+					{
+						EnterCriticalSection(&client->vcmLock);
+						if (client->encoder->noticePending &&
+						    astats_server_context_notice(client->encoder->astats,
+						                                 client->encoder->noticeArea,
+						                                 client->encoder->notice))
+							client->encoder->noticePending = FALSE;
 						LeaveCriticalSection(&client->vcmLock);
 					}
 #endif

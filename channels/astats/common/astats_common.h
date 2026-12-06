@@ -203,6 +203,28 @@ static inline BOOL astats_write_picked(wStream* s, UINT32 list, BYTE result)
 	return TRUE;
 }
 
+static inline BOOL astats_write_notice(wStream* s, BYTE area, const char* text)
+{
+	WINPR_ASSERT(s);
+	WINPR_ASSERT(text);
+	size_t len = strnlen(text, ASTATS_NOTICE_MAX + 1);
+	if (len > ASTATS_NOTICE_MAX)
+	{
+		/* cut on a character's start, not inside a UTF-8 sequence */
+		len = ASTATS_NOTICE_MAX;
+		while ((len > 0) && ((((unsigned char)text[len]) & 0xC0) == 0x80))
+			len--;
+	}
+	if (!Stream_EnsureRemainingCapacity(s, 6 + len))
+		return FALSE;
+	Stream_Write_UINT16(s, ASTATS_PDU_NOTICE);
+	Stream_Write_UINT16(s, ASTATS_VERSION);
+	Stream_Write_UINT8(s, area);
+	Stream_Write_UINT8(s, (UINT8)len);
+	Stream_Write(s, text, len);
+	return TRUE;
+}
+
 /* a name for the client's overlay: up to ASTATS_NAME_MAX bytes kept, the rest skipped, control
  * characters shown as '?' */
 WINPR_ATTR_NODISCARD
@@ -245,6 +267,8 @@ typedef struct
 	ASTATS_PICK pick;
 	UINT32 pickedList; /* PICKED: the PICK's list, and its result */
 	BYTE pickedResult;
+	BYTE noticeArea; /* NOTICE: ASTATS_NOTICE_*, and its text (control characters as '?') */
+	char notice[ASTATS_NOTICE_MAX + 1];
 } ASTATS_PDU;
 
 /* one SCREENS entry: its length byte, the fields this reader knows, the rest skipped */
@@ -397,6 +421,25 @@ static inline BOOL astats_read(wStream* s, ASTATS_PDU* pdu)
 			Stream_Read_UINT32(s, pdu->pickedList);
 			Stream_Read_UINT8(s, pdu->pickedResult);
 			return TRUE;
+		case ASTATS_PDU_NOTICE:
+		{
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 2))
+				return FALSE;
+			Stream_Read_UINT8(s, pdu->noticeArea);
+			UINT8 len = 0;
+			Stream_Read_UINT8(s, len);
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, len))
+				return FALSE;
+			Stream_Read(s, pdu->notice, len);
+			pdu->notice[len] = '\0';
+			for (size_t x = 0; x < len; x++)
+			{
+				const unsigned char c = (unsigned char)pdu->notice[x];
+				if ((c < 0x20) || (c == 0x7f))
+					pdu->notice[x] = '?';
+			}
+			return TRUE;
+		}
 		default:
 			return TRUE;
 	}

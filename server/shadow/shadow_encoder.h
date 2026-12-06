@@ -138,6 +138,10 @@ struct rdp_shadow_encoder
 	UINT64 roundStartNs;       /* this round's capture start (rdpShadowSubsystem::captureStartNs) */
 	UINT64 statsCpuNs;         /* the process's CPU time at the last period's end, 0: none yet */
 	astats_server_context* astats; /* FreeRDP::Advanced::Stats, nullptr without */
+	/* a notice for the user that came before the channel opened (client->vcmLock) */
+	BOOL noticePending;
+	BYTE noticeArea;
+	char notice[256];
 	SHADOW_ENCODER_NAMED encoderNamed; /* the encoder named in the log and told the client */
 	/* each kind's frames over the connection, summed at every uninit (a reset makes new
 	 * contexts), logged once by shadow_encoder_free(): the skipped ones as a fact */

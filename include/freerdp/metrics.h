@@ -99,6 +99,12 @@ extern "C"
 		 *  "TCP through a proxy", "RD Gateway". Written while connecting, before the channels
 		 *  run. @since version 3.34.0 */
 		char Transport[128];
+		/** the server's last notice for the user (ASTATS_PDU_NOTICE): its area
+		 *  (ASTATS_NOTICE_*) and text; ServerNotices counts them, written last.
+		 *  @since version 3.34.0 */
+		UINT32 ServerNoticeArea;
+		char ServerNotice[256];
+		UINT32 ServerNotices;
 	};
 	typedef struct rdp_metrics rdpMetrics;
 

@@ -29,6 +29,12 @@ extern "C"
 	WINPR_ATTR_NODISCARD BOOL shadow_client_accepted(freerdp_listener* listener,
 	                                                 freerdp_peer* peer);
 
+	/** Tells the client's user something the session does not show (ASTATS_PDU_NOTICE, area
+	 *  ASTATS_NOTICE_*): now when its FreeRDP::Advanced::Stats channel is open, else when it
+	 *  opens (the last one waits). Any thread; the caller tells each cause once. A client
+	 *  without the channel only sees it in the server's log. */
+	void shadow_client_notice(rdpShadowClient* client, BYTE area, const char* text);
+
 #ifdef __cplusplus
 }
 #endif

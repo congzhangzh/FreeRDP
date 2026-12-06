@@ -144,6 +144,13 @@ static UINT astats_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 					WLog_WARN(TAG, "server pick %" PRIu32 ": %s (%" PRIu8 ")", pdu->pickedList,
 					          astats_pick_result_text(pdu->pickedResult), pdu->pickedResult);
 				break;
+			case ASTATS_PDU_NOTICE:
+				(void)_snprintf(metrics->ServerNotice, sizeof(metrics->ServerNotice), "%s",
+				                pdu->notice);
+				metrics->ServerNoticeArea = pdu->noticeArea;
+				metrics->ServerNotices++;
+				WLog_WARN(TAG, "server: %s", pdu->notice);
+				break;
 			default:
 				break;
 		}

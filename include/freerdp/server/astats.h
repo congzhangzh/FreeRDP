@@ -82,6 +82,11 @@ extern "C"
 	FREERDP_API BOOL astats_server_context_picked(astats_server_context* context, UINT32 list,
 	                                              BYTE result);
 
+	/** sends ASTATS_PDU_NOTICE: a sentence for the user (area ASTATS_NOTICE_*, UTF-8, cut at
+	 *  ASTATS_NOTICE_MAX bytes). FALSE while the channel is not open. @since version 3.34.0 */
+	FREERDP_API BOOL astats_server_context_notice(astats_server_context* context, BYTE area,
+	                                              const char* text);
+
 	/** @return TRUE while the channel is open */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL astats_server_context_is_open(const astats_server_context* context);

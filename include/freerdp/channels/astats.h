@@ -83,6 +83,11 @@
  *    UINT8 result (ASTATS_PICK_*). On ASTATS_PICK_DONE the picture's new size comes as a Reset
  *    Graphics and a new SCREENS list follows with the shared screens flagged; on
  *    ASTATS_PICK_STALE the current SCREENS list follows. Since 2026-12.
+ *  - ASTATS_PDU_NOTICE, server to client: something the user should know that the session
+ *    itself does not show, once per cause and connection: UINT8 area (ASTATS_NOTICE_*), UINT8
+ *    length, that many bytes of UTF-8 text, a whole sentence for the user ("USB: alice may not
+ *    attach devices on this server (group freerdp-usb)"). A client shows it once and logs it;
+ *    an older one skips it. Since 2026-12.
  * A reader skips PDU types and ids it does not know, so new ones are added without a new
  * version.
  * @{ */
@@ -99,6 +104,18 @@
 #define ASTATS_PDU_SCREENS 5u
 #define ASTATS_PDU_PICK 6u
 #define ASTATS_PDU_PICKED 7u
+#define ASTATS_PDU_NOTICE 8u
+
+/* ASTATS_PDU_NOTICE's area: never renumbered, new ones appended */
+typedef enum
+{
+	ASTATS_NOTICE_OTHER = 0,
+	ASTATS_NOTICE_USB = 1,   /**< a client's USB device was not plugged in */
+	ASTATS_NOTICE_SERVER = 2 /**< the server itself, e.g. an earlier one ended by a crash */
+} ASTATS_NOTICE_AREA;
+
+/* the longest text an ASTATS_PDU_NOTICE carries; a longer one is cut */
+#define ASTATS_NOTICE_MAX 255u
 
 /* ASTATS_PDU_PICKED's result: never renumbered, new ones appended */
 typedef enum
