@@ -119,6 +119,22 @@ FREERDP_LOCAL BOOL shadow_gfx_hevc_chroma(BOOL clientOffers444, BOOL ceiling444,
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL const char* shadow_gfx_hevc_chroma_why_str(SHADOW_HEVC_CHROMA_WHY why);
 
+/** Why the HEVC form a client named can't be sent, or nullptr (the owner, 2026-12-02 and
+ *  2026-12-06: a named form is sent or the session refused with the reason, never lowered; a
+ *  form left open is the server's choice). Named: HEVC 4:4:4 (shadow_gfx_hevc_client_named_444()),
+ *  or a chroma or depth in an FRDP_3 set with RDPGFX_CAPS_FLAG_HEVC_NAMING.
+ *  @param hevcFlags the client's FRDP_3 flags (shadow_caps_hevc_flags())
+ *  @param clientNamed444 shadow_gfx_hevc_client_named_444()
+ *  @param hevc444 the chroma shadow_gfx_hevc_chroma() chose
+ *  @param encodesHevc this server encodes HEVC at all
+ *  @param serverDepth the server's HEVC bit depth (8 or 10)
+ *  @param encodes10 an encoder makes 10-bit HEVC in that chroma
+ *  @return a sentence for the log and the refusal, static */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL const char* shadow_gfx_hevc_named_refusal(UINT32 hevcFlags, BOOL clientNamed444,
+                                                        BOOL hevc444, BOOL encodesHevc,
+                                                        UINT32 serverDepth, BOOL encodes10);
+
 #endif /* WITH_GFX_AZURE */
 
 #endif /* FREERDP_SERVER_SHADOW_GFX_CAPS_H */

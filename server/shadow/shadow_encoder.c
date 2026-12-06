@@ -547,11 +547,23 @@ static int shadow_encoder_init_hevc(rdpShadowEncoder* encoder, UINT32 codecs)
 		const char* chroma = ((codecs & FREERDP_CODEC_HEVC_I444) != 0) ? "4:4:4" : "4:2:0";
 		BOOL depthSet = freerdp_hevc_context_set_option(
 		    encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH, bitDepth);
-		/* no 10-bit encoder here (VideoToolbox is 8-bit, Kvazaar not built in): 8-bit, still HEVC
-		 */
+		/* no 10-bit encoder here (VideoToolbox is 8-bit, Kvazaar not built in): 8-bit, still HEVC,
+		 * when the client left the depth open; a client that named 10-bit was refused when it
+		 * advertised (shadow_gfx_hevc_named_refusal), and is never sent 8-bit */
 		if (!depthSet && (bitDepth > 8))
 		{
-			WLog_WARN(TAG, "HEVC: no 10-bit HEVC %s encoder here, sending 8-bit", chroma);
+			const UINT32 flags = encoder->client ? encoder->client->hevcFlags : 0;
+			if (((flags & RDPGFX_CAPS_FLAG_HEVC_NAMING) != 0) &&
+			    ((flags & RDPGFX_CAPS_FLAG_HEVC_DEPTH_NAMED) != 0))
+			{
+				WLog_ERR(TAG, "HEVC: the client named 10-bit, no 10-bit HEVC %s encoder here",
+				         chroma);
+				goto fail;
+			}
+			WLog_INFO(TAG,
+			          "HEVC: 8-bit %s (the client left the depth open, no 10-bit HEVC %s encoder "
+			          "here)",
+			          chroma, chroma);
 			depthSet = freerdp_hevc_context_set_option(encoder->hevc,
 			                                           FREERDP_HEVC_CONTEXT_OPTION_BIT_DEPTH, 8);
 		}
