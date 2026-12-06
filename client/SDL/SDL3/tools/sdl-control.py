@@ -24,6 +24,16 @@ r"""Drive an sdl-freerdp started with /control.
                                             code is 0 when it says ok
   sdl-control.py run "PROGRAM ARGS" CMD [ARG...]   the same with a client this starts with
                                             /control:stdio (e.g. "ssh nuc sdl-freerdp /cert:ignore")
+  sdl-control.py list [--json] [DOOR...]    every door of this user that answers: path, pid, state,
+                                            since when, the servers it allows (a door at a path of
+                                            its own: give it). A visit counts as a controller for
+                                            the door's lease, as any reader does.
+
+The client: sdl-freerdp /control[:<path>|stdio] /control-allow:<host[:port]>[,...]
+[/control-defaults:<file>] [/control-lease:<minutes>] [defaults for every connect]. Without
+/control-allow every connect is refused; put /u and /p in the defaults file (mode 600), not in a
+connect. Commands: codecs, state, stats, connect ARGS, disconnect, wait connected|ended [SECONDS],
+quit, help.
 
 DOOR: the client's socket (Linux, macOS) or pipe (Windows: \\.\pipe\sdl-freerdp-<pid>.control, a
 bare name works too); without it the one sdl-freerdp-<pid>.control.sock in $XDG_RUNTIME_DIR or
@@ -54,20 +64,23 @@ def pipe_name(path):
     return path if path.startswith(PIPE_PREFIX) else PIPE_PREFIX + path
 
 
-def find_door():
+def all_doors():
+    """the doors at the default places: this user's sockets, or (Windows) the pipes"""
     if WINDOWS:
-        found = sorted(n for n in os.listdir(PIPE_PREFIX) if re.fullmatch(r"sdl-freerdp-\d+\.control", n))
-        if len(found) != 1:
-            raise SystemExit("give the pipe: %s" % ("none found" if not found else "several: " + ", ".join(found)))
-        return PIPE_PREFIX + found[0]
+        return sorted(PIPE_PREFIX + n for n in os.listdir(PIPE_PREFIX) if re.fullmatch(r"sdl-freerdp-\d+\.control", n))
     found = []
     for variable in ("XDG_RUNTIME_DIR", "TMPDIR"):
         directory = os.environ.get(variable)
         if directory:
             found += glob.glob(os.path.join(directory, "sdl-freerdp-*.control.sock"))
-    found = sorted(set(found))
+    return sorted(set(found))
+
+
+def find_door():
+    found = all_doors()
     if len(found) != 1:
-        raise SystemExit("give the socket: %s" % ("none found" if not found else "several: " + ", ".join(found)))
+        raise SystemExit("give the %s: %s" % ("pipe" if WINDOWS else "socket",
+                                             "none found" if not found else "several: " + ", ".join(found)))
     return found[0]
 
 
@@ -117,6 +130,13 @@ class Door:
             self.sock.sendall(data)
 
     def close(self):
+        # shutdown first: a thread blocked in recv() keeps the socket open past close(), and the
+        # client would not see this reader leave
+        if self.sock:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         try:
             (self.pipe or self.sock).close()
         except OSError:
@@ -202,6 +222,11 @@ class Control:
             if reply.get("id") == number:
                 return reply
 
+    def wait(self, phase, seconds=30):
+        """The client's own wait: the reply when the session is connected or ended (reached), or
+        when seconds (at most 120) ran out."""
+        return self.call("wait", [phase, str(int(seconds))], timeout=seconds + 30)
+
     def wait_state(self, states, timeout=60, every=0.5):
         """Ask for the state until it is one of states; return the last reply."""
         if isinstance(states, str):
@@ -245,6 +270,45 @@ def relay(path):
     return 0
 
 
+def list_doors(paths, as_json):
+    rows = []
+    for path in paths or all_doors():
+        row = {"door": path}
+        try:
+            control = Control.door(path)
+        except (OSError, RuntimeError, SystemExit) as e:
+            row["error"] = "no answer: %s" % e
+            rows.append(row)
+            continue
+        try:
+            hello = control.hello
+            row.update({"pid": hello.get("pid"), "started": hello.get("started"),
+                        "allow": hello.get("allow"), "lease_seconds": hello.get("lease_seconds")})
+            state = control.call("state", timeout=10)
+            for key in ("state", "session", "seconds", "host", "port", "transport", "reason"):
+                if key in state:
+                    row[key] = state[key]
+        except (OSError, RuntimeError, TimeoutError, EOFError) as e:
+            row["error"] = str(e)
+        finally:
+            control.close()
+        rows.append(row)
+    if as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+    elif not rows:
+        print("no door found")
+    else:
+        for r in rows:
+            if "error" in r:
+                print("%s  %s" % (r["door"], r["error"]))
+                continue
+            where = (" %s:%s" % (r.get("host"), r.get("port"))) if r.get("host") else ""
+            print("%s  pid %s  %s%s for %s s  (session %s; up since %s; allows %s)" % (
+                r["door"], r.get("pid"), r.get("state"), where, r.get("seconds"), r.get("session"),
+                r.get("started"), ", ".join(r.get("allow") or []) or "nothing"))
+    return 0 if all("error" not in r for r in rows) else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="what", required=True)
@@ -255,7 +319,13 @@ def main():
     u = sub.add_parser("run")
     u.add_argument("program")
     u.add_argument("words", nargs="+", help="CMD [ARG...]")
+    li = sub.add_parser("list")
+    li.add_argument("--json", action="store_true")
+    li.add_argument("doors", nargs="*")
     a = parser.parse_args()
+
+    if a.what == "list":
+        return list_doors(a.doors, a.json)
 
     if a.what == "relay":
         return relay(a.door)

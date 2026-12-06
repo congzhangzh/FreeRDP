@@ -19,7 +19,9 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <string>
 #include <vector>
@@ -122,23 +124,106 @@ namespace sdl::control
 	[[nodiscard]] std::string codecFields(const std::vector<std::string>& devices,
 	                                      const std::vector<CodecDecoders>& codecs);
 
-	/** @return the line a reader gets first: who answers and what it understands */
-	[[nodiscard]] std::string hello(uint64_t pid, const std::string& door);
+	/** @return the line a reader gets first: who answers and what it understands, with fields
+	 * ("\"a\":1", may be empty) added */
+	[[nodiscard]] std::string hello(uint64_t pid, const std::string& door,
+	                                const std::string& fields = {});
 
 	/** The commands, for hello and help. */
 	[[nodiscard]] const std::vector<std::string>& commandNames();
 
-	/** Where /control (or -control, --control) is in a command line.
-	 * on: given; stdio: /control:stdio; path: /control:<path> (empty: the default) */
+	/** Where /control (or -control, --control) is in a command line, with the door's own options,
+	 * each an argument of its own (a path may hold any character):
+	 * on: given; stdio: /control:stdio; path: /control:<path> (empty: the default);
+	 * defaultsFile: /control-defaults:<file>, more arguments for every connect, from a file only
+	 * this user can read (passwords stay out of the command line and out of the agent's text);
+	 * allow: each /control-allow:<host[:port]>[,<host[:port]>...] as given (no list: every
+	 * connect is refused); lease: /control-lease:<minutes> as given */
 	struct Door
 	{
 		bool on = false;
 		bool stdio = false;
 		std::string path;
+		std::string defaultsFile;
+		std::vector<std::string> allow;
+		std::optional<std::string> lease;
 	};
 
-	/** @return the door, and in rest every argument but the program's name and /control */
+	/** @return the door, and in rest every argument but the program's name and the door's own */
 	[[nodiscard]] Door findDoor(int argc, const char* const* argv, std::vector<std::string>& rest);
+
+	/** A server a connect may go to. Names are compared as written (no DNS), case ignored. */
+	struct Target
+	{
+		std::string host;  /**< without [] for IPv6 */
+		uint32_t port = 0; /**< 0: any port */
+	};
+
+	/** @return the targets of every /control-allow: value ("host", "host:port", "[v6]:port"),
+	 * or nullopt with the reason */
+	[[nodiscard]] std::optional<std::vector<Target>>
+	parseAllow(const std::vector<std::string>& texts, std::string& error);
+
+	/** @return true when host:port is one of the targets */
+	[[nodiscard]] bool allows(const std::vector<Target>& targets, const std::string& host,
+	                          uint32_t port);
+
+	/** @return "host:port" or "host" (any port), [] around IPv6 */
+	[[nodiscard]] std::string targetText(const Target& target);
+
+	/** without a controller for this long, a socket or pipe door ends its session and quits */
+	constexpr std::chrono::minutes defaultLease{ 10 };
+
+	/** @return the lease of /control-lease:<minutes> (decimals allowed; 0: never), or nullopt
+	 * with the reason */
+	[[nodiscard]] std::optional<std::chrono::milliseconds> parseLease(const std::string& text,
+	                                                                  std::string& error);
+
+	/** At most `most` connects in any `per`: an agent in a loop cannot hammer a server. */
+	class RateCap
+	{
+	  public:
+		explicit RateCap(size_t most = 6, std::chrono::seconds per = std::chrono::seconds(60));
+
+		/** @return true when one more connect may go now (and counts it); false with the
+		 * seconds until the next may go in retryIn */
+		[[nodiscard]] bool take(std::chrono::steady_clock::time_point now, uint64_t& retryIn);
+
+		[[nodiscard]] size_t most() const;
+
+	  private:
+		size_t _most;
+		std::chrono::seconds _per;
+		std::deque<std::chrono::steady_clock::time_point> _taken;
+	};
+
+	/** a disconnect (or quit, lease end, signal) that has not ended the session after this long
+	 * ends the client: the only hard stop of a session running in this process */
+	constexpr std::chrono::seconds stopLimit{ 10 };
+
+	/** the exit code of that hard stop */
+	constexpr int hardStopExitCode = 2;
+
+	/** the longest "wait" */
+	constexpr uint64_t maxWaitSeconds = 120;
+	constexpr uint64_t defaultWaitSeconds = 30;
+
+	/** @return true when arg carries a secret a normal start hides (/p:, /pth:, /gateway:...,p:) */
+	[[nodiscard]] bool hasCredential(const std::string& arg);
+
+	/** Overwrite the secrets in arg with '*' in place, as a normal start does to its command line
+	 * (so `ps` shows stars): /p:, /smartcard-logon:, /pth:, /reconnect-cookie:, /assistance:,
+	 * (/gp:, /gat:), and p: and access-token: inside /gateway: (/g:). */
+	void maskCredentials(char* arg);
+
+	/** The text of a /control-defaults file: one argument per line, taken verbatim (no quoting),
+	 * empty lines and lines starting with # skipped, a line end of \r\n taken as \n.
+	 * @return the arguments, or nullopt with the reason (a NUL byte) */
+	[[nodiscard]] std::optional<std::vector<std::string>> parseDefaults(const std::string& text,
+	                                                                    std::string& error);
+
+	/** the largest /control-defaults file */
+	constexpr size_t maxDefaults = 64 * 1024;
 
 	/** @return true when an argument names a host to connect to (/v:, an .rdp file, ...): the
 	 * door's own command line only takes defaults for its connects */

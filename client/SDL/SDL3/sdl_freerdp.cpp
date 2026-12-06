@@ -853,6 +853,10 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
 
 	if (control)
 	{
+		const char* host = freerdp_settings_get_string(settings, FreeRDP_ServerHostname);
+		if (!control->allows(host ? host : "",
+		                     freerdp_settings_get_uint32(settings, FreeRDP_ServerPort), error))
+			return -1;
 		control->attach(sdl);
 		control->starting(freerdp_settings_get_string(settings, FreeRDP_ServerHostname),
 		                  freerdp_settings_get_uint32(settings, FreeRDP_ServerPort));
@@ -883,6 +887,9 @@ int main(int argc, char* argv[])
 	const auto door = sdl::control::findDoor(argc, argv, rest);
 	if (door.on)
 	{
+		/* as a normal start does: `ps` shows stars, not the password (the door keeps a copy) */
+		for (int x = 1; x < argc; x++)
+			sdl::control::maskCredentials(argv[x]);
 		return sdl::control::run(
 		    argv[0], door, rest,
 		    [](std::vector<std::string>& args, sdl::control::Session& session, std::string& why)

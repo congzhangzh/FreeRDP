@@ -50,6 +50,11 @@ namespace sdl::control
 		/** the session's context from now on, until nullptr (before it is freed) */
 		virtual void attach(SdlContext* sdl) = 0;
 
+		/** May the session go to this server (its arguments, or a server's redirect)?
+		 * @return false with the reason in why when it is not on the door's allow list */
+		[[nodiscard]] virtual bool allows(const std::string& host, uint32_t port,
+		                                  std::string& why) = 0;
+
 		/** the arguments were taken, the session starts: to this server */
 		virtual void starting(const std::string& host, uint32_t port) = 0;
 
@@ -68,9 +73,11 @@ namespace sdl::control
 	using Runner =
 	    std::function<int(std::vector<std::string>& args, Session& session, std::string& error)>;
 
-	/** /control: open door, take commands until "quit", the end of stdin (stdio) or a
-	 * termination signal. defaults: the door's own command line without it, put before each
-	 * connect's arguments (/cert:ignore, /log-level:..., never a host).
+	/** /control: open door, take commands until "quit", the end of stdin (stdio), a termination
+	 * signal or (socket, pipe) the lease's end. defaults: the door's own command line without its
+	 * own options, put before each connect's arguments after the /control-defaults file's
+	 * (/cert:ignore, /log-level:..., never a host). A session that does not stop within
+	 * stopLimit after it was asked to ends the process with hardStopExitCode.
 	 * @return the process's exit code: 0 after a quit */
 	[[nodiscard]] int run(const std::string& program, const Door& door,
 	                      const std::vector<std::string>& defaults, const Runner& runner);

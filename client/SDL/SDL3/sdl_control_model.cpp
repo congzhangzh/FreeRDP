@@ -364,7 +364,7 @@ namespace sdl::control
 					}
 					else if (!skipValue(r))
 					{
-						error = "not JSON: a value of \"" + key + "\" could not be read";
+						error = "not JSON: a value could not be read";
 						return std::nullopt;
 					}
 				} while (r.take(','));
@@ -575,11 +575,11 @@ namespace sdl::control
 	const std::vector<std::string>& commandNames()
 	{
 		static const std::vector<std::string> names = { "codecs",     "state", "stats", "connect",
-			                                            "disconnect", "quit",  "help" };
+			                                            "disconnect", "wait",  "quit",  "help" };
 		return names;
 	}
 
-	std::string hello(uint64_t pid, const std::string& door)
+	std::string hello(uint64_t pid, const std::string& door, const std::string& fields)
 	{
 		std::string out = "{\"event\":\"hello\",\"schema\":" + quote(schemaName) +
 		                  ",\"version\":" + std::to_string(schemaVersion) +
@@ -588,7 +588,10 @@ namespace sdl::control
 		const auto& names = commandNames();
 		for (size_t x = 0; x < names.size(); x++)
 			out += (x ? "," : "") + quote(names[x]);
-		out += "]}";
+		out += "]";
+		if (!fields.empty())
+			out += "," + fields;
+		out += "}";
 		return out;
 	}
 
@@ -596,34 +599,335 @@ namespace sdl::control
 	{
 		Door door;
 		rest.clear();
+		/* the value of arg when it is <prefix><name> or <prefix><name>:<value> for a prefix of
+		 * /, - or -- */
+		const auto option = [](const std::string& arg, const char* name,
+		                       std::optional<std::string>& value) -> bool
+		{
+			for (const char* prefix : { "/", "-", "--" })
+			{
+				const std::string full = std::string(prefix) + name;
+				if (arg == full)
+				{
+					value.reset();
+					return true;
+				}
+				if (hasPrefix(arg, full.c_str()) && (arg.size() > full.size()) &&
+				    (arg[full.size()] == ':'))
+				{
+					value = arg.substr(full.size() + 1);
+					return true;
+				}
+			}
+			return false;
+		};
 		for (int x = 1; x < argc; x++)
 		{
 			const std::string arg = argv[x] ? argv[x] : "";
-			std::string value;
-			bool match = false;
-			for (const char* prefix : { "/control", "-control", "--control" })
+			std::optional<std::string> value;
+			if (option(arg, "control", value))
 			{
-				if (arg == prefix)
-					match = true;
-				else if (hasPrefix(arg, prefix) && (arg.size() > strlen(prefix)) &&
-				         (arg[strlen(prefix)] == ':'))
-				{
-					match = true;
-					value = arg.substr(strlen(prefix) + 1);
-				}
-				if (match)
-					break;
+				door.on = true;
+				door.stdio = (value.value_or("") == "stdio");
+				door.path = door.stdio ? std::string() : value.value_or("");
 			}
-			if (!match)
-			{
+			else if (option(arg, "control-defaults", value))
+				door.defaultsFile = value.value_or("");
+			else if (option(arg, "control-allow", value))
+				door.allow.push_back(value.value_or(""));
+			else if (option(arg, "control-lease", value))
+				door.lease = value.value_or("");
+			else
 				rest.push_back(arg);
-				continue;
-			}
-			door.on = true;
-			door.stdio = (value == "stdio");
-			door.path = door.stdio ? std::string() : value;
 		}
 		return door;
+	}
+
+	std::optional<std::vector<Target>> parseAllow(const std::vector<std::string>& texts,
+	                                              std::string& error)
+	{
+		std::vector<Target> out;
+		for (const auto& text : texts)
+		{
+			size_t start = 0;
+			for (;;)
+			{
+				const auto comma = text.find(',', start);
+				const std::string item = text.substr(
+				    start, (comma == std::string::npos) ? std::string::npos : comma - start);
+				Target t;
+				std::string port;
+				if (!item.empty() && (item[0] == '['))
+				{
+					const auto close = item.find(']');
+					if (close == std::string::npos)
+					{
+						error = "/control-allow: an IPv6 address without its ]: " + item;
+						return std::nullopt;
+					}
+					t.host = item.substr(1, close - 1);
+					if (close + 1 < item.size())
+					{
+						if (item[close + 1] != ':')
+						{
+							error = "/control-allow: give [address]:port: " + item;
+							return std::nullopt;
+						}
+						port = item.substr(close + 2);
+						if (port.empty())
+						{
+							error = "/control-allow: a port is missing: " + item;
+							return std::nullopt;
+						}
+					}
+				}
+				else
+				{
+					const auto colon = item.find(':');
+					if ((colon != std::string::npos) &&
+					    (item.find(':', colon + 1) == std::string::npos))
+					{
+						t.host = item.substr(0, colon);
+						port = item.substr(colon + 1);
+						if (port.empty())
+						{
+							error = "/control-allow: a port is missing: " + item;
+							return std::nullopt;
+						}
+					}
+					else
+						t.host = item; /* a name, an IPv4 address or a bare IPv6 address */
+				}
+				if (t.host.empty())
+				{
+					error = "/control-allow: a host is missing" +
+					        (item.empty() ? std::string() : ": " + item);
+					return std::nullopt;
+				}
+				if (!port.empty())
+				{
+					uint64_t n = 0;
+					for (const char c : port)
+					{
+						if (!std::isdigit(static_cast<unsigned char>(c)) || (n > 65535))
+						{
+							n = 0;
+							break;
+						}
+						n = n * 10 + static_cast<uint64_t>(c - '0');
+					}
+					if ((n == 0) || (n > 65535))
+					{
+						error = "/control-allow: not a port (1-65535): " + port;
+						return std::nullopt;
+					}
+					t.port = static_cast<uint32_t>(n);
+				}
+				out.push_back(std::move(t));
+				if (comma == std::string::npos)
+					break;
+				start = comma + 1;
+			}
+		}
+		return out;
+	}
+
+	bool allows(const std::vector<Target>& targets, const std::string& host, uint32_t port)
+	{
+		std::string h = host;
+		if ((h.size() >= 2) && (h.front() == '[') && (h.back() == ']'))
+			h = h.substr(1, h.size() - 2);
+		h = lower(h);
+		return std::any_of(targets.begin(), targets.end(), [&](const Target& t)
+		                   { return (lower(t.host) == h) && ((t.port == 0) || (t.port == port)); });
+	}
+
+	std::string targetText(const Target& target)
+	{
+		const bool v6 = target.host.find(':') != std::string::npos;
+		std::string out = v6 ? "[" + target.host + "]" : target.host;
+		if (target.port != 0)
+			out += ":" + std::to_string(target.port);
+		return out;
+	}
+
+	std::optional<std::chrono::milliseconds> parseLease(const std::string& text, std::string& error)
+	{
+		/* minutes: digits, at most one dot */
+		uint64_t whole = 0;
+		uint64_t fraction = 0;
+		uint64_t scale = 1;
+		bool dot = false;
+		bool digits = false;
+		for (const char c : text)
+		{
+			if ((c == '.') && !dot)
+			{
+				dot = true;
+				continue;
+			}
+			if (!std::isdigit(static_cast<unsigned char>(c)) || (whole > 100000) ||
+			    (scale > 1000000))
+			{
+				error = "/control-lease: give minutes (e.g. 10, 0.5; 0: never): " + text;
+				return std::nullopt;
+			}
+			digits = true;
+			if (dot)
+			{
+				fraction = fraction * 10 + static_cast<uint64_t>(c - '0');
+				scale *= 10;
+			}
+			else
+				whole = whole * 10 + static_cast<uint64_t>(c - '0');
+		}
+		if (!digits)
+		{
+			error = "/control-lease: give minutes (e.g. 10, 0.5; 0: never)";
+			return std::nullopt;
+		}
+		return std::chrono::milliseconds(whole * 60000 + (fraction * 60000) / scale);
+	}
+
+	RateCap::RateCap(size_t most, std::chrono::seconds per) : _most(most), _per(per)
+	{
+	}
+
+	bool RateCap::take(std::chrono::steady_clock::time_point now, uint64_t& retryIn)
+	{
+		while (!_taken.empty() && (now - _taken.front() >= _per))
+			_taken.pop_front();
+		if (_taken.size() >= _most)
+		{
+			const auto left = _per - (now - _taken.front());
+			retryIn = static_cast<uint64_t>(
+			              std::chrono::duration_cast<std::chrono::seconds>(left).count()) +
+			          1;
+			return false;
+		}
+		_taken.push_back(now);
+		retryIn = 0;
+		return true;
+	}
+
+	size_t RateCap::most() const
+	{
+		return _most;
+	}
+
+	namespace
+	{
+		/* where the value of a credential option starts in arg, or npos */
+		size_t credentialValue(const std::string& arg)
+		{
+			static const char* names[] = { "p",   "smartcard-logon",  "gp",        "gat",
+				                           "pth", "reconnect-cookie", "assistance" };
+			for (const char* prefix : { "--", "/", "-" })
+			{
+				if (!hasPrefix(arg, prefix))
+					continue;
+				const auto rest = arg.substr(strlen(prefix));
+				for (const char* name : names)
+				{
+					const auto n = strlen(name);
+					if ((rest.size() > n) && (rest.compare(0, n, name) == 0) && (rest[n] == ':'))
+						return strlen(prefix) + n + 1;
+				}
+			}
+			return std::string::npos;
+		}
+
+		/* where the value of /gateway: (/g:) starts in arg, or npos */
+		size_t gatewayValue(const std::string& arg)
+		{
+			for (const char* prefix : { "--", "/", "-" })
+			{
+				if (!hasPrefix(arg, prefix))
+					continue;
+				const auto rest = arg.substr(strlen(prefix));
+				for (const char* name : { "gateway:", "g:" })
+				{
+					if (hasPrefix(rest, name))
+						return strlen(prefix) + strlen(name);
+				}
+			}
+			return std::string::npos;
+		}
+	} // namespace
+
+	void maskCredentials(char* arg)
+	{
+		if (!arg)
+			return;
+		const std::string text = arg;
+		const auto value = credentialValue(text);
+		if (value != std::string::npos)
+		{
+			for (size_t x = value; x < text.size(); x++)
+				arg[x] = '*';
+			return;
+		}
+		const auto gateway = gatewayValue(text);
+		if (gateway == std::string::npos)
+			return;
+		/* p:<password> and access-token:<token> items of a comma list; a value runs to the
+		 * next comma */
+		size_t start = gateway;
+		while (start < text.size())
+		{
+			auto end = text.find(',', start);
+			if (end == std::string::npos)
+				end = text.size();
+			for (const char* key : { "p:", "access-token:" })
+			{
+				const auto k = strlen(key);
+				if ((end - start >= k) && (text.compare(start, k, key) == 0))
+				{
+					for (size_t x = start + k; x < end; x++)
+						arg[x] = '*';
+				}
+			}
+			start = end + 1;
+		}
+	}
+
+	bool hasCredential(const std::string& arg)
+	{
+		std::string copy = arg;
+		maskCredentials(copy.data());
+		const bool changed = copy != arg;
+		for (auto& c : copy)
+			c = '\0';
+		return changed;
+	}
+
+	std::optional<std::vector<std::string>> parseDefaults(const std::string& text,
+	                                                      std::string& error)
+	{
+		if (text.find('\0') != std::string::npos)
+		{
+			error = "a NUL byte: not a text file";
+			return std::nullopt;
+		}
+		std::vector<std::string> out;
+		size_t start = 0;
+		while (start < text.size())
+		{
+			auto end = text.find('\n', start);
+			if (end == std::string::npos)
+				end = text.size();
+			std::string line = text.substr(start, end - start);
+			if (!line.empty() && (line.back() == '\r'))
+				line.pop_back();
+			const bool blank = std::all_of(line.begin(), line.end(), [](char c)
+			                               { return std::isspace(static_cast<unsigned char>(c)); });
+			if (!blank && (line[0] != '#'))
+				out.push_back(line);
+			for (auto& c : line)
+				c = '\0';
+			start = end + 1;
+		}
+		return out;
 	}
 
 	bool namesHost(const std::string& arg)

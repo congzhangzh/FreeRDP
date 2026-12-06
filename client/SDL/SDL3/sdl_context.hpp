@@ -85,6 +85,7 @@ class SdlContext
 
 	/** @return the session runs for /control: nothing shows */
 	[[nodiscard]] bool headless() const;
+	[[nodiscard]] sdl::control::Session* control() const;
 	[[nodiscard]] bool abortConnect() const;
 	/* The user asked to stop (a termination signal, a quit, the disconnect hotkey, a window
 	 * closed): async-signal-safe, it only sets a lock-free flag. */

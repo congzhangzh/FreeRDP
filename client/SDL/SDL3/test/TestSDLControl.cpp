@@ -17,6 +17,7 @@
  * limitations under the License.
  */
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -182,8 +183,10 @@ static void testReplies()
 	CHECK(
 	    contains(codecs, R"({"name":"VA-API","hardware":true,"takes":false,"text":"no 10-bit"})"));
 
-	const auto h = hello(42, "stdio");
+	const auto h = hello(42, "stdio", "\"started\":\"x\"");
 	CHECK(contains(h, "\"schema\":\"freerdp-sdl-control\""));
+	CHECK(contains(h, "\"wait\""));
+	CHECK(contains(h, "],\"started\":\"x\"}"));
 	CHECK(contains(h, "\"pid\":42"));
 	CHECK(contains(h, "\"connect\""));
 }
@@ -219,6 +222,219 @@ static void testDoor()
 	CHECK(namesHost("/home/me/work.RDP"));
 	CHECK(!namesHost("/cert:ignore"));
 	CHECK(!namesHost("/vmconnect"));
+}
+
+static void testOptions()
+{
+	std::vector<std::string> rest;
+	const char* all[] = { "sdl-freerdp",
+		                  "/control:/run/user/1/a,b.sock",
+		                  "/control-defaults:/home/me/.ctl",
+		                  "/control-allow:nuc:3389,10.0.0.5",
+		                  "-control-allow:[::1]:3390",
+		                  "--control-lease:0.5",
+		                  "/cert:ignore" };
+	auto d = findDoor(7, all, rest);
+	CHECK(d.on && !d.stdio && d.path == "/run/user/1/a,b.sock");
+	CHECK(d.defaultsFile == "/home/me/.ctl");
+	CHECK(d.allow.size() == 2);
+	CHECK(d.lease.has_value() && *d.lease == "0.5");
+	CHECK(rest.size() == 1 && rest[0] == "/cert:ignore");
+
+	std::string error;
+	auto t = parseAllow(d.allow, error);
+	CHECK(t.has_value() && t->size() == 3);
+	if (t && t->size() == 3)
+	{
+		CHECK((*t)[0].host == "nuc" && (*t)[0].port == 3389);
+		CHECK((*t)[1].host == "10.0.0.5" && (*t)[1].port == 0);
+		CHECK((*t)[2].host == "::1" && (*t)[2].port == 3390);
+		CHECK(allows(*t, "NUC", 3389));
+		CHECK(!allows(*t, "nuc", 3388));
+		CHECK(allows(*t, "10.0.0.5", 12345));
+		CHECK(!allows(*t, "10.0.0.50", 3389));
+		CHECK(allows(*t, "[::1]", 3390));
+		CHECK(allows(*t, "::1", 3390));
+		CHECK(!allows(*t, "nuc.example", 3389));
+		CHECK(targetText((*t)[2]) == "[::1]:3390");
+		CHECK(targetText((*t)[1]) == "10.0.0.5");
+	}
+	CHECK(allows({}, "nuc", 3389) == false);
+	CHECK(parseAllow({ "fe80::1" }, error).has_value()); /* a bare IPv6 address: any port */
+	CHECK(!parseAllow({ "nuc:" }, error));
+	CHECK(!parseAllow({ "nuc:0" }, error));
+	CHECK(!parseAllow({ "nuc:65536" }, error));
+	CHECK(!parseAllow({ "nuc:33a" }, error));
+	CHECK(!parseAllow({ "" }, error));
+	CHECK(!parseAllow({ "a,,b" }, error));
+	CHECK(!parseAllow({ "[::1" }, error));
+	CHECK(!parseAllow({ "[::1]3389" }, error));
+
+	auto l = parseLease("10", error);
+	CHECK(l && (*l == std::chrono::minutes(10)));
+	l = parseLease("0.1", error);
+	CHECK(l && (*l == std::chrono::seconds(6)));
+	l = parseLease("0", error);
+	CHECK(l && (l->count() == 0));
+	CHECK(!parseLease("", error));
+	CHECK(!parseLease("-1", error));
+	CHECK(!parseLease("1.2.3", error));
+	CHECK(!parseLease("ten", error));
+	CHECK(!parseLease(".", error));
+}
+
+static void testRateCap()
+{
+	RateCap cap(6, std::chrono::seconds(60));
+	const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+	uint64_t retry = 0;
+	for (int x = 0; x < 6; x++)
+		CHECK(cap.take(t0 + std::chrono::seconds(x), retry));
+	CHECK(!cap.take(t0 + std::chrono::seconds(10), retry));
+	CHECK(retry == 51); /* the first ends at 60 s */
+	CHECK(!cap.take(t0 + std::chrono::seconds(59), retry));
+	CHECK(cap.take(t0 + std::chrono::seconds(60), retry)); /* the first left the minute */
+	CHECK(!cap.take(t0 + std::chrono::seconds(60), retry));
+}
+
+static void testMask()
+{
+	const auto masked = [](const char* in)
+	{
+		std::string s = in;
+		maskCredentials(s.data());
+		return s;
+	};
+	CHECK(masked("/p:secret") == "/p:******");
+	CHECK(masked("-p:a b") == "-p:***");
+	CHECK(masked("--p:x") == "--p:*");
+	CHECK(masked("/pth:abc") == "/pth:***");
+	CHECK(masked("/reconnect-cookie:zz") == "/reconnect-cookie:**");
+	CHECK(masked("/assistance:pw") == "/assistance:**");
+	CHECK(masked("/smartcard-logon:pin") == "/smartcard-logon:***");
+	CHECK(masked("/gateway:g:gw,u:me,p:pw1,access-token:tok") ==
+	      "/gateway:g:gw,u:me,p:***,access-token:***");
+	CHECK(masked("/g:gw,p:x") == "/g:gw,p:*");
+	CHECK(masked("/port:3389") == "/port:3389");
+	CHECK(masked("/print") == "/print");
+	CHECK(masked("/p:") == "/p:");
+	CHECK(masked("/u:me") == "/u:me");
+	CHECK(masked("/v:host") == "/v:host");
+	CHECK(hasCredential("/p:x"));
+	CHECK(!hasCredential("/p:"));
+	CHECK(!hasCredential("/cert:ignore"));
+	maskCredentials(nullptr);
+}
+
+static void testDefaults()
+{
+	std::string error;
+	auto a = parseDefaults(
+	    "# my server\n/u:me\r\n/p:a b \"c\" # not a comment\n\n   \n/cert:ignore", error);
+	CHECK(a.has_value() && a->size() == 3);
+	if (a && a->size() == 3)
+	{
+		CHECK((*a)[0] == "/u:me");
+		CHECK((*a)[1] == "/p:a b \"c\" # not a comment");
+		CHECK((*a)[2] == "/cert:ignore");
+	}
+	a = parseDefaults("", error);
+	CHECK(a && a->empty());
+	CHECK(!parseDefaults(std::string("/p:a\0b", 6), error));
+}
+
+/* R7: whatever a line holds, the parser answers without a crash, and no error repeats a
+ * password it carried */
+static void testFuzz()
+{
+	const std::string secret = "Pw-fuzz-7Qx";
+	const std::vector<std::string> pieces = { "{",
+		                                      "}",
+		                                      "[",
+		                                      "]",
+		                                      ",",
+		                                      ":",
+		                                      "\"",
+		                                      "\\",
+		                                      "\\u",
+		                                      "\\ud83d",
+		                                      "\"id\"",
+		                                      "\"cmd\"",
+		                                      "\"args\"",
+		                                      "\"connect\"",
+		                                      "\"p\"",
+		                                      "1",
+		                                      "-1e9",
+		                                      "null",
+		                                      "true",
+		                                      " ",
+		                                      "'",
+		                                      "/p:" + secret,
+		                                      "\"/p:" + secret + "\"",
+		                                      "/p:" + secret + "'",
+		                                      "\"/p:" + secret,
+		                                      "connect",
+		                                      "\xff",
+		                                      "\x01",
+		                                      "\xF0\x9F\x98",
+		                                      "/gateway:p:" + secret,
+		                                      "\n",
+		                                      "\t" };
+	uint64_t state = 0x9E3779B97F4A7C15ULL;
+	const auto next = [&]()
+	{
+		state ^= state << 13;
+		state ^= state >> 7;
+		state ^= state << 17;
+		return state;
+	};
+	size_t parsed = 0;
+	for (int round = 0; round < 50000; round++)
+	{
+		std::string line;
+		const auto n = 1 + (next() % 24);
+		for (uint64_t x = 0; x < n; x++)
+		{
+			if ((next() % 8) == 0)
+				line.push_back(static_cast<char>(next() & 0xFF));
+			else
+				line += pieces[next() % pieces.size()];
+		}
+		std::string id;
+		std::string error;
+		auto c = parse(line, id, error);
+		if (c)
+			parsed++;
+		else
+		{
+			CHECK(!contains(error, secret));
+			CHECK(!contains(errorReply("null", "", error), secret));
+		}
+		std::string e2;
+		auto split = splitArgs(line, e2);
+		if (!split)
+			CHECK(!contains(e2, secret));
+		std::string e3;
+		(void)parseDefaults(line, e3);
+		CHECK(!contains(e3, secret));
+		std::string copy = line;
+		maskCredentials(copy.data());
+		CHECK(copy.size() == line.size());
+	}
+	CHECK(parsed > 0); /* some lines were commands */
+
+	/* the shapes a person gets wrong */
+	for (const auto& bad : { "connect '/p:" + secret, "connect \"/p:" + secret,
+	                         "{\"cmd\":\"connect\",\"args\":[\"/p:" + secret + "\"",
+	                         "{\"cmd\":\"connect\",\"args\":[\"/p:" + secret + "\",1]}",
+	                         "{\"cmd\":\"connect\",\"/p:" + secret + "\":[}",
+	                         "{\"cmd\":\"connect\",\"args\":\"/p:" + secret + "\\\"}" })
+	{
+		std::string id;
+		std::string error;
+		CHECK(!parse(bad, id, error));
+		CHECK(!contains(error, secret));
+	}
 }
 
 #if defined(TEST_SDL_CONTROL_SOCKET)
@@ -362,6 +578,11 @@ int main()
 	testText();
 	testReplies();
 	testDoor();
+	testOptions();
+	testRateCap();
+	testMask();
+	testDefaults();
+	testFuzz();
 #if defined(TEST_SDL_CONTROL_SOCKET)
 	testSocket();
 #endif
