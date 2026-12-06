@@ -116,6 +116,10 @@ No current GPU encodes or decodes rows 9-14 in hardware, so they are software ev
 Measured (2026-12-06, the Windows laptop above): driver decode profiles (dxdiag), hardware Media Foundation transforms
 (MFTEnumEx), the vendors' support tables and the client's `/codec-list` all agree on the decode column.
 
+Code audit (2026-12-06, reading only, no run): no row changes from 🔎 to ✅. Rows 12 and 14 (AV2 10-bit) have no
+code yet on either side. Rows 4-6 and 8 on Windows encode (MF hardware) are \* : the encoder asks for NV12 only and
+refuses 10-bit. On Linux, decode tries NVDEC before VA-API (the design wants VA-API first, NVIDIA last).
+
 ## 7. Conformance: what the code must meet, and how it is checked
 
 1. **Every backend implements every form its API can express.** Gap found: the Windows MF HEVC encoder offers no
@@ -128,6 +132,33 @@ Measured (2026-12-06, the Windows laptop above): driver decode profiles (dxdiag)
 5. **A test loop compares `/codec-list` and the live decoder/encoder with §6** on real machines. A row where the
    hardware can but we say no, without a reason, is a bug.
 
+### 7.1 Code audit, 2026-12-06 (reading only)
+
+Measured against the rules above, before any change:
+
+- **Rule 3, one path.** Decoding already has one order table, one probe per backend and one choice, which also prints
+  the client's `/codec-list`. Encoding has no order table: H.264 and HEVC follow the order the encoders are
+  registered in, and AV1 follows fixed code. The client's list skips H.264 and AV2 when the build has no AV1, never
+  lists AV2 10-bit, and prints nothing for a backend the build lacks. The server's list names devices, not forms:
+  no software round, no H.264, no D3D12 AV1, no VideoToolbox, every line labelled 4:2:0. With no hardware encoder it
+  prints one line and exits with an error, although the software round can serve every form.
+- **Rule 2, every adapter.** Only AV1 decoding (D3D11VA, VA-API) and VA-API H.264/HEVC decoding (with a build
+  option) walk every GPU. D3D12 and Media Foundation encoding, and D3D11VA, D3D12VA, Media Foundation and NVDEC
+  H.264/HEVC decoding, use one device.
+- **Rule 1, every form the API can express.** Media Foundation HEVC encoding takes NV12 only (no AYUV, Y410, P010);
+  Media Foundation AV1 encoding refuses 10-bit; D3D12 AV1 encoding refuses 10-bit; VA-API encoding is 4:2:0 8-bit;
+  VA-API AV1 decoding is 8-bit 4:2:0.
+- **Never a lower form.** The server sends 8-bit HEVC when 10-bit was asked, 4:4:4 falls to 4:2:0, and a missing AV2
+  encoder moves the session to another codec, each without refusing. 8-bit HEVC streams are decoded with a decoder
+  opened for 10 bits, which skips GPUs that decode 8-bit HEVC only.
+- **Order.** The server's own codec order is AV2 → AV1 → HEVC (the client's order is followed by default, which hides
+  it). The client has an AV2 on/off switch, on by default. On Windows, Media Foundation's software H.264 encoder is
+  tried before OpenH264.
+- **Rule 4, the build.** No build has NVENC, Vulkan Video or SVT-AV1; no check fails a build that misses a backend
+  (the Windows host checks D3D12 HEVC and AV1 only).
+- **Labels.** The statistics' hardware field is a number (0 unknown, 1 no, 2 yes) that reads as "true" when it means
+  "no"; AV2 is counted under AV1.
+
 ## 8. Change log
 
 | Date | Change |
@@ -135,3 +166,4 @@ Measured (2026-12-06, the Windows laptop above): driver decode profiles (dxdiag)
 | 2026-12-06 | v1: the design (§2-§5); expected results (§6); four Windows conformance gaps (§7) |
 | 2026-12-06 | v3: one hardware/software label style in every list, overlay, JSON and the control door (§4) |
 | 2026-12-06 | v2: D3D12 AV1 encode IS built on Windows; the gap is that `/codec-list` hides it (§7.3); whether it opens at run time is still to be proven (§6 rows 7-8) |
+| 2026-12-06 | Code audit (§7.1): the gaps against rules 1-4, the order and the labels, before any change; §6 note on rows 4-6, 8, 12, 14 |
