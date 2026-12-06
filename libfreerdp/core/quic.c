@@ -45,6 +45,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #include <freerdp/log.h>
 
@@ -1613,6 +1614,22 @@ static BOOL CALLBACK quic_wt_once(WINPR_ATTR_UNUSED PINIT_ONCE once, WINPR_ATTR_
 	return InitializeCriticalSectionAndSpinCount(&quicWtLock, 4000);
 }
 
+/* Chrome takes no certificate without extensions, even pinned by its hash (TLS alert 46,
+ * CERTIFICATE_VERIFY_FAILED: its parser wants the extensions field). A browser checks no name for
+ * a pinned certificate, so a fixed name in the reserved .invalid domain serves every address and
+ * tells nothing about the host. */
+#define QUIC_WT_CERT_SAN "DNS:freerdp-webtransport.invalid"
+
+WINPR_ATTR_NODISCARD
+static BOOL quic_wt_cert_san(X509* x)
+{
+	X509_EXTENSION* ext =
+	    X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, QUIC_WT_CERT_SAN);
+	const BOOL ok = ext && (X509_add_ext(x, ext, -1) == 1);
+	X509_EXTENSION_free(ext);
+	return ok;
+}
+
 static BOOL quic_wt_cert_make(X509** cert, EVP_PKEY** key)
 {
 	UINT64 serial = 0;
@@ -1628,7 +1645,8 @@ static BOOL quic_wt_cert_make(X509** cert, EVP_PKEY** key)
 	          (X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
 	                                      (const unsigned char*)"FreeRDP WebTransport", -1, -1,
 	                                      0) == 1) &&
-	          (X509_set_issuer_name(x, name) == 1) && (X509_sign(x, k, EVP_sha256()) > 0);
+	          (X509_set_issuer_name(x, name) == 1) && quic_wt_cert_san(x) &&
+	          (X509_sign(x, k, EVP_sha256()) > 0);
 	if (!ok)
 	{
 		X509_free(x);
