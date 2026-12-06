@@ -560,6 +560,11 @@ static BOOL channel_read(urbdrc_server* srv, urbdrc_channel* ch)
 		const UINT error = handle_message(srv, ch, s);
 		if (error)
 			WLog_WARN(TAG, "message on channel %p: error 0x%08" PRIx32, ch->handle, error);
+
+		/* the message may have closed this channel (a device the policy refuses, or one the host
+		 * can't attach, is retracted: its handle is gone), so it is not read again */
+		if ((ch->state == URBDRC_CH_CLOSED) || !ch->handle)
+			return TRUE;
 	}
 }
 
