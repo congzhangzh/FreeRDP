@@ -829,7 +829,7 @@ static void shadow_client_refuse(rdpShadowClient* client, const char* reason)
 	(void)_snprintf(client->refusedReason, sizeof(client->refusedReason), "%s",
 	                reason ? reason : "a form the client named can't be sent");
 	const freerdp_peer* peer = client->context.peer;
-	WLog_WARN(TAG, "refusing %s: %s", (peer && peer->hostname) ? peer->hostname : "a client",
+	WLog_WARN(TAG, "refusing %s: %s", (peer && peer->hostname[0]) ? peer->hostname : "a client",
 	          client->refusedReason);
 	if (!MessageQueue_PostQuit(client->MsgQueue, 0))
 		WLog_WARN(TAG, "refusing a client: its thread could not be told");
