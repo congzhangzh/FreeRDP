@@ -847,6 +847,13 @@ owned by rdpRdp */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_last_error_category(UINT32 code);
 
+	/** @return why the connection's transport ended, one line for people (e.g. "QUIC: nothing
+	 * heard from the server for 30 s", "TCP: the server reset the connection"), or nullptr when
+	 * it has not ended or did not say. Valid until the next connect or the context's end.
+	 * @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API const char* freerdp_get_transport_end_reason(const rdpContext* context);
+
 #define freerdp_set_last_error(context, lastError) \
 	freerdp_set_last_error_ex((context), (lastError), __func__, __FILE__, __LINE__)
 

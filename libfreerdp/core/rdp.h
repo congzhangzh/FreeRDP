@@ -148,6 +148,9 @@ struct rdp_rdp
 {
 	CONNECTION_STATE state;
 	rdpContext* context;
+	/* why the transport ended (first word wins), kept across the transport's reset: see
+	 * freerdp_get_transport_end_reason() */
+	char transportEnd[192];
 	rdpNla* nla;
 	rdpAad* aad;
 	rdpMcs* mcs;

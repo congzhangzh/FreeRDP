@@ -1070,6 +1070,55 @@ static void transport_bio_error_log(rdpTransport* transport, LPCSTR biofunc,
 	}
 }
 
+/* the socket error of the last call, before anything else can change it */
+static int transport_io_error(void)
+{
+#if defined(_WIN32)
+	return WSAGetLastError();
+#else
+	return errno;
+#endif
+}
+
+/* A read or a write failed with err: say why the connection ended (a QUIC connection said its
+ * own reason first, in quic.c, and the first one stays) */
+static void transport_note_io_end(rdpTransport* transport, BOOL reading, int status, int err)
+{
+#if defined(_WIN32)
+	const BOOL reset = (err == WSAECONNRESET) || (err == WSAECONNABORTED);
+	const BOOL timedOut = (err == WSAETIMEDOUT);
+	const BOOL pipe = FALSE;
+#else
+	const BOOL reset = (err == ECONNRESET);
+	const BOOL timedOut = (err == ETIMEDOUT);
+	const BOOL pipe = (err == EPIPE);
+#endif
+	if (reset)
+		transport_set_end_reason(transport, "TCP: the server reset the connection");
+	else if (timedOut)
+		transport_set_end_reason(transport, "TCP: the connection timed out");
+	else if (pipe || (reading && ((status == 0) || (err == 0))))
+		transport_set_end_reason(transport, "the server closed the connection");
+	else
+	{
+		char why[128] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(why, sizeof(why), "%s the server failed (error %d)",
+		                reading ? "reading from" : "writing to", err);
+		transport_set_end_reason(transport, why);
+	}
+}
+
+void transport_set_end_reason(rdpTransport* transport, const char* why)
+{
+	if (!transport || !why || !transport->context || !transport->context->rdp)
+		return;
+	rdpRdp* rdp = transport->context->rdp;
+	if (rdp->transportEnd[0] != '\0')
+		return;
+	(void)_snprintf(rdp->transportEnd, sizeof(rdp->transportEnd), "%s", why);
+	WLog_Print(transport->log, WLOG_INFO, "the connection ended: %s", rdp->transportEnd);
+}
+
 static SSIZE_T transport_read_layer(rdpTransport* transport, BYTE* data, size_t bytes)
 {
 	SSIZE_T read = 0;
@@ -1097,6 +1146,7 @@ static SSIZE_T transport_read_layer(rdpTransport* transport, BYTE* data, size_t 
 		int r = (int)((tr > INT_MAX) ? INT_MAX : tr);
 		ERR_clear_error();
 		int status = BIO_read(transport->frontBio, data + read, r);
+		const int ioErr = transport_io_error();
 
 		if (freerdp_shall_disconnect_context(context))
 			return -1;
@@ -1112,6 +1162,7 @@ static SSIZE_T transport_read_layer(rdpTransport* transport, BYTE* data, size_t 
 					return -1;
 				}
 
+				transport_note_io_end(transport, TRUE, status, ioErr);
 				WLog_ERR_BIO(transport, "BIO_read", transport->frontBio);
 				transport->layer = TRANSPORT_LAYER_CLOSED;
 				freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
@@ -1479,6 +1530,7 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
 			ERR_clear_error();
 			const int towrite = (length > INT32_MAX) ? INT32_MAX : (int)length;
 			status = BIO_write(transport->frontBio, Stream_ConstPointer(s), towrite);
+			const int ioErr = transport_io_error();
 
 			if (status <= 0)
 			{
@@ -1488,6 +1540,7 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
 				 */
 				if (!BIO_should_retry(transport->frontBio))
 				{
+					transport_note_io_end(transport, FALSE, status, ioErr);
 					WLog_ERR_BIO(transport, "BIO_should_retry", transport->frontBio);
 					status = -1;
 					goto out_cleanup;

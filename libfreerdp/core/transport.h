@@ -65,6 +65,10 @@ FREERDP_LOCAL BOOL transport_connect(rdpTransport* transport, const char* hostna
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_connect_childsession(rdpTransport* transport);
 
+/** Say why the connection ended, in one line for people ("QUIC: nothing heard from the server
+ * for 30 s"); the first reason after a connect stays. */
+FREERDP_LOCAL void transport_set_end_reason(rdpTransport* transport, const char* why);
+
 /**! \brief Attach a socket to the transport layer
  *
  * The ownership of the socket provided by \b sockfd is taken if and only if the function is
