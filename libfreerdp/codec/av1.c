@@ -35,6 +35,10 @@
 #include <freerdp/log.h>
 #include <freerdp/codec/region.h>
 
+#if defined(WITH_AV1_FFMPEG)
+#include "av1_ffmpeg.h"
+#endif
+
 #define TAG FREERDP_TAG("codec.av1")
 
 #if defined(WITH_LIBAOM)
@@ -106,6 +110,10 @@ struct S_FREERDP_AV1_CONTEXT
 	bool waitKey;             /* a decoder failed mid-stream: the next one from a key frame */
 	bool wcStream;            /* the current stream is WebCodecs' */
 	bool choiceSoftwareFirst; /* what the choice was made with */
+#if defined(WITH_AV1_FFMPEG)
+	AV1_FFMPEG* ff; /* FREERDP_AV1_FFMPEG: the whole stream through FFmpeg (av1_ffmpeg.h) */
+	bool ffTried;
+#endif
 #if defined(WITH_LIBAOM)
 	aom_codec_ctx_t ctx;
 	aom_codec_enc_cfg_t ecfg;
@@ -1694,6 +1702,45 @@ static INT32 av1_decompress_chosen(FREERDP_AV1_CONTEXT* av1, BOOL keyFrame, cons
                                    UINT32 nDstWidth, UINT32 nDstHeight,
                                    const RECTANGLE_16* regionRects, UINT32 numRegionRect);
 
+#if defined(WITH_AV1_FFMPEG)
+/* FREERDP_AV1_FFMPEG=<sw|vaapi|d3d11va|...> sends the whole stream through av1_ffmpeg.c, before
+ * the decode order, with the same conversion to the surface as the other backends. The user named
+ * it: a decoder that cannot open or decode fails the frame, no fallback. Without the variable the
+ * decode order is unchanged (FreeRDP's own backends, then dav1d). */
+static INT32 av1_ff_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UINT32 SrcSize,
+                               BYTE* pDstData, DWORD DstFormat, UINT32 nDstStep, UINT32 nDstWidth,
+                               UINT32 nDstHeight, const RECTANGLE_16* regionRects,
+                               UINT32 numRegionRect)
+{
+	if (!av1->ff)
+		return -1;
+	av1->lastDecode.backend = av1_ffmpeg_name(av1->ff);
+	AV1_FFMPEG_PICTURE pic = WINPR_C_ARRAY_INIT;
+	const INT32 drc = av1_ffmpeg_decode(av1->ff, pSrcData, SrcSize, &pic);
+	if (drc < 0)
+		return -1;
+	if (drc == FALSE)
+	{
+		av1->lastDecode.status = FREERDP_DECODE_NO_PICTURE;
+		return TRUE;
+	}
+	av1->lastDecode.hardware =
+	    pic.hardware ? FREERDP_DECODE_HARDWARE_YES : FREERDP_DECODE_HARDWARE_NO;
+	av1->lastDecode.bitDepth = pic.bitDepth;
+	const INT32 crc =
+	    (pic.sampleBits > 8)
+	        ? av1_convert_planar16(av1, pic.i444, pic.planes, pic.strides, pic.sampleBits,
+	                               pic.width, pic.height, pDstData, DstFormat, nDstStep, nDstWidth,
+	                               nDstHeight, regionRects, numRegionRect)
+	        : av1_convert_planar(av1, pic.i444, pic.planes, pic.strides, pic.width, pic.height,
+	                             pDstData, DstFormat, nDstStep, nDstWidth, nDstHeight, regionRects,
+	                             numRegionRect);
+	if (crc >= 0)
+		av1->lastDecode.status = FREERDP_DECODE_PICTURE;
+	return crc;
+}
+#endif
+
 INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UINT32 SrcSize,
                              BYTE* pDstData, DWORD DstFormat, UINT32 nDstStep, UINT32 nDstWidth,
                              UINT32 nDstHeight, const RECTANGLE_16* regionRects,
@@ -1726,6 +1773,22 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 
 	if (!areRectsValid(av1->log, nDstWidth, nDstHeight, regionRects, numRegionRect))
 		return -2;
+
+#if defined(WITH_AV1_FFMPEG)
+	{
+		const char* spec = getenv("FREERDP_AV1_FFMPEG");
+		if (spec && *spec)
+		{
+			if (!av1->ffTried)
+			{
+				av1->ffTried = true;
+				av1->ff = av1_ffmpeg_new(av1->log, spec);
+			}
+			return av1_ff_decompress(av1, pSrcData, SrcSize, pDstData, DstFormat, nDstStep,
+			                         nDstWidth, nDstHeight, regionRects, numRegionRect);
+		}
+	}
+#endif
 
 	/* the decoder is chosen at a key frame, and one that took over mid-stream starts at one */
 	if ((!av1->chosen || av1->waitKey) && !keyFrame)
@@ -2319,6 +2382,10 @@ void freerdp_av1_context_free(FREERDP_AV1_CONTEXT* av1)
 {
 	if (!av1)
 		return;
+
+#if defined(WITH_AV1_FFMPEG)
+	av1_ffmpeg_free(av1->ff);
+#endif
 
 	if (av1->initialized)
 	{
