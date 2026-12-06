@@ -26,6 +26,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -192,8 +193,19 @@ namespace
 		std::string line;
 		size_t sent = 0;
 		uint64_t seq = 0;
+		uint64_t id = 0; /* a two-way door's number for the reader */
+		std::string in;  /* a two-way door: what came, up to its next line end */
 	};
 } // namespace
+
+/* under the IPC's lock: what is left to write, for flush() */
+template <typename Readers> static size_t unsentOf(const Readers& readers)
+{
+	size_t n = 0;
+	for (const auto& reader : readers)
+		n += reader.line.size() - reader.sent;
+	return n;
+}
 
 struct SdlStatsIpc::Impl
 {
@@ -203,9 +215,10 @@ struct SdlStatsIpc::Impl
 	std::vector<Reader> readers;
 };
 
-std::string SdlStatsIpc::defaultPath(std::string& error)
+std::string SdlStatsIpc::defaultPath(std::string& error, const char* kind)
 {
-	const std::string name = "sdl-freerdp-" + std::to_string(getpid()) + ".stats.sock";
+	const std::string name =
+	    "sdl-freerdp-" + std::to_string(getpid()) + "." + (kind ? kind : "stats") + ".sock";
 	/* XDG_RUNTIME_DIR is the user's own (0700); macOS has none, its TMPDIR is per user */
 	for (const char* variable : { "XDG_RUNTIME_DIR", "TMPDIR" })
 	{
@@ -217,11 +230,12 @@ std::string SdlStatsIpc::defaultPath(std::string& error)
 			dir.pop_back();
 		return dir + "/" + name;
 	}
-	error = "neither XDG_RUNTIME_DIR nor TMPDIR is set: give /sdl-stats-ipc a path";
+	error = "neither XDG_RUNTIME_DIR nor TMPDIR is set: give the socket a path";
 	return {};
 }
 
-std::unique_ptr<SdlStatsIpc> SdlStatsIpc::open(const std::string& path, std::string& error)
+std::unique_ptr<SdlStatsIpc> SdlStatsIpc::openWith(const std::string& path, std::string& error,
+                                                   Handler handler, std::string greeting)
 {
 	sockaddr_un address = {};
 	if (!fillAddress(path, address, error) || !prepare(path, error))
@@ -259,6 +273,9 @@ std::unique_ptr<SdlStatsIpc> SdlStatsIpc::open(const std::string& path, std::str
 
 	std::unique_ptr<SdlStatsIpc> ipc(new SdlStatsIpc(path));
 	ipc->_impl->listener = s;
+	ipc->_handler = std::move(handler);
+	if (ipc->_handler)
+		ipc->_greeting = greeting + "\n";
 	if (pipe(ipc->_impl->wake) != 0 || !setNonBlocking(ipc->_impl->wake[0]) ||
 	    !setNonBlocking(ipc->_impl->wake[1]))
 	{
@@ -326,21 +343,44 @@ void SdlStatsIpc::run()
 {
 	auto& readers = _impl->readers;
 	const Native listener = _impl->listener;
+	/* under _mutex: the bytes still to write on a two-way door, for flush() */
+	const auto countUnsent = [this](const std::vector<Reader>& all)
+	{
+		if (!_handler)
+			return;
+		size_t n = unsentOf(all);
+		for (const auto& kv : _replies)
+			n += kv.second.size();
+		_unsent = n;
+	};
 
 	while (!_stop)
 	{
-		/* each reader that is done with its line gets the newest one */
+		/* each reader that is done with its line gets the newest one, or on a two-way door
+		 * the replies meant for it */
 		{
 			std::scoped_lock lock(_mutex);
 			for (auto& reader : readers)
 			{
-				if ((reader.sent == reader.line.size()) && (reader.seq < _latestSeq))
+				if (reader.sent != reader.line.size())
+					continue;
+				if (_handler)
+				{
+					auto next = takeReplies(reader.id);
+					if (!next.empty())
+					{
+						reader.line = std::move(next);
+						reader.sent = 0;
+					}
+				}
+				else if (reader.seq < _latestSeq)
 				{
 					reader.line = _latest;
 					reader.sent = 0;
 					reader.seq = _latestSeq;
 				}
 			}
+			countUnsent(readers);
 		}
 
 		std::vector<PollFd> fds;
@@ -385,11 +425,18 @@ void SdlStatsIpc::run()
 			bool drop = (revents & (POLLERR | POLLNVAL)) != 0;
 			if (!drop && ((revents & (POLLIN | POLLHUP)) != 0))
 			{
-				/* what a reader sends means nothing; its end closes it */
-				char buffer[256];
+				/* what a reader of the stream sends means nothing; a reader of a two-way door
+				 * sends commands; the end closes it */
+				char buffer[4096];
 				const auto n = recv(reader.socket, buffer, sizeof(buffer), 0);
 				if ((n == 0) || ((n < 0) && !wouldBlock()))
 					drop = true;
+				else if ((n > 0) && _handler)
+				{
+					reader.in.append(buffer, static_cast<size_t>(n));
+					if (!lines(reader.id, reader.in))
+						drop = true;
+				}
 			}
 			if (!drop && ((revents & POLLOUT) != 0) && (reader.sent < reader.line.size()))
 			{
@@ -424,8 +471,27 @@ void SdlStatsIpc::run()
 					continue;
 				}
 				noSigPipe(s);
-				readers.push_back({ s, {}, 0, 0 });
+				Reader reader;
+				reader.socket = s;
+				if (_handler)
+				{
+					reader.id = _nextReader++;
+					reader.line = _greeting;
+				}
+				readers.push_back(std::move(reader));
 			}
+		}
+		{
+			/* the replies of readers that left go nowhere */
+			std::scoped_lock lock(_mutex);
+			for (auto it = _replies.begin(); it != _replies.end();)
+			{
+				const auto id = it->first;
+				const bool here = std::any_of(readers.begin(), readers.end(),
+				                              [id](const Reader& r) { return r.id == id; });
+				it = here ? std::next(it) : _replies.erase(it);
+			}
+			countUnsent(readers);
 		}
 		_readers = readers.size();
 	}

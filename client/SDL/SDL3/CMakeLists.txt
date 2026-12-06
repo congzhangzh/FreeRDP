@@ -144,10 +144,16 @@ if(NOT WIN32 AND NOT APPLE)
 endif()
 
 # /sdl-stats-ipc: a named pipe on Windows, a local socket elsewhere; the web client has none
+# /control: the same door, two-way, or stdin and stdout
 if(WIN32)
   list(APPEND SRCS sdl_stats_ipc.hpp sdl_stats_ipc_win32.cpp)
 elseif(NOT EMSCRIPTEN)
   list(APPEND SRCS sdl_stats_ipc.hpp sdl_stats_ipc.cpp)
+endif()
+if(NOT EMSCRIPTEN)
+  list(APPEND SRCS sdl_stats_ipc_common.cpp sdl_control.hpp sdl_control.cpp sdl_control_model.hpp
+       sdl_control_model.cpp
+  )
 endif()
 
 add_win_console_manifest(SRCS)
@@ -270,6 +276,22 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   set_target_properties(TestSDLSessionEnd PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLSessionEnd COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLSessionEnd)
   set_property(TARGET TestSDLSessionEnd PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  # /control: the command words, and on Linux and macOS the two-way socket
+  if(NOT EMSCRIPTEN)
+    set(CONTROL_TEST_SRCS test/TestSDLControl.cpp sdl_control_model.cpp sdl_stats_json.cpp sdl_overlay_model.cpp)
+    if(NOT WIN32)
+      list(APPEND CONTROL_TEST_SRCS sdl_stats_ipc.cpp sdl_stats_ipc_common.cpp)
+    endif()
+    add_executable(TestSDLControl ${CONTROL_TEST_SRCS})
+    if(NOT WIN32)
+      target_compile_definitions(TestSDLControl PRIVATE TEST_SDL_CONTROL_SOCKET)
+    endif()
+    target_link_libraries(TestSDLControl PRIVATE freerdp-client freerdp winpr Threads::Threads SDL3::Headers)
+    set_target_properties(TestSDLControl PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+    add_test(NAME TestSDLControl COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLControl)
+    set_property(TARGET TestSDLControl PROPERTY FOLDER "FreeRDP/Client/Test")
+  endif()
 
   add_executable(TestSDLServerLayout test/TestSDLServerLayout.cpp)
   target_link_libraries(TestSDLServerLayout PRIVATE freerdp)

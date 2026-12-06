@@ -72,6 +72,7 @@
 #include "sdl_channels.hpp"
 #include "sdl_freerdp.hpp"
 #include "sdl_context.hpp"
+#include "sdl_control.hpp"
 #include "sdl_monitor.hpp"
 #include "sdl_pointer.hpp"
 #include "sdl_prefs.hpp"
@@ -670,12 +671,12 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
 	return rdp;
 }
 
-int main(int argc, char* argv[])
+/* One session, from the command line in args (args[0] the program's name). control: a session
+ * of /control (no window shows, no dialog, nothing printed for a refused command line), with the
+ * reason in error when it never started. */
+[[nodiscard]] static int sdl_client_main(std::vector<char*>& args, sdl::control::Session* control,
+                                         std::string& error)
 {
-#if defined(_WIN32)
-	sdl::win32::release_transient_console();
-#endif
-
 	int rc = -1;
 	RDP_CLIENT_ENTRY_POINTS clientEntryPoints = {};
 
@@ -686,35 +687,50 @@ int main(int argc, char* argv[])
 	    context_free);
 
 	if (!sdl_rdp)
+	{
+		error = "the client could not be made";
 		return -1;
+	}
 	auto sdl = sdl_rdp->sdl;
 
 	auto settings = sdl->context()->settings;
 	WINPR_ASSERT(settings);
 
-	std::string rdp_file;
-	std::vector<char*> args;
-	args.reserve(WINPR_ASSERTING_INT_CAST(size_t, argc));
-	for (auto x = 0; x < argc; x++)
-		args.push_back(argv[x]);
-
-	if (argc == 1)
-	{
-		rdp_file = getRdpFile();
-		if (!rdp_file.empty())
-		{
-			args.push_back(rdp_file.data());
-		}
-	}
-
-	auto status = freerdp_client_settings_parse_command_line_ex(
-	    settings, WINPR_ASSERTING_INT_CAST(int, args.size()), args.data(), FALSE, sdl->args(),
-	    sdl->argsCount(), &SdlContext::argumentHandler, sdl);
+	const auto argc = WINPR_ASSERTING_INT_CAST(int, args.size());
+	auto status = freerdp_client_settings_parse_command_line_ex(settings, argc, args.data(), FALSE,
+	                                                            sdl->args(), sdl->argsCount(),
+	                                                            &SdlContext::argumentHandler, sdl);
 	sdl_rdp->sdl->setMetadata();
-	if (status)
+	if (control)
 	{
-		rc = freerdp_client_settings_command_line_status_print_ex(settings, status, argc, argv,
-		                                                          sdl->args());
+		/* the door says why; nothing is printed, stdout may be the door */
+		if (status)
+		{
+			error =
+			    "the arguments were refused (" + std::to_string(status) + "): the log says which";
+			return (status < 0) ? status : -1;
+		}
+		if (freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode))
+		{
+			error = "a RemoteApp (/app) does not run under /control";
+			return -1;
+		}
+		const char* host = freerdp_settings_get_string(settings, FreeRDP_ServerHostname);
+		if (!host || (strlen(host) == 0))
+		{
+			error = "no host: give /v:<host>";
+			return -1;
+		}
+		/* nothing shows: no full screen either */
+		if (!freerdp_settings_set_bool(settings, FreeRDP_Fullscreen, FALSE) ||
+		    !freerdp_settings_set_bool(settings, FreeRDP_UseMultimon, FALSE))
+			return -1;
+		sdl->setControl(control);
+	}
+	else if (status)
+	{
+		rc = freerdp_client_settings_command_line_status_print_ex(settings, status, argc,
+		                                                          args.data(), sdl->args());
 		if (freerdp_settings_get_bool(settings, FreeRDP_ListMonitors))
 		{
 			if (sdl_list_monitors(sdl) != 0)
@@ -771,11 +787,22 @@ int main(int argc, char* argv[])
 	/* the video drawn from the GPU needs SDL on EGL and GL, decided before any window */
 	sdl->decideGpuVideo();
 
-	/* Basic SDL initialization */
+	/* Basic SDL initialization; /control without a display draws off screen */
 	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS))
 	{
-		WLog_Print(sdl->getWLog(), WLOG_ERROR, "SDL_Init failed: %s", SDL_GetError());
-		return -1;
+		if (!control)
+		{
+			WLog_Print(sdl->getWLog(), WLOG_ERROR, "SDL_Init failed: %s", SDL_GetError());
+			return -1;
+		}
+		WLog_Print(sdl->getWLog(), WLOG_INFO,
+		           "/control: no display (%s), the session draws off screen", SDL_GetError());
+		if (!SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen") ||
+		    !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS))
+		{
+			error = std::string("SDL_Init failed: ") + SDL_GetError();
+			return -1;
+		}
 	}
 
 #if defined(WITH_SDL_AUDIO)
@@ -805,6 +832,8 @@ int main(int argc, char* argv[])
 	ScopeGuard guard(
 	    [&]()
 	    {
+		    if (control)
+			    control->attach(nullptr);
 		    sdl->cleanup();
 		    freerdp_del_signal_cleanup_handler(sdl->context(), sdl_term_handler);
 		    sdl_dialogs_uninit();
@@ -822,6 +851,13 @@ int main(int argc, char* argv[])
 	if (!stream_dump_register_handlers(context, CONNECTION_STATE_MCS_CREATE_REQUEST, FALSE))
 		return -1;
 
+	if (control)
+	{
+		control->attach(sdl);
+		control->starting(freerdp_settings_get_string(settings, FreeRDP_ServerHostname),
+		                  freerdp_settings_get_uint32(settings, FreeRDP_ServerPort));
+	}
+
 	if (freerdp_client_start(context) != 0)
 		return -1;
 
@@ -834,4 +870,46 @@ int main(int argc, char* argv[])
 		rc = sdl->exitCode();
 
 	return rc;
+}
+
+int main(int argc, char* argv[])
+{
+#if defined(_WIN32)
+	sdl::win32::release_transient_console();
+#endif
+
+	/* /control: no session now, a door that takes commands */
+	std::vector<std::string> rest;
+	const auto door = sdl::control::findDoor(argc, argv, rest);
+	if (door.on)
+	{
+		return sdl::control::run(
+		    argv[0], door, rest,
+		    [](std::vector<std::string>& args, sdl::control::Session& session, std::string& why)
+		    {
+			    std::vector<char*> ptrs;
+			    ptrs.reserve(args.size());
+			    for (auto& arg : args)
+				    ptrs.push_back(arg.data());
+			    return sdl_client_main(ptrs, &session, why);
+		    });
+	}
+
+	std::string rdp_file;
+	std::vector<char*> args;
+	args.reserve(WINPR_ASSERTING_INT_CAST(size_t, argc));
+	for (auto x = 0; x < argc; x++)
+		args.push_back(argv[x]);
+
+	if (argc == 1)
+	{
+		rdp_file = getRdpFile();
+		if (!rdp_file.empty())
+		{
+			args.push_back(rdp_file.data());
+		}
+	}
+
+	std::string error;
+	return sdl_client_main(args, nullptr, error);
 }

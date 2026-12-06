@@ -22,7 +22,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -70,6 +72,13 @@ class SdlOverlay
 	/** Before the session starts: send every reading to a socket at path (nullptr or empty:
 	 * the default path). @return false when the socket could not open, the reason logged */
 	[[nodiscard]] bool openIpc(const char* path);
+
+	/** a /sdl-stats-ipc line and the transport it names ("QUIC", "TCP ..."), for /control */
+	using Sink = std::function<void(const std::string& json, const std::string& transport)>;
+
+	/** Before the session starts: hand every reading to sink as well, as a socket's reader
+	 * gets it (/control) */
+	void setSink(Sink sink);
 
 	/** SDL's thread: show or hide. Shown before the session connects, it starts with it. */
 	[[nodiscard]] bool show(bool on);
@@ -160,6 +169,7 @@ class SdlOverlay
 #if !defined(__EMSCRIPTEN__)
 	/* opened before the session starts, closed with the overlay */
 	std::unique_ptr<SdlStatsIpc> _ipc;
+	Sink _sink;
 
 	/* the session thread only: the ability log's timer (added once, it outlives a reconnect)
 	 * and what it has logged of this connection */
