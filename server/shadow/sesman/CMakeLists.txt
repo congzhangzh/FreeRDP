@@ -19,7 +19,7 @@
 set(MODULE_NAME "freerdp-shadow-sesman")
 
 add_executable(
-  ${MODULE_NAME} sesman.c sesman_env.c sesman_env.h sesman_tcp.c sesman_tcp.h sesman_bind.c sesman_bind.h
+  ${MODULE_NAME} sesman.c sesman_env.c sesman_env.h sesman_peer.c sesman_peer.h sesman_tcp.c sesman_tcp.h sesman_bind.c sesman_bind.h
                  ../shadow_bind.c ../shadow_bind.h
 )
 # --udp: FreeRDP's UDP listener in the session manager, relaying each tunnel to the user's

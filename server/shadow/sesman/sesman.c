@@ -57,6 +57,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -65,6 +66,7 @@
 
 #include "sesman_bind.h"
 #include "sesman_env.h"
+#include "sesman_peer.h"
 #include "sesman_tcp.h"
 #if defined(WITH_SESMAN_QUIC)
 #include "sesman_quic.h"
@@ -934,6 +936,59 @@ static bool server_replaced(int fd, const struct passwd* pw)
 	return WIFEXITED(status) && (WEXITSTATUS(status) == 1);
 }
 
+/* the process behind a unix socket (the shadow server), 0 when unknown */
+static pid_t peer_pid(int fd)
+{
+	struct ucred cred = { 0 };
+	socklen_t len = sizeof(cred);
+	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0)
+		return 0;
+	return cred.pid;
+}
+
+/* A shadow server that crashed keeps its listening socket while its core dump is written (see
+ * sesman_peer.h): a client handed to it would wait for nothing. Its dump gets DUMP_GRACE_S, then
+ * the unit is killed, which ends the dump (SIGKILL is the one signal a dumping process takes): no
+ * core of it is kept, and the log says so. True once that process is gone. */
+#define DUMP_GRACE_S 10
+#define PEER_CHECK_MS 250u
+
+static bool peer_gone_within(pid_t pid, unsigned ms)
+{
+	for (unsigned x = 0; x < ms / PEER_CHECK_MS; x++)
+	{
+		if (sesman_peer_state(NULL, pid) == SESMAN_PEER_GONE)
+			return true;
+		usleep(PEER_CHECK_MS * 1000u);
+	}
+	return sesman_peer_state(NULL, pid) == SESMAN_PEER_GONE;
+}
+
+static bool stop_crashed(const struct passwd* pw, const char* machine, pid_t pid)
+{
+	logmsg("the shadow server of %s (pid %d) crashed and is writing a core dump: waiting up to "
+	       "%d s for it",
+	       pw->pw_name, (int)pid, DUMP_GRACE_S);
+	if (peer_gone_within(pid, DUMP_GRACE_S * 1000u))
+	{
+		logmsg("the shadow server of %s (pid %d) is gone, its core dump written", pw->pw_name,
+		       (int)pid);
+		return true;
+	}
+
+	logmsg("the core dump of the shadow server of %s (pid %d, unit %s) took over %d s: killing "
+	       "the unit (SIGKILL), so no core of it is kept",
+	       pw->pw_name, (int)pid, SHADOW_UNIT ".service", DUMP_GRACE_S);
+	char* killUnit[] = { "systemctl",        (char*)machine, "--user", "kill",
+		                 "--signal=SIGKILL", SHADOW_UNIT,    NULL };
+	if (!run(killUnit))
+		logmsg("could not kill the unit %s of %s", SHADOW_UNIT ".service", pw->pw_name);
+	if (peer_gone_within(pid, 5000u))
+		return true;
+	logmsg("the shadow server of %s (pid %d) is still there after SIGKILL", pw->pw_name, (int)pid);
+	return false;
+}
+
 static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop desktop)
 {
 	char path[128];
@@ -943,6 +998,17 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	snprintf(machine, sizeof(machine), "--machine=%s@.host", pw->pw_name);
 
 	int fd = connect_unix(path);
+	if (fd >= 0)
+	{
+		const pid_t pid = peer_pid(fd);
+		if (sesman_peer_state(NULL, pid) == SESMAN_PEER_DUMPING)
+		{
+			close(fd);
+			if (!stop_crashed(pw, machine, pid))
+				return -1;
+			fd = -1;
+		}
+	}
 	if (fd >= 0)
 	{
 		if (!server_replaced(fd, pw))
@@ -1046,9 +1112,16 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
  * the shadow server while the shadow server's client thread waited to write to us (it reads its
  * socket only between its writes): neither went on again, the client's leaving went unseen, and
  * the shadow server kept that client with its encoders and sound buffers, and waited for it in
- * every capture round. A side that takes nothing for RELAY_STALL_MS ends the connection. */
+ * every capture round. A side that takes nothing for RELAY_STALL_MS ends the connection.
+ *
+ * The shadow server is watched too, by its process (it is no child of ours, see sesman_peer.h):
+ * one that exited ends the connection once what it sent is passed on (RELAY_DRAIN_MS at most:
+ * a process it started may hold its socket), and one that crashed and is writing its core dump
+ * ends it at once, since it sends nothing more and its socket stays open until the dump is
+ * done (up to 5 min). The client sees the connection end now and reconnects. */
 #define RELAY_BUF (256u * 1024u)
 #define RELAY_STALL_MS 30000u
+#define RELAY_DRAIN_MS 1000u
 
 typedef struct
 {
@@ -1076,20 +1149,32 @@ static bool again(void)
 	return (errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR);
 }
 
-/* a: the client, b: the shadow server */
-static void relay(int a, int b)
+/* a pidfd: readable once the process has exited (Linux 5.3); -1 without one */
+static int pidfd_of(pid_t pid)
+{
+#if defined(SYS_pidfd_open)
+	if (pid > 0)
+		return (int)syscall(SYS_pidfd_open, pid, 0);
+#else
+	(void)pid;
+#endif
+	return -1;
+}
+
+/* a: the client, b: the shadow server, its process peer (watched when watch; pidfd -1 without
+ * one) */
+static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
 {
 	/* in[x] holds what fds[x] sent, for fds[1 - x]; one connection per process */
 	static RelayBuffer in[2];
 	static const char* const names[2] = { "client", "shadow server" };
 	const int fds[2] = { a, b };
-
-	if (!set_nonblocking(a) || !set_nonblocking(b))
-		return;
+	uint64_t checked = now_ms();
+	uint64_t exited = 0; /* when the server's process ended, 0 while it runs */
 
 	for (;;)
 	{
-		struct pollfd p[2] = { { .fd = a }, { .fd = b } };
+		struct pollfd p[3] = { { .fd = a }, { .fd = b }, { .fd = pidfd, .events = POLLIN } };
 		for (int x = 0; x < 2; x++)
 		{
 			if (in[x].end < RELAY_BUF)
@@ -1098,11 +1183,35 @@ static void relay(int a, int b)
 				p[x].events |= POLLOUT;
 		}
 
-		const int rc = poll(p, 2, 1000);
+		const int rc = poll(p, 3, (int)PEER_CHECK_MS);
 		if ((rc < 0) && (errno != EINTR))
 			return;
 
 		const uint64_t now = now_ms();
+		if (watch && (exited == 0) &&
+		    (((pidfd >= 0) && (p[2].revents & POLLIN)) || (now - checked >= PEER_CHECK_MS)))
+		{
+			checked = now;
+			const SesmanPeerState state = ((pidfd >= 0) && (p[2].revents & POLLIN))
+			                                  ? SESMAN_PEER_GONE
+			                                  : sesman_peer_state(NULL, peer);
+			if (state == SESMAN_PEER_DUMPING)
+			{
+				logmsg("the shadow server (pid %d) crashed and is writing a core dump: closed",
+				       (int)peer);
+				return;
+			}
+			if (state == SESMAN_PEER_GONE)
+			{
+				exited = now;
+				pidfd = -1; /* readable for good now: closed by relay() */
+			}
+		}
+		if ((exited != 0) && (now - exited >= RELAY_DRAIN_MS))
+		{
+			logmsg("the shadow server (pid %d) exited, its socket still open: closed", (int)peer);
+			return;
+		}
 		for (int x = 0; (rc > 0) && (x < 2); x++)
 		{
 			if (p[x].revents & POLLNVAL)
@@ -1162,6 +1271,21 @@ static void relay(int a, int b)
 			}
 		}
 	}
+}
+
+/* a: the client, b: the shadow server */
+static void relay(int a, int b)
+{
+	if (!set_nonblocking(a) || !set_nonblocking(b))
+		return;
+
+	/* nobody to watch: a server in a PID namespace we cannot see, a /proc that hides it */
+	const pid_t peer = peer_pid(b);
+	const bool watch = (peer > 0) && (sesman_peer_state(NULL, peer) != SESMAN_PEER_GONE);
+	const int pidfd = watch ? pidfd_of(peer) : -1;
+	relay_loop(a, b, peer, watch, pidfd);
+	if (pidfd >= 0)
+		close(pidfd);
 }
 
 /* The shadow server sets these on a client's socket, but behind us it has a unix socket:
