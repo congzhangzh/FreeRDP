@@ -3,6 +3,41 @@
 Status: design agreed 2026-12-06 (v3). This file lives with the code and is updated at every step. The table in §6 holds
 the expected result next to the measured one.
 
+## Summary: the best codec by content (read this first)
+
+Marks: ✅ measured (2026-12-06) · 🔎 from vendor documentation or inferred · ❓ not measured yet.
+
+**Two words first.**
+- **Chroma** (how much colour detail): **4:2:0** keeps colour at a quarter of the resolution. Fine for video, since
+  cameras and films are 4:2:0 at the source, but coloured text and thin coloured lines smear. **4:4:4** keeps full colour
+  on every pixel: sharp text, UI and CAD.
+- **Bit depth** (steps per colour): **8-bit** = 256 steps, which is what a normal desktop is (sRGB, 8 bits per channel).
+  **10-bit** = 1024 steps: it pays only for HDR, colour grading or wide smooth gradients (banding). On an 8-bit desktop
+  it shows nothing more and costs decode time and hardware reach.
+
+| Content | Best choice (codec · chroma · depth) | Why | Bit-depth tip (10 or 8) | Where it is weak |
+|---|---|---|---|---|
+| **Video, motion** (films, web video, games in the session) | **AV1 · 4:2:0 · 8-bit** | Video is 4:2:0 at the source, so 4:4:4 adds nothing. AV1 compresses best of the codecs GPUs decode 🔎. Hardware decode on RTX 5070 Laptop ✅ (2.37 ms/frame at 1080p), Apple M5 ✅, Intel Xe+ / AMD RDNA2+ 🔎 | **8-bit.** 10-bit only when the source itself is 10-bit or HDR: it decodes in hardware on the RTX (3.19 ms ✅) and the M5 ✅, but costs about 35 % more decode time on the RTX and adds nothing for an 8-bit source | No AV1 decoder (older GPUs): use **HEVC 4:2:0 8-bit** |
+| **Text, UI, professional work** (code, office, CAD, coloured text) | **HEVC · 4:4:4 · 8-bit** | The **only 4:4:4 form that GPUs decode**: RTX 5070 Laptop ✅ (4.10 ms), Apple M5 ✅, Intel Ice Lake+ 🔎. AV1 4:4:4 is as sharp but **no vendor decodes it in hardware** (the RTX has no AV1 Profile 1 decoder ✅, the M5 refuses it ✅) | **8-bit.** 10-bit 4:4:4 also decodes in hardware on the RTX (4.15 ms ✅) and the M5 ✅: use it only for HDR or colour-critical work (photo, grading) | **AMD: no HEVC 4:4:4 decoder** 🔎 → AV1 4:4:4 8-bit in software (dav1d, 6.9 ms on a laptop CPU ✅) |
+| **Bandwidth-sensitive** (thin or far links), strong CPUs at both ends | **AV2 · 4:4:4 · 8-bit** | The smallest stream 🔎 (AV1's successor; bit rate against AV1 not measured yet ❓). **CPU only at both ends**: no GPU decodes or encodes AV2 ✅, and libavm is the slowest encoder we have | **8-bit only today**: AV2 10-bit is not built yet | A laptop on battery, a weak CPU: use **AV1 4:4:4 8-bit** (dav1d) instead |
+| **Microsoft clients** (mstsc, Windows App) | **H.264 · 4:2:0 · 8-bit** | The one codec every Microsoft client takes; kept for interoperability, encoded on the GPU | **8-bit only**: no GPU decodes H.264 10-bit 🔎 | Blurry coloured text (4:2:0) |
+| **An older low-power client** (Celeron J3455 1.5 GHz, Intel HD 500) | **Today: HEVC · 4:4:4 · 8-bit in software** for text (13.4 ms at 720p ✅); **AV1 · 4:2:0 · 8-bit** (dav1d 13.3 ms ✅) or HEVC 4:2:0 8-bit (software 13.9 ms ✅) for video | Its GPU decodes only H.264 and HEVC 4:2:0 8/10-bit ✅: **no HEVC 4:4:4, no AV1**. Today its hardware path is **slower** than software, because every picture is copied back from the GPU: HEVC 4:2:0 8-bit 49.3 ms hardware vs 13.9 ms software ✅. Zero-copy display (planned) should make HEVC 4:2:0 8-bit in hardware the winner 🔎 | **8-bit, firmly.** HEVC 10-bit: 104.3 ms in hardware, 12.4 ms in software ✅: 10-bit buys nothing here | 1080p has 2.25× the pixels of 720p: about 30 ms a frame in software 🔎, near its limit. No AV2 (too heavy for this CPU 🔎) |
+
+The server's default order **HEVC → AV1 → AV2** (§3.3) follows from this: HEVC 4:4:4 is the one sharp form that GPUs
+decode, AV1 is next, and AV2 is last because no hardware decodes it.
+
+**Hardware decode by GPU, measured 2026-12-06** (1080p for the RTX; 720p for the Intel HD 500):
+
+| GPU | HEVC 4:2:0 8 / 10 | HEVC 4:4:4 8 / 10 | AV1 4:2:0 8 / 10 | AV1 4:4:4 | AV2 |
+|---|---|---|---|---|---|
+| **NVIDIA RTX 5070 Laptop** (Windows, D3D11VA) | ✅ 2.25 / ✅ 3.09 ms | ✅ 4.10 / ✅ 4.15 ms | ✅ 2.37 / ✅ 3.19 ms | ❌ none (dav1d 6.9 ms) | ❌ none |
+| **AMD Radeon 610M** | ❓ | ❌ 🔎 (AMD has no HEVC 4:4:4) | ✅ / ❓ | ❌ 🔎 | ❌ |
+| **Apple M5** (VideoToolbox, hardware required) | 🔎 / ✅ | ✅ / ✅ | ✅ / ✅ | ❌ refused | ❌ 🔎 |
+| **Intel HD 500** (VA-API) | ✅ / ✅ (slower than software today) | ❌ (no profile) | ❌ none | ❌ | ❌ |
+
+Not measured yet: AV2 bit rate against AV1, the Radeon 610M's HEVC rows, the M5's HEVC 4:2:0 8-bit, and 1080p on the
+Intel HD 500.
+
 ## 1. Goal
 
 One design covers encoding and decoding on Windows, Linux and macOS, in the client and in the server. Its complexity
@@ -178,3 +213,4 @@ Measured against the rules above, before any change:
 | 2026-12-06 | The lists in code (§3.2): FORMS, BACKEND_ORDER and SERVER_CODEC_ORDER in `codec_system.c`, overridable at run time; decoding reads its order from them; Linux decoding now tries VA-API before NVIDIA's NVDEC. The client's `/codec-list` lists all 14 forms in every build, each backend in the one label, a missing backend as "not in this build", AV2 10-bit as "not implemented yet" |
 | 2026-12-06 | The server's encoders follow the lists too: H.264 and HEVC encoders are tried as list 2 orders them (hardware round, then software); on Windows Microsoft's software H.264 encoder now comes after OpenH264 and libavcodec. The server's `/codec-list` lists all 14 forms with every encoder of the order and its answer, the software round included, and exits 0 (it exited 47). The AV1 encoders' per-form answers and the server's codec order come next |
 | 2026-12-06 | AV1's GPU encoders (D3D12, Media Foundation, VA-API) answer per form in the server's `/codec-list` (4:2:0 8-bit only, the quality floor, a device that opens) and are passed by when an override leaves them out of list 2; D3D12 AV1 is no longer hidden. The server's default codec order is list 3, HEVC → AV1 → AV2, then the others (it was AV2 → AV1 → HEVC); it ranks only, and with the default `/gfx-client-order` the client still picks the capability set |
+| 2026-12-06 | Summary: the best codec by content, with the chroma and bit-depth tips, and hardware decode by GPU, measured 2026-12-06 |
