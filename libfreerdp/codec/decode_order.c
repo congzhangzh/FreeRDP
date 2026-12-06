@@ -29,6 +29,7 @@
 
 #include <freerdp/log.h>
 #include <freerdp/codec/decode_order.h>
+#include <freerdp/codec/codec_system.h>
 
 #include "h264.h"
 
@@ -73,37 +74,8 @@ static const struct
 	{ FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE, "VideoToolbox-software", H264 | HEVC, FALSE, FALSE },
 };
 
-/* The software decoders every platform tries after its hardware ones, third-party first. */
-#define SOFTWARE                                                             \
-	FREERDP_DECODER_FFMPEG, FREERDP_DECODER_OPENH264, FREERDP_DECODER_DAV1D, \
-	    FREERDP_DECODER_LIBAOM, FREERDP_DECODER_LIBAVM, FREERDP_DECODER_DAV2D
-
-/* Windows (Boss Cong, 2026-12-04, from the step 0 runs on an RTX 5070 Laptop + AMD 610M):
- * D3D11VA first: as fast as NVDEC to system memory (within 0.2 ms) and it covers every profile
- * NVDEC does for RDP, so no vendor SDK; D3D12VA after it (no gain, FFmpeg 8.1.3 has no HEVC 4:4:4
- * for it, H.264 and AV1 broken on the AMD 610M: probing must catch that); a vendor's hardware
- * Media Foundation decoder, then Microsoft's given a D3D11 device (hardware only when its
- * pictures are GPU textures; slower to system memory than D3D11VA); the software decoders;
- * Microsoft's Media Foundation decoder on the CPU last. */
-static const FREERDP_DECODER_ID orderWindows[] = { FREERDP_DECODER_D3D11VA,
-	                                               FREERDP_DECODER_D3D12VA,
-	                                               FREERDP_DECODER_MF_VENDOR,
-	                                               FREERDP_DECODER_MF_MICROSOFT,
-	                                               SOFTWARE,
-	                                               FREERDP_DECODER_MF_SOFTWARE };
-
-/* macOS: VideoToolbox with hardware required, the software decoders, VideoToolbox's own software
- * decoder last. */
-static const FREERDP_DECODER_ID orderMacOS[] = { FREERDP_DECODER_VIDEOTOOLBOX, SOFTWARE,
-	                                             FREERDP_DECODER_VIDEOTOOLBOX_SOFTWARE };
-
-/* Linux: NVDEC on NVIDIA, VA-API on Intel and AMD, the software decoders. */
-static const FREERDP_DECODER_ID orderLinux[] = { FREERDP_DECODER_NVDEC, FREERDP_DECODER_VAAPI,
-	                                             SOFTWARE };
-
-static const FREERDP_DECODER_ID orderAndroid[] = { FREERDP_DECODER_MEDIACODEC, SOFTWARE };
-
-static const FREERDP_DECODER_ID orderBrowser[] = { FREERDP_DECODER_WEBCODECS, SOFTWARE };
+/* The order itself is list 2 of the codec system (codec_system.c, BACKEND_ORDER): one string
+ * per platform and round, the names of the table above. */
 
 static size_t decoder_index(FREERDP_DECODER_ID id)
 {
@@ -134,55 +106,57 @@ static BOOL profile_valid(const FREERDP_VIDEO_PROFILE* profile)
 	}
 }
 
+FREERDP_DECODER_ID freerdp_decoder_from_name(const char* name, BOOL* hardware)
+{
+	if (!name)
+		return FREERDP_DECODER_NONE;
+	for (size_t x = 0; x < ARRAYSIZE(decoders); x++)
+	{
+		if (_stricmp(decoders[x].name, name) == 0)
+		{
+			if (hardware)
+				*hardware = decoders[x].hardware;
+			return decoders[x].id;
+		}
+	}
+	return FREERDP_DECODER_NONE;
+}
+
 size_t freerdp_decode_order(FREERDP_DECODE_PLATFORM platform, const FREERDP_VIDEO_PROFILE* profile,
                             FREERDP_DECODER_ENTRY* entries, size_t max)
 {
-	const FREERDP_DECODER_ID* order = nullptr;
-	size_t length = 0;
-	switch (platform)
-	{
-		case FREERDP_DECODE_PLATFORM_WINDOWS:
-			order = orderWindows;
-			length = ARRAYSIZE(orderWindows);
-			break;
-		case FREERDP_DECODE_PLATFORM_MACOS:
-			order = orderMacOS;
-			length = ARRAYSIZE(orderMacOS);
-			break;
-		case FREERDP_DECODE_PLATFORM_LINUX:
-			order = orderLinux;
-			length = ARRAYSIZE(orderLinux);
-			break;
-		case FREERDP_DECODE_PLATFORM_ANDROID:
-			order = orderAndroid;
-			length = ARRAYSIZE(orderAndroid);
-			break;
-		case FREERDP_DECODE_PLATFORM_BROWSER:
-			order = orderBrowser;
-			length = ARRAYSIZE(orderBrowser);
-			break;
-		default:
-			return 0;
-	}
 	if (!profile_valid(profile))
 		return 0;
 
+	/* the hardware round, then the software round: list 2's strings */
 	size_t count = 0;
-	for (size_t x = 0; x < length; x++)
+	for (int round = FREERDP_CODEC_ROUND_HARDWARE; round <= FREERDP_CODEC_ROUND_SOFTWARE; round++)
 	{
-		const size_t d = decoder_index(order[x]);
-		WINPR_ASSERT(d < ARRAYSIZE(decoders));
-		if ((decoders[d].codecs & CODEC_BIT(profile->codec)) == 0)
-			continue;
-		if (entries && (count < max))
+		const char* list =
+		    freerdp_codec_backend_order(platform, FREERDP_CODEC_DECODE, (FREERDP_CODEC_ROUND)round);
+		for (const char* p = list; p && *p;)
 		{
-			FREERDP_DECODER_ENTRY* e = &entries[count];
-			e->id = decoders[d].id;
-			e->name = decoders[d].name;
-			e->hardware = decoders[d].hardware;
-			e->needsProof = decoders[d].needsProof;
+			const char* comma = strchr(p, ',');
+			const size_t n = comma ? (size_t)(comma - p) : strlen(p);
+			char name[64] = WINPR_C_ARRAY_INIT;
+			if (n < sizeof(name))
+				memcpy(name, p, n);
+			p += n + (comma ? 1 : 0);
+			const size_t d = decoder_index(freerdp_decoder_from_name(name, nullptr));
+			if (d >= ARRAYSIZE(decoders))
+				continue; /* checked when a list is set: never for the built-in ones */
+			if ((decoders[d].codecs & CODEC_BIT(profile->codec)) == 0)
+				continue;
+			if (entries && (count < max))
+			{
+				FREERDP_DECODER_ENTRY* e = &entries[count];
+				e->id = decoders[d].id;
+				e->name = decoders[d].name;
+				e->hardware = decoders[d].hardware;
+				e->needsProof = decoders[d].needsProof;
+			}
+			count++;
 		}
-		count++;
 	}
 	return count;
 }

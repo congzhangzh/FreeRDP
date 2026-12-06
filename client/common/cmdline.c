@@ -50,6 +50,7 @@
 #include <freerdp/channels/remdesk.h>
 #include <freerdp/channels/rdpsnd.h>
 #include <freerdp/channels/rdpecam.h>
+#include <freerdp/codec/codec_system.h>
 #if defined(WITH_GFX_AV1)
 #include <freerdp/codec/av1.h>
 #if defined(WITH_GFX_AV2)
@@ -2078,23 +2079,27 @@ static BOOL freerdp_client_print_camera_list(void)
 #endif
 }
 
-#if defined(WITH_GFX_AV1)
-/* /codec-list: "HEVC 4:4:4 decoders, in order:" then "  - D3D11VA: yes, NVIDIA ..." or
- * "  - MediaFoundation: no, no 4:4:4 output (IYUV, NV12 only)" */
-static void print_decoders(const char* title, const FREERDP_DECODE_PROBE_RESULT* results,
-                           size_t count, size_t max)
+/* /codec-list: one section per form of the support set (docs/codec-system.md, list 1), its
+ * decoders in the order a session tries them, hardware round then software round, each in the
+ * one label: "HEVC 4:4:4 10-bit (form 6) decoders, in order:" then
+ * "  - D3D11VA (hardware): yes, NVIDIA ..." or "  - dav2d (software): no, not in this build".
+ * No line starts with a digit: those are the devices of /codec-first above. */
+static void print_form_decoders(const FREERDP_CODEC_FORM* form)
 {
-	printf("%s decoders, in order:\n", title);
+	FREERDP_DECODE_PROBE_RESULT results[32] = WINPR_C_ARRAY_INIT;
+	const size_t count = freerdp_codec_decode_probe_form(form, results, ARRAYSIZE(results));
+	printf("%s (form %" PRIu32 ") decoders, in order:\n", form->name, form->number);
 	if (count == 0)
-		printf("  none in this build\n");
-	for (size_t x = 0; (x < count) && (x < max); x++)
+		printf("  none for this platform\n");
+	for (size_t x = 0; (x < count) && (x < ARRAYSIZE(results)); x++)
 	{
 		const FREERDP_DECODE_PROBE_RESULT* r = &results[x];
-		printf("  - %s (%s): %s%s%s\n", r->entry.name, r->entry.hardware ? "hardware" : "software",
+		char label[128] = WINPR_C_ARRAY_INIT;
+		printf("  - %s: %s%s%s\n",
+		       freerdp_codec_label(r->entry.name, r->entry.hardware, nullptr, label, sizeof(label)),
 		       r->takes ? "yes" : "no", r->text[0] ? ", " : "", r->text);
 	}
 }
-#endif
 
 WINPR_ATTR_NODISCARD
 
@@ -2195,10 +2200,10 @@ static int evaluate_result(int argc, char* argv[], int rc, rdpSettings* settings
 			return COMMAND_LINE_ERROR;
 		}
 	}
-#if defined(WITH_GFX_AV1)
 	arg = CommandLineFindArgumentA(largs, "codec-list");
 	if (arg && (arg->Flags & COMMAND_LINE_ARGUMENT_PRESENT))
 	{
+#if defined(WITH_GFX_AV1)
 		size_t count = 0;
 		char** list = freerdp_av1_hardware_list(FALSE, &count);
 		if (!list)
@@ -2208,51 +2213,14 @@ static int evaluate_result(int argc, char* argv[], int rc, rdpSettings* settings
 		for (size_t x = 0; x < count; x++)
 			printf("%s\n", list[x]);
 		freerdp_av1_hardware_list_free(list, count);
-
-		/* then every decoder of each codec, in the order a session tries them, with its answer
-		 * (the same probe): no line starts with a digit, those are the devices above */
-		FREERDP_DECODE_PROBE_RESULT results[32] = WINPR_C_ARRAY_INIT;
-#if defined(WITH_GFX_H264)
-		print_decoders("H.264 (AVC420, AVC444)", results,
-		               h264_decoder_probe_all(FALSE, FALSE, 8, results, ARRAYSIZE(results)),
-		               ARRAYSIZE(results));
 #endif
-#if defined(WITH_GFX_AZURE)
-		for (size_t x = 0; x < 4; x++)
-		{
-			const BOOL i444 = (x & 1) != 0;
-			const UINT32 depth = (x & 2) ? 10 : 8;
-			char title[32] = WINPR_C_ARRAY_INIT;
-			(void)_snprintf(title, sizeof(title), "HEVC%s%s", i444 ? " 4:4:4" : "",
-			                (depth > 8) ? " 10-bit" : "");
-			print_decoders(title, results,
-			               h264_decoder_probe_all(TRUE, i444, depth, results, ARRAYSIZE(results)),
-			               ARRAYSIZE(results));
-		}
-#endif
-		/* "AV1", "AV1 4:4:4", "AV1 10-bit", "AV1 4:4:4 10-bit": the same titles as HEVC's */
-		for (size_t x = 0; x < 4; x++)
-		{
-			const UINT32 chroma = (x & 1) ? 444 : 420;
-			const UINT32 depth = (x & 2) ? 10 : 8;
-			char title[32] = WINPR_C_ARRAY_INIT;
-			(void)_snprintf(title, sizeof(title), "AV1%s%s", (chroma == 444) ? " 4:4:4" : "",
-			                (depth > 8) ? " 10-bit" : "");
-			print_decoders(title, results,
-			               freerdp_av1_decoder_probe_depth(chroma, depth, results,
-			                                               ARRAYSIZE(results)),
-			               ARRAYSIZE(results));
-		}
-#if defined(WITH_GFX_AV2)
-		print_decoders("AV2", results,
-		               freerdp_av2_decoder_probe_all(420, results, ARRAYSIZE(results)),
-		               ARRAYSIZE(results));
-		print_decoders("AV2 4:4:4", results,
-		               freerdp_av2_decoder_probe_all(444, results, ARRAYSIZE(results)),
-		               ARRAYSIZE(results));
-#endif
+		/* then every form, every decoder of its order with its answer (the same probe a
+		 * session uses); a decoder this build lacks says so */
+		const FREERDP_CODEC_FORM* forms = nullptr;
+		const size_t nforms = freerdp_codec_forms(&forms);
+		for (size_t x = 0; forms && (x < nforms); x++)
+			print_form_decoders(&forms[x]);
 	}
-#endif
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	arg = CommandLineFindArgumentA(largs, "tune-list");
 	WINPR_ASSERT(arg);
@@ -6161,11 +6129,11 @@ static int parse_command_line(rdpSettings* settings, const COMMAND_LINE_ARGUMENT
 			if (!freerdp_settings_set_string(settings, FreeRDP_GfxCodecFirst, arg->Value))
 				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
+#endif
 		CommandLineSwitchCase(arg, "codec-list")
 		{
 			/* printed with the other lists, see evaluate_result */
 		}
-#endif
 		CommandLineSwitchCase(arg, "rfx-mode")
 		{
 			if (!arg->Value)

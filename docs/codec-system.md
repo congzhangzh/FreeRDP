@@ -51,6 +51,13 @@ Vendor SDKs: only NVIDIA's, and only last in the Linux hardware round. On Linux,
 and Vulkan Video encode is young and missing on older systems. Intel and AMD GPUs reach VA-API first. Windows and macOS
 use no vendor SDK; on macOS, VideoToolbox is the vendor's own path.
 
+In the code the lists are strings in `libfreerdp/codec/codec_system.c`, one per OS, direction and round, so a change
+is one edit there. A run can replace them without a rebuild, through `freerdp_codec_order_override()` or the
+`FREERDP_CODEC_ORDER` environment variable, for example
+`FREERDP_CODEC_ORDER="decode-hardware=NVDEC;decode-software=libaom,dav1d;server=AV1,HEVC,AV2"`. Each key replaces
+its whole list; a name that is not a backend of that round, or not a codec, leaves every list as it was and says
+why.
+
 ### 3.3 SERVER_CODEC_ORDER
 
 HEVC → AV1 → AV2. The AV2 family comes last.
@@ -167,3 +174,5 @@ Measured against the rules above, before any change:
 | 2026-12-06 | v3: one hardware/software label style in every list, overlay, JSON and the control door (§4) |
 | 2026-12-06 | v2: D3D12 AV1 encode IS built on Windows; the gap is that `/codec-list` hides it (§7.3); whether it opens at run time is still to be proven (§6 rows 7-8) |
 | 2026-12-06 | Code audit (§7.1): the gaps against rules 1-4, the order and the labels, before any change; §6 note on rows 4-6, 8, 12, 14 |
+| 2026-12-06 | Never a lower form, server side: a form the client named (HEVC 10-bit, HEVC 4:4:4, AV1 10-bit) is sent or the session is refused with the reason; a depth the client left open may still fall to 8-bit, with an INFO line. The client shows the reason in its strict dialog (exit code 162) and does not reconnect |
+| 2026-12-06 | The lists in code (§3.2): FORMS, BACKEND_ORDER and SERVER_CODEC_ORDER in `codec_system.c`, overridable at run time; decoding reads its order from them; Linux decoding now tries VA-API before NVIDIA's NVDEC. The client's `/codec-list` lists all 14 forms in every build, each backend in the one label, a missing backend as "not in this build", AV2 10-bit as "not implemented yet" |

@@ -24,6 +24,7 @@
 #include <winpr/wlog.h>
 
 #include <freerdp/codec/decode_order.h>
+#include <freerdp/codec/codec_system.h>
 
 #define MAX_ENTRIES 32
 
@@ -152,12 +153,12 @@ static void test_orders(void)
 	ORDER_IS(FREERDP_DECODE_PLATFORM_MACOS, &av1, FREERDP_DECODER_VIDEOTOOLBOX,
 	         FREERDP_DECODER_DAV1D, FREERDP_DECODER_LIBAOM);
 
-	/* Linux: NVDEC → VA-API → software */
-	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &h264, FREERDP_DECODER_NVDEC, FREERDP_DECODER_VAAPI,
+	/* Linux: VA-API (Intel, AMD) → NVIDIA's own kit last → software (codec system, list 2) */
+	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &h264, FREERDP_DECODER_VAAPI, FREERDP_DECODER_NVDEC,
 	         FREERDP_DECODER_FFMPEG, FREERDP_DECODER_OPENH264);
-	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &hevc, FREERDP_DECODER_NVDEC, FREERDP_DECODER_VAAPI,
+	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &hevc, FREERDP_DECODER_VAAPI, FREERDP_DECODER_NVDEC,
 	         FREERDP_DECODER_FFMPEG);
-	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &av1, FREERDP_DECODER_NVDEC, FREERDP_DECODER_VAAPI,
+	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &av1, FREERDP_DECODER_VAAPI, FREERDP_DECODER_NVDEC,
 	         FREERDP_DECODER_DAV1D, FREERDP_DECODER_LIBAOM);
 	ORDER_IS(FREERDP_DECODE_PLATFORM_LINUX, &av2, FREERDP_DECODER_LIBAVM, FREERDP_DECODER_DAV2D);
 
@@ -562,6 +563,90 @@ static void test_skip(void)
 	CHECK(SetEnvironmentVariableA("FREERDP_DECODER_SKIP", nullptr));
 }
 
+/* the codec system's lists: 14 forms, list 2 as strings, overrides checked whole, one label */
+static void test_codec_system(void)
+{
+	const FREERDP_CODEC_FORM* forms = nullptr;
+	CHECK(freerdp_codec_forms(&forms) == 14);
+	for (size_t x = 0; forms && (x < 14); x++)
+		CHECK(forms[x].number == x + 1);
+	CHECK(forms && forms[1].avc444 && (forms[1].profile.codec == FREERDP_VIDEO_CODEC_H264));
+	CHECK(forms && (forms[13].profile.codec == FREERDP_VIDEO_CODEC_AV2) &&
+	      (forms[13].profile.chroma == 444) && (forms[13].profile.bitDepth == 10));
+
+	CHECK(strcmp(freerdp_codec_server_order(), "HEVC,AV1,AV2") == 0);
+	CHECK(strcmp(freerdp_codec_backend_order(FREERDP_DECODE_PLATFORM_LINUX, FREERDP_CODEC_DECODE,
+	                                         FREERDP_CODEC_ROUND_HARDWARE),
+	             "VA-API,NVDEC") == 0);
+
+	char why[256] = WINPR_C_ARRAY_INIT;
+	/* a wrong list changes nothing and says why */
+	CHECK(!freerdp_codec_order_override("decode-hardware=dav1d", why, sizeof(why)));
+	CHECK(strstr(why, "software decoder") != nullptr);
+	CHECK(!freerdp_codec_order_override("decode-software=VA-API", why, sizeof(why)));
+	CHECK(!freerdp_codec_order_override("decode-hardware=Nope", why, sizeof(why)));
+	CHECK(strstr(why, "\"Nope\"") != nullptr);
+	CHECK(!freerdp_codec_order_override("server=HEVC,VP9", why, sizeof(why)));
+	CHECK(!freerdp_codec_order_override("encode=x", why, sizeof(why)));
+	CHECK(!freerdp_codec_order_override("decode-hardware", why, sizeof(why)));
+	CHECK(!freerdp_codec_order_override("server=HEVC,,AV1", why, sizeof(why)));
+	/* the second key is wrong: the first is not applied either */
+	CHECK(!freerdp_codec_order_override("server=AV1;decode-hardware=dav1d", why, sizeof(why)));
+	CHECK(strcmp(freerdp_codec_server_order(), "HEVC,AV1,AV2") == 0);
+
+	/* a right one: the native platform's order follows it, other platforms keep theirs */
+	const FREERDP_DECODE_PLATFORM native = freerdp_decode_platform_native();
+	const FREERDP_VIDEO_PROFILE av1 = profile(FREERDP_VIDEO_CODEC_AV1, 420, 8);
+	CHECK(freerdp_codec_order_override(
+	    "decode-hardware=;decode-software=libaom,dav1d;server=AV1,HEVC", why, sizeof(why)));
+	CHECK(strcmp(freerdp_codec_server_order(), "AV1,HEVC") == 0);
+	if (native == FREERDP_DECODE_PLATFORM_LINUX)
+	{
+		ORDER_IS(native, &av1, FREERDP_DECODER_LIBAOM, FREERDP_DECODER_DAV1D);
+		ORDER_IS(FREERDP_DECODE_PLATFORM_MACOS, &av1, FREERDP_DECODER_VIDEOTOOLBOX,
+		         FREERDP_DECODER_DAV1D, FREERDP_DECODER_LIBAOM);
+	}
+	/* "" restores every built-in list */
+	CHECK(freerdp_codec_order_override("", why, sizeof(why)));
+	CHECK(strcmp(freerdp_codec_server_order(), "HEVC,AV1,AV2") == 0);
+	if (native == FREERDP_DECODE_PLATFORM_LINUX)
+		ORDER_IS(native, &av1, FREERDP_DECODER_VAAPI, FREERDP_DECODER_NVDEC, FREERDP_DECODER_DAV1D,
+		         FREERDP_DECODER_LIBAOM);
+
+	BOOL hardware = TRUE;
+	CHECK(freerdp_decoder_from_name("dav1d", &hardware) == FREERDP_DECODER_DAV1D);
+	CHECK(!hardware);
+	CHECK(freerdp_decoder_from_name("va-api", &hardware) == FREERDP_DECODER_VAAPI);
+	CHECK(hardware);
+	CHECK(freerdp_decoder_from_name("Nope", nullptr) == FREERDP_DECODER_NONE);
+
+	/* the one label */
+	char label[128] = WINPR_C_ARRAY_INIT;
+	CHECK(strcmp(freerdp_codec_label("D3D11VA", TRUE, "NVIDIA GeForce RTX 5070 Laptop GPU", label,
+	                                 sizeof(label)),
+	             "D3D11VA (hardware, NVIDIA GeForce RTX 5070 Laptop GPU)") == 0);
+	CHECK(strcmp(freerdp_codec_label("D3D11VA", TRUE, nullptr, label, sizeof(label)),
+	             "D3D11VA (hardware)") == 0);
+	CHECK(strcmp(freerdp_codec_label("dav1d", FALSE, "ignored", label, sizeof(label)),
+	             "dav1d (software)") == 0);
+
+	/* every form answers for every decoder of the order; AV2 10-bit is not implemented yet */
+	for (size_t x = 0; forms && (x < 14); x++)
+	{
+		FREERDP_DECODE_PROBE_RESULT r[32] = WINPR_C_ARRAY_INIT;
+		const size_t n = freerdp_codec_decode_probe_form(&forms[x], r, ARRAYSIZE(r));
+		FREERDP_DECODER_ENTRY e[32] = WINPR_C_ARRAY_INIT;
+		CHECK(n == freerdp_decode_order(native, &forms[x].profile, e, ARRAYSIZE(e)));
+		for (size_t y = 0; (y < n) && (y < ARRAYSIZE(r)); y++)
+		{
+			CHECK(r[y].entry.id == e[y].id);
+			CHECK(r[y].takes || (r[y].text[0] != '\0'));
+			if ((x == 11) || (x == 13))
+				CHECK(!r[y].takes && strstr(r[y].text, "not implemented yet"));
+		}
+	}
+}
+
 int TestFreeRDPCodecDecodeOrder(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -579,6 +664,7 @@ int TestFreeRDPCodecDecodeOrder(int argc, char* argv[])
 	test_software_first();
 	test_choice();
 	test_skip();
+	test_codec_system();
 	if (g_failures != 0)
 	{
 		(void)fprintf(stderr, "%d checks failed\n", g_failures);
