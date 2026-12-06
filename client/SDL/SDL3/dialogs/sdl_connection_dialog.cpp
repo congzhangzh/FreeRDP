@@ -86,6 +86,38 @@ bool SDLConnectionDialog::showError(const char* fmt, ...)
 	return setTimer();
 }
 
+/* how long a notice stays when nobody closes it */
+static const Uint32 noticeMS = 15000;
+
+bool SDLConnectionDialog::showNotice(const char* fmt, ...)
+{
+	va_list ap = {};
+	va_start(ap, fmt);
+	auto rc = show(SdlConnectionDialogWrapper::MSG_NOTICE, fmt, ap);
+	va_end(ap);
+	if (!rc)
+		return rc;
+	return setTimer(noticeMS);
+}
+
+bool SDLConnectionDialog::noticeActive() const
+{
+	std::scoped_lock lock(_mux);
+	return _type_active == SdlConnectionDialogWrapper::MSG_NOTICE;
+}
+
+void SDLConnectionDialog::buttonPressed()
+{
+	/* a notice comes during the session: its button must never end it */
+	if (noticeActive())
+	{
+		std::ignore = hide();
+		return;
+	}
+	freerdp_abort_connect_context(_context);
+	std::ignore = sdl_push_quit();
+}
+
 bool SDLConnectionDialog::show()
 {
 	std::scoped_lock lock(_mux);
@@ -111,6 +143,7 @@ bool SDLConnectionDialog::updateMsg(SdlConnectionDialogWrapper::MsgType type)
 		case SdlConnectionDialogWrapper::MSG_INFO:
 		case SdlConnectionDialogWrapper::MSG_WARN:
 		case SdlConnectionDialogWrapper::MSG_ERROR:
+		case SdlConnectionDialogWrapper::MSG_NOTICE:
 			_type_active = type;
 			if (!createWindow())
 				return false;
@@ -134,6 +167,8 @@ bool SDLConnectionDialog::setModal()
 	if (_window)
 	{
 		auto sdl = get_context(_context);
+		if (!sdl)
+			return true;
 		auto parent = sdl->getFirstWindow();
 		if (!parent)
 			return true;
@@ -208,10 +243,7 @@ bool SDLConnectionDialog::handle(const SDL_Event& event)
 					case SDLK_ESCAPE:
 					case SDLK_KP_ENTER:
 						if (event.type == SDL_EVENT_KEY_UP)
-						{
-							freerdp_abort_connect_context(_context);
-							std::ignore = sdl_push_quit();
-						}
+							buttonPressed();
 						break;
 					case SDLK_TAB:
 						if (!_buttons.set_highlight_next())
@@ -247,10 +279,7 @@ bool SDLConnectionDialog::handle(const SDL_Event& event)
 				if (button)
 				{
 					if (event.type == SDL_EVENT_MOUSE_BUTTON_UP)
-					{
-						freerdp_abort_connect_context(_context);
-						std::ignore = sdl_push_quit();
-					}
+						buttonPressed();
 				}
 
 				return windowID == ev.windowID;
@@ -282,16 +311,15 @@ bool SDLConnectionDialog::handle(const SDL_Event& event)
 				switch (ev.type)
 				{
 					case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+						/* the window's own close: like its button (a notice only closes) */
 						if (windowID == ev.windowID)
-						{
-							freerdp_abort_connect_context(_context);
-							std::ignore = sdl_push_quit();
-						}
+							buttonPressed();
 						break;
 					default:
 						if (!update())
 							return false;
-						if (!setModal())
+						/* a notice never holds the session's window */
+						if (!noticeActive() && !setModal())
 							return false;
 						break;
 				}
@@ -319,7 +347,9 @@ bool SDLConnectionDialog::createWindow()
 	if (!reset(_title, widget_width, total_height))
 		return false;
 
-	if (!setModal())
+	/* a notice must not hold the session's window: not modal (still raised below) */
+	const bool notice = (_type_active == SdlConnectionDialogWrapper::MSG_NOTICE);
+	if (!notice && !setModal())
 		return false;
 
 	SDL_Color res_bgcolor;
@@ -329,6 +359,7 @@ bool SDLConnectionDialog::createWindow()
 			res_bgcolor = infocolor;
 			break;
 		case SdlConnectionDialogWrapper::MSG_WARN:
+		case SdlConnectionDialogWrapper::MSG_NOTICE:
 			res_bgcolor = warncolor;
 			break;
 		case SdlConnectionDialogWrapper::MSG_ERROR:
@@ -348,6 +379,7 @@ bool SDLConnectionDialog::createWindow()
 			res_name = "icon_info.svg";
 			break;
 		case SdlConnectionDialogWrapper::MSG_WARN:
+		case SdlConnectionDialogWrapper::MSG_NOTICE:
 			res_name = "icon_warning.svg";
 			break;
 		case SdlConnectionDialogWrapper::MSG_ERROR:
@@ -391,7 +423,7 @@ bool SDLConnectionDialog::createWindow()
 	rect.y += widget_height + vpadding;
 
 	const std::vector<int> buttonids = { 1 };
-	const std::vector<std::string> buttonlabels = { "cancel" };
+	const std::vector<std::string> buttonlabels = { notice ? "OK" : "cancel" };
 	if (!_buttons.populate(_renderer, buttonlabels, buttonids, widget_width,
 	                       total_height - widget_height - vpadding,
 	                       static_cast<Sint32>(widget_width / 2),

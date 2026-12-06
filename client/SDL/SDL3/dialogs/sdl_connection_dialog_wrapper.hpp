@@ -42,7 +42,8 @@ class SdlConnectionDialogWrapper
 		MSG_INFO,
 		MSG_WARN,
 		MSG_ERROR,
-		MSG_DISCARD
+		MSG_DISCARD,
+		MSG_NOTICE /**< during the session: "OK" only closes it, never modal, hides by itself */
 	};
 
 	explicit SdlConnectionDialogWrapper(wLog* log);
@@ -77,6 +78,10 @@ class SdlConnectionDialogWrapper
 	WINPR_ATTR_FORMAT_ARG(2, 3)
 	void showError(WINPR_FORMAT_ARG const char* fmt, ...);
 	void showError(const std::string& error);
+
+	/** A notice during the session (the server's ASTATS_PDU_NOTICE): its button only closes
+	 *  it, it does not hold the session's window, and it hides after a while */
+	void showNotice(const std::string& notice);
 
 	void show(SdlConnectionDialogWrapper::MsgType type, const std::string& msg);
 

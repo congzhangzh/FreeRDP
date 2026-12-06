@@ -50,6 +50,8 @@ class SDLConnectionDialog : public SdlWidgetList
 	[[nodiscard]] bool showWarn(WINPR_FORMAT_ARG const char* fmt, ...);
 	WINPR_ATTR_FORMAT_ARG(2, 3)
 	[[nodiscard]] bool showError(WINPR_FORMAT_ARG const char* fmt, ...);
+	WINPR_ATTR_FORMAT_ARG(2, 3)
+	[[nodiscard]] bool showNotice(WINPR_FORMAT_ARG const char* fmt, ...);
 
 	[[nodiscard]] bool show();
 	[[nodiscard]] bool hide();
@@ -93,6 +95,9 @@ class SDLConnectionDialog : public SdlWidgetList
 	std::string _title;
 	std::string _msg;
 	SdlConnectionDialogWrapper::MsgType _type_active = SdlConnectionDialogWrapper::MSG_NONE;
+	[[nodiscard]] bool noticeActive() const;
+	/* the button and the keys: abort the connection, or only close a notice */
+	void buttonPressed();
 	SDL_TimerID _timer = 0;
 	bool _running = false;
 	std::vector<widget_cfg_t> _list;

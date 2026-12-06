@@ -145,6 +145,11 @@ void SdlConnectionDialogWrapper::showWarn(const std::string& info)
 	show(MSG_WARN, info);
 }
 
+void SdlConnectionDialogWrapper::showNotice(const std::string& notice)
+{
+	show(MSG_NOTICE, notice);
+}
+
 void SdlConnectionDialogWrapper::showError(const char* fmt, ...)
 {
 	va_list ap = {};
@@ -204,6 +209,12 @@ void SdlConnectionDialogWrapper::handleShow()
 						std::ignore = _connection_dialog->showError("%s", arg.message().c_str());
 					else
 						WLog_Print(_log, WLOG_ERROR, "%s", arg.message().c_str());
+					break;
+				case SdlConnectionDialogWrapper::MSG_NOTICE:
+					if (_connection_dialog)
+						std::ignore = _connection_dialog->showNotice("%s", arg.message().c_str());
+					else
+						WLog_Print(_log, WLOG_WARN, "%s", arg.message().c_str());
 					break;
 				default:
 					break;

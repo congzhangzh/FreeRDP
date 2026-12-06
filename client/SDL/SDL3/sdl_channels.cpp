@@ -32,6 +32,15 @@
 #include "sdl_context.hpp"
 #include "sdl_disp.hpp"
 
+#include <cstring>
+#include <string>
+
+#include <freerdp/metrics.h>
+#if defined(CHANNEL_ASTATS_CLIENT)
+#include <freerdp/client/astats.h>
+#include <freerdp/channels/astats.h>
+#endif
+
 #if defined(__EMSCRIPTEN__)
 #include <atomic>
 #include <cstdint>
@@ -209,6 +218,39 @@ extern "C" EMSCRIPTEN_KEEPALIVE int freerdp_web_screens_pick(UINT32 list, const 
 #endif
 #endif
 
+#if defined(CHANNEL_ASTATS_CLIENT)
+namespace
+{
+	/* the reader the common code set (the web client's), called first */
+	pcAstatsReceived astats_received_next = nullptr;
+
+	/* The server's notice for the user (ASTATS_PDU_NOTICE: a USB device refused, an earlier
+	 * server that crashed) shows once in the connection dialog's window: one button, hidden by
+	 * its own timer, the session goes on behind it. The channel's thread: the dialog queues it
+	 * for the main thread. */
+	void sdl_astats_received(AstatsClientContext* astats, UINT16 pduType)
+	{
+		if (astats_received_next)
+			astats_received_next(astats, pduType);
+		if ((pduType != ASTATS_PDU_NOTICE) || !astats || !astats->rdpcontext ||
+		    !astats->rdpcontext->metrics)
+			return;
+		auto sdl = get_context(astats->rdpcontext);
+		if (!sdl)
+			return;
+		const std::string text = astats->rdpcontext->metrics->ServerNotice;
+		if (text.empty())
+			return;
+		auto settings = astats->rdpcontext->settings;
+		const char* title = freerdp_settings_get_string(settings, FreeRDP_WindowTitle);
+		if (!title || (strlen(title) == 0))
+			title = freerdp_settings_get_server_name(settings);
+		sdl->getDialog().setTitle("Notice from '%s'", title ? title : "the server");
+		sdl->getDialog().showNotice(text);
+	}
+} // namespace
+#endif
+
 void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEventArgs* e)
 {
 	auto sdl = get_context(context);
@@ -252,6 +294,18 @@ void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
 #endif
 
 	freerdp_client_OnChannelConnectedEventHandler(context, e);
+#if defined(CHANNEL_ASTATS_CLIENT)
+	/* after the common handler, which may set its own reader: ours chains it */
+	if (strcmp(e->name, ASTATS_DVC_CHANNEL_NAME) == 0)
+	{
+		auto astats = reinterpret_cast<AstatsClientContext*>(e->pInterface);
+		if (astats && (astats->Received != sdl_astats_received))
+		{
+			astats_received_next = astats->Received;
+			astats->Received = sdl_astats_received;
+		}
+	}
+#endif
 	if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0)
 	{
 		/* After the common handler wires the GFX pipeline, override UpdateWindowFromSurface
