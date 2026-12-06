@@ -1141,6 +1141,13 @@ const char* freerdp_get_last_error_name(UINT32 code)
 	return name;
 }
 
+const char* freerdp_get_transport_end_reason(const rdpContext* context)
+{
+	if (!context || !context->rdp || (context->rdp->transportEnd[0] == '\0'))
+		return nullptr;
+	return context->rdp->transportEnd;
+}
+
 const char* freerdp_get_last_error_string(UINT32 code)
 {
 	const char* string = nullptr;

@@ -122,6 +122,7 @@ struct rdp_quic_conn
 	BOOL queued; /* server: handed to the accept queue */
 	BOOL closed;
 	BOOL appClosed;
+	char why[160]; /* why it closed, for people; the first reason stays */
 
 	BYTE* rx;
 	size_t rxCap;
@@ -444,10 +445,28 @@ static void quic_conn_set_closed(rdpQuicConn* c)
 {
 	EnterCriticalSection(&c->lock);
 	c->closed = TRUE;
+	if (c->why[0] == '\0')
+		(void)_snprintf(c->why, sizeof(c->why), "QUIC: the connection closed");
 	(void)SetEvent(c->readEvent);
 	(void)SetEvent(c->writeEvent);
 	(void)SetEvent(c->doneEvent);
 	LeaveCriticalSection(&c->lock);
+}
+
+/* the same, saying why */
+WINPR_ATTR_FORMAT_ARG(2, 3)
+static void quic_conn_set_closed_why(rdpQuicConn* c, WINPR_FORMAT_ARG const char* fmt, ...)
+{
+	EnterCriticalSection(&c->lock);
+	if (c->why[0] == '\0')
+	{
+		va_list ap = WINPR_C_ARRAY_INIT;
+		va_start(ap, fmt);
+		(void)vsnprintf(c->why, sizeof(c->why), fmt, ap);
+		va_end(ap);
+	}
+	LeaveCriticalSection(&c->lock);
+	quic_conn_set_closed(c);
 }
 
 BOOL quic_conn_get_certificate(rdpQuicConn* conn, X509** cert, STACK_OF(X509) * *chain)
@@ -485,6 +504,7 @@ BOOL quic_conn_get_peer_address(rdpQuicConn* conn, struct sockaddr_storage* addr
 typedef struct
 {
 	rdpQuicConn* conn;
+	rdpTransport* transport;
 } quicLayer;
 
 static int quic_layer_read(void* userContext, void* data, int bytes)
@@ -498,13 +518,21 @@ static int quic_layer_read(void* userContext, void* data, int bytes)
 	rdpQuicConn* c = layer->conn;
 	int rc = 0;
 	BOOL wake = FALSE;
+	char why[sizeof(c->why)] = WINPR_C_ARRAY_INIT;
 
 	EnterCriticalSection(&c->lock);
 	const size_t avail = c->rxEnd - c->rxStart;
 	if (avail == 0)
 	{
 		if (c->rxFin || c->closed)
+		{
 			rc = 0; /* end of the stream */
+			if (c->why[0] != '\0')
+				(void)_snprintf(why, sizeof(why), "%s", c->why);
+			else
+				(void)_snprintf(why, sizeof(why), "QUIC: the %s ended the stream",
+				                c->engine && c->engine->server ? "client" : "server");
+		}
 		else
 		{
 			(void)ResetEvent(c->readEvent);
@@ -530,6 +558,8 @@ static int quic_layer_read(void* userContext, void* data, int bytes)
 	}
 	LeaveCriticalSection(&c->lock);
 
+	if (why[0] != '\0')
+		transport_set_end_reason(layer->transport, why);
 	if (wake)
 		quic_wake(c->engine);
 	return rc;
@@ -663,6 +693,7 @@ rdpTransportLayer* quic_conn_new_layer(rdpQuicConn* conn, rdpTransport* transpor
 		return nullptr;
 	quicLayer* ctx = layer->userContext;
 	ctx->conn = conn;
+	ctx->transport = transport;
 	layer->Read = quic_layer_read;
 	layer->Write = quic_layer_write;
 	layer->Close = quic_layer_close;
@@ -988,7 +1019,8 @@ static void quic_engine_send(quicEngine* e, const ngtcp2_path* path, const uint8
 	    !quic_client_error_is_soft(e, err))
 	{
 		WLog_DBG(TAG, "UDP: connection refused (ICMP port unreachable)");
-		quic_conn_set_closed(e->conns[0]);
+		quic_conn_set_closed_why(e->conns[0], "QUIC: nothing listens on the server's UDP port "
+		                                      "(ICMP port unreachable)");
 		return;
 	}
 	/* a lost datagram is QUIC's business (it retransmits); only say so when tracing */
@@ -1121,7 +1153,19 @@ static BOOL quic_conn_read(quicEngine* e, rdpQuicConn* c, const struct sockaddr*
 		WLog_WARN(TAG, "ngtcp2_conn_read_pkt: %s", ngtcp2_strerror(rv));
 		quic_conn_send_close(e, c, rv);
 	}
-	quic_conn_set_closed(c);
+	if (rv == NGTCP2_ERR_DRAINING)
+	{
+		/* the peer closed it (CONNECTION_CLOSE), maybe with an error code */
+		const ngtcp2_ccerr* cc = ngtcp2_conn_get_ccerr(c->conn);
+		if (cc && (cc->error_code != 0))
+			quic_conn_set_closed_why(c, "QUIC: the %s closed the connection (error 0x%" PRIx64 ")",
+			                         e->server ? "client" : "server", cc->error_code);
+		else
+			quic_conn_set_closed_why(c, "QUIC: the %s closed the connection",
+			                         e->server ? "client" : "server");
+	}
+	else
+		quic_conn_set_closed_why(c, "QUIC: %s", ngtcp2_strerror(rv));
 	return FALSE;
 }
 
@@ -1322,7 +1366,7 @@ static void quic_engine_receive(quicEngine* e)
 					}
 					/* nothing listens there (ICMP port unreachable on a connected socket) */
 					WLog_DBG(TAG, "UDP receive error %d", err);
-					quic_conn_set_closed(e->conns[0]);
+					quic_conn_set_closed_why(e->conns[0], "QUIC: receiving failed (error %d)", err);
 				}
 			}
 			return;
@@ -1387,7 +1431,15 @@ static DWORD quic_engine_service(quicEngine* e)
 				{
 					WLog_INFO(TAG, "QUIC connection ended: %s", ngtcp2_strerror(rv));
 					c->closeSent = TRUE; /* idle or handshake timeout: nothing to say */
-					quic_conn_set_closed(c);
+					if (rv == NGTCP2_ERR_IDLE_CLOSE)
+						quic_conn_set_closed_why(
+						    c, "QUIC: nothing heard from the %s for %" PRIu64 " s (idle timeout)",
+						    e->server ? "client" : "server",
+						    (uint64_t)(QUIC_IDLE_TIMEOUT / NGTCP2_SECONDS));
+					else if (rv == NGTCP2_ERR_HANDSHAKE_TIMEOUT)
+						quic_conn_set_closed_why(c, "QUIC: the handshake did not finish in time");
+					else
+						quic_conn_set_closed_why(c, "QUIC: %s", ngtcp2_strerror(rv));
 					continue; /* removed below on the next pass */
 				}
 			}
@@ -1407,7 +1459,7 @@ static DWORD quic_engine_service(quicEngine* e)
 			if (!quic_conn_flush(e, c, now))
 			{
 				quic_conn_send_close(e, c, NGTCP2_ERR_INTERNAL);
-				quic_conn_set_closed(c);
+				quic_conn_set_closed_why(c, "QUIC: sending failed");
 				continue;
 			}
 

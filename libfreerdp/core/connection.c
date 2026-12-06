@@ -313,6 +313,9 @@ BOOL rdp_client_connect(rdpRdp* rdp)
 	rdpSettings* settings = rdp->settings;
 	WINPR_ASSERT(settings);
 
+	/* a new connection: why the last one ended is told no more */
+	rdp->transportEnd[0] = '\0';
+
 	if (!rdp_client_reset_codecs(rdp->context))
 		return FALSE;
 
