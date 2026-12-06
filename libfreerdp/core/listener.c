@@ -471,11 +471,17 @@ static BOOL freerdp_listener_open_quic_shared(rdpListener* listener, const char*
 	int pair[2] = { -1, -1 };
 	if (!freerdp_udp_socket_pair(pair))
 		return FALSE;
-	if (!udplistener_share_port(bind_address, port, pair[1]))
+	BOOL joined = FALSE;
+	if (!udplistener_share_port(bind_address, port, pair[1], &joined) || joined)
 	{
+		/* joined: another address of this port relays to the engine already made for it */
 		closesocket((SOCKET)pair[0]);
 		closesocket((SOCKET)pair[1]);
-		return FALSE;
+		if (joined)
+			WLog_INFO(
+			    TAG, "QUIC: on UDP %s:%" PRIu16 " too, the same engine as the port's first address",
+			    bind_address ? bind_address : "*", port);
+		return joined;
 	}
 	/* the UDP listener owns pair[1] now; closing pair[0] ends its relay */
 	rdpQuicListener* quic = quic_listener_new_relay(pair[0], settings);

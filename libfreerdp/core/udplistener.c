@@ -847,8 +847,39 @@ static UINT16 udplistener_socket_port(const udpListenerSocket* sock)
 	return 0;
 }
 
-BOOL udplistener_share_port(const char* address, UINT16 port, int otherFd)
+/* Caller holds the lock. TRUE when a pinned socket is bound to one of address's own addresses on
+ * port (every address for nullptr) */
+static BOOL udplistener_address_pinned(const freerdp_udp_listener* listener, const char* address,
+                                       UINT16 port)
 {
+	char service[8] = WINPR_C_ARRAY_INIT;
+	if (_snprintf(service, sizeof(service), "%" PRIu16, port) < 0)
+		return FALSE;
+	struct addrinfo hints = WINPR_C_ARRAY_INIT;
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_DGRAM;
+	hints.ai_flags = AI_PASSIVE;
+	struct addrinfo* result = nullptr;
+	if (getaddrinfo(address, service, &hints, &result) != 0)
+		return FALSE;
+	BOOL found = FALSE;
+	for (const struct addrinfo* ai = result; ai && !found; ai = ai->ai_next)
+	{
+		for (size_t x = 0; !found && (x < listener->socketCount); x++)
+		{
+			const udpListenerSocket* sock = &listener->sockets[x];
+			found = sock->pinned &&
+			        udpsocket_address_equal(&sock->addr, ai->ai_addr, (size_t)ai->ai_addrlen);
+		}
+	}
+	freeaddrinfo(result);
+	return found;
+}
+
+BOOL udplistener_share_port(const char* address, UINT16 port, int otherFd, BOOL* joined)
+{
+	if (joined)
+		*joined = FALSE;
 	if (!InitOnceExecuteOnce(&g_listenerOnce, udplistener_init, nullptr, nullptr))
 		return FALSE;
 
@@ -863,13 +894,17 @@ BOOL udplistener_share_port(const char* address, UINT16 port, int otherFd)
 	if (g_listener)
 	{
 		EnterCriticalSection(&g_listener->lock);
-		BOOL shared = FALSE;
+		BOOL onPort = FALSE; /* shared on port already, on some address */
 		for (size_t x = 0; x < g_listener->socketCount; x++)
 		{
 			if (g_listener->sockets[x].pinned &&
 			    (udplistener_socket_port(&g_listener->sockets[x]) == port))
-				shared = TRUE;
+				onPort = TRUE;
 		}
+		/* each address its own socket: before, a second address of the same port was never
+		 * opened, its relay refused as a second one, and the server did not start */
+		BOOL shared = onPort && udplistener_address_pinned(g_listener, address, port);
+		const BOOL added = !shared;
 		const size_t first = g_listener->socketCount;
 		if (!shared && udplistener_open_address(g_listener, address, port))
 		{
@@ -877,13 +912,23 @@ BOOL udplistener_share_port(const char* address, UINT16 port, int otherFd)
 				g_listener->sockets[x].pinned = TRUE;
 			shared = TRUE;
 		}
+		/* a new address of a port whose relay is set: it joins that relay */
+		const BOOL join =
+		    shared && added && onPort && joined && (g_listener->other.sockfd != INVALID_SOCKET);
 		LeaveCriticalSection(&g_listener->lock);
-		rc = shared && freerdp_udp_listener_start(g_listener) &&
-		     freerdp_udp_listener_set_other(g_listener, otherFd);
+		if (join)
+		{
+			*joined = TRUE;
+			rc = freerdp_udp_listener_start(g_listener);
+		}
+		else
+			rc = shared && freerdp_udp_listener_start(g_listener) &&
+			     freerdp_udp_listener_set_other(g_listener, otherFd);
 	}
 	LeaveCriticalSection(&g_listenerLock);
 	if (rc)
-		WLog_INFO(TAG, "UDP port %" PRIu16 " is shared: RDP-UDP and RDP over QUIC", port);
+		WLog_INFO(TAG, "UDP port %" PRIu16 " is shared%s%s: RDP-UDP and RDP over QUIC", port,
+		          address ? " on " : "", address ? address : "");
 	return rc;
 }
 

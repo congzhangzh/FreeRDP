@@ -774,10 +774,10 @@ static BOOL a_shared_port_relays_quic_and_stays_open(void)
 
 	int pair[2] = { -1, -1 };
 	TEST(freerdp_udp_socket_pair(pair));
-	TEST(udplistener_share_port("127.0.0.1", port, pair[1]));
+	TEST(udplistener_share_port("127.0.0.1", port, pair[1], nullptr));
 	int second[2] = { -1, -1 };
 	TEST(freerdp_udp_socket_pair(second));
-	TEST(!udplistener_share_port("127.0.0.1", port, second[1])); /* one relay at a time */
+	TEST(!udplistener_share_port("127.0.0.1", port, second[1], nullptr)); /* one relay at a time */
 	closesocket((SOCKET)second[0]);
 	closesocket((SOCKET)second[1]);
 
@@ -795,7 +795,7 @@ static BOOL a_shared_port_relays_quic_and_stays_open(void)
 	BOOL taken = FALSE;
 	for (size_t x = 0; !taken && (x < 200); x++)
 	{
-		taken = udplistener_share_port("127.0.0.1", port, third[1]);
+		taken = udplistener_share_port("127.0.0.1", port, third[1], nullptr);
 		if (!taken)
 			Sleep(10);
 	}
@@ -805,6 +805,111 @@ static BOOL a_shared_port_relays_quic_and_stays_open(void)
 	     UDPOTHER_HEADER + QUIC_INITIAL_LENGTH);
 	closesocket((SOCKET)third[0]);
 	closesocket(client);
+	return TRUE;
+}
+
+/* A UDP client connected to ip:port (it hears only from there); INVALID_SOCKET when ip can't be
+ * used */
+static SOCKET open_client_to(const char* ip, UINT16 port)
+{
+	SOCKET sockfd = _socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (sockfd == INVALID_SOCKET)
+		return INVALID_SOCKET;
+	struct sockaddr_in addr = { 0 };
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(port);
+	if ((inet_pton(AF_INET, ip, &addr.sin_addr) != 1) ||
+	    (_connect(sockfd, (const struct sockaddr*)&addr, sizeof(addr)) != 0))
+	{
+		closesocket(sockfd);
+		return INVALID_SOCKET;
+	}
+	return sockfd;
+}
+
+/* TRUE when this system lets a UDP socket bind ip (127.0.0.2: Linux and Windows, not macOS) */
+static BOOL can_bind(const char* ip)
+{
+	SOCKET sockfd = _socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (sockfd == INVALID_SOCKET)
+		return FALSE;
+	struct sockaddr_in addr = { 0 };
+	addr.sin_family = AF_INET;
+	const BOOL ok = (inet_pton(AF_INET, ip, &addr.sin_addr) == 1) &&
+	                (_bind(sockfd, (const struct sockaddr*)&addr, sizeof(addr)) == 0);
+	closesocket(sockfd);
+	return ok;
+}
+
+/* A server on two addresses with QUIC on its one port (/bind-address:a,b /quic): each address gets
+ * its own socket on the port; the first takes the relay, the second joins it, so one QUIC engine
+ * hears both and answers each client from the address it sent to. Before, the second address was
+ * refused as "a second relay" and the server did not start. The same address again while the relay
+ * lives is still one relay at a time. */
+static BOOL two_addresses_share_the_port_and_its_relay(void)
+{
+	if (!can_bind("127.0.0.2"))
+	{
+		(void)printf(
+		    "two_addresses_share_the_port_and_its_relay: skipped, 127.0.0.2 can't be bound here\n");
+		return TRUE;
+	}
+	BYTE initial[QUIC_INITIAL_LENGTH] = WINPR_C_ARRAY_INIT;
+	BYTE message[UDPOTHER_HEADER + UDPFLOW_MAX_DATAGRAM + 1] = WINPR_C_ARRAY_INIT;
+	make_quic_initial(initial);
+	UINT16 port = 0;
+	const SOCKET probe = open_server(&port); /* a free port */
+	TEST(probe != INVALID_SOCKET);
+	closesocket(probe);
+
+	int pair[2] = { -1, -1 };
+	TEST(freerdp_udp_socket_pair(pair));
+	/* the relay is the process's one: the test before ends its own asynchronously */
+	BOOL joined = TRUE;
+	BOOL taken = FALSE;
+	for (size_t x = 0; !taken && (x < 200); x++)
+	{
+		taken = udplistener_share_port("127.0.0.1", port, pair[1], &joined);
+		if (!taken)
+			Sleep(10);
+	}
+	TEST(taken);
+	TEST(!joined);
+	int spare[2] = { -1, -1 };
+	TEST(freerdp_udp_socket_pair(spare));
+	TEST(udplistener_share_port("127.0.0.2", port, spare[1], &joined));
+	TEST(joined); /* the relay is pair's: spare stays the caller's */
+	closesocket((SOCKET)spare[0]);
+	closesocket((SOCKET)spare[1]);
+	int again[2] = { -1, -1 };
+	TEST(freerdp_udp_socket_pair(again));
+	TEST(!udplistener_share_port("127.0.0.2", port, again[1], &joined)); /* one relay at a time */
+	closesocket((SOCKET)again[0]);
+	closesocket((SOCKET)again[1]);
+
+	const char* ips[] = { "127.0.0.1", "127.0.0.2" };
+	for (size_t x = 0; x < ARRAYSIZE(ips); x++)
+	{
+		const SOCKET client = open_client_to(ips[x], port);
+		TEST(client != INVALID_SOCKET);
+		TEST(_send(client, (const char*)initial, sizeof(initial), 0) == sizeof(initial));
+		const int rc = recv_within((SOCKET)pair[0], message, sizeof(message), 2000);
+		TEST(rc == UDPOTHER_HEADER + QUIC_INITIAL_LENGTH);
+		struct sockaddr_storage from = WINPR_C_ARRAY_INIT;
+		size_t fromLength = 0;
+		TEST(udpother_decode(message, (size_t)rc, &from, &fromLength));
+		TEST(ntohs(((struct sockaddr_in*)&from)->sin_port) == local_port(client));
+		/* back through the socket of the address it sent to: a connected client hears only that */
+		BYTE reply[UDPOTHER_HEADER + 4] = WINPR_C_ARRAY_INIT;
+		TEST(udpother_encode(reply, (const struct sockaddr*)&from, fromLength));
+		memcpy(&reply[UDPOTHER_HEADER], "back", 4);
+		TEST(_send((SOCKET)pair[0], (const char*)reply, sizeof(reply), 0) == sizeof(reply));
+		BYTE got[16] = WINPR_C_ARRAY_INIT;
+		TEST(recv_within(client, got, sizeof(got), 2000) == 4);
+		TEST(memcmp(got, "back", 4) == 0);
+		closesocket(client);
+	}
+	closesocket((SOCKET)pair[0]);
 	return TRUE;
 }
 
@@ -1882,6 +1987,8 @@ int TestUdpListener(int argc, char* argv[])
 	if (!a_quic_initial_is_answered_without_a_relay())
 		goto out;
 	if (!a_shared_port_relays_quic_and_stays_open())
+		goto out;
+	if (!two_addresses_share_the_port_and_its_relay())
 		goto out;
 	if (!removing_a_relay_ends_it())
 		goto out;
