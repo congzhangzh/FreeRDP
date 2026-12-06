@@ -603,6 +603,74 @@ namespace sdl::overlay
 		return true;
 	}
 
+	bool hasRounds(const Ability& a)
+	{
+		return a.hardwareRound.told && a.softwareRound.told;
+	}
+
+	bool canDo(const Ability& a)
+	{
+		if (!hasRounds(a))
+			return true;
+		return !a.hardwareRound.backend.empty() || !a.softwareRound.backend.empty();
+	}
+
+	/* U+2014 between a round's "no" and its reason (the overlay's font has it) */
+	static constexpr const char* emDash = "\xE2\x80\x94";
+
+	/* one entry after its format: "<backend> (<hardware>[, <detail>][, off])" or a round with
+	 * no backend, "<hardware|software>: no[ — <why>]" */
+	static bool parseEntry(const std::string& rest, Ability& a)
+	{
+		for (const char* kind : { "hardware", "software" })
+		{
+			const std::string no = std::string(kind) + ": no";
+			if (rest.compare(0, no.size(), no) != 0)
+				continue;
+			Round r;
+			r.told = true;
+			const std::string dash = std::string(" ") + emDash + " ";
+			if (rest.size() > no.size())
+			{
+				if (rest.compare(no.size(), dash.size(), dash) != 0)
+					return false;
+				r.detail = trim(rest.substr(no.size() + dash.size()));
+			}
+			a.hardware = kind;
+			(std::string(kind) == "hardware" ? a.hardwareRound : a.softwareRound) = r;
+			return true;
+		}
+
+		/* the backend is what is before the first " (": the names carry no ';', '(' or ')'
+		 * (client_stats replaces them); a GPU's name may, so its end is the entry's last ')' */
+		const auto open = rest.find(" (");
+		if ((open == std::string::npos) || rest.empty() || (rest.back() != ')'))
+			return false;
+		a.backend = trim(rest.substr(0, open));
+		std::string paren = rest.substr(open + 2, rest.size() - open - 3);
+		constexpr const char* offText = ", off";
+		const auto offAt = paren.rfind(offText);
+		if ((offAt != std::string::npos) && (offAt + strlen(offText) == paren.size()))
+		{
+			a.off = true;
+			paren.resize(offAt);
+		}
+		const auto comma = paren.find(", ");
+		a.hardware = paren.substr(0, comma);
+		Round r;
+		r.told = true;
+		r.backend = a.backend;
+		if (comma != std::string::npos)
+			r.detail = paren.substr(comma + 2);
+		if (a.hardware == "hardware")
+			a.hardwareRound = r;
+		else if (a.hardware == "software")
+			a.softwareRound = r;
+		else
+			a.hardware = paren; /* "unknown": no round */
+		return true;
+	}
+
 	std::vector<Ability> parseAbilities(const std::string& list)
 	{
 		std::vector<Ability> abilities;
@@ -615,26 +683,32 @@ namespace sdl::overlay
 			const std::string entry = trim(list.substr(start, end - start));
 			start = end + 1;
 
-			/* "<format>: <backend> (<hardware>[, off])"; the backend is what is before the last
-			 * " (", the names carry no ';', '(' or ')' (client_stats replaces them) */
 			const auto colon = entry.find(": ");
-			const auto open = entry.rfind(" (");
-			if ((colon == std::string::npos) || (open == std::string::npos) || (open < colon) ||
-			    (entry.back() != ')'))
+			if (colon == std::string::npos)
 				continue;
 			Ability a;
-			if (!parseFormat(entry.substr(0, colon), a))
+			if (!parseFormat(entry.substr(0, colon), a) || !parseEntry(entry.substr(colon + 2), a))
 				continue;
-			a.backend = trim(entry.substr(colon + 2, open - colon - 2));
-			std::string paren = entry.substr(open + 2, entry.size() - open - 3);
-			constexpr const char* offText = ", off";
-			const auto offAt = paren.rfind(offText);
-			if ((offAt != std::string::npos) && (offAt + strlen(offText) == paren.size()))
+
+			/* a form's other round joins its first entry */
+			auto same = std::find_if(
+			    abilities.begin(), abilities.end(), [&](const Ability& b)
+			    { return (b.codec == a.codec) && (b.chroma == a.chroma) && (b.depth == a.depth); });
+			if (same != abilities.end())
 			{
-				a.off = true;
-				paren.resize(offAt);
+				if (a.hardwareRound.told && !same->hardwareRound.told)
+				{
+					same->hardwareRound = a.hardwareRound;
+					same->off = same->off || a.off;
+					continue;
+				}
+				if (a.softwareRound.told && !same->softwareRound.told)
+				{
+					same->softwareRound = a.softwareRound;
+					same->off = same->off || a.off;
+					continue;
+				}
 			}
-			a.hardware = paren;
 			abilities.push_back(std::move(a));
 		}
 		return abilities;
@@ -665,9 +739,34 @@ namespace sdl::overlay
 		return v;
 	}
 
+	/* "VA-API (hardware, Intel UHD Graphics 770)", "Kvazaar (software)", "hardware: no — why" */
+	static std::string roundText(const Round& r, bool hardware)
+	{
+		const char* kind = hardware ? "hardware" : "software";
+		if (r.backend.empty())
+		{
+			std::string v = std::string(kind) + ": no";
+			if (!r.detail.empty())
+				v += std::string(" ") + emDash + " " + r.detail;
+			return v;
+		}
+		std::string v = r.backend + " (" + kind;
+		if (hardware && !r.detail.empty())
+			v += ", " + r.detail;
+		return v + ")";
+	}
+
 	std::string abilityText(const Ability& a)
 	{
 		std::string v = formatText(a.codec, a.chroma, a.depth);
+		if (hasRounds(a))
+		{
+			v +=
+			    ": " + roundText(a.hardwareRound, true) + " · " + roundText(a.softwareRound, false);
+			if (a.off)
+				v += " · off";
+			return v;
+		}
 		if (!a.backend.empty() || !a.hardware.empty() || a.off)
 			v += ": " + backendText(a.backend, a.hardware, a.off);
 		return v;
@@ -679,7 +778,7 @@ namespace sdl::overlay
 		                   [&](const Ability& c)
 		                   {
 			                   return (c.codec == server.codec) && (c.chroma == server.chroma) &&
-			                          ((c.depth == 0) || (c.depth == server.depth));
+			                          ((c.depth == 0) || (c.depth == server.depth)) && canDo(c);
 		                   });
 	}
 
@@ -766,6 +865,12 @@ namespace sdl::overlay
 		std::vector<Row> rows;
 		for (const auto& a : client)
 		{
+			/* the whole answer: which decoder decodes now is the Live part's */
+			if (hasRounds(a))
+			{
+				rows.push_back({ rows.empty() ? "This client can" : "", abilityText(a) });
+				continue;
+			}
 			std::string v = formatText(a.codec, a.chroma, a.depth);
 			const std::string id = decoderId(names, now, a.codec, a.chroma);
 			if (sameStream(names, now, id, a))
@@ -870,7 +975,8 @@ namespace sdl::overlay
 		for (const auto& a : server)
 		{
 			std::string v = abilityText(a);
-			if (!canDecode(client, a))
+			/* a form the server cannot encode is no question for this client */
+			if (canDo(a) && !canDecode(client, a))
 				v += " · not this client";
 			rows.push_back({ first ? "This server can" : "", v });
 			first = false;
@@ -883,14 +989,18 @@ namespace sdl::overlay
 	                                           uint64_t sessionSeconds)
 	{
 		std::vector<std::string> out;
-		if (!_client)
+		/* once, and again when its probe ended (the rounds replace the first list) */
 		{
 			std::string list;
 			for (const auto& a : client)
 				list += (list.empty() ? "" : "; ") + abilityText(a);
-			out.push_back("this client can: " +
-			              (list.empty() ? std::string("no video codec") : list));
-			_client = true;
+			if (list.empty())
+				list = "no video codec";
+			if (list != _client)
+			{
+				out.push_back("this client can: " + list);
+				_client = list;
+			}
 		}
 		if (!_silent)
 		{

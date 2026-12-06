@@ -121,6 +121,15 @@ namespace sdl::overlay
 	 * statistics channel, /astats). A row the server has not told yet is left out. */
 	[[nodiscard]] std::vector<Row> serverRows(const Names& names, const Reading& now);
 
+	/** One round of a form at one end (docs/codec-system.md: hardware first, then software):
+	 * the backend a session would use in it, or none and why. */
+	struct Round
+	{
+		bool told = false;   /**< this end said this round's answer */
+		std::string backend; /**< "VA-API", "" when no backend of the round takes the form */
+		std::string detail;  /**< with a backend: what it runs on (a GPU), else why none */
+	};
+
 	/** One thing an end can do with a video codec: the server encode, the client decode. */
 	struct Ability
 	{
@@ -130,23 +139,38 @@ namespace sdl::overlay
 		std::string backend;  /**< "Kvazaar", "" when not known */
 		std::string hardware; /**< "hardware", "software", "unknown" or "" */
 		bool off = false;     /**< the server can, but its settings do not offer it */
+		Round hardwareRound;  /**< both rounds told: the form's whole answer, as /codec-list */
+		Round softwareRound;
 	};
 
+	/** @return whether a told both rounds (a server or client of 3.36.0 and later) */
+	[[nodiscard]] bool hasRounds(const Ability& a);
+
+	/** @return whether a backend takes a: its backend, or one of its rounds' */
+	[[nodiscard]] bool canDo(const Ability& a);
+
 	/** The server's SERVER_ABILITIES string, entries joined by "; ", each
-	 * "<codec> <4:2:0|4:4:4> <8|10>-bit: <backend> (<hardware|software|unknown>[, off])". An
-	 * entry that does not read that way is left out. */
+	 * "<codec> <4:2:0|4:4:4> <8|10>-bit: <backend> (<hardware|software|unknown>[, off])"; a
+	 * round's entry names its GPU, "...: VA-API (hardware, Intel UHD Graphics 770)", or says
+	 * why it has no backend, "...: hardware: no — <why>". A form's two round entries make one
+	 * Ability with both rounds. An entry that does not read that way is left out. */
 	[[nodiscard]] std::vector<Ability> parseAbilities(const std::string& list);
 
 	/** "HEVC 4:4:4 8-bit: Kvazaar (software, off)"; without a backend "HEVC 4:4:4 8-bit", and a
-	 * depth of 0 is not named ("AV1 4:2:0") */
+	 * depth of 0 is not named ("AV1 4:2:0"). With both rounds, the form's whole answer:
+	 * "HEVC 4:2:0 8-bit: VA-API (hardware, Intel UHD Graphics 770) · Kvazaar (software)",
+	 * "AV2 4:2:0 8-bit: hardware: no — <why> · libavm (software)", " · off" last when the
+	 * server's settings do not offer it */
 	[[nodiscard]] std::string abilityText(const Ability& a);
 
 	/** @return whether one of client decodes what server encodes (codec, chroma, depth; a client
-	 * depth of 0 decodes any) */
+	 * depth of 0 decodes any; a client form that told its rounds only when one takes it) */
 	[[nodiscard]] bool canDecode(const std::vector<Ability>& client, const Ability& server);
 
-	/** The client part's "This client can" rows: one per decoder it can open (client, from
-	 * freerdp_codec_supported), with the backend of the ones that worked and whether it runs in
+	/** The client part's "This client can" rows, one per form. With both rounds (the probe of
+	 * the client's /codec-list, freerdp_codec_form_rounds): the form's whole answer, as
+	 * abilityText. Without them (the probe has not ended): the decoders it can open
+	 * (freerdp_codec_supported), with the backend of the ones that worked and whether it runs in
 	 * hardware (the decoder's own _HARDWARE counter: 0 unknown, 1 no, 2 yes). */
 	[[nodiscard]] std::vector<Row> clientAbilityRows(const Names& names, const Reading& now,
 	                                                 const std::vector<Ability>& client);
@@ -194,7 +218,7 @@ namespace sdl::overlay
 		                                             uint64_t sessionSeconds);
 
 	  private:
-		bool _client = false;
+		std::string _client; /* the list logged last */
 		bool _silent = false;
 		std::string _live;
 	};

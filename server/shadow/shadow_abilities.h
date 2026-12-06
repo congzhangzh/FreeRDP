@@ -24,6 +24,7 @@
 
 #include <freerdp/api.h>
 #include <freerdp/channels/astats.h>
+#include <freerdp/codec/codec_system.h>
 #include <freerdp/server/shadow.h>
 
 /* the server's settings that decide which abilities are offered (ASTATS_ABILITY_ON) */
@@ -64,11 +65,18 @@ extern "C"
 	FREERDP_LOCAL BOOL shadow_abilities_same(const SHADOW_ABILITY_LIST* a,
 	                                         const SHADOW_ABILITY_LIST* b);
 
-	/** Opens every encoder this build has, each codec x chroma x bit depth, as the shadow
-	 *  would for a client (its options, hardware first where the shadow asks it), encodes one
-	 *  frame where the encoder opens only then, and closes it. An encoder that does not open
-	 *  is not listed (its reason at DEBUG). Slow (up to seconds with hardware encoders): never
-	 *  on a client's path. */
+	/** Two entries per form (docs/codec-system.md: 14 forms), the hardware round then the
+	 *  software round (ASTATS_ABILITY encoder.hardware 2, then 1): the backend a session would
+	 *  use in that round with what it runs on, or no backend and why none takes the form, as
+	 *  answers says. Pure: tested alone. */
+	FREERDP_LOCAL void shadow_abilities_add_form(SHADOW_ABILITY_LIST* list,
+	                                             const SHADOW_ABILITY_SWITCHES* switches,
+	                                             const FREERDP_CODEC_FORM* form,
+	                                             const FREERDP_CODEC_ROUND_ANSWER answers[2]);
+
+	/** Every form's two rounds, with the probe of the server's /codec-list
+	 *  (freerdp_codec_form_rounds: it opens the real encoders, the same try as a session's).
+	 *  Slow (up to seconds with hardware encoders): never on a client's path. */
 	FREERDP_LOCAL void shadow_abilities_probe(const rdpShadowServer* server,
 	                                          SHADOW_ABILITY_LIST* list);
 

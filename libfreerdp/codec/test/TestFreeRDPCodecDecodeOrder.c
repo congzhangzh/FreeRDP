@@ -564,6 +564,89 @@ static void test_skip(void)
 }
 
 /* the codec system's lists: 14 forms, list 2 as strings, overrides checked whole, one label */
+/* the overlay's two answers per form (freerdp_codec_round_answer): the first of a round that
+ * takes the form and its GPU, or why none does; a host without a GPU says why */
+static void test_round_answer(void)
+{
+	const FREERDP_CODEC_FORM* forms = nullptr;
+	CHECK(freerdp_codec_forms(&forms) == 14);
+	if (!forms)
+		return;
+	const FREERDP_CODEC_FORM* hevc = &forms[2]; /* HEVC 4:2:0 8-bit */
+	const FREERDP_CODEC_FORM* av2 = &forms[10]; /* AV2 4:2:0 8-bit */
+	FREERDP_CODEC_ROUND_ANSWER a = { 0 };
+
+	/* a GPU-less host: every hardware backend declined, each with its reason; Kvazaar takes it */
+	const FREERDP_CODEC_PROBE_RESULT noGpu[] = {
+		{ "VA-API", TRUE, FALSE, "no render node" },
+		{ "NVENC", TRUE, FALSE, "not in this build" },
+		{ "Kvazaar", FALSE, TRUE, "" },
+		{ "libavcodec", FALSE, TRUE, "" },
+	};
+	CHECK(freerdp_codec_round_answer(hevc, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_HARDWARE,
+	                                 noGpu, ARRAYSIZE(noGpu), &a));
+	CHECK(!a.takes && (a.backend[0] == '\0'));
+	CHECK(strcmp(a.text, "VA-API: no render node, NVENC: not in this build") == 0);
+	CHECK(freerdp_codec_round_answer(hevc, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_SOFTWARE,
+	                                 noGpu, ARRAYSIZE(noGpu), &a));
+	CHECK(a.takes && (strcmp(a.backend, "Kvazaar") == 0) && (a.text[0] == '\0'));
+
+	/* a GPU: the first hardware backend that takes it, with what it runs on; a decline before
+	 * it is not the answer */
+	const FREERDP_CODEC_PROBE_RESULT gpu[] = {
+		{ "D3D11VA", TRUE, FALSE, "the GPU has no such profile" },
+		{ "D3D12VA", TRUE, TRUE, "NVIDIA GeForce RTX 5070 Laptop GPU" },
+		{ "MediaFoundation", TRUE, TRUE, "AMD Radeon(TM) 610M" },
+		{ "libavcodec", FALSE, TRUE, "ignored" },
+	};
+	CHECK(freerdp_codec_round_answer(hevc, FREERDP_CODEC_DECODE, FREERDP_CODEC_ROUND_HARDWARE, gpu,
+	                                 ARRAYSIZE(gpu), &a));
+	CHECK(a.takes && (strcmp(a.backend, "D3D12VA") == 0));
+	CHECK(strcmp(a.text, "NVIDIA GeForce RTX 5070 Laptop GPU") == 0);
+	CHECK(freerdp_codec_round_answer(hevc, FREERDP_CODEC_DECODE, FREERDP_CODEC_ROUND_SOFTWARE, gpu,
+	                                 ARRAYSIZE(gpu), &a));
+	CHECK(a.takes && (strcmp(a.backend, "libavcodec") == 0) && (a.text[0] == '\0'));
+
+	/* no backend of the round for the codec at all */
+	const FREERDP_CODEC_PROBE_RESULT avm[] = { { "libavm", FALSE, FALSE, "not in this build" } };
+	CHECK(freerdp_codec_round_answer(av2, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_HARDWARE, avm,
+	                                 ARRAYSIZE(avm), &a));
+	CHECK(!a.takes && (strcmp(a.text, "no hardware encoder for AV2 on this system") == 0));
+	CHECK(freerdp_codec_round_answer(av2, FREERDP_CODEC_DECODE, FREERDP_CODEC_ROUND_HARDWARE,
+	                                 nullptr, 0, &a));
+	CHECK(strcmp(a.text, "no hardware decoder for AV2 on this system") == 0);
+	CHECK(freerdp_codec_round_answer(av2, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_SOFTWARE, avm,
+	                                 ARRAYSIZE(avm), &a));
+	CHECK(!a.takes && (strcmp(a.text, "libavm: not in this build") == 0));
+
+	/* a decline without a reason still names its backend; bad arguments refused */
+	const FREERDP_CODEC_PROBE_RESULT mute[] = { { "VA-API", TRUE, FALSE, "" } };
+	CHECK(freerdp_codec_round_answer(hevc, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_HARDWARE, mute,
+	                                 1, &a));
+	CHECK(strcmp(a.text, "VA-API: did not take it") == 0);
+	CHECK(!freerdp_codec_round_answer(nullptr, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_HARDWARE,
+	                                  mute, 1, &a));
+	CHECK(!freerdp_codec_round_answer(hevc, FREERDP_CODEC_ENCODE, FREERDP_CODEC_ROUND_HARDWARE,
+	                                  nullptr, 1, &a));
+
+	/* this machine's own answer for every form, both directions: a backend or a reason */
+	for (size_t f = 0; f < 14; f++)
+	{
+		for (int d = FREERDP_CODEC_DECODE; d <= FREERDP_CODEC_ENCODE; d++)
+		{
+			FREERDP_CODEC_ROUND_ANSWER both[2] = { 0 };
+			CHECK(freerdp_codec_form_rounds(&forms[f], (FREERDP_CODEC_DIRECTION)d, both));
+			for (size_t r = 0; r < 2; r++)
+			{
+				CHECK(both[r].takes ? (both[r].backend[0] != '\0') : (both[r].text[0] != '\0'));
+				(void)printf("form %" PRIuz " %s %s: %s%s%s\n", f + 1, d ? "encode" : "decode",
+				             r ? "software" : "hardware", both[r].takes ? both[r].backend : "no",
+				             both[r].text[0] ? ", " : "", both[r].text);
+			}
+		}
+	}
+}
+
 static void test_codec_system(void)
 {
 	const FREERDP_CODEC_FORM* forms = nullptr;
@@ -695,6 +778,7 @@ int TestFreeRDPCodecDecodeOrder(int argc, char* argv[])
 	test_choice();
 	test_skip();
 	test_codec_system();
+	test_round_answer();
 	if (g_failures != 0)
 	{
 		(void)fprintf(stderr, "%d checks failed\n", g_failures);

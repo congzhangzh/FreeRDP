@@ -554,3 +554,98 @@ size_t freerdp_codec_encode_probe_form(const FREERDP_CODEC_FORM* form,
 	}
 	return count;
 }
+
+static const char* codec_name(FREERDP_VIDEO_CODEC codec)
+{
+	switch (codec)
+	{
+		case FREERDP_VIDEO_CODEC_H264:
+			return "H.264";
+		case FREERDP_VIDEO_CODEC_HEVC:
+			return "HEVC";
+		case FREERDP_VIDEO_CODEC_AV1:
+			return "AV1";
+		case FREERDP_VIDEO_CODEC_AV2:
+			return "AV2";
+		default:
+			return "this codec";
+	}
+}
+
+/* appends to a reason, cut at its size */
+static void answer_append(char* text, size_t size, const char* part)
+{
+	const size_t used = strnlen(text, size);
+	if (used + 1 >= size)
+		return;
+	(void)_snprintf(&text[used], size - used, "%s", part);
+}
+
+BOOL freerdp_codec_round_answer(const FREERDP_CODEC_FORM* form, FREERDP_CODEC_DIRECTION direction,
+                                FREERDP_CODEC_ROUND round,
+                                const FREERDP_CODEC_PROBE_RESULT* results, size_t count,
+                                FREERDP_CODEC_ROUND_ANSWER* answer)
+{
+	if (!form || !answer || (!results && (count > 0)))
+		return FALSE;
+	memset(answer, 0, sizeof(*answer));
+	const BOOL hardware = (round == FREERDP_CODEC_ROUND_HARDWARE);
+	size_t asked = 0;
+	for (size_t x = 0; x < count; x++)
+	{
+		const FREERDP_CODEC_PROBE_RESULT* r = &results[x];
+		if ((r->hardware ? TRUE : FALSE) != hardware)
+			continue;
+		if (r->takes)
+		{
+			answer->takes = TRUE;
+			(void)_snprintf(answer->backend, sizeof(answer->backend), "%s", r->backend);
+			/* the software round runs on the CPU: its text says nothing more */
+			(void)_snprintf(answer->text, sizeof(answer->text), "%s", hardware ? r->text : "");
+			return TRUE;
+		}
+		/* each backend that declined, with its reason */
+		answer_append(answer->text, sizeof(answer->text), (asked > 0) ? ", " : "");
+		answer_append(answer->text, sizeof(answer->text), r->backend);
+		answer_append(answer->text, sizeof(answer->text), r->text[0] ? ": " : ": did not take it");
+		answer_append(answer->text, sizeof(answer->text), r->text);
+		asked++;
+	}
+	if (asked == 0)
+		(void)_snprintf(answer->text, sizeof(answer->text), "no %s %s for %s on this system",
+		                hardware ? "hardware" : "software",
+		                (direction == FREERDP_CODEC_ENCODE) ? "encoder" : "decoder",
+		                codec_name(form->profile.codec));
+	return TRUE;
+}
+
+BOOL freerdp_codec_form_rounds(const FREERDP_CODEC_FORM* form, FREERDP_CODEC_DIRECTION direction,
+                               FREERDP_CODEC_ROUND_ANSWER answers[2])
+{
+	if (!form || !answers)
+		return FALSE;
+	FREERDP_CODEC_PROBE_RESULT results[32] = WINPR_C_ARRAY_INIT;
+	size_t count = 0;
+	if (direction == FREERDP_CODEC_ENCODE)
+		count = freerdp_codec_encode_probe_form(form, results, ARRAYSIZE(results));
+	else
+	{
+		FREERDP_DECODE_PROBE_RESULT decoders[32] = WINPR_C_ARRAY_INIT;
+		count = freerdp_codec_decode_probe_form(form, decoders, ARRAYSIZE(decoders));
+		for (size_t x = 0; (x < count) && (x < ARRAYSIZE(decoders)); x++)
+		{
+			FREERDP_CODEC_PROBE_RESULT* r = &results[x];
+			(void)_snprintf(r->backend, sizeof(r->backend), "%s",
+			                decoders[x].entry.name ? decoders[x].entry.name : "unknown");
+			r->hardware = decoders[x].entry.hardware;
+			r->takes = decoders[x].takes;
+			(void)_snprintf(r->text, sizeof(r->text), "%s", decoders[x].text);
+		}
+	}
+	if (count > ARRAYSIZE(results))
+		count = ARRAYSIZE(results);
+	return freerdp_codec_round_answer(form, direction, FREERDP_CODEC_ROUND_HARDWARE, results, count,
+	                                  &answers[0]) &&
+	       freerdp_codec_round_answer(form, direction, FREERDP_CODEC_ROUND_SOFTWARE, results, count,
+	                                  &answers[1]);
+}

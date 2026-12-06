@@ -20,13 +20,18 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <cstring>
+#include <future>
+#include <mutex>
+#include <system_error>
 #include <string>
 #include <utility>
 
 #include <freerdp/client.h>
 #include <freerdp/client/rdpgfx.h>
 #include <freerdp/codecs.h>
+#include <freerdp/codec/codec_system.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/log.h>
 #include <winpr/synch.h>
@@ -104,7 +109,7 @@ static void statsRead(rdpContext* context, sdl::overlay::Reading& reading)
 /* What this client can decode, by video codec, as the server names them (ASTATS_PDU_ENCODER):
  * the flags a build has and freerdp_codec_supported() opens. H.264, AV1 and AV2 decode 8 bits
  * only (av1.c refuses a picture of more); HEVC has a flag per depth. */
-static std::vector<sdl::overlay::Ability> clientAbilities(rdpContext* context)
+static std::vector<sdl::overlay::Ability> clientCodecFlags(rdpContext* context)
 {
 	struct Codec
 	{
@@ -139,6 +144,77 @@ static std::vector<sdl::overlay::Ability> clientAbilities(rdpContext* context)
 			can.push_back({ c.codec, c.chroma, c.depth, "", "", false });
 	}
 	return can;
+}
+
+/* every form's two rounds at this client (docs/codec-system.md), the answer of its /codec-list:
+ * the decoder a session would use in each round, with its GPU, or why none */
+static std::vector<sdl::overlay::Ability> probeClientForms()
+{
+	std::vector<sdl::overlay::Ability> can;
+	const FREERDP_CODEC_FORM* forms = nullptr;
+	const size_t count = freerdp_codec_forms(&forms);
+	for (size_t f = 0; forms && (f < count); f++)
+	{
+		const FREERDP_CODEC_FORM& form = forms[f];
+		std::array<FREERDP_CODEC_ROUND_ANSWER, 2> answers{};
+		if (!freerdp_codec_form_rounds(&form, FREERDP_CODEC_DECODE, answers.data()))
+			continue;
+		sdl::overlay::Ability a;
+		switch (form.profile.codec)
+		{
+			case FREERDP_VIDEO_CODEC_H264:
+				a.codec = "H.264";
+				break;
+			case FREERDP_VIDEO_CODEC_HEVC:
+				a.codec = "HEVC";
+				break;
+			case FREERDP_VIDEO_CODEC_AV1:
+				a.codec = "AV1";
+				break;
+			case FREERDP_VIDEO_CODEC_AV2:
+				a.codec = "AV2";
+				break;
+			default:
+				continue;
+		}
+		/* AVC444 is H.264 4:4:4, as the server's list names it */
+		a.chroma = form.avc444 ? 444 : form.profile.chroma;
+		a.depth = form.profile.bitDepth;
+		for (size_t r = 0; r < answers.size(); r++)
+		{
+			auto& round = (r == 0) ? a.hardwareRound : a.softwareRound;
+			round.told = true;
+			if (answers.at(r).takes)
+				round.backend = answers.at(r).backend;
+			round.detail = answers.at(r).text;
+		}
+		can.push_back(std::move(a));
+	}
+	return can;
+}
+
+/* What this client can decode: every form's two rounds once their probe ended, before that the
+ * flags of clientCodecFlags. The probe opens the real decoders (a GPU's too), so it runs once a
+ * process, in its own thread, started at the first ask: no frame and no connection waits on it. */
+static std::vector<sdl::overlay::Ability> clientAbilities(rdpContext* context)
+{
+	static std::once_flag once;
+	static std::shared_future<std::vector<sdl::overlay::Ability>> probe;
+	std::call_once(once,
+	               []
+	               {
+		               try
+		               {
+			               probe = std::async(std::launch::async, probeClientForms).share();
+		               }
+		               catch (const std::system_error&)
+		               {
+			               /* no thread for it: the flags alone */
+		               }
+	               });
+	if (probe.valid() && (probe.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
+		return probe.get();
+	return clientCodecFlags(context);
 }
 
 /* the decoders that are no video codec */

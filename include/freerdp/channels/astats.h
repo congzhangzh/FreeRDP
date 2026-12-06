@@ -52,6 +52,13 @@
  *    it), UINT16 chroma, UINT8 bitDepth, UINT8 hardware, UINT8 flags (ASTATS_ABILITY_*), and
  *    the codec's and the backend's names as in ASTATS_PDU_ENCODER. A newer server appends
  *    fields to an entry; a reader skips what it does not know by the length. Since 2026-12.
+ *    Since 2026-12-06 (FreeRDP 3.36.0) an entry is one round of a form (docs/codec-system.md:
+ *    every form, the hardware round then the software round, the same answer as the server's
+ *    /codec-list): hardware is the round (2 hardware, 1 software), the backend is the one a
+ *    session would use in that round, "" when none takes the form, and one field is appended:
+ *    UINT8 length + a detail (UTF-8): with a backend, what it runs on (a GPU, may be empty),
+ *    without one, why none takes the form. An entry stays at most 255 bytes: the detail is cut
+ *    to fit. An older server sends one entry per form an encoder opened for, no detail.
  *  - ASTATS_PDU_SCREENS, after the HELLO and again when they change: the server's screens,
  *    all of them, shared with this session or not. UINT32 list (this connection's number of
  *    the list, from 1, one more at each new list: a choice of screens names the list it was
@@ -192,12 +199,16 @@ typedef struct
 /* ASTATS_ABILITY::flags: the server's settings offer it to clients (else it can, but is off) */
 #define ASTATS_ABILITY_ON 0x01u
 
+/* the longest detail an ASTATS_ABILITY carries; a longer one is cut */
+#define ASTATS_DETAIL_MAX 127u
 /** one entry of ASTATS_PDU_ABILITIES: the server can encode codec at chroma and bitDepth, with
- *  backend; the fields as in ASTATS_ENCODER */
+ *  backend (one round of a form: encoder.hardware is the round, backend "" when none takes it);
+ *  the fields as in ASTATS_ENCODER */
 typedef struct
 {
 	ASTATS_ENCODER encoder;
-	BYTE flags; /**< ASTATS_ABILITY_* */
+	BYTE flags;                         /**< ASTATS_ABILITY_* */
+	char detail[ASTATS_DETAIL_MAX + 1]; /**< the GPU, or why the round has no backend; "" */
 } ASTATS_ABILITY;
 
 /* the most entries an ASTATS_PDU_SCREENS carries */

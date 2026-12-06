@@ -91,11 +91,33 @@ static inline BOOL astats_write_encoder(wStream* s, const ASTATS_ENCODER* encode
 	return TRUE;
 }
 
-/* one ABILITIES entry's bytes after its length byte */
-static inline size_t astats_ability_length(const ASTATS_ABILITY* a)
+/* one ABILITIES entry's bytes after its length byte, without its detail */
+static inline size_t astats_ability_base_length(const ASTATS_ABILITY* a)
 {
 	return 5 + 1 + astats_name_length(a->encoder.codec) + 1 +
 	       astats_name_length(a->encoder.backend);
+}
+
+/* the detail's bytes: cut to ASTATS_DETAIL_MAX and so that the entry fits its length byte */
+static inline size_t astats_ability_detail_length(const ASTATS_ABILITY* a)
+{
+	const size_t room = 255 - 1 - astats_ability_base_length(a);
+	size_t len = strnlen(a->detail, ASTATS_DETAIL_MAX + 1);
+	if (len > ASTATS_DETAIL_MAX)
+		len = ASTATS_DETAIL_MAX;
+	if (len > room)
+		len = room;
+	/* not inside a UTF-8 character */
+	while ((len > 0) && (len < strnlen(a->detail, ASTATS_DETAIL_MAX + 1)) &&
+	       ((((unsigned char)a->detail[len]) & 0xC0) == 0x80))
+		len--;
+	return len;
+}
+
+/* one ABILITIES entry's bytes after its length byte */
+static inline size_t astats_ability_length(const ASTATS_ABILITY* a)
+{
+	return astats_ability_base_length(a) + 1 + astats_ability_detail_length(a);
 }
 
 /** an ABILITIES PDU with count entries (at most ASTATS_MAX_ABILITIES; 0 says "none") */
@@ -127,6 +149,9 @@ static inline BOOL astats_write_abilities(wStream* s, const ASTATS_ABILITY* abil
 		Stream_Write(s, a->encoder.codec, codec);
 		Stream_Write_UINT8(s, (UINT8)backend);
 		Stream_Write(s, a->encoder.backend, backend);
+		const size_t detail = astats_ability_detail_length(a);
+		Stream_Write_UINT8(s, (UINT8)detail);
+		Stream_Write(s, a->detail, detail);
 	}
 	return TRUE;
 }
@@ -250,11 +275,11 @@ static inline BOOL astats_write_webtransport(wStream* s, const ASTATS_WEBTRANSPO
 }
 
 WINPR_ATTR_NODISCARD
-static inline BOOL astats_read_name(wStream* s, char* name, size_t size)
+static inline BOOL astats_read_text(wStream* s, char* name, size_t size)
 {
 	WINPR_ASSERT(s);
 	WINPR_ASSERT(name);
-	WINPR_ASSERT(size == ASTATS_NAME_MAX + 1);
+	WINPR_ASSERT(size > 0);
 	if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 1))
 		return FALSE;
 	UINT8 len = 0;
@@ -272,6 +297,14 @@ static inline BOOL astats_read_name(wStream* s, char* name, size_t size)
 			name[x] = '?';
 	}
 	return TRUE;
+}
+
+/* a length byte and a name, cut to ASTATS_NAME_MAX, control characters as '?' */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_read_name(wStream* s, char* name, size_t size)
+{
+	WINPR_ASSERT(size == ASTATS_NAME_MAX + 1);
+	return astats_read_text(s, name, size);
 }
 
 typedef struct
@@ -342,8 +375,13 @@ static inline BOOL astats_read_ability(wStream* s, ASTATS_ABILITY* a)
 	Stream_Read_UINT8(e, a->encoder.bitDepth);
 	Stream_Read_UINT8(e, a->encoder.hardware);
 	Stream_Read_UINT8(e, a->flags);
-	return astats_read_name(e, a->encoder.codec, sizeof(a->encoder.codec)) &&
-	       astats_read_name(e, a->encoder.backend, sizeof(a->encoder.backend));
+	if (!astats_read_name(e, a->encoder.codec, sizeof(a->encoder.codec)) ||
+	    !astats_read_name(e, a->encoder.backend, sizeof(a->encoder.backend)))
+		return FALSE;
+	/* since 3.36.0: the detail; an older server's entry ends here */
+	if (Stream_GetRemainingLength(e) == 0)
+		return TRUE;
+	return astats_read_text(e, a->detail, sizeof(a->detail));
 }
 
 /** Reads one PDU. A type it does not know is read as that type with nothing in it; the ids
@@ -526,9 +564,23 @@ static inline void astats_abilities_name(char* dst, size_t size, const char* nam
 	}
 }
 
+/* a detail in an abilities line: ';' would split its entry, shown as ',' */
+static inline void astats_abilities_detail(char* dst, size_t size, const char* detail)
+{
+	(void)_snprintf(dst, size, "%s", detail ? detail : "");
+	for (char* c = dst; *c; c++)
+	{
+		if (*c == ';')
+			*c = ',';
+	}
+}
+
 /** the abilities as one line for the client's statistics and log, entries joined by "; ":
  *  "HEVC 4:4:4 10-bit: Kvazaar (software); AV1 4:2:0 8-bit: libaom (software, off)". A
- *  line that does not fit is cut at an entry. @return the entries written */
+ *  round's entry (3.36.0) names the GPU of a hardware backend, "HEVC 4:2:0 8-bit: VA-API
+ *  (hardware, Intel UHD Graphics 770)", and a round without a backend says why, "AV2 4:2:0
+ *  8-bit: hardware: no — no hardware encoder for AV2 on this system". A line that does not fit
+ *  is cut at an entry. @return the entries written */
 static inline size_t astats_abilities_text(const ASTATS_ABILITY* abilities, size_t count,
                                            char* line, size_t size)
 {
@@ -554,10 +606,20 @@ static inline size_t astats_abilities_text(const ASTATS_ABILITY* abilities, size
 			hardware = "software";
 		else if (a->encoder.hardware == 2)
 			hardware = "hardware";
-		const int n =
-		    _snprintf(&line[used], size - used, "%s%s %s %" PRIu8 "-bit: %s (%s%s)",
-		              (written > 0) ? "; " : "", codec, chroma, a->encoder.bitDepth, backend,
-		              hardware, ((a->flags & ASTATS_ABILITY_ON) != 0) ? "" : ", off");
+		char detail[ASTATS_DETAIL_MAX + 1] = WINPR_C_ARRAY_INIT;
+		astats_abilities_detail(detail, sizeof(detail), a->detail);
+		const char* off = ((a->flags & ASTATS_ABILITY_ON) != 0) ? "" : ", off";
+		int n = 0;
+		if (!backend[0] && (a->encoder.hardware != 0))
+			/* a round without a backend, and why (U+2014, as UTF-8) */
+			n = _snprintf(&line[used], size - used, "%s%s %s %" PRIu8 "-bit: %s: no%s%s",
+			              (written > 0) ? "; " : "", codec, chroma, a->encoder.bitDepth, hardware,
+			              detail[0] ? " \xE2\x80\x94 " : "", detail);
+		else
+			n = _snprintf(&line[used], size - used, "%s%s %s %" PRIu8 "-bit: %s (%s%s%s%s)",
+			              (written > 0) ? "; " : "", codec, chroma, a->encoder.bitDepth, backend,
+			              hardware, ((a->encoder.hardware == 2) && detail[0]) ? ", " : "",
+			              (a->encoder.hardware == 2) ? detail : "", off);
 		if ((n < 0) || ((size_t)n >= size - used))
 		{
 			line[used] = '\0';

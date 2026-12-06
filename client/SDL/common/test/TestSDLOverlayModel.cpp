@@ -906,6 +906,134 @@ static int checkAbilityLog()
 	return 0;
 }
 
+/* the PO's must-fix (codec-system design v5 §2c, §3.3): every form of both lists shows the
+ * hardware round (its backend and GPU, or "no" and why) and the software round, the same answer
+ * /codec-list prints; a GPU-less host says why it has no hardware */
+static int checkRounds()
+{
+	const std::string dash = " \xE2\x80\x94 ";
+	/* the server's line, as astats_abilities_text writes it: two entries per form */
+	const auto server = sdl::overlay::parseAbilities(
+	    "HEVC 4:2:0 8-bit: VA-API (hardware, Intel(R) UHD Graphics 770); "
+	    "HEVC 4:2:0 8-bit: Kvazaar (software); "
+	    "AV2 4:2:0 8-bit: hardware: no" +
+	    dash +
+	    "no hardware encoder for AV2 on this system; "
+	    "AV2 4:2:0 8-bit: libavm (software, off); "
+	    "AV1 4:4:4 10-bit: hardware: no" +
+	    dash +
+	    "VA-API: no render node, NVENC: not in this build; "
+	    "AV1 4:4:4 10-bit: software: no" +
+	    dash + "this libaom does not encode AV1 4:4:4 10-bit");
+	CHECK(server.size() == 3);
+	CHECK(sdl::overlay::hasRounds(server.at(0)) && sdl::overlay::hasRounds(server.at(1)));
+	CHECK(server.at(0).hardwareRound.backend == "VA-API");
+	CHECK(server.at(0).hardwareRound.detail == "Intel(R) UHD Graphics 770");
+	CHECK(server.at(0).softwareRound.backend == "Kvazaar");
+	CHECK(sdl::overlay::abilityText(server.at(0)) ==
+	      "HEVC 4:2:0 8-bit: VA-API (hardware, Intel(R) UHD Graphics 770) · Kvazaar (software)");
+	CHECK(server.at(1).off);
+	CHECK(sdl::overlay::abilityText(server.at(1)) ==
+	      "AV2 4:2:0 8-bit: hardware: no" + dash +
+	          "no hardware encoder for AV2 on this system · libavm (software) · off");
+	CHECK(!sdl::overlay::canDo(server.at(2)));
+	CHECK(sdl::overlay::abilityText(server.at(2)) ==
+	      "AV1 4:4:4 10-bit: hardware: no" + dash +
+	          "VA-API: no render node, NVENC: not in this build · software: no" + dash +
+	          "this libaom does not encode AV1 4:4:4 10-bit");
+
+	/* this client's forms from its probe: both rounds each, a GPU-less client says why */
+	Ability hevc{ "HEVC", 420, 8, "", "", false };
+	hevc.hardwareRound = { true, "", "VA-API: no render node (/dev/dri/renderD*)" };
+	hevc.softwareRound = { true, "libavcodec", "" };
+	Ability av1{ "AV1", 444, 10, "", "", false };
+	av1.hardwareRound = { true, "D3D11VA", "NVIDIA GeForce RTX 5070 Laptop GPU" };
+	av1.softwareRound = { true, "dav1d", "" };
+	Ability av2{ "AV2", 420, 8, "", "", false };
+	av2.hardwareRound = { true, "", "no hardware decoder for AV2 on this system" };
+	av2.softwareRound = { true, "", "not in this build" };
+	const std::vector<Ability> client = { hevc, av1, av2 };
+
+	const std::vector<std::string> names = { "RDPGFX_CODECID_HEVC420_PICTURES",
+		                                     "RDPGFX_CODECID_HEVC420_HARDWARE",
+		                                     "SERVER_ABILITIES_UPDATES" };
+	const Names n(names);
+	Reading r;
+	r.values.assign(names.size(), 0);
+	auto rows = sdl::overlay::clientAbilityRows(n, r, client);
+	CHECK(rows.size() == 3);
+	EXPECT(find(rows, "This client can"), "HEVC 4:2:0 8-bit: hardware: no" + dash +
+	                                          "VA-API: no render node (/dev/dri/renderD*) · "
+	                                          "libavcodec (software)");
+	CHECK(rows.at(1).label.empty() &&
+	      (rows.at(1).value == "AV1 4:4:4 10-bit: D3D11VA (hardware, NVIDIA GeForce RTX 5070 "
+	                           "Laptop GPU) · dav1d (software)"));
+	CHECK(rows.at(2).value == "AV2 4:2:0 8-bit: hardware: no" + dash +
+	                              "no hardware decoder for AV2 on this system · software: no" +
+	                              dash + "not in this build");
+	/* every row names both rounds */
+	for (const auto& row : rows)
+	{
+		CHECK((row.value.find("(hardware") != std::string::npos) ||
+		      (row.value.find("hardware: no") != std::string::npos));
+		CHECK((row.value.find("(software)") != std::string::npos) ||
+		      (row.value.find("software: no") != std::string::npos));
+	}
+	/* the stream decoded now does not change a row: the Live part says it */
+	r.values.at(0) = 10;
+	r.values.at(1) = 1;
+	r.backends = { { "HEVC420", "libavcodec" } };
+	CHECK(sdl::overlay::clientAbilityRows(n, r, client).at(0).value == rows.at(0).value);
+
+	/* the server's rows: a form neither round of this client takes is "not this client"; a form
+	 * the server cannot encode is not asked about */
+	r.values.at(2) = 1;
+	r.strings = { { "SERVER_ABILITIES",
+		            "HEVC 4:2:0 8-bit: VA-API (hardware, Intel(R) UHD Graphics 770); "
+		            "HEVC 4:2:0 8-bit: Kvazaar (software); "
+		            "AV2 4:2:0 8-bit: hardware: no" +
+		                dash +
+		                "no hardware encoder for AV2 on this system; "
+		                "AV2 4:2:0 8-bit: libavm (software); "
+		                "AV1 4:4:4 10-bit: hardware: no; AV1 4:4:4 10-bit: software: no" } };
+	rows = sdl::overlay::abilityRows(n, r, client, 30);
+	CHECK(rows.size() == 3);
+	CHECK(rows.at(0).value.find("not this client") == std::string::npos);
+	CHECK(rows.at(1).value == "AV2 4:2:0 8-bit: hardware: no" + dash +
+	                              "no hardware encoder for AV2 on this system · libavm "
+	                              "(software) · not this client");
+	CHECK(rows.at(2).value == "AV1 4:4:4 10-bit: hardware: no · software: no");
+
+	/* a GPU-less server: every form's hardware round says why */
+	std::string line;
+	for (const char* form : { "H.264 4:2:0 8-bit", "HEVC 4:2:0 8-bit", "AV1 4:2:0 8-bit" })
+		line += std::string(line.empty() ? "" : "; ") + form + ": hardware: no" + dash +
+		        "VA-API: no render node; " + form + ": OpenH264 (software)";
+	for (const auto& a : sdl::overlay::parseAbilities(line))
+	{
+		CHECK(sdl::overlay::hasRounds(a) && a.hardwareRound.backend.empty());
+		CHECK(a.hardwareRound.detail == "VA-API: no render node");
+		CHECK(sdl::overlay::abilityText(a).find("hardware: no" + dash + "VA-API: no render node") !=
+		      std::string::npos);
+	}
+
+	/* an older server: one entry per form, as before */
+	const auto old = sdl::overlay::parseAbilities("HEVC 4:4:4 8-bit: Kvazaar (software)");
+	CHECK((old.size() == 1) && !sdl::overlay::hasRounds(old.at(0)));
+	CHECK(sdl::overlay::abilityText(old.at(0)) == "HEVC 4:4:4 8-bit: Kvazaar (software)");
+
+	/* the log: the flags first, the rounds once the probe ended */
+	sdl::overlay::AbilityLog log;
+	const std::vector<Ability> flags = { { "HEVC", 420, 8, "", "", false } };
+	auto lines = log.lines(n, r, flags, 0);
+	CHECK((lines.size() == 1) && (lines.at(0) == "this client can: HEVC 4:2:0 8-bit"));
+	lines = log.lines(n, r, client, 1);
+	CHECK(lines.size() == 1);
+	CHECK(lines.at(0).rfind("this client can: HEVC 4:2:0 8-bit: hardware: no", 0) == 0);
+	CHECK(log.lines(n, r, client, 2).empty());
+	return 0;
+}
+
 /* The server's SERVER_SCREENS string (client_stats, from ASTATS_PDU_SCREENS) and the overlay's
  * rows for it */
 static int checkScreens()
@@ -1083,7 +1211,7 @@ int TestSDLOverlayModel([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]
 	for (auto* check :
 	     { checkNames, checkRates, checkLabels, checkNetworkAndAudio, checkClient, checkAverages,
 	       checkLayout, checkServer, checkServerStats, checkParseAbilities, checkAbilities,
-	       checkAbilityLog, checkScreens, checkScreenPicker, checkAv1LiveEveryForm })
+	       checkAbilityLog, checkRounds, checkScreens, checkScreenPicker, checkAv1LiveEveryForm })
 	{
 		const int rc = check();
 		if (rc != 0)

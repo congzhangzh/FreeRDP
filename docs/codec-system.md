@@ -122,6 +122,16 @@ overlay, the statistics JSON and the control door:
 In JSON the same fact is a field: `"kind": "hardware" | "software"`, plus `"device"` for hardware. In a list, a backend
 that cannot do the form keeps its label and adds the reason: `D3D12VA (hardware, ...): no, <reason>`.
 
+**The statistics overlay's lists** ("This client can", "This server can") show each form's whole answer in one row,
+the hardware round then the software round, from the same probe as `/codec-list` (each end probes once per process, in
+the background; the server sends both rounds in its statistics channel, `ASTATS_PDU_ABILITIES`):
+
+    HEVC 4:2:0 8-bit: VA-API (hardware, Intel(R) UHD Graphics 770) · Kvazaar (software)
+    AV2 4:2:0 8-bit: hardware: no — no hardware encoder for AV2 on this system · libavm (software)
+
+A round without a backend says why (each backend's reason, or that the system has none for the codec). Which backend
+decodes the stream of now is the overlay's Live part.
+
 The BACKEND_ORDER and SERVER_CODEC_ORDER lists can be overridden at run time (a server setting, a client option),
 without a rebuild.
 
@@ -243,3 +253,4 @@ Measured against the rules above, before any change:
 | 2026-12-06 | §5.1: the client's `/gfx:<CODEC>:<chroma>:<depth>` and the server's `/codec:<codec>:bit-depth:<depth>` side by side (one form for one session, a rule for every client); the help of both points to it |
 | 2026-12-06 | AV2 10-bit (rows 12 and 14), as AV1 10-bit: libavm encodes and decodes 4:2:0 and 4:4:4 at 10 bits (BT.709 full range); the client offers it in AV2's capability set and names it with `AV2:<chroma>:10`; the server sends it to a client that named it, or to every client that decodes it with `/codec:av2:bit-depth:10`, 8-bit by default, and refuses a named depth it cannot send; dav2d stays 8-bit (its 10-bit output is untested) |
 | 2026-12-06 | The summary's RTX decode times are FFmpeg's D3D11VA path, most of it the copy back to memory; the client's own AV1 path is not yet timed (as the product plan's public summary v5) |
+| 2026-12-06 | The statistics overlay's codec lists (§4): every form of both lists shows the hardware round (its backend and GPU, or "no" and why) and the software round, the answer of each end's `/codec-list`. The server sends two `ASTATS_PDU_ABILITIES` entries per form, one per round, each with a detail (the GPU, or why); an older client shows each entry as its own row, and may garble a reason that contains " (". The client's list was the decoders its flags allow, with a backend only for the stream decoded now; the server's showed one backend per form and nothing for a form without one |

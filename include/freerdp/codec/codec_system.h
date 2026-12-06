@@ -159,6 +159,46 @@ extern "C"
 	                                                   FREERDP_DECODE_PROBE_RESULT* results,
 	                                                   size_t max);
 
+	/** @brief One round's answer for a form: the backend a session would use in that round, or
+	 *  why none would. The statistics' lists (the client's overlay, the server's abilities) show
+	 *  these two answers per form, from the same probe as /codec-list.
+	 *  @since version 3.36.0
+	 */
+	typedef struct
+	{
+		BOOL takes;       /**< a backend of the round takes the form */
+		char backend[32]; /**< the first that takes it, "" when none does */
+		char text[192];   /**< takes: what it runs on (a GPU), may be ""; else why none takes it */
+	} FREERDP_CODEC_ROUND_ANSWER;
+
+	/** @brief A round's answer from a form's probe results (any order of rounds; within a
+	 *  round the order a session tries): the first of that round that takes the form, with what
+	 *  it runs on. None: "no hardware decoder for AV2 on this system" when the round has no
+	 *  backend for the form, else each backend's reason, "VA-API: no device, NVENC: not in this
+	 *  build". Pure: tested alone.
+	 *  @return FALSE on bad arguments
+	 *  @since version 3.36.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_codec_round_answer(const FREERDP_CODEC_FORM* form,
+	                                            FREERDP_CODEC_DIRECTION direction,
+	                                            FREERDP_CODEC_ROUND round,
+	                                            const FREERDP_CODEC_PROBE_RESULT* results,
+	                                            size_t count, FREERDP_CODEC_ROUND_ANSWER* answer);
+
+	/** @brief Both rounds of a form at this end, probed now (encoders as
+	 *  freerdp_codec_encode_probe_form, decoders as freerdp_codec_decode_probe_form, the
+	 *  probes of /codec-list): slow, it opens the real encoders and decoders, so a caller keeps
+	 *  the answer.
+	 *  @param answers receives the hardware round's answer, then the software round's
+	 *  @return FALSE on bad arguments
+	 *  @since version 3.36.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_codec_form_rounds(const FREERDP_CODEC_FORM* form,
+	                                           FREERDP_CODEC_DIRECTION direction,
+	                                           FREERDP_CODEC_ROUND_ANSWER answers[2]);
+
 #ifdef __cplusplus
 }
 #endif

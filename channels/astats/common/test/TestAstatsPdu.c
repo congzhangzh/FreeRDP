@@ -152,12 +152,14 @@ int TestAstatsPdu(int argc, char* argv[])
 		a[1].encoder.hardware = 2;
 		(void)strcpy(a[1].encoder.codec, "AV1");
 		(void)strcpy(a[1].encoder.backend, "VA-API");
+		(void)strcpy(a[1].detail, "Intel(R) Arc");
 		Stream_ResetPosition(s);
 		CHECK(astats_write_abilities(s, a, ARRAYSIZE(a)));
-		const size_t full = 5 + (1 + 5 + 1 + 4 + 1 + 7) + (1 + 5 + 1 + 3 + 1 + 6);
+		/* each entry: its fields, the names, the detail (3.36.0) */
+		const size_t full = 5 + (1 + 5 + 1 + 4 + 1 + 7 + 1) + (1 + 5 + 1 + 3 + 1 + 6 + 1 + 12);
 		CHECK(Stream_GetPosition(s) == full);
 		{
-			const BYTE head[] = { 4, 0, 1, 0, 2, 18, 0xbc, 1, 10, 1, 1, 4, 'H', 'E', 'V', 'C' };
+			const BYTE head[] = { 4, 0, 1, 0, 2, 19, 0xbc, 1, 10, 1, 1, 4, 'H', 'E', 'V', 'C' };
 			CHECK(memcmp(Stream_Buffer(s), head, sizeof(head)) == 0);
 		}
 		Stream_SealLength(s);
@@ -171,6 +173,8 @@ int TestAstatsPdu(int argc, char* argv[])
 		CHECK(strcmp(pdu.abilities[0].encoder.backend, "Kvazaar") == 0);
 		CHECK((pdu.abilities[1].encoder.hardware == 2) && (pdu.abilities[1].flags == 0));
 		CHECK(strcmp(pdu.abilities[1].encoder.backend, "VA-API") == 0);
+		CHECK(pdu.abilities[0].detail[0] == '\0');
+		CHECK(strcmp(pdu.abilities[1].detail, "Intel(R) Arc") == 0);
 		CHECK(Stream_GetRemainingLength(s) == 0);
 
 		/* cut short anywhere: refused */
@@ -201,12 +205,13 @@ int TestAstatsPdu(int argc, char* argv[])
 		}
 	}
 
-	/* ABILITIES from a newer server: an entry with 3 more bytes after the names, then a second
-	 * entry; the reader keeps what it knows and finds the second entry */
+	/* ABILITIES from a newer server: an entry with its detail and 2 more bytes after it, then
+	 * an older server's entry (no detail); the reader keeps what it knows and finds the second
+	 * entry */
 	{
 		const BYTE newer[] = { 4, 0, 1, 0, 2,
-			                   /* entry 1: 5 + 2 + 2 + 3 extra = 12 */
-			                   12, 0xa4, 1, 8, 1, 1, 1, 'X', 1, 'y', 0xee, 0xee, 0xee,
+			                   /* entry 1: 5 + 2 + 2 + 2 detail + 2 extra = 13 */
+			                   13, 0xa4, 1, 8, 1, 1, 1, 'X', 1, 'y', 1, 'g', 0xee, 0xee,
 			                   /* entry 2: 5 + 2 + 2 = 9 */
 			                   9, 0xbc, 1, 8, 2, 0, 1, 'Z', 1, 'w' };
 		wStream sbuffer = { 0 };
@@ -215,8 +220,14 @@ int TestAstatsPdu(int argc, char* argv[])
 		CHECK((pdu.abilities[0].encoder.chroma == 420) &&
 		      (strcmp(pdu.abilities[0].encoder.codec, "X") == 0));
 		CHECK(strcmp(pdu.abilities[0].encoder.backend, "y") == 0);
+		CHECK(strcmp(pdu.abilities[0].detail, "g") == 0);
 		CHECK((pdu.abilities[1].encoder.chroma == 444) && (pdu.abilities[1].encoder.hardware == 2));
 		CHECK(strcmp(pdu.abilities[1].encoder.codec, "Z") == 0);
+		CHECK(pdu.abilities[1].detail[0] == '\0');
+
+		/* a detail that claims more than its entry holds: refused */
+		const BYTE badDetail[] = { 4, 0, 1, 0, 1, 10, 0xa4, 1, 8, 1, 1, 1, 'X', 1, 'y', 5, 'g' };
+		CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, badDetail, sizeof(badDetail)), &pdu));
 
 		/* a name that claims more than its entry holds: refused, not read from the next entry */
 		const BYTE bad[] = { 4,   0, 1,    0, 2, 7, 0xa4, 1, 8,   1, 1,  9,
@@ -254,6 +265,46 @@ int TestAstatsPdu(int argc, char* argv[])
 		CHECK(astats_abilities_text(a, 3, line, sizeof(line)) == 3);
 		CHECK(strcmp(line, "HEVC 4:4:4 10-bit: Kvazaar (software); AV1 4:2:0 8-bit: VA-API "
 		                   "_i_x_ (hardware, off); X ? 8-bit:  (unknown, off)") == 0);
+		/* the rounds (3.36.0): a GPU named, a round without a backend says why (and is never
+		 * "off": it offers nothing), a software backend's detail not shown */
+		ASTATS_ABILITY r[4] = { 0 };
+		for (size_t x = 0; x < ARRAYSIZE(r); x++)
+		{
+			r[x].encoder.chroma = 420;
+			r[x].encoder.bitDepth = 8;
+			r[x].encoder.hardware = ((x % 2) == 0) ? 2 : 1;
+			(void)strcpy(r[x].encoder.codec, (x < 2) ? "HEVC" : "AV2");
+		}
+		r[0].flags = r[1].flags = ASTATS_ABILITY_ON;
+		(void)strcpy(r[0].encoder.backend, "VA-API");
+		(void)strcpy(r[0].detail, "Intel(R) UHD Graphics 770");
+		(void)strcpy(r[1].encoder.backend, "Kvazaar");
+		(void)strcpy(r[1].detail, "ignored");
+		(void)strcpy(r[2].detail, "no hardware encoder for AV2 on this system; really");
+		(void)strcpy(r[3].detail, "");
+		char rounds[512] = { 0 };
+		CHECK(astats_abilities_text(r, 4, rounds, sizeof(rounds)) == 4);
+		CHECK(strcmp(rounds,
+		             "HEVC 4:2:0 8-bit: VA-API (hardware, Intel(R) UHD Graphics 770); "
+		             "HEVC 4:2:0 8-bit: Kvazaar (software); "
+		             "AV2 4:2:0 8-bit: hardware: no \xE2\x80\x94 no hardware encoder for AV2 on "
+		             "this system, really; AV2 4:2:0 8-bit: software: no") == 0);
+
+		/* a detail is cut to fit its entry's length byte, never inside a UTF-8 character */
+		ASTATS_ABILITY longest = { 0 };
+		longest.encoder.hardware = 2;
+		memset(longest.encoder.codec, 'C', ASTATS_NAME_MAX);
+		memset(longest.encoder.backend, 'B', ASTATS_NAME_MAX);
+		for (size_t x = 0; x + 2 <= ASTATS_DETAIL_MAX; x += 2)
+		{
+			longest.detail[x] = (char)0xC3; /* U+00E9 */
+			longest.detail[x + 1] = (char)0xA9;
+		}
+		const size_t entry = astats_ability_length(&longest);
+		CHECK(entry <= 255);
+		CHECK(entry == 255 - 1 || entry == 255);
+		CHECK((astats_ability_detail_length(&longest) % 2) == 0);
+
 		char small[48] = { 0 };
 		CHECK(astats_abilities_text(a, 3, small, sizeof(small)) == 1);
 		CHECK(strcmp(small, "HEVC 4:4:4 10-bit: Kvazaar (software)") == 0);
