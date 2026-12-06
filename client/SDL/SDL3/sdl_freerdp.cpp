@@ -882,7 +882,9 @@ int main(int argc, char* argv[])
 	sdl::win32::release_transient_console();
 #endif
 
-	/* /control: no session now, a door that takes commands */
+#if !defined(__EMSCRIPTEN__)
+	/* /control: no session now, a door that takes commands (the web client has no door: no pipe,
+	 * no socket, so sdl_control.cpp is not built there) */
 	std::vector<std::string> rest;
 	const auto door = sdl::control::findDoor(argc, argv, rest);
 	if (door.on)
@@ -901,6 +903,7 @@ int main(int argc, char* argv[])
 			    return sdl_client_main(ptrs, &session, why);
 		    });
 	}
+#endif
 
 	std::string rdp_file;
 	std::vector<char*> args;
