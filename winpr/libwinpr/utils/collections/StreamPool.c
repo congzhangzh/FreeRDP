@@ -43,6 +43,15 @@ struct s_StreamPoolEntry
 	wStream* s;
 };
 
+/* where a stream in use sits in uArray: an open-addressing table keyed by the stream's address,
+ * so returning one costs O(1) whatever the number in use (a burst of thousands queued for a
+ * channel used to make each return move the whole array) */
+struct s_StreamPoolSlot
+{
+	wStream* s; /* nullptr: empty */
+	size_t index;
+};
+
 struct s_wStreamPool
 {
 	size_t aSize;
@@ -52,6 +61,9 @@ struct s_wStreamPool
 	size_t uSize;
 	size_t uCapacity;
 	struct s_StreamPoolEntry* uArray;
+
+	size_t uSlotCount; /* a power of two, at least twice uSize; 0: none yet */
+	struct s_StreamPoolSlot* uSlots;
 
 	CRITICAL_SECTION lock;
 	BOOL synchronized;
@@ -166,77 +178,143 @@ static BOOL StreamPool_EnsureCapacity(wStreamPool* pool, size_t count, BOOL used
  * Methods
  */
 
-static void StreamPool_ShiftUsed(wStreamPool* pool, size_t index)
+static size_t StreamPool_SlotOf(const wStreamPool* pool, const wStream* s)
 {
-	ispoolvalid(pool);
+	/* Fibonacci hashing of the address (its low bits are alignment) */
+	const UINT64 h = ((UINT64)(uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull;
+	return (size_t)(h >> 32) & (pool->uSlotCount - 1);
+}
 
-	const size_t pcount = 1;
-	const size_t off = index + pcount;
-	if (pool->uSize >= off)
+static struct s_StreamPoolSlot* StreamPool_FindSlot(wStreamPool* pool, const wStream* s)
+{
+	if (pool->uSlotCount == 0)
+		return nullptr;
+	for (size_t x = StreamPool_SlotOf(pool, s);; x = (x + 1) & (pool->uSlotCount - 1))
 	{
-		for (size_t x = 0; x < pcount; x++)
-		{
-			struct s_StreamPoolEntry* cur = &pool->uArray[index + x];
-			discard_entry(cur, FALSE);
-		}
-		MoveMemory(&pool->uArray[index], &pool->uArray[index + pcount],
-		           (pool->uSize - index - pcount) * sizeof(struct s_StreamPoolEntry));
-		pool->uSize -= pcount;
+		struct s_StreamPoolSlot* slot = &pool->uSlots[x];
+		if (!slot->s)
+			return nullptr;
+		if (slot->s == s)
+			return slot;
 	}
+}
+
+static void StreamPool_PutSlot(wStreamPool* pool, wStream* s, size_t index)
+{
+	size_t x = StreamPool_SlotOf(pool, s);
+	while (pool->uSlots[x].s)
+		x = (x + 1) & (pool->uSlotCount - 1);
+	pool->uSlots[x].s = s;
+	pool->uSlots[x].index = index;
+}
+
+/* the table for count slots, filled again from uArray */
+static BOOL StreamPool_Rehash(wStreamPool* pool, size_t count)
+{
+	struct s_StreamPoolSlot* slots = calloc(count, sizeof(struct s_StreamPoolSlot));
+	if (!slots)
+		return FALSE;
+	free(pool->uSlots);
+	pool->uSlots = slots;
+	pool->uSlotCount = count;
+	for (size_t x = 0; x < pool->uSize; x++)
+		StreamPool_PutSlot(pool, pool->uArray[x].s, x);
+	return TRUE;
+}
+
+/* linear probing's deletion: the entries after it that hashed before it move back */
+static void StreamPool_DeleteSlot(wStreamPool* pool, struct s_StreamPoolSlot* slot)
+{
+	const size_t mask = pool->uSlotCount - 1;
+	size_t hole = (size_t)(slot - pool->uSlots);
+	for (size_t x = (hole + 1) & mask; pool->uSlots[x].s; x = (x + 1) & mask)
+	{
+		const size_t home = StreamPool_SlotOf(pool, pool->uSlots[x].s);
+		/* it may fill the hole when its home is not in (hole, x] (cyclically) */
+		const BOOL between =
+		    (hole <= x) ? ((home > hole) && (home <= x)) : ((home > hole) || (home <= x));
+		if (!between)
+		{
+			pool->uSlots[hole] = pool->uSlots[x];
+			hole = x;
+		}
+	}
+	pool->uSlots[hole].s = nullptr;
+	pool->uSlots[hole].index = 0;
 }
 
 /**
  * Adds a used stream to the pool.
  */
 
-static void StreamPool_AddUsed(wStreamPool* pool, wStream* s)
+static BOOL StreamPool_AddUsed(wStreamPool* pool, wStream* s)
 {
 	ispoolvalid(pool);
 
-	StreamPool_EnsureCapacity(pool, 1, TRUE);
+	if (!StreamPool_EnsureCapacity(pool, 1, TRUE))
+		return FALSE;
+	if ((pool->uSize + 1) * 2 > pool->uSlotCount)
+	{
+		const size_t count = pool->uSlotCount ? pool->uSlotCount * 2 : 64;
+		if (!StreamPool_Rehash(pool, count))
+			return FALSE;
+	}
 	pool->uArray[pool->uSize] = add_entry(s);
+	StreamPool_PutSlot(pool, s, pool->uSize);
 	pool->uSize++;
+	return TRUE;
 }
 
 /**
- * Removes a used stream from the pool.
+ * Removes a used stream from the pool: FALSE when it is not one (never taken from it, or
+ * returned already). The last entry takes its place.
  */
 
-static void StreamPool_RemoveUsed(wStreamPool* pool, wStream* s)
+static BOOL StreamPool_RemoveUsed(wStreamPool* pool, wStream* s)
 {
 	ispoolvalid(pool);
 
-	for (size_t index = 0; index < pool->uSize; index++)
+	struct s_StreamPoolSlot* slot = StreamPool_FindSlot(pool, s);
+	if (!slot)
+		return FALSE;
+	const size_t index = slot->index;
+	StreamPool_DeleteSlot(pool, slot);
+	discard_entry(&pool->uArray[index], FALSE);
+	const size_t last = pool->uSize - 1;
+	if (index != last)
 	{
-		struct s_StreamPoolEntry* cur = &pool->uArray[index];
-		if (cur->s == s)
-		{
-			StreamPool_ShiftUsed(pool, index);
-			break;
-		}
+		pool->uArray[index] = pool->uArray[last];
+		struct s_StreamPoolSlot* moved = StreamPool_FindSlot(pool, pool->uArray[index].s);
+		WINPR_ASSERT(moved);
+		moved->index = index;
+		const struct s_StreamPoolEntry empty = WINPR_C_ARRAY_INIT;
+		pool->uArray[last] = empty;
 	}
+	pool->uSize--;
+
+	/* a burst is over: the table shrinks with it */
+	if ((pool->uSlotCount > 64) && (pool->uSize * 8 < pool->uSlotCount))
+		(void)StreamPool_Rehash(pool, pool->uSlotCount / 2);
 
 	ispoolvalid(pool);
+	return TRUE;
 }
 
-static void StreamPool_ShiftAvailable(wStreamPool* pool, size_t index)
+/* removes the available entry at index: the last one takes its place */
+static void StreamPool_RemoveAvailable(wStreamPool* pool, size_t index)
 {
 	ispoolvalid(pool);
+	WINPR_ASSERT(index < pool->aSize);
 
-	const size_t pcount = 1;
-	const size_t off = index + pcount;
-	if (pool->aSize >= off)
+	discard_entry(&pool->aArray[index], FALSE);
+	const size_t last = pool->aSize - 1;
+	if (index != last)
 	{
-		for (size_t x = 0; x < pcount; x++)
-		{
-			struct s_StreamPoolEntry* cur = &pool->aArray[index + x];
-			discard_entry(cur, FALSE);
-		}
-
-		MoveMemory(&pool->aArray[index], &pool->aArray[index + pcount],
-		           (pool->aSize - index - pcount) * sizeof(struct s_StreamPoolEntry));
-		pool->aSize -= pcount;
+		pool->aArray[index] = pool->aArray[last];
+		const struct s_StreamPoolEntry empty = WINPR_C_ARRAY_INIT;
+		pool->aArray[last] = empty;
 	}
+	pool->aSize--;
 
 	ispoolvalid(pool);
 }
@@ -258,15 +336,16 @@ wStream* StreamPool_Take(wStreamPool* pool, size_t size)
 	if (size == 0)
 		size = pool->defaultSize;
 
-	for (size_t index = 0; index < pool->aSize; index++)
+	/* the most recently returned first: the end of the array, removed in O(1) */
+	for (size_t index = pool->aSize; index > 0; index--)
 	{
-		struct s_StreamPoolEntry* cur = &pool->aArray[index];
+		struct s_StreamPoolEntry* cur = &pool->aArray[index - 1];
 		s = cur->s;
 
 		if (Stream_Capacity(s) >= size)
 		{
 			found = TRUE;
-			foundIndex = index;
+			foundIndex = index - 1;
 			break;
 		}
 	}
@@ -282,14 +361,18 @@ wStream* StreamPool_Take(wStreamPool* pool, size_t size)
 		Stream_ResetPosition(s);
 		if (!Stream_SetLength(s, Stream_Capacity(s)))
 			goto out_fail;
-		StreamPool_ShiftAvailable(pool, foundIndex);
+		StreamPool_RemoveAvailable(pool, foundIndex);
 	}
 
 	if (s)
 	{
 		s->pool = pool;
 		s->count = 1;
-		StreamPool_AddUsed(pool, s);
+		if (!StreamPool_AddUsed(pool, s))
+		{
+			Stream_Free(s, TRUE);
+			s = nullptr;
+		}
 	}
 
 out_fail:
@@ -306,19 +389,23 @@ static void StreamPool_Remove(wStreamPool* pool, wStream* s)
 {
 	ispoolvalid(pool);
 
-	StreamPool_EnsureCapacity(pool, 1, FALSE);
+	if (!StreamPool_EnsureCapacity(pool, 1, FALSE))
+		return;
 	Stream_EnsureValidity(s);
 	StreamPool_ShrinkToCommonLimit(s);
-	for (size_t x = 0; x < pool->aSize; x++)
+	/* one in use (the usual case) cannot be in the available array too; only one the pool never
+	 * gave out, or one returned twice, is looked for there */
+	if (!StreamPool_RemoveUsed(pool, s))
 	{
-		wStream* cs = pool->aArray[x].s;
-		if (cs == s)
-			return;
+		for (size_t x = 0; x < pool->aSize; x++)
+		{
+			wStream* cs = pool->aArray[x].s;
+			if (cs == s)
+				return;
+		}
 	}
 	pool->aArray[(pool->aSize)++] = add_entry(s);
 	ispoolvalid(pool);
-
-	StreamPool_RemoveUsed(pool, s);
 }
 
 static void StreamPool_ReleaseOrReturn(wStreamPool* pool, wStream* s)
@@ -426,6 +513,8 @@ void StreamPool_Clear(wStreamPool* pool)
 			discard_entry(cur, TRUE);
 		}
 		pool->uSize = 0;
+		if (pool->uSlots)
+			ZeroMemory(pool->uSlots, pool->uSlotCount * sizeof(struct s_StreamPoolSlot));
 	}
 
 	StreamPool_Unlock(pool);
@@ -489,6 +578,7 @@ void StreamPool_Free(wStreamPool* pool)
 
 	free(pool->aArray);
 	free(pool->uArray);
+	free(pool->uSlots);
 
 	WLog_Discard(pool->log);
 	free(pool);
