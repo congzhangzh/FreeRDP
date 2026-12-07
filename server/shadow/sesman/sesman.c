@@ -146,6 +146,9 @@ typedef struct
 	const char* usbVhci;       /* --usb-vhci: vhci-hcd's sysfs folder (tests) */
 	const char* usbSocket;     /* --usb-socket: where the shadow servers ask (tests) */
 	const char* usbOwners;     /* --usb-owners: each port's owner, for the polkit rule (tests) */
+	const char* usbPolkitRule; /* --usb-polkit-rule: the rule that lifts the disk password */
+	const char* usbPolkitFix;  /* --usb-polkit-fix: the command that installs it */
+	const char* usbPkcheck;    /* --usb-pkcheck: pkcheck's path (tests) */
 } Config;
 
 static void logmsg(const char* fmt, ...)
@@ -2150,6 +2153,12 @@ static void usb_start(Config* cfg)
 			if (!sesman_usb_set_owners(g_usb, cfg->usbOwners))
 				logmsg("USB from clients: --usb-owners '%s' is too long", cfg->usbOwners);
 		}
+		/* asked once per device, when its disk shows: would its user need a password? */
+		if (!sesman_usb_set_disk_check(g_usb, cfg->usbPkcheck, cfg->usbPolkitRule,
+		                               cfg->usbPolkitFix))
+			logmsg("USB from clients: --usb-pkcheck must be an absolute path and "
+			       "--usb-polkit-rule / --usb-polkit-fix short (the fix at most 100 "
+			       "characters): a disk that asks for a password gets the neutral line");
 		/* the socket's folder: root's, readable by all (the socket itself is 0666) */
 		char dir[256];
 		(void)snprintf(dir, sizeof(dir), "%s", cfg->usbSocket);
@@ -2207,6 +2216,11 @@ static void usage(const char* self)
 	    "                           others stay on TCP\n"
 	    "  --usb-users <user>[,...] may also plug in USB devices from their clients (besides\n"
 	    "                           the group " SESMAN_USB_GROUP ", read at each device)\n"
+	    "  --usb-polkit-rule <path> the polkit rule that lets a client's own USB disks open\n"
+	    "                           without an administrator's password, and\n"
+	    "  --usb-polkit-fix <cmd>   the command that installs it: when polkit says a disk\n"
+	    "                           would ask for the password and the rule's file is missing,\n"
+	    "                           the client is told this command (else a neutral line)\n"
 	    "  --no-usb                 no USB from clients through the session manager\n"
 	    "%s",
 	    self, UDP_USAGE);
@@ -2220,7 +2234,8 @@ int main(int argc, char** argv)
 		           .tcpCongestion = "system",
 		           .usb = true,
 		           .usbSocket = SHADOW_USB_HELPER_SOCKET,
-		           .usbOwners = SESMAN_USB_OWNERS };
+		           .usbOwners = SESMAN_USB_OWNERS,
+		           .usbPkcheck = SESMAN_USB_PKCHECK };
 	static const struct option options[] = { { "port", required_argument, NULL, 'p' },
 		                                     { "bind", required_argument, NULL, 'b' },
 		                                     { "socket", required_argument, NULL, 'u' },
@@ -2237,6 +2252,9 @@ int main(int argc, char** argv)
 		                                     { "usb-vhci", required_argument, NULL, 'V' },
 		                                     { "usb-socket", required_argument, NULL, 'K' },
 		                                     { "usb-owners", required_argument, NULL, 'O' },
+		                                     { "usb-polkit-rule", required_argument, NULL, 'R' },
+		                                     { "usb-polkit-fix", required_argument, NULL, 'F' },
+		                                     { "usb-pkcheck", required_argument, NULL, 'P' },
 		                                     { "no-usb", no_argument, NULL, 'N' },
 		                                     { "help", no_argument, NULL, 'h' },
 		                                     { NULL, 0, NULL, 0 } };
@@ -2287,6 +2305,15 @@ int main(int argc, char** argv)
 				break;
 			case 'O':
 				cfg.usbOwners = optarg;
+				break;
+			case 'R':
+				cfg.usbPolkitRule = optarg;
+				break;
+			case 'F':
+				cfg.usbPolkitFix = optarg;
+				break;
+			case 'P':
+				cfg.usbPkcheck = optarg;
 				break;
 			case 'N':
 				cfg.usb = false;
@@ -2502,8 +2529,7 @@ int main(int argc, char** argv)
 	else if (cfg.quic[0])
 		logmsg("QUIC: each user's shadow server also listens on UDP %s on %s (after a first TCP "
 		       "connection starts it)",
-		       cfg.quic + 6,
-		       cfg.quicAddress[0] ? cfg.quicAddress + 14 : "every address");
+		       cfg.quic + 6, cfg.quicAddress[0] ? cfg.quicAddress + 14 : "every address");
 #if defined(WITH_SESMAN_QUIC)
 	for (size_t x = 0; x < SESMAN_BIND_MAX; x++)
 		g_quicDoor.fd[x] = -1;

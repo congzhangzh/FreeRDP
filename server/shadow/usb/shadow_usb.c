@@ -28,6 +28,7 @@
 #include <winpr/assert.h>
 #include <winpr/collections.h>
 #include <winpr/synch.h>
+#include <winpr/sysinfo.h>
 #include <winpr/thread.h>
 
 #include <freerdp/log.h>
@@ -111,6 +112,12 @@ typedef struct
 	BYTE setup[8];
 } UsbPending;
 
+/* after the session manager plugged a device in: ask whether its disk would want an
+ * administrator's password (DISKCHECK) every POLL ms until it has a disk, for WAIT ms at most
+ * (a mouse never has one) */
+#define DISK_CHECK_POLL_MS 500u
+#define DISK_CHECK_WAIT_MS 20000u
+
 typedef struct
 {
 	UINT32 UsbDevice;
@@ -125,7 +132,9 @@ typedef struct
 	BYTE* configs[8];    /* full configuration descriptors as read, by bConfigurationValue 1..8 */
 	size_t configLength[8];
 	BYTE currentConfig;
-	BOOL superSpeedTold; /* logged that its descriptor says USB 3 */
+	BOOL superSpeedTold;   /* logged that its descriptor says USB 3 */
+	UINT64 diskCheckUntil; /* the session manager plugged it in: ask about its disk until then */
+	UINT64 diskCheckNext;
 	UINT32 configHandle;
 	UINT32 pipes[32];
 } ShadowUsbDevice;
@@ -372,6 +381,8 @@ static BOOL vhci_attach(UsbClient* uc, ShadowUsbDevice* dev, BOOL highSpeed)
 	dev->port = port;
 	dev->attached = TRUE;
 	dev->sockEvent = CreateFileDescriptorEvent(nullptr, FALSE, FALSE, dev->sock, WINPR_FD_READ);
+	if (uc->helper[0])
+		dev->diskCheckUntil = GetTickCount64() + DISK_CHECK_WAIT_MS;
 	WLog_INFO(TAG, "device %04" PRIx16 ":%04" PRIx16 " plugged into %s port %d%s", dev->vid,
 	          dev->pid, uc->vhci, port, uc->helper[0] ? " by the session manager" : "");
 	return dev->sockEvent != nullptr;
@@ -897,6 +908,56 @@ static void on_completion(UrbdrcServerContext* context, UINT32 UsbDevice,
 /* ------------------------------------------------------------------------------------------ */
 /* the client's USB thread */
 
+/* Once a device the session manager plugged in has a disk, the session manager asks polkit
+ * whether opening it would want an administrator's password (a session from a client has no
+ * seat); when it would, the client is told once for this device, in the session manager's words */
+static BOOL disk_checks(UsbClient* uc)
+{
+	BOOL pending = FALSE;
+	const UINT64 now = GetTickCount64();
+	const size_t count = ArrayList_Count(uc->devices);
+	for (size_t i = 0; i < count; i++)
+	{
+		ShadowUsbDevice* dev = ArrayList_GetItem(uc->devices, i);
+		if (!dev || !dev->diskCheckUntil)
+			continue;
+		if (!dev->attached || (now >= dev->diskCheckUntil))
+		{
+			dev->diskCheckUntil = 0; /* no disk (or gone): nothing to tell */
+			continue;
+		}
+		pending = TRUE;
+		if (now < dev->diskCheckNext)
+			continue;
+		dev->diskCheckNext = now + DISK_CHECK_POLL_MS;
+
+		char line[32] = WINPR_C_ARRAY_INIT;
+		char answer[SHADOW_USB_HELPER_LINE] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(line, sizeof(line), "DISKCHECK %d", dev->port);
+		EnterCriticalSection(&uc->helperLock);
+		const BOOL ok = (uc->helperConn >= 0) &&
+		                shadow_usb_helper_request(uc->helperConn, line, -1, answer, sizeof(answer));
+		LeaveCriticalSection(&uc->helperLock);
+		if (!ok && (strcmp(answer, "WAIT") == 0))
+			continue;
+		dev->diskCheckUntil = 0;
+		if (!ok)
+		{
+			WLog_WARN(TAG, "USB: port %d's disk: %s", dev->port,
+			          answer[0] ? answer : "no session manager");
+			continue;
+		}
+		if ((answer[2] == ' ') && answer[3])
+		{
+			char text[SHADOW_USB_HELPER_LINE + 8] = WINPR_C_ARRAY_INIT;
+			(void)_snprintf(text, sizeof(text), "USB: %s", answer + 3);
+			WLog_INFO(TAG, "device %04" PRIx16 ":%04" PRIx16 ": %s", dev->vid, dev->pid, text);
+			shadow_client_notice(uc->client, ASTATS_NOTICE_USB, text);
+		}
+	}
+	return pending;
+}
+
 static DWORD WINAPI usb_thread(LPVOID arg)
 {
 	UsbClient* uc = arg;
@@ -922,7 +983,10 @@ static DWORD WINAPI usb_thread(LPVOID arg)
 				handles[n++] = dev->sockEvent;
 		}
 
-		const DWORD timeout = urbdrc_server_is_pending(uc->urbdrc) ? 100 : 1000;
+		const BOOL checking = disk_checks(uc);
+		const DWORD timeout = urbdrc_server_is_pending(uc->urbdrc) ? 100
+		                      : checking                           ? DISK_CHECK_POLL_MS
+		                                                           : 1000;
 		const DWORD rc = WaitForMultipleObjects(n, handles, FALSE, timeout);
 		if (rc == WAIT_FAILED)
 			break;
