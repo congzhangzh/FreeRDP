@@ -966,22 +966,30 @@ fail:
 }
 
 /**
- * called only from main thread
+ * called only from main thread: sends every message queued when it was called. Every channel's
+ * writes share this one queue (each dynamic channel's go through drdynvc's), so sending one per
+ * wake let a burst on one channel (a microphone faster than real time) hold every other
+ * channel's message back by a wake per queued message. Those queued meanwhile wait for the next
+ * wake: a producer faster than the link cannot keep the main loop here.
  */
 static BOOL freerdp_channels_process_sync(rdpChannels* channels, freerdp* instance)
 {
-	BOOL status = TRUE;
-	wMessage message = WINPR_C_ARRAY_INIT;
-
 	WINPR_ASSERT(channels);
 
-	if (MessageQueue_Peek(channels->queue, &message, TRUE))
+	size_t count = MessageQueue_Size(channels->queue);
+	if (count == 0)
+		count = 1; /* signalled without a count: as before, try one */
+
+	for (size_t x = 0; x < count; x++)
 	{
+		wMessage message = WINPR_C_ARRAY_INIT;
+		if (!MessageQueue_Peek(channels->queue, &message, TRUE))
+			break;
 		if (!freerdp_channels_process_message(instance, &message))
-			status = FALSE;
+			return FALSE;
 	}
 
-	return status;
+	return TRUE;
 }
 
 /**

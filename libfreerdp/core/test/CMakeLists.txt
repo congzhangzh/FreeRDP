@@ -24,6 +24,7 @@ if(BUILD_TESTING_INTERNAL)
     TestInputWriteFail.c
     TestRemoteSettings.c
     TestTcpKeepsCancel.c
+    TestClientChannelQueue.c
   )
   if(WITH_RDPEUDP)
     list(APPEND TESTS TestRdpUdp.c TestClientStaticBridge.c)
