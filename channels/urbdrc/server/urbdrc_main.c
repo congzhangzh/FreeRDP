@@ -30,6 +30,8 @@
 #include <freerdp/channels/log.h>
 #include <freerdp/server/urbdrc.h>
 
+#include "urbdrc_device.h"
+
 #define TAG CHANNELS_TAG("urbdrc.server")
 
 /* the name Windows opens it with, and the one FreeRDP's client listens on */
@@ -39,7 +41,6 @@
 #define STREAM_ID_NONE 0x00000000u
 #define STREAM_ID_PROXY 0x40000000u
 #define STREAM_ID_STUB 0x80000000u
-#define INTERFACE_ID_MASK 0x3FFFFFFFu
 
 /* interfaces */
 #define CAPABILITIES_NEGOTIATOR 0x00000000u
@@ -325,7 +326,7 @@ static UINT handle_add_device(urbdrc_server* srv, urbdrc_channel* ch, wStream* s
 		return ERROR_INVALID_DATA;
 	const UINT32 NumUsbDevice = Stream_Get_UINT32(s);
 	dev.UsbDevice = Stream_Get_UINT32(s);
-	if ((NumUsbDevice != 1) || ((dev.UsbDevice & ~INTERFACE_ID_MASK) != 0) || (dev.UsbDevice < 5) ||
+	if (!urbdrc_device_reference_valid(NumUsbDevice, dev.UsbDevice) ||
 	    device_channel(srv, dev.UsbDevice))
 	{
 		WLog_ERR(TAG, "ADD_DEVICE: NumUsbDevice %" PRIu32 ", UsbDevice %" PRIu32 " refused",

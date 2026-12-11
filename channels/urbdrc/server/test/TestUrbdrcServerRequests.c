@@ -25,6 +25,7 @@
 #include <freerdp/server/urbdrc.h>
 
 #include "../../common/msusb.h"
+#include "../urbdrc_device.h"
 
 #define CHECK(cond)                                                                        \
 	do                                                                                     \
@@ -188,11 +189,28 @@ fail:
 	return rc;
 }
 
+static BOOL test_device_reference(void)
+{
+	/* A Windows server request example in MS-RDPEUSB 4.1.4 addresses device 0.
+	 * The device channel has its own context after ADD_DEVICE. */
+	for (UINT32 id = 0; id <= 5; id++)
+	{
+		if (!urbdrc_device_reference_valid(1, id))
+		{
+			(void)fprintf(stderr, "ADD_DEVICE rejected a valid device reference\n");
+			return FALSE;
+		}
+	}
+	return !urbdrc_device_reference_valid(0, 0) && !urbdrc_device_reference_valid(2, 5) &&
+	       !urbdrc_device_reference_valid(1, 0x40000000u) &&
+	       !urbdrc_device_reference_valid(1, 0x80000005u);
+}
+
 int TestUrbdrcServerRequests(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
 	WINPR_UNUSED(argv);
-	if (!test_select_configuration())
+	if (!test_device_reference() || !test_select_configuration())
 		return -1;
 	if (!test_select_interface())
 		return -1;
