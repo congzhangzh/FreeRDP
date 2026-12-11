@@ -1023,9 +1023,6 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 	          freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight),
 	          freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth));
 
-	if (shadow_client_channels_post_connect(client) != CHANNEL_RC_OK)
-		return FALSE;
-
 	shadow_client_mark_invalid(client, 0, nullptr);
 	authStatus = -1;
 
@@ -1061,6 +1058,10 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 			return FALSE;
 		}
 	}
+
+	/* Not before the authentication check: the channels start threads and queue PDUs */
+	if (shadow_client_channels_post_connect(client) != CHANNEL_RC_OK)
+		return FALSE;
 
 	/* logged on (or no login asked): said, as Windows does ([MS-RDPBCGR] 2.2.10.1); a client
 	 * stores a certificate it accepted over QUIC only now */
