@@ -7013,6 +7013,9 @@ static int freerdp_client_settings_parse_command_line_arguments_int(
 			return rc;
 	}
 
+	/* Hide secrets passed as arguments before the password prompts below block */
+	fill_credential_strings(largs);
+
 	if (user)
 	{
 		if (!freerdp_settings_get_string(settings, FreeRDP_Domain) && user)
@@ -7093,8 +7096,6 @@ static int freerdp_client_settings_parse_command_line_arguments_int(
 		const UINT32 port = freerdp_settings_get_uint32(settings, FreeRDP_ServerPort);
 		WLog_INFO(TAG, "/vmconnect uses custom port %" PRIu32, port);
 	}
-
-	fill_credential_strings(largs);
 
 	return status;
 }
