@@ -777,7 +777,7 @@ BOOL urbdrc_server_write_control_transfer(wStream* s, UINT32 RequestId, UINT32 T
 		return FALSE;
 	const size_t start = ts_urb_begin(s, URBDRC_TS_URB_CONTROL_TRANSFER_EX, RequestId);
 	Stream_Write_UINT32(s, 0); /* PipeHandle: the default pipe, endpoint 0 */
-	Stream_Write_UINT32(s, TransferFlags);
+	Stream_Write_UINT32(s, TransferFlags | URBDRC_USBD_DEFAULT_PIPE_TRANSFER);
 	Stream_Write_UINT32(s, Timeout);
 	Stream_Write(s, setup, 8);
 	return ts_urb_end(s, start);

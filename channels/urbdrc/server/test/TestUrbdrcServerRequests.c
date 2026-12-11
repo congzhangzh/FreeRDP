@@ -161,7 +161,8 @@ static BOOL test_transfers(void)
 	CHECK(Stream_GetPosition(s) == 28);
 	CHECK(check_header(s, URBDRC_TS_URB_CONTROL_TRANSFER_EX, 0x7FFFFFFF));
 	CHECK(Stream_Get_UINT32(s) == 0); /* PipeHandle: endpoint 0 */
-	CHECK(Stream_Get_UINT32(s) == URBDRC_USBD_TRANSFER_DIRECTION_IN);
+	CHECK(Stream_Get_UINT32(s) ==
+	      (URBDRC_USBD_TRANSFER_DIRECTION_IN | URBDRC_USBD_DEFAULT_PIPE_TRANSFER));
 	CHECK(Stream_Get_UINT32(s) == 5000);
 	CHECK(memcmp(Stream_ConstPointer(s), setup, 8) == 0);
 
