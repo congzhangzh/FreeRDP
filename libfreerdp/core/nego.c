@@ -837,12 +837,18 @@ BOOL nego_recv_response(rdpNego* nego)
 		return TRUE;
 
 	/* the server's QUIC is another user's desktop (QUIC_RDP_ERROR_USE_TCP; sesman shares one
-	 * QUIC port): it closed before any credentials. The same request again over TCP, which
-	 * reaches the user's own server; the transport is named so the client can say it. */
-	if (!transport_quic_closed_use_tcp(nego->transport))
+	 * QUIC port): it closed before any credentials. Or the handshake passed but nothing came
+	 * back for the request (quic.c QUIC_ANSWER_TIMEOUT: the way after the handshake is broken).
+	 * The same request again over TCP; the transport is named so the client can say it. */
+	if (transport_quic_closed_use_tcp(nego->transport))
+		WLog_Print(nego->log, WLOG_INFO,
+		           "the server's QUIC is served by another user's desktop: connecting over TCP");
+	else if (transport_quic_no_answer(nego->transport))
+		WLog_Print(nego->log, WLOG_WARN,
+		           "QUIC connected, but the server sent nothing back for the connection request "
+		           "(UDP blocked on the way after the handshake?): connecting over TCP");
+	else
 		return FALSE;
-	WLog_Print(nego->log, WLOG_INFO,
-	           "the server's QUIC is served by another user's desktop: connecting over TCP");
 	(void)nego_transport_disconnect(nego);
 	transport_quic_use_tcp(nego->transport);
 	/* the failed read set ERRCONNECT_CONNECT_TRANSPORT_FAILED */

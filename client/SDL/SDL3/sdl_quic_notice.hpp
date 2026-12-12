@@ -36,6 +36,9 @@ static inline std::string sdl_quic_fallback_notice(bool quicAsked, const std::st
 		return "Connected over TCP, not QUIC: QUIC on this machine is served by another "
 		       "user's desktop (it showed another certificate than the one saved for this "
 		       "server).";
+	if (transport.find("sent nothing back") != std::string::npos)
+		return "Connected over TCP, not QUIC: QUIC connected, but nothing came back over it "
+		       "(something on the way may block UDP after the first packets).";
 	return "Connected over TCP, not QUIC: the server's QUIC was not ready yet (its desktop "
 	       "server had not started). The next connection can use QUIC.";
 }

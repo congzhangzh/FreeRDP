@@ -619,12 +619,98 @@ static int run_close_code(rdpQuicListener* listener, UINT16 port)
 		              QUIC_RDP_ERROR_USE_TCP);
 		goto out;
 	}
+	if (quic_conn_got_no_answer(cconn))
+	{
+		(void)fprintf(stderr,
+		              "close code: a closed connection taken for one that never answered\n");
+		goto out;
+	}
 	printf("close code: the client read 0x%" PRIx64 " after %" PRIu64 " ms\n", code,
 	       GetTickCount64() - t0);
 	rc = 0;
 out:
 	transport_layer_free(client);
 	transport_layer_free(server);
+	if (cconn)
+		quic_conn_unref(cconn);
+	return rc;
+}
+
+/* The handshake passes, the server takes the client's first request and never answers (a path
+ * that drops what comes after the handshake, a relay with nobody behind it): the client closes by
+ * itself after QUIC_ANSWER_TIMEOUT (5 s), not after the idle timeout (30-60 s), and says why, so
+ * transport_connect() can go on over TCP. */
+static int run_no_answer(rdpQuicListener* listener, UINT16 port)
+{
+	int rc = -1;
+	rdpTransportLayer* client = nullptr;
+	rdpQuicConn* sconn = nullptr;
+	BOOL refused = FALSE;
+	rdpQuicConn* cconn = quic_client_connect(nullptr, "127.0.0.1", port, 10000, &refused);
+	if (!cconn)
+		goto out;
+	quic_conn_hold(cconn); /* ours, to ask once the layer is gone */
+	client = quic_conn_new_layer(cconn, nullptr);
+	if (!client)
+	{
+		quic_conn_unref(cconn);
+		quic_conn_unref(cconn);
+		cconn = nullptr;
+		goto out;
+	}
+	if (quic_conn_got_no_answer(cconn))
+	{
+		(void)fprintf(stderr, "no answer: said before anything was asked\n");
+		goto out;
+	}
+	const UINT64 t0 = GetTickCount64();
+	{
+		const BYTE hello[19] = { 3, 0, 0, 19 };
+		if (!layer_write_all(client, hello, sizeof(hello)))
+			goto out;
+	}
+	if (WaitForSingleObject(quic_listener_get_event(listener), 10000) != WAIT_OBJECT_0)
+		goto out;
+	sconn = quic_listener_accept(listener); /* taken, never answered */
+	if (!sconn)
+		goto out;
+
+	BYTE buf[64];
+	int n = -1;
+	for (;;)
+	{
+		errno = 0;
+		n = client->Read(client->userContext, buf, sizeof(buf));
+		if ((n < 0) && (errno == EAGAIN) && (GetTickCount64() - t0 < 20000))
+		{
+			(void)client->Wait(client->userContext, FALSE, 1000);
+			continue;
+		}
+		break;
+	}
+	const UINT64 dt = GetTickCount64() - t0;
+	if (n > 0)
+	{
+		(void)fprintf(stderr, "no answer: the client read %d bytes nobody sent\n", n);
+		goto out;
+	}
+	if (!quic_conn_got_no_answer(cconn))
+	{
+		(void)fprintf(stderr, "no answer: the read ended after %" PRIu64 " ms, not as no answer\n",
+		              dt);
+		goto out;
+	}
+	if ((dt < 4500) || (dt > 8000))
+	{
+		(void)fprintf(stderr, "no answer: closed after %" PRIu64 " ms, not ~5 s\n", dt);
+		goto out;
+	}
+	printf("no answer: the client closed after %" PRIu64 " ms\n", dt);
+	rc = 0;
+out:
+	transport_layer_free(client);
+	if (sconn)
+		quic_conn_unref(sconn);
 	if (cconn)
 		quic_conn_unref(cconn);
 	return rc;
@@ -697,6 +783,8 @@ int TestQuic(int argc, char* argv[])
 	if (run_echo(listener, port, serverCert, 3.0) != 0)
 		goto out;
 	if (run_close_code(listener, port) != 0)
+		goto out;
+	if (run_no_answer(listener, port) != 0)
 		goto out;
 	if (run_port_closed(listener, port, serverCert) != 0)
 		goto out;

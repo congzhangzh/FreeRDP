@@ -139,6 +139,11 @@ FREERDP_LOCAL BOOL transport_quic_closed_use_tcp(rdpTransport* transport);
 /** client: the next transport_connect() takes TCP, named for the client's notice */
 FREERDP_LOCAL void transport_quic_use_tcp(rdpTransport* transport);
 
+/* client: TRUE if the QUIC connection closed because the server sent nothing back after RDP's
+ * first request (the way after the handshake is broken): the same request goes over TCP */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_quic_no_answer(rdpTransport* transport);
+
 FREERDP_LOCAL BOOL transport_disconnect(rdpTransport* transport);
 
 WINPR_ATTR_NODISCARD

@@ -86,6 +86,11 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL UINT64 quic_conn_get_peer_close_error(rdpQuicConn* conn);
 
+	/** client: TRUE if it closed because the server sent nothing back after RDP's first request
+	 * (QUIC_ANSWER_TIMEOUT): the way after the handshake is broken, TCP may still work */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_conn_got_no_answer(rdpQuicConn* conn);
+
 	/** @brief the certificate the handshake carried: the server's on a client connection, our own
 	 * on a server connection. Both are new references (X509_free, sk_X509_pop_free). */
 	WINPR_ATTR_NODISCARD

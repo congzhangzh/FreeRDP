@@ -75,6 +75,7 @@ struct rdp_transport
 #if defined(WITH_QUIC)
 	rdpQuicConn* quicConn; /* our own reference, for transport_get_quic_tx() */
 	BOOL quicUseTcp;       /* client: the server's QUIC is another user's desktop */
+	BOOL quicNoAnswer;     /* client: ... or it sent nothing back after the handshake */
 #endif
 	BIO* frontBio;
 	rdpRdg* rdg;
@@ -641,8 +642,13 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 
 	if (transport->quicUseTcp)
 	{
-		transport_set_name(transport, "TCP (QUIC at %s:%" PRIu32 " is another user's desktop)",
-		                   hostname, qport);
+		if (transport->quicNoAnswer)
+			transport_set_name(transport,
+			                   "TCP (QUIC at %s:%" PRIu32 " sent nothing back after the handshake)",
+			                   hostname, qport);
+		else
+			transport_set_name(transport, "TCP (QUIC at %s:%" PRIu32 " is another user's desktop)",
+			                   hostname, qport);
 		return nullptr;
 	}
 
@@ -825,10 +831,21 @@ BOOL transport_quic_closed_use_tcp(rdpTransport* transport)
 #endif
 }
 
+BOOL transport_quic_no_answer(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+#if defined(WITH_QUIC)
+	return transport->quicConn && quic_conn_got_no_answer(transport->quicConn);
+#else
+	return FALSE;
+#endif
+}
+
 void transport_quic_use_tcp(rdpTransport* transport)
 {
 	WINPR_ASSERT(transport);
 #if defined(WITH_QUIC)
+	transport->quicNoAnswer = transport_quic_no_answer(transport);
 	transport->quicUseTcp = TRUE;
 	quic_conn_unref(transport->quicConn);
 	transport->quicConn = nullptr;

@@ -35,5 +35,10 @@ int TestSDLQuicNotice(int argc, char* argv[])
 	    sdl_quic_fallback_notice(true, "TCP (QUIC at 192.0.2.5:3389 is another user's desktop)");
 	CHECK(closed.find("another user's desktop") != std::string::npos);
 	CHECK(closed.find("certificate") == std::string::npos);
+	/* the handshake passed, then nothing came back (quic.c QUIC_ANSWER_TIMEOUT): not "not ready" */
+	const std::string silent = sdl_quic_fallback_notice(
+	    true, "TCP (QUIC at 192.0.2.5:3389 sent nothing back after the handshake)");
+	CHECK(silent.find("nothing came back") != std::string::npos);
+	CHECK(silent.find("not ready") == std::string::npos);
 	return 0;
 }

@@ -75,6 +75,12 @@
 #define QUIC_CONN_WINDOW (16u << 20)
 #define QUIC_PKT 1500
 #define QUIC_IDLE_TIMEOUT (30ULL * NGTCP2_SECONDS)
+/* client: RDP wrote its first request on stream 0 and not one byte came back in this long: the
+ * handshake passed but the way after it is broken (a path that drops the short-header packets,
+ * a relay with nobody behind it). The server answers RDP's first request at once (milliseconds);
+ * waiting for the idle timeout costs 30-60 s with no word to the user (the server's resends
+ * restart our idle timer). Closed then, transport_connect() goes on over TCP. */
+#define QUIC_ANSWER_TIMEOUT (5ULL * NGTCP2_SECONDS)
 #define QUIC_KEEP_ALIVE (10ULL * NGTCP2_SECONDS) /* RDP sessions sit idle; keep NAT bindings */
 #define QUIC_CLOSE_LINGER_MS 2000 /* after Close(): wait this long for the last bytes' ACKs */
 #define QUIC_WT_SIDE 4 /* WebTransport: our small streams (control, QPACK x2, the answer) */
@@ -157,6 +163,9 @@ struct rdp_quic_conn
 	UINT64 peerCloseError; /* the application error code the peer closed with, 0 none */
 	BOOL h3;               /* server: a browser over WebTransport, set before sid */
 	char why[160];         /* why it closed, for people; the first reason stays */
+	UINT64 firstTx;        /* client: when RDP first wrote on stream 0 (ns), 0: not yet */
+	BOOL rxAny;            /* a byte, or the end, came on stream 0 */
+	BOOL noAnswer;         /* client: closed as nothing came back (QUIC_ANSWER_TIMEOUT) */
 
 	BYTE* rx;
 	size_t rxCap;
@@ -526,6 +535,15 @@ static void quic_conn_set_closed_why(rdpQuicConn* c, WINPR_FORMAT_ARG const char
 	quic_conn_set_closed(c);
 }
 
+BOOL quic_conn_got_no_answer(rdpQuicConn* conn)
+{
+	WINPR_ASSERT(conn);
+	EnterCriticalSection(&conn->lock);
+	const BOOL none = conn->noAnswer;
+	LeaveCriticalSection(&conn->lock);
+	return none;
+}
+
 BOOL quic_conn_is_relayed(rdpQuicConn* conn)
 {
 	WINPR_ASSERT(conn);
@@ -713,6 +731,8 @@ static int quic_layer_write(void* userContext, const void* data, int bytes)
 			c->txEnd += k;
 		}
 	}
+	if ((rc > 0) && (c->firstTx == 0))
+		c->firstTx = quic_now();
 	LeaveCriticalSection(&c->lock);
 
 	if (rc > 0)
@@ -987,6 +1007,8 @@ static int quic_conn_rx_append(rdpQuicConn* c, const uint8_t* data, size_t datal
 	}
 	if (fin)
 		c->rxFin = TRUE;
+	if ((datalen > 0) || fin)
+		c->rxAny = TRUE;
 	(void)SetEvent(c->readEvent);
 out:
 	return rc;
@@ -2060,6 +2082,8 @@ static DWORD quic_engine_service(quicEngine* e)
 		const BOOL closed = c->closed;
 		const BOOL drained = (c->txAcked == c->txEnd);
 		const BOOL queued = c->queued;
+		const UINT64 answerBy =
+		    (!e->server && (c->firstTx != 0) && !c->rxAny) ? c->firstTx + QUIC_ANSWER_TIMEOUT : 0;
 		LeaveCriticalSection(&c->lock);
 
 		if (!closed)
@@ -2088,6 +2112,21 @@ static DWORD quic_engine_service(quicEngine* e)
 						quic_conn_set_closed_why(c, "QUIC: %s", ngtcp2_strerror(rv));
 					continue; /* removed below on the next pass */
 				}
+			}
+
+			if ((answerBy != 0) && (answerBy <= now))
+			{
+				EnterCriticalSection(&c->lock);
+				c->noAnswer = TRUE;
+				LeaveCriticalSection(&c->lock);
+				quic_conn_send_close(e, c, 0);
+				quic_conn_set_closed_why(
+				    c,
+				    "QUIC: the server took the connection but sent nothing back in %" PRIu64
+				    " s (UDP blocked on the way after the handshake?)",
+				    (uint64_t)(QUIC_ANSWER_TIMEOUT / NGTCP2_SECONDS));
+				WLog_INFO(TAG, "%s", c->why);
+				continue; /* removed below on the next pass */
 			}
 
 			if (c->wtEnd && !queued)
@@ -2138,6 +2177,8 @@ static DWORD quic_engine_service(quicEngine* e)
 			const UINT64 exp = ngtcp2_conn_get_expiry2(c->conn);
 			if (exp < next)
 				next = exp;
+			if ((answerBy != 0) && (answerBy < next))
+				next = answerBy;
 			if (appClosed && (next > now + 50 * NGTCP2_MILLISECONDS))
 				next = now + 50 * NGTCP2_MILLISECONDS;
 			x++;
