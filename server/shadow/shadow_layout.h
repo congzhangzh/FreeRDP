@@ -431,6 +431,54 @@ extern "C"
 		return scaled ? SHADOW_LAYOUT_CONFIG_FALLBACK : SHADOW_LAYOUT_CONFIG_PLAIN;
 	}
 
+	/** A monitor of a session's layout (Mutter's logical monitors, by their first monitor's
+	 *  connector): its logical place, its scale, its transform and whether it is the primary */
+	typedef struct
+	{
+		const char* connector;
+		INT32 x;
+		INT32 y;
+		double scale;
+		UINT32 transform;
+		BOOL primary;
+	} SHADOW_LAYOUT_LOGICAL;
+
+	/**
+	 * Whether the session already has the layout it would be given: the same monitors, each at
+	 * the same place with the same scale (within 0.001), untransformed, and the same primary.
+	 * Giving GNOME its own layout again is not free: each ApplyMonitorsConfig rebuilds the
+	 * logical monitors and swaps the input devices.
+	 */
+	WINPR_ATTR_NODISCARD static inline BOOL
+	shadow_layout_config_same(const SHADOW_LAYOUT_LOGICAL* current, UINT32 ncurrent,
+	                          const SHADOW_LAYOUT_LOGICAL* wanted, UINT32 nwanted)
+	{
+		WINPR_ASSERT(current || (ncurrent == 0));
+		WINPR_ASSERT(wanted || (nwanted == 0));
+		if ((nwanted == 0) || (ncurrent != nwanted))
+			return FALSE;
+		for (UINT32 i = 0; i < nwanted; i++)
+		{
+			const SHADOW_LAYOUT_LOGICAL* w = &wanted[i];
+			if (!w->connector || !w->connector[0])
+				return FALSE;
+			const SHADOW_LAYOUT_LOGICAL* c = nullptr;
+			for (UINT32 k = 0; (k < ncurrent) && !c; k++)
+			{
+				if (current[k].connector && (strcmp(current[k].connector, w->connector) == 0))
+					c = &current[k];
+			}
+			if (!c)
+				return FALSE;
+			const double diff =
+			    (c->scale > w->scale) ? (c->scale - w->scale) : (w->scale - c->scale);
+			if ((c->x != w->x) || (c->y != w->y) || (diff > 0.001) ||
+			    (c->transform != w->transform) || (!c->primary != !w->primary))
+				return FALSE;
+		}
+		return TRUE;
+	}
+
 /** The first line of a remembered layout (shadow_layout_format) */
 #define SHADOW_LAYOUT_FILE_MAGIC "freerdp-shadow-layout 1\n"
 /** A remembered layout's monitors at most */

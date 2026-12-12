@@ -385,6 +385,40 @@ static void test_scale(void)
 	}
 }
 
+/* his host's layout (12-12): Meta-1 2560x1600 at 0,0 scale 1.33, Meta-0 2560x1440 at 1920,0 */
+static void test_config_same(void)
+{
+	const SHADOW_LAYOUT_LOGICAL now[] = { { "Meta-0", 1920, 0, 1.0, 0, TRUE },
+		                                  { "Meta-1", 0, 0, 4.0 / 3.0, 0, FALSE } };
+	SHADOW_LAYOUT_LOGICAL want[] = { { "Meta-1", 0, 0, 1.3333333, 0, FALSE },
+		                             { "Meta-0", 1920, 0, 1.0, 0, TRUE } };
+	check("config same: the same monitors in another order",
+	      shadow_layout_config_same(now, 2, want, 2));
+
+	want[1].x = 1921;
+	check("config same: a monitor moved", !shadow_layout_config_same(now, 2, want, 2));
+	want[1].x = 1920;
+	want[0].scale = 1.5;
+	check("config same: another scale", !shadow_layout_config_same(now, 2, want, 2));
+	want[0].scale = 4.0 / 3.0;
+	want[0].primary = TRUE;
+	want[1].primary = FALSE;
+	check("config same: another primary", !shadow_layout_config_same(now, 2, want, 2));
+	want[0].primary = FALSE;
+	want[1].primary = TRUE;
+	want[0].transform = 1;
+	check("config same: a turned monitor", !shadow_layout_config_same(now, 2, want, 2));
+	want[0].transform = 0;
+	check("config same: one monitor fewer", !shadow_layout_config_same(now, 2, want, 1));
+	check("config same: one monitor more", !shadow_layout_config_same(now, 1, want, 2));
+	want[0].connector = "Meta-2";
+	check("config same: another monitor", !shadow_layout_config_same(now, 2, want, 2));
+	want[0].connector = "";
+	check("config same: a monitor without a connector",
+	      !shadow_layout_config_same(now, 2, want, 2));
+	check("config same: nothing wanted", !shadow_layout_config_same(now, 0, want, 0));
+}
+
 int TestShadowMonitorList(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -476,6 +510,7 @@ int TestShadowMonitorList(int argc, char* argv[])
 
 	test_match();
 	test_scale();
+	test_config_same();
 
 	(void)printf("TestShadowMonitorList: %s\n", (failures == 0) ? "all passed" : "FAILED");
 	return (failures == 0) ? 0 : -1;

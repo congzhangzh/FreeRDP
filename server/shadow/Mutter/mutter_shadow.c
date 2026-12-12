@@ -95,6 +95,7 @@
 #define MUTTER_VIRTUAL_ENV "FREERDP_SHADOW_MUTTER_VIRTUAL"
 /* "0" turns off the check for changes Mutter left out of its damage */
 #define MUTTER_DAMAGE_CHECK_ENV "FREERDP_SHADOW_MUTTER_DAMAGE_CHECK"
+#define MUTTER_KEEP_MONITORS_ENV "FREERDP_SHADOW_MUTTER_KEEP_MONITORS"
 #define MUTTER_CHECK_TILE 64
 #define SCREEN_SAVER_NAME "org.gnome.ScreenSaver"
 #define SCREEN_SAVER_PATH "/org/gnome/ScreenSaver"
@@ -2045,6 +2046,22 @@ static void mutter_note_foreign_monitors(mutterShadowSubsystem* mutter)
 		          mutter->foreignCount, mutter->foreign[0]);
 }
 
+/* Subsystem thread: how many virtual monitors the session has, for the client threads */
+static void mutter_note_outputs_in_use(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	LONG used = 0;
+	for (UINT32 k = 0; k < MUTTER_SHADOW_MAX_MONITORS; k++)
+	{
+		if (mutter->outputs[k].used)
+			used++;
+	}
+	const LONG before = InterlockedExchange(&mutter->outputsInUse, used);
+	if (before != used)
+		WLog_DBG(TAG, "%" PRId32 " virtual monitor(s), %" PRId32 " before", used, before);
+}
+
 static void mutter_output_stop(mutterShadowSubsystem* mutter, mutterOutput* output)
 {
 	WINPR_ASSERT(mutter);
@@ -2072,6 +2089,7 @@ static void mutter_output_stop(mutterShadowSubsystem* mutter, mutterOutput* outp
 	output->reconnect = FALSE;
 	output->streamGone = FALSE;
 	output->connector[0] = '\0';
+	mutter_note_outputs_in_use(mutter);
 	if (mutter->virtualMonitor)
 		WLog_INFO(TAG, "output %" PRIu32 ": its virtual monitor is gone", output->index);
 	else
@@ -2100,6 +2118,7 @@ static BOOL mutter_output_start(mutterShadowSubsystem* mutter, mutterOutput* out
 	output->used = TRUE;
 	output->haveFormat = FALSE;
 	LeaveCriticalSection(&mutter->eiLock);
+	mutter_note_outputs_in_use(mutter);
 
 	/* a virtual monitor of its own, or one of GNOME's by its connector */
 	const char* connector =
@@ -2230,7 +2249,6 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 
 	if (!mutter->virtualMonitor || (layout->count == 0))
 		return;
-	mutter_release_pointer_buttons(mutter);
 	const UINT32 count = MIN(layout->count, MUTTER_SHADOW_MAX_MONITORS);
 
 	for (UINT32 i = 0; i < count; i++)
@@ -2241,6 +2259,21 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 		          ",%" PRId32 " scale %" PRIu32 "%%%s",
 		          i, m->width, m->height, m->x, m->y, m->attributes.desktopScaleFactor,
 		          m->is_primary ? ", primary" : "");
+	}
+
+	/* A client with fewer monitors (a laptop on its own, one window) leaves the session's
+	 * monitors as they are and shows them scaled: a virtual monitor stopped here would take its
+	 * windows to the primary for good, since the one made again later is new to GNOME (a new
+	 * serial), and no window goes back to it. */
+	const LONG inUse = InterlockedCompareExchange(&mutter->outputsInUse, 0, 0);
+	if (mutter->keepMonitors && (inUse > 1) && (count < (UINT32)inUse))
+	{
+		WLog_INFO(TAG,
+		          "the client's layout: %" PRIu32 " monitor(s) for the session's %" PRId32
+		          ": they all stay, the client shows them scaled (" MUTTER_KEEP_MONITORS_ENV
+		          "=0 follows the client)",
+		          count, inUse);
+		return;
 	}
 
 	UINT32 primary = 0;
@@ -2299,6 +2332,35 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 	BOOL kept[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
 	for (UINT32 i = 0; i < count; i++)
 		kept[slotOf[i]] = TRUE;
+
+	/* the layout the session has already (a reconnect, or the layout PDU that follows the
+	 * connect): nothing to stop, start, resize or move; only GNOME's side is checked */
+	BOOL changed = FALSE;
+	BOOL anyScale = FALSE;
+	for (UINT32 k = 0; k < MUTTER_SHADOW_MAX_MONITORS; k++)
+		changed |= (slots[k].used && !kept[k]);
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const mutterOutput* output = &mutter->outputs[slotOf[i]];
+		const double scale =
+		    shadow_layout_client_scale(layout->monitors[i].attributes.desktopScaleFactor);
+		anyScale |= (scale != 1.0);
+		changed |= !output->used || (output->x != wanted[i].x) || (output->y != wanted[i].y) ||
+		           (!output->primary != (i != primary)) || (output->wantWidth != wanted[i].width) ||
+		           (output->wantHeight != wanted[i].height) ||
+		           (scale != shadow_layout_client_scale(output->scaleFactor));
+	}
+	if (!changed)
+	{
+		if ((count > 1) || anyScale)
+		{
+			mutter->layoutPending = TRUE;
+			mutter->layoutAt = GetTickCount64();
+		}
+		WLog_INFO(TAG, "the client's layout: the session's already, every output kept");
+		return;
+	}
+	mutter_release_pointer_buttons(mutter);
 
 	/* the client threads map the pointer with the outputs' places */
 	EnterCriticalSection(&mutter->eiLock);
@@ -2368,6 +2430,7 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 	if ((count > 1) || scaled)
 		mutter->layoutPending = TRUE;
 	mutter->layoutAt = GetTickCount64();
+	mutter_note_outputs_in_use(mutter);
 	WLog_INFO(TAG, "the client's layout: %" PRIu32 " monitor(s), its primary is output %" PRIu32,
 	          count, slotOf[primary]);
 	mutter_layout_save(layout->monitors, count);
@@ -2390,6 +2453,10 @@ typedef struct
 	UINT32 count;
 	const mutterOutput* outputs[MUTTER_SHADOW_MAX_MONITORS];
 	const char* modeIds[MUTTER_SHADOW_MAX_MONITORS];
+	/* GNOME's layout before the call (GetCurrentState of the same serial) */
+	const MUTTER_LOGICAL* current;
+	size_t ncurrent;
+	BOOL same; /* GNOME had the layout already: nothing was sent */
 } MUTTER_CONFIG_CALL;
 
 /* DisplayConfig.ApplyMonitorsConfig for this session only: method 0 verifies, 1 applies (as
@@ -2403,6 +2470,36 @@ static BOOL mutter_monitors_config_call(void* context, UINT32 method, const INT3
 	WINPR_ASSERT(config->mutter);
 	WINPR_ASSERT(count == config->count);
 	mutterShadowSubsystem* mutter = config->mutter;
+
+	/* GNOME has this layout already: a new ApplyMonitorsConfig would only rebuild its logical
+	 * monitors and swap the input devices (a client sends the same layout at its connect and
+	 * again with its first layout PDU, and every reconnect sends it once more) */
+	SHADOW_LAYOUT_LOGICAL current[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+	SHADOW_LAYOUT_LOGICAL wanted[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
+	const UINT32 ncurrent = (UINT32)MIN(config->ncurrent, MUTTER_SHADOW_MAX_MONITORS);
+	for (UINT32 i = 0; i < ncurrent; i++)
+	{
+		const MUTTER_LOGICAL* l = &config->current[i];
+		current[i] = (SHADOW_LAYOUT_LOGICAL){ .connector = l->connector,
+			                                  .x = l->x,
+			                                  .y = l->y,
+			                                  .scale = l->scale,
+			                                  .transform = l->transform,
+			                                  .primary = (l->primary != 0) };
+	}
+	for (UINT32 i = 0; (i < count) && (i < MUTTER_SHADOW_MAX_MONITORS); i++)
+		wanted[i] = (SHADOW_LAYOUT_LOGICAL){ .connector = config->outputs[i]->connector,
+			                                 .x = x[i],
+			                                 .y = y[i],
+			                                 .scale = scales[i],
+			                                 .transform = 0,
+			                                 .primary = config->outputs[i]->primary };
+	if ((count <= MUTTER_SHADOW_MAX_MONITORS) &&
+	    shadow_layout_config_same(current, ncurrent, wanted, count))
+	{
+		config->same = TRUE;
+		return TRUE;
+	}
 
 	sd_bus_message* call = nullptr;
 	sd_bus_message* reply = nullptr;
@@ -2568,7 +2665,9 @@ static void mutter_apply_monitors_config(mutterShadowSubsystem* mutter)
 
 	/* each output GNOME has a monitor for, at its place in pixels, at the scale GNOME takes
 	 * nearest to the client's */
-	MUTTER_CONFIG_CALL config = { .mutter = mutter, .serial = serial };
+	MUTTER_CONFIG_CALL config = {
+		.mutter = mutter, .serial = serial, .current = logical, .ncurrent = nlogical
+	};
 	SHADOW_LAYOUT_SLOT rects[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
 	double scales[MUTTER_SHADOW_MAX_MONITORS] = WINPR_C_ARRAY_INIT;
 	for (UINT32 k = 0; k < mutter->outputCount; k++)
@@ -2609,8 +2708,14 @@ static void mutter_apply_monitors_config(mutterShadowSubsystem* mutter)
 			          "%" PRIu32 "x%" PRIu32 ", its nearest is %.2f",
 			          output->index, want, output->width, output->height, scales[n]);
 	}
-	switch (shadow_layout_apply_config(mutter_monitors_config_call, &config, rects, scales,
-	                                   config.count))
+	const SHADOW_LAYOUT_CONFIG_RESULT result = shadow_layout_apply_config(
+	    mutter_monitors_config_call, &config, rects, scales, config.count);
+	if (config.same)
+	{
+		WLog_INFO(TAG, "GNOME's layout is the client's already: nothing applied");
+		return;
+	}
+	switch (result)
 	{
 		case SHADOW_LAYOUT_CONFIG_SCALED:
 			WLog_INFO(TAG, "GNOME's layout: the client's scales");
@@ -4452,6 +4557,14 @@ static int mutter_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		mutter->damageCheck = !check || (strcmp(check, "0") != 0);
 		if (!mutter->damageCheck)
 			WLog_INFO(TAG, "the check for changes Mutter left out of its damage is off");
+		/* on unless "0" */
+		// NOLINTNEXTLINE(concurrency-mt-unsafe)
+		const char* keep = getenv(MUTTER_KEEP_MONITORS_ENV);
+		mutter->keepMonitors = !keep || (strcmp(keep, "0") != 0);
+		if (!mutter->keepMonitors)
+			WLog_INFO(
+			    TAG, "a client with fewer monitors takes the others away (" MUTTER_KEEP_MONITORS_ENV
+			         "=0)");
 	}
 	if (mutter->virtualMonitor)
 	{
@@ -4760,6 +4873,18 @@ static void mutter_virtual_follow_client(mutterShadowSubsystem* mutter, rdpShado
 			                                .is_primary = 1,
 			                                .attributes = { .desktopScaleFactor = scaleFactor } };
 	}
+	/* a client with fewer monitors leaves the session's as they are (mutter_apply_layout):
+	 * nothing to wait for */
+	const LONG inUse = InterlockedCompareExchange(&mutter->outputsInUse, 0, 0);
+	if (mutter->keepMonitors && (inUse > 1) && (layout->count < (UINT32)inUse))
+	{
+		WLog_INFO(TAG,
+		          "a client with %" PRIu32 " monitor(s) sees the session's %" PRId32
+		          " scaled: %" PRIu32 "x%" PRIu32,
+		          layout->count, inUse, mutter->width, mutter->height);
+		free(layout);
+		return;
+	}
 	/* (the output's scale is the subsystem thread's: only a hint here, as the size) */
 	const BOOL same = (layout->count == 1) && (mutter->outputCount == 1) &&
 	                  (width == mutter->width) && (height == mutter->height) &&
@@ -4968,6 +5093,7 @@ static rdpShadowSubsystem* mutter_shadow_subsystem_new(void)
 	}
 	mutter->outputs[0].used = TRUE;
 	mutter->outputCount = 1;
+	mutter->outputsInUse = 1;
 
 	if (!InitializeCriticalSectionAndSpinCount(&mutter->eiLock, 4000))
 	{

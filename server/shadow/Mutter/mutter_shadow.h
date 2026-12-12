@@ -148,6 +148,13 @@ struct mutter_shadow_subsystem
 	/* the client layouts the subsystem thread took (mutter_virtual_follow_client waits for its
 	 * own) */
 	volatile LONG layoutsTaken;
+	/* the virtual monitors the session has (the subsystem thread counts them for the client
+	 * threads, mutter_virtual_follow_client) */
+	volatile LONG outputsInUse;
+	/* a client with fewer monitors than the session leaves them all alive: GNOME gives a new
+	 * virtual monitor a new serial, so the windows of one that went away never go back to it
+	 * (FREERDP_SHADOW_MUTTER_KEEP_MONITORS, on unless "0") */
+	BOOL keepMonitors;
 	BOOL foreignKnown;
 	UINT32 foreignCount;
 	char foreign[MUTTER_SHADOW_MAX_MONITORS][MUTTER_SHADOW_CONNECTOR_SIZE];
