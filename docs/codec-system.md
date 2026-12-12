@@ -141,6 +141,9 @@ without a rebuild.
   them all. There is no on/off switch for any codec family.
 - A codec or form named by the user (`/gfx:...`) is followed: it is sent, or the session is refused with the reason.
   It is never silently lowered.
+- A `/gfx:` list is exactly the codecs it names, in its order: a codec left out is off, AV1 and AV2 too, so a client
+  sends only the codecs ticked and never `<CODEC>:off`. An old caller's `AV1:off` in such a list changes nothing; a list of
+  `:off` alone names no codec and keeps its old meaning (the default order less that codec).
 - Otherwise the server picks by SERVER_CODEC_ORDER among the forms both sides can do. The depth is 8-bit unless asked.
 - If the chosen backend fails mid-stream, the next backend in the loop continues from the next key picture.
 
@@ -255,3 +258,4 @@ Measured against the rules above, before any change:
 | 2026-12-06 | The summary's RTX decode times are FFmpeg's D3D11VA path, most of it the copy back to memory; the client's own AV1 path is not yet timed (as the product plan's public summary v5) |
 | 2026-12-06 | The statistics overlay's codec lists (§4): every form of both lists shows the hardware round (its backend and GPU, or "no" and why) and the software round, the answer of each end's `/codec-list`. The server sends two `ASTATS_PDU_ABILITIES` entries per form, one per round, each with a detail (the GPU, or why); an older client shows each entry as its own row, and may garble a reason that contains " (". The client's list was the decoders its flags allow, with a backend only for the stream decoded now; the server's showed one backend per form and nothing for a form without one |
 | 2026-12-06 | VA-API on a host without a GPU: every VA-API row of every form, encoders (AV1, HEVC, H.264) and decoders, says "no GPU render node (/dev/dri/renderD*)" before any form limit; "4:2:0 8-bit only" there implied a GPU. A row whose VA-API encoder is not built for the codec names it ("no VA-API encoder for H.264 in this build"). `FREERDP_DRI_DIR` moves that check to another directory (an empty one is a host without a GPU; the test's fixture) |
+| 2026-12-12 | §5: a `/gfx:` list is exactly the codecs it names (true since release-20261120.2), now written down; the help says it, and a test pins it with the strings rdp-kit-client and FreeRDP Web send, with and without `:off` (Boss Cong: "never pass something as off") |

@@ -1111,6 +1111,126 @@ static BOOL check_settings_gfx_codec_order_av(rdpSettings* settings)
 }
 #endif
 
+#if defined(WITH_GFX_AV1) && defined(WITH_GFX_AV2) && defined(WITH_GFX_AZURE) && \
+    defined(WITH_GFX_H264)
+/* A /gfx: list is exactly the codecs it names, in that order (Boss Cong, 2026-12-12: "just pass
+ * what we choose for encoding, never pass something as off"): every codec not named is off, AV1
+ * and AV2 too, and the strict check is on. An old caller's AV1:off or AV2:off in such a list
+ * changes nothing. */
+static BOOL check_gfx_exact(const rdpSettings* settings, const RDPGFX_CODEC_ORDER* named,
+                            size_t count)
+{
+	WINPR_ASSERT(named);
+	BOOL result = TRUE;
+	UINT32 order = 0;
+	UINT32 on = 0;
+	for (size_t x = 0; x < count; x++)
+	{
+		order |= ((UINT32)named[x]) << (4 * x);
+		on |= 1u << named[x];
+	}
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder) != order)
+	{
+		TEST_FAILURE("Expected GfxCodecOrder 0x%08" PRIx32 " (the codecs named), got 0x%08" PRIx32
+		             "!\n",
+		             order, freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder));
+		result = FALSE;
+	}
+
+	const struct
+	{
+		RDPGFX_CODEC_ORDER code;
+		FreeRDP_Settings_Keys_Bool key;
+	} codecs[] = { { RDPGFX_CODEC_ORDER_HEVC, FreeRDP_GfxCodecHEVC },
+		           { RDPGFX_CODEC_ORDER_AV1, FreeRDP_GfxCodecAV1 },
+		           { RDPGFX_CODEC_ORDER_AV2, FreeRDP_GfxCodecAV2 },
+		           { RDPGFX_CODEC_ORDER_AVC444, FreeRDP_GfxAVC444 },
+		           { RDPGFX_CODEC_ORDER_AVC444, FreeRDP_GfxAVC444v2 },
+		           { RDPGFX_CODEC_ORDER_AVC420, FreeRDP_GfxH264 },
+		           { RDPGFX_CODEC_ORDER_RFX, FreeRDP_RemoteFxCodec },
+		           { RDPGFX_CODEC_ORDER_PROGRESSIVE, FreeRDP_GfxProgressive } };
+	for (size_t x = 0; x < ARRAYSIZE(codecs); x++)
+	{
+		const BOOL expected = (on & (1u << codecs[x].code)) != 0;
+		if (freerdp_settings_get_bool(settings, codecs[x].key) != expected)
+		{
+			TEST_FAILURE("Expected %s = %s: the list %s it!\n",
+			             freerdp_settings_get_name_for_key(codecs[x].key),
+			             expected ? "TRUE" : "FALSE", expected ? "names" : "does not name");
+			result = FALSE;
+		}
+	}
+	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxCodecStrict))
+	{
+		TEST_FAILURE("Expected the strict check on: the list names codecs!\n");
+		result = FALSE;
+	}
+	return result;
+}
+
+/* rdp-kit-client 20261207.3 (AV1:off, AV2:off after the ticked rows) and the same list without
+ * them: HEVC 4:2:0, then H.264 4:4:4 and its 4:2:0 */
+static BOOL check_settings_gfx_exact_hevc_avc(rdpSettings* settings)
+{
+	const RDPGFX_CODEC_ORDER named[] = { RDPGFX_CODEC_ORDER_HEVC, RDPGFX_CODEC_ORDER_AVC444,
+		                                 RDPGFX_CODEC_ORDER_AVC420 };
+	return check_gfx_exact(settings, named, ARRAYSIZE(named)) &&
+	       !freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
+}
+
+/* FreeRDP Web (AV2:off, AV1:off before the ticked rows) and the same list without them */
+static BOOL check_settings_gfx_exact_web(rdpSettings* settings)
+{
+	const RDPGFX_CODEC_ORDER named[] = { RDPGFX_CODEC_ORDER_HEVC, RDPGFX_CODEC_ORDER_AVC444,
+		                                 RDPGFX_CODEC_ORDER_AVC420, RDPGFX_CODEC_ORDER_PROGRESSIVE,
+		                                 RDPGFX_CODEC_ORDER_RFX };
+	return check_gfx_exact(settings, named, ARRAYSIZE(named)) &&
+	       freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
+}
+
+/* AV2 named first comes first: the order is the list's, not the build's default */
+static BOOL check_settings_gfx_exact_av2_first(rdpSettings* settings)
+{
+	const RDPGFX_CODEC_ORDER named[] = { RDPGFX_CODEC_ORDER_AV2, RDPGFX_CODEC_ORDER_HEVC,
+		                                 RDPGFX_CODEC_ORDER_AV1, RDPGFX_CODEC_ORDER_AVC420 };
+	return check_gfx_exact(settings, named, ARRAYSIZE(named));
+}
+
+/* AV1 named, AV2 and HEVC not: both off */
+static BOOL check_settings_gfx_exact_av1_rfx(rdpSettings* settings)
+{
+	const RDPGFX_CODEC_ORDER named[] = { RDPGFX_CODEC_ORDER_AV1, RDPGFX_CODEC_ORDER_RFX };
+	return check_gfx_exact(settings, named, ARRAYSIZE(named));
+}
+
+/* H.264 4:4:4 alone: no AVC420, no AV codec */
+static BOOL check_settings_gfx_exact_avc444(rdpSettings* settings)
+{
+	const RDPGFX_CODEC_ORDER named[] = { RDPGFX_CODEC_ORDER_AVC444 };
+	return check_gfx_exact(settings, named, ARRAYSIZE(named));
+}
+
+/* a list of ":off" only names no codec: the old meaning stays, the build's default order less
+ * that codec, and the server chooses (no strict check) */
+static BOOL check_settings_gfx_only_av1_off(rdpSettings* settings)
+{
+	BOOL result = TRUE;
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV1) ||
+	    !freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV2) ||
+	    !freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC))
+	{
+		TEST_FAILURE("Expected /gfx:AV1:off to turn AV1 off and leave AV2 and HEVC on!\n");
+		result = FALSE;
+	}
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecStrict))
+	{
+		TEST_FAILURE("Expected no strict check: /gfx:AV1:off names no codec!\n");
+		result = FALSE;
+	}
+	return result;
+}
+#endif
+
 #if defined(WITH_GFX_AV1)
 static BOOL check_codec_first(rdpSettings* settings, const char* expected)
 {
@@ -1767,6 +1887,45 @@ static const test tests[] = {
 	{ 0,
 	  check_settings_gfx_av1_av2,
 	  { "testfreerdp", "/gfx:AV1,AV2", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
+#if defined(WITH_GFX_AV1) && defined(WITH_GFX_AV2) && defined(WITH_GFX_AZURE) && \
+    defined(WITH_GFX_H264)
+	/* a /gfx: list is exactly the codecs named, with or without an old caller's ":off" */
+	{ 0,
+	  check_settings_gfx_exact_hevc_avc,
+	  { "testfreerdp", "/gfx:HEVC:i420,AVC444,AVC420,AV1:off,AV2:off", "/v:test.freerdp.com",
+	    nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_exact_hevc_avc,
+	  { "testfreerdp", "/gfx:HEVC:i420,AVC444,AVC420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_exact_web,
+	  { "testfreerdp", "/gfx:AV2:off,AV1:off,HEVC:i444,AVC444,AVC420,progressive,RFX",
+	    "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_exact_web,
+	  { "testfreerdp", "/gfx:HEVC:i444,AVC444,AVC420,progressive,RFX", "/v:test.freerdp.com",
+	    nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_exact_av2_first,
+	  { "testfreerdp", "/gfx:AV2,HEVC:i420,AV1:i444,AVC420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_exact_av1_rfx,
+	  { "testfreerdp", "/gfx:AV1,RFX", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_exact_avc444,
+	  { "testfreerdp", "/gfx:AVC444", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_only_av1_off,
+	  { "testfreerdp", "/gfx:AV1:off", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #endif
 	{ 0,

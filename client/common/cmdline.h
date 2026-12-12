@@ -253,7 +253,8 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  BoolValueTrue, nullptr, -1, nullptr,
 	  "RDP8 graphics pipeline (-gfx or /gfx:off: none). The codecs named are the ones offered, the "
 	  "first one preferred "
-	  "(/gfx:HEVC:i420,AV1,AVC420); naming none offers the build's own order, HEVC, AV1, AV2, "
+	  "(/gfx:HEVC:i420,AV1,AVC420); a codec left out is off, AV1 and AV2 too, so no :off is "
+	  "needed. Naming none offers the build's own order, HEVC, AV1, AV2, "
 	  "then the others. A chroma may name a bit depth: HEVC:i444:10, HEVC:i420:8 (no 10-bit asked "
 	  "for); without one, the best this client decodes. AV1:i444:10 and AV1:i420:10 ask for "
 	  "10-bit AV1 (smoother gradients, not HDR); AV1 without a depth is 8-bit unless the server "
