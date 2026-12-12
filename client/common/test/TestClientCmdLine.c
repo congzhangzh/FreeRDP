@@ -1451,7 +1451,8 @@ static const test tests[] = {
 	  nullptr,
 	  { "testfreerdp", "-gfx:AVC420", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
-#if defined(WITH_GFX_H264)
+/* /gfx-h264 is one of the deprecated options (cmdline.h): unknown without them */
+#if defined(WITH_GFX_H264) && defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ 0,
 	  check_gfx_off,
 	  { "testfreerdp", "-gfx-h264", "/v:test.freerdp.com", nullptr },
