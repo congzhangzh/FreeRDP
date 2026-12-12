@@ -106,6 +106,9 @@ struct rdp_transport
 	BOOL earlyUserAuth;
 	BOOL quic;       /* the connection rides QUIC stream 0: QUIC's TLS is the outer TLS */
 	rdpTls* quicTls; /* that TLS, verified (client) or ours (server), until connect/accept */
+	/* while a tunnel is named in rdpMetrics::Transport: the main connection's name before it */
+	BOOL tunnelNamed;
+	char mainName[128];
 };
 
 typedef struct
@@ -558,6 +561,7 @@ static void transport_set_name(rdpTransport* transport, WINPR_FORMAT_ARG const c
 	va_start(ap, fmt);
 	(void)vsnprintf(name, size, fmt, ap);
 	va_end(ap);
+	transport->tunnelNamed = FALSE; /* a new main connection, no tunnel beside it yet */
 }
 
 static void transport_clear_name(rdpTransport* transport)
@@ -565,6 +569,37 @@ static void transport_clear_name(rdpTransport* transport)
 	rdpContext* context = transport_get_context(transport);
 	if (context && context->metrics)
 		context->metrics->Transport[0] = '\0';
+	if (transport)
+		transport->tunnelNamed = FALSE;
+}
+
+void transport_set_tunnel_name(rdpTransport* transport, const char* tunnel)
+{
+	rdpContext* context = transport_get_context(transport);
+	if (!context || !context->metrics)
+		return;
+	char* name = context->metrics->Transport;
+	const size_t size = sizeof(context->metrics->Transport);
+
+	if (!transport->tunnelNamed)
+	{
+		if (!tunnel)
+			return; /* no tunnel was named, the name is the main connection's already */
+		/* the first tunnel name: keep the main connection's, it comes back without a tunnel */
+		(void)_snprintf(transport->mainName, sizeof(transport->mainName), "%s", name);
+		transport->tunnelNamed = TRUE;
+	}
+
+	if (!tunnel)
+	{
+		(void)_snprintf(name, size, "%s", transport->mainName);
+		transport->tunnelNamed = FALSE;
+	}
+	else if (transport->mainName[0] != '\0')
+		(void)_snprintf(name, size, "%s + %s", transport->mainName, tunnel);
+	else
+		(void)_snprintf(name, size, "%s", tunnel); /* a main connection without a name */
+	WLog_Print(transport->log, WLOG_INFO, "the connection runs over %s", name);
 }
 
 static BOOL transport_has_name(rdpTransport* transport)

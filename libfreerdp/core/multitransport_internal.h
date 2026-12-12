@@ -110,6 +110,12 @@ struct rdp_multitransport
 	/* Main loop thread only: connection ended due to tunnel failure. */
 	BOOL endedConnection;
 
+	/* Client: dynamic channel data went over the ready tunnel, set from any thread via
+	 * Interlocked functions; tunnelNamedCarrying (main loop thread only) once
+	 * rdpMetrics::Transport says so. */
+	LONG tunnelCarried;
+	BOOL tunnelNamedCarrying;
+
 	/* Set by the tunnel thread if an event cannot be queued (e.g. due to queue limits or
 	 * memory failure), potentially including data already acked to the client.
 	 * Accessed via Interlocked functions. */

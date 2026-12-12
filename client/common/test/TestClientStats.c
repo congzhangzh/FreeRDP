@@ -387,6 +387,15 @@ static BOOL check_server_gfx(rdpContext* context)
 	TEST_CHECK(!string_value(context, "TRANSPORT"));
 	(void)strcpy(context->metrics->Transport, "QUIC (UDP 192.0.2.5:3387, BBRv3)");
 	TEST_CHECK(strcmp(string_value(context, "TRANSPORT"), "QUIC (UDP 192.0.2.5:3387, BBRv3)") == 0);
+	/* TCP with an RDP-UDP tunnel beside it (libfreerdp/core/multitransport.c names it): the
+	 * tunnel once it is up, then the dynamic channels Soft-Sync moved onto it */
+	(void)strcpy(context->metrics->Transport, "TCP + RDP-UDP (UDP 192.0.2.5:3389)");
+	TEST_CHECK(strcmp(string_value(context, "TRANSPORT"), "TCP + RDP-UDP (UDP 192.0.2.5:3389)") ==
+	           0);
+	(void)strcpy(context->metrics->Transport,
+	             "TCP + RDP-UDP (UDP 192.0.2.5:3389, dynamic channels)");
+	TEST_CHECK(strcmp(string_value(context, "TRANSPORT"),
+	                  "TCP + RDP-UDP (UDP 192.0.2.5:3389, dynamic channels)") == 0);
 
 	/* where a browser reaches the server over WebTransport: nothing until the server told */
 	TEST_CHECK(!string_value(context, "SERVER_WEBTRANSPORT"));

@@ -118,6 +118,11 @@ FREERDP_LOCAL BOOL transport_attach_quic(rdpTransport* transport, rdpQuicConn* c
 
 /** server: the attached QUIC connection's send side (quic_conn_get_tx); FALSE without one */
 WINPR_ATTR_NODISCARD
+/* rdpMetrics::Transport names a multitransport tunnel beside the main connection: "TCP + RDP-UDP
+ * (UDP host:port)". The same call with another tunnel text renames it, nullptr names the main
+ * connection alone again. */
+FREERDP_LOCAL void transport_set_tunnel_name(rdpTransport* transport, const char* tunnel);
+
 FREERDP_LOCAL BOOL transport_get_quic_tx(rdpTransport* transport, UINT64* total, UINT64* unacked);
 
 FREERDP_LOCAL BOOL transport_disconnect(rdpTransport* transport);

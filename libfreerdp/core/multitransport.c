@@ -226,12 +226,66 @@ static void mt_event_free(void* obj)
 	free(ev);
 }
 
+/* Any thread: dynamic channel data went over the tunnel, multitransport_check names it. */
+static void multitransport_carried(rdpMultitransport* multi)
+{
+	WINPR_ASSERT(multi);
+	/* compare-exchange: WinPR's InterlockedExchange reads the old value non-atomically. The
+	 * first data wakes the main loop, also when it only ran on the tunnel thread. */
+	if (InterlockedCompareExchange(&multi->tunnelCarried, 1, 0) == 0)
+		(void)SetEvent(multi->event);
+}
+
+/* Main loop thread: a new tunnel, or none, has carried nothing yet. */
+static void multitransport_forget_carried(rdpMultitransport* multi)
+{
+	WINPR_ASSERT(multi);
+	if (InterlockedCompareExchange(&multi->tunnelCarried, 0, 1) != 0)
+		WLog_DBG(TAG, "the channel data of an earlier tunnel no longer names the transport");
+	multi->tunnelNamedCarrying = FALSE;
+}
+
+/* rdpMetrics::Transport: "TCP + RDP-UDP (UDP host:port)" once the tunnel is up, with
+ * ", dynamic channels" once Soft-Sync moved channel data onto it. The tunnel listens on the
+ * address and port of the main connection. */
+static void multitransport_name_tunnel(rdpMultitransport* multi, BOOL carrying)
+{
+	WINPR_ASSERT(multi);
+	WINPR_ASSERT(multi->rdp);
+	const rdpSettings* settings = multi->rdp->settings;
+	const char* hostname = freerdp_settings_get_string(settings, FreeRDP_ServerHostname);
+	char tunnel[128] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(tunnel, sizeof(tunnel), "RDP-UDP (UDP %s:%" PRIu32 "%s)",
+	                hostname ? hostname : "?",
+	                freerdp_settings_get_uint32(settings, FreeRDP_ServerPort),
+	                carrying ? ", dynamic channels" : "");
+	transport_set_tunnel_name(multi->rdp->transport, tunnel);
+}
+
+/* Main loop thread: the name follows the first channel data on the tunnel. */
+static void multitransport_check_name(rdpMultitransport* multi)
+{
+	WINPR_ASSERT(multi);
+	if (multi->tunnelNamedCarrying ||
+	    (InterlockedCompareExchange(&multi->tunnelCarried, 0, 0) == 0))
+		return;
+	EnterCriticalSection(&multi->lock);
+	const BOOL ready =
+	    multi->reliable && (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY);
+	LeaveCriticalSection(&multi->lock);
+	if (!ready || multitransport_is_server(multi))
+		return;
+	multi->tunnelNamedCarrying = TRUE;
+	multitransport_name_tunnel(multi, TRUE);
+}
+
 /* Runs on the tunnel thread, once multitransport_direct has let it. */
 WINPR_ATTR_NODISCARD
 static BOOL multitransport_direct_data(void* custom, wStream* s)
 {
 	rdpMultitransport* multi = custom;
 	WINPR_ASSERT(multi);
+	multitransport_carried(multi);
 	return multi->callbacks.TunnelDataReceived(multi->custom, TUNNELTYPE_UDPFECR, s);
 }
 
@@ -481,6 +535,7 @@ static BOOL multitransport_deliver_data(rdpMultitransport* multi, mt_event* ev)
 	/* The data was acknowledged to the server, losing it leaves a hole in the channel stream. */
 	wStream* s = ev->s;
 	ev->s = nullptr; /* the callback owns it now */
+	multitransport_carried(multi);
 	const BOOL ok = multi->callbacks.TunnelDataReceived(multi->custom, TUNNELTYPE_UDPFECR, s);
 	LeaveCriticalSection(&multi->hooksLock);
 	if (!ok)
@@ -544,10 +599,13 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
 					return FALSE;
 			}
 
+			/* a new tunnel: nothing went over it yet, before it can carry anything */
+			multitransport_forget_carried(multi);
 			EnterCriticalSection(&multi->lock);
 			multi->reliableResponseSent = TRUE;
 			multi->reliableState = FREERDP_MULTITRANSPORT_TUNNEL_READY;
 			LeaveCriticalSection(&multi->lock);
+			multitransport_name_tunnel(multi, FALSE);
 			if (!multitransport_notify_state(multi, FREERDP_MULTITRANSPORT_TUNNEL_READY))
 				return FALSE;
 		}
@@ -662,6 +720,7 @@ BOOL multitransport_check(rdpMultitransport* multi)
 	}
 	if (handled)
 		multitransport_direct(multi);
+	multitransport_check_name(multi);
 	return TRUE;
 }
 
@@ -714,6 +773,7 @@ void multitransport_reset(rdpMultitransport* multi)
 	multi->reliableResponseSent = FALSE;
 	LeaveCriticalSection(&multi->lock);
 	multi->endedConnection = FALSE;
+	multitransport_forget_carried(multi);
 
 	rdpemt_free(emt);
 	if (multi->events)
@@ -896,6 +956,8 @@ BOOL freerdp_multitransport_send_dvc(rdpContext* context, UINT32 tunnelType, con
 	EnterCriticalSection(&multi->lock);
 	if (multi->reliable && (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY))
 		rc = rdpemt_send_data(multi->reliable, data, length);
+	if (rc)
+		multitransport_carried(multi);
 	/* Server batches sends; see multitransport_queue_dvc. */
 	if (rc && multitransport_is_server(multi))
 		rc = rdpemt_flush(multi->reliable);
