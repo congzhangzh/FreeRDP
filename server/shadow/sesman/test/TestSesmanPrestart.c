@@ -56,6 +56,11 @@ int TestSesmanPrestart(int argc, char* argv[])
 	sesman_prestart_parse("#x\n#y", 5, &u);
 	CHECK(u.count == 0);
 
+	/* as the installer's reader: trimmed, blank and comment lines skipped, also indented */
+	const char* spaced = "  # indented comment\n \t \n\tdave\t\r\n";
+	sesman_prestart_parse(spaced, strlen(spaced), &u);
+	CHECK((u.count == 1) && (strcmp(u.name[0], "dave") == 0) && (u.skipped == 0));
+
 	/* a missing file has none; a file is read */
 	CHECK(sesman_prestart_read("/nonexistent/prestart", &u) && (u.count == 0));
 	char path[] = "/tmp/TestSesmanPrestart.XXXXXX";
