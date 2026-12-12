@@ -155,6 +155,9 @@ struct mutter_shadow_subsystem
 	 * virtual monitor a new serial, so the windows of one that went away never go back to it
 	 * (FREERDP_SHADOW_MUTTER_KEEP_MONITORS, on unless "0") */
 	BOOL keepMonitors;
+	/* the GNOME Shell this server shares (its bus name and process): the last client's layout
+	 * is taken back only in the same GNOME session (mutter_layout_load) */
+	char shell[96];
 	BOOL foreignKnown;
 	UINT32 foreignCount;
 	char foreign[MUTTER_SHADOW_MAX_MONITORS][MUTTER_SHADOW_CONNECTOR_SIZE];

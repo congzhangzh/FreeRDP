@@ -589,6 +589,42 @@ extern "C"
 		return TRUE;
 	}
 
+/** The line before a remembered layout naming whose it is (shadow_layout_format_owned) */
+#define SHADOW_LAYOUT_FILE_OWNER "owner "
+
+	/** A remembered layout for one owner (the desktop session it was given to): "owner <owner>",
+	 *  then shadow_layout_format's text. FALSE when @a owner is empty or holds a line break, or
+	 *  for anything shadow_layout_format refuses. */
+	WINPR_ATTR_NODISCARD static inline BOOL shadow_layout_format_owned(const char* owner,
+	                                                                   const rdpMonitor* monitors,
+	                                                                   UINT32 count, char* text,
+	                                                                   size_t size)
+	{
+		WINPR_ASSERT(owner);
+		WINPR_ASSERT(text);
+		if ((owner[0] == '\0') || strpbrk(owner, "\r\n"))
+			return FALSE;
+		const int n = snprintf(text, size, SHADOW_LAYOUT_FILE_OWNER "%s\n", owner);
+		if ((n < 0) || ((size_t)n >= size))
+			return FALSE;
+		return shadow_layout_format(monitors, count, &text[n], size - (size_t)n);
+	}
+
+	/** The layout's text in a remembered layout of @a owner (for shadow_layout_parse), or
+	 *  nullptr when it is another owner's, or names none (a file of an older server) */
+	WINPR_ATTR_NODISCARD static inline const char* shadow_layout_owned(const char* text,
+	                                                                   const char* owner)
+	{
+		WINPR_ASSERT(text);
+		WINPR_ASSERT(owner);
+		const size_t tag = strlen(SHADOW_LAYOUT_FILE_OWNER);
+		const size_t length = strlen(owner);
+		if ((length == 0) || (strncmp(text, SHADOW_LAYOUT_FILE_OWNER, tag) != 0) ||
+		    (strncmp(&text[tag], owner, length) != 0) || (text[tag + length] != '\n'))
+			return nullptr;
+		return &text[tag + length + 1];
+	}
+
 #ifdef __cplusplus
 }
 #endif

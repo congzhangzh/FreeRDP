@@ -2179,13 +2179,37 @@ static BOOL mutter_layout_file(char* path, size_t size, const char* suffix)
 	return (n > 0) && ((size_t)n < size);
 }
 
-/* Subsystem thread: the layout GNOME was given, for the next server (no file, no harm) */
-static void mutter_layout_save(const rdpMonitor* monitors, UINT32 count)
+/* The GNOME Shell this server shares: the bus name and process of its remote desktop service.
+ * A new GNOME session (a logout and a login, GNOME Shell started again) has others; a server
+ * started again in the same session has the same. */
+static void mutter_note_shell(mutterShadowSubsystem* mutter)
 {
+	WINPR_ASSERT(mutter);
+
+	mutter->shell[0] = '\0';
+	sd_bus_creds* creds = nullptr;
+	const char* unique = nullptr;
+	pid_t pid = 0;
+	if ((sd_bus_get_name_creds(mutter->bus, RD_NAME, SD_BUS_CREDS_UNIQUE_NAME | SD_BUS_CREDS_PID,
+	                           &creds) >= 0) &&
+	    (sd_bus_creds_get_unique_name(creds, &unique) >= 0) &&
+	    (sd_bus_creds_get_pid(creds, &pid) >= 0) && unique)
+		(void)_snprintf(mutter->shell, sizeof(mutter->shell), "%s %" PRId32, unique, (INT32)pid);
+	sd_bus_creds_unref(creds);
+	if (!mutter->shell[0])
+		WLog_WARN(TAG, "no owner of %s: the next server begins without this layout", RD_NAME);
+}
+
+/* Subsystem thread: the layout GNOME was given, for the next server of the same GNOME session
+ * (no file, no harm) */
+static void mutter_layout_save(const char* shell, const rdpMonitor* monitors, UINT32 count)
+{
+	WINPR_ASSERT(shell);
+
 	char text[MUTTER_LAYOUT_FILE_SIZE] = WINPR_C_ARRAY_INIT;
 	char path[PATH_MAX] = WINPR_C_ARRAY_INIT;
 	char temp[PATH_MAX] = WINPR_C_ARRAY_INIT;
-	if (!shadow_layout_format(monitors, count, text, sizeof(text)) ||
+	if (!shadow_layout_format_owned(shell, monitors, count, text, sizeof(text)) ||
 	    !mutter_layout_file(path, sizeof(path), "") ||
 	    !mutter_layout_file(temp, sizeof(temp), ".new"))
 		return;
@@ -2206,10 +2230,14 @@ static void mutter_layout_save(const rdpMonitor* monitors, UINT32 count)
 	}
 }
 
-/* The last client's layout, when there is one and it is whole */
+/* The last client's layout, when there is one, it is whole and it was given to this GNOME session:
+ * a new session begins with its client's own monitors, so a user who moved to one screen gets
+ * one screen at the next login (a client with fewer monitors keeps the session's, see
+ * mutter_apply_layout) */
 WINPR_ATTR_NODISCARD
-static BOOL mutter_layout_load(MUTTER_LAYOUT* layout)
+static BOOL mutter_layout_load(const char* shell, MUTTER_LAYOUT* layout)
 {
+	WINPR_ASSERT(shell);
 	WINPR_ASSERT(layout);
 
 	char path[PATH_MAX] = WINPR_C_ARRAY_INIT;
@@ -2225,8 +2253,15 @@ static BOOL mutter_layout_load(MUTTER_LAYOUT* layout)
 		return FALSE;
 	text[got] = '\0';
 
+	const char* mine = shadow_layout_owned(text, shell);
+	if (!mine)
+	{
+		WLog_INFO(TAG, "the last client's layout was another GNOME session's: the server begins "
+		               "with its default size");
+		return FALSE;
+	}
 	UINT32 count = 0;
-	if (!shadow_layout_parse(text, layout->monitors,
+	if (!shadow_layout_parse(mine, layout->monitors,
 	                         MIN(MUTTER_SHADOW_MAX_MONITORS, SHADOW_LAYOUT_FILE_MAX_MONITORS),
 	                         &count))
 	{
@@ -2433,7 +2468,7 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 	mutter_note_outputs_in_use(mutter);
 	WLog_INFO(TAG, "the client's layout: %" PRIu32 " monitor(s), its primary is output %" PRIu32,
 	          count, slotOf[primary]);
-	mutter_layout_save(layout->monitors, count);
+	mutter_layout_save(mutter->shell, layout->monitors, count);
 }
 
 /* the number in Meta-<n>, or a large one */
@@ -4099,7 +4134,7 @@ static void mutter_shadow_process_message(mutterShadowSubsystem* mutter, wMessag
 					                     .is_primary = 1,
 					                     .attributes = { .desktopScaleFactor =
 					                                         mutter->outputs[0].scaleFactor } };
-				mutter_layout_save(&one, 1);
+				mutter_layout_save(mutter->shell, &one, 1);
 			}
 		}
 		break;
@@ -4538,7 +4573,8 @@ static int mutter_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	mutter->virtualMonitor = mutter_virtual_size(&mutter->virtualWidth, &mutter->virtualHeight);
 	/* the last client's layout wins over the default size: the monitors come back as they were */
 	MUTTER_LAYOUT last = WINPR_C_ARRAY_INIT;
-	const BOOL haveLast = mutter->virtualMonitor && mutter_layout_load(&last);
+	mutter_note_shell(mutter);
+	const BOOL haveLast = mutter->virtualMonitor && mutter_layout_load(mutter->shell, &last);
 	for (UINT32 i = 0; haveLast && (i < last.count); i++)
 	{
 		const rdpMonitor* m = &last.monitors[i];

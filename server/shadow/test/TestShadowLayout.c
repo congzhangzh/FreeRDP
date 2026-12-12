@@ -228,6 +228,32 @@ static BOOL test_layout_file(void)
 		}
 	}
 
+	/* a layout for one GNOME session: taken back only by that session */
+	rc &= expect("format owned",
+	             shadow_layout_format_owned(":1.42 4711", two, 2, text, sizeof(text)), TRUE);
+	rc &= expect("owned text",
+	             strcmp(text, "owner :1.42 4711\nfreerdp-shadow-layout 1\n0 0 2560 1440 100 1\n"
+	                          "-2560 0 2560 1600 150 0\n") == 0,
+	             TRUE);
+	const char* mine = shadow_layout_owned(text, ":1.42 4711");
+	rc &= expect("owned: the same session",
+	             mine && shadow_layout_parse(mine, back, ARRAYSIZE(back), &count) && (count == 2),
+	             TRUE);
+	rc &=
+	    expect("owned: another session", shadow_layout_owned(text, ":1.43 4711") != nullptr, FALSE);
+	rc &= expect("owned: a longer name", shadow_layout_owned(text, ":1.42 47") != nullptr, FALSE);
+	rc &= expect("owned: no owner asked", shadow_layout_owned(text, "") != nullptr, FALSE);
+	rc &= expect("owned: an older file",
+	             shadow_layout_owned("freerdp-shadow-layout 1\n0 0 1024 768 0 1\n", ":1.42 4711") !=
+	                 nullptr,
+	             FALSE);
+	rc &= expect("format owned: a line break",
+	             shadow_layout_format_owned(":1.42\n", two, 2, text, sizeof(text)), FALSE);
+	rc &= expect("format owned: none", shadow_layout_format_owned("", two, 2, text, sizeof(text)),
+	             FALSE);
+	rc &= expect("format owned: short", shadow_layout_format_owned(":1.42 4711", two, 2, text, 20),
+	             FALSE);
+
 	/* more monitors than room (the short format above left the text cut) */
 	rc &= expect("format again", shadow_layout_format(two, 2, text, sizeof(text)), TRUE);
 	rc &= expect("parse room", shadow_layout_parse(text, back, 1, &count), FALSE);
