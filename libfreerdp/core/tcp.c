@@ -1574,6 +1574,16 @@ static HANDLE freerdp_tcp_layer_get_event(void* userContext)
 	return tcpLayer->hEvent;
 }
 
+#if defined(__EMSCRIPTEN__)
+int freerdp_tcp_layer_get_socket(const rdpTransportLayer* layer)
+{
+	if (!layer || (layer->Read != freerdp_tcp_layer_read))
+		return -1;
+	const rdpTcpLayer* tcpLayer = (const rdpTcpLayer*)layer->userContext;
+	return tcpLayer ? tcpLayer->sockfd : -1;
+}
+#endif
+
 rdpTransportLayer* freerdp_tcp_connect_layer(rdpContext* context, const char* hostname, int port,
                                              DWORD timeout)
 {

@@ -48,6 +48,10 @@
 #include <valgrind/memcheck.h>
 #endif
 
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
+#endif
+
 #include "tpkt.h"
 #include "fastpath.h"
 #include "transport.h"
@@ -610,6 +614,44 @@ static BOOL transport_has_name(rdpTransport* transport)
 	return context && context->metrics && (context->metrics->Transport[0] != '\0');
 }
 
+#if defined(__EMSCRIPTEN__)
+/* The browser's socket is a WebSocket, unless the page that carries it says otherwise: an
+ * installed web app may carry it over Direct Sockets TCP ("TCP"), a page over WebTransport. The
+ * page's socket names itself, and Module.freerdpSocketName(fd) answers for it (the
+ * rdp-release-kit's build/wasm/sockfs-datagram.js); without one the name stays "WebSocket". Asked
+ * on the main thread, where the page's sockets live; ASCII only, as the page's names are. The
+ * socket is the TCP layer's (the transport layer's BIO does not give its descriptor out). */
+static void transport_set_web_name(rdpTransport* transport, const rdpTransportLayer* layer)
+{
+	const int sockfd = freerdp_tcp_layer_get_socket(layer);
+	char name[64] = WINPR_C_ARRAY_INIT;
+
+	// clang-format off
+	MAIN_THREAD_EM_ASM(
+	    {
+		    var name = "";
+		    try
+		    {
+			    if (typeof Module["freerdpSocketName"] === "function")
+				    name = String(Module["freerdpSocketName"]($0) || "");
+		    }
+		    catch (e)
+		    {
+			    name = "";
+		    }
+		    if (!/^[\x20-\x7e]+$/.test(name))
+			    name = "WebSocket";
+		    name = name.slice(0, $2 - 1);
+		    for (var i = 0; i < name.length; i++)
+			    HEAPU8[$1 + i] = name.charCodeAt(i);
+		    HEAPU8[$1 + name.length] = 0;
+	    },
+	    sockfd, name, (int)sizeof(name));
+	// clang-format on
+	transport_set_name(transport, "%s", name);
+}
+#endif
+
 static BOOL transport_can_retry(const rdpContext* context, BOOL status)
 {
 	switch (freerdp_get_last_error(context))
@@ -1000,7 +1042,8 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 		else if (!transport_has_name(transport)) /* QUIC, or TCP after QUIC got no answer */
 		{
 #if defined(__EMSCRIPTEN__)
-			transport_set_name(transport, "WebSocket"); /* the browser's socket */
+			transport_set_web_name(transport,
+			                       layer); /* the browser's socket, as its page names it */
 #else
 			transport_set_name(transport, "TCP");
 #endif

@@ -124,6 +124,11 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL rdpTransportLayer*
 freerdp_tcp_connect_layer(rdpContext* context, const char* hostname, int port, DWORD timeout);
 
+#if defined(__EMSCRIPTEN__)
+/* the socket of a layer made by freerdp_tcp_connect_layer(), -1 for any other layer */
+FREERDP_LOCAL int freerdp_tcp_layer_get_socket(const rdpTransportLayer* layer);
+#endif
+
 WINPR_ATTR_MALLOC(free, 1)
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL char* freerdp_tcp_get_peer_address(SOCKET sockfd);
