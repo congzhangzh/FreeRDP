@@ -48,6 +48,7 @@
 #include "shadow_encode_floor.h"
 #include "shadow_screens.h"
 #include "shadow.h"
+#include "shadow_cert_files.h"
 #include "shadow_gfx_caps.h"
 #include "shadow_stats_ipc.h"
 #include "shadow_bind.h"
@@ -2074,6 +2075,26 @@ out_fail:
 	return rc;
 }
 
+/* the server's TLS key and its folder: its user's only, whatever the umask it was started
+ * with (a key another local user reads lets that user answer as this host) */
+static BOOL shadow_server_cert_private(const char* path, BOOL dir)
+{
+	switch (shadow_cert_file_private(path, dir))
+	{
+		case SHADOW_CERT_FILE_TIGHTENED:
+			WLog_INFO(TAG, "%s %s was open to other users: now only this user's",
+			          dir ? "the folder" : "the key", path);
+			return TRUE;
+		case SHADOW_CERT_FILE_FAILED:
+			WLog_WARN(TAG, "%s %s is open to other users and cannot be made private",
+			          dir ? "the folder" : "the key", path);
+			return FALSE;
+		case SHADOW_CERT_FILE_KEPT:
+		default:
+			return TRUE;
+	}
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_server_init_certificate(rdpShadowServer* server)
 {
@@ -2101,6 +2122,10 @@ static BOOL shadow_server_init_certificate(rdpShadowServer* server)
 		}
 	}
 
+	/* before a key is written in it: a new key is never readable by others, not even for a
+	 * moment */
+	(void)shadow_server_cert_private(filepath, TRUE);
+
 	server->CertificateFile = GetCombinedPath(filepath, "shadow.crt");
 	server->PrivateKeyFile = GetCombinedPath(filepath, "shadow.key");
 
@@ -2121,6 +2146,7 @@ static BOOL shadow_server_init_certificate(rdpShadowServer* server)
 			goto out_fail;
 	}
 
+	(void)shadow_server_cert_private(server->PrivateKeyFile, FALSE);
 	ret = shadow_server_read_pem(server);
 
 out_fail:
