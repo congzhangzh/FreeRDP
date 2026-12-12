@@ -125,6 +125,20 @@ FREERDP_LOCAL void transport_set_tunnel_name(rdpTransport* transport, const char
 
 FREERDP_LOCAL BOOL transport_get_quic_tx(rdpTransport* transport, UINT64* total, UINT64* unacked);
 
+/** server: TRUE when the transport is a QUIC connection a session manager relayed */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_quic_is_relayed(rdpTransport* transport);
+
+/** server: the QUIC connection closes with "connect over TCP" (QUIC_RDP_ERROR_USE_TCP) */
+FREERDP_LOCAL void transport_quic_close_use_tcp(rdpTransport* transport);
+
+/** client: TRUE when the server closed the QUIC connection with QUIC_RDP_ERROR_USE_TCP */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_quic_closed_use_tcp(rdpTransport* transport);
+
+/** client: the next transport_connect() takes TCP, named for the client's notice */
+FREERDP_LOCAL void transport_quic_use_tcp(rdpTransport* transport);
+
 FREERDP_LOCAL BOOL transport_disconnect(rdpTransport* transport);
 
 WINPR_ATTR_NODISCARD

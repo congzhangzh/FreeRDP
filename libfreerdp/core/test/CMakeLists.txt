@@ -22,6 +22,7 @@ if(BUILD_TESTING_INTERNAL)
     TestRdpPacketLengths.c
     TestTransportWriteFail.c
     TestTransportName.c
+    TestNegoCookie.c
     TestInputWriteFail.c
     TestRemoteSettings.c
     TestTcpKeepsCancel.c

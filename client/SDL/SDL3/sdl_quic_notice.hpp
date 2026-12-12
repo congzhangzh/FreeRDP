@@ -29,6 +29,9 @@ static inline std::string sdl_quic_fallback_notice(bool quicAsked, const std::st
 	static const std::string prefix = "TCP (QUIC";
 	if (!quicAsked || (transport.compare(0, prefix.size(), prefix) != 0))
 		return {};
+	if (transport.find("another user's desktop") != std::string::npos)
+		return "Connected over TCP, not QUIC: QUIC on this machine is served by another "
+		       "user's desktop.";
 	if (transport.find("another certificate") != std::string::npos)
 		return "Connected over TCP, not QUIC: QUIC on this machine is served by another "
 		       "user's desktop (it showed another certificate than the one saved for this "

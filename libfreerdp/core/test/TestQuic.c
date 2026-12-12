@@ -551,6 +551,85 @@ out:
 	return rc;
 }
 
+/* A server closes a connection with an application error code (another user's QUIC on a shared
+ * port: QUIC_RDP_ERROR_USE_TCP): the client's read fails and it learns the code. */
+static int run_close_code(rdpQuicListener* listener, UINT16 port)
+{
+	int rc = -1;
+	rdpTransportLayer* client = nullptr;
+	rdpTransportLayer* server = nullptr;
+	BOOL refused = FALSE;
+	rdpQuicConn* cconn = quic_client_connect(nullptr, "127.0.0.1", port, 10000, &refused);
+	if (!cconn)
+		goto out;
+	quic_conn_hold(cconn); /* ours, to ask once the layer is gone */
+	client = quic_conn_new_layer(cconn, nullptr);
+	if (!client)
+	{
+		quic_conn_unref(cconn);
+		quic_conn_unref(cconn);
+		cconn = nullptr;
+		goto out;
+	}
+	{
+		const BYTE hello[19] = { 3, 0, 0, 19 };
+		if (!layer_write_all(client, hello, sizeof(hello)))
+			goto out;
+	}
+	if (WaitForSingleObject(quic_listener_get_event(listener), 10000) != WAIT_OBJECT_0)
+		goto out;
+	rdpQuicConn* sconn = quic_listener_accept(listener);
+	if (!sconn)
+		goto out;
+	if (quic_conn_is_relayed(sconn))
+	{
+		(void)fprintf(stderr, "close code: a listener's own connection says it was relayed\n");
+		quic_conn_unref(sconn);
+		goto out;
+	}
+	quic_conn_set_close_error(sconn, QUIC_RDP_ERROR_USE_TCP);
+	server = quic_conn_new_layer(sconn, nullptr);
+	if (!server)
+	{
+		quic_conn_unref(sconn);
+		goto out;
+	}
+	transport_layer_free(server);
+	server = nullptr;
+
+	BYTE buf[64];
+	const UINT64 t0 = GetTickCount64();
+	for (;;)
+	{
+		errno = 0;
+		const int n = client->Read(client->userContext, buf, sizeof(buf));
+		if ((n < 0) && (errno == EAGAIN) && (GetTickCount64() - t0 < 10000))
+		{
+			(void)client->Wait(client->userContext, FALSE, 1000);
+			continue;
+		}
+		if (n > 0)
+			continue;
+		break;
+	}
+	const UINT64 code = quic_conn_get_peer_close_error(cconn);
+	if (code != QUIC_RDP_ERROR_USE_TCP)
+	{
+		(void)fprintf(stderr, "close code: the client got 0x%" PRIx64 ", not 0x%x\n", code,
+		              QUIC_RDP_ERROR_USE_TCP);
+		goto out;
+	}
+	printf("close code: the client read 0x%" PRIx64 " after %" PRIu64 " ms\n", code,
+	       GetTickCount64() - t0);
+	rc = 0;
+out:
+	transport_layer_free(client);
+	transport_layer_free(server);
+	if (cconn)
+		quic_conn_unref(cconn);
+	return rc;
+}
+
 int TestQuic(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -616,6 +695,8 @@ int TestQuic(int argc, char* argv[])
 	if (run_echo(listener, port, serverCert, 0.0) != 0)
 		goto out;
 	if (run_echo(listener, port, serverCert, 3.0) != 0)
+		goto out;
+	if (run_close_code(listener, port) != 0)
 		goto out;
 	if (run_port_closed(listener, port, serverCert) != 0)
 		goto out;

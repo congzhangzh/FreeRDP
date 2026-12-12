@@ -74,6 +74,7 @@ struct rdp_transport
 	TRANSPORT_LAYER layer;
 #if defined(WITH_QUIC)
 	rdpQuicConn* quicConn; /* our own reference, for transport_get_quic_tx() */
+	BOOL quicUseTcp;       /* client: the server's QUIC is another user's desktop */
 #endif
 	BIO* frontBio;
 	rdpRdg* rdg;
@@ -638,6 +639,13 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	if ((qport == 0) || (qport > UINT16_MAX))
 		return nullptr;
 
+	if (transport->quicUseTcp)
+	{
+		transport_set_name(transport, "TCP (QUIC at %s:%" PRIu32 " is another user's desktop)",
+		                   hostname, qport);
+		return nullptr;
+	}
+
 	/* a closed UDP port answers at once (ICMP); a dropped one costs this long before TCP */
 	const DWORD qtimeout = (timeout > 0) ? MIN(timeout, 5000) : 5000;
 	BOOL refused = FALSE;
@@ -736,6 +744,10 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	freerdp_tls_free(transport->quicTls);
 	transport->quicTls = tls;
 	transport->quic = TRUE;
+	/* ours, to learn how the server closed it (transport_quic_closed_use_tcp()) */
+	quic_conn_hold(conn);
+	quic_conn_unref(transport->quicConn);
+	transport->quicConn = conn;
 
 	/* the congestion control that shapes the picture is the server's (it sends it) */
 	const char* here = nullptr;
@@ -782,6 +794,46 @@ BOOL transport_get_quic_tx(rdpTransport* transport, UINT64* total, UINT64* unack
 	return transport->quicConn && quic_conn_get_tx(transport->quicConn, total, unacked);
 }
 #endif
+
+BOOL transport_quic_is_relayed(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+#if defined(WITH_QUIC)
+	return transport->quicConn && quic_conn_is_relayed(transport->quicConn);
+#else
+	return FALSE;
+#endif
+}
+
+void transport_quic_close_use_tcp(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+#if defined(WITH_QUIC)
+	if (transport->quicConn)
+		quic_conn_set_close_error(transport->quicConn, QUIC_RDP_ERROR_USE_TCP);
+#endif
+}
+
+BOOL transport_quic_closed_use_tcp(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+#if defined(WITH_QUIC)
+	return transport->quicConn &&
+	       (quic_conn_get_peer_close_error(transport->quicConn) == QUIC_RDP_ERROR_USE_TCP);
+#else
+	return FALSE;
+#endif
+}
+
+void transport_quic_use_tcp(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+#if defined(WITH_QUIC)
+	transport->quicUseTcp = TRUE;
+	quic_conn_unref(transport->quicConn);
+	transport->quicConn = nullptr;
+#endif
+}
 
 BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 port, DWORD timeout)
 {
@@ -892,6 +944,11 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 
 		rdpTransportLayer* layer = nullptr;
 #if defined(WITH_QUIC)
+		/* an earlier connection of this transport may have been QUIC (the server's QUIC sent it
+		 * to TCP): only transport_connect_quic() says QUIC's TLS stands for RDP's own */
+		transport->quic = FALSE;
+		freerdp_tls_free(transport->quicTls);
+		transport->quicTls = nullptr;
 		if (!isProxyConnection && freerdp_settings_get_bool(settings, FreeRDP_QuicTransport))
 		{
 			BOOL fatal = FALSE;

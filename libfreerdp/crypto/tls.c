@@ -2171,7 +2171,7 @@ int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* 
 
 					if (tls->quicDeferStore)
 					{
-						/* over QUIC: stored once the session is active (tls.h) */
+						/* over QUIC: stored once the user is logged on (tls.h) */
 						freerdp_certificate_data_free(tls->deferredStore);
 						tls->deferredStore = certificate_data;
 						certificate_data = nullptr;

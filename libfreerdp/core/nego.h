@@ -155,6 +155,17 @@ FREERDP_LOCAL BOOL nego_set_routing_token(rdpNego* nego, const void* RoutingToke
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL nego_set_cookie(rdpNego* nego, const char* cookie);
 
+/** server: the client's cookie line as read ("Cookie: mstshash=<value>"), nullptr when none */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL const char* nego_get_cookie(const rdpNego* nego);
+
+/** @return TRUE only when the cookie surely names another user than user: its user part
+ *  (after DOMAIN\ and before @realm) differs, and is not user cut to a client's cookie limit
+ *  (mstsc: 9 characters). A "Cookie: mstshash=" in front (a server's nego_get_cookie()) is
+ *  skipped. An empty or missing cookie names nobody: FALSE. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL nego_cookie_names_other_user(const char* cookie, const char* user);
+
 FREERDP_LOCAL void nego_set_cookie_max_length(rdpNego* nego, UINT32 CookieMaxLength);
 FREERDP_LOCAL void nego_set_send_preconnection_pdu(rdpNego* nego, BOOL SendPreconnectionPdu);
 FREERDP_LOCAL void nego_set_preconnection_id(rdpNego* nego, UINT32 PreconnectionId);

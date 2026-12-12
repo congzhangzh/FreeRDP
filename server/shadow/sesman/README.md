@@ -142,6 +142,19 @@ QUIC timeout. One user at a time: the first user's server serves it, another's l
 manager did not give this server QUIC (another user's server serves it)` and takes TCP and
 RDP-UDP only; once the first one ends, the next connection claims it again.
 
+**Another user's QUIC** reaches the server that holds QUIC: the session manager sees only QUIC's
+encryption. That server closes the connection right after the client's X.224 cookie, before any
+credentials, when the cookie names another user than its own (`a QUIC connection for another
+user ... the client connects over TCP`), with a "connect over TCP" close code; the client then
+connects over TCP, where the session manager reads the cookie and reaches that user's own server,
+and says so (`Connected over TCP, not QUIC: QUIC on this machine is served by another user's
+desktop`). The QUIC certificate is that other user's: a client that knows this machine's
+certificate goes to TCP without asking about it (TCP checks the certificate as always, against
+the same saved entry when QUIC uses the TCP port), and a certificate first accepted over QUIC is
+saved only once the user is logged on. Older clients know neither: on a machine with several
+users, a client older than these releases that asks for QUIC may be asked about a changed
+certificate, or fail to log on; it connects without `/quic`.
+
 **Pre-start** (`--prestart-file <path>`, default `/etc/freerdp/sesman/prestart`): so that a
 client's first connection after a boot, or after an install restarted the shadow server, is QUIC
 too, the session manager makes that first connection itself. The file lists users, one per line

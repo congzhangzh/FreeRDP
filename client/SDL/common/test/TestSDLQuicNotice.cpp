@@ -30,5 +30,10 @@ int TestSDLQuicNotice(int argc, char* argv[])
 	const std::string other =
 	    sdl_quic_fallback_notice(true, "TCP (QUIC at 192.0.2.5:3389 showed another certificate)");
 	CHECK(other.find("another user") != std::string::npos);
+	/* that server closed the QUIC connection, "connect over TCP" (QUIC_RDP_ERROR_USE_TCP) */
+	const std::string closed =
+	    sdl_quic_fallback_notice(true, "TCP (QUIC at 192.0.2.5:3389 is another user's desktop)");
+	CHECK(closed.find("another user's desktop") != std::string::npos);
+	CHECK(closed.find("certificate") == std::string::npos);
 	return 0;
 }

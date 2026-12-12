@@ -802,7 +802,7 @@ static void nego_attempt_rdp(rdpNego* nego)
  * @return \b TRUE for success, \b FALSE for failure
  */
 
-BOOL nego_recv_response(rdpNego* nego)
+static BOOL nego_recv_response_once(rdpNego* nego)
 {
 	int status = 0;
 	wStream* s = nullptr;
@@ -828,6 +828,28 @@ BOOL nego_recv_response(rdpNego* nego)
 	Stream_Free(s, TRUE);
 
 	return (status >= 0);
+}
+
+BOOL nego_recv_response(rdpNego* nego)
+{
+	WINPR_ASSERT(nego);
+	if (nego_recv_response_once(nego))
+		return TRUE;
+
+	/* the server's QUIC is another user's desktop (QUIC_RDP_ERROR_USE_TCP; sesman shares one
+	 * QUIC port): it closed before any credentials. The same request again over TCP, which
+	 * reaches the user's own server; the transport is named so the client can say it. */
+	if (!transport_quic_closed_use_tcp(nego->transport))
+		return FALSE;
+	WLog_Print(nego->log, WLOG_INFO,
+	           "the server's QUIC is served by another user's desktop: connecting over TCP");
+	(void)nego_transport_disconnect(nego);
+	transport_quic_use_tcp(nego->transport);
+	/* the failed read set ERRCONNECT_CONNECT_TRANSPORT_FAILED */
+	freerdp_set_last_error_log(transport_get_context(nego->transport), FREERDP_ERROR_SUCCESS);
+	if (!nego_transport_connect(nego) || !nego_send_negotiation_request(nego))
+		return FALSE;
+	return nego_recv_response_once(nego);
 }
 
 /**
@@ -2042,6 +2064,35 @@ BOOL nego_set_routing_token(rdpNego* nego, const void* RoutingToken, DWORD Routi
  *
  * @return \b TRUE for success, \b FALSE otherwise
  */
+
+const char* nego_get_cookie(const rdpNego* nego)
+{
+	WINPR_ASSERT(nego);
+	return nego->cookie;
+}
+
+BOOL nego_cookie_names_other_user(const char* cookie, const char* user)
+{
+	if (!cookie || !user)
+		return FALSE;
+	/* a server's nego keeps the whole line it read (nego_read_routing_token) */
+	static const char prefix[] = "Cookie: mstshash=";
+	if (strncmp(cookie, prefix, sizeof(prefix) - 1) == 0)
+		cookie += sizeof(prefix) - 1;
+	const char* name = strrchr(cookie, '\\');
+	name = name ? name + 1 : cookie;
+	const char* at = strchr(name, '@');
+	const size_t len = at ? (size_t)(at - name) : strlen(name);
+	if (len == 0)
+		return FALSE;
+	const size_t ulen = strlen(user);
+	if ((len == ulen) && (strncmp(name, user, len) == 0))
+		return FALSE;
+	/* a client that cuts the cookie (mstsc: 9 characters) sends the start of the name */
+	if (!at && (len >= 9) && (len < ulen) && (strncmp(name, user, len) == 0))
+		return FALSE;
+	return TRUE;
+}
 
 BOOL nego_set_cookie(rdpNego* nego, const char* cookie)
 {

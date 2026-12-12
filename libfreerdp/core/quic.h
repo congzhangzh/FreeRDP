@@ -69,6 +69,23 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL BOOL quic_conn_is_webtransport(rdpQuicConn* conn);
 
+/** Application error code of a CONNECTION_CLOSE (RDP over QUIC's own space): "this QUIC is
+ *  served by another user's desktop, connect over TCP". A session manager relays a machine's
+ *  QUIC port to one user's server (sesman's README); that server closes another user's
+ *  connection with it right after the X.224 cookie, before any credentials. */
+#define QUIC_RDP_ERROR_USE_TCP 0x52445054u /* "RDPT" */
+
+	/** @return TRUE when a server's connection came through a session manager's relay */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_conn_is_relayed(rdpQuicConn* conn);
+
+	/** The application error code the CONNECTION_CLOSE carries when the connection closes. */
+	FREERDP_LOCAL void quic_conn_set_close_error(rdpQuicConn* conn, UINT64 code);
+
+	/** @return the application error code the peer closed the connection with, 0 when none */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL UINT64 quic_conn_get_peer_close_error(rdpQuicConn* conn);
+
 	/** @brief the certificate the handshake carried: the server's on a client connection, our own
 	 * on a server connection. Both are new references (X509_free, sk_X509_pop_free). */
 	WINPR_ATTR_NODISCARD

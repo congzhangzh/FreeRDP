@@ -152,8 +152,11 @@ struct rdp_quic_conn
 	BOOL queued; /* server: handed to the accept queue */
 	BOOL closed;
 	BOOL appClosed;
-	BOOL h3;       /* server: a browser over WebTransport, set before sid */
-	char why[160]; /* why it closed, for people; the first reason stays */
+	BOOL relayed;          /* server: came through a session manager's relay (udpother.h) */
+	UINT64 closeError;     /* the application error code our CONNECTION_CLOSE carries, 0 none */
+	UINT64 peerCloseError; /* the application error code the peer closed with, 0 none */
+	BOOL h3;               /* server: a browser over WebTransport, set before sid */
+	char why[160];         /* why it closed, for people; the first reason stays */
 
 	BYTE* rx;
 	size_t rxCap;
@@ -411,6 +414,7 @@ static rdpQuicConn* quic_conn_new(quicEngine* engine)
 		return nullptr;
 	c->refs = 1; /* the engine's */
 	c->engine = engine;
+	c->relayed = engine ? engine->relay : FALSE;
 	c->sid = -1;
 	c->peerCc = -1;
 	c->wtConnect = -1;
@@ -520,6 +524,32 @@ static void quic_conn_set_closed_why(rdpQuicConn* c, WINPR_FORMAT_ARG const char
 	}
 	LeaveCriticalSection(&c->lock);
 	quic_conn_set_closed(c);
+}
+
+BOOL quic_conn_is_relayed(rdpQuicConn* conn)
+{
+	WINPR_ASSERT(conn);
+	EnterCriticalSection(&conn->lock);
+	const BOOL relayed = conn->relayed;
+	LeaveCriticalSection(&conn->lock);
+	return relayed;
+}
+
+void quic_conn_set_close_error(rdpQuicConn* conn, UINT64 code)
+{
+	WINPR_ASSERT(conn);
+	EnterCriticalSection(&conn->lock);
+	conn->closeError = code;
+	LeaveCriticalSection(&conn->lock);
+}
+
+UINT64 quic_conn_get_peer_close_error(rdpQuicConn* conn)
+{
+	WINPR_ASSERT(conn);
+	EnterCriticalSection(&conn->lock);
+	const UINT64 code = conn->peerCloseError;
+	LeaveCriticalSection(&conn->lock);
+	return code;
 }
 
 BOOL quic_conn_is_webtransport(rdpQuicConn* conn)
@@ -1501,8 +1531,13 @@ static void quic_conn_send_close(quicEngine* e, rdpQuicConn* c, int liberr)
 	ngtcp2_ccerr ccerr;
 	ngtcp2_path_storage_zero(&ps);
 	ngtcp2_ccerr_default(&ccerr);
+	EnterCriticalSection(&c->lock);
+	const UINT64 appError = c->closeError;
+	LeaveCriticalSection(&c->lock);
 	if (liberr != 0)
 		ngtcp2_ccerr_set_liberr(&ccerr, liberr, nullptr, 0);
+	else if (appError != 0)
+		ngtcp2_ccerr_set_application_error(&ccerr, appError, nullptr, 0);
 	const ngtcp2_ssize n = ngtcp2_conn_write_connection_close(c->conn, &ps.path, &pi, buf,
 	                                                          sizeof(buf), &ccerr, quic_now());
 	/* nothing retransmits a CONNECTION_CLOSE, and the sender goes away: one lost datagram would
@@ -1550,6 +1585,12 @@ static BOOL quic_conn_read(quicEngine* e, rdpQuicConn* c, const struct sockaddr*
 	{
 		/* the peer closed it (CONNECTION_CLOSE), maybe with an error code */
 		const ngtcp2_ccerr* cc = ngtcp2_conn_get_ccerr(c->conn);
+		if (cc && (cc->type == NGTCP2_CCERR_TYPE_APPLICATION) && (cc->error_code != 0))
+		{
+			EnterCriticalSection(&c->lock);
+			c->peerCloseError = cc->error_code;
+			LeaveCriticalSection(&c->lock);
+		}
 		if (cc && (cc->error_code != 0))
 			quic_conn_set_closed_why(c, "QUIC: the %s closed the connection (error 0x%" PRIx64 ")",
 			                         e->server ? "client" : "server", cc->error_code);
@@ -2304,7 +2345,8 @@ static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostn
 	char other[32] = WINPR_C_ARRAY_INIT;
 	if ((peerCc >= 0) && !quic_cc_name(peerCc))
 		(void)_snprintf(other, sizeof(other), "code %d", peerCc);
-	const char* answer = (peerCc < 0) ? nullptr : (quic_cc_name(peerCc) ? quic_cc_name(peerCc) : other);
+	const char* answer =
+	    (peerCc < 0) ? nullptr : (quic_cc_name(peerCc) ? quic_cc_name(peerCc) : other);
 	if (cc->named && quic_cc_refused(quic_cc_name(cc->code), answer, why, sizeof(why)))
 	{
 		/* the user's expectation is honoured or refused, never replaced: no TCP either */

@@ -50,6 +50,11 @@
 
 #include "utils.h"
 
+#if !defined(_WIN32)
+#include <pwd.h>
+#include <unistd.h>
+#endif
+
 #define TAG FREERDP_TAG("core.connection")
 
 /**
@@ -1621,6 +1626,35 @@ BOOL rdp_client_transition_to_state(rdpRdp* rdp, CONNECTION_STATE state)
 	return TRUE;
 }
 
+/* A session manager relays a machine's one QUIC port to one user's server (sesman's README):
+ * another user's QUIC connection reaches it. Closed right after the X.224 cookie, before the
+ * client sends any credentials, with "connect over TCP" (QUIC_RDP_ERROR_USE_TCP): over TCP the
+ * session manager reads the cookie and reaches that user's own server. */
+static BOOL rdp_server_quic_cookie_is_owner(rdpRdp* rdp)
+{
+#if !defined(_WIN32)
+	if (!transport_quic_is_relayed(rdp->transport))
+		return TRUE;
+	const char* cookie = nego_get_cookie(rdp->nego);
+	struct passwd pwd = WINPR_C_ARRAY_INIT;
+	struct passwd* owner = nullptr;
+	char buf[1024] = WINPR_C_ARRAY_INIT;
+	if ((getpwuid_r(geteuid(), &pwd, buf, sizeof(buf), &owner) != 0) || !owner || !owner->pw_name)
+		return TRUE; /* no owner to compare with: the login decides */
+	if (!nego_cookie_names_other_user(cookie, owner->pw_name))
+		return TRUE;
+	WLog_INFO(TAG,
+	          "a QUIC connection for another user (cookie '%s'), not this server's owner: "
+	          "closed before any credentials, the client connects over TCP",
+	          cookie);
+	transport_quic_close_use_tcp(rdp->transport);
+	return FALSE;
+#else
+	WINPR_UNUSED(rdp);
+	return TRUE;
+#endif
+}
+
 BOOL rdp_server_accept_nego(rdpRdp* rdp, wStream* s)
 {
 	UINT32 SelectedProtocol = 0;
@@ -1642,6 +1676,9 @@ BOOL rdp_server_accept_nego(rdpRdp* rdp, wStream* s)
 		return FALSE;
 
 	if (!nego_read_request(nego, s))
+		return FALSE;
+
+	if (!rdp_server_quic_cookie_is_owner(rdp))
 		return FALSE;
 
 	RequestedProtocols = nego_get_requested_protocols(nego);
