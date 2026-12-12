@@ -846,6 +846,35 @@ static BOOL quic_conn_h3(rdpQuicConn* c);
 static BOOL quic_wt_start(rdpQuicConn* c);
 static int quic_wt_stream_open(ngtcp2_conn* conn, rdpQuicConn* c, int64_t stream_id);
 
+/* the server's line for a connection whose handshake completed: who (the peer's address, the
+ * client's on a relay), what it speaks (the ALPN: rdp-quic/1 or a browser's h3) and the name it
+ * asked for (SNI), so a connection that never goes further can still be told apart */
+static void quic_log_handshake(rdpQuicConn* c)
+{
+	char host[NI_MAXHOST] = WINPR_C_ARRAY_INIT;
+	char port[NI_MAXSERV] = WINPR_C_ARRAY_INIT;
+	if ((c->remoteLen <= 0) ||
+	    (getnameinfo((const struct sockaddr*)&c->remote, (socklen_t)c->remoteLen, host,
+	                 sizeof(host), port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV) != 0))
+	{
+		(void)_snprintf(host, sizeof(host), "?");
+		(void)_snprintf(port, sizeof(port), "?");
+	}
+
+	char alpn[64] = "none";
+	const unsigned char* sel = nullptr;
+	unsigned int len = 0;
+	if (c->ssl)
+		SSL_get0_alpn_selected(c->ssl, &sel, &len);
+	if (sel && (len > 0))
+		(void)_snprintf(alpn, sizeof(alpn), "%.*s", (int)MIN(len, sizeof(alpn) - 1), (const char*)sel);
+	const char* sni = c->ssl ? SSL_get_servername(c->ssl, TLSEXT_NAMETYPE_host_name) : nullptr;
+
+	WLog_INFO(TAG, "QUIC connection%s: congestion control %s (%s), from %s port %s, ALPN %s, SNI %s",
+	          c->h3 ? " (a browser, WebTransport)" : "", quic_cc_name(c->cc.code), c->cc.from, host,
+	          port, alpn, sni ? sni : "none");
+}
+
 static int quic_cb_handshake_completed(ngtcp2_conn* conn, void* user_data)
 {
 	rdpQuicConn* c = user_data;
@@ -889,8 +918,7 @@ static int quic_cb_handshake_completed(ngtcp2_conn* conn, void* user_data)
 		return NGTCP2_ERR_CALLBACK_FAILURE;
 	}
 	if (e->server)
-		WLog_INFO(TAG, "QUIC connection%s: congestion control %s (%s)",
-		          c->h3 ? " (a browser, WebTransport)" : "", quic_cc_name(c->cc.code), c->cc.from);
+		quic_log_handshake(c);
 	const ngtcp2_cid* dcid = e->server ? nullptr : ngtcp2_conn_get_dcid2(conn);
 
 	EnterCriticalSection(&c->lock);
