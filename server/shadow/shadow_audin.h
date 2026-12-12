@@ -20,6 +20,7 @@
 #define FREERDP_SERVER_SHADOW_AUDIN_H
 
 #include <freerdp/server/shadow.h>
+#include <freerdp/codec/audio.h>
 
 #include <winpr/crt.h>
 #include <winpr/synch.h>
@@ -30,6 +31,12 @@ extern "C"
 #endif
 
 	WINPR_ATTR_NODISCARD BOOL shadow_client_audin_init(rdpShadowClient* client);
+
+	/* The microphone formats offered to a client: Opus for each 16-bit PCM format at an Opus rate
+	 * (when this build decodes Opus), then the subsystem's own. The caller frees *offer with
+	 * audio_formats_free(*offer, 2 * count). Returns how many are set, 0 on failure. */
+	WINPR_ATTR_NODISCARD size_t shadow_audin_offer(const AUDIO_FORMAT* pcm, size_t count,
+	                                               AUDIO_FORMAT** offer);
 	void shadow_client_audin_uninit(rdpShadowClient* client);
 
 #ifdef __cplusplus

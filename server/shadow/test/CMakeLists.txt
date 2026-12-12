@@ -44,6 +44,13 @@ if(WITH_GFX_AV1 OR WITH_GFX_AV2)
   list(APPEND TEST_SHADOW_HEVC_SRCS ../shadow_gfx_av1_caps.c)
 endif()
 
+# the microphone's formats: Opus ahead of the subsystem's PCM (needs the audin server channel)
+set(TEST_SHADOW_AUDIN_SRCS "")
+if(CHANNEL_AUDIN_SERVER)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowAudinOffer.c)
+  set(TEST_SHADOW_AUDIN_SRCS ../shadow_audin.c)
+endif()
+
 # shared drives (WITH_SHADOW_DRIVE only): the folder names, which mounts are this server's, and
 # a drive through a real FUSE mount against a fake client (skipped without /dev/fuse;
 # SHADOW_DRIVE_TEST_TIMEOUT=1 adds the 60 s no-answer case)
@@ -62,7 +69,8 @@ add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../
                               ../shadow_link_rate.c ../shadow_encoder_info.c ../shadow_bind.c
                               ../shadow_abilities.c ../shadow_encode_floor.c ../shadow_screens.c
                               ../shadow_udp_holder.c ../shadow_pacing.c
-                              ${TEST_SHADOW_HEVC_SRCS} ${TEST_SHADOW_DRIVE_SRCS})
+                              ${TEST_SHADOW_HEVC_SRCS} ${TEST_SHADOW_DRIVE_SRCS}
+                              ${TEST_SHADOW_AUDIN_SRCS})
 
 target_link_libraries(${MODULE_NAME} PRIVATE freerdp-shadow freerdp-server freerdp winpr)
 # log10() of shadow_encode_floor.c's PSNR
