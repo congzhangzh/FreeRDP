@@ -132,6 +132,9 @@ typedef struct
 	/* the client's cameras, a JSON object written as "camera" (shadow_camera_client_stats_json);
 	 * nullptr: left out (a server without the camera) */
 	const char* camera;
+	/* the connection's channel and QUIC bytes, a JSON object written as "traffic"
+	 * (WTSVirtualChannelManagerTrafficJson); nullptr: left out */
+	const char* traffic;
 } SHADOW_GFX_PERIOD_INFO;
 
 #ifdef __cplusplus

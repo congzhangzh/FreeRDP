@@ -72,6 +72,9 @@
 struct rdp_transport
 {
 	TRANSPORT_LAYER layer;
+#if defined(WITH_QUIC)
+	rdpQuicConn* quicConn; /* our own reference, for transport_get_quic_tx() */
+#endif
 	BIO* frontBio;
 	rdpRdg* rdg;
 	rdpTsg* tsg;
@@ -715,7 +718,16 @@ BOOL transport_attach_quic(rdpTransport* transport, rdpQuicConn* conn)
 		return FALSE;
 	}
 	transport->quic = !browser;
+	quic_conn_unref(transport->quicConn);
+	quic_conn_hold(conn);
+	transport->quicConn = conn;
 	return TRUE;
+}
+
+BOOL transport_get_quic_tx(rdpTransport* transport, UINT64* total, UINT64* unacked)
+{
+	WINPR_ASSERT(transport);
+	return transport->quicConn && quic_conn_get_tx(transport->quicConn, total, unacked);
 }
 #endif
 
@@ -2198,6 +2210,10 @@ void transport_free(rdpTransport* transport)
 
 	nla_free(transport->nla);
 	freerdp_tls_free(transport->quicTls);
+#if defined(WITH_QUIC)
+	quic_conn_unref(transport->quicConn);
+	transport->quicConn = nullptr;
+#endif
 	StreamPool_Free(transport->ReceivePool);
 	(void)CloseHandle(transport->connectedEvent);
 	(void)CloseHandle(transport->rereadEvent);

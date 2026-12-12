@@ -55,6 +55,14 @@ extern "C"
 
 	FREERDP_LOCAL void quic_conn_unref(rdpQuicConn* conn);
 
+	/** @brief one more reference (quic_conn_unref lets go of it) */
+	FREERDP_LOCAL void quic_conn_hold(rdpQuicConn* conn);
+
+	/** @brief stream 0's send side: bytes handed to QUIC (total) and not yet acknowledged by the
+	 * peer (unacked; Write() says EAGAIN at QUIC_TX_LIMIT), for the stats socket */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_conn_get_tx(rdpQuicConn* conn, UINT64* total, UINT64* unacked);
+
 	/** @brief server: the client is a browser over WebTransport (ALPN h3, /quic-web). Its stream
 	 * carries RDP as a TCP connection would, with RDP's own TLS inside: the browser's FreeRDP does
 	 * not know it runs over QUIC. */

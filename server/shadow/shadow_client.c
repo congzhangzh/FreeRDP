@@ -4775,7 +4775,17 @@ static void shadow_client_gfx_stats(rdpShadowClient* client)
 			else
 				WLog_DBG(TAG, "the camera's stats did not fit, left out");
 #endif
-			char object[4096] = WINPR_C_ARRAY_INIT;
+			/* the channels' and QUIC's bytes: which one fills the link */
+			char traffic[2048] = WINPR_C_ARRAY_INIT;
+			EnterCriticalSection(&client->vcmLock);
+			const BOOL haveTraffic =
+			    WTSVirtualChannelManagerTrafficJson(client->vcm, traffic, sizeof(traffic));
+			LeaveCriticalSection(&client->vcmLock);
+			if (haveTraffic)
+				info.traffic = traffic;
+			else
+				WLog_DBG(TAG, "the channels' traffic did not fit, left out");
+			char object[8192] = WINPR_C_ARRAY_INIT;
 			if (shadow_gfx_stats_json(&values, &info, object, sizeof(object)))
 				shadow_stats_ipc_client_period(client->server->statsIpc, encoder->connectionId,
 				                               object);

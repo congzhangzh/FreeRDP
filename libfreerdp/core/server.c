@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdarg.h>
 
 #include <winpr/atexit.h>
 #include <winpr/wtypes.h>
@@ -44,6 +45,7 @@
 
 #include "server.h"
 #include "server_tunnel.h"
+#include "transport.h"
 
 #define TAG FREERDP_TAG("core.server")
 #ifdef WITH_DEBUG_DVC
@@ -234,6 +236,16 @@ static BOOL wts_read_drdynvc_create_response(rdpPeerChannel* channel, wStream* s
 	return status;
 }
 
+/* a channel's byte counter, for WTSVirtualChannelManagerTrafficJson (WinPR has no 64-bit add) */
+static void wts_count(volatile LONGLONG* counter, size_t n)
+{
+	LONGLONG old = 0;
+	do
+	{
+		old = InterlockedCompareExchange64(counter, 0, 0);
+	} while (InterlockedCompareExchange64(counter, old + (LONGLONG)n, old) != old);
+}
+
 static BOOL wts_read_drdynvc_data_first(rdpPeerChannel* channel, wStream* s, int cbLen)
 {
 	WINPR_ASSERT(channel);
@@ -245,6 +257,7 @@ static BOOL wts_read_drdynvc_data_first(rdpPeerChannel* channel, wStream* s, int
 		return FALSE;
 
 	const size_t length = Stream_GetRemainingLength(s);
+	wts_count(&channel->rxBytes, length);
 	if (length > channel->dvc_total_length)
 		return FALSE;
 
@@ -265,6 +278,7 @@ static BOOL wts_read_drdynvc_data(rdpPeerChannel* channel, wStream* s)
 	WINPR_ASSERT(s);
 
 	const size_t length = Stream_GetRemainingLength(s);
+	wts_count(&channel->rxBytes, length);
 	if (channel->dvc_total_length > 0)
 	{
 		const size_t pos = Stream_GetPosition(channel->receiveData);
@@ -516,6 +530,7 @@ static BOOL WTSProcessChannelData(rdpPeerChannel* channel, UINT16 channelId, con
 	WINPR_ASSERT(channel);
 	WINPR_ASSERT(channel->vcm);
 	WINPR_UNUSED(channelId);
+	wts_count(&channel->rxBytes, s);
 
 	if (channel->channelFlags & CHANNEL_OPTION_SHOW_PROTOCOL)
 	{
@@ -1811,6 +1826,7 @@ BOOL WINAPI FreeRDP_WTSVirtualChannelWrite(HANDLE hChannelHandle, PCHAR Buffer, 
 	if (!channel)
 		return FALSE;
 
+	wts_count(&channel->txBytes, uLength);
 	EnterCriticalSection(&channel->writeLock);
 	WINPR_ASSERT(channel->vcm);
 	if (channel->channelType == RDP_PEER_CHANNEL_TYPE_SVC)
@@ -2286,4 +2302,86 @@ fail:
 	server_channel_common_free(channel);
 	WINPR_PRAGMA_DIAG_POP
 	return nullptr;
+}
+
+typedef struct
+{
+	char* buffer;
+	size_t size;
+	size_t used;
+	BOOL first;
+	BOOL fits;
+} wtsTrafficJson;
+
+static void wts_traffic_add(wtsTrafficJson* j, const char* fmt, ...)
+{
+	if (!j->fits)
+		return;
+	va_list ap = WINPR_C_ARRAY_INIT;
+	va_start(ap, fmt);
+	const int rc = vsnprintf(&j->buffer[j->used], j->size - j->used, fmt, ap);
+	va_end(ap);
+	if ((rc < 0) || ((size_t)rc >= j->size - j->used))
+		j->fits = FALSE;
+	else
+		j->used += (size_t)rc;
+}
+
+static void wts_traffic_channel(wtsTrafficJson* j, const rdpPeerChannel* channel)
+{
+	/* one byte more than the name can fill: always terminated, even for a name without its NUL */
+	char name[sizeof(channel->channelName) + 1] = WINPR_C_ARRAY_INIT;
+	size_t n = 0;
+	for (size_t x = 0; (x < sizeof(channel->channelName)) && channel->channelName[x]; x++)
+	{
+		const char c = channel->channelName[x];
+		if (((c >= 'A') && (c <= 'Z')) || ((c >= 'a') && (c <= 'z')) ||
+		    ((c >= '0') && (c <= '9')) || (c == '_') || (c == ':') || (c == '.') || (c == '-'))
+			name[n++] = c;
+	}
+	wts_traffic_add(j, "%s\"%s\":{\"rx\":%" PRId64 ",\"tx\":%" PRId64 "}", j->first ? "" : ",",
+	                name, (INT64)channel->rxBytes, (INT64)channel->txBytes);
+	j->first = FALSE;
+}
+
+static BOOL wts_traffic_dynamic(WINPR_ATTR_UNUSED const void* key, void* value, void* arg)
+{
+	wts_traffic_channel(arg, value);
+	return TRUE;
+}
+
+BOOL WTSVirtualChannelManagerTrafficJson(HANDLE hServer, char* buffer, size_t size)
+{
+	WTSVirtualChannelManager* vcm = (WTSVirtualChannelManager*)hServer;
+	if (!vcm || !vcm->rdp || !buffer || (size == 0))
+		return FALSE;
+
+	wtsTrafficJson j = { buffer, size, 0, TRUE, TRUE };
+	wts_traffic_add(&j, "{\"channels\":{");
+	/* Static channels are read through the MCS table without a lock of ours: the caller must not
+	 * let a static channel close meanwhile (the shadow builds its stats on the client thread that
+	 * also closes them, under its vcmLock). Dynamic channels are read under the table's lock. */
+	const rdpMcs* mcs = vcm->rdp->mcs;
+	for (UINT32 i = 0; mcs && (i < mcs->channelCount); i++)
+	{
+		const rdpPeerChannel* channel = mcs->channels[i].handle;
+		if (channel)
+			wts_traffic_channel(&j, channel);
+	}
+	HashTable_Lock(vcm->dynamicVirtualChannels);
+	if (!HashTable_Foreach(vcm->dynamicVirtualChannels, wts_traffic_dynamic, &j))
+		j.fits = FALSE;
+	HashTable_Unlock(vcm->dynamicVirtualChannels);
+	wts_traffic_add(&j, "}");
+#if defined(WITH_QUIC)
+	UINT64 total = 0;
+	UINT64 unacked = 0;
+	if (vcm->rdp->transport && transport_get_quic_tx(vcm->rdp->transport, &total, &unacked))
+		wts_traffic_add(&j, ",\"quic\":{\"tx_total\":%" PRIu64 ",\"tx_unacked\":%" PRIu64 "}",
+		                total, unacked);
+#endif
+	wts_traffic_add(&j, "}");
+	if (!j.fits)
+		buffer[0] = '\0';
+	return j.fits;
 }

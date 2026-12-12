@@ -116,6 +116,10 @@ typedef struct rdp_quic_conn rdpQuicConn;
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_attach_quic(rdpTransport* transport, rdpQuicConn* conn);
 
+/** server: the attached QUIC connection's send side (quic_conn_get_tx); FALSE without one */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_get_quic_tx(rdpTransport* transport, UINT64* total, UINT64* unacked);
+
 FREERDP_LOCAL BOOL transport_disconnect(rdpTransport* transport);
 
 WINPR_ATTR_NODISCARD

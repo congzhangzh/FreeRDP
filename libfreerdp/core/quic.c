@@ -468,6 +468,23 @@ static void quic_conn_ref(rdpQuicConn* c)
 	(void)InterlockedIncrement(&c->refs);
 }
 
+void quic_conn_hold(rdpQuicConn* conn)
+{
+	if (conn)
+		quic_conn_ref(conn);
+}
+
+BOOL quic_conn_get_tx(rdpQuicConn* conn, UINT64* total, UINT64* unacked)
+{
+	if (!conn || !total || !unacked)
+		return FALSE;
+	EnterCriticalSection(&conn->lock);
+	*total = conn->txEnd;
+	*unacked = conn->txEnd - conn->txAcked;
+	LeaveCriticalSection(&conn->lock);
+	return TRUE;
+}
+
 void quic_conn_unref(rdpQuicConn* conn)
 {
 	if (!conn)

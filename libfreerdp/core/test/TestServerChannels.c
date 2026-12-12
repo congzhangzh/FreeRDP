@@ -27,6 +27,7 @@
 
 #include "../mcs.h"
 #include "../rdp.h"
+#include "../server.h"
 
 #define TEST_SVC_CHANNEL_ID 1004
 
@@ -105,6 +106,90 @@ static BOOL test_close_unopened_handle(void)
 	return TRUE;
 }
 
+/* The traffic JSON counts each channel's bytes: the static drdynvc channel every PDU, a dynamic
+ * channel its own data, a write what was written. */
+static BOOL test_traffic_json(void)
+{
+	BOOL rc = FALSE;
+	HANDLE vcm = INVALID_HANDLE_VALUE;
+	char json[1024] = WINPR_C_ARRAY_INIT;
+
+	freerdp_peer* client = calloc(1, sizeof(freerdp_peer));
+	if (!client)
+		return FALSE;
+
+	client->ContextSize = sizeof(rdpContext);
+	if (!freerdp_peer_context_new(client))
+		goto fail;
+
+	rdpMcs* mcs = client->context->rdp->mcs;
+	mcs->channelCount = 1;
+	(void)strncpy(mcs->channels[0].Name, DRDYNVC_SVC_CHANNEL_NAME, CHANNEL_NAME_LEN);
+	mcs->channels[0].ChannelId = TEST_SVC_CHANNEL_ID;
+	mcs->channels[0].joined = TRUE;
+
+	vcm = WTSOpenServerA((LPSTR)client->context);
+	if (!vcm || (vcm == INVALID_HANDLE_VALUE) || !WTSVirtualChannelManagerOpen(vcm))
+		goto fail;
+
+	const BYTE capsRsp[] = { 0x50, 0x00, 0x01, 0x00 };
+	if (!recv_pdu(client, capsRsp, sizeof(capsRsp)))
+		goto fail;
+	/* this manager's own session: an earlier test's manager had another */
+	const DWORD session = ((const WTSVirtualChannelManager*)vcm)->SessionId;
+	HANDLE dvc = WTSVirtualChannelOpenEx(session, "testdvc", WTS_CHANNEL_OPTION_DYNAMIC);
+	if (!dvc)
+		goto fail;
+	const BYTE createRsp[] = { 0x10, 0x01, 0x00, 0x00, 0x00, 0x00 };
+	if (!recv_pdu(client, createRsp, sizeof(createRsp)))
+		goto fail;
+	/* DYNVC_DATA on ChannelId 1: five bytes of data */
+	const BYTE data[] = { 0x30, 0x01, 'h', 'e', 'l', 'l', 'o' };
+	if (!recv_pdu(client, data, sizeof(data)))
+		goto fail;
+	char out[7] = { 'a', 'b', 'c', 'd', 'e', 'f', 'g' };
+	ULONG written = 0;
+	(void)WTSVirtualChannelWrite(dvc, out, sizeof(out), &written);
+
+	if (!WTSVirtualChannelManagerTrafficJson(vcm, json, sizeof(json)))
+		goto fail;
+	if (!strstr(json, "\"drdynvc\":{\"rx\":17,") ||
+	    !strstr(json, "\"testdvc\":{\"rx\":5,\"tx\":7}") ||
+	    (strncmp(json, "{\"channels\":{", 13) != 0) || strstr(json, "\"quic\""))
+	{
+		(void)fprintf(stderr, "traffic JSON: %s\n", json);
+		goto fail;
+	}
+	/* a name longer than the channel keeps: its first 127 characters, the JSON still whole */
+	char longName[200] = WINPR_C_ARRAY_INIT;
+	memset(longName, 'n', sizeof(longName) - 1);
+	HANDLE longDvc = WTSVirtualChannelOpenEx(session, longName, WTS_CHANNEL_OPTION_DYNAMIC);
+	if (!longDvc)
+		goto fail;
+	char expected[160] = WINPR_C_ARRAY_INIT;
+	expected[0] = '"';
+	memset(&expected[1], 'n', 127);
+	(void)strcat(expected, "\":{\"rx\":0,\"tx\":0}");
+	if (!WTSVirtualChannelManagerTrafficJson(vcm, json, sizeof(json)) || !strstr(json, expected) ||
+	    (strcmp(&json[strlen(json) - 2], "}}") != 0))
+	{
+		(void)fprintf(stderr, "traffic JSON with a long name: %s\n", json);
+		goto fail;
+	}
+
+	/* too small: refused and empty, never cut */
+	if (WTSVirtualChannelManagerTrafficJson(vcm, json, 20) || (json[0] != '\0'))
+		goto fail;
+
+	rc = TRUE;
+fail:
+	if (vcm != INVALID_HANDLE_VALUE)
+		WTSCloseServer(vcm);
+	freerdp_peer_context_free(client);
+	free(client);
+	return rc;
+}
+
 int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	if (!WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi()))
@@ -115,6 +200,9 @@ int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[
 		return -1;
 
 	if (!test_truncated_dynvc_pdu())
+		return -1;
+
+	if (!test_traffic_json())
 		return -1;
 
 	return 0;

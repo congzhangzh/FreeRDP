@@ -613,6 +613,21 @@ static BOOL test_json(void)
 		CHECK(!shadow_gfx_stats_json(&values, &withCamera, camera, strlen(object) + 5));
 	}
 
+	/* the channels' traffic goes last, after the camera; without it nothing changes */
+	{
+		SHADOW_GFX_PERIOD_INFO withTraffic = info;
+		withTraffic.camera = "{\"sink\":\"file\",\"readers\":1,\"devices\":[]}";
+		withTraffic.traffic = "{\"channels\":{\"rdpdr\":{\"rx\":5,\"tx\":7}}}";
+		char traffic[1400] = { 0 };
+		CHECK(shadow_gfx_stats_json(&values, &withTraffic, traffic, sizeof(traffic)));
+		CHECK(strstr(traffic, "\"devices\":[]},\"traffic\":{\"channels\":{\"rdpdr\":"
+		                      "{\"rx\":5,\"tx\":7}}}}"));
+		const size_t length = strlen(traffic);
+		CHECK((length > 4) && (strcmp(&traffic[length - 4], "}}}}") == 0));
+		/* too small for it: refused, not cut */
+		CHECK(!shadow_gfx_stats_json(&values, &withTraffic, traffic, length));
+	}
+
 	/* a peer that is no address is left out */
 	SHADOW_GFX_PERIOD_INFO odd = info;
 	odd.peer = "a\"b";

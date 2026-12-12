@@ -82,6 +82,11 @@ struct rdp_peer_channel
 
 	size_t offset;
 	size_t total;
+
+	/* bytes of channel data, for the stats socket (WTSVirtualChannelManagerStatsJson): received
+	 * from the client, written to it (before the channel's own framing) */
+	volatile LONGLONG rxBytes;
+	volatile LONGLONG txBytes;
 };
 
 struct WTSVirtualChannelManager

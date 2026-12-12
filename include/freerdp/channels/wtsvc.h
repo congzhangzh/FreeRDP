@@ -81,6 +81,19 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BYTE WTSVirtualChannelManagerGetDrdynvcState(HANDLE hServer);
 
+	/** @brief The connection's traffic as one JSON object, for a stats socket:
+	 * {"channels":{"<name>":{"rx":<bytes>,"tx":<bytes>},...},"quic":{"tx_total":<bytes>,
+	 * "tx_unacked":<bytes>}}. rx: channel data received from the client, tx: written to it
+	 * (WTSVirtualChannelWrite), both since the channel opened; static and dynamic channels,
+	 * a dynamic channel's bytes also count in "drdynvc" rx. "quic" only over RDP over QUIC
+	 * (stream 0's send side: tx_unacked is what the client has not acknowledged yet).
+	 * Names are kept to [A-Za-z0-9_:.-]. FALSE: it did not fit.
+	 *
+	 * \since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL WTSVirtualChannelManagerTrafficJson(HANDLE hServer, char* buffer, size_t size);
+
 	FREERDP_API void WTSVirtualChannelManagerSetDVCCreationCallback(HANDLE hServer,
 	                                                                psDVCCreationStatusCallback cb,
 	                                                                void* userdata);
