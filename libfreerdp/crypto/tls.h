@@ -83,6 +83,16 @@ struct rdp_tls
 	BOOL isGatewayTransport;
 	BOOL isClientMode;
 	BOOL isHttpRequest;
+	/* The certificate of a QUIC connection (transport_connect_quic). One that differs from the
+	 * one stored for the server is not asked about: quicChanged is set and the client goes to
+	 * TCP, whose TLS checks it as always (a machine's QUIC may be served by another user's
+	 * server). A new one the user accepts is stored only once the server says the user is
+	 * logged on (a Save Session Info logon PDU, freerdp_tls_store_deferred()), so a connection
+	 * whose login fails, or that another user's server sends to TCP, leaves nothing stored. */
+	BOOL quicNoChangePrompt;
+	BOOL quicChanged;
+	BOOL quicDeferStore;
+	rdpCertificateData* deferredStore;
 };
 
 /** @brief result of a handshake operation */
@@ -140,6 +150,11 @@ extern "C"
 	FREERDP_LOCAL int freerdp_tls_set_alert_code(rdpTls* tls, int level, int description);
 
 	FREERDP_LOCAL void freerdp_tls_free(rdpTls* tls);
+
+	/** Stores the certificate a QUIC connection's user accepted (quicDeferStore), once the
+	 *  server says the user is logged on; nothing when there is none. @return FALSE when storing
+	 * failed */
+	FREERDP_LOCAL BOOL freerdp_tls_store_deferred(rdpTls* tls);
 
 	WINPR_ATTR_MALLOC(freerdp_tls_free, 1)
 	WINPR_ATTR_NODISCARD

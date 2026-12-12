@@ -677,11 +677,28 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 		tls->serverName = settings->UserSpecifiedServerName;
 		tls->port = (UINT16)qport;
 		tls->isGatewayTransport = FALSE;
+		/* a machine's QUIC may be served by another user's server: a certificate that differs
+		 * from the stored one sends the client to TCP unasked, a new one is stored only once
+		 * the user is logged on (tls.h) */
+		tls->quicNoChangePrompt = TRUE;
+		tls->quicDeferStore = TRUE;
 		rc = freerdp_tls_adopt_certificate(tls, cert, chain, TRUE);
 	}
 	X509_free(cert);
 	sk_X509_pop_free(chain, X509_free);
 
+	if ((rc != TLS_HANDSHAKE_SUCCESS) && tls && tls->quicChanged)
+	{
+		WLog_Print(transport->log, WLOG_INFO,
+		           "over TCP: QUIC at %s:%" PRIu32 " is served with another certificate than the "
+		           "one stored for this server (another user's server on a shared machine?)",
+		           hostname, qport);
+		transport_set_name(transport, "TCP (QUIC at %s:%" PRIu32 " showed another certificate)",
+		                   hostname, qport);
+		freerdp_tls_free(tls);
+		quic_conn_unref(conn);
+		return nullptr;
+	}
 	if (rc != TLS_HANDSHAKE_SUCCESS)
 	{
 		freerdp_set_last_error_if_not(context, (rc == TLS_HANDSHAKE_VERIFY_ERROR)

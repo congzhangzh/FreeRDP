@@ -2065,6 +2065,16 @@ int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* 
 				}
 #endif
 			}
+			else if ((match == -1) && tls->quicNoChangePrompt)
+			{
+				/* not asked: TCP's TLS checks it against the store (tls.h) */
+				WLog_INFO(TAG,
+				          "over QUIC %s:%" PRIu16 " shows another certificate than the one stored "
+				          "for it: going to TCP, which checks it as always",
+				          hostname, port);
+				tls->quicChanged = TRUE;
+				accept_certificate = 0;
+			}
 			else if (match == -1)
 			{
 				rdpCertificateData* stored_data =
@@ -2159,6 +2169,15 @@ int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* 
 			{
 				case 1:
 
+					if (tls->quicDeferStore)
+					{
+						/* over QUIC: stored once the session is active (tls.h) */
+						freerdp_certificate_data_free(tls->deferredStore);
+						tls->deferredStore = certificate_data;
+						certificate_data = nullptr;
+						verification_status = 1;
+						break;
+					}
 					/* user accepted certificate, add entry in known_hosts file */
 					verification_status = freerdp_certificate_store_save_data(
 					                          tls->certificate_store, certificate_data)
@@ -2316,12 +2335,29 @@ out_free:
 	return nullptr;
 }
 
+BOOL freerdp_tls_store_deferred(rdpTls* tls)
+{
+	if (!tls || !tls->deferredStore)
+		return TRUE;
+	const BOOL saved = tls->certificate_store && freerdp_certificate_store_save_data(
+	                                                 tls->certificate_store, tls->deferredStore);
+	if (saved)
+		WLog_INFO(TAG, "logged on: the certificate accepted over QUIC is stored");
+	else
+		WLog_WARN(TAG, "the certificate accepted over QUIC could not be stored");
+	freerdp_certificate_data_free(tls->deferredStore);
+	tls->deferredStore = nullptr;
+	return saved;
+}
+
 void freerdp_tls_free(rdpTls* tls)
 {
 	if (!tls)
 		return;
 
 	tls_reset(tls);
+	freerdp_certificate_data_free(tls->deferredStore);
+	tls->deferredStore = nullptr;
 
 	if (tls->certificate_store)
 	{

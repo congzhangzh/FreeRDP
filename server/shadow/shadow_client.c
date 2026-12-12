@@ -23,6 +23,8 @@
 #include <winpr/crt.h>
 #include <winpr/assert.h>
 #include <winpr/cast.h>
+
+#include <freerdp/session.h>
 #include <winpr/file.h>
 #include <winpr/path.h>
 #include <winpr/synch.h>
@@ -1046,6 +1048,14 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 			return FALSE;
 		}
 	}
+
+	/* logged on (or no login asked): said, as Windows does ([MS-RDPBCGR] 2.2.10.1); a client
+	 * stores a certificate it accepted over QUIC only now */
+	WINPR_ASSERT(peer->context->update);
+	if (peer->context->update->SaveSessionInfo &&
+	    !peer->context->update->SaveSessionInfo(peer->context, INFO_TYPE_LOGON_PLAIN_NOTIFY,
+	                                            nullptr))
+		WLog_WARN(TAG, "could not tell the client it is logged on");
 
 	if (subsystem->ClientConnect)
 	{

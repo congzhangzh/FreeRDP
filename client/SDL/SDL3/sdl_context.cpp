@@ -24,6 +24,7 @@
 #include <tuple>
 
 #include "sdl_context.hpp"
+#include "sdl_quic_notice.hpp"
 #include "sdl_config.hpp"
 #include "sdl_channels.hpp"
 #include "sdl_monitor.hpp"
@@ -537,6 +538,20 @@ BOOL SdlContext::postConnect(freerdp* instance)
 
 	if (!sdl->waitForWindowsCreated())
 		return FALSE;
+
+	/* asked for QUIC, took TCP: said, never silent */
+	if (context->metrics)
+	{
+		const std::string notice = sdl_quic_fallback_notice(
+		    freerdp_settings_get_bool(context->settings, FreeRDP_QuicTransport),
+		    context->metrics->Transport);
+		if (!notice.empty())
+		{
+			WLog_Print(sdl->getWLog(), WLOG_INFO, "%s", notice.c_str());
+			sdl->getDialog().setTitle("Connected over TCP");
+			sdl->getDialog().showNotice(notice);
+		}
+	}
 
 	sdl->_sdlPixelFormat = SDL_PIXELFORMAT_BGRA32;
 	if (!gdi_init(instance, PIXEL_FORMAT_BGRA32))
