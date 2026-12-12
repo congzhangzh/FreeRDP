@@ -29,7 +29,8 @@ extern "C"
 	/* [MS-RDPBCGR] 1.3.1.1 / 2.2.14: network characteristics for the client to show.
 	 * At connect time one RTT measurement and one short bandwidth burst, then a Network
 	 * Characteristics Result; while active an RTT measurement every few seconds, each followed
-	 * by a Result. Nothing here changes what or how the encoder sends. */
+	 * by a Result. The connect-time bandwidth is the GFX byte control's first guess of the link
+	 * (shadow_gfx_bytes_start_rate), until the client's acknowledgements measure it. */
 	WINPR_ATTR_NODISCARD BOOL shadow_client_autodetect_init(rdpShadowClient* client);
 	void shadow_client_autodetect_uninit(rdpShadowClient* client);
 

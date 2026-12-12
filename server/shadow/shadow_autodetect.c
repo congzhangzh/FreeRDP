@@ -27,6 +27,7 @@
 
 #include "shadow.h"
 #include "shadow_autodetect.h"
+#include "shadow_encoder.h"
 
 #define TAG SERVER_TAG("shadow.autodetect")
 
@@ -197,6 +198,8 @@ static BOOL shadow_autodetect_bandwidth_results(rdpAutoDetect* autodetect,
 	const UINT64 kbps = (8ull * byteCount) / MAX(timeDelta, 1);
 	ad->bandwidthKbps = (UINT32)MIN(MAX(kbps, 1), UINT32_MAX);
 	ad->bandwidthDone = TRUE;
+	if (ad->client->encoder)
+		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, ad->bandwidthKbps);
 	WLog_INFO(TAG, "bandwidth %" PRIu32 " kbit/s (%" PRIu32 " bytes in %" PRIu32 " ms)",
 	          ad->bandwidthKbps, byteCount, timeDelta);
 	return TRUE;
@@ -214,6 +217,8 @@ static BOOL shadow_autodetect_netchar_sync(rdpAutoDetect* autodetect,
 
 	ad->bandwidthKbps = bandwidth;
 	ad->bandwidthDone = TRUE;
+	if (ad->client->encoder)
+		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, bandwidth);
 	if ((ad->rttSamples == 0) && (rtt > 0))
 	{
 		ad->baseRttUs = ad->averageRttUs = 1000ull * rtt;

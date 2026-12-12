@@ -1303,9 +1303,10 @@ static inline void shadow_client_common_frame_acknowledge(rdpShadowClient* clien
 	client->encoder->lastAckframeId = frameId;
 	client->encoder->lastAckTick = GetTickCount64();
 	client->encoder->everAcked = TRUE;
-	const UINT64 delayNs =
-	    shadow_gfx_stats_frame_acked(&client->encoder->gfxStats, frameId, winpr_GetTickCount64NS());
+	const UINT64 ackNs = winpr_GetTickCount64NS();
+	const UINT64 delayNs = shadow_gfx_stats_frame_acked(&client->encoder->gfxStats, frameId, ackNs);
 	shadow_encoder_ack_delay(client->encoder, delayNs);
+	shadow_gfx_bytes_acked(&client->encoder->bytes, frameId, ackNs, delayNs);
 	/* each frame's acknowledgement delay (0: a frame id never sent, or acknowledged twice), for
 	 * counting the frames a client waited long for (the QUIC/TCP comparison's "frozen moments") */
 	if (delayNs > 0)
@@ -1960,6 +1961,8 @@ static UINT shadow_client_gfx_frame_command_send(rdpShadowClient* client,
 {
 	UINT error = CHANNEL_RC_OK;
 	rdpShadowEncoder* encoder = client->encoder;
+	/* the frame's size for the GFX flow control in bytes: the codec data is nearly all of it */
+	encoder->frameBytes += shadow_gfx_command_bytes(cmd);
 	if (encoder->roundOpen)
 	{
 		/* a frame over the outputs: one id for all its surface commands, taken with its
@@ -2969,6 +2972,7 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 
 	rdpShadowEncoder* encoder = client->encoder;
 	encoder->gfxFrameOut = FALSE;
+	encoder->frameBytes = 0;
 	const UINT64 start = winpr_GetTickCount64NS();
 	const BOOL rc =
 	    shadow_client_encode_surface_gfx(client, pSrcData, nSrcStep, SrcFormat, nXSrc, nYSrc,
@@ -2977,6 +2981,8 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 	{
 		const UINT64 end = winpr_GetTickCount64NS();
 		shadow_gfx_stats_frame_sent(&encoder->gfxStats, encoder->frameId, start, end);
+		shadow_gfx_bytes_sent(&encoder->bytes, encoder->frameId,
+		                      (UINT32)MIN(encoder->frameBytes, UINT32_MAX), end);
 		shadow_gfx_stats_round(&encoder->gfxStats, encoder->roundStartNs, end);
 	}
 	return rc;
@@ -3012,6 +3018,7 @@ static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const BYTE* 
 	}
 
 	encoder->gfxFrameOut = FALSE;
+	encoder->frameBytes = 0;
 	const UINT64 start = winpr_GetTickCount64NS();
 	encoder->roundOpen = TRUE;
 	encoder->roundStarted = FALSE;
@@ -3072,6 +3079,8 @@ static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const BYTE* 
 	{
 		const UINT64 end = winpr_GetTickCount64NS();
 		shadow_gfx_stats_frame_sent(&encoder->gfxStats, encoder->frameId, start, end);
+		shadow_gfx_bytes_sent(&encoder->bytes, encoder->frameId,
+		                      (UINT32)MIN(encoder->frameBytes, UINT32_MAX), end);
 		shadow_gfx_stats_round(&encoder->gfxStats, encoder->roundStartNs, end);
 	}
 	return rc;
@@ -4606,6 +4615,26 @@ static BOOL shadow_client_udp_queue_over(rdpShadowClient* client)
 }
 #endif
 
+/* before its first acknowledgement a client held for its bytes gets a frame after this long:
+ * the first frame alone may take seconds on a slow link */
+#define SHADOW_GFX_BYTES_FIRST_ACK_MS 10000u
+/* while the byte control holds frames: a line every 5 s */
+#define SHADOW_GFX_BYTES_LOG_MS 5000u
+
+static void shadow_client_gfx_bytes_log(rdpShadowEncoder* encoder, UINT64 tickNs)
+{
+	const UINT64 now = tickNs / 1000000ull;
+	if (!encoder->bytesHeld || (now - encoder->bytesLogTick < SHADOW_GFX_BYTES_LOG_MS))
+		return;
+	encoder->bytesLogTick = now;
+	WLog_INFO(TAG,
+	          "gfx: paced by bytes: %" PRIu64 " KB not acknowledged, the next frame ~%" PRIu32
+	          " KB, budget %" PRIu64 " KB (%" PRIu32 " ms of %" PRIu64 " kbit/s)",
+	          encoder->bytes.unacked / 1000u, encoder->bytes.lastBytes / 1000u,
+	          shadow_gfx_bytes_budget(&encoder->bytes) / 1000u, encoder->bytes.queueMs,
+	          shadow_gfx_bytes_rate(&encoder->bytes) * 8u / 1000u);
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GFX_STATUS* status)
 {
@@ -4632,11 +4661,21 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 		return TRUE;
 	}
 #endif
-	if (inFlight < encoder->maxInFlight)
+	/* the bytes in flight (shadow_gfx_bytes.h), unless the client suspended its
+	 * acknowledgements: then nothing comes back to count them down */
+	const UINT64 tickNs = winpr_GetTickCount64NS();
+	encoder->bytesHeld = (encoder->queueDepth != SUSPEND_FRAME_ACKNOWLEDGEMENT) &&
+	                     !shadow_gfx_bytes_may_send(&encoder->bytes, tickNs);
+	shadow_client_gfx_bytes_log(encoder, tickNs);
+	if ((inFlight < encoder->maxInFlight) && !encoder->bytesHeld)
 		return FALSE;
 
 	const UINT64 now = GetTickCount64();
-	if (!encoder->everAcked && (now - encoder->lastAckTick >= SHADOW_GFX_ACK_STALL_MS))
+	/* a client that never acknowledges still gets a frame now and then; held for its bytes
+	 * before its first acknowledgement, the first frame's own time on the link comes first */
+	const UINT64 stallMs =
+	    encoder->bytesHeld ? SHADOW_GFX_BYTES_FIRST_ACK_MS : SHADOW_GFX_ACK_STALL_MS;
+	if (!encoder->everAcked && (now - encoder->lastAckTick >= stallMs))
 	{
 		if (!encoder->warnedNoAck)
 		{

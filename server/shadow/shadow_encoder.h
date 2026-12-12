@@ -28,6 +28,7 @@
 #include <freerdp/server/shadow.h>
 
 #include "shadow_gfx_stats.h"
+#include "shadow_gfx_bytes.h"
 #include "shadow_screens.h"
 #include "shadow_encoder_info.h"
 #include <freerdp/server/astats.h>
@@ -125,6 +126,12 @@ struct rdp_shadow_encoder
 	UINT64 udpHeldTick;
 	BOOL udpQueueHeld;
 	BOOL everAcked; /* the client acknowledged a frame at least once */
+	/* GFX flow control in bytes (shadow_gfx_bytes.h): the bytes of the frame being sent, summed
+	 * over its surface commands; whether the last hold was the bytes' */
+	SHADOW_GFX_BYTES bytes;
+	UINT64 frameBytes;
+	BOOL bytesHeld;
+	UINT64 bytesLogTick;
 	/* the last time anything came from the client (shadow_client_gone): the connection's bytes
 	 * read so far then, and when they last grew (ms, 0: not yet looked) */
 	UINT64 heardBytes;

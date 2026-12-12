@@ -1016,6 +1016,23 @@ rdpShadowEncoder* shadow_encoder_new(rdpShadowClient* client)
 		}
 	}
 	{
+		/* the queue budget of the GFX flow control in bytes, in ms: 1000 by default, 0 off */
+		// NOLINTNEXTLINE(concurrency-mt-unsafe)
+		const char* env = getenv("FREERDP_SHADOW_GFX_QUEUE_MS");
+		UINT32 queueMs = SHADOW_GFX_BYTES_QUEUE_MS_DEFAULT;
+		if (env && *env)
+		{
+			char* end = nullptr;
+			errno = 0;
+			const unsigned long value = strtoul(env, &end, 10);
+			if ((errno == 0) && end && (*end == '\0') && (value <= 60000))
+				queueMs = (UINT32)value;
+			else
+				WLog_WARN(TAG, "FREERDP_SHADOW_GFX_QUEUE_MS=%s ignored: 0 to 60000", env);
+		}
+		shadow_gfx_bytes_init(&encoder->bytes, queueMs);
+	}
+	{
 		/* like xrdp's XRDP_GFX_FRAMES_IN_FLIGHT, but sized to the link by default; the
 		 * variable fixes it, 0 turns the limit off, and with it the wait for a UDP tunnel's
 		 * queue (shadow_client_gfx_must_wait): there is one flow control */

@@ -11,6 +11,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowGfxCodecOrder.c
     TestShadowConfigLayers.c
     TestShadowConfigEnv.c
+    TestShadowGfxBytes.c
     TestShadowGfxStats.c
     TestShadowFrameRate.c
     TestShadowLinkRate.c
