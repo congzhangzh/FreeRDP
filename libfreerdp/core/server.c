@@ -39,6 +39,7 @@
 #include <freerdp/constants.h>
 #include <freerdp/server/channels.h>
 #include <freerdp/channels/drdynvc.h>
+#include <freerdp/channels/rdpgfx.h>
 #include <freerdp/utils/drdynvc.h>
 
 #include "rdp.h"
@@ -118,20 +119,35 @@ static BOOL wts_queue_receive_data(rdpPeerChannel* channel, const void* Buffer1,
 	return MessageQueue_Post(channel->queue, messageCtx, 0, nullptr, nullptr);
 }
 
-static BOOL wts_queue_send_item(rdpPeerChannel* channel, BYTE* Buffer, UINT32 Length)
+/* Everything the channels send waits in one of two queues until the client's thread drains them
+ * (WTSVirtualChannelManagerCheckFileDescriptorEx). A bulk dynamic channel's data (the graphics
+ * pipeline's: a frame is tens to hundreds of KB) waits in the second one, drained only while the
+ * first is empty: on a slow link sound, input feedback and control then never wait behind the
+ * chunks of a frame, only behind the one chunk being written. Order within each queue is kept;
+ * a bulk channel's Close Request goes through its queue too, after its data. */
+static BOOL wts_queue_send_item_ex(rdpPeerChannel* channel, BYTE* Buffer, UINT32 Length, BOOL bulk)
 {
-	BYTE* buffer = nullptr;
-	UINT32 length = 0;
-
 	WINPR_ASSERT(channel);
 	WINPR_ASSERT(channel->vcm);
-	buffer = Buffer;
-	length = Length;
 
 	WINPR_ASSERT(channel->channelId <= UINT16_MAX);
 	const UINT16 channelId = (UINT16)channel->channelId;
-	return MessageQueue_Post(channel->vcm->queue, (void*)(UINT_PTR)channelId, 0, (void*)buffer,
-	                         (void*)(UINT_PTR)length);
+	WTSVirtualChannelManager* vcm = channel->vcm;
+	if (!bulk || !vcm->bulkQueue)
+		return MessageQueue_Post(vcm->queue, (void*)(UINT_PTR)channelId, 0, (void*)Buffer,
+		                         (void*)(UINT_PTR)Length);
+
+	const BOOL wake = (MessageQueue_Size(vcm->bulkQueue) == 0);
+	if (!MessageQueue_Post(vcm->bulkQueue, (void*)(UINT_PTR)channelId, 0, (void*)Buffer,
+	                       (void*)(UINT_PTR)Length))
+		return FALSE;
+	/* the client's thread waits on the first queue's event: a wake up message, nothing to send */
+	return !wake || MessageQueue_Post(vcm->queue, nullptr, 0, nullptr, nullptr);
+}
+
+static BOOL wts_queue_send_item(rdpPeerChannel* channel, BYTE* Buffer, UINT32 Length)
+{
+	return wts_queue_send_item_ex(channel, Buffer, Length, FALSE);
 }
 
 static unsigned wts_read_variable_uint(wStream* s, int cbLen, UINT32* val)
@@ -705,6 +721,27 @@ BOOL WTSVirtualChannelManagerOpen(HANDLE hServer)
 	return TRUE;
 }
 
+/* sends one queued message (a wake up message sends nothing) and frees it; status: the drain's so
+ * far, as wts_tunnel_send_message() may change it */
+static BOOL wts_vcm_send_message(WTSVirtualChannelManager* vcm, const wMessage* message, BOOL status)
+{
+	const UINT16 channelId = (UINT16)(UINT_PTR)message->context;
+	BYTE* buffer = (BYTE*)message->wParam;
+	const UINT32 length = (UINT32)(UINT_PTR)message->lParam;
+
+	if (!buffer)
+		return status;
+
+	WINPR_ASSERT(vcm->client);
+	WINPR_ASSERT(vcm->client->SendChannelData);
+	if (!wts_tunnel_send_message(vcm, message->id, buffer, length, &status) &&
+	    !vcm->client->SendChannelData(vcm->client, channelId, buffer, length))
+		status = FALSE;
+
+	free(buffer);
+	return status;
+}
+
 BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen)
 {
 	wMessage message = WINPR_C_ARRAY_INIT;
@@ -724,31 +761,22 @@ BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen
 	if (!wts_tunnel_start_soft_sync_if_due(vcm))
 		return FALSE;
 
-	while (MessageQueue_Peek(vcm->queue, &message, TRUE))
-	{
-		const UINT16 channelId = (UINT16)(UINT_PTR)message.context;
-		BYTE* buffer = (BYTE*)message.wParam;
-		const UINT32 length = (UINT32)(UINT_PTR)message.lParam;
-
-		/* wake up message, nothing to send */
-		if (!buffer)
-			continue;
-
-		WINPR_ASSERT(vcm->client);
-		WINPR_ASSERT(vcm->client->SendChannelData);
-		if (!wts_tunnel_send_message(vcm, message.id, buffer, length, &status) &&
-		    !vcm->client->SendChannelData(vcm->client, channelId, buffer, length))
-		{
-			status = FALSE;
-		}
-
-		free(buffer);
-
-		if (!status)
-			break;
-	}
+	/* the first queue first, again after each message of the bulk queue (wts_queue_send_item_ex) */
+	while (status && (MessageQueue_Peek(vcm->queue, &message, TRUE) ||
+	                  (vcm->bulkQueue && MessageQueue_Peek(vcm->bulkQueue, &message, TRUE))))
+		status = wts_vcm_send_message(vcm, &message, status);
 
 	return wts_tunnel_after_drain(vcm, status);
+}
+
+BOOL wts_vcm_flush_bulk(WTSVirtualChannelManager* vcm)
+{
+	WINPR_ASSERT(vcm);
+	wMessage message = WINPR_C_ARRAY_INIT;
+	BOOL status = TRUE;
+	while (status && vcm->bulkQueue && MessageQueue_Peek(vcm->bulkQueue, &message, TRUE))
+		status = wts_vcm_send_message(vcm, &message, status);
+	return status;
 }
 
 BOOL WTSVirtualChannelManagerCheckFileDescriptor(HANDLE hServer)
@@ -1164,6 +1192,7 @@ static void wtsCloseVCM(WTSVirtualChannelManager* vcm, bool closeDrdynvc)
 		}
 
 		MessageQueue_Free(vcm->queue);
+		MessageQueue_Free(vcm->bulkQueue);
 		free(vcm);
 		HashTable_Unlock(g_ServerHandles);
 	}
@@ -1198,6 +1227,10 @@ HANDLE WINAPI FreeRDP_WTSOpenServerA(LPSTR pServerName)
 	vcm->queue = MessageQueue_New(&queueCallbacks);
 
 	if (!vcm->queue)
+		goto fail;
+
+	vcm->bulkQueue = MessageQueue_New(&queueCallbacks);
+	if (!vcm->bulkQueue)
 		goto fail;
 
 	vcm->dvc_channel_id_seq = 0;
@@ -1646,6 +1679,10 @@ HANDLE WINAPI FreeRDP_WTSVirtualChannelOpenEx(DWORD SessionId, LPSTR pVirtualNam
 		goto end;
 	}
 
+	/* the graphics pipeline sends frames of tens to hundreds of KB: the bulk queue
+	 * (wts_queue_send_item_ex) */
+	channel->bulk = (strcmp(pVirtualName, RDPGFX_DVC_CHANNEL_NAME) == 0);
+
 	const LONG hdl = InterlockedIncrement(&vcm->dvc_channel_id_seq);
 	channel->channelId = WINPR_ASSERTING_INT_CAST(uint32_t, hdl);
 
@@ -1745,7 +1782,25 @@ BOOL WINAPI FreeRDP_WTSVirtualChannelClose(HANDLE hChannelHandle)
 
 					const size_t pos = Stream_GetPosition(s);
 					WINPR_ASSERT(pos <= UINT32_MAX);
-					if (!wts_tunnel_close_request(channel, Stream_Buffer(s), pos, &ret))
+					if (wts_tunnel_close_request(channel, Stream_Buffer(s), pos, &ret))
+					{
+						/* sent on the tunnel the channel's data took */
+					}
+					else if (channel->bulk && vcm->drdynvc_channel)
+					{
+						/* after the channel's data still in the bulk queue */
+						BYTE* copy = malloc(pos);
+						ret = FALSE;
+						if (copy)
+						{
+							CopyMemory(copy, Stream_Buffer(s), pos);
+							ret = wts_queue_send_item_ex(vcm->drdynvc_channel, copy, (UINT32)pos,
+							                             TRUE);
+						}
+						if (!ret)
+							free(copy);
+					}
+					else
 						ret = WTSVirtualChannelWrite(vcm->drdynvc_channel, Stream_BufferAs(s, char),
 						                             (UINT32)pos, &written);
 					Stream_Free(s, TRUE);
@@ -1895,7 +1950,8 @@ BOOL WINAPI FreeRDP_WTSVirtualChannelWrite(HANDLE hChannelHandle, PCHAR Buffer, 
 			totalWritten += written;
 			BOOL queued = FALSE;
 			if (!wts_tunnel_queue_send_item(channel, buffer, (UINT32)length, &queued))
-				queued = wts_queue_send_item(channel->vcm->drdynvc_channel, buffer, (UINT32)length);
+				queued = wts_queue_send_item_ex(channel->vcm->drdynvc_channel, buffer,
+				                                (UINT32)length, channel->bulk);
 			if (!queued)
 				goto fail;
 		}

@@ -246,7 +246,8 @@ out:
  * data is sent via the tunnel. Each channel's writeLock is held across both steps to prevent
  * messages from crossing the switch. */
 WINPR_ATTR_NODISCARD
-static BOOL wts_soft_sync(WTSVirtualChannelManager* vcm)
+/* drainThread: called by the thread that drains the channel manager's queues */
+static BOOL wts_soft_sync(WTSVirtualChannelManager* vcm, BOOL drainThread)
 {
 	WINPR_ASSERT(vcm);
 
@@ -258,6 +259,22 @@ static BOOL wts_soft_sync(WTSVirtualChannelManager* vcm)
 	 * could have stayed on TCP. */
 	if (multitransport_tunnel_has_failed(wts_tunnel_multitransport(vcm)))
 		return TRUE;
+	/* A Soft-Sync Request may go out now: the bulk queue's dynamic channel data first, on TCP,
+	 * before the request moves the channels (server.c wts_queue_send_item_ex). Only the drain
+	 * thread sends it, so the chunks keep their order; another thread hands the request to it.
+	 * Not under the channels' lock: sending may wait on the network. The state is checked again
+	 * under it. */
+	if ((vcm->tunnel->softSyncState == SOFT_SYNC_STATE_NONE) && vcm->bulkQueue &&
+	    (MessageQueue_Size(vcm->bulkQueue) > 0))
+	{
+		if (!drainThread)
+		{
+			wts_tunnel_channel_opened(vcm);
+			return TRUE;
+		}
+		if (!wts_vcm_flush_bulk(vcm))
+			return FALSE;
+	}
 
 	BOOL rc = FALSE;
 	ULONG_PTR* keys = nullptr;
@@ -466,7 +483,7 @@ static BOOL wts_tunnel_state_changed(void* custom, UINT32 tunnelType,
 		WLog_WARN(TAG, "UDP tunnel carrying channels failed, terminating the connection");
 		return FALSE;
 	}
-	return wts_soft_sync(vcm);
+	return wts_soft_sync(vcm, FALSE);
 }
 
 BOOL wts_tunnel_new(WTSVirtualChannelManager* vcm, rdpContext* context, wtsTunnelReadPduFn readPdu)
@@ -556,7 +573,7 @@ BOOL wts_tunnel_start_soft_sync_if_due(WTSVirtualChannelManager* vcm)
 	}
 	if ((due == 0) && !waitedLong)
 		return TRUE;
-	return wts_soft_sync(vcm);
+	return wts_soft_sync(vcm, TRUE);
 }
 
 BOOL wts_tunnel_send_message(WTSVirtualChannelManager* vcm, UINT32 id, const BYTE* buffer,

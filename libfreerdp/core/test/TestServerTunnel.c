@@ -136,7 +136,7 @@ static BOOL a_create_response_wakes_soft_sync(void)
 static DWORD WINAPI soft_sync_thread(LPVOID arg)
 {
 	tunnelFixture* f = arg;
-	if (!wts_soft_sync(&f->vcm))
+	if (!wts_soft_sync(&f->vcm, TRUE))
 		(void)printf("wts_soft_sync failed\n");
 	return 0;
 }
@@ -222,6 +222,54 @@ static BOOL tunnel_data_ahead_of_the_response_waits(void)
 	return TRUE;
 }
 
+/* What the fake client of bulk_waits_for_the_drain_thread was sent */
+static size_t g_bulkSent = 0;
+
+static BOOL bulk_send(WINPR_ATTR_UNUSED freerdp_peer* peer, WINPR_ATTR_UNUSED UINT16 channelId,
+                      WINPR_ATTR_UNUSED const BYTE* data, WINPR_ATTR_UNUSED size_t size)
+{
+	g_bulkSent++;
+	return TRUE;
+}
+
+/* Graphics data waits in the bulk queue when the tunnel comes up: a Soft-Sync Request started by
+ * another thread is handed to the drain thread, which sends the data on TCP first, so two threads
+ * never send chunks of one channel at once. */
+static BOOL bulk_waits_for_the_drain_thread(void)
+{
+	tunnelFixture f;
+	TEST(fixture_init(&f));
+	freerdp_peer client = WINPR_C_ARRAY_INIT;
+	client.SendChannelData = bulk_send;
+	f.vcm.client = &client;
+	f.vcm.bulkQueue = MessageQueue_New(nullptr);
+	TEST(f.vcm.bulkQueue);
+	BYTE* chunk = calloc(1, 64);
+	TEST(chunk);
+	TEST(MessageQueue_Post(f.vcm.bulkQueue, (void*)(UINT_PTR)5, WTS_QUEUE_TCP, chunk,
+	                       (void*)(UINT_PTR)64));
+	(void)InterlockedIncrement(&f.tunnel.tunnelReady);
+	g_bulkSent = 0;
+
+	/* the tunnel's thread: nothing sent, the request handed over */
+	TEST(wts_soft_sync(&f.vcm, FALSE));
+	TEST(f.tunnel.softSyncState == SOFT_SYNC_STATE_NONE);
+	TEST(g_bulkSent == 0);
+	TEST(MessageQueue_Size(f.vcm.bulkQueue) == 1);
+	TEST(queue_event_set(&f));
+
+	/* the drain thread: the data first, then the request */
+	TEST(wts_tunnel_start_soft_sync_if_due(&f.vcm));
+	TEST(g_bulkSent == 1);
+	TEST(MessageQueue_Size(f.vcm.bulkQueue) == 0);
+	TEST(f.tunnel.softSyncState != SOFT_SYNC_STATE_NONE);
+
+	MessageQueue_Free(f.vcm.bulkQueue);
+	f.vcm.bulkQueue = nullptr;
+	fixture_free(&f);
+	return TRUE;
+}
+
 int TestServerTunnel(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -234,6 +282,8 @@ int TestServerTunnel(int argc, char* argv[])
 	if (!a_soft_sync_response_nobody_asked_for_is_ignored())
 		return -1;
 	if (!tunnel_data_ahead_of_the_response_waits())
+		return -1;
+	if (!bulk_waits_for_the_drain_thread())
 		return -1;
 	return 0;
 }

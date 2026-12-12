@@ -24,12 +24,15 @@
 #include <freerdp/constants.h>
 #include <freerdp/channels/channels.h>
 #include <freerdp/channels/wtsvc.h>
+#include <freerdp/channels/rdpgfx.h>
+#include <freerdp/channels/rdpsnd.h>
 
 #include "../mcs.h"
 #include "../rdp.h"
 #include "../server.h"
 
 #define TEST_SVC_CHANNEL_ID 1004
+#define TEST_SND_CHANNEL_ID 1005
 
 static BOOL recv_pdu(freerdp_peer* client, const BYTE* data, size_t size)
 {
@@ -190,6 +193,142 @@ fail:
 	return rc;
 }
 
+/* What the bulk queue test's peer sent, in order: the channel and the first byte of each PDU */
+typedef struct
+{
+	UINT16 channel[256];
+	BYTE first[256];
+	size_t count;
+	HANDLE sound;     /* written once, when the first graphics chunk goes out */
+	BOOL soundWritten;
+} BulkRecord;
+
+static BulkRecord g_bulk;
+
+static BOOL bulk_send(WINPR_ATTR_UNUSED freerdp_peer* peer, UINT16 channelId, const BYTE* data,
+                      size_t size)
+{
+	if (g_bulk.count < ARRAYSIZE(g_bulk.channel))
+	{
+		g_bulk.channel[g_bulk.count] = channelId;
+		g_bulk.first[g_bulk.count] = (size > 0) ? data[0] : 0;
+		g_bulk.count++;
+	}
+	/* sound arrives while the frame's first chunk is on the wire */
+	if ((channelId == TEST_SVC_CHANNEL_ID) && g_bulk.sound && !g_bulk.soundWritten)
+	{
+		char wave[4] = { 1, 2, 3, 4 };
+		ULONG written = 0;
+		g_bulk.soundWritten = TRUE;
+		if (!WTSVirtualChannelWrite(g_bulk.sound, wave, sizeof(wave), &written))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/* The graphics pipeline's data waits in the bulk queue: sound written while a frame of 64 KB is
+ * being sent goes out right after the chunk on the wire, not after the frame's 40 chunks; and
+ * the channel's Close Request still comes after its data. */
+static BOOL test_bulk_queue(void)
+{
+	BOOL rc = FALSE;
+	HANDLE vcm = INVALID_HANDLE_VALUE;
+	HANDLE gfx = nullptr;
+	memset(&g_bulk, 0, sizeof(g_bulk));
+
+	freerdp_peer* client = calloc(1, sizeof(freerdp_peer));
+	if (!client)
+		return FALSE;
+
+	client->ContextSize = sizeof(rdpContext);
+	if (!freerdp_peer_context_new(client))
+		goto fail;
+
+	rdpMcs* mcs = client->context->rdp->mcs;
+	mcs->channelCount = 2;
+	(void)strncpy(mcs->channels[0].Name, DRDYNVC_SVC_CHANNEL_NAME, CHANNEL_NAME_LEN);
+	mcs->channels[0].ChannelId = TEST_SVC_CHANNEL_ID;
+	mcs->channels[0].joined = TRUE;
+	(void)strncpy(mcs->channels[1].Name, RDPSND_CHANNEL_NAME, CHANNEL_NAME_LEN);
+	mcs->channels[1].ChannelId = TEST_SND_CHANNEL_ID;
+	mcs->channels[1].joined = TRUE;
+
+	vcm = WTSOpenServerA((LPSTR)client->context);
+	if (!vcm || (vcm == INVALID_HANDLE_VALUE) || !WTSVirtualChannelManagerOpen(vcm))
+		goto fail;
+	const BYTE capsRsp[] = { 0x50, 0x00, 0x01, 0x00 };
+	if (!recv_pdu(client, capsRsp, sizeof(capsRsp)))
+		goto fail;
+	const DWORD session = ((const WTSVirtualChannelManager*)vcm)->SessionId;
+	HANDLE sound = WTSVirtualChannelOpen(vcm, session, RDPSND_CHANNEL_NAME);
+	gfx = WTSVirtualChannelOpenEx(session, RDPGFX_DVC_CHANNEL_NAME, WTS_CHANNEL_OPTION_DYNAMIC);
+	if (!sound || !gfx)
+		goto fail;
+	/* what opening sent (the Create Request) is not this test's */
+	client->SendChannelData = bulk_send;
+	if (!WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE))
+		goto fail;
+	const BYTE createRsp[] = { 0x10, 0x01, 0x00, 0x00, 0x00, 0x00 };
+	if (!recv_pdu(client, createRsp, sizeof(createRsp)))
+		goto fail;
+
+	/* armed now: the Create Request above went out on drdynvc too */
+	memset(&g_bulk, 0, sizeof(g_bulk));
+	g_bulk.sound = sound;
+	static char frame[64 * 1024];
+	memset(frame, 0x5a, sizeof(frame));
+	ULONG written = 0;
+	if (!WTSVirtualChannelWrite(gfx, frame, sizeof(frame), &written))
+		goto fail;
+	if (!WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE))
+		goto fail;
+
+	size_t soundAt = SIZE_MAX;
+	size_t chunks = 0;
+	for (size_t x = 0; x < g_bulk.count; x++)
+	{
+		if (g_bulk.channel[x] == TEST_SND_CHANNEL_ID)
+			soundAt = x;
+		else
+			chunks++;
+	}
+	if ((chunks < 10) || (soundAt != 1))
+	{
+		(void)fprintf(stderr, "bulk queue: the sound went out as PDU %" PRIuz " of %" PRIuz
+		                      " (expected 1, after the one chunk on the wire)\n",
+		              soundAt, g_bulk.count);
+		goto fail;
+	}
+
+	/* the Close Request after the data still queued */
+	memset(&g_bulk, 0, sizeof(g_bulk));
+	if (!WTSVirtualChannelWrite(gfx, frame, 8192, &written))
+		goto fail;
+	(void)WTSVirtualChannelClose(gfx);
+	gfx = nullptr;
+	if (!WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE) || (g_bulk.count < 2))
+		goto fail;
+	for (size_t x = 0; x < g_bulk.count; x++)
+	{
+		const BOOL isClose = ((g_bulk.first[x] >> 4) == CLOSE_REQUEST_PDU);
+		if (isClose != (x == g_bulk.count - 1))
+		{
+			(void)fprintf(stderr, "bulk queue: Close Request at %" PRIuz " of %" PRIuz "\n", x,
+			              g_bulk.count);
+			goto fail;
+		}
+	}
+	rc = TRUE;
+fail:
+	if (gfx)
+		(void)WTSVirtualChannelClose(gfx);
+	if (vcm != INVALID_HANDLE_VALUE)
+		WTSCloseServer(vcm);
+	freerdp_peer_context_free(client);
+	free(client);
+	return rc;
+}
+
 int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	if (!WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi()))
@@ -203,6 +342,9 @@ int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[
 		return -1;
 
 	if (!test_traffic_json())
+		return -1;
+
+	if (!test_bulk_queue())
 		return -1;
 
 	return 0;

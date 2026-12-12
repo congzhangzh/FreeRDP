@@ -62,6 +62,8 @@ struct rdp_peer_channel
 
 	wStream* receiveData;
 	wMessageQueue* queue;
+	/* a dynamic channel whose data goes out after everything else (wts_queue_send_item_ex) */
+	BOOL bulk;
 
 	BYTE dvc_open_state;
 	INT32 creationStatus;
@@ -96,6 +98,8 @@ struct WTSVirtualChannelManager
 
 	DWORD SessionId;
 	wMessageQueue* queue;
+	/* the data of bulk dynamic channels: sent only while queue is empty */
+	wMessageQueue* bulkQueue;
 
 	rdpPeerChannel* drdynvc_channel;
 	BYTE drdynvc_state;
@@ -419,5 +423,10 @@ WINPR_ATTR_MALLOC(server_channel_common_free, 1)
 FREERDP_LOCAL rdpPeerChannel* server_channel_common_new(freerdp_peer* client, UINT16 index,
                                                         UINT32 channelId, size_t chunkSize,
                                                         const wObject* callback, const char* name);
+
+/** sends the bulk queue's data now (before a Soft-Sync Request moves the channels to a tunnel);
+ *  only from the thread that drains the queues
+ *  @return FALSE when sending failed */
+FREERDP_LOCAL BOOL wts_vcm_flush_bulk(WTSVirtualChannelManager* vcm);
 
 #endif /* FREERDP_LIB_CORE_SERVER_H */
