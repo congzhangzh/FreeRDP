@@ -206,6 +206,8 @@ typedef struct
 {
 	UINT32 count;
 	rdpMonitor monitors[MUTTER_SHADOW_MAX_MONITORS];
+	/* the connected client's own screens changed (not a client that came with fewer) */
+	BOOL follow;
 } MUTTER_LAYOUT;
 
 /* DisplayConfig.GetCurrentState: a logical monitor, where it is in the layout */
@@ -2303,12 +2305,21 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 	const LONG inUse = InterlockedCompareExchange(&mutter->outputsInUse, 0, 0);
 	if (mutter->keepMonitors && (inUse > 1) && (count < (UINT32)inUse))
 	{
+		if (!layout->follow)
+		{
+			WLog_INFO(TAG,
+			          "the client's layout: %" PRIu32 " monitor(s) for the session's %" PRId32
+			          ": they all stay, the client shows them scaled (" MUTTER_KEEP_MONITORS_ENV
+			          "=0 follows the client)",
+			          count, inUse);
+			return;
+		}
+		/* a screen the user unplugged while connected: like a monitor taken off a desktop,
+		 * its windows go to the others */
 		WLog_INFO(TAG,
-		          "the client's layout: %" PRIu32 " monitor(s) for the session's %" PRId32
-		          ": they all stay, the client shows them scaled (" MUTTER_KEEP_MONITORS_ENV
-		          "=0 follows the client)",
-		          count, inUse);
-		return;
+		          "the client's layout: a screen of its own unplugged, %" PRIu32
+		          " monitor(s): the session follows",
+		          count);
 	}
 
 	UINT32 primary = 0;
@@ -2392,6 +2403,9 @@ static void mutter_apply_layout(mutterShadowSubsystem* mutter, const MUTTER_LAYO
 			mutter->layoutPending = TRUE;
 			mutter->layoutAt = GetTickCount64();
 		}
+		for (UINT32 i = 0; i < count; i++)
+			WLog_INFO(TAG, "output %" PRIu32 ": kept for the client's monitor %" PRIu32, slotOf[i],
+			          i);
 		WLog_INFO(TAG, "the client's layout: the session's already, every output kept");
 		return;
 	}
@@ -2747,6 +2761,15 @@ static void mutter_apply_monitors_config(mutterShadowSubsystem* mutter)
 	    mutter_monitors_config_call, &config, rects, scales, config.count);
 	if (config.same)
 	{
+		for (UINT32 n = 0; n < config.count; n++)
+		{
+			const mutterOutput* output = config.outputs[n];
+			WLog_INFO(TAG,
+			          "GNOME's monitor %s is output %" PRIu32 ": %" PRIu32 "x%" PRIu32
+			          " at %" PRId32 ",%" PRId32 " scale %.2f%s, as it was",
+			          output->connector, output->index, output->width, output->height, rects[n].x,
+			          rects[n].y, scales[n], output->primary ? ", primary" : "");
+		}
 		WLog_INFO(TAG, "GNOME's layout is the client's already: nothing applied");
 		return;
 	}
@@ -4909,6 +4932,8 @@ static void mutter_virtual_follow_client(mutterShadowSubsystem* mutter, rdpShado
 			                                .is_primary = 1,
 			                                .attributes = { .desktopScaleFactor = scaleFactor } };
 	}
+	const LONG clientWas = InterlockedExchange(&mutter->clientMonitors, (LONG)layout->count);
+	WINPR_UNUSED(clientWas);
 	/* a client with fewer monitors leaves the session's as they are (mutter_apply_layout):
 	 * nothing to wait for */
 	const LONG inUse = InterlockedCompareExchange(&mutter->outputsInUse, 0, 0);
@@ -4974,7 +4999,10 @@ static BOOL mutter_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShadow
 		return FALSE;
 	layout->count = MIN(count, MUTTER_SHADOW_MAX_MONITORS);
 	memcpy(layout->monitors, monitors, layout->count * sizeof(rdpMonitor));
-	WLog_INFO(TAG, "the client asks for %" PRIu32 " monitor(s)", layout->count);
+	const LONG before = InterlockedExchange(&mutter->clientMonitors, (LONG)layout->count);
+	layout->follow = (before > 0) && (before != (LONG)layout->count);
+	WLog_INFO(TAG, "the client asks for %" PRIu32 " monitor(s)%s", layout->count,
+	          layout->follow ? ", its own screens changed" : "");
 	if (mutter_layout_request(mutter, layout))
 		return TRUE;
 	free(layout);

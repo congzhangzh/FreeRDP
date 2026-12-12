@@ -155,6 +155,10 @@ struct mutter_shadow_subsystem
 	 * virtual monitor a new serial, so the windows of one that went away never go back to it
 	 * (FREERDP_SHADOW_MUTTER_KEEP_MONITORS, on unless "0") */
 	BOOL keepMonitors;
+	/* how many monitors the newest client asked for last (at its connect, then with each layout
+	 * it sends): another number from the same client is its own screens changing (one unplugged
+	 * or plugged in while connected), and the session follows it */
+	volatile LONG clientMonitors;
 	/* the GNOME Shell this server shares (its bus name and process): the last client's layout
 	 * is taken back only in the same GNOME session (mutter_layout_load) */
 	char shell[96];
