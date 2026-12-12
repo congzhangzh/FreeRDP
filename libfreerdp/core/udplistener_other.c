@@ -265,6 +265,16 @@ BOOL freerdp_udp_listener_set_other(freerdp_udp_listener* listener, int fd)
 	return TRUE;
 }
 
+BOOL freerdp_udp_listener_has_other(freerdp_udp_listener* listener)
+{
+	WINPR_ASSERT(listener);
+	EnterCriticalSection(&listener->lock);
+	const BOOL has = (listener->other.sockfd != INVALID_SOCKET) &&
+	                 (InterlockedCompareExchange(&listener->other.ending, 0, 0) == 0);
+	LeaveCriticalSection(&listener->lock);
+	return has;
+}
+
 void freerdp_udp_listener_set_other_answer(freerdp_udp_listener* listener,
                                            FreeRDP_UdpOtherAnswerFn answer, void* custom)
 {

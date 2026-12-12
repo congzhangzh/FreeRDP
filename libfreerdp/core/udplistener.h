@@ -306,6 +306,11 @@ typedef size_t (*FreeRDP_UdpOtherAnswerFn)(void* custom, const BYTE* data, size_
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL freerdp_udp_listener_set_other(freerdp_udp_listener* listener, int fd);
 
+/** Whether a relay for the other protocol is set (and not ending): someone serves QUIC on the
+ *  port. Thread-safe. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL freerdp_udp_listener_has_other(freerdp_udp_listener* listener);
+
 /** Sets the answer for a new sender's QUIC Initial while no other relay is set; \b nullptr: none.
  *  Thread-safe. */
 FREERDP_LOCAL void freerdp_udp_listener_set_other_answer(freerdp_udp_listener* listener,

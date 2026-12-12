@@ -119,6 +119,14 @@ bool sesman_udp_send_preamble(int stream, int ctl)
 	return send_with_fd(stream, preamble, sizeof(preamble), ctl);
 }
 
+bool sesman_udp_send_control_preamble(int stream, int ctl)
+{
+	uint8_t control[SESMAN_UDP_PREAMBLE_LEN];
+	memcpy(control, preamble, sizeof(control));
+	control[SESMAN_UDP_PREAMBLE_LEN - 1] = SESMAN_UDP_VERSION_CONTROL_ONLY;
+	return send_with_fd(stream, control, sizeof(control), ctl);
+}
+
 int sesman_udp_read_preamble(int stream, int timeoutMs, int* ctl)
 {
 	*ctl = -1;
@@ -148,15 +156,17 @@ int sesman_udp_read_preamble(int stream, int timeoutMs, int* ctl)
 		if (rc > 0)
 			have += (size_t)rc;
 	}
-	if ((have != sizeof(got)) || (memcmp(got, preamble, sizeof(got)) != 0) || (fds != 1) ||
-	    (flags & MSG_CTRUNC))
+	const uint8_t version = got[SESMAN_UDP_PREAMBLE_LEN - 1];
+	if ((have != sizeof(got)) || (memcmp(got, preamble, sizeof(got) - 1) != 0) ||
+	    ((version != SESMAN_UDP_VERSION) && (version != SESMAN_UDP_VERSION_CONTROL_ONLY)) ||
+	    (fds != 1) || (flags & MSG_CTRUNC))
 	{
 		if (fd >= 0)
 			(void)close(fd);
 		return -1;
 	}
 	*ctl = fd;
-	return 1;
+	return (version == SESMAN_UDP_VERSION_CONTROL_ONLY) ? 2 : 1;
 }
 
 /* one message with fd, then the session manager's one-byte answer */

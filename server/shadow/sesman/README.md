@@ -142,6 +142,20 @@ QUIC timeout. One user at a time: the first user's server serves it, another's l
 manager did not give this server QUIC (another user's server serves it)` and takes TCP and
 RDP-UDP only; once the first one ends, the next connection claims it again.
 
+**Pre-start** (`--prestart-file <path>`, default `/etc/freerdp/sesman/prestart`): so that a
+client's first connection after a boot, or after an install restarted the shadow server, is QUIC
+too, the session manager makes that first connection itself. The file lists users, one per line
+(`#` starts a comment; missing or empty: none, the default); the installer writes it, nobody
+needs to edit it. Every 10 s while no shadow server serves QUIC, the first listed user with a
+desktop running (GNOME Shell, KWin or sway; none is ever started for this) gets their shadow
+server started as for a client, and a control-only preamble (version 2): the server claims QUIC
+and closes that connection, and logs `the session manager pre-started this server`. The session
+manager logs `pre-start <user>: ... starting its shadow server`, then `pre-start <user>: its
+shadow server serves QUIC on this session manager's UDP ports`. A try that ends without QUIC
+served (a shadow server older than version 2 refuses the preamble) waits longer each time, up to
+5 minutes. Nothing new goes on the wire: the client sends what it always sends, and the user's
+name only inside QUIC's encryption, after it checked the server's certificate. With `--udp` only.
+
 Without `--udp`, the shadow server binds the QUIC port itself (`/quic:<port>`, on `--bind`'s
 addresses with `/quic-address:<addresses>`; every address without `--bind`; not with `--socket`).
 Until a user's server holds the port, the session manager holds it and refuses QUIC as above; it

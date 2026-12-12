@@ -30,10 +30,10 @@
 
 /** A connection the shadow server accepted on its /ipc-socket: reads the session manager's
  *  preamble when it starts with one (*ctl, the connection's control socket), else leaves it
- *  as it is (*ctl -1).
+ *  as it is (*ctl -1). *controlOnly: a pre-start (no RDP follows; claim QUIC and drop it).
  *  @return FALSE when the preamble is broken: the connection must be dropped */
 WINPR_ATTR_NODISCARD
-BOOL shadow_sesman_udp_accept(int sockfd, int* ctl);
+BOOL shadow_sesman_udp_accept(int sockfd, int* ctl, BOOL* controlOnly);
 
 /** /quic:sesman: once, on the first connection the session manager relays (ctl), claims QUIC on
  *  its UDP port and listens for QUIC through the relay it gets (sesman/sesman_udp.h). Refused

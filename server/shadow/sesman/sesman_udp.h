@@ -63,6 +63,11 @@ extern "C"
 /** 0xFE "SMUDP" 0x00 and the version */
 #define SESMAN_UDP_PREAMBLE_LEN 8
 #define SESMAN_UDP_VERSION 1
+/** The version byte of a control-only preamble: the session manager pre-starts a user's shadow
+ *  server (--prestart-file) so that it claims QUIC before any client comes; no RDP follows, the
+ *  shadow server claims and closes the connection. A shadow server that knows only version 1
+ *  refuses it as broken, and nothing else changes. */
+#define SESMAN_UDP_VERSION_CONTROL_ONLY 2
 #define SESMAN_UDP_HASH_LEN 32
 /** A QUIC claim's message, without its terminating zero */
 #define SESMAN_UDP_QUIC_CLAIM "QUIC"
@@ -74,10 +79,14 @@ extern "C"
 	 *  socket's descriptor, before anything else on the connection. */
 	bool sesman_udp_send_preamble(int stream, int ctl);
 
+	/** The same, control-only (SESMAN_UDP_VERSION_CONTROL_ONLY): nothing follows it. */
+	bool sesman_udp_send_control_preamble(int stream, int ctl);
+
 	/** The shadow server, on a connection it just accepted on its Unix socket: whether it starts
 	 *  with a preamble, waiting at most timeoutMs for its first byte. Reads the preamble and
 	 *  nothing more.
-	 *  @return 1 and *ctl when there is one, 0 when the connection starts with something else
+	 *  @return 1 and *ctl when there is one, 2 and *ctl for a control-only one (nothing follows:
+	 *  claim QUIC and close), 0 when the connection starts with something else
 	 *  (RDP from a session manager without UDP, left unread) or with nothing in time, -1 when
 	 *  the preamble is broken (the connection must be dropped) */
 	int sesman_udp_read_preamble(int stream, int timeoutMs, int* ctl);

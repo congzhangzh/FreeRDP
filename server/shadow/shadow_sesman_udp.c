@@ -36,10 +36,12 @@
  * once. So the wait is short and ends at the first byte either way. */
 #define PREAMBLE_WAIT_MS 2000
 
-BOOL shadow_sesman_udp_accept(int sockfd, int* ctl)
+BOOL shadow_sesman_udp_accept(int sockfd, int* ctl, BOOL* controlOnly)
 {
 	WINPR_ASSERT(ctl);
+	WINPR_ASSERT(controlOnly);
 	const int rc = sesman_udp_read_preamble(sockfd, PREAMBLE_WAIT_MS, ctl);
+	*controlOnly = (rc == 2);
 	if (rc < 0)
 	{
 		WLog_WARN(TAG, "a broken session manager preamble: connection dropped");
@@ -47,6 +49,9 @@ BOOL shadow_sesman_udp_accept(int sockfd, int* ctl)
 	}
 	if (rc == 1)
 		WLog_DBG(TAG, "the session manager relays this connection's UDP");
+	else if (rc == 2)
+		WLog_INFO(TAG, "the session manager pre-started this server (--prestart-file): it claims "
+		               "QUIC now, before any client, and closes this control-only connection");
 	return TRUE;
 }
 

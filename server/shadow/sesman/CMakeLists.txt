@@ -21,7 +21,7 @@ set(MODULE_NAME "freerdp-shadow-sesman")
 add_executable(
   ${MODULE_NAME} sesman.c sesman_env.c sesman_env.h sesman_peer.c sesman_peer.h sesman_usb.c sesman_usb.h
                  ../shadow_usb_helper.c ../shadow_usb_helper.h sesman_tcp.c sesman_tcp.h sesman_bind.c sesman_bind.h
-                 ../shadow_bind.c ../shadow_bind.h
+                 ../shadow_bind.c ../shadow_bind.h sesman_prestart.c sesman_prestart.h
 )
 # --udp: FreeRDP's UDP listener in the session manager, relaying each tunnel to the user's
 # shadow server (WITH_SHADOW_SESMAN_UDP, set in ../CMakeLists.txt: a static build only)

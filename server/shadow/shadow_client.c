@@ -1525,15 +1525,14 @@ static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpSha
 					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
 
 				/* the depth: CONFIRMED only from here, the client's own bits cleared */
-				const BOOL i444 =
-				    (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0;
+				const BOOL i444 = (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0;
 				const BOOL encodes10 = freerdp_codec_supported(
 				    nullptr, i444 ? FREERDP_CODEC_AV1_I444_10BIT : FREERDP_CODEC_AV1_I420_10BIT,
 				    TRUE);
 				const char* why = nullptr;
-				pdu.capsSet->flags = shadow_gfx_av1_confirm_flags(
-				    currentCaps->flags, pdu.capsSet->flags, client->server->AV1BitDepth,
-				    encodes10, &why);
+				pdu.capsSet->flags =
+				    shadow_gfx_av1_confirm_flags(currentCaps->flags, pdu.capsSet->flags,
+				                                 client->server->AV1BitDepth, encodes10, &why);
 				const BOOL ten = (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
 				const BOOL named = (currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_NAMED) != 0;
 				if (named && !ten)
@@ -4879,7 +4878,6 @@ static BOOL shadow_client_gone(rdpShadowClient* client)
 	return TRUE;
 }
 
-
 WINPR_ATTR_NODISCARD
 static DWORD WINAPI shadow_client_thread(LPVOID arg)
 {
@@ -5209,7 +5207,6 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		if (client->activated && shadow_client_gone(client))
 			goto fail;
 
-
 		if (!shadow_client_autodetect_poll(client))
 		{
 			WLog_ERR(TAG, "Failed to send an RTT Measure Request");
@@ -5526,10 +5523,19 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 #if defined(WITH_SHADOW_SESMAN_UDP)
 	/* through the session manager: its preamble first, with the control socket for UDP; a QUIC
 	 * connection (no socket) comes straight from the client */
-	if (server->ipcSocket && (sockfd >= 0) && !shadow_sesman_udp_accept(sockfd, &sesmanUdpCtl))
+	BOOL controlOnly = FALSE;
+	if (server->ipcSocket && (sockfd >= 0) &&
+	    !shadow_sesman_udp_accept(sockfd, &sesmanUdpCtl, &controlOnly))
 		return FALSE;
 	/* before the connection offers its tunnel: one answer at a time on its control socket */
 	shadow_sesman_udp_claim_quic(server, sesmanUdpCtl);
+	if (controlOnly)
+	{
+		/* a pre-start: QUIC was all it came for (the listener drops the connection and logs
+		 * that the accept did not go on) */
+		(void)close(sesmanUdpCtl);
+		return FALSE;
+	}
 #endif
 
 	if (!freerdp_peer_context_new_ex(peer, server->settings))

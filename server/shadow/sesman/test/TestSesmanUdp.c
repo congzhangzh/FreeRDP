@@ -80,6 +80,16 @@ static int test_preamble(void)
 	CHECK(next == 'x');
 	close(got);
 
+	/* control-only (a pre-start): 2, the control socket, nothing after it */
+	CHECK(sesman_udp_send_control_preamble(s[0], ctl[1]));
+	CHECK(sesman_udp_read_preamble(s[1], 1000, &got) == 2);
+	CHECK(got >= 0);
+	CHECK(write(ctl[0], "y", 1) == 1);
+	CHECK(read(got, &next, 1) == 1);
+	CHECK(next == 'y');
+	close(got);
+	CHECK(sesman_udp_read_preamble(s[1], 50, &got) == 0); /* nothing more came */
+
 	/* RDP without a preamble (a session manager without UDP): nothing read */
 	CHECK(write(s[0], "\x03\x00", 2) == 2);
 	CHECK(sesman_udp_read_preamble(s[1], 1000, &got) == 0);

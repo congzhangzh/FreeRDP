@@ -67,6 +67,7 @@
 #include "sesman_bind.h"
 #include "sesman_env.h"
 #include "sesman_peer.h"
+#include "sesman_prestart.h"
 #include "sesman_usb.h"
 #include "../shadow_usb_helper.h"
 #include "sesman_tcp.h"
@@ -134,9 +135,9 @@ typedef struct
 	int shadowArgCount;
 	bool udp; /* --udp: RDP's UDP on --bind/--port, relayed to each user's shadow server */
 	const char* tcpCongestion; /* --tcp-congestion: bbr, cubic or system (the kernel's, default) */
-	char quic[24];             /* --quic: "/quic:<port>" for each user's shadow server, "" without */
-	const char* quicPort;      /* --quic's port, nullptr: the TCP one */
-	bool quicRelay;            /* --quic with --udp: QUIC through the UDP listener (sesman_udp.h) */
+	char quic[24];        /* --quic: "/quic:<port>" for each user's shadow server, "" without */
+	const char* quicPort; /* --quic's port, nullptr: the TCP one */
+	bool quicRelay;       /* --quic with --udp: QUIC through the UDP listener (sesman_udp.h) */
 	/* with --quic and --bind: "/quic-address:<its addresses>", so QUIC listens where TCP does */
 	char quicAddress[16 + SESMAN_BIND_MAX * (SESMAN_BIND_HOST_MAX + 3)];
 	SesmanBindList binds;      /* --bind's addresses (one for any without it) */
@@ -149,6 +150,7 @@ typedef struct
 	const char* usbPolkitRule; /* --usb-polkit-rule: the rule that lifts the disk password */
 	const char* usbPolkitFix;  /* --usb-polkit-fix: the command that installs it */
 	const char* usbPkcheck;    /* --usb-pkcheck: pkcheck's path (tests) */
+	const char* prestartFile;  /* --prestart-file: users whose servers claim QUIC before a client */
 } Config;
 
 static void logmsg(const char* fmt, ...)
@@ -1671,6 +1673,131 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 }
 #endif
 
+#if defined(WITH_SHADOW_SESMAN_UDP)
+/* --prestart-file: a listed user's shadow server claims QUIC before any client comes
+ * (sesman_prestart.h). One try at a time, every PRESTART_ROUND_MS while no server serves QUIC:
+ * after a boot, a server that ended, an install that restarted it. */
+#define PRESTART_ROUND_MS 10000u
+#define PRESTART_WAIT_MS 15000u
+/* a try that did not end with QUIC served waits longer each time, up to this */
+#define PRESTART_BACKOFF_MAX_MS 300000u
+
+static uint64_t g_prestartNext;
+static pid_t g_prestartPid;      /* the try's child; 0: none */
+static unsigned g_prestartTries; /* tries since a server last served QUIC */
+
+/* a desktop of the user's that runs now; none is ever started for a pre-start */
+static bool running_desktop(const struct passwd* pw, Desktop* desktop)
+{
+	if (has_process(pw->pw_uid, "gnome-shell"))
+		*desktop = DESKTOP_GNOME;
+	else if (has_process(pw->pw_uid, "kwin_wayland"))
+		*desktop = DESKTOP_PLASMA;
+	else if (has_process(pw->pw_uid, "sway"))
+		*desktop = DESKTOP_SWAY;
+	else
+		return false;
+	return true;
+}
+
+/* the child: the user's shadow server, reached (or started) as for a client, gets the
+ * control-only preamble; it claims QUIC on the control socket and closes the connection */
+static void prestart_child(const Config* cfg, const struct passwd* pw, Desktop desktop, int ctl)
+{
+	const int shadow = shadow_connect(cfg, pw, desktop);
+	if (shadow < 0)
+	{
+		logmsg("pre-start %s: its shadow server did not answer", pw->pw_name);
+		close(ctl);
+		return;
+	}
+	const bool sent = sesman_udp_send_control_preamble(shadow, ctl);
+	close(ctl);
+	if (!sent)
+		logmsg("pre-start %s: could not hand its shadow server the control socket", pw->pw_name);
+	else
+	{
+		/* until it closes the connection: it claimed QUIC, or (older) refused the preamble */
+		const uint64_t end = now_ms() + PRESTART_WAIT_MS;
+		while (now_ms() < end)
+		{
+			struct pollfd p = { .fd = shadow, .events = POLLIN };
+			const int rc = poll(&p, 1, 1000);
+			if ((rc < 0) && (errno != EINTR))
+				break;
+			if ((rc > 0) && p.revents)
+			{
+				char buf[64];
+				if (read(shadow, buf, sizeof(buf)) <= 0)
+					break;
+			}
+		}
+	}
+	close(shadow);
+}
+
+/* the parent: whether a listed user's server is to be pre-started now (*pw, *desktop) */
+static bool prestart_due(const Config* cfg, freerdp_udp_listener* udp, struct passwd* pw,
+                         char* pwbuf, size_t size, Desktop* desktop)
+{
+	if (!g_quicRelay || !udp || !cfg->prestartFile || !cfg->prestartFile[0])
+		return false;
+	const uint64_t now = now_ms();
+	if (now < g_prestartNext)
+		return false;
+	g_prestartNext = now + PRESTART_ROUND_MS;
+	/* children are reaped by the kernel (SIGCHLD ignored): one that ended is gone */
+	if ((g_prestartPid > 0) && (kill(g_prestartPid, 0) == 0))
+		return false;
+	g_prestartPid = 0;
+	if (freerdp_udp_listener_has_other(udp))
+	{
+		g_prestartTries = 0;
+		return false;
+	}
+
+	static bool unreadable;
+	SesmanPrestartUsers users;
+	if (!sesman_prestart_read(cfg->prestartFile, &users))
+	{
+		if (!unreadable)
+			logmsg("pre-start: %s cannot be read (%s): no server is pre-started", cfg->prestartFile,
+			       strerror(errno));
+		unreadable = true;
+		return false;
+	}
+	unreadable = false;
+	for (size_t x = 0; x < users.count; x++)
+	{
+		if (find_user(users.name[x], pw, pwbuf, size) && running_desktop(pw, desktop))
+		{
+			if (users.skipped > 0)
+				logmsg("pre-start: %zu lines of %s are no user name", users.skipped,
+				       cfg->prestartFile);
+			/* 10 s, then 20, 40, ... 5 min while tries do not end with QUIC served */
+			uint64_t wait = PRESTART_ROUND_MS;
+			for (unsigned k = 0; (k < g_prestartTries) && (wait < PRESTART_BACKOFF_MAX_MS); k++)
+				wait *= 2;
+			if (wait > PRESTART_BACKOFF_MAX_MS)
+				wait = PRESTART_BACKOFF_MAX_MS;
+			g_prestartNext = now + wait;
+			g_prestartTries++;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* the ms poll() may sleep before prestart_due() has work, -1: never */
+static int prestart_timeout(const Config* cfg)
+{
+	if (!g_quicRelay || !cfg->prestartFile || !cfg->prestartFile[0])
+		return -1;
+	const uint64_t now = now_ms();
+	return (g_prestartNext > now) ? (int)(g_prestartNext - now) : 0;
+}
+#endif
+
 #if defined(WITH_SESMAN_QUIC)
 /* --quic with --udp: no shadow server serves QUIC yet (FreeRDP_UdpOtherAnswerFn) */
 static size_t quic_relay_answer(void* custom, const BYTE* data, size_t length, BYTE* out,
@@ -2214,6 +2341,12 @@ static void usage(const char* self)
 	    "                           manager refuses QUIC, the client goes to TCP at once. One\n"
 	    "                           user at a time: the first one's server serves it, the\n"
 	    "                           others stay on TCP\n"
+	    "  --prestart-file <path>   with --quic and --udp: the users (one per line) whose\n"
+	    "                           shadow servers the session manager starts while they have\n"
+	    "                           a desktop running and no server serves QUIC, so that a\n"
+	    "                           client's first connection is QUIC too (" SESMAN_PRESTART_FILE
+	    ";\n"
+	    "                           missing or empty: none). Read again every 10 s\n"
 	    "  --usb-users <user>[,...] may also plug in USB devices from their clients (besides\n"
 	    "                           the group " SESMAN_USB_GROUP ", read at each device)\n"
 	    "  --usb-polkit-rule <path> the polkit rule that lets a client's own USB disks open\n"
@@ -2235,7 +2368,8 @@ int main(int argc, char** argv)
 		           .usb = true,
 		           .usbSocket = SHADOW_USB_HELPER_SOCKET,
 		           .usbOwners = SESMAN_USB_OWNERS,
-		           .usbPkcheck = SESMAN_USB_PKCHECK };
+		           .usbPkcheck = SESMAN_USB_PKCHECK,
+		           .prestartFile = SESMAN_PRESTART_FILE };
 	static const struct option options[] = { { "port", required_argument, NULL, 'p' },
 		                                     { "bind", required_argument, NULL, 'b' },
 		                                     { "socket", required_argument, NULL, 'u' },
@@ -2256,6 +2390,7 @@ int main(int argc, char** argv)
 		                                     { "usb-polkit-fix", required_argument, NULL, 'F' },
 		                                     { "usb-pkcheck", required_argument, NULL, 'P' },
 		                                     { "no-usb", no_argument, NULL, 'N' },
+		                                     { "prestart-file", required_argument, NULL, 'T' },
 		                                     { "help", no_argument, NULL, 'h' },
 		                                     { NULL, 0, NULL, 0 } };
 	bool tcpAsked = false;
@@ -2311,6 +2446,9 @@ int main(int argc, char** argv)
 				break;
 			case 'F':
 				cfg.usbPolkitFix = optarg;
+				break;
+			case 'T':
+				cfg.prestartFile = optarg;
 				break;
 			case 'P':
 				cfg.usbPkcheck = optarg;
@@ -2603,6 +2741,11 @@ int main(int argc, char** argv)
 		if ((doorTimeout >= 0) && ((timeout < 0) || (doorTimeout < timeout)))
 			timeout = doorTimeout;
 #endif
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		const int prestartTimeout = prestart_timeout(&cfg);
+		if ((prestartTimeout >= 0) && ((timeout < 0) || (prestartTimeout < timeout)))
+			timeout = prestartTimeout;
+#endif
 		if (poll(fds, n, timeout) < 0)
 		{
 			if (errno != EINTR)
@@ -2627,6 +2770,47 @@ int main(int argc, char** argv)
 			if (fds[x].revents & POLLIN)
 				quic_door_read(fds[x].fd);
 		quic_door_tick(&g_quicDoor, &cfg);
+#endif
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		{
+			struct passwd ppw;
+			char ppwbuf[4096];
+			Desktop pdesktop = DESKTOP_GNOME;
+			UdpSlot* pslot = NULL;
+			int pctl[2] = { -1, -1 };
+			if (prestart_due(&cfg, udp, &ppw, ppwbuf, sizeof(ppwbuf), &pdesktop) &&
+			    ((pslot = udp_free_slot()) != NULL) &&
+			    (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pctl) == 0))
+			{
+				logmsg("pre-start %s: %s runs, no server serves QUIC: starting its shadow server",
+				       ppw.pw_name, desktop_name(pdesktop));
+				const pid_t pid = fork();
+				if (pid == 0)
+				{
+					listeners_close(&ls);
+					sesman_usb_close_after_fork(g_usb);
+					udp_slots_close_in_child();
+					freerdp_udp_listener_close_after_fork(udp);
+					close(pctl[0]);
+					signal(SIGCHLD, SIG_DFL);
+					prestart_child(&cfg, &ppw, pdesktop, pctl[1]);
+					_exit(0);
+				}
+				close(pctl[1]);
+				if (pid > 0)
+				{
+					g_prestartPid = pid;
+					pslot->fd = pctl[0];
+					pslot->relayed = false;
+					snprintf(pslot->peer, sizeof(pslot->peer), "pre-start %s", ppw.pw_name);
+				}
+				else
+				{
+					logmsg("fork: %s", strerror(errno));
+					close(pctl[0]);
+				}
+			}
+		}
 #endif
 		for (nfds_t k = 0; k < listening; k++)
 		{
