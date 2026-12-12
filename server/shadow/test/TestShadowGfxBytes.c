@@ -116,8 +116,10 @@ static int command_bytes(void)
 	cmd.extra = &avc420;
 	cmd.codecId = RDPGFX_CODECID_AVC420;
 	ok &= check("AVC420 from its bitstream", shadow_gfx_command_bytes(&cmd) == 4321);
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
 	cmd.codecId = RDPGFX_CODECID_AV1;
 	ok &= check("AV1 from its bitstream", shadow_gfx_command_bytes(&cmd) == 4321);
+#endif
 
 	avc444.bitstream[0].length = 3000;
 	avc444.bitstream[1].length = 700;

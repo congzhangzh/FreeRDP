@@ -173,7 +173,9 @@ UINT32 shadow_gfx_command_bytes(const RDPGFX_SURFACE_COMMAND* cmd)
 	switch (cmd->codecId)
 	{
 		case RDPGFX_CODECID_AVC420:
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
 		case RDPGFX_CODECID_AV1:
+#endif
 		{
 			const RDPGFX_AVC420_BITMAP_STREAM* avc420 = cmd->extra;
 			bytes = avc420->length;
