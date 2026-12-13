@@ -127,6 +127,18 @@ namespace sdl::topbar
 		_scale = (scale > 0.0F) ? scale : 1.0F;
 	}
 
+	void TopBar::setSafe(float left, float top, float right)
+	{
+		_safeLeft = std::max(left, 0.0F);
+		_safeTop = std::max(top, 0.0F);
+		_safeRight = std::max(right, 0.0F);
+	}
+
+	float TopBar::tooWide() const
+	{
+		return _tooWide;
+	}
+
 	bool TopBar::drawsBar(bool barsWindow) const
 	{
 		return barsWindow && (_open || !_note.empty());
@@ -211,21 +223,41 @@ namespace sdl::topbar
 		const float pad = std::round(itemPad * _scale);
 		const float gap = std::round(itemGap * _scale);
 		const float h = std::round(itemHeight * _scale);
-		float total = 0.0F;
-		for (auto& item : list)
+		const float top = std::round(_safeTop);
+		const float left = std::round(_safeLeft);
+		const float room = std::max(0.0F, _width - _safeLeft - _safeRight);
+		const auto width = [&]()
 		{
-			item.rect.w = std::ceil(measure(item.text)) + 2.0F * pad;
-			item.rect.h = h;
-			total += item.rect.w;
+			float total = 0.0F;
+			for (auto& item : list)
+			{
+				item.rect.w = std::ceil(measure(item.text)) + 2.0F * pad;
+				item.rect.h = h;
+				item.rect.y = top;
+				total += item.rect.w;
+			}
+			return total + gap * static_cast<float>(list.size() - 1);
+		};
+		float total = width();
+		/* too wide (a phone held upright): the live pair is the longest text, its details stay
+		 * in the Info panel */
+		if (total > room)
+		{
+			for (auto& item : list)
+			{
+				if (item.action == Action::Info)
+					item.text = "Info";
+			}
+			total = width();
 		}
-		total += gap * static_cast<float>(list.size() - 1);
+		_tooWide = (room > 0.0F) ? std::max(total / room, 0.0F) : 1.0F;
 		/* centred, or against its edge: the open bar takes the pointer, nothing reaches the
 		 * session's corner under it */
-		float x = std::floor(std::max(0.0F, (_width - total) / 2.0F));
+		float x = left + std::floor(std::max(0.0F, (room - total) / 2.0F));
 		if (_place == Place::Left)
-			x = 0.0F;
+			x = left;
 		else if (_place == Place::Right)
-			x = std::floor(std::max(0.0F, _width - total));
+			x = left + std::floor(std::max(0.0F, room - total));
 		const float x0 = x;
 		for (auto& item : list)
 		{
@@ -233,14 +265,15 @@ namespace sdl::topbar
 			x += item.rect.w + gap;
 		}
 		_items = std::move(list);
-		_bar = { x0, 0.0F, total, h };
+		_bar = { x0, top, total, h };
 
 		/* the note: centred under the bar's row, the bar shown or not */
 		_noteRect = {};
 		if (!_note.empty())
 		{
 			const float w = std::ceil(measure(_note)) + 2.0F * pad;
-			_noteRect = { std::floor(std::max(0.0F, (_width - w) / 2.0F)), h + 2.0F * gap, w, h };
+			_noteRect = { left + std::floor(std::max(0.0F, (room - w) / 2.0F)),
+				          top + h + 2.0F * gap, w, h };
 		}
 
 		/* the screens: all of them first, then each, under the screens item */
@@ -262,13 +295,13 @@ namespace sdl::topbar
 		for (auto& item : menu)
 			widest = std::max(widest, std::ceil(measure(item.text)) + 2.0F * pad);
 		const auto& anchor = _items.front().rect;
-		float y = h + gap;
+		float y = top + h + gap;
 		for (auto& item : menu)
 		{
 			item.rect = { anchor.x, y, widest, h };
 			y += h;
 		}
-		_menuRect = { anchor.x, h + gap, widest, y - (h + gap) };
+		_menuRect = { anchor.x, top + h + gap, widest, y - (top + h + gap) };
 		_menuItems = std::move(menu);
 	}
 

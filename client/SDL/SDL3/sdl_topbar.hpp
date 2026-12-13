@@ -40,8 +40,10 @@ class SdlTopBarPainter
 	SdlTopBarPainter& operator=(const SdlTopBarPainter& other) = delete;
 	SdlTopBarPainter& operator=(SdlTopBarPainter&& other) = delete;
 
-	/** Draw onto the renderer's current target, whose size is width x height pixels. */
-	void draw(sdl::topbar::TopBar& bar, int width, int height, float scale);
+	/** Draw onto the renderer's current target, whose size is width x height pixels, inside
+	 * the window's safe insets (pixels). */
+	void draw(sdl::topbar::TopBar& bar, int width, int height, float scale, float safeLeft = 0.0F,
+	          float safeTop = 0.0F, float safeRight = 0.0F);
 
   private:
 	[[nodiscard]] bool ready(float scale);
@@ -56,6 +58,9 @@ class SdlTopBarPainter
 	TTF_TextEngine* _engine = nullptr;
 	TTF_Font* _font = nullptr;
 	float _scale = 0.0F;
+	/* below 1 while the bar is drawn smaller to fit (a phone held upright): kept between
+	 * frames, so the font changes size only when the room does */
+	float _fit = 1.0F;
 	std::unordered_map<std::string, TTF_Text*> _texts;
 	std::string _logged;
 };
