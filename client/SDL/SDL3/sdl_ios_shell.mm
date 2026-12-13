@@ -218,6 +218,11 @@ void tell(UIViewController *over, NSString *title, NSString *text)
 		[labels addObject:ns(sdl::shell::label(mode, state().lang))];
 	_mode = [[UISegmentedControl alloc] initWithItems:labels];
 	_mode.selectedSegmentIndex = modeIndex(_bookmark.transport);
+	/* "QUIC seulement" and "TCP seulement" fit a phone only when each segment takes what its
+	 * words need */
+	_mode.apportionsSegmentWidthsByContent = YES;
+	[_mode setTitleTextAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:13] }
+	                     forState:UIControlStateNormal];
 	[_mode addTarget:self
 	              action:@selector(modeChanged)
 	    forControlEvents:UIControlEventValueChanged];
@@ -584,7 +589,8 @@ bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, st
 			shellWindow.frame = scene.coordinateSpace.bounds;
 			shellList = [[FRDPListController alloc] initWithStyle:UITableViewStyleInsetGrouped];
 			shellNav = [[UINavigationController alloc] initWithRootViewController:shellList];
-			shellNav.navigationBar.prefersLargeTitles = YES;
+			/* the standard title: "Connexions enregistrées" does not fit a large one */
+			shellNav.navigationBar.prefersLargeTitles = NO;
 			shellWindow.rootViewController = shellNav;
 		}
 		else
