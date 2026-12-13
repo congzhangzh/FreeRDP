@@ -123,6 +123,12 @@ namespace sdl::topbar
 		explicit TopBar(bool pinned = false, Place place = Place::Centre);
 		/** The window's size in pixels and its display scale */
 		void setFrame(float width, float scale);
+		/** The window's safe insets in pixels (an iPhone's camera island, its rounded corners):
+		 * the bar, its note and its menu stay inside them. A desktop window has none */
+		void setSafe(float left, float top, float right);
+		/** After layout(): the bar's width over the room it has, above 1 when it does not fit
+		 * even with the short Info; the painter lays it out again at a smaller scale */
+		[[nodiscard]] float tooWide() const;
 		[[nodiscard]] Place place() const;
 		/** What a window draws: the window the pointer is in (the bar's) the bar when it is
 		 * shown, and the note; every other window, and a hidden bar without a note, nothing */
@@ -188,6 +194,10 @@ namespace sdl::topbar
 
 		State _state;
 		float _width = 0.0F;
+		float _safeLeft = 0.0F;
+		float _safeTop = 0.0F;
+		float _safeRight = 0.0F;
+		float _tooWide = 1.0F;
 		float _scale = 1.0F;
 		bool _open = false;
 		bool _pinned = false;

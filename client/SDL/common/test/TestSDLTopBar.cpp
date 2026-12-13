@@ -294,6 +294,54 @@ static int checkTouch()
 	return 0;
 }
 
+/* an iPhone: the bar stays out of the camera island and the rounded corners; upright it is too
+ * wide, the Info item is short and the painter is told by how much */
+static int checkSafeArea()
+{
+	State state = twoScreens();
+	state.touch = true;
+	state.live = "HEVC 4:2:0 10-bit - Kvazaar (sw) > libavcodec (sw)";
+	TopBar bar(true);
+	bar.setState(state);
+
+	/* landscape, 874 x 402 points, 3 pixels a point: 59 points of island side and corner */
+	bar.setFrame(2622.0F, 3.0F);
+	bar.setSafe(177.0F, 0.0F, 177.0F);
+	bar.layout(measure);
+	auto box = bar.bar();
+	CHECK((box.x >= 177.0F) && (box.x + box.w <= 2622.0F - 177.0F) && (box.y == 0.0F));
+	CHECK(bar.tooWide() <= 1.0F);
+
+	/* upright, 402 points wide, the island 59 points from the top */
+	bar.setFrame(1206.0F, 3.0F);
+	bar.setSafe(0.0F, 177.0F, 0.0F);
+	bar.note("a note", 0);
+	bar.layout(measure);
+	box = bar.bar();
+	CHECK(box.y == 177.0F);
+	for (const auto& item : bar.items())
+		CHECK(item.rect.y == 177.0F);
+	CHECK(find(bar, Action::Info)->text == "Info");
+	CHECK(std::fabs(bar.tooWide() - box.w / 1206.0F) < 0.001F);
+	CHECK(bar.noteRect().y > 177.0F);
+	/* a finger on an item, below the island, presses it */
+	const auto* view = find(bar, Action::View);
+	CHECK(bar.press(midX(view->rect), midY(view->rect), 0).action == Action::View);
+	/* the screens' menu opens under the bar, not under the island */
+	const auto* screens = find(bar, Action::Screens);
+	std::ignore = bar.press(midX(screens->rect), midY(screens->rect), 0);
+	bar.layout(measure);
+	CHECK(bar.menuOpen() && (bar.menu().y > 177.0F));
+
+	/* no safe insets (a desktop window): the long Info text, the bar at the top */
+	bar.setFrame(8000.0F, 1.0F);
+	bar.setSafe(0.0F, 0.0F, 0.0F);
+	bar.layout(measure);
+	CHECK(bar.bar().y == 0.0F);
+	CHECK(find(bar, Action::Info)->text == state.live);
+	return 0;
+}
+
 /* Disconnect asks once: a stray press never ends the session */
 static int checkDisconnect()
 {
@@ -492,7 +540,7 @@ int TestSDLTopBar(int argc, char* argv[])
 	(void)argv;
 	for (auto* check : { checkHidden, checkShown, checkNote, checkFullscreenReveal, checkHide,
 	                     checkItems, checkDisconnect, checkScreens, checkShortPair, checkNarrow,
-	                     checkEachWindow, checkPlaces, checkTouch })
+	                     checkEachWindow, checkPlaces, checkTouch, checkSafeArea })
 	{
 		const int rc = check();
 		if (rc != 0)
