@@ -223,6 +223,8 @@ class SdlContext
 	[[nodiscard]] bool drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects = {});
 	[[nodiscard]] bool minimizeAllWindows();
 	[[nodiscard]] int exitCode() const;
+	/** Why the session failed, in one line; empty when it ended normally (or by the user) */
+	[[nodiscard]] std::string endReason() const;
 	[[nodiscard]] SDL_PixelFormat pixelFormat() const;
 
 	[[nodiscard]] const SdlWindow* getWindowForId(SDL_WindowID id) const;
@@ -420,6 +422,7 @@ class SdlContext
 		Uint64 time = 0;
 	} _lastRelease;
 	int _exitCode = -1;
+	std::string _endReason;
 	std::atomic<bool> _rdpThreadRunning = false;
 	/* set by requestStop(), from a signal handler too: never cleared */
 	mutable std::atomic<bool> _stopRequested = false;
