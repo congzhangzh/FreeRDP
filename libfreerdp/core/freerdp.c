@@ -232,7 +232,12 @@ BOOL freerdp_connect(freerdp* instance)
 	else
 	{
 		status2 = CHANNEL_RC_OK;
-		if (freerdp_get_last_error(instance->context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED)
+		/* a transport mode the user named that could not be kept (rdpMetrics::TransportRefusal)
+		 * ends the connection: another try would only refuse again */
+		const rdpMetrics* metrics = instance->context->metrics;
+		const BOOL refused = metrics && (metrics->TransportRefusal[0] != '\0');
+		if (!refused &&
+		    (freerdp_get_last_error(instance->context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED))
 			status = freerdp_reconnect(instance);
 		else
 			goto freerdp_connect_finally;

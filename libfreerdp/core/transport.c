@@ -682,6 +682,12 @@ void transport_set_tunnel_name(rdpTransport* transport, const char* tunnel)
 	else
 		(void)_snprintf(name, size, "%s%s", tunnel, suffix); /* a main connection without a name */
 	WLog_Print(transport->log, WLOG_INFO, "the connection runs over %s", name);
+	/* a named mode: the same line as at connect, so a reader of the log (an app) sees the
+	 * transport change when RDP-UDP comes up or goes away */
+	const UINT32 mode = transport_mode(transport);
+	if (mode != FREERDP_TRANSPORT_MODE_UNSET)
+		WLog_Print(transport->log, WLOG_INFO, "transport: asked %s, got %s",
+		           freerdp_transport_mode_name(mode), name);
 }
 
 static BOOL transport_has_name(rdpTransport* transport)

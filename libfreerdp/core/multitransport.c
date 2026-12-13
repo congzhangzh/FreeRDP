@@ -717,8 +717,9 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
 				const char* hostname =
 				    freerdp_settings_get_string(settings, FreeRDP_ServerHostname);
 				transport_refuse(multi->rdp->transport,
-				                 "TCP + RDP-UDP: the RDP-UDP tunnel to %s:%" PRIu32
-				                 " could not be set up (UDP blocked on the way?)",
+				                 "TCP + RDP-UDP: the server asked for RDP-UDP, but no tunnel to "
+				                 "%s:%" PRIu32 " could be set up (UDP blocked on the way, or "
+				                 "nothing serving UDP there?)",
 				                 hostname ? hostname : "?",
 				                 freerdp_settings_get_uint32(settings, FreeRDP_ServerPort));
 				multi->endedConnection = TRUE;
