@@ -51,6 +51,19 @@ namespace sdl::shell
 				{ "Cancel", { "取消", "キャンセル", "Annuler" } },
 				{ "Certificate", { "证书", "証明書", "Certificat" } },
 				{ "OK", { "确定", "OK", "OK" } },
+				{ "Graphics codec",
+				  { "图形编解码器", "グラフィックコーデック", "Codec graphique" } },
+				{ "Automatic", { "自动", "自動", "Automatique" } },
+				{ "10-bit", { "10 位", "10 ビット", "10 bits" } },
+				{ "8-bit", { "8 位", "8 ビット", "8 bits" } },
+				/* the second sentence of the desktop list's help line, which the phone's one
+				 * choice keeps (its first is about the list's order) */
+				{ "4:4:4 keeps coloured text sharp; 10-bit gives smoother gradients.",
+				  { "4:4:4 让彩色文字清晰；10 位让渐变更平滑。",
+				    "4:4:4 は色付きの文字をくっきりさせ、10 "
+				    "ビットはグラデーションをなめらかにします。",
+				    "Le 4:4:4 garde le texte en couleur net ; le 10 bits donne des dégradés plus "
+				    "doux." } },
 				/* new with the phone's list */
 				{ "Paste link", { "粘贴链接", "リンクを貼り付け", "Coller le lien" } },
 				{ "The server's certificate SHA-256 (optional)",
@@ -346,7 +359,174 @@ namespace sdl::shell
 #if defined(WITH_RDPEUDP)
 		build.udp = true;
 #endif
+#if defined(WITH_GFX_AZURE)
+		build.hevc = true;
+#endif
+#if defined(WITH_GFX_AV1)
+		build.av1 = true;
+#endif
+#if defined(WITH_GFX_AV2)
+		build.av2 = true;
+#endif
+		build.h264 = true; /* the GFX channel leaves AVC out where nothing decodes it */
 		return build;
+	}
+
+	namespace
+	{
+		struct CodecInfo
+		{
+			Codec codec;
+			const char* id;   /* the desktop's codec_list.py ids */
+			const char* name; /* and its NAMES */
+		};
+		constexpr std::array<CodecInfo, 6> kCodecs = { {
+			{ Codec::Hevc, "hevc", "HEVC" },
+			{ Codec::Av1, "av1", "AV1" },
+			{ Codec::Av2, "av2", "AV2" },
+			{ Codec::H264, "h264", "H.264" },
+			{ Codec::Progressive, "progressive", "RemoteFX progressive" },
+			{ Codec::Rfx, "rfx", "RemoteFX" },
+		} };
+
+		const CodecInfo& infoOf(Codec codec)
+		{
+			for (const auto& info : kCodecs)
+				if (info.codec == codec)
+					return info;
+			return kCodecs[0];
+		}
+
+		bool built(Codec codec, const Build& build)
+		{
+			switch (codec)
+			{
+				case Codec::Hevc:
+					return build.hevc;
+				case Codec::Av1:
+					return build.av1;
+				case Codec::Av2:
+					return build.av2;
+				case Codec::H264:
+					return build.h264;
+				default:
+					return true;
+			}
+		}
+	} // namespace
+
+	bool hasColour(Codec codec)
+	{
+		return (codec == Codec::Hevc) || (codec == Codec::Av1) || (codec == Codec::Av2) ||
+		       (codec == Codec::H264);
+	}
+
+	bool hasBits(Codec codec)
+	{
+		return codec == Codec::Hevc;
+	}
+
+	std::vector<Graphics> forms(const Build& build)
+	{
+		std::vector<Graphics> out;
+		for (const auto& info : kCodecs)
+		{
+			if (!built(info.codec, build))
+				continue;
+			out.push_back({ info.codec, true, Bits::Auto });
+			if (hasColour(info.codec))
+				out.push_back({ info.codec, false, Bits::Auto });
+		}
+		return out;
+	}
+
+	std::string formName(const Graphics& graphics)
+	{
+		std::string name = infoOf(graphics.codec).name;
+		if (hasColour(graphics.codec))
+			name += graphics.i444 ? " 4:4:4" : " 4:2:0";
+		return name;
+	}
+
+	std::string bitsName(Bits bits, Lang lang)
+	{
+		switch (bits)
+		{
+			case Bits::Ten:
+				return word("10-bit", lang);
+			case Bits::Eight:
+				return word("8-bit", lang);
+			default:
+				return word("Automatic", lang);
+		}
+	}
+
+	std::string gfxValue(const Graphics& graphics)
+	{
+		const std::string chroma = graphics.i444 ? "i444" : "i420";
+		switch (graphics.codec)
+		{
+			case Codec::Hevc:
+				return "HEVC:" + chroma +
+				       ((graphics.bits == Bits::Ten)     ? ":10"
+				        : (graphics.bits == Bits::Eight) ? ":8"
+				                                         : "");
+			case Codec::Av1:
+				return "AV1:" + chroma;
+			case Codec::Av2:
+				return "AV2:" + chroma;
+			case Codec::H264:
+				return graphics.i444 ? "AVC444,AVC420" : "AVC420";
+			case Codec::Progressive:
+				return "progressive";
+			case Codec::Rfx:
+			default:
+				return "RFX";
+		}
+	}
+
+	std::string formWord(const Graphics& graphics)
+	{
+		const char* bits = (graphics.bits == Bits::Ten)     ? "10"
+		                   : (graphics.bits == Bits::Eight) ? "8"
+		                                                    : "auto";
+		return std::string(infoOf(graphics.codec).id) + (graphics.i444 ? ":i444:" : ":i420:") +
+		       bits;
+	}
+
+	bool formOf(const std::string& word, Graphics& graphics)
+	{
+		const auto a = word.find(':');
+		const auto b = (a == std::string::npos) ? a : word.find(':', a + 1);
+		if (b == std::string::npos)
+			return false;
+		const std::string id = word.substr(0, a);
+		const std::string chroma = word.substr(a + 1, b - a - 1);
+		const std::string bits = word.substr(b + 1);
+		Graphics out;
+		bool found = false;
+		for (const auto& info : kCodecs)
+			if (id == info.id)
+			{
+				out.codec = info.codec;
+				found = true;
+			}
+		if (!found || ((chroma != "i444") && (chroma != "i420")))
+			return false;
+		if (bits == "auto")
+			out.bits = Bits::Auto;
+		else if (bits == "10")
+			out.bits = Bits::Ten;
+		else if (bits == "8")
+			out.bits = Bits::Eight;
+		else
+			return false;
+		/* a form without colour or depth is kept in its one shape */
+		out.i444 = !hasColour(out.codec) || (chroma == "i444");
+		if (!hasBits(out.codec))
+			out.bits = Bits::Auto;
+		graphics = out;
+		return true;
 	}
 
 	std::string refusal(Transport mode, const Build& build, Lang lang)
@@ -515,6 +695,7 @@ namespace sdl::shell
 		if (!password.empty())
 			out.push_back("/p:" + password);
 		out.push_back(std::string("/transport:") + modeWord(bookmark.transport));
+		out.push_back("/gfx:" + gfxValue(bookmark.graphics));
 		if (!bookmark.pin.empty())
 			out.push_back("/cert:fingerprint:sha256:" + bookmark.pin);
 		else
@@ -529,7 +710,8 @@ namespace sdl::shell
 			     { "port", std::to_string(bookmark.port) },
 			     { "user", bookmark.user },
 			     { "pin", bookmark.pin },
-			     { "transport", modeWord(bookmark.transport) } };
+			     { "transport", modeWord(bookmark.transport) },
+			     { "gfx", formWord(bookmark.graphics) } };
 	}
 
 	bool fromFields(const Fields& fields, Bookmark& bookmark)
@@ -547,6 +729,8 @@ namespace sdl::shell
 			out.pin.clear();
 		if (!modeOf(get("transport"), out.transport))
 			out.transport = Transport::Auto;
+		if (!formOf(get("gfx"), out.graphics))
+			out.graphics = Graphics{};
 		uint16_t port = 0;
 		if (portOf(get("port"), port))
 			out.port = port;
