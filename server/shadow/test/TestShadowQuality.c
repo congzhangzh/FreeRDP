@@ -224,6 +224,16 @@ static void test_refine(void)
 	shadow_quality_frame_out(&q, t);
 	check("not while the screen moves", !shadow_quality_refine_due(&q, grids, 2, t + 100 * MS));
 	check("when still", shadow_quality_refine_due(&q, grids, 2, t + 300 * MS));
+	/* a clock ticking every 100 ms: never still, yet a refine every second */
+	for (UINT64 ms = 100; ms <= 900; ms += 100)
+		shadow_quality_frame_out(&q, t + ms * MS);
+	check("busy, < 1 s: no refine", !shadow_quality_refine_due(&q, grids, 2, t + 950 * MS));
+	shadow_quality_frame_out(&q, t + 1000 * MS);
+	check("busy, 1 s: a refine", shadow_quality_refine_due(&q, grids, 2, t + 1050 * MS));
+	shadow_quality_refine_out(&q, t + 1050 * MS);
+	shadow_quality_frame_out(&q, t + 1100 * MS);
+	check("just refined: not again", !shadow_quality_refine_due(&q, grids, 2, t + 1150 * MS));
+	shadow_quality_frame_out(&q, t);
 
 	/* 29 -> 13: 50 x 2^(-13/16) = 28 B a block; 11875 / 28 = 424 blocks a picture */
 	UINT32 rounds = 0;

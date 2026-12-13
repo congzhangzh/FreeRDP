@@ -2480,7 +2480,9 @@ static void shadow_client_quality_done(rdpShadowClient* client, BOOL frameOut)
 	rdpShadowEncoder* main = client->encoder;
 	WINPR_ASSERT(main);
 	const UINT64 now = winpr_GetTickCount64NS();
-	if (frameOut)
+	if (frameOut && main->refineRound)
+		shadow_quality_refine_out(&main->quality, now);
+	else if (frameOut)
 		shadow_quality_frame_out(&main->quality, now);
 	if (main->roundMapped && frameOut)
 	{

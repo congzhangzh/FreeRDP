@@ -48,6 +48,8 @@
 #define SHADOW_QUALITY_FRAME_MS_DEFAULT 500u
 /* the screen still this long (no frame out) before a refine */
 #define SHADOW_QUALITY_REFINE_QUIET_MS 300u
+/* a screen that never stops changing (a clock, a cursor's blink) still gets a refine this often */
+#define SHADOW_QUALITY_REFINE_EVERY_MS 1000u
 #define SHADOW_QUALITY_CAP_SAMPLES 16u
 #define SHADOW_QUALITY_CAP_MIN_BYTES 16000u /* a smaller frame's time is mostly the round trip's \
 	                                         */
@@ -79,7 +81,8 @@ typedef struct
 	 * an eighth of the screen) */
 	UINT64 blockBytes[2];
 	BOOL learned[2];
-	UINT64 lastFrameNs; /* the last frame out, 0: none */
+	UINT64 lastFrameNs;  /* the last frame out, 0: none */
+	UINT64 lastRefineNs; /* the last refine frame out, 0: none */
 } SHADOW_QUALITY;
 
 #ifdef __cplusplus
@@ -167,6 +170,9 @@ extern "C"
 
 	/** a frame went out (any frame: a refine waits for a quiet screen) */
 	FREERDP_LOCAL void shadow_quality_frame_out(SHADOW_QUALITY* q, UINT64 tickNs);
+
+	/** a refine frame went out (it counts as a frame out too) */
+	FREERDP_LOCAL void shadow_quality_refine_out(SHADOW_QUALITY* q, UINT64 tickNs);
 
 #ifdef __cplusplus
 }

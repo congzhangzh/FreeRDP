@@ -314,8 +314,11 @@ BOOL shadow_quality_refine_due(const SHADOW_QUALITY* q, SHADOW_QUALITY_GRID* con
 	WINPR_ASSERT(q);
 	if (q->frameMs == 0)
 		return FALSE;
-	if ((q->lastFrameNs != 0) &&
-	    (tickNs - q->lastFrameNs < SHADOW_QUALITY_REFINE_QUIET_MS * 1000000ull))
+	/* a still screen, or a screen that keeps changing and had no refine for a while */
+	const BOOL still = (q->lastFrameNs == 0) ||
+	                   (tickNs - q->lastFrameNs >= SHADOW_QUALITY_REFINE_QUIET_MS * 1000000ull);
+	const BOOL starved = (tickNs - q->lastRefineNs >= SHADOW_QUALITY_REFINE_EVERY_MS * 1000000ull);
+	if (!still && !starved)
 		return FALSE;
 	for (UINT32 i = 0; i < count; i++)
 	{
@@ -383,5 +386,15 @@ RECTANGLE_16 shadow_quality_grid_rect(const SHADOW_QUALITY_GRID* g, UINT32 i, UI
 void shadow_quality_frame_out(SHADOW_QUALITY* q, UINT64 tickNs)
 {
 	WINPR_ASSERT(q);
+	q->lastFrameNs = tickNs;
+	/* the refine clock starts at the first frame */
+	if (q->lastRefineNs == 0)
+		q->lastRefineNs = tickNs;
+}
+
+void shadow_quality_refine_out(SHADOW_QUALITY* q, UINT64 tickNs)
+{
+	WINPR_ASSERT(q);
+	q->lastRefineNs = tickNs;
 	q->lastFrameNs = tickNs;
 }
