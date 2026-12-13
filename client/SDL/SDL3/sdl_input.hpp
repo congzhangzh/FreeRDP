@@ -76,7 +76,7 @@ class sdlInput
 	                                           uint32_t fallback = SDL_SCANCODE_UNKNOWN);
 
   private:
-	bool _unicodeRefusedTold = false; /* the server takes no Unicode: said once */
+	bool _keylessTold = false; /* a character without a key was typed: said once */
 	[[nodiscard]] static std::list<std::string> tokenize(const std::string& data,
 	                                                     const std::string& delimiter = ",");
 	[[nodiscard]] static bool extract(const std::string& token, uint32_t& key, uint32_t& value);
