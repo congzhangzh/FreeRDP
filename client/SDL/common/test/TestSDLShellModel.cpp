@@ -186,12 +186,83 @@ static int checkArgs()
 	/* a pin: only that certificate, anything else refused before the login */
 	CHECK(has(a, std::string("/cert:fingerprint:sha256:") + kPin));
 	CHECK(!hasPrefix(a, "/cert:tofu"));
-	/* the graphics form is always passed, as chosen: HEVC 4:4:4 unless the user picked another */
-	CHECK(has(a, "/gfx:HEVC:i444"));
-	b.graphics = { Codec::Hevc, true, Bits::Ten };
-	CHECK(has(args(b, ""), "/gfx:HEVC:i444:10"));
-	b.graphics = { Codec::Hevc, false, Bits::Eight };
-	CHECK(has(args(b, ""), "/gfx:HEVC:i420:8"));
+	/* the codec list: the ticked rows in order, by name, kept (strict), nothing else */
+	CHECK(hasPrefix(a, "/gfx:"));
+	CHECK(has(a, "+gfx-codec-strict"));
+	b.codecs = { { { Codec::Hevc, false, Bits::Ten }, true },
+		         { { Codec::H264, false, Bits::Auto }, false },
+		         { { Codec::Hevc, true, Bits::Ten }, true } };
+	a = args(b, "");
+	CHECK(has(a, "/gfx:HEVC:i420:10,HEVC:i444:10"));
+	/* the desktop's other fields, as its build_args() passes them */
+	CHECK(!hasPrefix(a, "/d:"));
+	CHECK(!has(a, "+sdl-info"));
+	CHECK(has(a, "+clipboard"));
+	CHECK(has(a, "/sound"));
+	CHECK(!has(a, "/microphone"));
+	CHECK(!hasPrefix(a, "/log-level:"));
+	b.domain = "LAB";
+	b.stats = true;
+	b.clipboard = false;
+	b.sound = false;
+	b.microphone = true;
+	b.logLevel = "DEBUG";
+	a = args(b, "");
+	CHECK(has(a, "/d:LAB"));
+	CHECK(has(a, "+sdl-info") && has(a, "+astats"));
+	CHECK(has(a, "-clipboard"));
+	CHECK(!has(a, "/sound"));
+	CHECK(has(a, "/microphone"));
+	CHECK(has(a, "/log-level:DEBUG"));
+	return 0;
+}
+
+/* The phone's codec list: hardware forms only, 4:2:0 first and 4:4:4 later (Boss Cong) */
+static int checkCodecList()
+{
+	Build build;
+	build.h264 = true;
+	build.hevc = true;
+	auto rows = defaultCodecs(build);
+	CHECK(rows.size() == 3);
+	CHECK(gfxList(rows) == "HEVC:i420:10,AVC420,HEVC:i444:10");
+	CHECK(rowName(rows[0].form, Lang::En) == "HEVC 4:2:0 10-bit");
+	CHECK(rowName(rows[1].form, Lang::En) == "H.264 4:2:0");
+	CHECK(rowName(rows[2].form, Lang::Fr) == "HEVC 4:4:4 10 bits");
+	build.av1 = true;
+	rows = defaultCodecs(build);
+	CHECK(rows.size() == 4);
+	CHECK(gfxList(rows) == "HEVC:i420:10,AV1:i420,AVC420,HEVC:i444:10");
+	/* never offered on the phone: AV2, AV1 4:4:4, H.264 4:4:4 */
+	build.av2 = true;
+	CHECK(gfxList(defaultCodecs(build)) == "HEVC:i420:10,AV1:i420,AVC420,HEVC:i444:10");
+
+	/* kept as the desktop's gfx_order, both ways; the order and the ticks survive */
+	build = Build{};
+	build.h264 = true;
+	build.hevc = true;
+	rows = { { { Codec::Hevc, true, Bits::Ten }, true },
+		     { { Codec::H264, false, Bits::Auto }, false },
+		     { { Codec::Hevc, false, Bits::Ten }, true } };
+	CHECK(orderWord(rows) == "hevc:on:i444:10,h264:off:i420:auto,hevc:on:i420:10");
+	auto back = orderOf(orderWord(rows), build);
+	CHECK(back.size() == 3);
+	CHECK(gfxList(back) == "HEVC:i444:10,HEVC:i420:10");
+	CHECK(!back[1].on);
+	/* unknown, damaged, doubled or not listed on the phone: dropped; the missing rows come
+	 * back at the end, unticked */
+	back = orderOf("av2:on:i420:auto,hevc:on:i444:10,x,hevc:maybe:i420:10,hevc:on:i444:10", build);
+	CHECK(back.size() == 3);
+	CHECK(gfxList(back) == "HEVC:i444:10");
+	CHECK((back[1].form.codec == Codec::Hevc) && !back[1].form.i444 && !back[1].on);
+	CHECK((back[2].form.codec == Codec::H264) && !back[2].on);
+	/* nothing readable: the Default order */
+	CHECK(gfxList(orderOf("", build)) == gfxList(defaultCodecs(build)));
+	CHECK(gfxList(orderOf("garbage", build)) == gfxList(defaultCodecs(build)));
+	/* none ticked: no list at all (Connect refuses) */
+	for (auto& row : rows)
+		row.on = false;
+	CHECK(gfxList(rows).empty());
 	return 0;
 }
 
@@ -258,7 +329,15 @@ static int checkFields()
 	a.user = "cong";
 	a.pin = kPin;
 	a.transport = Transport::TcpUdp;
-	a.graphics = { Codec::H264, false, Bits::Auto };
+	a.domain = "LAB";
+	a.stats = true;
+	a.clipboard = false;
+	a.microphone = true;
+	a.logLevel = "WARN";
+	a.rememberPassword = false;
+	a.codecs = defaultCodecs(thisBuild());
+	if (!a.codecs.empty())
+		a.codecs.front().on = false;
 
 	const auto fields = fieldsOf(a);
 	CHECK(fields.count("password") == 0);
@@ -270,7 +349,13 @@ static int checkFields()
 	CHECK(back.user == "cong");
 	CHECK(back.pin == kPin);
 	CHECK(back.transport == Transport::TcpUdp);
-	CHECK((back.graphics.codec == Codec::H264) && !back.graphics.i444);
+	CHECK(back.domain == "LAB");
+	CHECK(back.stats && !back.clipboard && back.sound && back.microphone);
+	CHECK(back.logLevel == "WARN");
+	CHECK(!back.rememberPassword);
+	CHECK(orderWord(back.codecs) == orderWord(a.codecs));
+	CHECK(fields.at("gfx") == gfxList(a.codecs));
+	CHECK(fields.at("stats") == "true");
 	CHECK(title(back) == a.name);
 
 	/* damaged fields: put right, never a crash; no host: not a bookmark */
@@ -280,8 +365,11 @@ static int checkFields()
 	CHECK(back.port == 3388);
 	CHECK(back.transport == Transport::Auto);
 	CHECK(back.pin.empty());
-	/* saved before the codec choice: the app's default, HEVC 4:4:4 */
-	CHECK((back.graphics.codec == Codec::Hevc) && back.graphics.i444);
+	/* saved before the codec list: the Default order; the switches keep their defaults */
+	CHECK(orderWord(back.codecs) == orderWord(defaultCodecs(thisBuild())));
+	CHECK(!back.stats && back.clipboard && back.sound && !back.microphone);
+	CHECK(back.logLevel == "(default)");
+	CHECK(back.rememberPassword);
 	CHECK(title(back) == "h");
 	CHECK(!fromFields({ { "host", "  " } }, back));
 	CHECK(!fromFields({}, back));
@@ -303,6 +391,8 @@ int TestSDLShellModel(int argc, char* argv[])
 	if (checkLink() != 0)
 		return -1;
 	if (checkArgs() != 0)
+		return -1;
+	if (checkCodecList() != 0)
 		return -1;
 	if (checkGraphics() != 0)
 		return -1;
