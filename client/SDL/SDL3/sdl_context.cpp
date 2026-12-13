@@ -2012,6 +2012,37 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 	return true;
 }
 
+sdl::touch::Gestures& SdlContext::touchGestures()
+{
+	return _touchGestures;
+}
+
+bool SdlContext::toggleScreenKeyboard(SDL_WindowID id)
+{
+	auto* window = getWindowForId(id);
+	if (!window && !_windows.empty())
+		window = &_windows.begin()->second;
+	if (!window)
+		return true;
+	auto* w = window->window();
+	if (SDL_TextInputActive(w))
+	{
+		WLog_Print(_log, WLOG_INFO, "keyboard: hidden");
+		return SDL_StopTextInput(w);
+	}
+	/* typed as on a desktop keyboard: no capital letter or correction the user did not type,
+	 * Return is a key (it does not close the keyboard) */
+	auto props = SDL_CreateProperties();
+	SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_TEXT);
+	SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
+	SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
+	SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, true);
+	const bool rc = SDL_StartTextInputWithProperties(w, props);
+	SDL_DestroyProperties(props);
+	WLog_Print(_log, rc ? WLOG_INFO : WLOG_WARN, "keyboard: %s", rc ? "shown" : SDL_GetError());
+	return true;
+}
+
 SdlWindow* SdlContext::overlayWindow()
 {
 	/* RemoteApp windows are the server's, so v1 has no overlay there */
@@ -2262,6 +2293,7 @@ bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
 		case Action::Pin:
 			WLog_Print(_log, WLOG_INFO, "top bar: %s", _topBar->pinned() ? "pinned" : "unpinned");
 			return true;
+
 		case Action::Screen:
 		{
 			std::vector<uint32_t> numbers;
@@ -2885,6 +2917,18 @@ bool SdlContext::handleEvent(const SDL_TouchFingerEvent& ev)
 	removeScaling(ev.windowID, copy.tfinger.dx, copy.tfinger.dy, true);
 	removeScaling(ev.windowID, copy.tfinger.x, copy.tfinger.y);
 	applyMonitorOffset(copy.tfinger.windowID, copy.tfinger.x, copy.tfinger.y);
+	/* the gestures' distances are a finger's, in points: the session's pixels per point */
+	if (auto* window = getWindowForId(ev.windowID))
+	{
+		float ppx = SDL_GetWindowPixelDensity(window->window());
+		float ppy = 0.0F;
+		if (ppx <= 0.0F)
+			ppx = 1.0F;
+		removeScaling(ev.windowID, ppx, ppy, true);
+		sdl::touch::Config config;
+		config.pixelsPerPoint = (ppx > 0.0F) ? ppx : 1.0F;
+		_touchGestures.setConfig(config);
+	}
 	return SdlTouch::handleEvent(this, copy.tfinger);
 }
 
@@ -3250,6 +3294,13 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
 		{
 			const auto& cev = ev.key;
 			return getInputChannelContext().handleEvent(cev);
+		}
+		case SDL_EVENT_TEXT_INPUT:
+		{
+			/* a session window's own text input: the on-screen keyboard (not a dialog's) */
+			if (!getWindowForId(ev.text.windowID))
+				return true;
+			return getInputChannelContext().handleEvent(ev.text);
 		}
 		default:
 			return true;
