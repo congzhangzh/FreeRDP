@@ -89,6 +89,14 @@ set(SRCS
     sdl_x11.cpp
 )
 
+if(IOS)
+  # the iPhone and iPad keyboard: UIKit, so Objective-C++. Compiled as C++ by clang in its
+  # Objective-C++ mode: enable_language(OBJCXX) in this directory leaves the generator without
+  # the language's rules elsewhere ("CMAKE_OBJCXX_COMPILE_OBJECT" missing).
+  list(APPEND SRCS sdl_ios.hpp sdl_ios.mm)
+  set_source_files_properties(sdl_ios.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++")
+endif()
+
 # Native X11 helpers for RAIL (_NET_WM_MOVERESIZE, compositor detection); no-op stubs without libX11.
 set(SDL_X11_NATIVE OFF)
 if(NOT WIN32 AND NOT APPLE)

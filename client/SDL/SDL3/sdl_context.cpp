@@ -24,6 +24,9 @@
 #include <tuple>
 
 #include "sdl_context.hpp"
+#if defined(SDL_PLATFORM_IOS)
+#include "sdl_ios.hpp"
+#endif
 #include "sdl_quic_notice.hpp"
 #include "sdl_config.hpp"
 #include "sdl_channels.hpp"
@@ -2060,7 +2063,20 @@ bool SdlContext::toggleScreenKeyboard(SDL_WindowID id)
 	SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, true);
 	const bool rc = SDL_StartTextInputWithProperties(w, props);
 	SDL_DestroyProperties(props);
-	WLog_Print(_log, rc ? WLOG_INFO : WLOG_WARN, "keyboard: %s", rc ? "shown" : SDL_GetError());
+	if (!rc)
+	{
+		WLog_Print(_log, WLOG_WARN, "keyboard: %s", SDL_GetError());
+		return true;
+	}
+#if defined(SDL_PLATFORM_IOS)
+	/* raw keys only: the remote computer's own input method composes Chinese or Japanese */
+	const auto language = sdl::ios::rawKeyboard(w);
+	WLog_Print(_log, language.empty() ? WLOG_WARN : WLOG_INFO, "keyboard: shown, %s",
+	           language.empty() ? "SDL's text field not found: the phone's own keyboard"
+	                            : ("raw (ASCII), " + language).c_str());
+#else
+	WLog_Print(_log, WLOG_INFO, "keyboard: shown");
+#endif
 	return true;
 }
 
