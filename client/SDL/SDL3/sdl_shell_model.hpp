@@ -85,6 +85,12 @@ namespace sdl::shell
 	[[nodiscard]] std::string didNotConnect(const std::string& name, const std::string& why,
 	                                        Lang lang);
 
+	/** Why a pinned server was refused: it showed another certificate (its SHA-256) */
+	[[nodiscard]] std::string certNotPinned(const std::string& sha256, Lang lang);
+	/** Why a server trusted on first use was refused: its certificate changed */
+	[[nodiscard]] std::string certChanged(const std::string& was, const std::string& now,
+	                                      Lang lang);
+
 	/** The name shown in the list: the bookmark's name, or its host */
 	[[nodiscard]] std::string title(const Bookmark& bookmark);
 
@@ -100,8 +106,9 @@ namespace sdl::shell
 
 	/** The command line of a connection (without the program name). The certificate is
 	 * checked before the user name or password leaves the phone: with a pin only that
-	 * certificate passes; without one the first is trusted and a changed one is refused. A
-	 * dialog cannot open on iOS, so nothing ever asks. */
+	 * certificate passes; without one the first is trusted (tofu) and a changed one is refused.
+	 * No deny: the client's own certificate callbacks refuse, never ask, and say why with the
+	 * SHA-256 the server showed (deny would refuse before them, without a word). */
 	[[nodiscard]] std::vector<std::string> args(const Bookmark& bookmark,
 	                                            const std::string& password);
 
