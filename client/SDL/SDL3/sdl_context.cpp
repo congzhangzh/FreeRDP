@@ -2144,6 +2144,9 @@ void SdlContext::topBarState()
 	state.live = sdl::topbar::shortPair(info.live);
 	state.screens = info.screens;
 	state.screensTold = !info.screens.empty();
+	state.touch = sdl::hidpi::onMobile;
+	if (auto* host = topBarHost())
+		state.keyboard = SDL_TextInputActive(host->window());
 	_topBar->setState(std::move(state));
 }
 
@@ -2277,6 +2280,37 @@ bool SdlContext::topBarButton(const SDL_MouseButtonEvent& ev)
 	return rc;
 }
 
+bool SdlContext::topBarFinger(const SDL_TouchFingerEvent& ev, float x, float y)
+{
+	if (!_topBar)
+		return false;
+	if (ev.type != SDL_EVENT_FINGER_DOWN)
+	{
+		const bool ours = _topBarFingers.count(ev.fingerID) != 0;
+		if (ours && (ev.type != SDL_EVENT_FINGER_MOTION))
+			_topBarFingers.erase(ev.fingerID);
+		return ours;
+	}
+	topBarAttach(ev.windowID);
+	if (ev.windowID != _topBarWindow)
+		return false;
+	if (!_topBar->takes(x, y))
+	{
+		/* a touch on the session closes an open list or question, and goes on */
+		if (_topBar->press(x, y, SDL_GetTicks()).redraw)
+			topBarRedraw();
+		return false;
+	}
+	_topBarFingers.insert(ev.fingerID);
+	const auto click = _topBar->press(x, y, SDL_GetTicks());
+	const bool rc = topBarRun(click);
+	topBarRedraw();
+	topBarSchedule();
+	if (!rc)
+		WLog_Print(_log, WLOG_WARN, "top bar: the touch's action failed");
+	return true;
+}
+
 bool SdlContext::sendCtrlAltDel()
 {
 	auto* input = context()->input;
@@ -2321,7 +2355,9 @@ bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
 		case Action::Pin:
 			WLog_Print(_log, WLOG_INFO, "top bar: %s", _topBar->pinned() ? "pinned" : "unpinned");
 			return true;
-
+		case Action::Keyboard:
+			WLog_Print(_log, WLOG_INFO, "top bar: keyboard");
+			return toggleScreenKeyboard(_topBarWindow);
 		case Action::Screen:
 		{
 			std::vector<uint32_t> numbers;
@@ -2941,6 +2977,9 @@ bool SdlContext::handleEvent(const SDL_TouchFingerEvent& ev)
 	SDL_Event copy{};
 	copy.tfinger = ev;
 	if (!eventToPixelCoordinates(ev.windowID, copy))
+		return true;
+	/* in the window's pixels, as the bar lays itself out */
+	if (topBarFinger(ev, copy.tfinger.x, copy.tfinger.y))
 		return true;
 	removeScaling(ev.windowID, copy.tfinger.dx, copy.tfinger.dy, true);
 	removeScaling(ev.windowID, copy.tfinger.x, copy.tfinger.y);
