@@ -57,10 +57,7 @@ namespace sdl::shell
 		Eight
 	};
 
-	/** The ONE graphics form the user chose, passed as it is (/gfx:HEVC:i444...): the choice is
-	 * the user's and explicit; FreeRDP's own default never decides it. HEVC 4:4:4 at the best
-	 * depth is the app's default (Boss Cong, 2026-12-13: "hevc 444 is must"), the form that
-	 * keeps coloured text sharp on a phone and on a monitor it drives. */
+	/** One graphics form: a codec, its colour (4:4:4 or 4:2:0) and, for HEVC, its bit depth */
 	struct Graphics
 	{
 		Codec codec = Codec::Hevc;
@@ -76,17 +73,37 @@ namespace sdl::shell
 		Fr
 	};
 
-	/** A saved connection. The password is never kept: it is asked at every connect. */
+	/** A row of the codec list: the desktop's list (rdp-kit-client codec_list.py), ticked rows
+	 * offered in the list's order and passed by name (/gfx:<the ticked forms>, no hidden
+	 * fallback). The phone lists only the forms it decodes in hardware (Boss Cong, 2026-12-13:
+	 * "all hardware supported and modern codec, 420 first and 444 later"). */
+	struct CodecRow
+	{
+		Graphics form;
+		bool on = true;
+	};
+
+	/** A saved connection, with the desktop's fields that a phone can use (rdp-kit-client
+	 * app.py FIELDS). The password is never one: the system keyring keeps it, or it is asked. */
 	struct Bookmark
 	{
 		std::string name;
 		std::string host;
 		uint16_t port = 3388;
 		std::string user;
+		std::string domain;
 		/** the RDP server certificate's SHA-256, 64 lowercase hex digits, or empty */
 		std::string pin;
 		Transport transport = Transport::Auto;
-		Graphics graphics;
+		/** the codec list; empty means the phone's Default order */
+		std::vector<CodecRow> codecs;
+		bool stats = false;
+		bool clipboard = true;
+		bool sound = true;
+		bool microphone = false;
+		/** "(default)", or a FreeRDP log level: OFF FATAL ERROR WARN INFO DEBUG TRACE */
+		std::string logLevel = "(default)";
+		bool rememberPassword = true;
 	};
 
 	/** What this client was built with */
@@ -119,6 +136,22 @@ namespace sdl::shell
 	/** The forms offered in the list, those this build decodes, in the desktop list's order
 	 * (HEVC, AV1, AV2, H.264, RemoteFX progressive, RemoteFX; 4:4:4 before 4:2:0) */
 	[[nodiscard]] std::vector<Graphics> forms(const Build& build);
+	/** The phone's codec list in its Default order, every row ticked: HEVC 4:2:0 10-bit, AV1
+	 * 4:2:0 (where built), H.264 4:2:0 (for Microsoft's servers), HEVC 4:4:4 10-bit. Only forms
+	 * the phone decodes in hardware: no AV2, no AV1 4:4:4, no H.264 4:4:4. */
+	[[nodiscard]] std::vector<CodecRow> defaultCodecs(const Build& build);
+	/** The list as kept: the bookmark's rows, or the Default order when it has none */
+	[[nodiscard]] std::vector<CodecRow> codecsOf(const Bookmark& bookmark, const Build& build);
+	/** A row's name: "HEVC 4:2:0 10-bit", "H.264 4:2:0" (the depth in the language) */
+	[[nodiscard]] std::string rowName(const Graphics& graphics, Lang lang);
+	/** What follows /gfx: the ticked rows in order, as the desktop's gfx_value() joins them;
+	 * "" when none is ticked (Connect refuses) */
+	[[nodiscard]] std::string gfxList(const std::vector<CodecRow>& rows);
+	/** The list as the desktop's gfx_order keeps it: <id>:<on|off>:<i444|i420>:<auto|10|8>,... */
+	[[nodiscard]] std::string orderWord(const std::vector<CodecRow>& rows);
+	/** The rows of a gfx_order value: forms this phone does not list are dropped, the listed ones
+	 * missing from it are added at the end, unticked; empty or unreadable: the Default order */
+	[[nodiscard]] std::vector<CodecRow> orderOf(const std::string& word, const Build& build);
 	/** Whether the codec has a 4:4:4 and a 4:2:0 form, and a bit depth to choose (HEVC) */
 	[[nodiscard]] bool hasColour(Codec codec);
 	[[nodiscard]] bool hasBits(Codec codec);
@@ -167,11 +200,16 @@ namespace sdl::shell
 	[[nodiscard]] std::vector<std::string> args(const Bookmark& bookmark,
 	                                            const std::string& password);
 
-	/** A bookmark as text fields (name, host, port, user, pin, transport, gfx), for the platform's
-	 * own store (NSUserDefaults on iOS): no JSON library needed. The password is never one. */
+	/** A bookmark as text fields with the desktop's names (name, host, port, user, domain, pin,
+	 * transport, gfx, gfx_order, stats, clipboard, sound, microphone, log_level,
+	 * remember_password; "true"/"false" for the switches), for the platform's own store: no JSON
+	 * library needed. The password is never one. */
 	using Fields = std::map<std::string, std::string>;
 	[[nodiscard]] Fields fieldsOf(const Bookmark& bookmark);
-	/** false if there is no host; a damaged port, pin, mode or graphics form falls back to its
-	 * default (a bookmark saved before the codec choice gets HEVC 4:4:4) */
+	/** false if there is no host; a damaged port, pin, mode or codec list falls back to its
+	 * default (a bookmark saved before the codec list gets the Default order) */
 	[[nodiscard]] bool fromFields(const Fields& fields, Bookmark& bookmark);
+
+	/** The log levels the editor offers, "(default)" first (the desktop's LOG_LEVELS) */
+	[[nodiscard]] const std::vector<std::string>& logLevels();
 } // namespace sdl::shell

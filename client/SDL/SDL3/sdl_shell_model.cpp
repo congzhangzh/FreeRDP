@@ -21,6 +21,7 @@
 
 #include "sdl_shell_model.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <map>
@@ -529,6 +530,114 @@ namespace sdl::shell
 		return true;
 	}
 
+	namespace
+	{
+		bool sameForm(const Graphics& a, const Graphics& b)
+		{
+			return (a.codec == b.codec) && (a.i444 == b.i444) && (a.bits == b.bits);
+		}
+	} // namespace
+
+	std::vector<CodecRow> defaultCodecs(const Build& build)
+	{
+		std::vector<CodecRow> out;
+		if (build.hevc)
+			out.push_back({ { Codec::Hevc, false, Bits::Ten }, true });
+		if (build.av1)
+			out.push_back({ { Codec::Av1, false, Bits::Auto }, true });
+		if (build.h264)
+			out.push_back({ { Codec::H264, false, Bits::Auto }, true });
+		if (build.hevc)
+			out.push_back({ { Codec::Hevc, true, Bits::Ten }, true });
+		return out;
+	}
+
+	std::vector<CodecRow> codecsOf(const Bookmark& bookmark, const Build& build)
+	{
+		return bookmark.codecs.empty() ? defaultCodecs(build) : bookmark.codecs;
+	}
+
+	std::string rowName(const Graphics& graphics, Lang lang)
+	{
+		std::string name = formName(graphics);
+		if (hasBits(graphics.codec) && (graphics.bits != Bits::Auto))
+			name += " " + bitsName(graphics.bits, lang);
+		return name;
+	}
+
+	std::string gfxList(const std::vector<CodecRow>& rows)
+	{
+		std::string out;
+		for (const auto& row : rows)
+		{
+			if (!row.on)
+				continue;
+			if (!out.empty())
+				out += ",";
+			out += gfxValue(row.form);
+		}
+		return out;
+	}
+
+	std::string orderWord(const std::vector<CodecRow>& rows)
+	{
+		std::string out;
+		for (const auto& row : rows)
+		{
+			const std::string form = formWord(row.form);
+			const auto colon = form.find(':');
+			if (!out.empty())
+				out += ",";
+			out += form.substr(0, colon) + (row.on ? ":on" : ":off") + form.substr(colon);
+		}
+		return out;
+	}
+
+	std::vector<CodecRow> orderOf(const std::string& word, const Build& build)
+	{
+		const auto listed = defaultCodecs(build);
+		std::vector<CodecRow> out;
+		size_t start = 0;
+		while (start < word.size())
+		{
+			auto end = word.find(',', start);
+			if (end == std::string::npos)
+				end = word.size();
+			const std::string item = word.substr(start, end - start);
+			start = end + 1;
+			/* <id>:<on|off>:<chroma>:<bits> */
+			const auto a = item.find(':');
+			const auto b = (a == std::string::npos) ? a : item.find(':', a + 1);
+			if (b == std::string::npos)
+				continue;
+			const std::string state = item.substr(a + 1, b - a - 1);
+			Graphics form;
+			if (((state != "on") && (state != "off")) ||
+			    !formOf(item.substr(0, a) + item.substr(b), form))
+				continue;
+			const bool isListed = std::any_of(listed.begin(), listed.end(), [&](const CodecRow& row)
+			                                  { return sameForm(row.form, form); });
+			const bool seen = std::any_of(out.begin(), out.end(), [&](const CodecRow& row)
+			                              { return sameForm(row.form, form); });
+			if (isListed && !seen)
+				out.push_back({ form, state == "on" });
+		}
+		if (out.empty())
+			return listed;
+		for (const auto& row : listed)
+			if (std::none_of(out.begin(), out.end(),
+			                 [&](const CodecRow& have) { return sameForm(have.form, row.form); }))
+				out.push_back({ row.form, false });
+		return out;
+	}
+
+	const std::vector<std::string>& logLevels()
+	{
+		static const std::vector<std::string> levels = { "(default)", "OFF",  "FATAL", "ERROR",
+			                                             "WARN",      "INFO", "DEBUG", "TRACE" };
+		return levels;
+	}
+
 	std::string refusal(Transport mode, const Build& build, Lang lang)
 	{
 		if ((mode == Transport::Quic) && !build.quic)
@@ -692,26 +801,53 @@ namespace sdl::shell
 		out.push_back("/port:" + std::to_string(bookmark.port));
 		if (!bookmark.user.empty())
 			out.push_back("/u:" + bookmark.user);
+		if (!bookmark.domain.empty())
+			out.push_back("/d:" + bookmark.domain);
 		if (!password.empty())
 			out.push_back("/p:" + password);
-		out.push_back(std::string("/transport:") + modeWord(bookmark.transport));
-		out.push_back("/gfx:" + gfxValue(bookmark.graphics));
 		if (!bookmark.pin.empty())
 			out.push_back("/cert:fingerprint:sha256:" + bookmark.pin);
 		else
 			out.emplace_back("/cert:tofu");
+		out.push_back(std::string("/transport:") + modeWord(bookmark.transport));
+		/* the ticked codecs and nothing else: the list is kept, never swapped for another
+		 * codec (the desktop's +gfx-codec-strict) */
+		out.push_back("/gfx:" + gfxList(codecsOf(bookmark, thisBuild())));
+		out.emplace_back("+gfx-codec-strict");
+		if (bookmark.stats)
+		{
+			out.emplace_back("+sdl-info");
+			out.emplace_back("+astats");
+		}
+		out.emplace_back(bookmark.clipboard ? "+clipboard" : "-clipboard");
+		if (bookmark.sound)
+			out.emplace_back("/sound");
+		if (bookmark.microphone)
+			out.emplace_back("/microphone");
+		if (bookmark.logLevel != "(default)")
+			out.push_back("/log-level:" + bookmark.logLevel);
 		return out;
 	}
 
 	Fields fieldsOf(const Bookmark& bookmark)
 	{
+		const auto yes = [](bool on) { return std::string(on ? "true" : "false"); };
+		const auto rows = codecsOf(bookmark, thisBuild());
 		return { { "name", bookmark.name },
 			     { "host", bookmark.host },
 			     { "port", std::to_string(bookmark.port) },
 			     { "user", bookmark.user },
+			     { "domain", bookmark.domain },
 			     { "pin", bookmark.pin },
 			     { "transport", modeWord(bookmark.transport) },
-			     { "gfx", formWord(bookmark.graphics) } };
+			     { "gfx", gfxList(rows) },
+			     { "gfx_order", orderWord(rows) },
+			     { "stats", yes(bookmark.stats) },
+			     { "clipboard", yes(bookmark.clipboard) },
+			     { "sound", yes(bookmark.sound) },
+			     { "microphone", yes(bookmark.microphone) },
+			     { "log_level", bookmark.logLevel },
+			     { "remember_password", yes(bookmark.rememberPassword) } };
 	}
 
 	bool fromFields(const Fields& fields, Bookmark& bookmark)
@@ -721,16 +857,34 @@ namespace sdl::shell
 			const auto it = fields.find(key);
 			return (it == fields.end()) ? std::string() : it->second;
 		};
+		/* a switch keeps its default unless the field says otherwise */
+		const auto flag = [&](const char* key, bool& value)
+		{
+			const auto text = get(key);
+			if (text == "true")
+				value = true;
+			else if (text == "false")
+				value = false;
+		};
 		Bookmark out;
 		out.name = get("name");
 		out.host = trimmed(get("host"));
 		out.user = get("user");
+		out.domain = trimmed(get("domain"));
 		if (!normalPin(get("pin"), out.pin))
 			out.pin.clear();
 		if (!modeOf(get("transport"), out.transport))
 			out.transport = Transport::Auto;
-		if (!formOf(get("gfx"), out.graphics))
-			out.graphics = Graphics{};
+		out.codecs = orderOf(get("gfx_order"), thisBuild());
+		flag("stats", out.stats);
+		flag("clipboard", out.clipboard);
+		flag("sound", out.sound);
+		flag("microphone", out.microphone);
+		flag("remember_password", out.rememberPassword);
+		const auto level = get("log_level");
+		const auto& levels = logLevels();
+		if (std::find(levels.begin(), levels.end(), level) != levels.end())
+			out.logLevel = level;
 		uint16_t port = 0;
 		if (portOf(get("port"), port))
 			out.port = port;
