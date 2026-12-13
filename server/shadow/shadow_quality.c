@@ -135,12 +135,15 @@ UINT64 shadow_quality_capacity(const SHADOW_QUALITY* q, UINT64 tickNs)
 	    (q->lastHeldNs != 0) && (tickNs - q->lastHeldNs <= SHADOW_QUALITY_CAP_KEEP_MS * 1000000ull);
 	if (!held)
 		best = MAX(best, q->startRate);
-	if (best > 0)
-		return best;
 	/* nothing recent: the newest there is, a slow link idle for a while is still slow */
-	if (newestRate > 0)
-		return newestRate;
-	return q->startRate;
+	UINT64 rate = (best > 0) ? best : newestRate;
+	if (rate == 0)
+		rate = q->startRate;
+	/* Never below half the measured rate: the connection's burst crossed the whole path (190
+	 * kbit/s measured 180), while an acknowledgement's delay holds the client's time too. A
+	 * browser on a fast link decodes slowly and the pacer held frames: the samples read 161
+	 * kbit/s on 131 Mbit/s. A link that truly falls below half keeps the pacer: its frames wait. */
+	return MAX(rate, q->startRate / 2u);
 }
 
 void shadow_quality_held(SHADOW_QUALITY* q, UINT64 tickNs)

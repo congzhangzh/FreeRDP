@@ -175,11 +175,29 @@ static void test_capacity(void)
 	check("lan, never held: the measured rate",
 	      shadow_quality_capacity(&q, t + 2 * SEC) == 16400000);
 	check("lan: no offset", shadow_quality_offset(&q, t + 2 * SEC, 0, TOTAL, TOTAL) == 0);
-	/* the same link held a frame: now it is the limit, the samples rule (30 s) */
+	/* the same link held a frame: the samples rule (30 s), down to half the measured rate (a
+	 * browser's slow decode holds frames on a fast link: its acks read 161 kbit/s on 131 Mbit/s) */
 	shadow_quality_held(&q, t + 2 * SEC);
-	check("held: the samples", shadow_quality_capacity(&q, t + 2 * SEC) < 200000);
+	check("held: half the measured rate at least",
+	      shadow_quality_capacity(&q, t + 2 * SEC) == 8200000);
 	check("held long ago: the measured rate again",
 	      shadow_quality_capacity(&q, t + 40 * SEC) == 16400000);
+	/* a slow link (190 kbit/s, 180 measured): held, the samples rule above half of it... */
+	shadow_quality_init(&q, 500);
+	shadow_quality_start_rate(&q, 22500);
+	shadow_quality_base_rtt(&q, 180 * MS);
+	shadow_quality_held(&q, t);
+	shadow_quality_paced_rate(&q, 12500, t);
+	check("slow, held: the samples", shadow_quality_capacity(&q, t) == 12500);
+	/* ...and below it, half of it */
+	shadow_quality_init(&q, 500);
+	shadow_quality_start_rate(&q, 22500);
+	shadow_quality_held(&q, t);
+	shadow_quality_paced_rate(&q, 8000, t);
+	check("slow, held: half the measured rate", shadow_quality_capacity(&q, t) == 11250);
+	/* the hold long ago: the measured rate again */
+	check("slow, held long ago: the measured rate",
+	      shadow_quality_capacity(&q, t + 600 * SEC) == 22500);
 	/* round trip unknown: the whole delay counts, still a lower bound */
 	shadow_quality_init(&q, 500);
 	shadow_quality_acked(&q, 177000, 40 * MS, t);
