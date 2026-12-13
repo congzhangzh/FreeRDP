@@ -47,6 +47,8 @@
 #include "sdl_render_service.hpp"
 
 #include <freerdp/client/aad_helper.h>
+#include <freerdp/crypto/certificate_data.h>
+#include <freerdp/crypto/certificate_store.h>
 #include <freerdp/client/geometry.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/channels/astats.h>
@@ -357,6 +359,49 @@ BOOL SdlContext::preConnect(freerdp* instance)
 
 	if (!freerdp_settings_set_bool(settings, FreeRDP_CertificateCallbackPreferPEM, TRUE))
 		return FALSE;
+
+#if defined(SDL_PLATFORM_IOS)
+	/* A pinned server (/cert:deny,fingerprint:...: the list's certificate SHA-256) is let in by
+	 * its pin only. FreeRDP takes a certificate it kept before (a first use without the pin)
+	 * ahead of the pin and of deny (tls.c: a match in the store is accepted), so a wrong pin
+	 * would pass unseen: that server's kept certificate is dropped first, as the web client
+	 * leaves it out of its store. */
+	{
+		const char* pins =
+		    freerdp_settings_get_string(settings, FreeRDP_CertificateAcceptedFingerprints);
+		const char* host = freerdp_settings_get_server_name(settings);
+		const auto port =
+		    static_cast<UINT16>(freerdp_settings_get_uint32(settings, FreeRDP_ServerPort));
+		if (pins && (strnlen(pins, 2) > 0) && host &&
+		    freerdp_settings_get_bool(settings, FreeRDP_AutoDenyCertificate))
+		{
+			std::unique_ptr<rdpCertificateStore, decltype(&freerdp_certificate_store_free)> store(
+			    freerdp_certificate_store_new(settings), freerdp_certificate_store_free);
+			if (store)
+			{
+				std::unique_ptr<rdpCertificateData, decltype(&freerdp_certificate_data_free)> kept(
+				    freerdp_certificate_store_load_data(store.get(), host, port),
+				    freerdp_certificate_data_free);
+				if (kept)
+				{
+					if (freerdp_certificate_store_remove_data(store.get(), kept.get()))
+						WLog_Print(sdl->getWLog(), WLOG_INFO,
+						           "%s:%" PRIu16 " is pinned: the certificate kept for it before "
+						           "is dropped, only the pin lets it in",
+						           host, port);
+					else
+					{
+						WLog_Print(sdl->getWLog(), WLOG_ERROR,
+						           "%s:%" PRIu16 " is pinned, but the certificate kept for it "
+						           "could not be dropped: not connecting",
+						           host, port);
+						return FALSE;
+					}
+				}
+			}
+		}
+	}
+#endif
 
 	/* Optional OS identifier sent to server */
 	if (!freerdp_settings_set_uint32(settings, FreeRDP_OsMajorType, OSMAJORTYPE_UNIX))
