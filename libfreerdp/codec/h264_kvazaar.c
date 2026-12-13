@@ -61,7 +61,8 @@ typedef struct
 	UINT32 bitRate;
 	UINT32 frameRate;
 	int64_t pts;
-	BYTE* data; /**< the last picture's bitstream, owned here until the next Compress */
+	BOOL qpOffsets; /**< every picture carries a delta QP map (H264_CONTEXT_OPTION_QP_OFFSETS) */
+	BYTE* data;     /**< the last picture's bitstream, owned here until the next Compress */
 	size_t size;
 	BOOL named; /**< the log has named the encoder */
 } H264_CONTEXT_KVAZAAR;
@@ -161,6 +162,7 @@ static BOOL kvazaar_open(H264_CONTEXT* h264, H264_CONTEXT_KVAZAAR* sys)
 	sys->qp = h264->QP;
 	sys->bitRate = h264->BitRate;
 	sys->frameRate = h264->FrameRate;
+	sys->qpOffsets = h264->qpOffsetsOn;
 	sys->pts = 0;
 	WLog_Print(h264->log, WLOG_DEBUG,
 	           "Kvazaar: %s, %" PRIu32 "-bit HEVC %s, %" PRIu32 " fps, %" PRIu32
@@ -178,7 +180,8 @@ static BOOL kvazaar_changed(const H264_CONTEXT* h264, const H264_CONTEXT_KVAZAAR
 		return TRUE;
 	if ((sys->width != h264->width) || (sys->height != h264->height) ||
 	    (sys->bitDepth != h264->hevcBitDepth) || (sys->i444 != h264->hevc444) ||
-	    (sys->rateControl != h264->RateControlMode) || (sys->frameRate != h264->FrameRate))
+	    (sys->rateControl != h264->RateControlMode) || (sys->frameRate != h264->FrameRate) ||
+	    (sys->qpOffsets != h264->qpOffsetsOn))
 		return TRUE;
 	if (h264->RateControlMode == H264_RATECONTROL_VBR)
 		return sys->bitRate != h264->BitRate;
@@ -199,6 +202,33 @@ static void kvazaar_copy_plane(BYTE* WINPR_RESTRICT dst, size_t dstStride, size_
 		for (size_t x = width; x < dstWidth; x++)
 			memcpy(&out[x * bps], &line[(width - 1) * bps], bps);
 	}
+}
+
+/* The picture's delta QP map (Kvazaar's ROI map, kvz_picture.roi: one int8 per part of a grid
+ * over the picture, added to the picture's QP for each 64x64 block in it; rate_control.c
+ * kvz_set_lcu_lambda_and_qp). Every picture has one while the option is on, zeros when no offsets
+ * were set: Kvazaar turns cu_qp_delta on in the parameter sets only when their picture has a map,
+ * and writes those only with a key frame (--period 0: the first picture), so a map that came later
+ * would need a new key frame. Kvazaar frees it with the picture (image.c), so it is malloc()ed. */
+WINPR_ATTR_NODISCARD
+static BOOL kvazaar_attach_qp_offsets(H264_CONTEXT* h264, kvz_picture* pic)
+{
+	const BOOL set = h264->qpOffsetsSet && h264->qpOffsets;
+	const UINT32 cols = set ? h264->qpOffsetCols : 1;
+	const UINT32 rows = set ? h264->qpOffsetRows : 1;
+	int8_t* map = calloc(1ull * cols * rows, sizeof(int8_t));
+	if (!map)
+		return FALSE;
+	if (set)
+	{
+		for (size_t i = 0; i < 1ull * cols * rows; i++)
+			map[i] = (int8_t)MAX(-51, MIN(51, h264->qpOffsets[i]));
+	}
+	h264->qpOffsetsSet = FALSE;
+	pic->roi.width = (int)cols;
+	pic->roi.height = (int)rows;
+	pic->roi.roi_array = map;
+	return TRUE;
 }
 
 WINPR_ATTR_NODISCARD
@@ -238,6 +268,11 @@ static int kvazaar_compress(H264_CONTEXT* WINPR_RESTRICT h264, const BYTE** WINP
 		                   bps);
 	}
 	pic->pts = sys->pts++;
+	if (sys->qpOffsets && !kvazaar_attach_qp_offsets(h264, pic))
+	{
+		sys->api->picture_free(pic);
+		return -1;
+	}
 
 	kvz_data_chunk* chunks = nullptr;
 	uint32_t length = 0;
@@ -329,6 +364,7 @@ static BOOL kvazaar_init(H264_CONTEXT* h264)
 	sys->api = api;
 	h264->pSystemData = sys;
 	h264->encoderHardware = FREERDP_DECODE_HARDWARE_NO;
+	h264->qpOffsetsHonoured = TRUE; /* kvazaar_attach_qp_offsets */
 	return TRUE;
 }
 

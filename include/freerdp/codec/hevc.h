@@ -60,9 +60,14 @@ extern "C"
 		FREERDP_HEVC_CONTEXT_OPTION_SOFTWARE_ENCODER,  /**< an encoder: software only (the
 		                                                *   reference of the quality floor);
 		                                                *   @since version 3.35.0 */
-		FREERDP_HEVC_CONTEXT_OPTION_GPU_PICTURE /**< H264_GPU_PICTURE_MODE, as
-		                                         *   H264_CONTEXT_OPTION_GPU_PICTURE;
-		                                         *   @since version 3.35.0 */
+		FREERDP_HEVC_CONTEXT_OPTION_GPU_PICTURE,       /**< H264_GPU_PICTURE_MODE, as
+		                                                *   H264_CONTEXT_OPTION_GPU_PICTURE;
+		                                                *   @since version 3.35.0 */
+		/** an encoder: 1 = every picture carries QP offsets
+		 *  (freerdp_hevc_context_set_qp_offsets), so the quality may change between pictures
+		 *  without a key frame; get: whether the encoder in use honours them (Kvazaar);
+		 *  @since version 3.35.0 */
+		FREERDP_HEVC_CONTEXT_OPTION_QP_OFFSETS
 	} FREERDP_HEVC_CONTEXT_OPTION;
 
 	/** @brief Set a codec option
@@ -151,6 +156,16 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API FREERDP_GPU_PICTURE*
 	freerdp_hevc_context_take_gpu_picture(FREERDP_HEVC_CONTEXT* hevc);
+
+	/** @brief The QP offsets of the next picture (FREERDP_HEVC_CONTEXT_OPTION_QP_OFFSETS on), as
+	 *  h264_context_set_qp_offsets(): columns x rows equal parts over the picture, row by row;
+	 *  used for one picture, nullptr: none
+	 *  @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_hevc_context_set_qp_offsets(FREERDP_HEVC_CONTEXT* hevc,
+	                                                     const INT8* offsets, UINT32 columns,
+	                                                     UINT32 rows);
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_hevc_context_get_last_decode(const FREERDP_HEVC_CONTEXT* hevc,

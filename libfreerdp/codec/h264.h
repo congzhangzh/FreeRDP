@@ -131,6 +131,14 @@ extern "C"
 		                        *   context's life (Direct3D 12, then Media Foundation, then
 		                        *   software) */
 		BOOL encoded444;       /**< the last H.264 picture was AVC444's (avc444_compress) */
+		/* H264_CONTEXT_OPTION_QP_OFFSETS: the map of the next picture, a grid of qpOffsetCols x
+		 * qpOffsetRows equal parts over the picture, row by row; used once (qpOffsetsSet) */
+		BOOL qpOffsetsOn;
+		BOOL qpOffsetsHonoured; /**< set by the subsystem that does (its Init) */
+		INT8* qpOffsets;
+		UINT32 qpOffsetCols;
+		UINT32 qpOffsetRows;
+		BOOL qpOffsetsSet;
 		/* the decoder choice (decode_order.h): one per context, made again for a new profile */
 		FREERDP_DECODE_CHOICE* choice;
 		BOOL decoderSoftwareFirst;        /**< /codec-first:software */

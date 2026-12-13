@@ -88,6 +88,12 @@ extern "C"
 		                                          picture decoded on the GPU stays there for
 		                                          h264_context_take_gpu_picture(), default
 		                                          H264_GPU_PICTURE_OFF @since version 3.35.0 */
+		H264_CONTEXT_OPTION_QP_OFFSETS,        /** an encoder: 1 = every picture carries a map of
+		                                          QP offsets, from the stream's first, so that the
+		                                          quality may change from one picture to the next
+		                                          without a key frame (h264_context_set_qp_offsets);
+		                                          get: whether the encoder in use honours it
+		                                          @since version 3.35.0 */
 	} H264_CONTEXT_OPTION;
 
 	/** What a decoder does with a picture it decoded on the GPU (VA-API, 4:2:0, 8 or 10 bits) */
@@ -232,6 +238,15 @@ extern "C"
 	 */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API FREERDP_GPU_PICTURE* h264_context_take_gpu_picture(H264_CONTEXT* h264);
+
+	/** @brief The QP offsets of the next picture an encoder makes (H264_CONTEXT_OPTION_QP_OFFSETS
+	 *  on): columns x rows equal parts over the picture, row by row, each added to the QP of the
+	 *  blocks in it (the encoder keeps the QP in its range). Used for one picture; nullptr: none.
+	 *  @return \b FALSE for a decoder, a grid over 65535 parts a side or no memory
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL h264_context_set_qp_offsets(H264_CONTEXT* h264, const INT8* offsets,
+	                                             UINT32 columns, UINT32 rows);
 
 	FREERDP_API void freerdp_gpu_picture_free(FREERDP_GPU_PICTURE* picture);
 

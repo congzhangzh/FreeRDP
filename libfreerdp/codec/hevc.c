@@ -75,6 +75,8 @@ static H264_CONTEXT_OPTION hevc2h264option(FREERDP_HEVC_CONTEXT_OPTION option)
 			return H264_CONTEXT_OPTION_SOFTWARE_ENCODER;
 		case FREERDP_HEVC_CONTEXT_OPTION_GPU_PICTURE:
 			return H264_CONTEXT_OPTION_GPU_PICTURE;
+		case FREERDP_HEVC_CONTEXT_OPTION_QP_OFFSETS:
+			return H264_CONTEXT_OPTION_QP_OFFSETS;
 		default:
 			return 0;
 	}
@@ -116,6 +118,13 @@ UINT32 freerdp_hevc_context_get_option(FREERDP_HEVC_CONTEXT* hevc,
 		           ? FREERDP_HEVC_Q
 		           : FREERDP_HEVC_VBR;
 	return h264_context_get_option(hevc->context, hevc2h264option(option));
+}
+
+BOOL freerdp_hevc_context_set_qp_offsets(FREERDP_HEVC_CONTEXT* hevc, const INT8* offsets,
+                                         UINT32 columns, UINT32 rows)
+{
+	WINPR_ASSERT(hevc);
+	return h264_context_set_qp_offsets(hevc->context, offsets, columns, rows);
 }
 
 /* The region to convert again: the one that changed, widened to even rows and columns for 4:2:0

@@ -957,6 +957,19 @@ INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 	                    h264->iStride, 0, meta))
 		goto fail;
 
+	/* the same pixels with their own QP offsets (H264_CONTEXT_OPTION_QP_OFFSETS): a part coded
+	 * coarser before is sharpened now, and the client shows the region again */
+	if ((meta->numRegionRects == 0) && h264->qpOffsetsOn && h264->qpOffsetsSet)
+	{
+		free_h264_metablock(meta);
+		RECTANGLE_16* rects = calloc(1, sizeof(RECTANGLE_16));
+		if (!rects)
+			goto fail;
+		rects[0] = aligned; /* the metablock owns it */
+		if (!allocate_h264_metablock(h264->QP, rects, meta, 1))
+			goto fail;
+	}
+
 	if (meta->numRegionRects == 0)
 	{
 		rc = 0;
@@ -1902,6 +1915,7 @@ static BOOL h264_context_init(H264_CONTEXT* h264)
 	h264->decoderName = nullptr;
 	h264->decoderLevel[0] = '\0';
 	h264->encoderHardware = FREERDP_DECODE_HARDWARE_UNKNOWN;
+	h264->qpOffsetsHonoured = FALSE;
 	if (!InitOnceExecuteOnce(&subsystems_once, h264_register_subsystems, nullptr, nullptr))
 		return FALSE;
 
@@ -2036,9 +2050,35 @@ void h264_context_free(H264_CONTEXT* h264)
 	h264_buffers_free(h264);
 
 	freerdp_gpu_picture_free(h264->gpuPicture);
+	free(h264->qpOffsets);
 	freerdp_decode_choice_free(h264->choice);
 	yuv_context_free(h264->yuv);
 	free(h264);
+}
+
+BOOL h264_context_set_qp_offsets(H264_CONTEXT* h264, const INT8* offsets, UINT32 columns,
+                                 UINT32 rows)
+{
+	if (!h264 || !h264->Compressor)
+		return FALSE;
+	h264->qpOffsetsSet = FALSE;
+	if (!offsets || (columns == 0) || (rows == 0))
+		return TRUE;
+	if ((columns > UINT16_MAX) || (rows > UINT16_MAX))
+		return FALSE;
+	const size_t count = 1ull * columns * rows;
+	if (count > 1ull * h264->qpOffsetCols * h264->qpOffsetRows)
+	{
+		INT8* map = realloc(h264->qpOffsets, count);
+		if (!map)
+			return FALSE;
+		h264->qpOffsets = map;
+	}
+	memcpy(h264->qpOffsets, offsets, count);
+	h264->qpOffsetCols = columns;
+	h264->qpOffsetRows = rows;
+	h264->qpOffsetsSet = TRUE;
+	return TRUE;
 }
 
 FREERDP_GPU_PICTURE* h264_context_take_gpu_picture(H264_CONTEXT* h264)
@@ -2235,6 +2275,14 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 			IFCALL(h264->subsystem->Uninit, h264);
 			return h264_context_init(h264);
 		}
+		case H264_CONTEXT_OPTION_QP_OFFSETS:
+			if (!h264->Compressor)
+				return FALSE;
+			/* the encoder opens again at its next picture if it must (Kvazaar: the map goes in
+			 * the parameter sets of the stream's first picture) */
+			h264->qpOffsetsOn = (value != 0);
+			h264->qpOffsetsSet = FALSE;
+			return TRUE;
 		default:
 			WLog_Print(h264->log, WLOG_WARN, "Unknown H264_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
@@ -2271,6 +2319,8 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
 			return h264->encoderSoftwareOnly ? 1 : 0;
 		case H264_CONTEXT_OPTION_GPU_PICTURE:
 			return h264->gpuPictureMode;
+		case H264_CONTEXT_OPTION_QP_OFFSETS:
+			return (h264->qpOffsetsOn && h264->qpOffsetsHonoured) ? 1 : 0;
 		default:
 			WLog_Print(h264->log, WLOG_WARN, "Unknown H264_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
