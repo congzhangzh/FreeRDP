@@ -83,6 +83,7 @@ typedef struct
 	BOOL learned[2];
 	UINT64 lastFrameNs;  /* the last frame out, 0: none */
 	UINT64 lastRefineNs; /* the last refine frame out, 0: none */
+	UINT64 lastHeldNs;   /* the last time the pacer held a frame, 0: never */
 } SHADOW_QUALITY;
 
 #ifdef __cplusplus
@@ -112,6 +113,9 @@ extern "C"
 	/** the byte pacer's delivery rate while it paces (the link was busy), bytes per second */
 	FREERDP_LOCAL void shadow_quality_paced_rate(SHADOW_QUALITY* q, UINT64 bytesPerSecond,
 	                                             UINT64 tickNs);
+
+	/** the pacer held a frame: the link is the limit, its measured start rate no longer counts */
+	FREERDP_LOCAL void shadow_quality_held(SHADOW_QUALITY* q, UINT64 tickNs);
 
 	/** bytes per second the link carries, 0: unknown */
 	WINPR_ATTR_NODISCARD FREERDP_LOCAL UINT64 shadow_quality_capacity(const SHADOW_QUALITY* q,

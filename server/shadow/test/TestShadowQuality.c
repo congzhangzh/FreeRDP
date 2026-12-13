@@ -165,6 +165,21 @@ static void test_capacity(void)
 	      shadow_quality_capacity(&q, t + 8 * SEC) < 25000);
 	check("and a full screen stays coarse",
 	      shadow_quality_offset(&q, t + 8 * SEC, 0, TOTAL, TOTAL) > 16);
+	/* a LAN: the client's decode makes every sample low (6 KB in 60 ms = 800 kbit/s) while the
+	 * connection measured 131 Mbit/s and the pacer never held a frame: the link is fast */
+	shadow_quality_init(&q, 500);
+	shadow_quality_start_rate(&q, 16400000);
+	shadow_quality_base_rtt(&q, 2 * MS);
+	for (UINT32 i = 0; i < 20; i++)
+		shadow_quality_acked(&q, 16000, 160 * MS, t + i * 100 * MS);
+	check("lan, never held: the measured rate",
+	      shadow_quality_capacity(&q, t + 2 * SEC) == 16400000);
+	check("lan: no offset", shadow_quality_offset(&q, t + 2 * SEC, 0, TOTAL, TOTAL) == 0);
+	/* the same link held a frame: now it is the limit, the samples rule (30 s) */
+	shadow_quality_held(&q, t + 2 * SEC);
+	check("held: the samples", shadow_quality_capacity(&q, t + 2 * SEC) < 200000);
+	check("held long ago: the measured rate again",
+	      shadow_quality_capacity(&q, t + 40 * SEC) == 16400000);
 	/* round trip unknown: the whole delay counts, still a lower bound */
 	shadow_quality_init(&q, 500);
 	shadow_quality_acked(&q, 177000, 40 * MS, t);

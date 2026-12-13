@@ -128,12 +128,25 @@ UINT64 shadow_quality_capacity(const SHADOW_QUALITY* q, UINT64 tickNs)
 		if (tickNs - q->sampleNs[i] <= SHADOW_QUALITY_CAP_KEEP_MS * 1000000ull)
 			best = MAX(best, q->sample[i]);
 	}
+	/* Until the pacer has held a frame (lately), the link carried all it was given: the bandwidth
+	 * measured at the connection counts. The samples are lower bounds, and on a fast link the
+	 * client's decode makes them low (a large picture decoded in 200 ms "is" 10 Mbit/s). */
+	const BOOL held =
+	    (q->lastHeldNs != 0) && (tickNs - q->lastHeldNs <= SHADOW_QUALITY_CAP_KEEP_MS * 1000000ull);
+	if (!held)
+		best = MAX(best, q->startRate);
 	if (best > 0)
 		return best;
 	/* nothing recent: the newest there is, a slow link idle for a while is still slow */
 	if (newestRate > 0)
 		return newestRate;
 	return q->startRate;
+}
+
+void shadow_quality_held(SHADOW_QUALITY* q, UINT64 tickNs)
+{
+	WINPR_ASSERT(q);
+	q->lastHeldNs = tickNs;
 }
 
 UINT64 shadow_quality_target(const SHADOW_QUALITY* q, UINT64 tickNs, UINT64 unacked)

@@ -4881,7 +4881,10 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 	encoder->bytesHeld = (encoder->queueDepth != SUSPEND_FRAME_ACKNOWLEDGEMENT) &&
 	                     !shadow_gfx_bytes_may_send(&encoder->bytes, tickNs);
 	if (encoder->bytesHeld)
+	{
 		encoder->bytesHeldTick = GetTickCount64();
+		shadow_quality_held(&encoder->quality, tickNs);
+	}
 	shadow_client_gfx_bytes_log(encoder, tickNs);
 	if ((inFlight < encoder->maxInFlight) && !encoder->bytesHeld)
 		return FALSE;
