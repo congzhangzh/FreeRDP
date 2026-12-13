@@ -1621,6 +1621,12 @@ BOOL client_auto_reconnect_ex(freerdp* instance, window_events_fkt_t window_even
 		WLog_WARN(TAG, "Connection aborted by user");
 		return FALSE;
 	}
+	const rdpMetrics* metrics = instance->context->metrics;
+	if (metrics && (metrics->TransportRefusal[0] != '\0'))
+	{
+		WLog_WARN(TAG, "Connection ended, not reconnecting: %s", metrics->TransportRefusal);
+		return FALSE;
+	}
 
 	handle_window_events_t arg = { .instance = instance,
 		                           .window_events = window_events,
