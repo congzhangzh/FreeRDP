@@ -569,7 +569,7 @@ bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, st
 	@autoreleasepool
 	{
 		auto &s = state();
-		s.lang = sdl::shell::langOf(str(NSLocale.preferredLanguages.firstObject));
+		s.lang = sdl::shell::langOf(sdl::ios::language());
 		s.note = note;
 		s.done = false;
 		s.args.clear();
@@ -617,8 +617,15 @@ bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, st
 	return true;
 }
 
+std::string sdl::ios::language()
+{
+	@autoreleasepool
+	{
+		return str(NSLocale.preferredLanguages.firstObject);
+	}
+}
+
 std::string sdl::ios::endedNote(const std::string &title, const std::string &why)
 {
-	return sdl::shell::didNotConnect(
-	    title, why, sdl::shell::langOf(str(NSLocale.preferredLanguages.firstObject)));
+	return sdl::shell::didNotConnect(title, why, sdl::shell::langOf(language()));
 }
