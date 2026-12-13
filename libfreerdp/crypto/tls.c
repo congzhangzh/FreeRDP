@@ -1838,6 +1838,22 @@ static BOOL tls_auth_level_skips_verification(const rdpTls* tls, const rdpSettin
 	return TRUE;
 }
 
+/* TRUE when /cert:fingerprint is set for a connection to the target (not a gateway, not an HTTP
+ * request): then only the pinned certificates are accepted */
+WINPR_ATTR_NODISCARD
+static BOOL tls_pin_is_exclusive(const rdpTls* tls, const rdpSettings* settings)
+{
+	WINPR_ASSERT(tls);
+	WINPR_ASSERT(settings);
+
+	if (tls->isGatewayTransport || tls->isHttpRequest)
+		return FALSE;
+
+	const char* pins =
+	    freerdp_settings_get_string(settings, FreeRDP_CertificateAcceptedFingerprints);
+	return pins && (pins[0] != '\0');
+}
+
 int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* hostname,
                            UINT16 port)
 {
@@ -1868,6 +1884,33 @@ int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* 
 
 	if (!tls_extract_full_pem(cert, &pemCert, &length))
 		goto end;
+
+	/* A pin (/cert:fingerprint) names the only certificates the target may show: one that
+	 * matches none of them is refused here, before the known hosts store, the CA check or any
+	 * prompt is looked at (the store accepted a certificate kept on first use although the pin
+	 * named another). Gateway connections keep the pin as one more accepted certificate: the
+	 * setting is the target's. */
+	if (tls_pin_is_exclusive(tls, settings))
+	{
+		if (is_accepted_fingerprint(cert, freerdp_settings_get_string(
+		                                      settings, FreeRDP_CertificateAcceptedFingerprints)))
+		{
+			verification_status = 1;
+			goto end;
+		}
+
+		char* sha256 = freerdp_certificate_get_fingerprint_by_hash(cert, "sha256");
+		WLog_ERR(TAG,
+		         "%s:%" PRIu16 " shows a certificate with SHA-256 %s, which is not a pinned "
+		         "fingerprint (/cert:fingerprint): refused, the known hosts store is not consulted",
+		         hostname, port, sha256 ? sha256 : "(unknown)");
+		free(sha256);
+
+		/* over QUIC another server may hold the port: TCP checks the same pin (tls.h) */
+		if (tls->quicNoChangePrompt)
+			tls->quicChanged = TRUE;
+		goto end;
+	}
 
 	/* Check, if we already accepted this key. */
 	if (is_accepted(tls, cert))
