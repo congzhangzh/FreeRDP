@@ -232,6 +232,22 @@ string(TIMESTAMP SDL_CLIENT_YEAR "%Y")
 set(SDL_CLIENT_UUID "com.freerdp.client.sdl3")
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sdl_config.hpp.in ${CMAKE_CURRENT_BINARY_DIR}/sdl_config.hpp @ONLY)
 
+# iOS simulator: it runs only signed code, and ad hoc (no identity, no keychain) is enough there. A device
+# build is signed by who installs it (Xcode or codesign with their identity), so it is left unsigned here.
+# The bundle and its Info.plist: ../CMakeLists.txt.
+set(_sdl_ios_simulator OFF)
+if(IOS AND (CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator" OR PLATFORM MATCHES "SIMULATOR"))
+  set(_sdl_ios_simulator ON)
+endif()
+if(_sdl_ios_simulator AND NOT CMAKE_GENERATOR STREQUAL "Xcode")
+  # a host tool: not under the iOS SDK the toolchain re-roots searches into
+  find_program(CODESIGN_EXECUTABLE codesign PATHS /usr/bin NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+  add_custom_command(
+    TARGET ${MODULE_NAME} POST_BUILD COMMAND ${CODESIGN_EXECUTABLE} --force --sign - $<TARGET_BUNDLE_DIR:${MODULE_NAME}>
+    VERBATIM
+  )
+endif()
+
 installwithrpath(TARGETS ${MODULE_NAME} DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT client)
 install_freerdp_desktop("${MODULE_NAME}" "${SDL_CLIENT_UUID}")
 
