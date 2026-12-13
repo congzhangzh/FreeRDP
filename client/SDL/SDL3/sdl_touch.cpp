@@ -20,6 +20,9 @@
 #include <freerdp/config.h>
 
 #include "sdl_touch.hpp"
+#include "sdl_touch_gestures.hpp"
+
+#include <vector>
 #include "sdl_context.hpp"
 #include "sdl_prefs.hpp"
 
@@ -228,8 +231,87 @@ bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_MouseButtonEvent& ev)
 	return true;
 }
 
+bool SdlTouch::touchChannel(SdlContext* sdl)
+{
+	WINPR_ASSERT(sdl);
+#if defined(CHANNEL_RDPEI_CLIENT)
+	return sdl->common()->rdpei != nullptr;
+#else
+	return false;
+#endif
+}
+
+bool SdlTouch::gesture(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
+{
+	WINPR_ASSERT(sdl);
+	auto& gestures = sdl->touchGestures();
+	const uint64_t now = ev.timestamp / SDL_NS_PER_MS;
+	const auto id = static_cast<int64_t>(ev.fingerID);
+	std::vector<sdl::touch::Action> actions;
+	switch (ev.type)
+	{
+		case SDL_EVENT_FINGER_DOWN:
+			actions = gestures.down(id, ev.x, ev.y, now);
+			break;
+		case SDL_EVENT_FINGER_MOTION:
+			actions = gestures.motion(id, ev.x, ev.y, now);
+			break;
+		case SDL_EVENT_FINGER_UP:
+			actions = gestures.up(id, ev.x, ev.y, now);
+			break;
+		case SDL_EVENT_FINGER_CANCELED:
+			actions = gestures.cancel();
+			break;
+		default:
+			return true;
+	}
+
+	auto* common = sdl->common();
+	const auto button = [&](UINT16 flags, const sdl::touch::Action& a, const char* what)
+	{
+		return sdl::utils::inputSent(
+		    sdl->context(), sdl->getWLog(),
+		    freerdp_client_send_button_event(common, FALSE, flags, a.x, a.y), what);
+	};
+	using Kind = sdl::touch::Action::Kind;
+	for (const auto& a : actions)
+	{
+		bool rc = true;
+		switch (a.kind)
+		{
+			case Kind::Move:
+				rc = button(PTR_FLAGS_MOVE, a, "touch: pointer move");
+				break;
+			case Kind::LeftDown:
+				rc = button(PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON1, a, "touch: left button");
+				break;
+			case Kind::LeftUp:
+				rc = button(PTR_FLAGS_BUTTON1, a, "touch: left button");
+				break;
+			case Kind::RightClick:
+				rc = button(PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON2, a, "touch: right button") &&
+				     button(PTR_FLAGS_BUTTON2, a, "touch: right button");
+				break;
+			case Kind::Wheel:
+				rc = send_mouse_wheel(sdl, PTR_FLAGS_WHEEL, a.delta);
+				break;
+			case Kind::HWheel:
+				rc = send_mouse_wheel(sdl, PTR_FLAGS_HWHEEL, a.delta);
+				break;
+			case Kind::Keyboard:
+				rc = sdl->toggleScreenKeyboard(ev.windowID);
+				break;
+		}
+		if (!rc)
+			return false;
+	}
+	return true;
+}
+
 bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 {
+	if (!touchChannel(sdl))
+		return gesture(sdl, ev);
 	switch (ev.type)
 	{
 		case SDL_EVENT_FINGER_CANCELED:

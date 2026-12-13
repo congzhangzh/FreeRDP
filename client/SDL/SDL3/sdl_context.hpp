@@ -46,6 +46,7 @@
 #include "sdl_overlay.hpp"
 #include "sdl_slow_link.hpp"
 #include "sdl_topbar_model.hpp"
+#include "sdl_touch_gestures.hpp"
 #include "sdl_wheel.hpp"
 #include "sdl_server_layout.hpp"
 
@@ -257,6 +258,10 @@ class SdlContext
 	[[nodiscard]] sdlClip& getClipboardChannelContext();
 	[[nodiscard]] SdlRail& getRailChannelContext();
 	[[nodiscard]] SdlOverlay& getOverlay();
+	/** Fingers as a mouse, for a server without the touch channel */
+	[[nodiscard]] sdl::touch::Gestures& touchGestures();
+	/** The on-screen keyboard (iPhone, iPad) of a session window shown or hidden */
+	[[nodiscard]] bool toggleScreenKeyboard(SDL_WindowID id);
 
 	[[nodiscard]] SdlConnectionDialogWrapper& getDialog();
 
@@ -445,6 +450,7 @@ class SdlContext
 
 	sdlDispContext _disp;
 	sdlInput _input;
+	sdl::touch::Gestures _touchGestures;
 	sdlClip _clip;
 	SdlRail _rail;
 
