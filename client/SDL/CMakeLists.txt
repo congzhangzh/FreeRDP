@@ -123,6 +123,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     endif()
   endforeach()
 elseif(IOS AND TARGET sdl3-freerdp)
+  # iOS 27 made -[UIApplication statusBarOrientation] a no-op: SDL before 3.4.22 turned the landscape screen's
+  # size to portrait (the session fitted into a 402x874 box on an 874x402 screen, most of it off the screen)
+  if(SDL3_VERSION VERSION_LESS 3.4.22)
+    message(WARNING "SDL ${SDL3_VERSION} draws the session in the wrong place on iOS 27 and later: use SDL 3.4.22 or newer")
+  endif()
   # iPhone and iPad: an app bundle with an iOS Info.plist (cmake/ios.toolchain.cmake, PLATFORM=OS64 or
   # SIMULATORARM64). The bundle id is a choice of who signs the app.
   set(FREERDP_IOS_BUNDLE_ID "com.freerdp.client.sdl3" CACHE STRING "iOS: the SDL client's bundle identifier")
