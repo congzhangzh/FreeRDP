@@ -152,4 +152,14 @@ elseif(IOS AND TARGET sdl3-freerdp)
     sdl3-freerdp PROPERTIES MACOSX_BUNDLE TRUE MACOSX_BUNDLE_INFO_PLIST ${_sdl_binary_dir}/Info.plist
                             XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${FREERDP_IOS_BUNDLE_ID}"
   )
+  # A device build in Xcode with a team (CMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM) is signed by Xcode: the app
+  # only. cmake/ios.toolchain.cmake turns signing off for every target unless told, and turned on for all of
+  # them Xcode signs the static libraries too, which fails.
+  if(CMAKE_GENERATOR STREQUAL "Xcode" AND CMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM AND NOT SDL_CLIENT_IOS_PLATFORM
+                                                                                     STREQUAL "iPhoneSimulator"
+  )
+    set_target_properties(
+      sdl3-freerdp PROPERTIES XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED YES XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED YES
+    )
+  endif()
 endif()
