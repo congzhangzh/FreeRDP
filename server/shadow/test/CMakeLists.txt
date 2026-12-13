@@ -70,7 +70,7 @@ add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../
                               ../shadow_mcevent.c ../shadow_layout.c ../shadow_caps_order.c
                               ../shadow_link_rate.c ../shadow_encoder_info.c ../shadow_bind.c
                               ../shadow_abilities.c ../shadow_encode_floor.c ../shadow_screens.c
-                              ../shadow_udp_holder.c ../shadow_pacing.c
+                              ../shadow_udp_holder.c ../shadow_pacing.c ../shadow_gfx_bytes.c
                               ${TEST_SHADOW_HEVC_SRCS} ${TEST_SHADOW_DRIVE_SRCS}
                               ${TEST_SHADOW_AUDIN_SRCS})
 
