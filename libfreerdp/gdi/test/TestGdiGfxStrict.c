@@ -98,7 +98,7 @@ static void test_caps(void)
 	/* AV1, not asked */
 	CHECK(gfx_strict_caps(&strict, RDPGFX_CAPVERSION_FRDP_1, RDPGFX_CAPS_FLAG_AV1_I444_DISABLED, 0,
 	                      offers, sizeof(offers)) == GFX_STRICT_MISMATCH);
-	CHECK(strcmp(offers, "AV1 4:2:0") == 0);
+	CHECK(strcmp(offers, "AV1 4:2:0 8-bit") == 0);
 
 	/* HEVC or AV1 asked: AV1 confirmed is one of them */
 	CHECK(setup(&strict, TRUE, RDPGFX_CODEC_ORDER_HEVC | (RDPGFX_CODEC_ORDER_AV1 << 4), TRUE, 0));
