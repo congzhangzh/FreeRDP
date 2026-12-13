@@ -25,6 +25,10 @@
 #include <string>
 #include <utility>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 /* On a display with more than one pixel per point (a Retina Mac, a 2x Wayland output) a window can
  * draw every pixel or one pixel per point that the system scales up. "points" asks the server for
  * the session in points at the display's own scale: a quarter of the pixels at 2x, the system
@@ -47,10 +51,12 @@ namespace sdl::hidpi
 	 * devicePixelRatio (/size, /scale-desktop), and points there sent every later layout at half
 	 * that size with the page's scale (1446x730 at 200 % after a 2892x1460 start), which GNOME
 	 * cannot take (a 723x365 desktop): it used scale 1.00, and the desktop changed size between
-	 * the two on every window change. */
-	[[nodiscard]] constexpr Mode defaultMode(bool browser)
+	 * the two on every window change. Pixels on an iPhone or iPad too: the session is fitted to
+	 * the screen, and in points a 3x screen got a third of its pixels, the picture stretched soft
+	 * (874x402 for 2622x1206). */
+	[[nodiscard]] constexpr Mode defaultMode(bool browser, bool mobile = false)
 	{
-		return browser ? Mode::Pixels : Mode::Points;
+		return (browser || mobile) ? Mode::Pixels : Mode::Points;
 	}
 
 #if defined(__EMSCRIPTEN__)
@@ -59,10 +65,16 @@ namespace sdl::hidpi
 	constexpr bool inBrowser = false;
 #endif
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+	constexpr bool onMobile = true;
+#else
+	constexpr bool onMobile = false;
+#endif
+
 	/** A display's mode; percent only for Scale */
 	struct Setting
 	{
-		Mode mode = defaultMode(inBrowser);
+		Mode mode = defaultMode(inBrowser, onMobile);
 		uint32_t percent = 100;
 
 		Setting() = default;

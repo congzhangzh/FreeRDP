@@ -67,7 +67,7 @@ static int checkPolicy()
 	/* the overrides alone keep the default: points, pixels in a browser */
 	p = sdl::hidpi::parsePolicy("1:pixels,3:points");
 	CHECK(p && (p->forDisplay(1) == Mode::Pixels) && (p->forDisplay(3) == Mode::Points) &&
-	      (p->forDisplay(9) == sdl::hidpi::defaultMode(sdl::hidpi::inBrowser)));
+	      (p->forDisplay(9) == sdl::hidpi::defaultMode(sdl::hidpi::inBrowser, sdl::hidpi::onMobile)));
 
 	/* scale:N as the default and as a display's own */
 	p = sdl::hidpi::parsePolicy("scale:150");
@@ -296,7 +296,10 @@ static int checkBrowser()
 {
 	CHECK(sdl::hidpi::defaultMode(true) == Mode::Pixels);
 	CHECK(sdl::hidpi::defaultMode(false) == Mode::Points);
-	CHECK(sdl::hidpi::Setting{}.mode == sdl::hidpi::defaultMode(sdl::hidpi::inBrowser));
+	/* an iPhone or iPad: the session fitted to the screen in its real pixels */
+	CHECK(sdl::hidpi::defaultMode(false, true) == Mode::Pixels);
+	CHECK(sdl::hidpi::Setting{}.mode ==
+	      sdl::hidpi::defaultMode(sdl::hidpi::inBrowser, sdl::hidpi::onMobile));
 	CHECK(same(sdl::hidpi::monitorSize(1446, 730, 2.0f, 1.0f, sdl::hidpi::defaultMode(true)), 2892,
 	           1460, 200));
 	CHECK(same(sdl::hidpi::monitorSize(1470, 923, 2.0f, 1.0f, sdl::hidpi::defaultMode(true)), 2940,
