@@ -30,6 +30,8 @@ set(SRCS
     sdl_input.cpp
     sdl_input.hpp
     sdl_touch.cpp
+    sdl_touch_gestures.cpp
+    sdl_touch_gestures.hpp
     sdl_touch.hpp
     sdl_pointer.cpp
     sdl_pointer.hpp

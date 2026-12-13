@@ -616,8 +616,67 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
 	return rc;
 }
 
+bool sdlInput::handleEvent(const SDL_TextInputEvent& ev)
+{
+	if (!ev.text)
+		return true;
+	/* a server may take no Unicode ([MS-RDPBCGR] INPUT_FLAG_UNICODE): what the keymap's keys do
+	 * not type cannot reach it. Said once, never dropped in silence; the session goes on. */
+	if (!freerdp_settings_get_bool(_sdl->context()->settings, FreeRDP_UnicodeInput))
+	{
+		bool other = false;
+		for (const char* c = ev.text; *c; c++)
+			other = other || ((static_cast<unsigned char>(*c) & 0x80) != 0);
+		if (other && !_unicodeRefusedTold)
+		{
+			_unicodeRefusedTold = true;
+			/* never the text itself: it may be a password */
+			WLog_Print(_sdl->getWLog(), WLOG_WARN,
+			           "keyboard: this server takes no Unicode input: letters without a key "
+			           "(accents, Chinese, Japanese) are not sent; what a key types reaches it");
+			_sdl->topBarNote("This server takes only what a key types: no accents, no Chinese or Japanese");
+		}
+		return true;
+	}
+	auto* input = _sdl->context()->input;
+	const auto send = [&](UINT16 unit)
+	{
+		return sdl::utils::inputSent(
+		    _sdl->context(), _sdl->getWLog(),
+		    freerdp_input_send_unicode_keyboard_event(input, 0, unit) &&
+		        freerdp_input_send_unicode_keyboard_event(input, KBD_FLAGS_RELEASE, unit),
+		    "unicode key");
+	};
+	const char* text = ev.text;
+	size_t left = SDL_strlen(text);
+	while (left > 0)
+	{
+		const Uint32 cp = SDL_StepUTF8(&text, &left);
+		if (cp == 0)
+			break;
+		/* ASCII came as keys too (SDL types it with its keymap) */
+		if (cp < 0x80)
+			continue;
+		if (cp > 0xFFFF)
+		{
+			/* outside the BMP: UTF-16 surrogates, one unit per event */
+			const Uint32 v = cp - 0x10000;
+			if (!send(static_cast<UINT16>(0xD800 + (v >> 10))) ||
+			    !send(static_cast<UINT16>(0xDC00 + (v & 0x3FF))))
+				return false;
+		}
+		else if (!send(static_cast<UINT16>(cp)))
+			return false;
+	}
+	return true;
+}
+
 bool sdlInput::handleKey(const SDL_KeyboardEvent& ev)
 {
+	/* a character no key of SDL's keymap types (the on-screen keyboard's é, 中): SDL gives it a
+	 * scancode of its own (400 and up) the server cannot know; it comes as Unicode text */
+	if (ev.scancode >= SDL_SCANCODE_RESERVED)
+		return true;
 	UINT32 rdp_scancode = scancode_to_rdp(ev.scancode);
 #if defined(_WIN32)
 	/* CJK IMEs on Windows may set the extended bit for Right Shift, producing

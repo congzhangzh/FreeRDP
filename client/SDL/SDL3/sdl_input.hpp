@@ -49,6 +49,9 @@ class sdlInput
 	[[nodiscard]] bool keyboard_focus_in();
 
 	[[nodiscard]] bool handleEvent(const SDL_KeyboardEvent& ev);
+	/** Text from the on-screen keyboard: what no key of the keymap types (é, ä, 中, あ) goes as
+	 * Unicode; the rest came as keys */
+	[[nodiscard]] bool handleEvent(const SDL_TextInputEvent& ev);
 
 	[[nodiscard]] bool mouse_focus(Uint32 windowID);
 
@@ -73,6 +76,7 @@ class sdlInput
 	                                           uint32_t fallback = SDL_SCANCODE_UNKNOWN);
 
   private:
+	bool _unicodeRefusedTold = false; /* the server takes no Unicode: said once */
 	[[nodiscard]] static std::list<std::string> tokenize(const std::string& data,
 	                                                     const std::string& delimiter = ",");
 	[[nodiscard]] static bool extract(const std::string& token, uint32_t& key, uint32_t& value);
