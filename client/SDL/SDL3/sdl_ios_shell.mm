@@ -1,6 +1,6 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * SDL Client: the connection list of an iPhone or iPad (UIKit, before any session window)
+ * SDL Client: the screens of an iPhone or iPad before any session window (SwiftUI, ios/)
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -22,15 +22,21 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 
 #import <UIKit/UIKit.h>
 
 #import "ios/FRDPBridge.h"
 
-/* Why a native list: an SDL window cannot share the screen with another one on iOS ("Only one
- * window allowed per display"), and a list, text fields and the system keyboard are what UIKit
- * is for. SDL calls main() from its scene delegate; the list runs a nested run loop there, in
- * its own window on the same scene, and hides it before SDL makes the session's window. */
+/* Why native screens: an SDL window cannot share the screen with another one on iOS ("Only one
+ * window allowed per display"), and lists, text fields and the system keyboard are what UIKit
+ * and SwiftUI are for. SDL calls main() from its scene delegate; the screens run a nested run
+ * loop there, in their own window on the same scene, and hide it before SDL makes the
+ * session's window. They are SwiftUI (ios/FRDPShellUI.swift); what they ask of the client goes
+ * through FRDPShellBridge, here, to the C++ model (sdl_shell_model), which the tests run on any
+ * desktop. */
+
+NSNotificationName const FRDPShellShownNotification = @"FRDPShellShownNotification";
 
 namespace
 {
@@ -39,8 +45,6 @@ using sdl::shell::Transport;
 
 struct ShellState
 {
-	sdl::shell::Lang lang = sdl::shell::Lang::En;
-	std::vector<Bookmark> list;
 	std::string note;
 	bool done = false;
 	std::vector<std::string> args;
@@ -64,21 +68,57 @@ std::string str(NSString *text)
 	return text ? std::string(text.UTF8String) : std::string();
 }
 
-NSString *W(const char *english)
+sdl::shell::Lang lang()
 {
-	return ns(sdl::shell::word(english, state().lang));
+	return sdl::shell::langOf(sdl::ios::language());
 }
 
 const std::array<Transport, 4> kModes = { Transport::Auto, Transport::Quic, Transport::TcpUdp,
 	                                      Transport::Tcp };
 
-/* the list in the app's own defaults; the password is never kept */
-NSString *const kKey = @"FreeRDP.connections";
+sdl::shell::Fields fieldsFrom(FRDPFields *fields)
+{
+	sdl::shell::Fields out;
+	for (NSString *key in fields)
+		out[str(key)] = str(fields[key]);
+	return out;
+}
 
-void load()
+FRDPFields *fieldsTo(const sdl::shell::Fields &fields)
+{
+	NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+	for (const auto &[key, value] : fields)
+		out[ns(key)] = ns(value);
+	return out;
+}
+
+/* The saved connections, as the desktop keeps them (rdp-kit-client app.py, profiles.json):
+ * one JSON file, {name: {field: value}}, the switches as JSON booleans, the rest as text. */
+const std::array<const char *, 5> kSwitches = { "stats", "clipboard", "sound", "microphone",
+	                                            "remember_password" };
+
+bool isSwitch(const std::string &key)
+{
+	return std::any_of(kSwitches.begin(), kSwitches.end(),
+	                   [&](const char *name) { return key == name; });
+}
+
+NSURL *profilesURL()
+{
+	NSFileManager *files = NSFileManager.defaultManager;
+	NSURL *dir = [files URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
+	                 .firstObject;
+	[files createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+	return [dir URLByAppendingPathComponent:@"profiles.json"];
+}
+
+/* the list the UIKit screens kept in the app's defaults (until 2026-12-13): moved once */
+NSString *const kOldKey = @"FreeRDP.connections";
+
+std::vector<Bookmark> loadOld()
 {
 	std::vector<Bookmark> list;
-	NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kKey];
+	NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kOldKey];
 	for (id entry in saved)
 	{
 		if (![entry isKindOfClass:[NSDictionary class]])
@@ -94,543 +134,280 @@ void load()
 		if (sdl::shell::fromFields(fields, b))
 			list.push_back(b);
 	}
-	state().list = list;
+	return list;
 }
 
-void save()
+void store(const std::vector<Bookmark> &list)
 {
-	NSMutableArray *out = [NSMutableArray array];
-	for (const auto &b : state().list)
+	NSMutableDictionary *out = [NSMutableDictionary dictionary];
+	for (const auto &b : list)
 	{
 		NSMutableDictionary *entry = [NSMutableDictionary dictionary];
 		for (const auto &[key, value] : sdl::shell::fieldsOf(b))
-			entry[ns(key)] = ns(value);
-		[out addObject:entry];
+		{
+			if (key == "name")
+				continue; /* the name is the entry's key */
+			if (isSwitch(key))
+				entry[ns(key)] = @(value == "true");
+			else
+				entry[ns(key)] = ns(value);
+		}
+		out[ns(sdl::shell::title(b))] = entry;
 	}
-	[[NSUserDefaults standardUserDefaults] setObject:out forKey:kKey];
+	NSData *data =
+	    [NSJSONSerialization dataWithJSONObject:out
+	                                    options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+	                                      error:nil];
+	[data writeToURL:profilesURL() atomically:YES];
 }
 
-NSInteger modeIndex(Transport mode)
+std::vector<Bookmark> load()
 {
-	for (size_t x = 0; x < kModes.size(); x++)
+	std::vector<Bookmark> list;
+	NSData *data = [NSData dataWithContentsOfURL:profilesURL()];
+	if (!data)
 	{
-		if (kModes[x] == mode)
-			return static_cast<NSInteger>(x);
+		list = loadOld();
+		if (!list.empty())
+		{
+			store(list);
+			[[NSUserDefaults standardUserDefaults] removeObjectForKey:kOldKey];
+		}
+		return list;
 	}
-	return 0;
+	id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+	if (![root isKindOfClass:[NSDictionary class]])
+		return list;
+	for (id name in static_cast<NSDictionary *>(root))
+	{
+		id entry = static_cast<NSDictionary *>(root)[name];
+		if (![name isKindOfClass:[NSString class]] || ![entry isKindOfClass:[NSDictionary class]])
+			continue;
+		sdl::shell::Fields fields;
+		for (id key in static_cast<NSDictionary *>(entry))
+		{
+			id value = static_cast<NSDictionary *>(entry)[key];
+			if (![key isKindOfClass:[NSString class]])
+				continue;
+			if ([value isKindOfClass:[NSString class]])
+				fields[str(key)] = str(value);
+			else if ([value isKindOfClass:[NSNumber class]])
+				fields[str(key)] = [value boolValue] ? "true" : "false";
+		}
+		fields["name"] = str(name);
+		Bookmark b;
+		if (sdl::shell::fromFields(fields, b))
+			list.push_back(b);
+	}
+	return list;
 }
 
-void tell(UIViewController *over, NSString *title, NSString *text)
+std::string lower(std::string text)
 {
-	UIAlertController *alert =
-	    [UIAlertController alertControllerWithTitle:title
-	                                        message:text
-	                                 preferredStyle:UIAlertControllerStyleAlert];
-	[alert addAction:[UIAlertAction actionWithTitle:W("OK")
-	                                          style:UIAlertActionStyleDefault
-	                                        handler:nil]];
-	[over presentViewController:alert animated:YES completion:nil];
+	std::transform(text.begin(), text.end(), text.begin(),
+	               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return text;
+}
+
+bool modeOfWord(NSString *word, Transport &mode)
+{
+	return sdl::shell::modeOf(str(word), mode);
+}
+
+FRDPFields *rowFields(const sdl::shell::CodecRow &row)
+{
+	return @{
+		@"form": ns(sdl::shell::formWord(row.form)),
+		@"name": ns(sdl::shell::rowName(row.form, lang())),
+		@"on": row.on ? @"true" : @"false"
+	};
 }
 } // namespace
 
-/* One connection: its fields, the transport list with its gray help line, and in red why this
- * client cannot connect with the mode chosen. */
-@interface FRDPEditController : UIViewController
-- (instancetype)initWithBookmark:(const Bookmark &)bookmark index:(NSInteger)index;
-- (void)selectMode:(NSInteger)index;
-- (void)saveBookmark;
-@end
+@implementation FRDPShellBridge
 
-@implementation FRDPEditController
++ (NSArray<FRDPFields *> *)connections
 {
-	Bookmark _bookmark;
-	NSInteger _index; /* -1: a new one */
-	UITextField *_name;
-	UITextField *_host;
-	UITextField *_port;
-	UITextField *_user;
-	UITextField *_pin;
-	UISegmentedControl *_mode;
-	UILabel *_help;
-	UILabel *_refusal;
-	/* the ONE graphics form, explicit: a menu of what this build decodes, HEVC's depth below */
-	sdl::shell::Graphics _graphics;
-	UIButton *_codec;
-	UISegmentedControl *_bits;
-}
-
-- (instancetype)initWithBookmark:(const Bookmark &)bookmark index:(NSInteger)index
-{
-	self = [super initWithNibName:nil bundle:nil];
-	if (self)
+	auto list = load();
+	std::sort(list.begin(), list.end(), [](const Bookmark &a, const Bookmark &b)
+	          { return lower(sdl::shell::title(a)) < lower(sdl::shell::title(b)); });
+	NSMutableArray *out = [NSMutableArray array];
+	for (const auto &b : list)
 	{
-		_bookmark = bookmark;
-		_index = index;
+		auto fields = sdl::shell::fieldsOf(b);
+		fields["name"] = sdl::shell::title(b);
+		[out addObject:fieldsTo(fields)];
 	}
-	return self;
+	return out;
 }
 
-- (UILabel *)caption:(NSString *)text
++ (FRDPFields *)emptyConnection
 {
-	UILabel *label = [[UILabel alloc] init];
-	label.text = text;
-	label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-	label.textColor = UIColor.secondaryLabelColor;
-	return label;
+	auto fields = sdl::shell::fieldsOf(Bookmark());
+	fields["host"] = "";
+	return fieldsTo(fields);
 }
 
-- (UITextField *)field:(NSString *)text placeholder:(NSString *)placeholder
++ (nullable NSString *)save:(FRDPFields *)fields replacing:(nullable NSString *)oldName
 {
-	UITextField *field = [[UITextField alloc] init];
-	field.text = text;
-	field.placeholder = placeholder;
-	field.borderStyle = UITextBorderStyleRoundedRect;
-	field.autocorrectionType = UITextAutocorrectionTypeNo;
-	field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-	field.spellCheckingType = UITextSpellCheckingTypeNo;
-	field.clearButtonMode = UITextFieldViewModeWhileEditing;
-	return field;
+	Bookmark b;
+	if (!sdl::shell::fromFields(fieldsFrom(fields), b))
+		return @"Enter a name or a host first.";
+	auto list = load();
+	const std::string name = sdl::shell::title(b);
+	const std::string old = str(oldName);
+	list.erase(std::remove_if(list.begin(), list.end(),
+	                          [&](const Bookmark &have)
+	                          {
+		                          const auto t = sdl::shell::title(have);
+		                          return (t == name) || (!old.empty() && (t == old));
+	                          }),
+	           list.end());
+	list.push_back(b);
+	store(list);
+	return nil;
 }
 
-- (void)viewDidLoad
++ (void)remove:(NSArray<NSString *> *)names
 {
-	[super viewDidLoad];
-	self.view.backgroundColor = UIColor.systemBackgroundColor;
-	self.title = ns(_bookmark.host.empty() ? sdl::shell::word("Empty connection", state().lang)
-	                                       : sdl::shell::title(_bookmark));
-	self.navigationItem.leftBarButtonItem =
-	    [[UIBarButtonItem alloc] initWithTitle:W("Cancel")
-	                                     style:UIBarButtonItemStylePlain
-	                                    target:self
-	                                    action:@selector(cancel)];
-	self.navigationItem.rightBarButtonItem =
-	    [[UIBarButtonItem alloc] initWithTitle:W("Save")
-	                                     style:UIBarButtonItemStyleDone
-	                                    target:self
-	                                    action:@selector(saveBookmark)];
+	auto list = load();
+	for (NSString *name in names)
+	{
+		const std::string n = str(name);
+		list.erase(std::remove_if(list.begin(), list.end(), [&](const Bookmark &have)
+		                          { return sdl::shell::title(have) == n; }),
+		           list.end());
+	}
+	store(list);
+}
 
-	_name = [self field:ns(_bookmark.name) placeholder:nil];
-	_host = [self field:ns(_bookmark.host) placeholder:@"192.0.2.5"];
-	_host.keyboardType = UIKeyboardTypeURL;
-	_port = [self field:ns(std::to_string(_bookmark.port)) placeholder:@"3388"];
-	_port.keyboardType = UIKeyboardTypeNumberPad;
-	_user = [self field:ns(_bookmark.user) placeholder:nil];
-	_user.textContentType = UITextContentTypeUsername;
-	_pin = [self field:ns(_bookmark.pin)
-	       placeholder:W("The server's certificate SHA-256 (optional)")];
-	_pin.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
++ (NSString *)copyNameOf:(NSString *)name
+{
+	const auto list = load();
+	const auto taken = [&](const std::string &candidate)
+	{
+		return std::any_of(list.begin(), list.end(), [&](const Bookmark &have)
+		                   { return sdl::shell::title(have) == candidate; });
+	};
+	const std::string base = str(name) + " copy";
+	std::string candidate = base;
+	for (int n = 2; taken(candidate); n++)
+		candidate = base + " " + std::to_string(n);
+	return ns(candidate);
+}
 
-	NSMutableArray *labels = [NSMutableArray array];
++ (NSString *)titleOf:(FRDPFields *)fields
+{
+	Bookmark b;
+	b.name = str(fields[@"name"]);
+	b.host = str(fields[@"host"]);
+	return ns(sdl::shell::title(b));
+}
+
++ (NSArray<FRDPFields *> *)codecRowsOf:(FRDPFields *)fields
+{
+	NSMutableArray *out = [NSMutableArray array];
+	for (const auto &row : sdl::shell::orderOf(str(fields[@"gfx_order"]), sdl::shell::thisBuild()))
+		[out addObject:rowFields(row)];
+	return out;
+}
+
++ (NSArray<FRDPFields *> *)defaultCodecRows
+{
+	NSMutableArray *out = [NSMutableArray array];
+	for (const auto &row : sdl::shell::defaultCodecs(sdl::shell::thisBuild()))
+		[out addObject:rowFields(row)];
+	return out;
+}
+
++ (FRDPFields *)codecFieldsOf:(NSArray<FRDPFields *> *)rows
+{
+	std::vector<sdl::shell::CodecRow> list;
+	for (FRDPFields *row in rows)
+	{
+		sdl::shell::CodecRow r;
+		if (sdl::shell::formOf(str(row[@"form"]), r.form))
+		{
+			r.on = [row[@"on"] isEqualToString:@"true"];
+			list.push_back(r);
+		}
+	}
+	return
+	    @{ @"gfx": ns(sdl::shell::gfxList(list)), @"gfx_order": ns(sdl::shell::orderWord(list)) };
+}
+
++ (NSArray<NSString *> *)transportModes
+{
+	NSMutableArray *out = [NSMutableArray array];
 	for (const auto mode : kModes)
-		[labels addObject:ns(sdl::shell::label(mode, state().lang))];
-	_mode = [[UISegmentedControl alloc] initWithItems:labels];
-	_mode.selectedSegmentIndex = modeIndex(_bookmark.transport);
-	/* "QUIC seulement" and "TCP seulement" fit a phone only when each segment takes what its
-	 * words need */
-	_mode.apportionsSegmentWidthsByContent = YES;
-	[_mode setTitleTextAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:13] }
-	                     forState:UIControlStateNormal];
-	[_mode addTarget:self
-	              action:@selector(modeChanged)
-	    forControlEvents:UIControlEventValueChanged];
-	_help = [[UILabel alloc] init];
-	_help.numberOfLines = 0;
-	_help.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-	_help.textColor = UIColor.secondaryLabelColor;
-	_refusal = [[UILabel alloc] init];
-	_refusal.numberOfLines = 0;
-	_refusal.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-	_refusal.textColor = UIColor.systemRedColor;
-
-	_graphics = _bookmark.graphics;
-	const auto offered = sdl::shell::forms(sdl::shell::thisBuild());
-	if (!offered.empty() &&
-	    std::none_of(offered.begin(), offered.end(), [&](const sdl::shell::Graphics &g)
-	                 { return (g.codec == _graphics.codec) && (g.i444 == _graphics.i444); }))
-		_graphics = offered.front(); /* saved by a build that decoded more */
-	_codec = [UIButton buttonWithType:UIButtonTypeSystem];
-	_codec.showsMenuAsPrimaryAction = YES;
-	_codec.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
-	_bits = [[UISegmentedControl alloc] initWithItems:@[
-		ns(sdl::shell::bitsName(sdl::shell::Bits::Auto, state().lang)),
-		ns(sdl::shell::bitsName(sdl::shell::Bits::Ten, state().lang)),
-		ns(sdl::shell::bitsName(sdl::shell::Bits::Eight, state().lang))
-	]];
-	_bits.selectedSegmentIndex = static_cast<NSInteger>(_graphics.bits);
-	[_bits addTarget:self
-	              action:@selector(bitsChanged)
-	    forControlEvents:UIControlEventValueChanged];
-	UILabel *codecHelp = [[UILabel alloc] init];
-	codecHelp.numberOfLines = 0;
-	codecHelp.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-	codecHelp.textColor = UIColor.secondaryLabelColor;
-	codecHelp.text = W("4:4:4 keeps coloured text sharp; 10-bit gives smoother gradients.");
-	[self codecShow];
-
-	UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
-		[self caption:W("Name")], _name, [self caption:W("Host")], _host, [self caption:W("Port")],
-		_port, [self caption:W("User")], _user, [self caption:W("Certificate")], _pin,
-		[self caption:W("Transport")], _mode, _help, _refusal, [self caption:W("Graphics codec")],
-		_codec, _bits, codecHelp
-	]];
-	stack.axis = UILayoutConstraintAxisVertical;
-	stack.spacing = 6;
-	for (UIView *v in @[_host, _user, _mode, _help, _refusal, _bits])
-		[stack setCustomSpacing:14 afterView:v];
-	[stack setCustomSpacing:14 afterView:_port];
-	[stack setCustomSpacing:14 afterView:_name];
-	[stack setCustomSpacing:14 afterView:_pin];
-
-	UIScrollView *scroll = [[UIScrollView alloc] init];
-	scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
-	scroll.alwaysBounceVertical = YES;
-	scroll.translatesAutoresizingMaskIntoConstraints = NO;
-	stack.translatesAutoresizingMaskIntoConstraints = NO;
-	[scroll addSubview:stack];
-	[self.view addSubview:scroll];
-
-	UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-	UILayoutGuide *content = scroll.contentLayoutGuide;
-	[NSLayoutConstraint activateConstraints:@[
-		[scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
-		[scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-		[scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-		/* the keyboard never covers the field being typed in */
-		[scroll.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor],
-		[stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
-		[stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-16],
-		[stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor
-		                                    constant:16],
-		[stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor
-		                                     constant:-16],
-	]];
-	[self modeChanged];
+		[out addObject:ns(sdl::shell::modeWord(mode))];
+	return out;
 }
 
-- (void)modeChanged
++ (NSString *)transportName:(NSString *)mode
 {
-	const auto mode = kModes.at(static_cast<size_t>(MAX(0, _mode.selectedSegmentIndex)));
-	_help.text = ns(sdl::shell::help(mode, state().lang));
-	const auto why = sdl::shell::refusal(mode, sdl::shell::thisBuild(), state().lang);
-	_refusal.text = ns(why);
-	_refusal.hidden = why.empty();
+	Transport t = Transport::Auto;
+	return modeOfWord(mode, t) ? ns(sdl::shell::label(t, lang())) : @"";
 }
 
-/* the menu's title is the form chosen; its items every form this build decodes, the chosen one
- * ticked */
-- (void)codecShow
++ (NSString *)transportHelp:(NSString *)mode
 {
-	NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
-	__weak FRDPEditController *weakSelf = self;
-	for (const auto &g : sdl::shell::forms(sdl::shell::thisBuild()))
-	{
-		const sdl::shell::Codec codec = g.codec;
-		const BOOL i444 = g.i444 ? YES : NO;
-		UIAction *action = [UIAction actionWithTitle:ns(sdl::shell::formName(g))
-		                                       image:nil
-		                                  identifier:nil
-		                                     handler:^(__unused UIAction *a) {
-			                                     [weakSelf pickCodec:codec i444:i444];
-		                                     }];
-		action.state = ((g.codec == _graphics.codec) && (g.i444 == _graphics.i444))
-		                   ? UIMenuElementStateOn
-		                   : UIMenuElementStateOff;
-		[items addObject:action];
-	}
-	_codec.menu = [UIMenu menuWithTitle:@"" children:items];
-	[_codec setTitle:[ns(sdl::shell::formName(_graphics)) stringByAppendingString:@" ▾"]
-	        forState:UIControlStateNormal];
-	_bits.hidden = !sdl::shell::hasBits(_graphics.codec);
+	Transport t = Transport::Auto;
+	return modeOfWord(mode, t) ? ns(sdl::shell::help(t, lang())) : @"";
 }
 
-- (void)pickCodec:(sdl::shell::Codec)codec i444:(BOOL)i444
++ (NSString *)transportRefusal:(NSString *)mode
 {
-	_graphics.codec = codec;
-	_graphics.i444 = (i444 == YES);
-	if (!sdl::shell::hasBits(codec))
-		_graphics.bits = sdl::shell::Bits::Auto;
-	_bits.selectedSegmentIndex = static_cast<NSInteger>(_graphics.bits);
-	[self codecShow];
+	Transport t = Transport::Auto;
+	return modeOfWord(mode, t) ? ns(sdl::shell::refusal(t, sdl::shell::thisBuild(), lang())) : @"";
 }
 
-- (void)bitsChanged
++ (NSArray<NSString *> *)logLevels
 {
-	const NSInteger i = MAX(0, _bits.selectedSegmentIndex);
-	_graphics.bits = (i == 1)   ? sdl::shell::Bits::Ten
-	                 : (i == 2) ? sdl::shell::Bits::Eight
-	                            : sdl::shell::Bits::Auto;
+	NSMutableArray *out = [NSMutableArray array];
+	for (const auto &level : sdl::shell::logLevels())
+		[out addObject:ns(level)];
+	return out;
 }
 
-- (void)selectMode:(NSInteger)index
-{
-	_mode.selectedSegmentIndex = index;
-	[self modeChanged];
-}
-
-- (void)cancel
-{
-	[self.navigationController popViewControllerAnimated:YES];
-}
-
-- (void)saveBookmark
-{
-	const auto lang = state().lang;
-	Bookmark b;
-	b.name = str(_name.text);
-	b.user = str(_user.text);
-	b.transport = kModes.at(static_cast<size_t>(MAX(0, _mode.selectedSegmentIndex)));
-	b.graphics = _graphics;
-	sdl::shell::Fields fields = sdl::shell::fieldsOf(b);
-	fields["host"] = str(_host.text);
-	fields["port"] = str(_port.text);
-	fields["pin"] = "";
-	if (!sdl::shell::fromFields(fields, b))
-	{
-		tell(self, nil, W("A host is needed"));
-		return;
-	}
-	const NSInteger port = _port.text.integerValue;
-	if ((port < 1) || (port > 65535) ||
-	    ![_port.text isEqualToString:[NSString stringWithFormat:@"%ld", (long)port]])
-	{
-		tell(self, nil, ns(sdl::shell::word("Not a port: 1 to 65535", lang)));
-		return;
-	}
-	if (!sdl::shell::normalPin(str(_pin.text), b.pin))
-	{
-		tell(self, nil, W("Not a SHA-256: it takes 64 hex digits"));
-		return;
-	}
-	auto &list = state().list;
-	if ((_index >= 0) && (static_cast<size_t>(_index) < list.size()))
-		list[static_cast<size_t>(_index)] = b;
-	else
-		list.push_back(b);
-	save();
-	[self.navigationController popViewControllerAnimated:YES];
-}
-@end
-
-/* The saved connections. A tap connects (the password is asked each time); the (i) button
- * edits; a swipe deletes; "Paste link" makes a connection from the server's ready link. */
-@interface FRDPListController : UITableViewController
-- (void)refresh;
-- (void)pasteLink;
-- (void)editAt:(NSInteger)index;
-- (void)connectAt:(NSInteger)index user:(NSString *)user password:(NSString *)password;
-@end
-
-@implementation FRDPListController
-
-- (void)viewDidLoad
-{
-	[super viewDidLoad];
-	self.title = W("Saved connections");
-	self.navigationItem.rightBarButtonItem =
-	    [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
-	                                                  target:self
-	                                                  action:@selector(addEmpty)];
-	self.navigationItem.leftBarButtonItem =
-	    [[UIBarButtonItem alloc] initWithTitle:W("Paste link")
-	                                     style:UIBarButtonItemStylePlain
-	                                    target:self
-	                                    action:@selector(pasteLink)];
-}
-
-- (void)viewWillAppear:(BOOL)animated
-{
-	[super viewWillAppear:animated];
-	[self refresh];
-}
-
-- (void)refresh
-{
-	[self showNote];
-	[self.tableView reloadData];
-}
-
-- (void)showNote
-{
-	const auto &note = state().note;
-	if (note.empty())
-	{
-		self.tableView.tableHeaderView = nil;
-		return;
-	}
-	UILabel *label = [[UILabel alloc] init];
-	label.text = ns(note);
-	label.numberOfLines = 0;
-	label.textColor = UIColor.systemRedColor;
-	label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-	const CGFloat width = self.tableView.bounds.size.width - 32;
-	const CGSize size = [label sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)];
-	UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width + 32, size.height + 16)];
-	label.frame = CGRectMake(16, 8, width, size.height);
-	[header addSubview:label];
-	self.tableView.tableHeaderView = header;
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
-{
-	return static_cast<NSInteger>(state().list.size());
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView
-         cellForRowAtIndexPath:(NSIndexPath *)indexPath
-{
-	UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"connection"];
-	if (!cell)
-		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
-		                              reuseIdentifier:@"connection"];
-	const auto &b = state().list.at(static_cast<size_t>(indexPath.row));
-	cell.textLabel.text = ns(sdl::shell::title(b));
-	std::string detail = b.host + ":" + std::to_string(b.port) + " · " +
-	                     sdl::shell::label(b.transport, state().lang);
-	if (!b.user.empty())
-		detail += " · " + b.user;
-	cell.detailTextLabel.text = ns(detail);
-	cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-	cell.accessoryType = UITableViewCellAccessoryDetailButton;
-	return cell;
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
-{
-	/* an empty list says how to fill it */
-	if (!state().list.empty())
-		return nil;
-	return [NSString stringWithFormat:@"+  ·  %@ (…#wt=…)", W("Paste link")];
-}
-
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
-{
-	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	[self askAndConnect:indexPath.row];
-}
-
-- (void)tableView:(UITableView *)tableView
-    accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)indexPath
-{
-	[self editAt:indexPath.row];
-}
-
-- (void)tableView:(UITableView *)tableView
-    commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
-     forRowAtIndexPath:(NSIndexPath *)indexPath
-{
-	if (editingStyle != UITableViewCellEditingStyleDelete)
-		return;
-	auto &list = state().list;
-	list.erase(list.begin() + indexPath.row);
-	save();
-	[tableView deleteRowsAtIndexPaths:@[indexPath]
-	                 withRowAnimation:UITableViewRowAnimationAutomatic];
-}
-
-- (NSString *)tableView:(UITableView *)tableView
-    titleForDeleteConfirmationButtonForRowAtIndexPath:(NSIndexPath *)indexPath
-{
-	return W("Delete");
-}
-
-- (void)addEmpty
-{
-	[self.navigationController
-	    pushViewController:[[FRDPEditController alloc] initWithBookmark:Bookmark() index:-1]
-	              animated:YES];
-}
-
-- (void)pasteLink
++ (NSString *)keyringServiceOf:(FRDPFields *)fields
 {
 	Bookmark b;
-	std::string why;
-	if (!sdl::shell::parseLink(str(UIPasteboard.generalPasteboard.string), b, why))
-	{
-		tell(self, W("Paste link"), ns(sdl::shell::word(why, state().lang)));
-		return;
-	}
-	/* a new connection, filled in: saved only when the user says so */
-	[self.navigationController pushViewController:[[FRDPEditController alloc] initWithBookmark:b
-	                                                                                     index:-1]
-	                                     animated:YES];
+	if (!sdl::shell::fromFields(fieldsFrom(fields), b) || b.user.empty())
+		return @"";
+	const std::string account = b.domain.empty() ? b.user : b.domain + "\\" + b.user;
+	return ns(lower("rdp-kit-client/" + account + "@" + b.host + ":" + std::to_string(b.port)));
 }
 
-- (void)editAt:(NSInteger)index
++ (nullable NSString *)connect:(FRDPFields *)fields password:(NSString *)password
 {
-	if ((index < 0) || (static_cast<size_t>(index) >= state().list.size()))
-		return;
-	[self.navigationController
-	    pushViewController:[[FRDPEditController alloc]
-	                           initWithBookmark:state().list.at(static_cast<size_t>(index))
-	                                      index:index]
-	              animated:YES];
-}
-
-- (void)askAndConnect:(NSInteger)index
-{
-	const auto &b = state().list.at(static_cast<size_t>(index));
-	const auto why = sdl::shell::refusal(b.transport, sdl::shell::thisBuild(), state().lang);
-	if (!why.empty())
-	{
-		tell(self, ns(sdl::shell::title(b)), ns(why));
-		return;
-	}
-	const bool askUser = b.user.empty();
-	UIAlertController *ask =
-	    [UIAlertController alertControllerWithTitle:ns(sdl::shell::title(b))
-	                                        message:nil
-	                                 preferredStyle:UIAlertControllerStyleAlert];
-	if (askUser)
-		[ask addTextFieldWithConfigurationHandler:^(UITextField *field) {
-			field.placeholder = W("User");
-			field.autocorrectionType = UITextAutocorrectionTypeNo;
-			field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-			field.textContentType = UITextContentTypeUsername;
-		}];
-	[ask addTextFieldWithConfigurationHandler:^(UITextField *field) {
-		field.placeholder = W("Password");
-		field.secureTextEntry = YES;
-		field.textContentType = UITextContentTypePassword;
-	}];
-	[ask addAction:[UIAlertAction actionWithTitle:W("Cancel")
-	                                        style:UIAlertActionStyleCancel
-	                                      handler:nil]];
-	__weak UIAlertController *weakAsk = ask;
-	[ask addAction:[UIAlertAction actionWithTitle:W("Connect")
-	                                        style:UIAlertActionStyleDefault
-	                                      handler:^(UIAlertAction *) {
-		                                      NSArray<UITextField *> *fields = weakAsk.textFields;
-		                                      [self
-		                                          connectAt:index
-		                                               user:askUser ? fields.firstObject.text : nil
-		                                           password:fields.lastObject.text];
-	                                      }]];
-	[self presentViewController:ask animated:YES completion:nil];
-}
-
-- (void)connectAt:(NSInteger)index user:(NSString *)user password:(NSString *)password
-{
-	auto &list = state().list;
-	if ((index < 0) || (static_cast<size_t>(index) >= list.size()))
-		return;
-	auto &b = list[static_cast<size_t>(index)];
-	if (user.length > 0)
-	{
-		/* the user name is kept for the next time, never the password */
-		b.user = str(user);
-		save();
-	}
+	Bookmark b;
+	if (!sdl::shell::fromFields(fieldsFrom(fields), b))
+		return @"Enter a host to connect to.";
+	const auto rows = sdl::shell::codecsOf(b, sdl::shell::thisBuild());
+	if (sdl::shell::gfxList(rows).empty())
+		return @"No codec is ticked: tick at least one, or choose Default order.";
+	const std::string refused = sdl::shell::refusal(b.transport, sdl::shell::thisBuild(), lang());
+	if (!refused.empty())
+		return ns(refused);
 	state().args = sdl::shell::args(b, str(password));
 	state().title = sdl::shell::title(b);
 	state().done = true;
+	return nil;
 }
+
++ (NSString *)takeNote
+{
+	NSString *note = ns(state().note);
+	state().note.clear();
+	return note;
+}
+
 @end
 
 namespace
 {
 UIWindow *shellWindow = nil;
-UINavigationController *shellNav = nil;
-FRDPListController *shellList = nil;
 
 UIWindowScene *sceneNow()
 {
@@ -653,48 +430,28 @@ bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, st
 	@autoreleasepool
 	{
 		auto &s = state();
-		s.lang = sdl::shell::langOf(sdl::ios::language());
 		s.note = note;
 		s.done = false;
 		s.args.clear();
-		load();
 
 		if (!shellWindow)
 		{
 			UIWindowScene *scene = sceneNow();
-			if (!scene)
+			Class screens = NSClassFromString(@"FRDPShellUI");
+			if (!scene || !screens || ![screens conformsToProtocol:@protocol(FRDPShellUIMaker)])
 				return false;
 			shellWindow = [[UIWindow alloc] initWithWindowScene:scene];
 			shellWindow.frame = scene.coordinateSpace.bounds;
-			/* the SwiftUI screens (ios/FRDPShellUI.swift), while they are being built: only when
-			 * asked */
-			const char *which = getenv("FREERDP_SHELL");
-			Class swiftUI = NSClassFromString(@"FRDPShellUI");
-			if (which && (strcmp(which, "swiftui") == 0) && swiftUI &&
-			    [swiftUI conformsToProtocol:@protocol(FRDPShellUIMaker)])
-			{
-				shellWindow.rootViewController = [swiftUI makeShellController];
-			}
-			else
-			{
-				shellList = [[FRDPListController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-				shellNav = [[UINavigationController alloc] initWithRootViewController:shellList];
-				/* the standard title: "Connexions enregistrées" does not fit a large one */
-				shellNav.navigationBar.prefersLargeTitles = NO;
-				shellWindow.rootViewController = shellNav;
-			}
-		}
-		else
-		{
-			[shellNav popToRootViewControllerAnimated:NO];
-			[shellList refresh];
+			shellWindow.rootViewController = [screens makeShellController];
 		}
 		shellWindow.hidden = NO;
 		[shellWindow makeKeyAndVisible];
+		[NSNotificationCenter.defaultCenter postNotificationName:FRDPShellShownNotification
+		                                                  object:nil];
 	}
 
 	/* the session starts after Connect: until then UIKit runs here (SDL called main() from its
-	 * scene delegate, inside the run loop; a nested one serves the list) */
+	 * scene delegate, inside the run loop; a nested one serves the screens) */
 	while (!state().done)
 	{
 		@autoreleasepool
@@ -718,7 +475,9 @@ std::string sdl::ios::language()
 {
 	@autoreleasepool
 	{
-		return str(NSLocale.preferredLanguages.firstObject);
+		/* the language the app shows: iOS's per-app language, among those it has words for */
+		NSString *shown = NSBundle.mainBundle.preferredLocalizations.firstObject;
+		return str(shown ? shown : NSLocale.preferredLanguages.firstObject);
 	}
 }
 

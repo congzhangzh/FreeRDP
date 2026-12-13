@@ -139,8 +139,14 @@ elseif(IOS AND TARGET sdl3-freerdp)
   endif()
   set(SDL_CLIENT_UUID "${FREERDP_IOS_BUNDLE_ID}")
   set(SDL_CLIENT_DISPLAY_NAME "${FREERDP_IOS_DISPLAY_NAME}")
-  # CFBundleShortVersionString takes up to three numbers
-  string(REGEX MATCH "^[0-9]+(\\.[0-9]+)?(\\.[0-9]+)?" SDL_CLIENT_SHORT_VERSION "${FREERDP_VERSION}")
+  # CFBundleShortVersionString takes up to three numbers: FreeRDP's, or the one who ships the app gives its own
+  set(FREERDP_IOS_VERSION "" CACHE STRING "iOS: the app's version (up to three numbers, e.g. 20261213.2); empty: FreeRDP's")
+  if(FREERDP_IOS_VERSION)
+    set(_sdl_ios_version "${FREERDP_IOS_VERSION}")
+  else()
+    set(_sdl_ios_version "${FREERDP_VERSION}")
+  endif()
+  string(REGEX MATCH "^[0-9]+(\\.[0-9]+)?(\\.[0-9]+)?" SDL_CLIENT_SHORT_VERSION "${_sdl_ios_version}")
   set(SDL_CLIENT_IOS_MINIMUM "${CMAKE_OSX_DEPLOYMENT_TARGET}")
   if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator" OR PLATFORM MATCHES "SIMULATOR")
     set(SDL_CLIENT_IOS_PLATFORM "iPhoneSimulator")
@@ -148,6 +154,15 @@ elseif(IOS AND TARGET sdl3-freerdp)
     set(SDL_CLIENT_IOS_PLATFORM "iPhoneOS")
   endif()
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/Info-iOS.plist.in ${_sdl_binary_dir}/Info.plist @ONLY)
+  # the screens' words (SDL3/ios/Resources/<language>.lproj/Localizable.strings): the bundle on iOS is flat, so
+  # each folder sits at its top
+  foreach(_lang en zh-Hans ja fr)
+    set(_words ${CMAKE_CURRENT_SOURCE_DIR}/SDL3/ios/Resources/${_lang}.lproj/Localizable.strings)
+    target_sources(sdl3-freerdp PRIVATE ${_words})
+    set_source_files_properties(
+      ${_words} TARGET_DIRECTORY sdl3-freerdp PROPERTIES MACOSX_PACKAGE_LOCATION ${_lang}.lproj
+    )
+  endforeach()
   set_target_properties(
     sdl3-freerdp PROPERTIES MACOSX_BUNDLE TRUE MACOSX_BUNDLE_INFO_PLIST ${_sdl_binary_dir}/Info.plist
                             XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${FREERDP_IOS_BUNDLE_ID}"

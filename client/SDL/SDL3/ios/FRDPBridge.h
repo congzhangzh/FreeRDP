@@ -30,4 +30,52 @@ NS_ASSUME_NONNULL_BEGIN
 + (UIViewController *)makeShellController;
 @end
 
+/** Posted each time the screens show again (after a session ended): reload, show the note */
+extern NSNotificationName const FRDPShellShownNotification;
+
+/** A saved connection as the desktop keeps it (rdp-kit-client profiles.json): its field names,
+ *  text values ("true"/"false" for the switches). The password is never a field. */
+typedef NSDictionary<NSString *, NSString *> FRDPFields;
+
+/** What the screens ask of the client: the C++ model (sdl_shell_model) does the work. */
+@interface FRDPShellBridge : NSObject
+/** The saved connections, by name (case ignored); "name" is one of the fields */
++ (NSArray<FRDPFields *> *)connections NS_SWIFT_NAME(connections());
+/** A new connection's fields: the defaults, nothing filled in */
++ (FRDPFields *)emptyConnection NS_SWIFT_NAME(emptyConnection());
+/** Save under its name (or its host), replacing oldName when given: nil, or why not (an English
+ *  word key: the screens show it in the user's language) */
++ (nullable NSString *)save:(FRDPFields *)fields replacing:(nullable NSString *)oldName NS_SWIFT_NAME(save(_:replacing:));
++ (void)remove:(NSArray<NSString *> *)names NS_SWIFT_NAME(remove(_:));
+/** "<name> copy", "<name> copy 2", ...: a name no saved connection has */
++ (NSString *)copyNameOf:(NSString *)name NS_SWIFT_NAME(copyName(of:));
+/** The name shown: the name, or the host */
++ (NSString *)titleOf:(FRDPFields *)fields NS_SWIFT_NAME(title(of:));
+
+/** The codec list of the fields, in order: each row's "form" (its key), "name" and "on" */
++ (NSArray<FRDPFields *> *)codecRowsOf:(FRDPFields *)fields NS_SWIFT_NAME(codecRows(of:));
+/** The phone's Default order */
++ (NSArray<FRDPFields *> *)defaultCodecRows NS_SWIFT_NAME(defaultCodecRows());
+/** The fields' "gfx" and "gfx_order" for these rows */
++ (FRDPFields *)codecFieldsOf:(NSArray<FRDPFields *> *)rows NS_SWIFT_NAME(codecFields(of:));
+
+/** The transport modes (their words: auto, quic, tcp+udp, tcp), and for each its name, its gray
+ *  help line and why this build refuses it ("" when it does not), in the user's language */
++ (NSArray<NSString *> *)transportModes NS_SWIFT_NAME(transportModes());
++ (NSString *)transportName:(NSString *)mode NS_SWIFT_NAME(transportName(_:));
++ (NSString *)transportHelp:(NSString *)mode NS_SWIFT_NAME(transportHelp(_:));
++ (NSString *)transportRefusal:(NSString *)mode NS_SWIFT_NAME(transportRefusal(_:));
++ (NSArray<NSString *> *)logLevels NS_SWIFT_NAME(logLevels());
+
+/** The system keyring's account of the connection (the desktop's:
+ * rdp-kit-client/<user>@<host>:<port>, lowercase), or "" without a user or a host */
++ (NSString *)keyringServiceOf:(FRDPFields *)fields NS_SWIFT_NAME(keyringService(of:));
+
+/** Start the session (the screens hide): nil, or why it cannot start (an English word key, or the
+ *  transport's refusal, already in the user's language) */
++ (nullable NSString *)connect:(FRDPFields *)fields password:(NSString *)password NS_SWIFT_NAME(connect(_:password:));
+/** Why the last session ended, when it failed ("" when there is nothing to say); read once */
++ (NSString *)takeNote NS_SWIFT_NAME(takeNote());
+@end
+
 NS_ASSUME_NONNULL_END
