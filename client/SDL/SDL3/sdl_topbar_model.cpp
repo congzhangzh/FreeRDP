@@ -192,6 +192,19 @@ namespace sdl::topbar
 			  true },
 			{ Action::Pin, _pinned ? "Pinned" : "Pin", {}, _pinned, true },
 		};
+		if (_state.touch)
+		{
+			list.erase(std::remove_if(list.begin(), list.end(),
+			                          [](const Item& item)
+			                          {
+				                          return (item.action == Action::Fullscreen) ||
+				                                 (item.action == Action::Usb) ||
+				                                 (item.action == Action::Camera);
+			                          }),
+			           list.end());
+			list.insert(list.begin(),
+			            Item{ Action::Keyboard, "Keyboard", {}, _state.keyboard, true });
+		}
 
 		/* whole pixels: text drawn between two samples blurs into its neighbours */
 		const float pad = std::round(itemPad * _scale);

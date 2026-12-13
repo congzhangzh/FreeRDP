@@ -79,7 +79,8 @@ namespace sdl::topbar
 		Camera,     /**< state only */
 		CtrlAltDel,
 		Disconnect, /**< asked twice: the first click only asks */
-		Pin
+		Pin,
+		Keyboard /**< the on-screen keyboard (a phone or a tablet) */
 	};
 
 	struct Item
@@ -103,6 +104,10 @@ namespace sdl::topbar
 		std::string live; /**< the live pair, empty before the first picture */
 		bool screensTold = false;
 		std::vector<overlay::ServerScreen> screens;
+		/** A phone or a tablet: always full screen, fingers instead of a pointer. The bar
+		 * starts with the keyboard and leaves out full screen and the state-only items */
+		bool touch = false;
+		bool keyboard = false; /**< the on-screen keyboard is shown */
 	};
 
 	/** The width of a text in the window's pixels */

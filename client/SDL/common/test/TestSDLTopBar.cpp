@@ -257,6 +257,43 @@ static int checkItems()
 	return 0;
 }
 
+/* a phone or a tablet: the keyboard first, no full screen (it always is), no state-only items */
+static int checkTouch()
+{
+	State state = twoScreens();
+	state.touch = true;
+	/* an iPhone in landscape: 874 points wide, 3 pixels a point */
+	TopBar bar(true);
+	bar.setFrame(2622.0F, 3.0F);
+	bar.setState(state);
+	bar.layout(measure);
+	std::vector<Action> order;
+	for (const auto& item : bar.items())
+		order.push_back(item.action);
+	CHECK(order == std::vector<Action>({ Action::Keyboard, Action::Screens, Action::View,
+	                                     Action::Info, Action::CtrlAltDel, Action::Disconnect,
+	                                     Action::Pin }));
+	const auto box = bar.bar();
+	CHECK((box.x > 0.0F) && (box.x + box.w <= 2622.0F));
+
+	const auto* keyboard = find(bar, Action::Keyboard);
+	CHECK(keyboard && (keyboard->text == "Keyboard") && !keyboard->on && keyboard->enabled);
+	const auto click = bar.press(midX(keyboard->rect), midY(keyboard->rect), 0);
+	CHECK(click.taken && (click.action == Action::Keyboard));
+
+	/* shown: drawn as switched on */
+	state.keyboard = true;
+	bar.setState(state);
+	bar.layout(measure);
+	CHECK(find(bar, Action::Keyboard)->on);
+
+	/* a desktop keeps its bar */
+	auto desktop = laidOut(true);
+	CHECK(find(desktop, Action::Keyboard) == nullptr);
+	CHECK(find(desktop, Action::Fullscreen) != nullptr);
+	return 0;
+}
+
 /* Disconnect asks once: a stray press never ends the session */
 static int checkDisconnect()
 {
@@ -455,7 +492,7 @@ int TestSDLTopBar(int argc, char* argv[])
 	(void)argv;
 	for (auto* check : { checkHidden, checkShown, checkNote, checkFullscreenReveal, checkHide,
 	                     checkItems, checkDisconnect, checkScreens, checkShortPair, checkNarrow,
-	                     checkEachWindow, checkPlaces })
+	                     checkEachWindow, checkPlaces, checkTouch })
 	{
 		const int rc = check();
 		if (rc != 0)

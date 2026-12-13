@@ -258,6 +258,8 @@ class SdlContext
 	[[nodiscard]] sdl::touch::Gestures& touchGestures();
 	/** The on-screen keyboard (iPhone, iPad) of a session window shown or hidden */
 	[[nodiscard]] bool toggleScreenKeyboard(SDL_WindowID id);
+	/** A finger on the shown bar presses it, as a pointer would. @return true if it is the bar's */
+	[[nodiscard]] bool topBarFinger(const SDL_TouchFingerEvent& ev, float x, float y);
 
 	[[nodiscard]] SdlConnectionDialogWrapper& getDialog();
 
@@ -502,9 +504,12 @@ class SdlContext
 #if defined(__EMSCRIPTEN__)
 	TopBarMode _topBarMode = TopBarMode::Off; /* the page has its own controls */
 #else
-	TopBarMode _topBarMode = TopBarMode::On;
+	/* a finger cannot hover to show it: on a phone or a tablet the bar stays */
+	TopBarMode _topBarMode = sdl::hidpi::onMobile ? TopBarMode::Pinned : TopBarMode::On;
 #endif
 	std::unique_ptr<sdl::topbar::TopBar> _topBar;
+	/* fingers that went down on the bar: their motion and lifting are the bar's too */
+	std::set<SDL_FingerID> _topBarFingers;
 	SDL_WindowID _topBarWindow = 0;
 	sdl::topbar::Place _topBarPlace = sdl::topbar::Place::Centre;
 	uint64_t _topBarDue = 0;
