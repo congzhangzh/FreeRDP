@@ -9,16 +9,21 @@
 #include <freerdp/client.h>
 #include <freerdp/transport_io.h>
 
+#include "../tcp.h"
 #include "../transport.h"
 #include "../../crypto/tls.h"
 
-/* A fault of a session over a transport layer (QUIC's stream 0), seen live:
+/* Two faults of a session over a transport layer (QUIC's stream 0), both seen live:
  *
  * 1. Over QUIC the transport's TLS is QUIC's own handshake: it keeps the certificate and holds no
  *    BIO. Disconnect freed only that TLS, so the layer was never closed: the QUIC connection stayed
  *    open with nothing behind it, and the other side waited on it for good (its keep-alives were
  *    answered). Disconnect must close the layer.
- */
+ *
+ * 2. The layer's BIO cleared SHOULD_RETRY on every write. One thread reads while another writes
+ *    (the shadow's input thread during an encode): a write between an empty read and the BIO above
+ *    it erased the read's retry, and the empty read ended the session ("BIO_read returned a system
+ *    error 11"). A write that succeeds must leave the read's retry as it is. */
 
 static int s_closes = 0;
 
@@ -109,6 +114,67 @@ fail:
 	return ok;
 }
 
+/* 2: the layer's BIO under the buffered BIO, as transport_attach_layer() stacks them */
+WINPR_ATTR_NODISCARD
+static BOOL test_write_keeps_read_retry(void)
+{
+	BOOL ok = FALSE;
+	rdpContext* context = new_context();
+	if (!context)
+		return FALSE;
+
+	BIO* layerBio = nullptr;
+	BIO* front = nullptr;
+	rdpTransport* transport = freerdp_get_transport(context);
+	rdpTransportLayer* layer = transport ? new_layer(transport) : nullptr;
+	if (!layer)
+		goto fail;
+	layerBio = BIO_new(BIO_s_transport_layer());
+	front = BIO_new(BIO_s_buffered_socket());
+	if (!layerBio || !front)
+	{
+		transport_layer_free(layer);
+		goto fail;
+	}
+	BIO_set_data(layerBio, layer); /* the BIO frees it */
+	front = BIO_push(front, layerBio);
+	layerBio = nullptr;
+
+	{
+		char buf[16] = WINPR_C_ARRAY_INIT;
+		BIO* next = BIO_next(front);
+		const int r = BIO_read(next, buf, sizeof(buf));
+		const BOOL retryBefore = BIO_should_retry(next) && BIO_should_read(next);
+		/* the other thread writes now, before the buffered BIO looks at the read */
+		const int w = BIO_write(next, "x", 1);
+		const BOOL retryAfter = BIO_should_retry(next) && BIO_should_read(next);
+		(void)fprintf(stderr, "empty read %d (retry %s), then a write %d: the read's retry %s\n", r,
+		              retryBefore ? "yes" : "no", w, retryAfter ? "kept" : "LOST");
+		if ((r != -1) || !retryBefore || (w != 1))
+			goto fail;
+		if (!retryAfter)
+		{
+			(void)fprintf(stderr, "a write erased an empty read's retry: the read ends the "
+			                      "session\n");
+			goto fail;
+		}
+
+		/* and through the buffered BIO, as transport_read_layer() reads */
+		const int r2 = BIO_read(front, buf, sizeof(buf));
+		if ((r2 != -1) || !BIO_should_retry(front))
+		{
+			(void)fprintf(stderr, "an empty read through the buffered BIO is not retried\n");
+			goto fail;
+		}
+	}
+	ok = TRUE;
+fail:
+	BIO_free_all(front);
+	BIO_free_all(layerBio);
+	freerdp_client_context_free(context);
+	return ok;
+}
+
 int TestTransportLayerClose(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -116,6 +182,8 @@ int TestTransportLayerClose(int argc, char* argv[])
 
 	int rc = 0;
 	if (!test_disconnect_closes_layer())
+		rc = -1;
+	if (!test_write_keeps_read_retry())
 		rc = -1;
 	return rc;
 }
