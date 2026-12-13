@@ -18,6 +18,7 @@
  * limitations under the License.
  */
 
+#include <vector>
 #include <sstream>
 
 #include <freerdp/freerdp.h>
@@ -34,13 +35,27 @@ SdlConnectionDialogWrapper::SdlConnectionDialogWrapper(wLog* log) : _log(log)
 
 SdlConnectionDialogWrapper::~SdlConnectionDialogWrapper() = default;
 
+void SdlConnectionDialogWrapper::setSink(Sink sink)
+{
+	std::unique_lock lock(_mux);
+	_sink = std::move(sink);
+}
+
+bool SdlConnectionDialogWrapper::windowed() const
+{
+	std::unique_lock lock(_mux);
+	return _connection_dialog != nullptr;
+}
+
 void SdlConnectionDialogWrapper::create(rdpContext* context)
 {
 	const auto enabled =
 	    freerdp_settings_get_bool(context->settings, FreeRDP_UseCommonStdioCallbacks);
 	_connection_dialog.reset();
-#if defined(__EMSCRIPTEN__)
-	/* Every SDL window of an Emscripten build draws on the page's one canvas, so a dialog
+#if defined(__EMSCRIPTEN__) || defined(SDL_PLATFORM_IOS)
+	/* iOS: SDL allows one window per display, a dialog window cannot open ("Only one window
+	 * allowed per display"); its messages go to the log and the sink (the session's note).
+	 * Every SDL window of an Emscripten build draws on the page's one canvas, so a dialog
 	 * window would take over the session's canvas. SDL 3.2 also throws from creating a
 	 * window while another one is open (FS.mkdir of its drop directory; SDL 3.4 catches
 	 * it), which unwinds the main thread while it holds _mux. The messages go to the log. */
@@ -176,7 +191,11 @@ void SdlConnectionDialogWrapper::show(bool visible)
 
 void SdlConnectionDialogWrapper::handleShow()
 {
+	/* the sink is called with the lock released: it may draw, and drawing may ask for this */
+	std::vector<std::pair<MsgType, std::string>> told;
+	Sink sink;
 	std::unique_lock lock(_mux);
+	sink = _sink;
 	while (!_queue.empty())
 	{
 		/* take the message out of the queue: pop() destroys the queued one */
@@ -196,19 +215,28 @@ void SdlConnectionDialogWrapper::handleShow()
 					if (_connection_dialog)
 						std::ignore = _connection_dialog->showInfo("%s", arg.message().c_str());
 					else
+					{
 						WLog_Print(_log, WLOG_INFO, "%s", arg.message().c_str());
+						told.emplace_back(arg.type(), arg.message());
+					}
 					break;
 				case SdlConnectionDialogWrapper::MSG_WARN:
 					if (_connection_dialog)
 						std::ignore = _connection_dialog->showWarn("%s", arg.message().c_str());
 					else
+					{
 						WLog_Print(_log, WLOG_WARN, "%s", arg.message().c_str());
+						told.emplace_back(arg.type(), arg.message());
+					}
 					break;
 				case SdlConnectionDialogWrapper::MSG_ERROR:
 					if (_connection_dialog)
 						std::ignore = _connection_dialog->showError("%s", arg.message().c_str());
 					else
+					{
 						WLog_Print(_log, WLOG_ERROR, "%s", arg.message().c_str());
+						told.emplace_back(arg.type(), arg.message());
+					}
 					break;
 				case SdlConnectionDialogWrapper::MSG_NOTICE:
 					if (_connection_dialog)
@@ -228,6 +256,12 @@ void SdlConnectionDialogWrapper::handleShow()
 			else
 				std::ignore = _connection_dialog->hide();
 		}
+	}
+	lock.unlock();
+	if (sink)
+	{
+		for (const auto& [type, msg] : told)
+			sink(type, msg);
 	}
 }
 

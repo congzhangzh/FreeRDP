@@ -78,6 +78,11 @@ SdlContext::SdlContext(rdpContext* context)
       _rdpThreadRunning(false), _primary(nullptr, SDL_DestroySurface), _disp(this), _input(this),
       _clip(this), _rail(this), _dialog(_log)
 {
+#if defined(SDL_PLATFORM_IOS)
+	/* no dialog window on an iPhone or iPad: its words show in the session's note */
+	_dialog.setSink([this](SdlConnectionDialogWrapper::MsgType, const std::string& msg)
+	                { topBarNote(msg); });
+#endif
 	WINPR_ASSERT(context);
 	setMetadata();
 
@@ -1768,6 +1773,9 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 			{
 				// Retry was successful, discard dialog
 				getDialog().show(false);
+				/* no dialog window (an iPhone): its last word was "connecting again" */
+				if (!getDialog().windowed())
+					getDialog().showInfo("Connected again");
 				continue;
 			}
 			else
