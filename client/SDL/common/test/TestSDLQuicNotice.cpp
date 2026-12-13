@@ -22,9 +22,11 @@ int TestSDLQuicNotice(int argc, char* argv[])
 	CHECK(sdl_quic_fallback_notice(false, "TCP (QUIC got no answer at 192.0.2.5:3389 in 0.1 s)")
 	          .empty());
 	CHECK(sdl_quic_fallback_notice(true, "TCP").empty());
-	/* refused (no server serves QUIC yet) */
+	/* no answer: UDP blocked or no server serves QUIC yet; both said, neither as fact */
 	const std::string notReady =
 	    sdl_quic_fallback_notice(true, "TCP (QUIC got no answer at 192.0.2.5:3389 in 0.1 s)");
+	CHECK(notReady.find("got no answer") != std::string::npos);
+	CHECK(notReady.find("UDP may be blocked") != std::string::npos);
 	CHECK(notReady.find("not ready yet") != std::string::npos);
 	/* another user's server on a shared machine */
 	const std::string other =
@@ -46,7 +48,12 @@ int TestSDLQuicNotice(int argc, char* argv[])
 	CHECK(sdl_quic_fallback_notice(true, "TCP (forced)").empty());
 	const std::string autoNoAnswer =
 	    sdl_quic_fallback_notice(true, "TCP (auto: QUIC got no answer at 192.0.2.5:3389 in 5.0 s)");
-	CHECK(autoNoAnswer.find("not ready yet") != std::string::npos);
+	CHECK(autoNoAnswer.find("UDP may be blocked") != std::string::npos);
+	CHECK(sdl_quic_fallback_notice(true, "TCP (auto: this FreeRDP was built without QUIC)") ==
+	      "Connected over TCP, not QUIC: this client was built without QUIC.");
+	/* a reason not in the list: the library's words, not a guess */
+	CHECK(sdl_quic_fallback_notice(true, "TCP (auto: QUIC hit something new)") ==
+	      "Connected over TCP, not QUIC: QUIC hit something new.");
 	const std::string autoTunnel = sdl_quic_fallback_notice(
 	    true, "TCP + RDP-UDP (UDP 192.0.2.5:3389) (auto: QUIC at 192.0.2.5:3389 sent nothing "
 	          "back after the handshake)");

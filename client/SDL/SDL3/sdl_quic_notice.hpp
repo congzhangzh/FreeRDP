@@ -29,7 +29,7 @@
 static inline std::string sdl_quic_fallback_notice(bool quicAsked, const std::string& transport)
 {
 	static const std::string legacy = "TCP (QUIC";
-	static const std::string automatic = "(auto: QUIC";
+	static const std::string automatic = "(auto: "; /* any reason auto took TCP for */
 	if (!quicAsked || (transport.compare(0, 3, "TCP") != 0))
 		return {};
 	const auto at = transport.rfind(automatic);
@@ -48,6 +48,23 @@ static inline std::string sdl_quic_fallback_notice(bool quicAsked, const std::st
 	if (why.find("sent nothing back") != std::string::npos)
 		return "Connected over TCP, not QUIC: QUIC connected, but nothing came back over it "
 		       "(something on the way may block UDP after the first packets).";
-	return "Connected over TCP, not QUIC: the server's QUIC was not ready yet (its desktop "
-	       "server had not started). The next connection can use QUIC.";
+	if (why.find("got no answer") != std::string::npos)
+		/* no answer cannot tell the two apart: say both, never one as fact */
+		return "Connected over TCP, not QUIC: QUIC got no answer (UDP may be blocked on the way, "
+		       "or the server's QUIC was not ready yet, its desktop not started). The next "
+		       "connection tries QUIC again.";
+	if (why.find("built without QUIC") != std::string::npos)
+		return "Connected over TCP, not QUIC: this client was built without QUIC.";
+	/* a reason this list does not know yet: the library's own words */
+	const auto open = why.find('(');
+	const auto close = why.rfind(')');
+	const std::string words =
+	    ((open != std::string::npos) && (close != std::string::npos) && (close > open + 1))
+	        ? why.substr(open + 1, close - open - 1)
+	        : why;
+	static const std::string autoTag = "auto: ";
+	return "Connected over TCP, not QUIC: " +
+	       ((words.compare(0, autoTag.size(), autoTag) == 0) ? words.substr(autoTag.size())
+	                                                         : words) +
+	       ".";
 }
