@@ -34,6 +34,7 @@
 #include <freerdp/utils/gfx.h>
 
 #include "gfx_strict.h"
+#include "gfx_key.h"
 #include <freerdp/event.h>
 #include <math.h>
 
@@ -360,8 +361,82 @@ static BOOL gdi_gpu_read_all(rdpGdi* gdi, gdiGfxSurface* surface, GDI_GPU_READER
 	return gdi_gpu_read(gdi, surface, &all, reader);
 }
 
+/* a gfx session's GDI_GFX_KEY (gfx_key.h); FREERDP_GFX_TEST_FALLBACK_AT=<n>: the n-th decode result
+ * reads as a mid-stream fall back, a test's way to see the refresh and the key picture */
+typedef struct
+{
+	GDI_GFX_KEY key;
+	UINT64 decodes;
+	UINT64 testFallbackAt;
+} GDI_GFX_KEY_STATE;
+
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2) || defined(WITH_GFX_H264) || \
     defined(WITH_GFX_AZURE)
+static void gdi_key_ask(rdpGdi* gdi, const gdiGfxSurface* surface)
+{
+	rdpContext* ctx = gdi->context;
+	if (!ctx || !ctx->update || !freerdp_settings_get_bool(ctx->settings, FreeRDP_RefreshRect))
+		return;
+	RECTANGLE_16 rect = { 0 };
+	if (surface->outputMapped)
+	{
+		const UINT32 w = surface->mappedWidth ? surface->mappedWidth : surface->width;
+		const UINT32 h = surface->mappedHeight ? surface->mappedHeight : surface->height;
+		rect.left = (UINT16)MIN(surface->outputOriginX, UINT16_MAX);
+		rect.top = (UINT16)MIN(surface->outputOriginY, UINT16_MAX);
+		rect.right = (UINT16)MIN(surface->outputOriginX + w, UINT16_MAX);
+		rect.bottom = (UINT16)MIN(surface->outputOriginY + h, UINT16_MAX);
+	}
+	else
+	{
+		rect.right = (UINT16)MIN((UINT32)MAX(gdi->width, 0), UINT16_MAX);
+		rect.bottom = (UINT16)MIN((UINT32)MAX(gdi->height, 0), UINT16_MAX);
+	}
+	if (!IFCALLRESULT(TRUE, ctx->update->RefreshRect, ctx, 1, &rect))
+		WLog_WARN(TAG, "the decoder fell back: the refresh for a key picture was not sent");
+}
+
+static void gdi_key_after_decode(rdpGdi* gdi, const gdiGfxSurface* surface,
+                                 const FREERDP_DECODE_RESULT* decoded)
+{
+	GDI_GFX_KEY_STATE* state = gdi ? (GDI_GFX_KEY_STATE*)gdi->gfxKey : nullptr;
+	if (!state)
+		return;
+	FREERDP_DECODE_RESULT result = *decoded;
+	state->decodes++;
+	if ((state->testFallbackAt != 0) && (state->decodes == state->testFallbackAt))
+	{
+		WLog_WARN(TAG,
+		          "decode %" PRIu64
+		          " reads as a mid-stream fall back (FREERDP_GFX_TEST_FALLBACK_AT)",
+		          state->decodes);
+		result.fellBack = TRUE;
+		result.keyFrame = FALSE;
+		result.status = FREERDP_DECODE_FAILED;
+	}
+	switch (gdi_gfx_key_step(&state->key, surface->surfaceId, &result, GetTickCount64()))
+	{
+		case GDI_GFX_KEY_ASK:
+			WLog_INFO(TAG,
+			          "the decoder fell back mid-stream: refresh %" PRIu32
+			          " asks the server for a key picture",
+			          state->key.asks);
+			gdi_key_ask(gdi, surface);
+			break;
+		case GDI_GFX_KEY_RECOVERED:
+			WLog_INFO(TAG,
+			          "the decoder that took over shows pictures again (%s, %" PRIu32 " refreshes)",
+			          decoded->keyFrame ? "a key picture" : "not a key picture", state->key.asks);
+			break;
+		case GDI_GFX_KEY_GAVE_UP:
+			WLog_WARN(TAG, "the decoder fell back and no picture came after %" PRIu32 " refreshes",
+			          state->key.asks);
+			break;
+		default:
+			break;
+	}
+}
+
 /* A decoder's verdict for the channel's statistics, the time includes the colour conversion */
 static void gdi_report_decode(RdpgfxClientContext* context, UINT32 codecId, UINT64 startNS,
                               const gdiGfxSurface* surface)
@@ -389,8 +464,11 @@ static void gdi_report_decode(RdpgfxClientContext* context, UINT32 codecId, UINT
 		valid = freerdp_hevc_context_get_last_decode(surface->hevc, &result);
 #endif
 	if (valid)
+	{
+		gdi_key_after_decode((rdpGdi*)context->custom, surface, &result);
 		IFCALL(context->DecodeResult, context, WINPR_ASSERTING_INT_CAST(UINT16, codecId), &result,
 		       decodeNS);
+	}
 }
 #endif
 
@@ -3082,6 +3160,21 @@ BOOL gdi_graphics_pipeline_init_ex(rdpGdi* gdi, RdpgfxClientContext* gfx,
 		else
 			free(strict);
 	}
+	free(gdi->gfxKey);
+	{
+		GDI_GFX_KEY_STATE* key = calloc(1, sizeof(GDI_GFX_KEY_STATE));
+		// NOLINTNEXTLINE(concurrency-mt-unsafe)
+		const char* at = getenv("FREERDP_GFX_TEST_FALLBACK_AT");
+		if (key && at && at[0])
+		{
+			key->testFallbackAt = strtoull(at, nullptr, 10);
+			WLog_WARN(TAG,
+			          "FREERDP_GFX_TEST_FALLBACK_AT=%s: decode %" PRIu64
+			          " will read as a mid-stream fall back",
+			          at, key->testFallbackAt);
+		}
+		gdi->gfxKey = key;
+	}
 	gfx->CapsConfirm = gdi_CapsConfirm;
 	gfx->SurfaceCommand = gdi_SurfaceCommand;
 	gfx->DeleteEncodingContext = gdi_DeleteEncodingContext;
@@ -3169,6 +3262,8 @@ void gdi_graphics_pipeline_uninit(rdpGdi* gdi, RdpgfxClientContext* gfx)
 			(void)PubSub_UnsubscribeErrorInfo(gdi->context->pubSub, gdi_strict_on_error_info);
 		free(gdi->gfxStrict);
 		gdi->gfxStrict = nullptr;
+		free(gdi->gfxKey);
+		gdi->gfxKey = nullptr;
 	}
 
 	if (gdi)

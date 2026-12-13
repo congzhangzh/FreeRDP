@@ -524,6 +524,8 @@ extern "C"
 		void* gfxStrict; /**< /gfx-codec-strict, private to libfreerdp @since version 3.35.0 */
 		void* gpuVideo;  /**< gdi_graphics_pipeline_set_gpu_video(), private to libfreerdp
 		                    @since version 3.35.0 */
+		void* gfxKey;    /**< a key picture asked of the server after a decoder fell back,
+		                    private to libfreerdp @since version 3.35.0 */
 	};
 	typedef struct rdp_gdi rdpGdi;
 

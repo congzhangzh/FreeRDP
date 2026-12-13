@@ -18,6 +18,7 @@ set(${MODULE_PREFIX}_TESTS
     TestGdiGfxPipeline.c
     TestGdiGfxDecodeResult.c
     TestGdiGfxStrict.c
+    TestGdiGfxKey.c
 )
 
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
@@ -27,8 +28,9 @@ include_directories(..)
 add_library(helpers STATIC helpers.c)
 target_link_libraries(helpers PRIVATE freerdp)
 
-# TestGdiGfxStrict calls gfx_strict.c's decisions, which libfreerdp keeps to itself: its own copy
-add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../gfx_strict.c)
+# TestGdiGfxStrict and TestGdiGfxKey call gfx_strict.c's and gfx_key.c's decisions, which
+# libfreerdp keeps to itself: their own copies
+add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../gfx_strict.c ../gfx_key.c)
 
 target_link_libraries(${MODULE_NAME} PRIVATE freerdp helpers)
 
