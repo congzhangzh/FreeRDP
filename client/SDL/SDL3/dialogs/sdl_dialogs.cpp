@@ -271,9 +271,14 @@ SSIZE_T sdl_retry_dialog(freerdp* instance, const char* what, size_t current,
 		return -1;
 	}
 
-	sdl->getDialog().showInfo("[%s] retry %" PRIuz "/%" PRIuz ", delaying %" PRIuz
-	                          "ms before next attempt",
-	                          what, current + 1, max, delay);
+	if (strcmp(what, "connection") == 0)
+		sdl->getDialog().showInfo("The connection was lost: connecting again (try %" PRIuz
+		                          " of %" PRIuz ")",
+		                          current + 1, max);
+	else
+		sdl->getDialog().showInfo("[%s] retry %" PRIuz "/%" PRIuz ", delaying %" PRIuz
+		                          "ms before next attempt",
+		                          what, current + 1, max, delay);
 	return WINPR_ASSERTING_INT_CAST(ssize_t, delay);
 }
 
