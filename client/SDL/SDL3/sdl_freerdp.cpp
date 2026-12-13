@@ -479,6 +479,12 @@ static void sdl_client_global_uninit()
 	if (!instance || !context)
 		return FALSE;
 
+#if defined(SDL_PLATFORM_IOS)
+	/* an iPhone app sent to the background loses its connection there: back, it connects
+	 * again (as iFreeRDP does); /-auto-reconnect still says no. Before the command line. */
+	if (!freerdp_settings_set_bool(context->settings, FreeRDP_AutoReconnectionEnabled, TRUE))
+		return FALSE;
+#endif
 	sdl->sdl = new SdlContext(context);
 	return sdl->sdl != nullptr;
 }

@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <functional>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -54,6 +55,13 @@ class SdlConnectionDialogWrapper
 
 	SdlConnectionDialogWrapper& operator=(const SdlConnectionDialogWrapper& other) = delete;
 	SdlConnectionDialogWrapper& operator=(SdlConnectionDialogWrapper&& other) = delete;
+
+	/** Where the messages go when there is no dialog window (an iPhone or iPad: SDL has one
+	 * window per display), besides the log; called on the thread that runs handleShow() */
+	using Sink = std::function<void(MsgType type, const std::string& msg)>;
+	void setSink(Sink sink);
+	/** A dialog window shows the messages; false: the log and the sink do */
+	[[nodiscard]] bool windowed() const;
 
 	void create(rdpContext* context);
 	void destroy();
@@ -90,6 +98,7 @@ class SdlConnectionDialogWrapper
 	void handleShow();
 
   private:
+	Sink _sink;
 	class EventArg
 	{
 	  public:
