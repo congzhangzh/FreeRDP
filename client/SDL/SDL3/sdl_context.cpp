@@ -1628,7 +1628,8 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 	if (!showError)
 		getDialog().show(false);
 
-	if (_control)
+	/* the reason in one line: for the /control door, and for the list a phone shows after a
+	 * session that failed (no dialog opens there) */
 	{
 		std::string reason = sdl::session_end::dialogText(
 		    exit_code, freerdp_settings_get_string(settings, FreeRDP_GfxCodecStrictReason),
@@ -1650,7 +1651,21 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 		if (reason.empty())
 			reason = (exit_code == sdl::error::SUCCESS) ? "the session ended"
 			                                            : sdl::error::exitCodeToTag(exit_code);
-		_control->ended(exit_code, sdl::error::exitCodeToTag(exit_code), reason);
+		switch (exit_code)
+		{
+			case sdl::error::SUCCESS:
+			case sdl::error::DISCONNECT:
+			case sdl::error::LOGOFF:
+			case sdl::error::DISCONNECT_BY_USER:
+			case sdl::error::CONNECT_CANCELLED:
+				_endReason.clear();
+				break;
+			default:
+				_endReason = reason;
+				break;
+		}
+		if (_control)
+			_control->ended(exit_code, sdl::error::exitCodeToTag(exit_code), reason);
 	}
 
 	_exitCode = exit_code;
@@ -2481,6 +2496,11 @@ bool SdlContext::minimizeAllWindows()
 int SdlContext::exitCode() const
 {
 	return _exitCode;
+}
+
+std::string SdlContext::endReason() const
+{
+	return _endReason;
 }
 
 SDL_PixelFormat SdlContext::pixelFormat() const
