@@ -2109,6 +2109,9 @@ UINT32 freerdp_settings_get_uint32(WINPR_ATTR_UNUSED const rdpSettings* settings
 		case FreeRDP_TlsSecLevel:
 			return settings->TlsSecLevel;
 
+		case FreeRDP_TransportMode:
+			return settings->TransportMode;
+
 		case FreeRDP_VCChunkSize:
 			return settings->VCChunkSize;
 
@@ -2685,6 +2688,10 @@ BOOL freerdp_settings_set_uint32(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_TlsSecLevel:
 			settings->TlsSecLevel = cnv.c;
+			break;
+
+		case FreeRDP_TransportMode:
+			settings->TransportMode = cnv.c;
 			break;
 
 		case FreeRDP_VCChunkSize:

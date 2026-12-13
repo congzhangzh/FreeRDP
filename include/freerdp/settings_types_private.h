@@ -203,7 +203,10 @@ struct rdp_settings
 	SETTINGS_DEPRECATED(ALIGN64 char* QuicWebTransportCertDir); /** 519
 	                                                            * @since version 3.35.0
 	                                                            */
-	UINT64 padding0576[576 - 520];                              /* 520 */
+	SETTINGS_DEPRECATED(ALIGN64 UINT32 TransportMode);          /** 520
+	                                                            * @since version 3.35.0
+	                                                            */
+	UINT64 padding0576[576 - 521];                              /* 521 */
 	UINT64 padding0640[640 - 576];                              /* 576 */
 
 	/*

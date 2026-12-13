@@ -802,6 +802,18 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_settings_get_server_name(const rdpSettings* settings);
 
+	/** @brief The name of a FreeRDP_TransportMode, as /transport takes it: auto, quic, tcp+udp,
+	 *  tcp; "" for FREERDP_TRANSPORT_MODE_UNSET, nullptr for a value that is no mode.
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API const char* freerdp_transport_mode_name(UINT32 mode);
+
+	/** @brief The FreeRDP_TransportMode a name stands for (freerdp_transport_mode_name()),
+	 *  case ignored. @return FALSE for a name that is no mode.
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_transport_mode_parse(const char* name, UINT32* mode);
+
 	/** \brief Returns a stringified representation of RAIL support flags
 	 *
 	 *  \param flags The flags to stringify

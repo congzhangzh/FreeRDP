@@ -838,6 +838,80 @@ static BOOL check_settings_multitransport_tcp_only(rdpSettings* settings)
 }
 #endif
 
+#if defined(WITH_QUIC) && defined(WITH_RDPEUDP)
+/* /transport: the mode, and what it means for QUIC and the server's UDP */
+static BOOL check_transport(const rdpSettings* settings, UINT32 mode, BOOL quic, BOOL udp,
+                            UINT32 flags)
+{
+	const UINT32 gotMode = freerdp_settings_get_uint32(settings, FreeRDP_TransportMode);
+	const BOOL gotQuic = freerdp_settings_get_bool(settings, FreeRDP_QuicTransport);
+	const BOOL gotUdp = freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransport) &&
+	                    freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransportUdp);
+	const UINT32 gotFlags = freerdp_settings_get_uint32(settings, FreeRDP_MultitransportFlags);
+	if ((gotMode != mode) || (gotQuic != quic) || (gotUdp != udp) ||
+	    ((flags != 0) && (gotFlags != flags)))
+	{
+		TEST_FAILURE("transport: mode %" PRIu32 " quic %d udp %d flags 0x%08" PRIx32
+		             ", want mode %" PRIu32 " quic %d udp %d flags 0x%08" PRIx32 "\n",
+		             gotMode, gotQuic, gotUdp, gotFlags, mode, quic, udp, flags);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+#define SOFTSYNC_FLAGS (TRANSPORT_TYPE_UDP_FECR | SOFTSYNC_TCP_TO_UDP)
+
+static BOOL check_transport_auto(rdpSettings* settings)
+{
+	return check_transport(settings, FREERDP_TRANSPORT_MODE_AUTO, TRUE, TRUE, SOFTSYNC_FLAGS);
+}
+
+static BOOL check_transport_quic(rdpSettings* settings)
+{
+	return check_transport(settings, FREERDP_TRANSPORT_MODE_QUIC, TRUE, FALSE, 0);
+}
+
+static BOOL check_transport_quic_port(rdpSettings* settings)
+{
+	return check_transport(settings, FREERDP_TRANSPORT_MODE_QUIC, TRUE, FALSE, 0) &&
+	       (freerdp_settings_get_uint32(settings, FreeRDP_QuicPort) == 4000);
+}
+
+static BOOL check_transport_tcp_udp(rdpSettings* settings)
+{
+	return check_transport(settings, FREERDP_TRANSPORT_MODE_TCP_UDP, FALSE, TRUE, SOFTSYNC_FLAGS);
+}
+
+static BOOL check_transport_tcp_udp_preferred(rdpSettings* settings)
+{
+	return check_transport(settings, FREERDP_TRANSPORT_MODE_TCP_UDP, FALSE, TRUE,
+	                       SOFTSYNC_FLAGS | TRANSPORT_TYPE_UDP_PREFERRED);
+}
+
+static BOOL check_transport_tcp(rdpSettings* settings)
+{
+	return check_transport(settings, FREERDP_TRANSPORT_MODE_TCP, FALSE, FALSE, 0);
+}
+
+/* /quic alone: auto, as /quic always behaved; UDP as /multitransport says */
+static BOOL check_transport_quic_alone(rdpSettings* settings)
+{
+	return (freerdp_settings_get_uint32(settings, FreeRDP_TransportMode) ==
+	        FREERDP_TRANSPORT_MODE_AUTO) &&
+	       freerdp_settings_get_bool(settings, FreeRDP_QuicTransport) &&
+	       check_settings_multitransport_default(settings);
+}
+
+/* neither: no mode, nothing changes */
+static BOOL check_transport_unset(rdpSettings* settings)
+{
+	return (freerdp_settings_get_uint32(settings, FreeRDP_TransportMode) ==
+	        FREERDP_TRANSPORT_MODE_UNSET) &&
+	       !freerdp_settings_get_bool(settings, FreeRDP_QuicTransport) &&
+	       check_settings_multitransport_default(settings);
+}
+#endif
+
 static BOOL check_settings_modem_with_fonts(rdpSettings* settings)
 {
 	BOOL result = TRUE;
@@ -1614,6 +1688,89 @@ static const test tests[] = {
 	{ 0,
 	  check_settings_multitransport_tcp_only,
 	  { "testfreerdp", "/multitransport:tcp-only", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
+#if defined(WITH_QUIC) && defined(WITH_RDPEUDP)
+	{ 0,
+	  check_transport_auto,
+	  { "testfreerdp", "/transport:auto", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_quic,
+	  { "testfreerdp", "/transport:quic", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_quic_port,
+	  { "testfreerdp", "/quic:4000", "/transport:quic", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_quic,
+	  { "testfreerdp", "/transport:quic", "/multitransport:tcp-only", "/v:test.freerdp.com",
+	    nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_tcp_udp,
+	  { "testfreerdp", "/transport:tcp+udp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_tcp_udp,
+	  { "testfreerdp", "/transport:TCP+UDP", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_tcp_udp_preferred,
+	  { "testfreerdp", "/multitransport:udp-preferred", "/transport:tcp+udp", "/v:test.freerdp.com",
+	    nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_tcp,
+	  { "testfreerdp", "/transport:tcp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_tcp,
+	  { "testfreerdp", "/transport:tcp", "-multitransport", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_auto,
+	  { "testfreerdp", "/quic", "/transport:auto", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_quic_alone,
+	  { "testfreerdp", "/quic", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_transport_unset,
+	  { "testfreerdp", "/network:auto", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	/* an unknown mode fails in the post filter, as every value read there */
+	{ COMMAND_LINE_ERROR,
+	  nullptr,
+	  { "testfreerdp", "/transport:udp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/transport:tcp", "/quic", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/quic", "/transport:tcp+udp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/transport:tcp", "/multitransport:udp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/transport:quic", "/multitransport:udp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/multitransport:tcp-only", "/transport:tcp+udp", "/v:test.freerdp.com",
+	    nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/transport:auto", "/multitransport:tcp-only", "/v:test.freerdp.com",
+	    nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #endif
 #if defined(WITH_GFX_H264)

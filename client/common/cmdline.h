@@ -607,6 +607,13 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 #endif
 	{ "toggle-fullscreen", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 	  "Alt+Ctrl+Enter to toggle fullscreen" },
+	{ "transport", COMMAND_LINE_VALUE_REQUIRED, "auto|quic|tcp+udp|tcp", nullptr, nullptr, -1,
+	  nullptr,
+	  "How to reach the server, kept or the connection ends with the reason (never changed "
+	  "quietly). auto: QUIC first, TCP (with RDP-UDP when the server offers it) when QUIC gives "
+	  "no answer in 5 s; quic: QUIC only, never TCP; tcp+udp: TCP with the RDP-UDP tunnel, never "
+	  "QUIC, and no TCP alone when the server offers no UDP; tcp: TCP only. /quic and "
+	  "/multitransport that contradict it are refused" },
 	{ "tune", COMMAND_LINE_VALUE_REQUIRED, "<setting:value>,<setting:value>", "", nullptr, -1,
 	  nullptr, "[experimental] directly manipulate freerdp settings, use with extreme caution!" },
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)

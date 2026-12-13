@@ -2107,6 +2107,42 @@ const char* freerdp_settings_get_server_name(const rdpSettings* settings)
 	return hostname;
 }
 
+static const struct
+{
+	UINT32 mode;
+	const char* name;
+} transport_modes[] = { { FREERDP_TRANSPORT_MODE_UNSET, "" },
+	                    { FREERDP_TRANSPORT_MODE_AUTO, "auto" },
+	                    { FREERDP_TRANSPORT_MODE_QUIC, "quic" },
+	                    { FREERDP_TRANSPORT_MODE_TCP_UDP, "tcp+udp" },
+	                    { FREERDP_TRANSPORT_MODE_TCP, "tcp" } };
+
+const char* freerdp_transport_mode_name(UINT32 mode)
+{
+	for (size_t x = 0; x < ARRAYSIZE(transport_modes); x++)
+	{
+		if (transport_modes[x].mode == mode)
+			return transport_modes[x].name;
+	}
+	return nullptr;
+}
+
+BOOL freerdp_transport_mode_parse(const char* name, UINT32* mode)
+{
+	WINPR_ASSERT(mode);
+	if (!name || (name[0] == '\0'))
+		return FALSE;
+	for (size_t x = 0; x < ARRAYSIZE(transport_modes); x++)
+	{
+		if (_stricmp(transport_modes[x].name, name) == 0)
+		{
+			*mode = transport_modes[x].mode;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 #if defined(WITH_FREERDP_DEPRECATED)
 ADDIN_ARGV* freerdp_static_channel_clone(ADDIN_ARGV* channel)
 {

@@ -363,6 +363,7 @@ static const size_t uint32_list_indices[] = {
 	FreeRDP_TcpKeepAliveRetries,
 	FreeRDP_ThreadingFlags,
 	FreeRDP_TlsSecLevel,
+	FreeRDP_TransportMode,
 	FreeRDP_VCChunkSize,
 	FreeRDP_VCFlags,
 };

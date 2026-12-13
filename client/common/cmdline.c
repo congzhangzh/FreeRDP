@@ -1565,6 +1565,21 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 			return fail_at(arg, COMMAND_LINE_ERROR);
 	}
 #endif
+	CommandLineSwitchCase(arg, "transport")
+	{
+		/* what the mode implies for /quic and /multitransport is applied once every option is
+		 * read (apply_transport_mode()), so their order does not matter */
+		UINT32 mode = FREERDP_TRANSPORT_MODE_UNSET;
+		if (!freerdp_transport_mode_parse(arg->Value, &mode) ||
+		    (mode == FREERDP_TRANSPORT_MODE_UNSET))
+		{
+			WLog_ERR(TAG, "/transport:%s: not a transport mode (auto, quic, tcp+udp or tcp)",
+			         arg->Value);
+			return fail_at(arg, COMMAND_LINE_ERROR_UNEXPECTED_VALUE);
+		}
+		if (!freerdp_settings_set_uint32(settings, FreeRDP_TransportMode, mode))
+			return fail_at(arg, COMMAND_LINE_ERROR);
+	}
 	CommandLineSwitchEnd(arg)
 
 	    return status;
@@ -2514,6 +2529,126 @@ static BOOL gfx_order_add(UINT32* order, size_t* slots, RDPGFX_CODEC_ORDER code)
 	*order |= ((UINT32)code) << (4 * (*slots));
 	(*slots)++;
 	return TRUE;
+}
+
+static BOOL arg_present(const COMMAND_LINE_ARGUMENT_A* args, const char* name)
+{
+	const COMMAND_LINE_ARGUMENT_A* arg = CommandLineFindArgumentA(args, name);
+	return arg && ((arg->Flags & COMMAND_LINE_ARGUMENT_PRESENT) != 0);
+}
+
+/* /transport:<mode> and what it means for the settings /quic and /multitransport set. A /quic or
+ * /multitransport that says otherwise is refused with the reason, whatever their order (Boss
+ * Cong, 2026-12-13: "a force mode ... easy debug and easy understand it"). Without /transport, a
+ * /quic is auto (QUIC first, TCP when it gives no answer, as /quic always was); without either,
+ * the mode stays unset and /multitransport decides about UDP as before. */
+WINPR_ATTR_NODISCARD
+static int apply_transport_mode(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* args)
+{
+	WINPR_ASSERT(settings);
+	WINPR_ASSERT(args);
+
+	const BOOL quicGiven = arg_present(args, "quic");
+	const BOOL mtGiven = arg_present(args, "multitransport");
+	/* what /multitransport said, when it was given: take the server's UDP or not */
+	const BOOL mtUdp = freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransport) &&
+	                   freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransportUdp);
+	UINT32 mode = freerdp_settings_get_uint32(settings, FreeRDP_TransportMode);
+
+	if (!arg_present(args, "transport"))
+	{
+		if (!quicGiven)
+			return 0;
+		mode = FREERDP_TRANSPORT_MODE_AUTO;
+		return freerdp_settings_set_uint32(settings, FreeRDP_TransportMode, mode)
+		           ? 0
+		           : COMMAND_LINE_ERROR;
+	}
+
+	const char* name = freerdp_transport_mode_name(mode);
+	BOOL wantQuic = FALSE;
+	BOOL wantUdp = FALSE;
+	switch (mode)
+	{
+		case FREERDP_TRANSPORT_MODE_AUTO:
+			wantQuic = TRUE;
+			wantUdp = TRUE;
+			break;
+		case FREERDP_TRANSPORT_MODE_QUIC:
+			wantQuic = TRUE;
+			break;
+		case FREERDP_TRANSPORT_MODE_TCP_UDP:
+			wantUdp = TRUE;
+			break;
+		case FREERDP_TRANSPORT_MODE_TCP:
+			break;
+		default:
+			return COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+	}
+
+	if (quicGiven && !wantQuic)
+	{
+		WLog_ERR(TAG,
+		         "/transport:%s and /quic contradict: /transport:%s never tries QUIC (leave "
+		         "/quic out, or take /transport:auto or quic)",
+		         name, name);
+		return COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+	}
+	if (mtGiven && (mtUdp != wantUdp))
+	{
+		if (wantUdp)
+			WLog_ERR(TAG,
+			         "/transport:%s and /multitransport contradict: /transport:%s takes the "
+			         "server's RDP-UDP, /multitransport here declines it (leave /multitransport "
+			         "out)",
+			         name, name);
+		else
+			WLog_ERR(TAG,
+			         "/transport:%s and /multitransport contradict: /transport:%s never uses "
+			         "RDP-UDP, /multitransport here takes it (leave /multitransport out)",
+			         name, name);
+		return COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+	}
+
+#if !defined(WITH_QUIC) && !defined(__EMSCRIPTEN__)
+	/* (a browser's page carries the socket, QUIC or not: libfreerdp only names the mode there) */
+	if (mode == FREERDP_TRANSPORT_MODE_QUIC)
+	{
+		WLog_ERR(TAG, "/transport:quic: this FreeRDP was built without QUIC (WITH_QUIC=OFF)");
+		return COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+	}
+#endif
+#if !defined(WITH_RDPEUDP)
+	if (mode == FREERDP_TRANSPORT_MODE_TCP_UDP)
+	{
+		WLog_ERR(TAG,
+		         "/transport:tcp+udp: this FreeRDP was built without RDP-UDP (WITH_RDPEUDP=OFF)");
+		return COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+	}
+#endif
+
+#if defined(WITH_QUIC)
+	if (!freerdp_settings_set_bool(settings, FreeRDP_QuicTransport, wantQuic))
+		return COMMAND_LINE_ERROR;
+#endif
+	/* the server offers its UDP only to a client that announces Soft-Sync (as
+	 * /multitransport:udp); a /multitransport that agrees keeps its own flags (udp-preferred) */
+	if (!mtGiven)
+	{
+		UINT32 flags =
+		    TRANSPORT_TYPE_UDP_FECR | TRANSPORT_TYPE_UDP_FECL | TRANSPORT_TYPE_UDP_PREFERRED;
+#if defined(WITH_RDPEUDP)
+		if (wantUdp)
+			flags = TRANSPORT_TYPE_UDP_FECR | SOFTSYNC_TCP_TO_UDP;
+#else
+		wantUdp = FALSE; /* auto without RDP-UDP: TCP alone after QUIC */
+#endif
+		if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, TRUE) ||
+		    !freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, wantUdp) ||
+		    !freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags, flags))
+			return COMMAND_LINE_ERROR;
+	}
+	return 0;
 }
 
 WINPR_ATTR_NODISCARD
@@ -6800,6 +6935,12 @@ static int freerdp_client_settings_parse_command_line_arguments_int(
 
 	status = parse_command_line(settings, arg, handle_option, handle_userdata, &promptForPassword,
 	                            &user);
+	if (status == 0)
+	{
+		const int rc = apply_transport_mode(settings, largs);
+		if (rc != 0)
+			return rc;
+	}
 
 	if (user)
 	{

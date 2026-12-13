@@ -201,6 +201,18 @@ extern "C"
 #define TRANSPORT_TYPE_UDP_PREFERRED 0x00000100
 #define SOFTSYNC_TCP_TO_UDP 0x00000200
 
+/** FreeRDP_TransportMode: how a client reaches the server (/transport). A mode the user named is
+ *  kept or the connection ends with the reason, never changed quietly.
+ *  UNSET: none named, /quic and /multitransport decide; AUTO: QUIC first, TCP (+ RDP-UDP) when
+ *  QUIC gives no answer; QUIC: QUIC only, never TCP; TCP_UDP: TCP and the RDP-UDP tunnel, never
+ *  QUIC or TCP alone; TCP: TCP only, no QUIC, no UDP.
+ *  @since version 3.35.0 */
+#define FREERDP_TRANSPORT_MODE_UNSET 0
+#define FREERDP_TRANSPORT_MODE_AUTO 1
+#define FREERDP_TRANSPORT_MODE_QUIC 2
+#define FREERDP_TRANSPORT_MODE_TCP_UDP 3
+#define FREERDP_TRANSPORT_MODE_TCP 4
+
 /* Static Virtual Channel Options */
 #define CHANNEL_OPTION_INITIALIZED 0x80000000
 #define CHANNEL_OPTION_ENCRYPT_RDP 0x40000000
