@@ -98,6 +98,13 @@ static int checkRefusal()
 	CHECK(didNotConnect("home", "ERRCONNECT_CONNECT_FAILED", Lang::En) ==
 	      "home: it did not connect: ERRCONNECT_CONNECT_FAILED");
 	CHECK(didNotConnect("home", "x", Lang::Zh) == "home：没有连接：x");
+	const auto notPinned = certNotPinned(kPin, Lang::En);
+	CHECK(notPinned.find(kPin) != std::string::npos);
+	CHECK(notPinned.find("Nothing was sent") != std::string::npos);
+	CHECK(certNotPinned(kPin, Lang::Ja).find(kPin) != std::string::npos);
+	const auto changed = certChanged("aa", "bb", Lang::Fr);
+	CHECK(changed.find("aa") < changed.find("bb"));
+	CHECK(certChanged("aa", "bb", Lang::Zh).find("bb") != std::string::npos);
 	return 0;
 }
 
@@ -164,8 +171,10 @@ static int checkArgs()
 	CHECK(has(a, "/u:cong"));
 	CHECK(has(a, "/p:secret"));
 	CHECK(has(a, "/transport:tcp"));
-	/* no pin: the first certificate is trusted, a changed one refused, nothing asks */
-	CHECK(has(a, "/cert:tofu,deny"));
+	/* no pin: the first certificate is trusted; a changed one is refused by the client's own
+	 * callbacks (they say why; deny would refuse without a word) */
+	CHECK(has(a, "/cert:tofu"));
+	CHECK(!hasPrefix(a, "/cert:fingerprint"));
 
 	b.pin = kPin;
 	b.user.clear();
@@ -175,8 +184,8 @@ static int checkArgs()
 	CHECK(!hasPrefix(a, "/u:"));
 	CHECK(!hasPrefix(a, "/p:"));
 	/* a pin: only that certificate, anything else refused before the login */
-	CHECK(has(a, std::string("/cert:fingerprint:sha256:") + kPin + ",deny"));
-	CHECK(!has(a, "/cert:tofu,deny"));
+	CHECK(has(a, std::string("/cert:fingerprint:sha256:") + kPin));
+	CHECK(!hasPrefix(a, "/cert:tofu"));
 	return 0;
 }
 

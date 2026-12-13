@@ -44,6 +44,10 @@ namespace sdl::ios
 	[[nodiscard]] bool shell(const std::string& note, std::vector<std::string>& args,
 	                         std::string& title);
 
+	/** The device's language for the list and the words around a session (BCP 47, e.g.
+	 * "zh-Hans-CN"): the first of the user's preferred languages */
+	[[nodiscard]] std::string language();
+
 	/** The note for a session that failed: "{name}: it did not connect: {why}", in the
 	 * device's language */
 	[[nodiscard]] std::string endedNote(const std::string& title, const std::string& why);

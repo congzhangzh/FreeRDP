@@ -26,6 +26,7 @@
 #include "sdl_context.hpp"
 #if defined(SDL_PLATFORM_IOS)
 #include "sdl_ios.hpp"
+#include "sdl_shell_model.hpp"
 #endif
 #include "sdl_quic_notice.hpp"
 #include "sdl_config.hpp"
@@ -47,6 +48,7 @@
 #include "sdl_render_service.hpp"
 
 #include <freerdp/client/aad_helper.h>
+#include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/certificate_data.h>
 #include <freerdp/crypto/certificate_store.h>
 #include <freerdp/client/geometry.h>
@@ -75,6 +77,73 @@ static constexpr auto sdl_stats_ipc = "sdl-stats-ipc";
 static constexpr auto sdl_control = "control";
 #endif
 
+#if defined(SDL_PLATFORM_IOS)
+/* the certificate's SHA-256 as the list shows a pin: 64 lowercase hex digits */
+static std::string sha256Of(const char* fingerprint, DWORD flags)
+{
+	if (!fingerprint)
+		return {};
+	std::string text = fingerprint;
+	if ((flags & VERIFY_CERT_FLAG_FP_IS_PEM) != 0)
+	{
+		std::unique_ptr<rdpCertificate, decltype(&freerdp_certificate_free)> cert(
+		    freerdp_certificate_new_from_pem(fingerprint), freerdp_certificate_free);
+		if (!cert)
+			return {};
+		char* fp = freerdp_certificate_get_fingerprint_by_hash_ex(cert.get(), "sha256", FALSE);
+		text = fp ? fp : "";
+		free(fp);
+	}
+	std::string pin;
+	if (!sdl::shell::normalPin(text, pin))
+		return text;
+	return pin;
+}
+
+/* a certificate no rule lets in: on iOS that is a pinned server showing another one (its kept
+ * certificate was dropped in preConnect, so FreeRDP asks here) */
+static DWORD ios_refuse_certificate(freerdp* instance, const char* host, UINT16 port,
+                                    WINPR_ATTR_UNUSED const char* common_name,
+                                    WINPR_ATTR_UNUSED const char* subject,
+                                    WINPR_ATTR_UNUSED const char* issuer, const char* fingerprint,
+                                    DWORD flags)
+{
+	WINPR_ASSERT(instance);
+	auto sdl = get_context(instance->context);
+	const auto sha = sha256Of(fingerprint, flags);
+	const char* pins = freerdp_settings_get_string(instance->context->settings,
+	                                               FreeRDP_CertificateAcceptedFingerprints);
+	const bool pinned = pins && (strnlen(pins, 2) > 0);
+	WLog_Print(sdl->getWLog(), WLOG_ERROR,
+	           "the certificate of %s:%" PRIu16 " (SHA-256 %s) is %s: refused, no one is asked",
+	           host ? host : "?", port, sha.c_str(),
+	           pinned ? "not the pinned one" : "not trusted yet");
+	if (pinned)
+		sdl->refuseCertificate(
+		    sdl::shell::certNotPinned(sha, sdl::shell::langOf(sdl::ios::language())));
+	return 0;
+}
+
+static DWORD ios_refuse_changed_certificate(
+    freerdp* instance, const char* host, UINT16 port, WINPR_ATTR_UNUSED const char* common_name,
+    WINPR_ATTR_UNUSED const char* subject, WINPR_ATTR_UNUSED const char* issuer,
+    const char* fingerprint, WINPR_ATTR_UNUSED const char* old_subject,
+    WINPR_ATTR_UNUSED const char* old_issuer, const char* old_fingerprint, DWORD flags)
+{
+	WINPR_ASSERT(instance);
+	auto sdl = get_context(instance->context);
+	const auto now = sha256Of(fingerprint, flags);
+	const auto was = sha256Of(old_fingerprint, flags);
+	WLog_Print(sdl->getWLog(), WLOG_ERROR,
+	           "the certificate of %s:%" PRIu16
+	           " changed (SHA-256 then %s, now %s): refused, no one is asked",
+	           host ? host : "?", port, was.c_str(), now.c_str());
+	sdl->refuseCertificate(
+	    sdl::shell::certChanged(was, now, sdl::shell::langOf(sdl::ios::language())));
+	return 0;
+}
+#endif
+
 SdlContext::SdlContext(rdpContext* context)
     : _context(context), _log(WLog_Get(CLIENT_TAG("SDL"))), _cursor(nullptr, sdl_Pointer_FreeCopy),
       _rdpThreadRunning(false), _primary(nullptr, SDL_DestroySurface), _disp(this), _input(this),
@@ -96,8 +165,14 @@ SdlContext::SdlContext(rdpContext* context)
 	instance->PostDisconnect = postDisconnect;
 	instance->PostFinalDisconnect = postFinalDisconnect;
 	instance->AuthenticateEx = sdl_authenticate_ex;
+#if defined(SDL_PLATFORM_IOS)
+	/* no dialog can open on an iPhone or iPad, and no one is asked: refused, with why */
+	instance->VerifyCertificateEx = ios_refuse_certificate;
+	instance->VerifyChangedCertificateEx = ios_refuse_changed_certificate;
+#else
 	instance->VerifyCertificateEx = sdl_verify_certificate_ex;
 	instance->VerifyChangedCertificateEx = sdl_verify_changed_certificate_ex;
+#endif
 	instance->LogonErrorInfo = sdl_logon_error_info;
 	instance->PresentGatewayMessage = sdl_present_gateway_message;
 	instance->ChooseSmartcard = sdl_choose_smartcard;
@@ -340,19 +415,18 @@ BOOL SdlContext::preConnect(freerdp* instance)
 		return FALSE;
 
 #if defined(SDL_PLATFORM_IOS)
-	/* A pinned server (/cert:deny,fingerprint:...: the list's certificate SHA-256) is let in by
-	 * its pin only. FreeRDP takes a certificate it kept before (a first use without the pin)
-	 * ahead of the pin and of deny (tls.c: a match in the store is accepted), so a wrong pin
-	 * would pass unseen: that server's kept certificate is dropped first, as the web client
-	 * leaves it out of its store. */
+	/* A pinned server (/cert:fingerprint:...: the list's certificate SHA-256) is let in by its
+	 * pin only. FreeRDP takes a certificate it kept before (a first use without the pin) ahead
+	 * of the pin (tls.c: a match in the store is accepted, even with deny), so a wrong pin would
+	 * pass unseen: that server's kept certificate is dropped first, as the web client leaves it
+	 * out of its store. Any other certificate then reaches ios_refuse_certificate. */
 	{
 		const char* pins =
 		    freerdp_settings_get_string(settings, FreeRDP_CertificateAcceptedFingerprints);
 		const char* host = freerdp_settings_get_server_name(settings);
 		const auto port =
 		    static_cast<UINT16>(freerdp_settings_get_uint32(settings, FreeRDP_ServerPort));
-		if (pins && (strnlen(pins, 2) > 0) && host &&
-		    freerdp_settings_get_bool(settings, FreeRDP_AutoDenyCertificate))
+		if (pins && (strnlen(pins, 2) > 0) && host)
 		{
 			std::unique_ptr<rdpCertificateStore, decltype(&freerdp_certificate_store_free)> store(
 			    freerdp_certificate_store_new(settings), freerdp_certificate_store_free);
@@ -1680,7 +1754,8 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 				_endReason.clear();
 				break;
 			default:
-				_endReason = reason;
+				/* a refused certificate's plain words beat the TLS code it ends with */
+				_endReason = _certRefusal.empty() ? reason : _certRefusal;
 				break;
 		}
 		if (_control)
@@ -2509,6 +2584,11 @@ int SdlContext::exitCode() const
 std::string SdlContext::endReason() const
 {
 	return _endReason;
+}
+
+void SdlContext::refuseCertificate(const std::string& why)
+{
+	_certRefusal = why;
 }
 
 SDL_PixelFormat SdlContext::pixelFormat() const

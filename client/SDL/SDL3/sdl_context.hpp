@@ -225,6 +225,8 @@ class SdlContext
 	[[nodiscard]] int exitCode() const;
 	/** Why the session failed, in one line; empty when it ended normally (or by the user) */
 	[[nodiscard]] std::string endReason() const;
+	/** A certificate was refused: why, in plain words (it becomes the end reason) */
+	void refuseCertificate(const std::string& why);
 	[[nodiscard]] SDL_PixelFormat pixelFormat() const;
 
 	[[nodiscard]] const SdlWindow* getWindowForId(SDL_WindowID id) const;
@@ -423,6 +425,7 @@ class SdlContext
 	} _lastRelease;
 	int _exitCode = -1;
 	std::string _endReason;
+	std::string _certRefusal;
 	std::atomic<bool> _rdpThreadRunning = false;
 	/* set by requestStop(), from a signal handler too: never cleared */
 	mutable std::atomic<bool> _stopRequested = false;
