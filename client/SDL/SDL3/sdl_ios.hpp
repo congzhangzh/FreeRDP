@@ -21,6 +21,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include <SDL3/SDL.h>
 
@@ -32,4 +33,18 @@ namespace sdl::ios
 	 * composes Chinese or Japanese.
 	 * @return the keyboard's language (e.g. "en-US"), empty if SDL's text field was not found */
 	[[nodiscard]] std::string rawKeyboard(SDL_Window* window);
+
+	/** The connection list (UIKit, before any session window): saved connections, a ready
+	 * link from the clipboard, the four transport modes. Returns once the user pressed Connect.
+	 * @param note a line shown above the list (how the last session ended), may be empty
+	 * @param args the session's command line, without the program name (it holds the password:
+	 *             wipe it after use)
+	 * @param title the connection's name, for the next note
+	 * @return false when no screen can show the list */
+	[[nodiscard]] bool shell(const std::string& note, std::vector<std::string>& args,
+	                         std::string& title);
+
+	/** The note for a session that failed: "{name}: it did not connect: {why}", in the
+	 * device's language */
+	[[nodiscard]] std::string endedNote(const std::string& title, const std::string& why);
 } // namespace sdl::ios

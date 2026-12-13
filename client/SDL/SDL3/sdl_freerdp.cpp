@@ -17,6 +17,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -75,6 +76,9 @@
 #include "sdl_control.hpp"
 #include "sdl_monitor.hpp"
 #include "sdl_pointer.hpp"
+#if defined(SDL_PLATFORM_IOS)
+#include "sdl_ios.hpp"
+#endif
 #include "sdl_prefs.hpp"
 #if defined(_WIN32)
 #include "sdl_win32_console.hpp"
@@ -881,6 +885,9 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
 
 	if (sdl->exitCode() != 0)
 		rc = sdl->exitCode();
+	/* the door says the reason through its own reply; others get it here (a phone's list) */
+	if (!control && error.empty())
+		error = sdl->endReason();
 
 	return rc;
 }
@@ -911,6 +918,33 @@ int main(int argc, char* argv[])
 				    ptrs.push_back(arg.data());
 			    return sdl_client_main(ptrs, &session, why);
 		    });
+	}
+#endif
+
+#if defined(SDL_PLATFORM_IOS)
+	/* an iPhone or iPad app starts with no arguments: its connection list picks the session,
+	 * and shows again when the session ends (with why, when it failed) */
+	if (argc == 1)
+	{
+		std::string note;
+		for (;;)
+		{
+			std::vector<std::string> picked;
+			std::string title;
+			if (!sdl::ios::shell(note, picked, title))
+				return -1;
+			picked.insert(picked.begin(), argv[0]);
+			std::vector<char*> ptrs;
+			ptrs.reserve(picked.size());
+			for (auto& arg : picked)
+				ptrs.push_back(arg.data());
+			std::string error;
+			const int rc = sdl_client_main(ptrs, nullptr, error);
+			/* the command line held the password */
+			for (auto& arg : picked)
+				std::fill(arg.begin(), arg.end(), '\0');
+			note = ((rc != 0) && !error.empty()) ? sdl::ios::endedNote(title, error) : "";
+		}
 	}
 #endif
 
