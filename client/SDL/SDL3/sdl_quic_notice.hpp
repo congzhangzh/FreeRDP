@@ -21,22 +21,31 @@
 
 #include <string>
 
-/** The user asked for QUIC (/quic) and the transport says why it is TCP (the library names it
- *  "TCP (QUIC ...)", rdpMetrics::Transport): the sentence to show, never a silent fallback.
- *  Empty when QUIC was not asked for or the connection is QUIC. */
+/** The user asked for QUIC (/quic, /transport:auto) and the transport says why it is TCP: the
+ *  library names it "TCP (QUIC ...)" without a mode, and puts the reason in the mode's brackets
+ *  with /transport:auto, last in the name, after a tunnel: "TCP + RDP-UDP (UDP ...) (auto: QUIC
+ *  ...)" (rdpMetrics::Transport). The sentence to show, never a silent fallback. Empty when QUIC
+ *  was not asked for or the connection is QUIC. */
 static inline std::string sdl_quic_fallback_notice(bool quicAsked, const std::string& transport)
 {
-	static const std::string prefix = "TCP (QUIC";
-	if (!quicAsked || (transport.compare(0, prefix.size(), prefix) != 0))
+	static const std::string legacy = "TCP (QUIC";
+	static const std::string automatic = "(auto: QUIC";
+	if (!quicAsked || (transport.compare(0, 3, "TCP") != 0))
 		return {};
-	if (transport.find("another user's desktop") != std::string::npos)
+	const auto at = transport.rfind(automatic);
+	if ((transport.compare(0, legacy.size(), legacy) != 0) && (at == std::string::npos))
+		return {};
+	const std::string why = (at == std::string::npos) ? transport : transport.substr(at);
+	if (why.find("not tried through") != std::string::npos)
+		return "Connected over TCP, not QUIC: QUIC does not go through a gateway or a proxy.";
+	if (why.find("another user's desktop") != std::string::npos)
 		return "Connected over TCP, not QUIC: QUIC on this machine is served by another "
 		       "user's desktop.";
-	if (transport.find("another certificate") != std::string::npos)
+	if (why.find("another certificate") != std::string::npos)
 		return "Connected over TCP, not QUIC: QUIC on this machine is served by another "
 		       "user's desktop (it showed another certificate than the one saved for this "
 		       "server).";
-	if (transport.find("sent nothing back") != std::string::npos)
+	if (why.find("sent nothing back") != std::string::npos)
 		return "Connected over TCP, not QUIC: QUIC connected, but nothing came back over it "
 		       "(something on the way may block UDP after the first packets).";
 	return "Connected over TCP, not QUIC: the server's QUIC was not ready yet (its desktop "

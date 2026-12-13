@@ -542,8 +542,11 @@ BOOL SdlContext::postConnect(freerdp* instance)
 	/* asked for QUIC, took TCP: said, never silent */
 	if (context->metrics)
 	{
+		const auto mode = freerdp_settings_get_uint32(context->settings, FreeRDP_TransportMode);
 		const std::string notice = sdl_quic_fallback_notice(
-		    freerdp_settings_get_bool(context->settings, FreeRDP_QuicTransport),
+		    (mode == FREERDP_TRANSPORT_MODE_AUTO) ||
+		        ((mode == FREERDP_TRANSPORT_MODE_UNSET) &&
+		         freerdp_settings_get_bool(context->settings, FreeRDP_QuicTransport)),
 		    context->metrics->Transport);
 		if (!notice.empty())
 		{
@@ -1838,6 +1841,11 @@ DWORD SdlContext::rdpThreadRun(SdlContext* sdl)
 	int exit_code = sdl->sdl_client_thread_connect(error_msg);
 	if (exit_code == sdl::error::SUCCESS)
 		exit_code = sdl->sdl_client_thread_run(error_msg);
+	/* the transport mode the user named could not be kept (/transport): its reason is the
+	 * dialog's, the error code's text says less */
+	const rdpMetrics* metrics = sdl->context()->metrics;
+	if ((exit_code != sdl::error::SUCCESS) && metrics && (metrics->TransportRefusal[0] != '\0'))
+		error_msg = metrics->TransportRefusal;
 	sdl->sdl_client_cleanup(exit_code, error_msg);
 
 	return static_cast<DWORD>(exit_code);

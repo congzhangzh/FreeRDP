@@ -40,5 +40,21 @@ int TestSDLQuicNotice(int argc, char* argv[])
 	    true, "TCP (QUIC at 192.0.2.5:3389 sent nothing back after the handshake)");
 	CHECK(silent.find("nothing came back") != std::string::npos);
 	CHECK(silent.find("not ready") == std::string::npos);
+
+	/* /transport:auto puts the reason in the mode's brackets, last, also after a tunnel */
+	CHECK(sdl_quic_fallback_notice(true, "QUIC (UDP 192.0.2.5:3389, BBRv3) (auto)").empty());
+	CHECK(sdl_quic_fallback_notice(true, "TCP (forced)").empty());
+	const std::string autoNoAnswer =
+	    sdl_quic_fallback_notice(true, "TCP (auto: QUIC got no answer at 192.0.2.5:3389 in 5.0 s)");
+	CHECK(autoNoAnswer.find("not ready yet") != std::string::npos);
+	const std::string autoTunnel = sdl_quic_fallback_notice(
+	    true, "TCP + RDP-UDP (UDP 192.0.2.5:3389) (auto: QUIC at 192.0.2.5:3389 sent nothing "
+	          "back after the handshake)");
+	CHECK(autoTunnel.find("nothing came back") != std::string::npos);
+	const std::string autoProxy = sdl_quic_fallback_notice(
+	    true, "TCP through a proxy (auto: QUIC not tried through a proxy)");
+	CHECK(autoProxy.find("gateway or a proxy") != std::string::npos);
+	/* a tunnel's own words are not the mode's: "(UDP ..." never reads as a reason */
+	CHECK(sdl_quic_fallback_notice(true, "TCP + RDP-UDP (UDP 192.0.2.5:3389) (auto)").empty());
 	return 0;
 }
