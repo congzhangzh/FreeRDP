@@ -43,6 +43,7 @@
 #include "../quic.h"
 #include "../nego.h"
 #include "../transport.h"
+#include "../../crypto/tls.h"
 
 #define PAYLOAD (4u * 1024u * 1024u)
 
@@ -640,6 +641,133 @@ out:
 	return rc;
 }
 
+/* The server's RDP session ends (a read failed, the user logged off): the peer disconnects its
+ * transport. Over QUIC the transport's TLS is QUIC's own and holds no BIO, so disconnect must close
+ * the QUIC layer itself. When it did not, the connection stayed open behind the ended session, both
+ * keep-alives held it, and the client waited on it for good (the hangs of 2026-12-13). The client
+ * must see the end at once, not after the idle timeout. */
+static int run_server_session_ends(rdpQuicListener* listener, UINT16 port)
+{
+	int rc = -1;
+	rdpTransportLayer* client = nullptr;
+	rdpContext* context = nullptr;
+	BOOL refused = FALSE;
+	rdpQuicConn* cconn = quic_client_connect(nullptr, "127.0.0.1", port, 10000, &refused);
+	if (!cconn)
+		goto out;
+	quic_conn_hold(cconn); /* ours, to ask how it ended */
+	client = quic_conn_new_layer(cconn, nullptr);
+	if (!client)
+	{
+		quic_conn_unref(cconn);
+		quic_conn_unref(cconn);
+		cconn = nullptr;
+		goto out;
+	}
+	{
+		const BYTE hello[19] = { 3, 0, 0, 19 };
+		if (!layer_write_all(client, hello, sizeof(hello)))
+			goto out;
+	}
+	if (WaitForSingleObject(quic_listener_get_event(listener), 10000) != WAIT_OBJECT_0)
+		goto out;
+	{
+		rdpQuicConn* sconn = quic_listener_accept(listener);
+		if (!sconn)
+			goto out;
+
+		/* the server's side as freerdp_peer has it: the layer, then QUIC's TLS (the certificate) */
+		RDP_CLIENT_ENTRY_POINTS ep = WINPR_C_ARRAY_INIT;
+		ep.Size = sizeof(RDP_CLIENT_ENTRY_POINTS);
+		ep.Version = RDP_CLIENT_INTERFACE_VERSION;
+		ep.ContextSize = sizeof(rdpClientContext);
+		context = freerdp_client_context_new(&ep);
+		rdpTransport* transport = context ? freerdp_get_transport(context) : nullptr;
+		if (!transport)
+		{
+			quic_conn_unref(sconn);
+			goto out;
+		}
+		if (!transport_attach_quic(transport, sconn))
+			goto out;
+		rdpTls* tls = freerdp_tls_new(context);
+		if (!tls || !transport_set_tls(transport, tls))
+		{
+			freerdp_tls_free(tls);
+			goto out;
+		}
+
+		/* the session ran: the server answered (else the client's own answer timeout ends it) */
+		wStream* answer = Stream_New(nullptr, 19);
+		if (!answer)
+			goto out;
+		Stream_Write_UINT8(answer, 3);
+		Stream_Zero(answer, 2);
+		Stream_Write_UINT8(answer, 19);
+		Stream_Zero(answer, 15);
+		Stream_SealLength(answer);
+		const int written = transport_write(transport, answer);
+		Stream_Free(answer, TRUE);
+		if (written < 0)
+			goto out;
+		size_t got = 0;
+		BYTE in[19];
+		const UINT64 tw = GetTickCount64();
+		while ((got < sizeof(in)) && (GetTickCount64() - tw < 10000))
+		{
+			errno = 0;
+			const int k = client->Read(client->userContext, &in[got], (int)(sizeof(in) - got));
+			if (k > 0)
+				got += (size_t)k;
+			else if ((k < 0) && (errno == EAGAIN))
+				(void)client->Wait(client->userContext, FALSE, 1000);
+			else
+				break;
+		}
+		if (got != sizeof(in))
+		{
+			(void)fprintf(stderr, "server session ends: the server's answer did not come\n");
+			goto out;
+		}
+
+		/* the session ends */
+		if (!transport_disconnect(transport))
+			goto out;
+	}
+
+	BYTE buf[64];
+	const UINT64 t0 = GetTickCount64();
+	int n = 0;
+	for (;;)
+	{
+		errno = 0;
+		n = client->Read(client->userContext, buf, sizeof(buf));
+		if ((n < 0) && (errno == EAGAIN) && (GetTickCount64() - t0 < 10000))
+		{
+			(void)client->Wait(client->userContext, FALSE, 1000);
+			continue;
+		}
+		if (n > 0)
+			continue;
+		break;
+	}
+	const UINT64 dt = GetTickCount64() - t0;
+	printf("server session ends: the client read %d after %" PRIu64 " ms\n", n, dt);
+	if ((n != 0) || (dt > 3000) || quic_conn_got_no_answer(cconn))
+	{
+		(void)fprintf(stderr, "server session ends: the client still waits on the QUIC "
+		                      "connection (no close came)\n");
+		goto out;
+	}
+	rc = 0;
+out:
+	transport_layer_free(client);
+	freerdp_client_context_free(context);
+	if (cconn)
+		quic_conn_unref(cconn);
+	return rc;
+}
+
 /* The handshake passes, the server takes the client's first request and never answers (a path
  * that drops what comes after the handshake, a relay with nobody behind it): the client closes by
  * itself after QUIC_ANSWER_TIMEOUT (5 s), not after the idle timeout (30-60 s), and says why, so
@@ -1187,6 +1315,8 @@ int TestQuic(int argc, char* argv[])
 	if (run_echo(listener, port, serverCert, 3.0) != 0)
 		goto out;
 	if (run_close_code(listener, port) != 0)
+		goto out;
+	if (run_server_session_ends(listener, port) != 0)
 		goto out;
 	if (run_no_answer(listener, port) != 0)
 		goto out;

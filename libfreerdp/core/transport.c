@@ -2421,6 +2421,12 @@ static BOOL transport_default_disconnect(rdpTransport* transport)
 	EnterCriticalSection(&(transport->WriteLock));
 	if (transport->tls)
 	{
+		/* a TLS frees the BIOs it holds. Over QUIC it holds none: QUIC's handshake was the TLS,
+		 * the TLS keeps only the certificate (transport_default_connect_tls(),
+		 * transport_default_accept_tls()). The connection is ours to close then, or nothing
+		 * closes it: the other side waits on a QUIC connection that both keep-alives keep open. */
+		if (!transport->tls->bio && !transport->tls->underlying && transport->frontBio)
+			BIO_free_all(transport->frontBio);
 		freerdp_tls_free(transport->tls);
 		transport->tls = nullptr;
 	}

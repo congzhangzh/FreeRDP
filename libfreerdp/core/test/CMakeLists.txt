@@ -25,6 +25,7 @@ if(BUILD_TESTING_INTERNAL)
     TestTransportMode.c
     TestNegoCookie.c
     TestInputWriteFail.c
+    TestTransportLayerClose.c
     TestRemoteSettings.c
     TestTcpKeepsCancel.c
     TestClientChannelQueue.c
