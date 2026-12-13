@@ -2324,6 +2324,7 @@ static BOOL shadow_client_hevc_enabled(const rdpShadowClient* client)
 	return shadow_gfx_hevc_used(client->confirmedCaps.version, client->confirmedCaps.flags, hevc,
 	                            hevc444);
 }
+#endif
 
 /* Quality within the form (shadow_quality.h). The client's encoder keeps the controller, each
  * encoder whose codecs make the pictures its blocks: the client's own with one surface, each
@@ -2391,6 +2392,7 @@ static BOOL shadow_client_quality_coarse(rdpShadowClient* client)
 	return FALSE;
 }
 
+#if defined(WITH_GFX_AZURE)
 /* the damage's rectangles on one area, in the area's coordinates; the caller frees them */
 static RECTANGLE_16* shadow_client_quality_rects(const REGION16* region, const RECTANGLE_16* area,
                                                  UINT32* count)
@@ -2474,7 +2476,11 @@ static BOOL shadow_client_quality_apply(rdpShadowClient* client, rdpShadowEncode
 	return TRUE;
 }
 
-/* a frame is done: the blocks' levels are its maps, the controller learns what the change took */
+#endif
+
+/* a frame is done: the blocks' levels are its maps, the controller learns what the change took.
+ * Every frame path calls it (the refine and the controller's clock run without HEVC too: then no
+ * block is ever coarse) */
 static void shadow_client_quality_done(rdpShadowClient* client, BOOL frameOut)
 {
 	rdpShadowEncoder* main = client->encoder;
@@ -2524,6 +2530,7 @@ static void shadow_client_quality_done(rdpShadowClient* client, BOOL frameOut)
 	main->qRegion = nullptr;
 }
 
+#if defined(WITH_GFX_AZURE)
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_send_hevc(rdpShadowClient* client, const BYTE* pSrcData, UINT32 nSrcStep,
                                     UINT32 SrcFormat, UINT16 nWidth, UINT16 nHeight,
