@@ -165,8 +165,8 @@ struct rdp_shadow_encoder
 	char startedAt[40]; /* the same, ISO 8601 on this machine's clock; "" when it has none */
 	char peer[64];      /* the client's address, "ip:port"; "" when not known */
 	UINT64 statsPeriods;
-	UINT64 roundStartNs;       /* this round's capture start (rdpShadowSubsystem::captureStartNs) */
-	UINT64 statsCpuNs;         /* the process's CPU time at the last period's end, 0: none yet */
+	UINT64 roundStartNs; /* this round's capture start (rdpShadowSubsystem::captureStartNs) */
+	UINT64 statsCpuNs;   /* the process's CPU time at the last period's end, 0: none yet */
 	astats_server_context* astats; /* FreeRDP::Advanced::Stats, nullptr without */
 	/* a notice for the user that came before the channel opened (client->vcmLock) */
 	BOOL noticePending;
@@ -178,10 +178,10 @@ struct rdp_shadow_encoder
 	UINT64 sessionFrames[SHADOW_ENCODER_KINDS];
 	UINT64 sessionSkipped[SHADOW_ENCODER_KINDS];
 	const char* sessionBackend[SHADOW_ENCODER_KINDS];
-	SHADOW_SCREENS_TOLD screensTold;   /* the server's screens told the client (shadow_screens.c) */
-	UINT64 abilitiesTold;      /* the abilities generation told (shadow_abilities.c), 0 none */
-	BOOL webTransportTold;     /* WebTransport told, or nothing to tell (shadow_webtransport.c) */
-	BOOL gfxFrameOut;          /* the frame being encoded went out */
+	SHADOW_SCREENS_TOLD screensTold; /* the server's screens told the client (shadow_screens.c) */
+	UINT64 abilitiesTold;  /* the abilities generation told (shadow_abilities.c), 0 none */
+	BOOL webTransportTold; /* WebTransport told, or nothing to tell (shadow_webtransport.c) */
+	BOOL gfxFrameOut;      /* the frame being encoded went out */
 	UINT64 gfxSendNs; /* this encode's time in its GFX sends (shadow_client_gfx_frame_command) */
 
 	/* GFX RFX dirty tile skipping (shadow_rfx_dirty.c): snapshot of the last
@@ -201,7 +201,7 @@ struct rdp_shadow_encoder
 	 * them: one StartFrame, a surface command per changed output, one EndFrame. */
 	UINT32 outputWidth;
 	UINT32 outputHeight;
-	UINT32 outputCount; /* > 1: the surfaces of outputs[] */
+	UINT32 outputCount;   /* > 1: the surfaces of outputs[] */
 	UINT32 layoutVersion; /* the screen's layout the client's last Reset Graphics described */
 	SHADOW_GFX_OUTPUT outputs[SHADOW_GFX_OUTPUTS_MAX];
 	BOOL roundOpen;               /* a frame over the outputs is being sent */
@@ -216,6 +216,11 @@ struct rdp_shadow_encoder
 	size_t avDamageNext;
 	UINT32 avFramesToFull; /* frames until the metablock names the whole picture again */
 	BOOL avFullNext;       /* the next one names the whole picture (a new client surface) */
+	/* the client asked for a refresh (Refresh Rect, Suppress Output on): the next frame starts
+	 * the video codecs again, a key picture (a decoder that fell back mid-stream waits for one).
+	 * Set by the thread that reads the connection, taken by the one that encodes. */
+	volatile LONG keyNext;
+	UINT64 keyAskedTick; /* the last refresh that asked for one, at most one a second */
 };
 
 #ifdef __cplusplus

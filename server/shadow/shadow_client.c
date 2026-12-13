@@ -1188,6 +1188,99 @@ static BOOL shadow_client_suppress_output(rdpContext* context, BYTE allow, const
 	return shadow_client_refresh_request(client);
 }
 
+/* The client's own refresh (Refresh Rect, Suppress Output on): besides the pixels, a key picture
+ * of the whole surface, so a client whose decoder fell back mid-stream starts again (the next
+ * decoder has none of the references). Repeats within a second take the pixels only. */
+#define SHADOW_KEY_ASK_MS 1000u
+
+static void shadow_client_key_asked(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	rdpShadowEncoder* encoder = client->encoder;
+	if (!encoder)
+		return;
+	const UINT64 now = GetTickCount64();
+	if ((encoder->keyAskedTick != 0) && (now - encoder->keyAskedTick < SHADOW_KEY_ASK_MS))
+		return;
+	encoder->keyAskedTick = now;
+	(void)InterlockedExchange(&encoder->keyNext, 1);
+	shadow_client_mark_invalid(client, 0, nullptr);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_refresh_rect_pdu(rdpContext* context, BYTE count,
+                                           const RECTANGLE_16* areas)
+{
+	if (count && !areas)
+		return FALSE;
+	shadow_client_key_asked((rdpShadowClient*)context);
+	return shadow_client_refresh_rect(context, count, areas);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_suppress_output_pdu(rdpContext* context, BYTE allow,
+                                              const RECTANGLE_16* area)
+{
+	if (allow)
+		shadow_client_key_asked((rdpShadowClient*)context);
+	return shadow_client_suppress_output(context, allow, area);
+}
+
+/* the key picture a refresh asked for: every video codec of the client's surfaces starts again
+ * (a reset at the same size is a new stream on every backend), and names the whole picture */
+static void shadow_client_key_now(rdpShadowClient* client)
+{
+	rdpShadowEncoder* main = client->encoder;
+	if (!main || (InterlockedExchange(&main->keyNext, 0) == 0))
+		return;
+	rdpShadowEncoder* codecs[SHADOW_GFX_OUTPUTS_MAX + 1] = WINPR_C_ARRAY_INIT;
+	size_t n = 0;
+	codecs[n++] = main;
+	for (UINT32 i = 0;
+	     (main->outputCount > 1) && (i < main->outputCount) && (i < SHADOW_GFX_OUTPUTS_MAX); i++)
+	{
+		if (main->outputs[i].encoder && (main->outputs[i].encoder != main))
+			codecs[n++] = main->outputs[i].encoder;
+	}
+	size_t reset = 0;
+	for (size_t i = 0; i < n; i++)
+	{
+		rdpShadowEncoder* c = codecs[i];
+		BOOL ok = TRUE;
+#if defined(WITH_GFX_AV1)
+		if (c->av1)
+		{
+			ok = ok && freerdp_av1_context_reset(c->av1, c->width, c->height);
+			reset++;
+		}
+#endif
+#if defined(WITH_GFX_AV2)
+		if (c->av2)
+		{
+			ok = ok && freerdp_av2_context_reset(c->av2, c->width, c->height);
+			reset++;
+		}
+#endif
+#if defined(WITH_GFX_AZURE)
+		if (c->hevc)
+		{
+			ok = ok && freerdp_hevc_context_reset(c->hevc, c->width, c->height);
+			reset++;
+		}
+#endif
+		if (c->h264)
+		{
+			ok = ok && h264_context_reset(c->h264, c->width, c->height);
+			reset++;
+		}
+		c->avFullNext = TRUE;
+		if (!ok)
+			WLog_WARN(TAG, "gfx: a refresh's key picture: a codec did not start again");
+	}
+	shadow_client_mark_invalid(client, 0, nullptr);
+	WLog_INFO(TAG, "gfx: the client asked for a refresh: a key picture (%" PRIuz " codecs)", reset);
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_activate(freerdp_peer* peer)
 {
@@ -5139,6 +5232,7 @@ static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS*
 	rdpShadowEncoder* encoder = client->encoder;
 	WINPR_ASSERT(encoder);
 
+	shadow_client_key_now(client);
 	const UINT64 sent = encoder->gfxStats.sent;
 	if (!shadow_client_send_surface_update(client, status, copy, input, round))
 		return FALSE;
@@ -5310,8 +5404,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	update = peer->context->update;
 	WINPR_ASSERT(update);
 
-	update->RefreshRect = shadow_client_refresh_rect;
-	update->SuppressOutput = shadow_client_suppress_output;
+	update->RefreshRect = shadow_client_refresh_rect_pdu;
+	update->SuppressOutput = shadow_client_suppress_output_pdu;
 	update->SurfaceFrameAcknowledge = shadow_client_surface_frame_acknowledge;
 
 	if ((!client->vcm) || (!subsystem->updateEvent))
