@@ -1365,3 +1365,13 @@ void rdpsnd_server_context_unlock(RdpsndServerContext* context)
 	WINPR_ASSERT(context->priv);
 	LeaveCriticalSection(&context->priv->lock);
 }
+
+BOOL rdpsnd_server_set_bitrate(RdpsndServerContext* context, UINT32 bitsPerSecond)
+{
+	if (!context || !context->priv)
+		return FALSE;
+	EnterCriticalSection(&context->priv->lock);
+	const BOOL rc = freerdp_dsp_context_set_bitrate(context->priv->dsp_context, bitsPerSecond);
+	LeaveCriticalSection(&context->priv->lock);
+	return rc;
+}

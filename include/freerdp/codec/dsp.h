@@ -58,6 +58,15 @@ extern "C"
 	                                           const AUDIO_FORMAT* WINPR_RESTRICT targetFormat,
 	                                           UINT32 FramesPerPacket);
 
+	/** An encoder's bit rate, changed in place: the next packet has it, the stream goes on.
+	 *  Never above the format's (nAvgBytesPerSec); 0 is the format's again. It lasts across
+	 *  resets. Only Opus takes one for now.
+	 *  @return TRUE when the encoder takes it
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_dsp_context_set_bitrate(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
+	                                                 UINT32 bitsPerSecond);
+
 #ifdef __cplusplus
 }
 #endif

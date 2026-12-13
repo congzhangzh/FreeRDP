@@ -199,6 +199,13 @@ extern "C"
 	FREERDP_API void rdpsnd_server_context_lock(RdpsndServerContext* context);
 	FREERDP_API void rdpsnd_server_context_unlock(RdpsndServerContext* context);
 
+	/** The sound's bit rate, for a slow link: the encoder's rate in place
+	 *  (freerdp_dsp_context_set_bitrate), never above the format's; 0 is the format's again.
+	 *  @return TRUE when the encoder takes it
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL rdpsnd_server_set_bitrate(RdpsndServerContext* context, UINT32 bitsPerSecond);
+
 #ifdef __cplusplus
 }
 #endif

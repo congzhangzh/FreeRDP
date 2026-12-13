@@ -102,6 +102,83 @@ fail:
 	return rc;
 }
 
+/* the bytes of one second of noise, the encoder's rate as it is */
+static size_t opus_second(FREERDP_DSP_CONTEXT* encoder, const AUDIO_FORMAT* pcm, UINT32* seed)
+{
+	INT16 samples[OPUS_TEST_FRAMES * 2] = WINPR_C_ARRAY_INIT;
+	wStream* out = Stream_New(nullptr, 4096);
+	size_t total = 0;
+	for (size_t packet = 0; out && (packet < 50); packet++)
+	{
+		for (size_t x = 0; x < ARRAYSIZE(samples); x++)
+		{
+			*seed = *seed * 1103515245u + 12345u;
+			samples[x] = (INT16)((INT32)((*seed >> 16) & 0x3fff) - 0x2000);
+		}
+		Stream_ResetPosition(out);
+		if (!freerdp_dsp_encode(encoder, pcm, (const BYTE*)samples, sizeof(samples), out))
+		{
+			total = 0;
+			break;
+		}
+		total += Stream_GetPosition(out);
+	}
+	Stream_Free(out, TRUE);
+	return total;
+}
+
+/* A slow link: the server lowers the sound's bit rate in place, it lasts across a reset, never
+ * goes above the format's, and 0 is the format's again. */
+static BOOL test_opus_bitrate(void)
+{
+	AUDIO_FORMAT format = opus_format(48000);
+	format.nAvgBytesPerSec = 12000; /* 96 kbit/s, what the shadow's hosts offer */
+	const AUDIO_FORMAT pcm = { .wFormatTag = WAVE_FORMAT_PCM,
+		                       .nChannels = 2,
+		                       .nSamplesPerSec = 48000,
+		                       .nAvgBytesPerSec = 192000,
+		                       .nBlockAlign = 4,
+		                       .wBitsPerSample = 16 };
+	UINT32 seed = 1;
+	BOOL rc = FALSE;
+	FREERDP_DSP_CONTEXT* encoder = freerdp_dsp_context_new(TRUE);
+	FREERDP_DSP_CONTEXT* decoder = freerdp_dsp_context_new(FALSE);
+	if (!encoder || !decoder)
+		goto fail;
+	if (freerdp_dsp_context_set_bitrate(decoder, 32000))
+		goto fail; /* a decoder has no rate */
+	if (!freerdp_dsp_context_reset(encoder, &format, OPUS_TEST_FRAMES))
+		goto fail;
+
+	const size_t full = opus_second(encoder, &pcm, &seed);
+	if (!freerdp_dsp_context_set_bitrate(encoder, 32000))
+		goto fail;
+	const size_t slow = opus_second(encoder, &pcm, &seed);
+	if (!freerdp_dsp_context_reset(encoder, &format, OPUS_TEST_FRAMES))
+		goto fail;
+	const size_t afterReset = opus_second(encoder, &pcm, &seed);
+	if (!freerdp_dsp_context_set_bitrate(encoder, 500000))
+		goto fail;
+	const size_t capped = opus_second(encoder, &pcm, &seed);
+	if (!freerdp_dsp_context_set_bitrate(encoder, 0))
+		goto fail;
+	const size_t back = opus_second(encoder, &pcm, &seed);
+
+	(void)printf("opus bit rate: 96k %" PRIuz " B/s, 32k %" PRIuz ", after reset %" PRIuz
+	             ", asked 500k %" PRIuz ", back %" PRIuz "\n",
+	             full, slow, afterReset, capped, back);
+	/* a second of 96 kbit/s is 12000 bytes, of 32 kbit/s 4000 (Opus VBR keeps near its rate) */
+	rc = (full > 9000) && (full < 15000) && (slow > 2500) && (slow < 5500) && (afterReset < 5500) &&
+	     (capped > 9000) && (capped < 15000) && (back > 9000);
+
+fail:
+	if (!rc)
+		(void)fprintf(stderr, "[%s] failed\n", __func__);
+	freerdp_dsp_context_free(encoder);
+	freerdp_dsp_context_free(decoder);
+	return rc;
+}
+
 /* Like audin: one stream reused for every packet, after Stream_SealLength() made it short, and
  * input in whatever amounts the capture device delivers. Every packet must be a valid one. */
 static BOOL test_opus_chunks(void)
@@ -370,6 +447,8 @@ int TestFreeRDPCodecDsp(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv
 	if (!test_opus_chunks())
 		rc = -1;
 	if (!test_opus_other_format())
+		rc = -1;
+	if (!test_opus_bitrate())
 		rc = -1;
 #endif
 #if defined(WITH_GSM)

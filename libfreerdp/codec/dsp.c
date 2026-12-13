@@ -108,6 +108,7 @@ struct S_FREERDP_DSP_CONTEXT
 #if defined(WITH_OPUS)
 	OpusDecoder* opus_decoder;
 	OpusEncoder* opus_encoder;
+	UINT32 opus_bitrate; /* bit/s asked for (freerdp_dsp_context_set_bitrate), 0: the format's */
 	wStream* opus_input;       /* samples not encoded yet */
 	size_t opus_packet_frames; /* the shortest packet to encode */
 #endif
@@ -1752,6 +1753,36 @@ BOOL freerdp_dsp_supports_format(const AUDIO_FORMAT* WINPR_RESTRICT format, BOOL
 #endif
 }
 
+#if defined(WITH_OPUS) && !defined(WITH_DSP_FFMPEG)
+/* the format's bit rate, or a lower one asked for: never above what the peer agreed to */
+static opus_int32 opus_bitrate_of(const FREERDP_DSP_CONTEXT* context)
+{
+	const UINT32 format = context->common.format.nAvgBytesPerSec * 8u;
+	const UINT32 rate = (context->opus_bitrate > 0) ? MIN(context->opus_bitrate, format) : format;
+	return WINPR_ASSERTING_INT_CAST(opus_int32, rate);
+}
+#endif
+
+BOOL freerdp_dsp_context_set_bitrate(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
+                                     UINT32 bitsPerSecond)
+{
+#if defined(WITH_OPUS) && !defined(WITH_DSP_FFMPEG)
+	if (!context || !context->common.encoder)
+		return FALSE;
+	context->opus_bitrate = bitsPerSecond;
+	/* in place, between two packets: the next one has the new rate, the stream goes on */
+	if (context->opus_encoder &&
+	    (opus_encoder_ctl(context->opus_encoder, OPUS_SET_BITRATE(opus_bitrate_of(context))) !=
+	     OPUS_OK))
+		return FALSE;
+	return TRUE;
+#else
+	WINPR_UNUSED(context);
+	WINPR_UNUSED(bitsPerSecond);
+	return FALSE;
+#endif
+}
+
 BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                                const AUDIO_FORMAT* WINPR_RESTRICT targetFormat,
                                WINPR_ATTR_UNUSED UINT32 FramesPerPacket)
@@ -1870,8 +1901,7 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 				return FALSE;
 
 			opus_error =
-			    opus_encoder_ctl(context->opus_encoder,
-			                     OPUS_SET_BITRATE(context->common.format.nAvgBytesPerSec * 8));
+			    opus_encoder_ctl(context->opus_encoder, OPUS_SET_BITRATE(opus_bitrate_of(context)));
 			if (opus_error != OPUS_OK)
 				return FALSE;
 
