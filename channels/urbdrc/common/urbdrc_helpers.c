@@ -22,6 +22,7 @@
 #include "urbdrc_helpers.h"
 #include "urbdrc_types.h"
 #include <winpr/print.h>
+#include <winpr/string.h>
 
 const char* mask_to_string(UINT32 mask)
 {
@@ -452,4 +453,31 @@ wStream* create_shared_message_header_with_functionid(UINT32 InterfaceId, UINT32
 		return nullptr;
 	}
 	return out;
+}
+
+const char* urbdrc_access_denied_message(char* buffer, size_t size, UINT16 idVendor,
+                                         UINT16 idProduct, UINT8 bus_number, UINT8 dev_number)
+{
+	if (!buffer || (size == 0))
+		return nullptr;
+
+#if defined(__linux__)
+	/* usbfs: the device node libusb opens is /dev/bus/usb/<bus>/<address> */
+	const int rc = _snprintf(
+	    buffer, size,
+	    "USB device %04" PRIx16 ":%04" PRIx16 " (bus %" PRIu8 ", address %" PRIu8
+	    "): no permission to open it, so it is not redirected. Give your user access (a udev "
+	    "rule, or the group that owns /dev/bus/usb/%03" PRIu8 "/%03" PRIu8 ") and connect again.",
+	    idVendor, idProduct, bus_number, dev_number, bus_number, dev_number);
+#else
+	const int rc =
+	    _snprintf(buffer, size,
+	              "USB device %04" PRIx16 ":%04" PRIx16 " (bus %" PRIu8 ", address %" PRIu8
+	              "): no permission to open it, so it is not redirected. Give your user access "
+	              "to it and connect again.",
+	              idVendor, idProduct, bus_number, dev_number);
+#endif
+	if ((rc < 0) || ((size_t)rc >= size))
+		return nullptr;
+	return buffer;
 }

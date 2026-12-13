@@ -52,6 +52,15 @@ extern "C"
 	WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL write_shared_message_header_with_functionid(
 	    wStream* s, UINT32 InterfaceId, UINT32 MessageId, UINT32 FunctionId);
 
+	/** @brief The words for the user when a USB device asked for may not be opened
+	 * (LIBUSB_ERROR_ACCESS): which device, that it is not redirected, and what to do.
+	 *
+	 * @return \b buffer, or nullptr if the arguments are invalid or \b size is too small
+	 */
+	WINPR_ATTR_NODISCARD FREERDP_LOCAL const char*
+	urbdrc_access_denied_message(char* buffer, size_t size, UINT16 idVendor, UINT16 idProduct,
+	                             UINT8 bus_number, UINT8 dev_number);
+
 #ifdef __cplusplus
 }
 #endif

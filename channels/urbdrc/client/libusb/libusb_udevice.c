@@ -33,6 +33,7 @@
 #include "libusb_udevice.h"
 #include "msusb.h"
 #include "../common/urbdrc_types.h"
+#include "../common/urbdrc_helpers.h"
 
 #define BASIC_STATE_FUNC_DEFINED(_arg, _type)             \
 	WINPR_ATTR_NODISCARD                                  \
@@ -1901,7 +1902,10 @@ static int udev_get_device_handle(URBDRC_PLUGIN* urbdrc, libusb_context* ctx, UD
 		{
 			error = libusb_open(dev, &pdev->libusb_handle);
 
-			if (log_libusb_result(urbdrc->log, WLOG_ERROR, "libusb_open", error))
+			/* no permission: udev_init tells the user in plain words, the code is detail */
+			if (log_libusb_result(urbdrc->log,
+			                      (error == LIBUSB_ERROR_ACCESS) ? WLOG_DEBUG : WLOG_ERROR,
+			                      "libusb_open", error))
 			{
 				libusb_unref_device(dev);
 				continue;
@@ -1932,8 +1936,9 @@ static int udev_get_device_handle(URBDRC_PLUGIN* urbdrc, libusb_context* ctx, UD
 	}
 	libusb_free_device_list(libusb_list, 0);
 
+	/* the libusb error, so the caller can tell LIBUSB_ERROR_ACCESS from the others */
 	if (error < 0)
-		return -1;
+		return error;
 	return 0;
 }
 
@@ -2028,9 +2033,20 @@ static IUDEVICE* udev_init(URBDRC_PLUGIN* urbdrc, libusb_context* context, LIBUS
 		const uint8_t port = libusb_get_port_number(pdev->libusb_dev);
 		libusb_get_device_descriptor(pdev->libusb_dev, &desc);
 
-		log_libusb_result(urbdrc->log, WLOG_ERROR,
-		                  "libusb_open [b=0x%02X,p=0x%02X,a=0x%02X,VID=0x%04X,PID=0x%04X]", status,
-		                  bus_number, port, dev_number, desc.idVendor, desc.idProduct);
+		if (status == LIBUSB_ERROR_ACCESS)
+		{
+			char msg[512] = WINPR_C_ARRAY_INIT;
+			const char* words = urbdrc_access_denied_message(
+			    msg, sizeof(msg), desc.idVendor, desc.idProduct, bus_number, dev_number);
+			if (words)
+				WLog_Print(urbdrc->log, WLOG_WARN, "%s", words);
+			else
+				log_libusb_result(urbdrc->log, WLOG_WARN, "libusb_open", status);
+		}
+		else
+			log_libusb_result(urbdrc->log, WLOG_ERROR,
+			                  "libusb_open [b=0x%02X,p=0x%02X,a=0x%02X,VID=0x%04X,PID=0x%04X]",
+			                  status, bus_number, port, dev_number, desc.idVendor, desc.idProduct);
 		goto fail;
 	}
 
