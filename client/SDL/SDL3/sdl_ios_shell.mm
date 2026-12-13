@@ -25,6 +25,8 @@
 
 #import <UIKit/UIKit.h>
 
+#import "ios/FRDPBridge.h"
+
 /* Why a native list: an SDL window cannot share the screen with another one on iOS ("Only one
  * window allowed per display"), and a list, text fields and the system keyboard are what UIKit
  * is for. SDL calls main() from its scene delegate; the list runs a nested run loop there, in
@@ -664,11 +666,23 @@ bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, st
 				return false;
 			shellWindow = [[UIWindow alloc] initWithWindowScene:scene];
 			shellWindow.frame = scene.coordinateSpace.bounds;
-			shellList = [[FRDPListController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-			shellNav = [[UINavigationController alloc] initWithRootViewController:shellList];
-			/* the standard title: "Connexions enregistrées" does not fit a large one */
-			shellNav.navigationBar.prefersLargeTitles = NO;
-			shellWindow.rootViewController = shellNav;
+			/* the SwiftUI screens (ios/FRDPShellUI.swift), while they are being built: only when
+			 * asked */
+			const char *which = getenv("FREERDP_SHELL");
+			Class swiftUI = NSClassFromString(@"FRDPShellUI");
+			if (which && (strcmp(which, "swiftui") == 0) && swiftUI &&
+			    [swiftUI conformsToProtocol:@protocol(FRDPShellUIMaker)])
+			{
+				shellWindow.rootViewController = [swiftUI makeShellController];
+			}
+			else
+			{
+				shellList = [[FRDPListController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+				shellNav = [[UINavigationController alloc] initWithRootViewController:shellList];
+				/* the standard title: "Connexions enregistrées" does not fit a large one */
+				shellNav.navigationBar.prefersLargeTitles = NO;
+				shellWindow.rootViewController = shellNav;
+			}
 		}
 		else
 		{

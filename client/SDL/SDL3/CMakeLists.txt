@@ -99,6 +99,9 @@ if(IOS)
   set_source_files_properties(
     sdl_ios.mm sdl_ios_shell.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc"
   )
+  # the screens before a session in SwiftUI (a library, ios/); they see the client through
+  # ios/FRDPBridge.h
+  add_subdirectory(ios)
 endif()
 
 # Native X11 helpers for RAIL (_NET_WM_MOVERESIZE, compositor detection); no-op stubs without libX11.
@@ -199,6 +202,10 @@ set_target_properties(SDL3::Headers PROPERTIES SYSTEM TRUE)
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
 addtargetwithresourcefile(${MODULE_NAME} "${WIN32_GUI_FLAG}" "${PROJECT_VERSION}" SRCS)
+if(IOS)
+  # whole: the app finds the SwiftUI screens by name only, so nothing would pull them in
+  target_link_libraries(${MODULE_NAME} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,sdl-ios-ui>")
+endif()
 
 if(SDL_WAYLAND_NATIVE)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SDL_WAYLAND_NATIVE)
