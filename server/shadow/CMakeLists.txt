@@ -62,6 +62,8 @@ set(SRCS
     shadow_gfx_stats.h
     shadow_gfx_bytes.c
     shadow_gfx_bytes.h
+    shadow_quality.c
+    shadow_quality.h
     shadow_layout.c
     shadow_layout.h
     shadow_stats_ipc.c
