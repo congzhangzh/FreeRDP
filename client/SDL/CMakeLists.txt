@@ -122,4 +122,29 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
       set_property(TARGET ${_sdl_target} APPEND PROPERTY LINK_DEPENDS ${_sdl_binary_dir}/Info.plist)
     endif()
   endforeach()
+elseif(IOS AND TARGET sdl3-freerdp)
+  # iPhone and iPad: an app bundle with an iOS Info.plist (cmake/ios.toolchain.cmake, PLATFORM=OS64 or
+  # SIMULATORARM64). The bundle id is a choice of who signs the app.
+  set(FREERDP_IOS_BUNDLE_ID "com.freerdp.client.sdl3" CACHE STRING "iOS: the SDL client's bundle identifier")
+  set(FREERDP_IOS_DISPLAY_NAME "FreeRDP" CACHE STRING "iOS: the name under the app's icon")
+  get_target_property(_sdl_binary_dir sdl3-freerdp BINARY_DIR)
+  get_target_property(SDL_CLIENT_BINARY_NAME sdl3-freerdp OUTPUT_NAME)
+  if(NOT SDL_CLIENT_BINARY_NAME)
+    set(SDL_CLIENT_BINARY_NAME sdl3-freerdp)
+  endif()
+  set(SDL_CLIENT_UUID "${FREERDP_IOS_BUNDLE_ID}")
+  set(SDL_CLIENT_DISPLAY_NAME "${FREERDP_IOS_DISPLAY_NAME}")
+  # CFBundleShortVersionString takes up to three numbers
+  string(REGEX MATCH "^[0-9]+(\\.[0-9]+)?(\\.[0-9]+)?" SDL_CLIENT_SHORT_VERSION "${FREERDP_VERSION}")
+  set(SDL_CLIENT_IOS_MINIMUM "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator" OR PLATFORM MATCHES "SIMULATOR")
+    set(SDL_CLIENT_IOS_PLATFORM "iPhoneSimulator")
+  else()
+    set(SDL_CLIENT_IOS_PLATFORM "iPhoneOS")
+  endif()
+  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/Info-iOS.plist.in ${_sdl_binary_dir}/Info.plist @ONLY)
+  set_target_properties(
+    sdl3-freerdp PROPERTIES MACOSX_BUNDLE TRUE MACOSX_BUNDLE_INFO_PLIST ${_sdl_binary_dir}/Info.plist
+                            XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${FREERDP_IOS_BUNDLE_ID}"
+  )
 endif()

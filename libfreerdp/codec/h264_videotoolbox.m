@@ -23,6 +23,16 @@
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <TargetConditionals.h>
+
+/* the device the words name: an iPhone or iPad is not "this Mac" */
+#if TARGET_OS_SIMULATOR
+#define VT_THIS_DEVICE "this simulator (it has no hardware video decoders)"
+#elif TARGET_OS_IPHONE
+#define VT_THIS_DEVICE "this iPhone or iPad"
+#else
+#define VT_THIS_DEVICE "this Mac"
+#endif
 
 #include <winpr/assert.h>
 #include <freerdp/log.h>
@@ -1896,7 +1906,7 @@ static BOOL videotoolbox_init(H264_CONTEXT *h264)
 			                                                : kCMVideoCodecType_H264);
 		if (!engine)
 		{
-			h264_decoder_text(h264, "level 4: this Mac has no hardware %s decoder",
+			h264_decoder_text(h264, "level 4: " VT_THIS_DEVICE " has no hardware %s decoder",
 			                  h264->hevc ? "HEVC" : "H.264");
 			return FALSE;
 		}

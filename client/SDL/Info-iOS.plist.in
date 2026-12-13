@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>@SDL_CLIENT_DISPLAY_NAME@</string>
+	<key>CFBundleExecutable</key>
+	<string>@SDL_CLIENT_BINARY_NAME@</string>
+	<key>CFBundleIdentifier</key>
+	<string>@SDL_CLIENT_UUID@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>@SDL_CLIENT_DISPLAY_NAME@</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@SDL_CLIENT_SHORT_VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@SDL_CLIENT_SHORT_VERSION@</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>@SDL_CLIENT_IOS_PLATFORM@</string>
+	</array>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>MinimumOSVersion</key>
+	<string>@SDL_CLIENT_IOS_MINIMUM@</string>
+	<key>UIDeviceFamily</key>
+	<array>
+		<integer>1</integer>
+		<integer>2</integer>
+	</array>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIRequiresFullScreen</key>
+	<true/>
+	<key>UIStatusBarHidden</key>
+	<true/>
+	<key>UIApplicationSupportsIndirectInputEvents</key>
+	<true/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>FreeRDP connects to remote desktops and gateways on your local network.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>FreeRDP uses your camera when you enable camera redirection to a remote desktop.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>FreeRDP uses your microphone when you enable microphone redirection to a remote desktop.</string>
+</dict>
+</plist>
