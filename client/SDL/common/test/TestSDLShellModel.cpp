@@ -186,6 +186,66 @@ static int checkArgs()
 	/* a pin: only that certificate, anything else refused before the login */
 	CHECK(has(a, std::string("/cert:fingerprint:sha256:") + kPin));
 	CHECK(!hasPrefix(a, "/cert:tofu"));
+	/* the graphics form is always passed, as chosen: HEVC 4:4:4 unless the user picked another */
+	CHECK(has(a, "/gfx:HEVC:i444"));
+	b.graphics = { Codec::Hevc, true, Bits::Ten };
+	CHECK(has(args(b, ""), "/gfx:HEVC:i444:10"));
+	b.graphics = { Codec::Hevc, false, Bits::Eight };
+	CHECK(has(args(b, ""), "/gfx:HEVC:i420:8"));
+	return 0;
+}
+
+/* One explicit graphics form, written as the desktop list's gfx_value() writes a row */
+static int checkGraphics()
+{
+	const Graphics def;
+	CHECK(def.codec == Codec::Hevc);
+	CHECK(def.i444);
+	CHECK(def.bits == Bits::Auto);
+	CHECK(formName(def) == "HEVC 4:4:4");
+	CHECK(gfxValue(def) == "HEVC:i444");
+	CHECK(gfxValue({ Codec::Av1, false, Bits::Auto }) == "AV1:i420");
+	CHECK(gfxValue({ Codec::Av2, true, Bits::Auto }) == "AV2:i444");
+	CHECK(gfxValue({ Codec::H264, true, Bits::Auto }) == "AVC444,AVC420");
+	CHECK(gfxValue({ Codec::H264, false, Bits::Auto }) == "AVC420");
+	CHECK(gfxValue({ Codec::Progressive, true, Bits::Auto }) == "progressive");
+	CHECK(gfxValue({ Codec::Rfx, true, Bits::Auto }) == "RFX");
+	CHECK(formName({ Codec::H264, false, Bits::Auto }) == "H.264 4:2:0");
+	CHECK(formName({ Codec::Rfx, true, Bits::Auto }) == "RemoteFX");
+	CHECK(bitsName(Bits::Auto, Lang::Zh) == "自动");
+	CHECK(bitsName(Bits::Ten, Lang::Fr) == "10 bits");
+	CHECK(bitsName(Bits::Eight, Lang::Ja) == "8 ビット");
+
+	/* only what the build decodes, HEVC 4:4:4 first when it is there */
+	Build build;
+	build.h264 = true;
+	auto f = forms(build);
+	CHECK(f.size() == 4); /* H.264 4:4:4, 4:2:0, progressive, RemoteFX */
+	CHECK(f.front().codec == Codec::H264);
+	build.hevc = true;
+	f = forms(build);
+	CHECK(f.size() == 6);
+	CHECK((f.front().codec == Codec::Hevc) && f.front().i444);
+	CHECK((f[1].codec == Codec::Hevc) && !f[1].i444);
+
+	/* the store's word, both ways; a damaged one is refused */
+	for (const Graphics& g :
+	     { def, Graphics{ Codec::Hevc, false, Bits::Eight },
+	       Graphics{ Codec::Av1, true, Bits::Auto }, Graphics{ Codec::Rfx, true, Bits::Auto } })
+	{
+		Graphics back{ Codec::Av2, false, Bits::Ten };
+		CHECK(formOf(formWord(g), back));
+		CHECK((back.codec == g.codec) && (back.i444 == g.i444) && (back.bits == g.bits));
+	}
+	CHECK(formWord(def) == "hevc:i444:auto");
+	Graphics g;
+	CHECK(!formOf("", g));
+	CHECK(!formOf("vp9:i444:auto", g));
+	CHECK(!formOf("hevc:i422:auto", g));
+	CHECK(!formOf("hevc:i444:12", g));
+	CHECK(!formOf("hevc", g));
+	/* a depth only HEVC has: another codec keeps Automatic */
+	CHECK(formOf("av1:i420:10", g) && (g.bits == Bits::Auto));
 	return 0;
 }
 
@@ -198,6 +258,7 @@ static int checkFields()
 	a.user = "cong";
 	a.pin = kPin;
 	a.transport = Transport::TcpUdp;
+	a.graphics = { Codec::H264, false, Bits::Auto };
 
 	const auto fields = fieldsOf(a);
 	CHECK(fields.count("password") == 0);
@@ -209,6 +270,7 @@ static int checkFields()
 	CHECK(back.user == "cong");
 	CHECK(back.pin == kPin);
 	CHECK(back.transport == Transport::TcpUdp);
+	CHECK((back.graphics.codec == Codec::H264) && !back.graphics.i444);
 	CHECK(title(back) == a.name);
 
 	/* damaged fields: put right, never a crash; no host: not a bookmark */
@@ -218,6 +280,8 @@ static int checkFields()
 	CHECK(back.port == 3388);
 	CHECK(back.transport == Transport::Auto);
 	CHECK(back.pin.empty());
+	/* saved before the codec choice: the app's default, HEVC 4:4:4 */
+	CHECK((back.graphics.codec == Codec::Hevc) && back.graphics.i444);
 	CHECK(title(back) == "h");
 	CHECK(!fromFields({ { "host", "  " } }, back));
 	CHECK(!fromFields({}, back));
@@ -239,6 +303,8 @@ int TestSDLShellModel(int argc, char* argv[])
 	if (checkLink() != 0)
 		return -1;
 	if (checkArgs() != 0)
+		return -1;
+	if (checkGraphics() != 0)
 		return -1;
 	if (checkFields() != 0)
 		return -1;

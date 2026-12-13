@@ -20,6 +20,7 @@
 #include "sdl_ios.hpp"
 #include "sdl_shell_model.hpp"
 
+#include <algorithm>
 #include <array>
 
 #import <UIKit/UIKit.h>
@@ -150,6 +151,10 @@ void tell(UIViewController *over, NSString *title, NSString *text)
 	UISegmentedControl *_mode;
 	UILabel *_help;
 	UILabel *_refusal;
+	/* the ONE graphics form, explicit: a menu of what this build decodes, HEVC's depth below */
+	sdl::shell::Graphics _graphics;
+	UIButton *_codec;
+	UISegmentedControl *_bits;
 }
 
 - (instancetype)initWithBookmark:(const Bookmark &)bookmark index:(NSInteger)index
@@ -235,14 +240,40 @@ void tell(UIViewController *over, NSString *title, NSString *text)
 	_refusal.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
 	_refusal.textColor = UIColor.systemRedColor;
 
+	_graphics = _bookmark.graphics;
+	const auto offered = sdl::shell::forms(sdl::shell::thisBuild());
+	if (!offered.empty() &&
+	    std::none_of(offered.begin(), offered.end(), [&](const sdl::shell::Graphics &g)
+	                 { return (g.codec == _graphics.codec) && (g.i444 == _graphics.i444); }))
+		_graphics = offered.front(); /* saved by a build that decoded more */
+	_codec = [UIButton buttonWithType:UIButtonTypeSystem];
+	_codec.showsMenuAsPrimaryAction = YES;
+	_codec.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+	_bits = [[UISegmentedControl alloc] initWithItems:@[
+		ns(sdl::shell::bitsName(sdl::shell::Bits::Auto, state().lang)),
+		ns(sdl::shell::bitsName(sdl::shell::Bits::Ten, state().lang)),
+		ns(sdl::shell::bitsName(sdl::shell::Bits::Eight, state().lang))
+	]];
+	_bits.selectedSegmentIndex = static_cast<NSInteger>(_graphics.bits);
+	[_bits addTarget:self
+	              action:@selector(bitsChanged)
+	    forControlEvents:UIControlEventValueChanged];
+	UILabel *codecHelp = [[UILabel alloc] init];
+	codecHelp.numberOfLines = 0;
+	codecHelp.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+	codecHelp.textColor = UIColor.secondaryLabelColor;
+	codecHelp.text = W("4:4:4 keeps coloured text sharp; 10-bit gives smoother gradients.");
+	[self codecShow];
+
 	UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
 		[self caption:W("Name")], _name, [self caption:W("Host")], _host, [self caption:W("Port")],
 		_port, [self caption:W("User")], _user, [self caption:W("Certificate")], _pin,
-		[self caption:W("Transport")], _mode, _help, _refusal
+		[self caption:W("Transport")], _mode, _help, _refusal, [self caption:W("Graphics codec")],
+		_codec, _bits, codecHelp
 	]];
 	stack.axis = UILayoutConstraintAxisVertical;
 	stack.spacing = 6;
-	for (UIView *v in @[_host, _user, _mode, _help])
+	for (UIView *v in @[_host, _user, _mode, _help, _refusal, _bits])
 		[stack setCustomSpacing:14 afterView:v];
 	[stack setCustomSpacing:14 afterView:_port];
 	[stack setCustomSpacing:14 afterView:_name];
@@ -283,6 +314,51 @@ void tell(UIViewController *over, NSString *title, NSString *text)
 	_refusal.hidden = why.empty();
 }
 
+/* the menu's title is the form chosen; its items every form this build decodes, the chosen one
+ * ticked */
+- (void)codecShow
+{
+	NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+	__weak FRDPEditController *weakSelf = self;
+	for (const auto &g : sdl::shell::forms(sdl::shell::thisBuild()))
+	{
+		const sdl::shell::Codec codec = g.codec;
+		const BOOL i444 = g.i444 ? YES : NO;
+		UIAction *action = [UIAction actionWithTitle:ns(sdl::shell::formName(g))
+		                                       image:nil
+		                                  identifier:nil
+		                                     handler:^(__unused UIAction *a) {
+			                                     [weakSelf pickCodec:codec i444:i444];
+		                                     }];
+		action.state = ((g.codec == _graphics.codec) && (g.i444 == _graphics.i444))
+		                   ? UIMenuElementStateOn
+		                   : UIMenuElementStateOff;
+		[items addObject:action];
+	}
+	_codec.menu = [UIMenu menuWithTitle:@"" children:items];
+	[_codec setTitle:[ns(sdl::shell::formName(_graphics)) stringByAppendingString:@" ▾"]
+	        forState:UIControlStateNormal];
+	_bits.hidden = !sdl::shell::hasBits(_graphics.codec);
+}
+
+- (void)pickCodec:(sdl::shell::Codec)codec i444:(BOOL)i444
+{
+	_graphics.codec = codec;
+	_graphics.i444 = (i444 == YES);
+	if (!sdl::shell::hasBits(codec))
+		_graphics.bits = sdl::shell::Bits::Auto;
+	_bits.selectedSegmentIndex = static_cast<NSInteger>(_graphics.bits);
+	[self codecShow];
+}
+
+- (void)bitsChanged
+{
+	const NSInteger i = MAX(0, _bits.selectedSegmentIndex);
+	_graphics.bits = (i == 1)   ? sdl::shell::Bits::Ten
+	                 : (i == 2) ? sdl::shell::Bits::Eight
+	                            : sdl::shell::Bits::Auto;
+}
+
 - (void)selectMode:(NSInteger)index
 {
 	_mode.selectedSegmentIndex = index;
@@ -301,6 +377,7 @@ void tell(UIViewController *over, NSString *title, NSString *text)
 	b.name = str(_name.text);
 	b.user = str(_user.text);
 	b.transport = kModes.at(static_cast<size_t>(MAX(0, _mode.selectedSegmentIndex)));
+	b.graphics = _graphics;
 	sdl::shell::Fields fields = sdl::shell::fieldsOf(b);
 	fields["host"] = str(_host.text);
 	fields["port"] = str(_port.text);
