@@ -123,6 +123,13 @@ WINPR_ATTR_NODISCARD
  * connection alone again. */
 FREERDP_LOCAL void transport_set_tunnel_name(rdpTransport* transport, const char* tunnel);
 
+/* client: the transport mode the user named (FreeRDP_TransportMode) cannot be kept: the words go
+ * to the log and to rdpMetrics::TransportRefusal, the connection's error is
+ * FREERDP_ERROR_CONNECT_TRANSPORT_FAILED (unless one is set), and the caller ends the connection.
+ * Never a quiet change of transport. */
+WINPR_ATTR_FORMAT_ARG(2, 3)
+FREERDP_LOCAL void transport_refuse(rdpTransport* transport, WINPR_FORMAT_ARG const char* fmt, ...);
+
 FREERDP_LOCAL BOOL transport_get_quic_tx(rdpTransport* transport, UINT64* total, UINT64* unacked);
 
 /** server: TRUE when the transport is a QUIC connection a session manager relayed */

@@ -1516,6 +1516,9 @@ state_run_t rdp_client_connect_demand_active(rdpRdp* rdp, wStream* s)
 				           remainingLength, Stream_GetRemainingLength(s));
 				return STATE_RUN_FAILED;
 			}
+			/* /transport:tcp+udp and the server offered no RDP-UDP: ends here, said */
+			if (!multitransport_client_demand_active(rdp->multitransport))
+				return STATE_RUN_FAILED;
 			if (!rdp_recv_demand_active(rdp, s, pduSource, length))
 				return STATE_RUN_FAILED;
 			return STATE_RUN_ACTIVE;

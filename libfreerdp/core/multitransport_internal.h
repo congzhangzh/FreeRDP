@@ -110,6 +110,10 @@ struct rdp_multitransport
 	/* Main loop thread only: connection ended due to tunnel failure. */
 	BOOL endedConnection;
 
+	/* Client, main loop thread only: an Initiate Multitransport Request came on this connection
+	 * (/transport:tcp+udp ends a connection whose server never offers one) */
+	BOOL clientRequestSeen;
+
 	/* Client: dynamic channel data went over the ready tunnel, set from any thread via
 	 * Interlocked functions; tunnelNamedCarrying (main loop thread only) once
 	 * rdpMetrics::Transport says so. */

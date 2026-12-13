@@ -88,8 +88,43 @@ state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
 			return STATE_RUN_FAILED;
 	}
 
+	multi->clientRequestSeen = TRUE;
 	WINPR_ASSERT(multi->MtRequest);
 	return multi->MtRequest(multi, requestId, requestedProto, cookie);
+}
+
+static UINT32 multitransport_mode(const rdpMultitransport* multi)
+{
+	WINPR_ASSERT(multi);
+	WINPR_ASSERT(multi->rdp);
+	return freerdp_settings_get_uint32(multi->rdp->settings, FreeRDP_TransportMode);
+}
+
+BOOL multitransport_client_demand_active(rdpMultitransport* multi)
+{
+	WINPR_ASSERT(multi);
+	if (multi->clientRequestSeen || (multitransport_mode(multi) != FREERDP_TRANSPORT_MODE_TCP_UDP))
+		return TRUE;
+
+	/* the server sends its request after licensing, before Demand Active ([MS-RDPBCGR]
+	 * 1.3.1.1): none came, none will. Its flags (merged with ours) say whether it announced
+	 * the reliable UDP transport at all. */
+	const rdpSettings* settings = multi->rdp->settings;
+	const char* hostname = freerdp_settings_get_string(settings, FreeRDP_ServerHostname);
+	const UINT32 port = freerdp_settings_get_uint32(settings, FreeRDP_ServerPort);
+	if ((freerdp_settings_get_uint32(settings, FreeRDP_MultitransportFlags) &
+	     TRANSPORT_TYPE_UDP_FECR) == 0)
+		transport_refuse(multi->rdp->transport,
+		                 "TCP + RDP-UDP: the server at %s:%" PRIu32
+		                 " offers no RDP-UDP (it announces no UDP transport)",
+		                 hostname ? hostname : "?", port);
+	else
+		transport_refuse(multi->rdp->transport,
+		                 "TCP + RDP-UDP: the server at %s:%" PRIu32
+		                 " offers no RDP-UDP (it sent no request for it before the session "
+		                 "started)",
+		                 hostname ? hostname : "?", port);
+	return FALSE;
 }
 
 WINPR_ATTR_NODISCARD
@@ -208,10 +243,21 @@ static BOOL multitransport_soft_sync(const rdpMultitransport* multi)
 	return (flags & SOFTSYNC_TCP_TO_UDP) != 0;
 }
 
+/* why: the reason this client cannot take the server's UDP. /transport:tcp+udp then ends the
+ * connection with it instead of going on over TCP alone; nullptr: a decline that keeps the mode
+ * (a second request while a tunnel is up). */
 WINPR_ATTR_NODISCARD
-static state_run_t multitransport_decline(rdpMultitransport* multi, UINT32 reqId)
+static state_run_t multitransport_decline(rdpMultitransport* multi, UINT32 reqId, const char* why)
 {
 	WINPR_ASSERT(multi);
+	if (why && (multitransport_mode(multi) == FREERDP_TRANSPORT_MODE_TCP_UDP))
+	{
+		transport_refuse(multi->rdp->transport,
+		                 "TCP + RDP-UDP: the server offers RDP-UDP, but this client cannot take "
+		                 "it: %s",
+		                 why);
+		return STATE_RUN_FAILED;
+	}
 	return multitransport_client_send_response(multi, reqId, E_ABORT) ? STATE_RUN_SUCCESS
 	                                                                  : STATE_RUN_FAILED;
 }
@@ -390,28 +436,37 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 	WLog_DBG(TAG, "Initiate Multitransport Request: requestId %" PRIu32 ", protocol 0x%04" PRIx16,
 	         reqId, reqProto);
 
+	const UINT32 mode = multitransport_mode(multi);
+	if ((mode == FREERDP_TRANSPORT_MODE_TCP) || (mode == FREERDP_TRANSPORT_MODE_QUIC))
+	{
+		WLog_DBG(TAG, "declining UDP, /transport:%s", freerdp_transport_mode_name(mode));
+		return multitransport_decline(multi, reqId, nullptr);
+	}
+
 	if (reqProto != INITIATE_REQUEST_PROTOCOL_UDPFECR)
 	{
 		WLog_INFO(TAG, "declining lossy UDP, only the reliable transport is implemented");
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId,
+		                              "it asks for lossy UDP, only the reliable one is built");
 	}
 
 	if (!rdpemt_is_supported())
 	{
 		WLog_DBG(TAG, "declining UDP, built without -DWITH_RDPEUDP=ON");
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId, "built without RDP-UDP (WITH_RDPEUDP=OFF)");
 	}
 
 	if (!freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransportUdp))
 	{
 		WLog_DBG(TAG, "declining UDP, switching transport disabled (/multitransport:tcp-only)");
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId, "UDP is turned off (/multitransport:tcp-only)");
 	}
 
 	if (!freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransport) ||
 	    !(freerdp_settings_get_uint32(settings, FreeRDP_MultitransportFlags) &
 	      TRANSPORT_TYPE_UDP_FECR))
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId,
+		                              "the reliable UDP transport is not announced here");
 
 	EnterCriticalSection(&multi->lock);
 	const BOOL busy = (multi->reliable != nullptr);
@@ -419,7 +474,7 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 	if (busy)
 	{
 		WLog_WARN(TAG, "a reliable UDP tunnel already exists, declining request %" PRIu32, reqId);
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId, nullptr);
 	}
 
 	/* The tunnel's TLS session has to end at the server the main connection was verified
@@ -430,7 +485,7 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 	    (publicKeyLength == 0))
 	{
 		WLog_INFO(TAG, "declining UDP, the main connection does not use TLS");
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId, "the main connection does not use TLS");
 	}
 
 	/* The transport says whether the gateway is used: with /gateway:usage-method:detect the
@@ -439,13 +494,13 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 	if ((layer == TRANSPORT_LAYER_TSG) || (layer == TRANSPORT_LAYER_TSG_TLS))
 	{
 		WLog_INFO(TAG, "declining UDP, the main connection goes through a gateway");
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId, "the main connection goes through a gateway");
 	}
 	if (freerdp_settings_get_uint32(settings, FreeRDP_ProxyType) != PROXY_TYPE_NONE)
 	{
 		/* the TCP peer is the proxy, the server's UDP port is not reachable through it */
 		WLog_INFO(TAG, "declining UDP, the main connection goes through a proxy");
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId, "the main connection goes through a proxy");
 	}
 
 	struct sockaddr_storage address = WINPR_C_ARRAY_INIT;
@@ -454,14 +509,14 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 	    !multitransport_resolve_server(settings, &address, &addressLength))
 	{
 		WLog_INFO(TAG, "declining UDP, the server address is unknown");
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId, "the server's address is unknown");
 	}
 
 	rdpEmt* emt = rdpemt_new(WLog_Get(TAG), reqId, cookie,
 	                         freerdp_settings_get_string(settings, FreeRDP_ServerHostname),
 	                         publicKey, publicKeyLength, multitransport_tunnel_event, multi);
 	if (!emt)
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId, "out of memory");
 
 	EnterCriticalSection(&multi->lock);
 	multi->reliable = emt;
@@ -476,7 +531,7 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 		multi->reliableState = FREERDP_MULTITRANSPORT_TUNNEL_NONE;
 		LeaveCriticalSection(&multi->lock);
 		rdpemt_free(emt);
-		return multitransport_decline(multi, reqId);
+		return multitransport_decline(multi, reqId, "the UDP socket could not be opened");
 	}
 
 	/* The response goes out once the tunnel is up, or has failed. Answering before the server
@@ -654,6 +709,21 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
 				                              FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
 				return FALSE;
 			}
+			if (!multitransport_is_server(multi) &&
+			    (multitransport_mode(multi) == FREERDP_TRANSPORT_MODE_TCP_UDP))
+			{
+				/* never TCP alone once TCP + RDP-UDP was asked */
+				const rdpSettings* settings = multi->rdp->settings;
+				const char* hostname =
+				    freerdp_settings_get_string(settings, FreeRDP_ServerHostname);
+				transport_refuse(multi->rdp->transport,
+				                 "TCP + RDP-UDP: the RDP-UDP tunnel to %s:%" PRIu32
+				                 " could not be set up (UDP blocked on the way?)",
+				                 hostname ? hostname : "?",
+				                 freerdp_settings_get_uint32(settings, FreeRDP_ServerPort));
+				multi->endedConnection = TRUE;
+				return FALSE;
+			}
 			if (!responseSent && !multitransport_is_server(multi))
 			{
 				if (!multitransport_client_send_response(multi, reqId, E_ABORT))
@@ -773,6 +843,7 @@ void multitransport_reset(rdpMultitransport* multi)
 	multi->reliableResponseSent = FALSE;
 	LeaveCriticalSection(&multi->lock);
 	multi->endedConnection = FALSE;
+	multi->clientRequestSeen = FALSE;
 	multitransport_forget_carried(multi);
 
 	rdpemt_free(emt);

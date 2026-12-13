@@ -840,15 +840,38 @@ BOOL nego_recv_response(rdpNego* nego)
 	 * QUIC port): it closed before any credentials. Or the handshake passed but nothing came
 	 * back for the request (quic.c QUIC_ANSWER_TIMEOUT: the way after the handshake is broken).
 	 * The same request again over TCP; the transport is named so the client can say it. */
-	if (transport_quic_closed_use_tcp(nego->transport))
+	const BOOL useTcp = transport_quic_closed_use_tcp(nego->transport);
+	const BOOL noAnswer = !useTcp && transport_quic_no_answer(nego->transport);
+	if (!useTcp && !noAnswer)
+		return FALSE;
+	/* /transport:quic: QUIC or nothing, the reason said */
+	const rdpContext* context = transport_get_context(nego->transport);
+	const rdpSettings* settings = context ? context->settings : nullptr;
+	if (settings && (freerdp_settings_get_uint32(settings, FreeRDP_TransportMode) ==
+	                 FREERDP_TRANSPORT_MODE_QUIC))
+	{
+		UINT32 qport = freerdp_settings_get_uint32(settings, FreeRDP_QuicPort);
+		if (qport == 0)
+			qport = nego->port;
+		if (useTcp)
+			transport_refuse(nego->transport,
+			                 "QUIC only: the server's QUIC at %s:%" PRIu32
+			                 " is another user's desktop (it sends this client to TCP)",
+			                 nego->hostname, qport);
+		else
+			transport_refuse(nego->transport,
+			                 "QUIC only: QUIC at %s:%" PRIu32 " connected, but nothing came back "
+			                 "over it in 5 s (UDP blocked on the way after the handshake?)",
+			                 nego->hostname, qport);
+		return FALSE;
+	}
+	if (useTcp)
 		WLog_Print(nego->log, WLOG_INFO,
 		           "the server's QUIC is served by another user's desktop: connecting over TCP");
-	else if (transport_quic_no_answer(nego->transport))
+	else
 		WLog_Print(nego->log, WLOG_WARN,
 		           "QUIC connected, but the server sent nothing back for the connection request "
 		           "(UDP blocked on the way after the handshake?): connecting over TCP");
-	else
-		return FALSE;
 	(void)nego_transport_disconnect(nego);
 	transport_quic_use_tcp(nego->transport);
 	/* the failed read set ERRCONNECT_CONNECT_TRANSPORT_FAILED */

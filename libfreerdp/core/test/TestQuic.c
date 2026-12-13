@@ -33,12 +33,16 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <freerdp/client.h>
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 #include <freerdp/freerdp.h>
+#include <freerdp/metrics.h>
 #include <freerdp/settings.h>
 
 #include "../quic.h"
+#include "../nego.h"
+#include "../transport.h"
 
 #define PAYLOAD (4u * 1024u * 1024u)
 
@@ -716,6 +720,406 @@ out:
 	return rc;
 }
 
+/* ---- /transport: the mode the user named is kept, or the connection ends with the reason ---- */
+
+static SOCKET tcp_listen(UINT16 port)
+{
+	SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (s == INVALID_SOCKET)
+		return s;
+	struct sockaddr_in sin = WINPR_C_ARRAY_INIT;
+	sin.sin_family = AF_INET;
+	sin.sin_port = htons(port);
+	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	const int one = 1;
+	(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
+	if ((bind(s, (struct sockaddr*)&sin, sizeof(sin)) != 0) || (listen(s, 8) != 0))
+	{
+		closesocket(s);
+		return INVALID_SOCKET;
+	}
+	return s;
+}
+
+/* a UDP port that takes the client's packets and never answers (UDP dropped on the way) */
+static SOCKET udp_silent(UINT16 port)
+{
+	SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (s == INVALID_SOCKET)
+		return s;
+	struct sockaddr_in sin = WINPR_C_ARRAY_INIT;
+	sin.sin_family = AF_INET;
+	sin.sin_port = htons(port);
+	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(s, (struct sockaddr*)&sin, sizeof(sin)) != 0)
+	{
+		closesocket(s);
+		return INVALID_SOCKET;
+	}
+	return s;
+}
+
+/* a TCP connection waiting on the listener within ms: taken and closed, TRUE */
+static BOOL tcp_took(SOCKET listener, UINT32 ms)
+{
+	fd_set set;
+	FD_ZERO(&set);
+	FD_SET(listener, &set);
+	struct timeval tv = { (long)(ms / 1000), (long)((ms % 1000) * 1000) };
+	if (select((int)listener + 1, &set, nullptr, nullptr, &tv) <= 0)
+		return FALSE;
+	SOCKET c = accept(listener, nullptr, nullptr);
+	if (c == INVALID_SOCKET)
+		return FALSE;
+	closesocket(c);
+	return TRUE;
+}
+
+static rdpContext* mode_context(UINT32 mode, BOOL quicTransport)
+{
+	RDP_CLIENT_ENTRY_POINTS ep = WINPR_C_ARRAY_INIT;
+	ep.Size = sizeof(RDP_CLIENT_ENTRY_POINTS);
+	ep.Version = RDP_CLIENT_INTERFACE_VERSION;
+	ep.ContextSize = sizeof(rdpClientContext);
+	rdpContext* context = freerdp_client_context_new(&ep);
+	if (!context)
+		return nullptr;
+	rdpSettings* settings = context->settings;
+	/* no proxy from the environment (https_proxy): the paths below are direct */
+	if (!freerdp_settings_set_uint32(settings, FreeRDP_TransportMode, mode) ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_QuicTransport, quicTransport) ||
+	    !freerdp_settings_set_uint32(settings, FreeRDP_ProxyType, PROXY_TYPE_IGNORE) ||
+	    !freerdp_settings_set_string(settings, FreeRDP_ServerHostname, "127.0.0.1") ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_IgnoreCertificate, TRUE))
+	{
+		freerdp_client_context_free(context);
+		return nullptr;
+	}
+	return context;
+}
+
+static BOOL starts(const char* s, const char* prefix)
+{
+	return s && (strncmp(s, prefix, strlen(prefix)) == 0);
+}
+
+static BOOL ends(const char* s, const char* suffix)
+{
+	const size_t a = s ? strlen(s) : 0;
+	const size_t b = strlen(suffix);
+	return (a >= b) && (strcmp(&s[a - b], suffix) == 0);
+}
+
+/* one transport_connect() with a mode: the result, the name (or the refusal) and whether the
+ * TCP listener was reached */
+typedef struct
+{
+	const char* what;
+	UINT32 mode;
+	BOOL quicTransport; /* QuicTransport set too: a mode wins over it */
+	UINT16 port;
+	BOOL wantConnected;
+	BOOL wantTcp;           /* the TCP listener got the connection */
+	const char* namePrefix; /* rdpMetrics::Transport (connected) */
+	const char* nameSuffix;
+	const char* refusalPrefix; /* rdpMetrics::TransportRefusal (refused) */
+	const char* refusalSuffix;
+} modeCase;
+
+static int run_mode_case(const modeCase* c, SOCKET tcp)
+{
+	int rc = -1;
+	rdpContext* context = mode_context(c->mode, c->quicTransport);
+	if (!context)
+		return -1;
+	rdpTransport* transport = freerdp_get_transport(context);
+	const UINT64 t0 = GetTickCount64();
+	const BOOL connected = transport_connect(transport, "127.0.0.1", c->port, 1000);
+	const UINT64 dt = GetTickCount64() - t0;
+	const BOOL gotTcp = tcp_took(tcp, 300);
+	const char* name = context->metrics->Transport;
+	const char* refusal = context->metrics->TransportRefusal;
+	printf("mode %s: %s after %" PRIu64 " ms, \"%s\"%s%s%s, TCP %s\n", c->what,
+	       connected ? "connected" : "refused", dt, name, refusal[0] ? ", refused: \"" : "",
+	       refusal, refusal[0] ? "\"" : "", gotTcp ? "reached" : "untouched");
+
+	if (connected != c->wantConnected)
+		(void)fprintf(stderr, "mode %s: want %s\n", c->what,
+		              c->wantConnected ? "connected" : "refused");
+	else if (gotTcp != c->wantTcp)
+		(void)fprintf(stderr, "mode %s: the TCP listener was %s\n", c->what,
+		              gotTcp ? "reached" : "not reached");
+	else if (connected && (!starts(name, c->namePrefix) || !ends(name, c->nameSuffix)))
+		(void)fprintf(stderr, "mode %s: want the name \"%s...%s\"\n", c->what, c->namePrefix,
+		              c->nameSuffix);
+	else if (connected && (refusal[0] != '\0'))
+		(void)fprintf(stderr, "mode %s: connected, but a refusal is named\n", c->what);
+	else if (!connected &&
+	         (!starts(refusal, c->refusalPrefix) || !ends(refusal, c->refusalSuffix) ||
+	          (freerdp_get_last_error(context) != FREERDP_ERROR_CONNECT_TRANSPORT_FAILED)))
+		(void)fprintf(stderr, "mode %s: want the refusal \"%s...%s\" (error 0x%08" PRIx32 ")\n",
+		              c->what, c->refusalPrefix, c->refusalSuffix, freerdp_get_last_error(context));
+	else
+		rc = 0;
+
+	(void)transport_disconnect(transport);
+	freerdp_client_context_free(context);
+	return rc;
+}
+
+static int run_modes(UINT16 port)
+{
+	int rc = -1;
+	char quicName[64] = WINPR_C_ARRAY_INIT;
+	char noAnswer[96] = WINPR_C_ARRAY_INIT;
+	char autoNoAnswer[96] = WINPR_C_ARRAY_INIT;
+	char legacyNoAnswer[96] = WINPR_C_ARRAY_INIT;
+	char openForwarded[64] = WINPR_C_ARRAY_INIT;
+	SOCKET tcp = tcp_listen(port);
+	SOCKET silentUdp = INVALID_SOCKET;
+	SOCKET silentTcp = INVALID_SOCKET;
+	UINT16 silent = 0;
+	for (int attempt = 0; (attempt < 20) && (silentTcp == INVALID_SOCKET); attempt++)
+	{
+		UINT32 r = 0;
+		(void)winpr_RAND(&r, sizeof(r));
+		silent = (UINT16)(20000u + (r % 15000u));
+		silentUdp = udp_silent(silent);
+		if (silentUdp == INVALID_SOCKET)
+			continue;
+		silentTcp = tcp_listen(silent);
+		if (silentTcp == INVALID_SOCKET)
+		{
+			closesocket(silentUdp);
+			silentUdp = INVALID_SOCKET;
+		}
+	}
+	if ((tcp == INVALID_SOCKET) || (silentTcp == INVALID_SOCKET))
+	{
+		(void)fprintf(stderr, "modes: no TCP listener\n");
+		goto out;
+	}
+	(void)_snprintf(quicName, sizeof(quicName), "QUIC (UDP 127.0.0.1:%" PRIu16, port);
+	(void)_snprintf(noAnswer, sizeof(noAnswer),
+	                "QUIC only: no answer from 127.0.0.1:%" PRIu16 " over UDP in 1.", silent);
+	(void)_snprintf(openForwarded, sizeof(openForwarded), " s (is UDP %" PRIu16 " open/forwarded?)",
+	                silent);
+	(void)_snprintf(autoNoAnswer, sizeof(autoNoAnswer),
+	                "TCP (auto: QUIC got no answer at 127.0.0.1:%" PRIu16 " in 1.", silent);
+	(void)_snprintf(legacyNoAnswer, sizeof(legacyNoAnswer),
+	                "TCP (QUIC got no answer at 127.0.0.1:%" PRIu16 " in 1.", silent);
+
+	{
+		const modeCase cases[] = {
+			/* QUIC answers */
+			{ "quic", FREERDP_TRANSPORT_MODE_QUIC, FALSE, port, TRUE, FALSE, quicName, ") (forced)",
+			  nullptr, nullptr },
+			{ "auto", FREERDP_TRANSPORT_MODE_AUTO, FALSE, port, TRUE, FALSE, quicName, ") (auto)",
+			  nullptr, nullptr },
+			/* QUIC answers, and is never tried (QuicTransport set too: the mode wins) */
+			{ "tcp", FREERDP_TRANSPORT_MODE_TCP, TRUE, port, TRUE, TRUE, "TCP (forced)",
+			  "TCP (forced)", nullptr, nullptr },
+			{ "tcp+udp", FREERDP_TRANSPORT_MODE_TCP_UDP, TRUE, port, TRUE, TRUE,
+			  "TCP (forced; RDP-UDP not up yet)", "TCP (forced; RDP-UDP not up yet)", nullptr,
+			  nullptr },
+			/* UDP dropped: QUIC gets no answer */
+			{ "quic, UDP dropped", FREERDP_TRANSPORT_MODE_QUIC, FALSE, silent, FALSE, FALSE,
+			  nullptr, nullptr, noAnswer, openForwarded },
+			{ "auto, UDP dropped", FREERDP_TRANSPORT_MODE_AUTO, FALSE, silent, TRUE, TRUE,
+			  autoNoAnswer, " s)", nullptr, nullptr },
+			/* no mode, /quic set by hand: the name as before */
+			{ "unset+QuicTransport, UDP dropped", FREERDP_TRANSPORT_MODE_UNSET, TRUE, silent, TRUE,
+			  TRUE, legacyNoAnswer, " s)", nullptr, nullptr },
+			{ "unset", FREERDP_TRANSPORT_MODE_UNSET, FALSE, port, TRUE, TRUE, "TCP", "TCP", nullptr,
+			  nullptr },
+		};
+		for (size_t x = 0; x < ARRAYSIZE(cases); x++)
+		{
+			if (run_mode_case(&cases[x], cases[x].port == port ? tcp : silentTcp) != 0)
+				goto out;
+		}
+	}
+	rc = 0;
+out:
+	if (tcp != INVALID_SOCKET)
+		closesocket(tcp);
+	if (silentTcp != INVALID_SOCKET)
+		closesocket(silentTcp);
+	if (silentUdp != INVALID_SOCKET)
+		closesocket(silentUdp);
+	return rc;
+}
+
+/* QUIC and RDP-UDP go to the server directly: through a proxy, quic and tcp+udp end at once */
+static int run_mode_proxy(void)
+{
+	const struct
+	{
+		UINT32 mode;
+		const char* words;
+	} cases[] = { { FREERDP_TRANSPORT_MODE_QUIC, "QUIC only: a proxy carries TCP only" },
+		          { FREERDP_TRANSPORT_MODE_TCP_UDP,
+		            "TCP + RDP-UDP: RDP-UDP does not go through a proxy" } };
+	for (size_t x = 0; x < ARRAYSIZE(cases); x++)
+	{
+		rdpContext* context = mode_context(cases[x].mode, FALSE);
+		if (!context)
+			return -1;
+		rdpSettings* settings = context->settings;
+		BOOL ok = freerdp_settings_set_uint32(settings, FreeRDP_ProxyType, PROXY_TYPE_HTTP) &&
+		          freerdp_settings_set_string(settings, FreeRDP_ProxyHostname, "127.0.0.1") &&
+		          freerdp_settings_set_uint16(settings, FreeRDP_ProxyPort, 9);
+		const BOOL connected =
+		    ok && transport_connect(freerdp_get_transport(context), "127.0.0.1", 3389, 1000);
+		const char* refusal = context->metrics->TransportRefusal;
+		printf("mode %s through a proxy: %s \"%s\"\n", freerdp_transport_mode_name(cases[x].mode),
+		       connected ? "connected" : "refused", refusal);
+		ok = ok && !connected && (strcmp(refusal, cases[x].words) == 0);
+		freerdp_client_context_free(context);
+		if (!ok)
+		{
+			(void)fprintf(stderr, "proxy: want the refusal \"%s\"\n", cases[x].words);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* After the handshake the server's QUIC sends the client to TCP (another user's desktop), or
+ * never answers RDP's first request: auto goes on over TCP (nego's retry, the reason in the
+ * name), quic ends with the reason and never touches TCP. */
+typedef struct
+{
+	rdpQuicListener* listener;
+	BOOL useTcp; /* else: take the request and never answer */
+	volatile LONG stop;
+	rdpQuicConn* held;
+	BOOL tookQuic;
+	SOCKET tcp; /* the same port over TCP: nego's retry is taken and closed */
+	BOOL tookTcp;
+} negoServer;
+
+static DWORD WINAPI nego_server_thread(LPVOID arg)
+{
+	negoServer* srv = arg;
+	if (WaitForSingleObject(quic_listener_get_event(srv->listener), 10000) != WAIT_OBJECT_0)
+		return 0;
+	rdpQuicConn* sconn = quic_listener_accept(srv->listener);
+	if (!sconn)
+		return 0;
+	srv->tookQuic = TRUE;
+	if (!srv->useTcp)
+		srv->held = sconn; /* never answered; let go by the test */
+	else
+	{
+		quic_conn_set_close_error(sconn, QUIC_RDP_ERROR_USE_TCP);
+		rdpTransportLayer* layer = quic_conn_new_layer(sconn, nullptr);
+		if (layer)
+			transport_layer_free(layer); /* closes with the code */
+		else
+			quic_conn_unref(sconn);
+	}
+	/* until the client is done: a TCP connection is counted, and closed so its read ends */
+	while (InterlockedCompareExchange(&srv->stop, 0, 0) == 0)
+	{
+		if (tcp_took(srv->tcp, 100))
+			srv->tookTcp = TRUE;
+	}
+	return 0;
+}
+
+static int run_mode_nego(rdpQuicListener* listener, UINT16 port, UINT32 mode, BOOL useTcp,
+                         const char* want)
+{
+	int rc = -1;
+	negoServer srv = WINPR_C_ARRAY_INIT;
+	srv.listener = listener;
+	srv.useTcp = useTcp;
+	SOCKET tcp = tcp_listen(port);
+	srv.tcp = tcp;
+	rdpContext* context = mode_context(mode, FALSE);
+	rdpNego* nego = context ? nego_new(freerdp_get_transport(context)) : nullptr;
+	HANDLE thread = nullptr;
+	if ((tcp == INVALID_SOCKET) || !nego || !nego_set_target(nego, "127.0.0.1", port))
+		goto out;
+	nego_set_negotiation_enabled(nego, TRUE); /* the X.224 request goes first */
+	nego_enable_rdp(nego, FALSE);
+	nego_enable_nla(nego, FALSE);
+	nego_enable_ext(nego, FALSE);
+	nego_enable_rdstls(nego, FALSE);
+	nego_enable_aad(nego, FALSE);
+	nego_enable_tls(nego, TRUE);
+	thread = CreateThread(nullptr, 0, nego_server_thread, &srv, 0, nullptr);
+	if (!thread)
+		goto out;
+
+	{
+		const UINT64 t0 = GetTickCount64();
+		/* auto: the retry's TCP connection is taken and closed, so its read ends */
+		const BOOL ok = nego_connect(nego);
+		const UINT64 dt = GetTickCount64() - t0;
+		Sleep(200); /* a TCP connection the client may still be making */
+		(void)InterlockedExchange(&srv.stop, 1);
+		(void)WaitForSingleObject(thread, 15000);
+		const BOOL gotTcp = srv.tookTcp;
+		const char* name = context->metrics->Transport;
+		const char* refusal = context->metrics->TransportRefusal;
+		printf("nego %s, %s: %s after %" PRIu64 " ms, \"%s\", refused \"%s\", TCP %s\n",
+		       freerdp_transport_mode_name(mode), useTcp ? "QUIC says TCP" : "no answer",
+		       ok ? "connected" : "ended", dt, name, refusal, gotTcp ? "reached" : "untouched");
+		if (!srv.tookQuic)
+			(void)fprintf(stderr, "nego: the server never took the QUIC connection\n");
+		else if (mode == FREERDP_TRANSPORT_MODE_QUIC)
+		{
+			if (ok || gotTcp || (strcmp(refusal, want) != 0))
+				(void)fprintf(stderr, "nego: want no TCP and the refusal \"%s\"\n", want);
+			else
+				rc = 0;
+		}
+		else if (!gotTcp || (refusal[0] != '\0') || (strcmp(name, want) != 0))
+			(void)fprintf(stderr, "nego: want TCP and the name \"%s\"\n", want);
+		else
+			rc = 0;
+	}
+out:
+	(void)InterlockedExchange(&srv.stop, 1);
+	if (thread)
+	{
+		(void)WaitForSingleObject(thread, 15000);
+		(void)CloseHandle(thread);
+	}
+	if (srv.held)
+		quic_conn_unref(srv.held);
+	nego_free(nego);
+	if (context)
+		(void)transport_disconnect(freerdp_get_transport(context));
+	freerdp_client_context_free(context);
+	if (tcp != INVALID_SOCKET)
+		closesocket(tcp);
+	return rc;
+}
+
+static int run_mode_negos(rdpQuicListener* listener, UINT16 port)
+{
+	char words[192] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(words, sizeof(words),
+	                "QUIC only: the server's QUIC at 127.0.0.1:%" PRIu16
+	                " is another user's desktop (it sends this client to TCP)",
+	                port);
+	if (run_mode_nego(listener, port, FREERDP_TRANSPORT_MODE_QUIC, TRUE, words) != 0)
+		return -1;
+	(void)_snprintf(words, sizeof(words),
+	                "TCP (auto: QUIC at 127.0.0.1:%" PRIu16 " is another user's desktop)", port);
+	if (run_mode_nego(listener, port, FREERDP_TRANSPORT_MODE_AUTO, TRUE, words) != 0)
+		return -1;
+	(void)_snprintf(words, sizeof(words),
+	                "QUIC only: QUIC at 127.0.0.1:%" PRIu16
+	                " connected, but nothing came back over it in 5 s (UDP blocked on the way "
+	                "after the handshake?)",
+	                port);
+	return run_mode_nego(listener, port, FREERDP_TRANSPORT_MODE_QUIC, FALSE, words);
+}
+
 int TestQuic(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -789,6 +1193,12 @@ int TestQuic(int argc, char* argv[])
 	if (run_port_closed(listener, port, serverCert) != 0)
 		goto out;
 	if (run_cc_levels(listener, port, settings) != 0)
+		goto out;
+	if (run_modes(port) != 0)
+		goto out;
+	if (run_mode_proxy() != 0)
+		goto out;
+	if (run_mode_negos(listener, port) != 0)
 		goto out;
 
 	rc = 0;

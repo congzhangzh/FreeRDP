@@ -96,8 +96,11 @@ extern "C"
 		UINT32 ServerPickAnswers;
 		/** how this connection reaches the server, "" before it connected: "QUIC (UDP
 		 *  192.0.2.5:3387, BBRv3)", "TCP", "TCP (QUIC got no answer at 192.0.2.5:3387 in 5.0 s)",
-		 *  "TCP through a proxy", "RD Gateway". Written while connecting, before the channels
-		 *  run. @since version 3.34.0 */
+		 *  "TCP through a proxy", "RD Gateway". With a transport mode (/transport,
+		 *  FreeRDP_TransportMode) the mode comes last, in its own brackets: "QUIC (UDP
+		 *  192.0.2.5:3389, BBRv3) (forced)", "TCP + RDP-UDP (UDP 192.0.2.5:3389) (forced)",
+		 *  "TCP (auto: QUIC got no answer at 192.0.2.5:3389 in 5.0 s)". Written while
+		 *  connecting, before the channels run. @since version 3.34.0 */
 		char Transport[128];
 		/** the server's last notice for the user (ASTATS_PDU_NOTICE): its area
 		 *  (ASTATS_NOTICE_*) and text; ServerNotices counts them, written last.
@@ -111,6 +114,11 @@ extern "C"
 		 *  last: 0 while the server told none. @since version 3.35.0 */
 		char ServerWebTransport[3072];
 		UINT32 ServerWebTransportUpdates;
+		/** why the connection ended when the transport mode the user named (/transport,
+		 *  FreeRDP_TransportMode) could not be kept, never changed quietly: "QUIC only: no
+		 *  answer from 192.0.2.5:3389 over UDP in 5.0 s (is UDP 3389 open/forwarded?)". ""
+		 *  otherwise, and again at the next connect. @since version 3.35.0 */
+		char TransportRefusal[256];
 	};
 	typedef struct rdp_metrics rdpMetrics;
 

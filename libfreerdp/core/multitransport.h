@@ -47,6 +47,11 @@ typedef state_run_t (*MultiTransportResponseCb)(rdpMultitransport* multi, UINT32
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s);
 
+/** client, at the server's Demand Active: FALSE (the reason said, transport_refuse()) when
+ *  /transport:tcp+udp was asked and the server offered no RDP-UDP before it */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL multitransport_client_demand_active(rdpMultitransport* multi);
+
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL state_run_t multitransport_server_request(rdpMultitransport* multi, UINT16 reqProto);
 

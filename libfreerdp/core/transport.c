@@ -115,6 +115,8 @@ struct rdp_transport
 	/* while a tunnel is named in rdpMetrics::Transport: the main connection's name before it */
 	BOOL tunnelNamed;
 	char mainName[128];
+	/* auto (FREERDP_TRANSPORT_MODE_AUTO): why the connection is not QUIC, named after it */
+	char autoWhy[96];
 };
 
 typedef struct
@@ -554,6 +556,40 @@ BOOL transport_connect_aad(rdpTransport* transport)
 	return rdp_client_transition_to_state(rdp, CONNECTION_STATE_AAD);
 }
 
+static UINT32 transport_mode(rdpTransport* transport)
+{
+	rdpContext* context = transport_get_context(transport);
+	if (!context || !context->settings)
+		return FREERDP_TRANSPORT_MODE_UNSET;
+	return freerdp_settings_get_uint32(context->settings, FreeRDP_TransportMode);
+}
+
+/* The mode, last in the name in its own brackets (none without a mode): " (forced)",
+ * " (auto)", " (auto: <why not QUIC>)"; TCP + RDP-UDP before its tunnel is up says so. */
+static void transport_mode_suffix(rdpTransport* transport, BOOL tunnel, char* buffer, size_t size)
+{
+	buffer[0] = '\0';
+	switch (transport_mode(transport))
+	{
+		case FREERDP_TRANSPORT_MODE_AUTO:
+			if (transport->autoWhy[0] != '\0')
+				(void)_snprintf(buffer, size, " (auto: %s)", transport->autoWhy);
+			else
+				(void)_snprintf(buffer, size, " (auto)");
+			break;
+		case FREERDP_TRANSPORT_MODE_TCP_UDP:
+			(void)_snprintf(buffer, size, "%s",
+			                tunnel ? " (forced)" : " (forced; RDP-UDP not up yet)");
+			break;
+		case FREERDP_TRANSPORT_MODE_QUIC:
+		case FREERDP_TRANSPORT_MODE_TCP:
+			(void)_snprintf(buffer, size, " (forced)");
+			break;
+		default:
+			break;
+	}
+}
+
 /* rdpMetrics::Transport: how this connection reaches the server, in words */
 WINPR_ATTR_FORMAT_ARG(2, 3)
 static void transport_set_name(rdpTransport* transport, WINPR_FORMAT_ARG const char* fmt, ...)
@@ -563,10 +599,14 @@ static void transport_set_name(rdpTransport* transport, WINPR_FORMAT_ARG const c
 		return;
 	char* name = context->metrics->Transport;
 	const size_t size = sizeof(context->metrics->Transport);
+	char base[sizeof(transport->mainName)] = WINPR_C_ARRAY_INIT;
+	char suffix[sizeof(transport->autoWhy) + 16] = WINPR_C_ARRAY_INIT;
 	va_list ap = WINPR_C_ARRAY_INIT;
 	va_start(ap, fmt);
-	(void)vsnprintf(name, size, fmt, ap);
+	(void)vsnprintf(base, sizeof(base), fmt, ap);
 	va_end(ap);
+	transport_mode_suffix(transport, FALSE, suffix, sizeof(suffix));
+	(void)_snprintf(name, size, "%s%s", base, suffix);
 	transport->tunnelNamed = FALSE; /* a new main connection, no tunnel beside it yet */
 }
 
@@ -574,9 +614,37 @@ static void transport_clear_name(rdpTransport* transport)
 {
 	rdpContext* context = transport_get_context(transport);
 	if (context && context->metrics)
+	{
 		context->metrics->Transport[0] = '\0';
+		context->metrics->TransportRefusal[0] = '\0';
+	}
 	if (transport)
+	{
 		transport->tunnelNamed = FALSE;
+		transport->autoWhy[0] = '\0';
+	}
+}
+
+void transport_refuse(rdpTransport* transport, const char* fmt, ...)
+{
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(fmt);
+	char words[sizeof(((rdpMetrics*)nullptr)->TransportRefusal)] = WINPR_C_ARRAY_INIT;
+	va_list ap = WINPR_C_ARRAY_INIT;
+	va_start(ap, fmt);
+	(void)vsnprintf(words, sizeof(words), fmt, ap);
+	va_end(ap);
+
+	const char* asked = freerdp_transport_mode_name(transport_mode(transport));
+	WLog_Print(transport->log, WLOG_ERROR, "transport: asked %s, refused: %s", asked ? asked : "?",
+	           words);
+	rdpContext* context = transport_get_context(transport);
+	if (!context)
+		return;
+	if (context->metrics)
+		(void)_snprintf(context->metrics->TransportRefusal,
+		                sizeof(context->metrics->TransportRefusal), "%s", words);
+	freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
 }
 
 void transport_set_tunnel_name(rdpTransport* transport, const char* tunnel)
@@ -587,24 +655,32 @@ void transport_set_tunnel_name(rdpTransport* transport, const char* tunnel)
 	char* name = context->metrics->Transport;
 	const size_t size = sizeof(context->metrics->Transport);
 
+	char suffix[sizeof(transport->autoWhy) + 16] = WINPR_C_ARRAY_INIT;
 	if (!transport->tunnelNamed)
 	{
 		if (!tunnel)
 			return; /* no tunnel was named, the name is the main connection's already */
-		/* the first tunnel name: keep the main connection's, it comes back without a tunnel */
+		/* the first tunnel name: keep the main connection's, it comes back without a tunnel;
+		 * the mode's brackets go last, after the tunnel */
 		(void)_snprintf(transport->mainName, sizeof(transport->mainName), "%s", name);
+		transport_mode_suffix(transport, FALSE, suffix, sizeof(suffix));
+		const size_t len = strnlen(transport->mainName, sizeof(transport->mainName));
+		const size_t slen = strnlen(suffix, sizeof(suffix));
+		if ((slen > 0) && (len >= slen) && (strcmp(&transport->mainName[len - slen], suffix) == 0))
+			transport->mainName[len - slen] = '\0';
 		transport->tunnelNamed = TRUE;
 	}
 
+	transport_mode_suffix(transport, tunnel != nullptr, suffix, sizeof(suffix));
 	if (!tunnel)
 	{
-		(void)_snprintf(name, size, "%s", transport->mainName);
+		(void)_snprintf(name, size, "%s%s", transport->mainName, suffix);
 		transport->tunnelNamed = FALSE;
 	}
 	else if (transport->mainName[0] != '\0')
-		(void)_snprintf(name, size, "%s + %s", transport->mainName, tunnel);
+		(void)_snprintf(name, size, "%s + %s%s", transport->mainName, tunnel, suffix);
 	else
-		(void)_snprintf(name, size, "%s", tunnel); /* a main connection without a name */
+		(void)_snprintf(name, size, "%s%s", tunnel, suffix); /* a main connection without a name */
 	WLog_Print(transport->log, WLOG_INFO, "the connection runs over %s", name);
 }
 
@@ -682,15 +758,32 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	if ((qport == 0) || (qport > UINT16_MAX))
 		return nullptr;
 
+	/* /transport:quic: QUIC or nothing, with the reason; auto: TCP, the reason in the mode's
+	 * brackets; no mode (QuicTransport set by hand): TCP, the reason in the name, as before */
+	const UINT32 mode = freerdp_settings_get_uint32(settings, FreeRDP_TransportMode);
+	const BOOL only = (mode == FREERDP_TRANSPORT_MODE_QUIC);
+	const BOOL autoMode = (mode == FREERDP_TRANSPORT_MODE_AUTO);
+
 	if (transport->quicUseTcp)
 	{
-		if (transport->quicNoAnswer)
-			transport_set_name(transport,
-			                   "TCP (QUIC at %s:%" PRIu32 " sent nothing back after the handshake)",
-			                   hostname, qport);
+		if (only)
+		{
+			/* nego_recv_response() refuses before it comes back here: one more guard */
+			transport_refuse(transport, "QUIC only: QUIC at %s:%" PRIu32 " sent this client to TCP",
+			                 hostname, qport);
+			*fatal = TRUE;
+			return nullptr;
+		}
+		const char* why = transport->quicNoAnswer ? "sent nothing back after the handshake"
+		                                          : "is another user's desktop";
+		if (autoMode)
+		{
+			(void)_snprintf(transport->autoWhy, sizeof(transport->autoWhy),
+			                "QUIC at %s:%" PRIu32 " %s", hostname, qport, why);
+			transport_set_name(transport, "TCP");
+		}
 		else
-			transport_set_name(transport, "TCP (QUIC at %s:%" PRIu32 " is another user's desktop)",
-			                   hostname, qport);
+			transport_set_name(transport, "TCP (QUIC at %s:%" PRIu32 " %s)", hostname, qport, why);
 		return nullptr;
 	}
 
@@ -712,14 +805,31 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 		 * listens for QUIC once a first (TCP) connection started it; a server that doesn't offer
 		 * QUIC (another RDP server, a firewall, QUIC not turned on) never will. */
 		const double took = (double)(GetTickCount64() - began) / 1000.0;
+		if (only)
+		{
+			transport_refuse(transport,
+			                 "QUIC only: no answer from %s:%" PRIu32 " over UDP in %.1f s (is UDP "
+			                 "%" PRIu32 " open/forwarded?)",
+			                 hostname, qport, took, qport);
+			*fatal = TRUE;
+			return nullptr;
+		}
 		WLog_Print(transport->log, WLOG_INFO,
 		           "over TCP: QUIC got no answer at %s:%" PRIu32
 		           " in %.1f s (if this was the first "
 		           "connection since the server started, the next one can use QUIC; otherwise the "
 		           "server doesn't offer it here)",
 		           hostname, qport, took);
-		transport_set_name(transport, "TCP (QUIC got no answer at %s:%" PRIu32 " in %.1f s)",
-		                   hostname, qport, took);
+		if (autoMode)
+		{
+			(void)_snprintf(transport->autoWhy, sizeof(transport->autoWhy),
+			                "QUIC got no answer at %s:%" PRIu32 " in %.1f s", hostname, qport,
+			                took);
+			transport_set_name(transport, "TCP");
+		}
+		else
+			transport_set_name(transport, "TCP (QUIC got no answer at %s:%" PRIu32 " in %.1f s)",
+			                   hostname, qport, took);
 		return nullptr;
 	}
 
@@ -745,14 +855,31 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 
 	if ((rc != TLS_HANDSHAKE_SUCCESS) && tls && tls->quicChanged)
 	{
+		freerdp_tls_free(tls);
+		quic_conn_unref(conn);
+		if (only)
+		{
+			transport_refuse(transport,
+			                 "QUIC only: QUIC at %s:%" PRIu32 " showed another certificate than "
+			                 "the one saved for this server (another user's desktop on a shared "
+			                 "machine?)",
+			                 hostname, qport);
+			*fatal = TRUE;
+			return nullptr;
+		}
 		WLog_Print(transport->log, WLOG_INFO,
 		           "over TCP: QUIC at %s:%" PRIu32 " is served with another certificate than the "
 		           "one stored for this server (another user's server on a shared machine?)",
 		           hostname, qport);
-		transport_set_name(transport, "TCP (QUIC at %s:%" PRIu32 " showed another certificate)",
-		                   hostname, qport);
-		freerdp_tls_free(tls);
-		quic_conn_unref(conn);
+		if (autoMode)
+		{
+			(void)_snprintf(transport->autoWhy, sizeof(transport->autoWhy),
+			                "QUIC at %s:%" PRIu32 " showed another certificate", hostname, qport);
+			transport_set_name(transport, "TCP");
+		}
+		else
+			transport_set_name(transport, "TCP (QUIC at %s:%" PRIu32 " showed another certificate)",
+			                   hostname, qport);
 		return nullptr;
 	}
 	if (rc != TLS_HANDSHAKE_SUCCESS)
@@ -908,6 +1035,31 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 	BOOL rpcFallback = !settings->GatewayHttpTransport;
 	transport_clear_name(transport);
 
+	/* QUIC and RDP-UDP go to the server directly: a gateway or a proxy carries TCP only */
+	const UINT32 mode = freerdp_settings_get_uint32(settings, FreeRDP_TransportMode);
+	{
+		UINT16 ignoredPort = 0;
+		const char* ignored = nullptr;
+		const char* via = nullptr;
+		if (transport->GatewayEnabled)
+			via = "an RD Gateway";
+		else if (proxy_prepare(settings, &ignored, &ignoredPort, &ignored, &ignored))
+			via = "a proxy";
+		if (via && (mode == FREERDP_TRANSPORT_MODE_QUIC))
+		{
+			transport_refuse(transport, "QUIC only: %s carries TCP only", via);
+			return FALSE;
+		}
+		if (via && (mode == FREERDP_TRANSPORT_MODE_TCP_UDP))
+		{
+			transport_refuse(transport, "TCP + RDP-UDP: RDP-UDP does not go through %s", via);
+			return FALSE;
+		}
+		if (via && (mode == FREERDP_TRANSPORT_MODE_AUTO))
+			(void)_snprintf(transport->autoWhy, sizeof(transport->autoWhy),
+			                "QUIC not tried through %s", via);
+	}
+
 	if (transport->GatewayEnabled)
 	{
 		transport_set_name(transport, "RD Gateway");
@@ -1008,14 +1160,24 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 		transport->quic = FALSE;
 		freerdp_tls_free(transport->quicTls);
 		transport->quicTls = nullptr;
-		if (!isProxyConnection && freerdp_settings_get_bool(settings, FreeRDP_QuicTransport))
+		/* a mode decides; without one, /quic (QuicTransport) as before */
+		const BOOL wantQuic = (mode == FREERDP_TRANSPORT_MODE_AUTO) ||
+		                      (mode == FREERDP_TRANSPORT_MODE_QUIC) ||
+		                      ((mode == FREERDP_TRANSPORT_MODE_UNSET) &&
+		                       freerdp_settings_get_bool(settings, FreeRDP_QuicTransport));
+		if (!isProxyConnection && wantQuic)
 		{
 			BOOL fatal = FALSE;
 			layer = transport_connect_quic(transport, hostname, port, timeout, &fatal);
+			/* QUIC answered but its certificate was refused, or QUIC only and no QUIC */
 			if (fatal)
-				return FALSE; /* QUIC answered, but its certificate was refused: no TCP retry */
+				return FALSE;
 		}
 		if (!layer)
+#elif !defined(__EMSCRIPTEN__)
+		if (mode == FREERDP_TRANSPORT_MODE_AUTO)
+			(void)_snprintf(transport->autoWhy, sizeof(transport->autoWhy),
+			                "this FreeRDP was built without QUIC");
 #endif
 		{
 			if (isProxyConnection)
@@ -1059,6 +1221,15 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 		status = TRUE;
 	}
 
+	/* the mode asked and the transport got, in one line (again after a retry over TCP) */
+	if (status)
+	{
+		const char* asked = freerdp_transport_mode_name(mode);
+		const rdpMetrics* metrics = context->metrics;
+		WLog_Print(transport->log, WLOG_INFO, "transport: asked %s, got %s",
+		           (asked && (asked[0] != '\0')) ? asked : "no mode (/transport)",
+		           (metrics && (metrics->Transport[0] != '\0')) ? metrics->Transport : "?");
+	}
 	return status;
 }
 
