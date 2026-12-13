@@ -171,13 +171,33 @@ void SdlTopBarPainter::logLayout(const sdl::topbar::TopBar& bar)
 	}
 }
 
-void SdlTopBarPainter::draw(sdl::topbar::TopBar& bar, int width, int height, float scale)
+void SdlTopBarPainter::draw(sdl::topbar::TopBar& bar, int width, int height, float scale,
+                            float safeLeft, float safeTop, float safeRight)
 {
-	if ((scale <= 0.0F) || (width <= 0) || (height <= 0) || !bar.drawsBar(true) || !ready(scale))
+	if ((scale <= 0.0F) || (width <= 0) || (height <= 0) || !bar.drawsBar(true) ||
+	    !ready(scale * _fit))
 		return;
 
-	bar.setFrame(static_cast<float>(width), scale);
-	bar.layout([this](const std::string& value) { return measure(value); });
+	const auto lay = [&]()
+	{
+		bar.setFrame(static_cast<float>(width), scale * _fit);
+		bar.setSafe(safeLeft, safeTop, safeRight);
+		bar.layout([this](const std::string& value) { return measure(value); });
+	};
+	lay();
+	/* too wide: smaller until it fits; plenty of room again (turned back): as large as it
+	 * fits, never above the display's scale */
+	const float wide = bar.tooWide();
+	float fit = _fit;
+	if (wide > 1.0F)
+		fit = _fit * 0.98F / wide;
+	else if ((_fit < 1.0F) && (wide < 0.9F))
+		fit = std::min(1.0F, _fit * 0.98F / std::max(wide, 0.01F));
+	if ((std::fabs(fit - _fit) > 0.001F) && ready(scale * fit))
+	{
+		_fit = fit;
+		lay();
+	}
 
 	SDL_BlendMode mode = SDL_BLENDMODE_NONE;
 	Uint8 r = 0;

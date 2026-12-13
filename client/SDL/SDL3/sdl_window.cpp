@@ -1080,8 +1080,24 @@ void SdlWindow::drawTopBar()
 	if (!SDL_GetCurrentRenderOutputSize(_renderer, &w, &h))
 		return;
 	/* one bar for the client: shown in the pointer's window only, nothing in the others */
-	if (_barsWindow)
-		_topBarPainter->draw(*_topBar, w, h, SDL_GetWindowDisplayScale(_window));
+	if (!_barsWindow)
+		return;
+	/* the safe area (an iPhone's camera island, its corners; a desktop window is all safe),
+	 * in points: to the renderer's pixels */
+	float left = 0.0F;
+	float top = 0.0F;
+	float right = 0.0F;
+	SDL_Rect safe = {};
+	int pw = 0;
+	int ph = 0;
+	if (SDL_GetWindowSafeArea(_window, &safe) && SDL_GetWindowSize(_window, &pw, &ph) && (pw > 0))
+	{
+		const float k = static_cast<float>(w) / static_cast<float>(pw);
+		left = static_cast<float>(safe.x) * k;
+		top = static_cast<float>(safe.y) * k;
+		right = static_cast<float>(pw - safe.x - safe.w) * k;
+	}
+	_topBarPainter->draw(*_topBar, w, h, SDL_GetWindowDisplayScale(_window), left, top, right);
 }
 
 void SdlWindow::drawOverlay(const SdlOverlay& overlay)
