@@ -86,15 +86,20 @@ static void quality_sample(SHADOW_QUALITY* q, UINT64 rate, UINT64 tickNs)
 	q->sampleNext = (q->sampleNext + 1) % SHADOW_QUALITY_CAP_SAMPLES;
 }
 
-void shadow_quality_acked(SHADOW_QUALITY* q, UINT32 bytes, UINT64 delayNs, UINT64 baseNs,
-                          UINT64 tickNs)
+void shadow_quality_base_rtt(SHADOW_QUALITY* q, UINT64 rttNs)
+{
+	WINPR_ASSERT(q);
+	q->baseRttNs = rttNs;
+}
+
+void shadow_quality_acked(SHADOW_QUALITY* q, UINT32 bytes, UINT64 delayNs, UINT64 tickNs)
 {
 	WINPR_ASSERT(q);
 	if ((bytes < SHADOW_QUALITY_CAP_MIN_BYTES) || (delayNs == 0))
 		return;
-	/* its time on the link: beyond the round trip (and the decode) every frame has, 1 ms at least
-	 */
-	const UINT64 wireNs = MAX((delayNs > baseNs) ? (delayNs - baseNs) : 0, 1000000ull);
+	/* its time on the link: beyond the network's round trip, 1 ms at least */
+	const UINT64 base = q->baseRttNs;
+	const UINT64 wireNs = MAX((delayNs > base) ? (delayNs - base) : 0, 1000000ull);
 	quality_sample(q, 1000000000ull * bytes / wireNs, tickNs);
 }
 

@@ -29,6 +29,7 @@
 
 #include "shadow_gfx_stats.h"
 #include "shadow_gfx_bytes.h"
+#include "shadow_quality.h"
 #include "shadow_screens.h"
 #include "shadow_encoder_info.h"
 #include <freerdp/server/astats.h>
@@ -131,7 +132,25 @@ struct rdp_shadow_encoder
 	SHADOW_GFX_BYTES bytes;
 	UINT64 frameBytes;
 	BOOL bytesHeld;
+	UINT64 bytesHeldTick; /* the last time the bytes held a frame (GetTickCount64) */
+	UINT32 soundBitRate;  /* the sound's bit rate for a slow link, 0: the format's */
 	UINT64 bytesLogTick;
+	/* quality within the form (shadow_quality.h): the client's encoder keeps the controller and
+	 * the frame's plan, each encoder with HEVC codecs (the client's, or an output's) its blocks */
+	SHADOW_QUALITY quality;
+	SHADOW_QUALITY_GRID qgrid;
+	BOOL roundPlanned;       /* this frame's offsets are chosen (at its first HEVC picture) */
+	BOOL roundMapped;        /* and went to an encoder */
+	BOOL refineRound;        /* this frame sharpens coarse blocks (shadow_client_quality_refine) */
+	INT8 roundOffset;        /* the change's offset */
+	UINT32 roundBlocks;      /* the blocks it changed (or refines) */
+	UINT32 roundTotal;       /* the blocks of every surface */
+	const REGION16* qRegion; /* the frame's damage, in the surface's coordinates... */
+	INT32 qDx;               /* ...less this, for a single surface (a shared sub rectangle) */
+	INT32 qDy;
+	UINT64 qCoarseFrames; /* frames sent coarser, refine frames: for the log line */
+	UINT64 qRefines;
+	UINT64 qLogTick;
 	/* the last time anything came from the client (shadow_client_gone): the connection's bytes
 	 * read so far then, and when they last grew (ms, 0: not yet looked) */
 	UINT64 heardBytes;

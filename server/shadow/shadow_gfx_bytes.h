@@ -85,6 +85,10 @@ extern "C"
 	FREERDP_LOCAL void shadow_gfx_bytes_sent(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT32 bytes,
 	                                         UINT64 tickNs);
 
+	/** the bytes of a frame still out, 0: not sent or already acknowledged */
+	WINPR_ATTR_NODISCARD FREERDP_LOCAL UINT32 shadow_gfx_bytes_frame(const SHADOW_GFX_BYTES* b,
+	                                                                 UINT32 frameId);
+
 	/** an acknowledgement covers its frame and every frame before it (some clients skip
 	 *  acknowledgements); delayNs: its frame's send to acknowledgement, 0 when unknown */
 	FREERDP_LOCAL void shadow_gfx_bytes_acked(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT64 tickNs,

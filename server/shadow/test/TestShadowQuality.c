@@ -82,7 +82,7 @@ static void test_offsets(void)
 	shadow_quality_init(&q, 500);
 	check("unknown link: no offset", shadow_quality_offset(&q, t, 0, TOTAL, TOTAL) == 0);
 	/* small frames on a LAN say nothing of its capacity */
-	shadow_quality_acked(&q, 2000, 5 * MS, 1 * MS, t);
+	shadow_quality_acked(&q, 2000, 5 * MS, t);
 	check("small frames: still unknown", shadow_quality_capacity(&q, t) == 0);
 
 	/* 190 kbit/s at the connection: a full-screen change at the most, typing at none */
@@ -127,7 +127,8 @@ static void test_offsets(void)
 	/* a fast link: one large frame acknowledged in 40 ms of which 10 the round trip */
 	shadow_quality_init(&q, 500);
 	shadow_quality_start_rate(&q, 23750); /* a bad measure at the connection */
-	shadow_quality_acked(&q, 177000, 40 * MS, 10 * MS, t);
+	shadow_quality_base_rtt(&q, 10 * MS);
+	shadow_quality_acked(&q, 177000, 40 * MS, t);
 	check("fast: 5.9 MB/s", shadow_quality_capacity(&q, t) == 5900000);
 	check("fast: full screen sharp", shadow_quality_offset(&q, t, 0, TOTAL, TOTAL) == 0);
 }
@@ -139,19 +140,35 @@ static void test_capacity(void)
 	const UINT64 t = 1000 * SEC;
 	/* the best of the last 30 s */
 	shadow_quality_paced_rate(&q, 20000, t);
-	shadow_quality_acked(&q, 30000, 1300 * MS, 180 * MS, t + 1 * SEC); /* 26785 B/s */
+	shadow_quality_base_rtt(&q, 180 * MS);
+	shadow_quality_acked(&q, 30000, 1300 * MS, t + 1 * SEC); /* 26785 B/s */
 	check("best of recent", shadow_quality_capacity(&q, t + 2 * SEC) == 26785);
 	/* the link got slower: the old best ages out, the newer one counts */
 	shadow_quality_paced_rate(&q, 15000, t + 25 * SEC);
 	check("old best ages out", shadow_quality_capacity(&q, t + 40 * SEC) == 15000);
 	/* nothing recent at all: the newest stays (slow stays slow while idle) */
 	check("idle keeps the newest", shadow_quality_capacity(&q, t + 600 * SEC) == 15000);
-	/* the queue's own time does not count: delay at the base = 1 ms on the link */
+	/* a delay at the round trip = 1 ms on the link */
 	shadow_quality_init(&q, 500);
-	shadow_quality_acked(&q, 20000, 10 * MS, 10 * MS, t);
-	check("no time beyond the base: 1 ms", shadow_quality_capacity(&q, t) == 20000000);
-	shadow_quality_acked(&q, 20000, 0, 10 * MS, t);
+	shadow_quality_base_rtt(&q, 10 * MS);
+	shadow_quality_acked(&q, 20000, 10 * MS, t);
+	check("no time beyond the round trip: 1 ms", shadow_quality_capacity(&q, t) == 20000000);
+	shadow_quality_acked(&q, 20000, 0, t);
 	check("unknown delay: no sample", shadow_quality_capacity(&q, t) == 20000000);
+	/* the trap of an acknowledgement-delay base: the first frames acknowledged were large (7.5 s
+	 * each at 190 kbit/s); with the network's round trip the next large one still reads slow */
+	shadow_quality_init(&q, 500);
+	shadow_quality_base_rtt(&q, 180 * MS);
+	shadow_quality_acked(&q, 177000, 7500 * MS, t);
+	shadow_quality_acked(&q, 170000, 7300 * MS, t + 8 * SEC);
+	check("large frames on a slow link read slow",
+	      shadow_quality_capacity(&q, t + 8 * SEC) < 25000);
+	check("and a full screen stays coarse",
+	      shadow_quality_offset(&q, t + 8 * SEC, 0, TOTAL, TOTAL) > 16);
+	/* round trip unknown: the whole delay counts, still a lower bound */
+	shadow_quality_init(&q, 500);
+	shadow_quality_acked(&q, 177000, 40 * MS, t);
+	check("no round trip: 4.4 MB/s", shadow_quality_capacity(&q, t) == 4425000);
 }
 
 static void test_grid(void)

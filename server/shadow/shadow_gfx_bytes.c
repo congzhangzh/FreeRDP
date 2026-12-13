@@ -76,6 +76,13 @@ static void bytes_sample(SHADOW_GFX_BYTES* b, UINT64 tickNs)
 	b->ckptBytes = 0;
 }
 
+UINT32 shadow_gfx_bytes_frame(const SHADOW_GFX_BYTES* b, UINT32 frameId)
+{
+	WINPR_ASSERT(b);
+	const SHADOW_GFX_BYTES_SLOT* slot = &b->ring[frameId % SHADOW_GFX_BYTES_RING];
+	return (slot->out && (slot->frameId == frameId)) ? slot->bytes : 0;
+}
+
 void shadow_gfx_bytes_acked(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT64 tickNs, UINT64 delayNs)
 {
 	WINPR_ASSERT(b);

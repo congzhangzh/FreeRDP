@@ -23,6 +23,9 @@ static int slow_link(void)
 	/* nothing out: the first frame always goes */
 	ok &= check("first frame", shadow_gfx_bytes_may_send(&b, 0));
 	shadow_gfx_bytes_sent(&b, 1, 177000, 0);
+	ok &= check("a frame's bytes", shadow_gfx_bytes_frame(&b, 1) == 177000);
+	ok &=
+	    check("another frame's: none", shadow_gfx_bytes_frame(&b, 1 + SHADOW_GFX_BYTES_RING) == 0);
 	/* no acknowledgement yet, and the link measured at the connection carries 23.7 KB in the
 	 * budget: a second frame would only queue (today's build sends 8) */
 	ok &= check("held before the first ack", !shadow_gfx_bytes_may_send(&b, 100 * MS));
@@ -33,6 +36,7 @@ static int slow_link(void)
 	            (shadow_gfx_bytes_rate(&b) > 23000) && (shadow_gfx_bytes_rate(&b) < 24000));
 	ok &= check("paced", shadow_gfx_bytes_paced(&b, 7500 * MS));
 	ok &= check("nothing out: may send", shadow_gfx_bytes_may_send(&b, 7500 * MS));
+	ok &= check("acknowledged: no bytes out", shadow_gfx_bytes_frame(&b, 1) == 0);
 	shadow_gfx_bytes_sent(&b, 2, 177000, 7500 * MS);
 	ok &= check("one big frame at a time", !shadow_gfx_bytes_may_send(&b, 7600 * MS));
 

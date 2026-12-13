@@ -601,6 +601,15 @@ static int shadow_encoder_init_hevc(rdpShadowEncoder* encoder, UINT32 codecs)
 	if (!freerdp_hevc_context_set_option(encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_QP,
 	                                     encoder->server->HEVCQP))
 		goto fail;
+	/* quality within the form: every picture carries its QP offsets, from the stream's first
+	 * (an encoder that cannot says so, and its pictures keep the QP) */
+	{
+		const rdpShadowEncoder* main =
+		    (encoder->client && encoder->client->encoder) ? encoder->client->encoder : encoder;
+		if (!freerdp_hevc_context_set_option(encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_QP_OFFSETS,
+		                                     (main->quality.frameMs > 0) ? 1 : 0))
+			goto fail;
+	}
 
 	encoder->codecs &= ~(FREERDP_CODEC_HEVC_I420 | FREERDP_CODEC_HEVC_I444);
 	encoder->codecs |= codecs & (FREERDP_CODEC_HEVC_I420 | FREERDP_CODEC_HEVC_I444);
@@ -1033,6 +1042,17 @@ rdpShadowEncoder* shadow_encoder_new(rdpShadowClient* client)
 		shadow_gfx_bytes_init(&encoder->bytes, queueMs);
 	}
 	{
+		/* a frame's own time on the link with quality within the form (shadow_quality.h), in ms:
+		 * 500 by default, 0 off (every picture at the configured quality, as before) */
+		// NOLINTNEXTLINE(concurrency-mt-unsafe)
+		const char* env = getenv("FREERDP_SHADOW_GFX_FRAME_MS");
+		const UINT32 frameMs = shadow_quality_frame_ms_env(env);
+		if (env && *env && (frameMs == SHADOW_QUALITY_FRAME_MS_DEFAULT) &&
+		    (strcmp(env, "500") != 0))
+			WLog_WARN(TAG, "FREERDP_SHADOW_GFX_FRAME_MS=%s ignored: 0 to 60000", env);
+		shadow_quality_init(&encoder->quality, frameMs);
+	}
+	{
 		/* like xrdp's XRDP_GFX_FRAMES_IN_FLIGHT, but sized to the link by default; the
 		 * variable fixes it, 0 turns the limit off, and with it the wait for a UDP tunnel's
 		 * queue (shadow_client_gfx_must_wait): there is one flow control */
@@ -1098,6 +1118,7 @@ void shadow_encoder_free(rdpShadowEncoder* encoder)
 	}
 	shadow_encoder_uninit(encoder);
 	shadow_encoder_log_skipped(encoder);
+	shadow_quality_grid_free(&encoder->qgrid);
 	free(encoder);
 }
 

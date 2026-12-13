@@ -167,7 +167,12 @@ static BOOL shadow_autodetect_rtt_response(rdpAutoDetect* autodetect,
 
 	/* the lowest one seen, and a running average as TCP's smoothed RTT (RFC 6298, 1/8) */
 	if ((ad->rttSamples == 0) || (sample < ad->baseRttUs))
+	{
 		ad->baseRttUs = sample;
+		/* the lowest: a probe behind a queue of picture reads long, the first ones do not */
+		if (ad->client->encoder)
+			shadow_quality_base_rtt(&ad->client->encoder->quality, 1000ull * sample);
+	}
 	if (ad->rttSamples == 0)
 		ad->averageRttUs = sample;
 	else
@@ -199,7 +204,10 @@ static BOOL shadow_autodetect_bandwidth_results(rdpAutoDetect* autodetect,
 	ad->bandwidthKbps = (UINT32)MIN(MAX(kbps, 1), UINT32_MAX);
 	ad->bandwidthDone = TRUE;
 	if (ad->client->encoder)
+	{
 		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, ad->bandwidthKbps);
+		shadow_quality_start_rate(&ad->client->encoder->quality, 1000ull * ad->bandwidthKbps / 8u);
+	}
 	WLog_INFO(TAG, "bandwidth %" PRIu32 " kbit/s (%" PRIu32 " bytes in %" PRIu32 " ms)",
 	          ad->bandwidthKbps, byteCount, timeDelta);
 	return TRUE;
@@ -218,11 +226,16 @@ static BOOL shadow_autodetect_netchar_sync(rdpAutoDetect* autodetect,
 	ad->bandwidthKbps = bandwidth;
 	ad->bandwidthDone = TRUE;
 	if (ad->client->encoder)
+	{
 		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, bandwidth);
+		shadow_quality_start_rate(&ad->client->encoder->quality, 1000ull * bandwidth / 8u);
+	}
 	if ((ad->rttSamples == 0) && (rtt > 0))
 	{
 		ad->baseRttUs = ad->averageRttUs = 1000ull * rtt;
 		ad->rttSamples = 1;
+		if (ad->client->encoder)
+			shadow_quality_base_rtt(&ad->client->encoder->quality, 1000ull * ad->baseRttUs);
 	}
 	WLog_INFO(TAG, "bandwidth %" PRIu32 " kbit/s, RTT %" PRIu32 " ms (from the client)", bandwidth,
 	          rtt);

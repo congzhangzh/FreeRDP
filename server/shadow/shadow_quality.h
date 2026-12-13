@@ -70,6 +70,7 @@ typedef struct
 {
 	UINT32 frameMs;   /* 0: off */
 	UINT64 startRate; /* bytes per second measured at the connection, 0: none */
+	UINT64 baseRttNs; /* the network's round trip, 0: unknown */
 	UINT64 sampleNs[SHADOW_QUALITY_CAP_SAMPLES];
 	UINT64 sample[SHADOW_QUALITY_CAP_SAMPLES]; /* bytes per second */
 	UINT32 sampleNext;
@@ -94,10 +95,16 @@ extern "C"
 	/** the link's rate measured at the connection, bytes per second (0: unknown) */
 	FREERDP_LOCAL void shadow_quality_start_rate(SHADOW_QUALITY* q, UINT64 bytesPerSecond);
 
-	/** an acknowledged frame: its bytes, its send to acknowledgement delay and the lowest delay
-	 *  seen (the round trip), ns */
+	/** the network's round trip (the autodetect's lowest RTT), ns: what a frame's acknowledgement
+	 *  delay has beyond its time on the link. Not the lowest acknowledgement delay: when the first
+	 *  frames acknowledged are large that one is seconds, and a large frame would look instant */
+	FREERDP_LOCAL void shadow_quality_base_rtt(SHADOW_QUALITY* q, UINT64 rttNs);
+
+	/** an acknowledged frame: its bytes and its send to acknowledgement delay, ns. Its time on the
+	 *  link is the delay less the round trip, so the rate is a lower bound of the capacity (the
+	 *  delay also holds the client's decode and any wait behind earlier frames) */
 	FREERDP_LOCAL void shadow_quality_acked(SHADOW_QUALITY* q, UINT32 bytes, UINT64 delayNs,
-	                                        UINT64 baseNs, UINT64 tickNs);
+	                                        UINT64 tickNs);
 
 	/** the byte pacer's delivery rate while it paces (the link was busy), bytes per second */
 	FREERDP_LOCAL void shadow_quality_paced_rate(SHADOW_QUALITY* q, UINT64 bytesPerSecond,

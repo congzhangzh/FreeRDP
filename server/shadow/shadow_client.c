@@ -1306,7 +1306,13 @@ static inline void shadow_client_common_frame_acknowledge(rdpShadowClient* clien
 	const UINT64 ackNs = winpr_GetTickCount64NS();
 	const UINT64 delayNs = shadow_gfx_stats_frame_acked(&client->encoder->gfxStats, frameId, ackNs);
 	shadow_encoder_ack_delay(client->encoder, delayNs);
+	/* the frame's bytes before the pacer forgets them: a sample of the link's capacity */
+	shadow_quality_acked(&client->encoder->quality,
+	                     shadow_gfx_bytes_frame(&client->encoder->bytes, frameId), delayNs, ackNs);
 	shadow_gfx_bytes_acked(&client->encoder->bytes, frameId, ackNs, delayNs);
+	if (shadow_gfx_bytes_paced(&client->encoder->bytes, ackNs))
+		shadow_quality_paced_rate(&client->encoder->quality,
+		                          shadow_gfx_bytes_rate(&client->encoder->bytes), ackNs);
 	/* each frame's acknowledgement delay (0: a frame id never sent, or acknowledged twice), for
 	 * counting the frames a client waited long for (the QUIC/TCP comparison's "frozen moments") */
 	if (delayNs > 0)
@@ -2319,6 +2325,203 @@ static BOOL shadow_client_hevc_enabled(const rdpShadowClient* client)
 	                            hevc444);
 }
 
+/* Quality within the form (shadow_quality.h). The client's encoder keeps the controller, each
+ * encoder whose codecs make the pictures its blocks: the client's own with one surface, each
+ * output's with a surface per monitor. area: the surface's part those pictures show, in the
+ * shared surface's coordinates. */
+#define SHADOW_QUALITY_LOG_MS 5000u
+
+static UINT32 shadow_client_quality_grids(rdpShadowClient* client,
+                                          SHADOW_QUALITY_GRID* grids[SHADOW_GFX_OUTPUTS_MAX],
+                                          RECTANGLE_16 areas[SHADOW_GFX_OUTPUTS_MAX], BOOL resize)
+{
+	WINPR_ASSERT(client);
+	rdpShadowEncoder* main = client->encoder;
+	WINPR_ASSERT(main);
+	UINT32 count = 0;
+	if (main->outputCount > 1)
+	{
+		for (UINT32 i = 0; (i < main->outputCount) && (i < SHADOW_GFX_OUTPUTS_MAX); i++)
+		{
+			rdpShadowEncoder* codec = main->outputs[i].encoder;
+			if (!codec)
+				continue;
+			grids[count] = &codec->qgrid;
+			areas[count] = main->outputs[i].rect;
+			count++;
+		}
+	}
+	else
+	{
+		const rdpShadowServer* server = client->server;
+		const UINT16 dx = (server && server->shareSubRect) ? server->subRect.left : 0;
+		const UINT16 dy = (server && server->shareSubRect) ? server->subRect.top : 0;
+		grids[0] = &main->qgrid;
+		areas[0].left = dx;
+		areas[0].top = dy;
+		areas[0].right = (UINT16)MIN(dx + main->width, UINT16_MAX);
+		areas[0].bottom = (UINT16)MIN(dy + main->height, UINT16_MAX);
+		count = 1;
+	}
+	for (UINT32 i = 0; resize && (i < count); i++)
+	{
+		const UINT32 w = (UINT32)(areas[i].right - areas[i].left);
+		const UINT32 h = (UINT32)(areas[i].bottom - areas[i].top);
+		const UINT32 cols = (w + SHADOW_QUALITY_BLOCK - 1) / SHADOW_QUALITY_BLOCK;
+		const UINT32 rows = (h + SHADOW_QUALITY_BLOCK - 1) / SHADOW_QUALITY_BLOCK;
+		/* a new size is a new picture (a key frame): every block at the configured quality */
+		if (((grids[i]->cols != cols) || (grids[i]->rows != rows)) &&
+		    !shadow_quality_grid_resize(grids[i], w, h))
+			WLog_WARN(TAG, "quality within the form: no memory for %" PRIu32 "x%" PRIu32, w, h);
+	}
+	return count;
+}
+
+/* whether some block went out coarser and waits to be sharpened */
+static BOOL shadow_client_quality_coarse(rdpShadowClient* client)
+{
+	SHADOW_QUALITY_GRID* grids[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+	RECTANGLE_16 areas[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+	const UINT32 n = shadow_client_quality_grids(client, grids, areas, FALSE);
+	for (UINT32 i = 0; i < n; i++)
+	{
+		if (grids[i]->coarse > 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* the damage's rectangles on one area, in the area's coordinates; the caller frees them */
+static RECTANGLE_16* shadow_client_quality_rects(const REGION16* region, const RECTANGLE_16* area,
+                                                 UINT32* count)
+{
+	*count = 0;
+	if (!region)
+		return nullptr;
+	REGION16 part;
+	region16_init(&part);
+	RECTANGLE_16* out = nullptr;
+	if (region16_intersect_rect(&part, region, area))
+	{
+		UINT32 n = 0;
+		const RECTANGLE_16* rects = region16_rects(&part, &n);
+		if (n > 0)
+			out = calloc(n, sizeof(RECTANGLE_16));
+		for (UINT32 i = 0; out && (i < n); i++)
+		{
+			out[i].left = rects[i].left - area->left;
+			out[i].top = rects[i].top - area->top;
+			out[i].right = rects[i].right - area->left;
+			out[i].bottom = rects[i].bottom - area->top;
+		}
+		if (out)
+			*count = n;
+	}
+	region16_uninit(&part);
+	return out;
+}
+
+/* the offsets of this frame, at its first HEVC picture: one offset for the change over every
+ * surface, sized to the link (a refine frame's maps are picked already) */
+static void shadow_client_quality_plan(rdpShadowClient* client)
+{
+	rdpShadowEncoder* main = client->encoder;
+	main->roundPlanned = TRUE;
+	SHADOW_QUALITY_GRID* grids[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+	RECTANGLE_16 areas[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+	const UINT32 n = shadow_client_quality_grids(client, grids, areas, TRUE);
+	if (main->refineRound)
+		return;
+
+	RECTANGLE_16* rects[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+	UINT32 counts[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+	UINT32 blocks = 0;
+	UINT32 total = 0;
+	for (UINT32 i = 0; i < n; i++)
+	{
+		rects[i] = shadow_client_quality_rects(main->qRegion, &areas[i], &counts[i]);
+		blocks += shadow_quality_grid_count(grids[i], rects[i], counts[i]);
+		total += grids[i]->cols * grids[i]->rows;
+	}
+	const INT8 offset = shadow_quality_offset(&main->quality, winpr_GetTickCount64NS(),
+	                                          main->bytes.unacked, blocks, total);
+	for (UINT32 i = 0; i < n; i++)
+	{
+		(void)shadow_quality_grid_mark(grids[i], rects[i], counts[i], offset);
+		free(rects[i]);
+	}
+	main->roundOffset = offset;
+	main->roundBlocks = blocks;
+	main->roundTotal = total;
+}
+
+/* this picture's offsets to its encoder, when it takes them */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_quality_apply(rdpShadowClient* client, rdpShadowEncoder* codec)
+{
+	rdpShadowEncoder* main = client->encoder;
+	if ((main->quality.frameMs == 0) || !codec->hevc ||
+	    !freerdp_hevc_context_get_option(codec->hevc, FREERDP_HEVC_CONTEXT_OPTION_QP_OFFSETS))
+		return TRUE;
+	if (!main->roundPlanned)
+		shadow_client_quality_plan(client);
+	const SHADOW_QUALITY_GRID* g = &codec->qgrid;
+	if (!g->next)
+		return TRUE;
+	if (!freerdp_hevc_context_set_qp_offsets(codec->hevc, g->next, g->cols, g->rows))
+		return FALSE;
+	main->roundMapped = TRUE;
+	return TRUE;
+}
+
+/* a frame is done: the blocks' levels are its maps, the controller learns what the change took */
+static void shadow_client_quality_done(rdpShadowClient* client, BOOL frameOut)
+{
+	rdpShadowEncoder* main = client->encoder;
+	WINPR_ASSERT(main);
+	const UINT64 now = winpr_GetTickCount64NS();
+	if (frameOut)
+		shadow_quality_frame_out(&main->quality, now);
+	if (main->roundMapped && frameOut)
+	{
+		SHADOW_QUALITY_GRID* grids[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+		RECTANGLE_16 areas[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+		const UINT32 n = shadow_client_quality_grids(client, grids, areas, FALSE);
+		for (UINT32 i = 0; i < n; i++)
+			shadow_quality_grid_commit(grids[i]);
+		if (main->refineRound)
+			main->qRefines++;
+		else
+		{
+			shadow_quality_learn(&main->quality, (UINT32)MIN(main->frameBytes, UINT32_MAX),
+			                     main->roundBlocks, main->roundTotal, main->roundOffset);
+			if (main->roundOffset > 0)
+				main->qCoarseFrames++;
+		}
+		UINT32 coarse = 0;
+		for (UINT32 i = 0; i < n; i++)
+			coarse += grids[i]->coarse;
+		/* while the quality gives: a line every 5 s, what the frames did and why */
+		const UINT64 nowMs = now / 1000000ull;
+		if (((main->qCoarseFrames > 0) || (coarse > 0)) &&
+		    (nowMs - main->qLogTick >= SHADOW_QUALITY_LOG_MS))
+		{
+			main->qLogTick = nowMs;
+			WLog_INFO(TAG,
+			          "gfx: quality within the form: %s offset +%d for %" PRIu32 " of %" PRIu32
+			          " blocks (%" PRIu64 " KB), %" PRIu32 " blocks coarse, link %" PRIu64
+			          " kbit/s, %" PRIu64 " frames coarser, %" PRIu64 " refines",
+			          main->refineRound ? "refine," : "change,", main->roundOffset,
+			          main->roundBlocks, main->roundTotal, main->frameBytes / 1000u, coarse,
+			          shadow_quality_capacity(&main->quality, now) * 8u / 1000u,
+			          main->qCoarseFrames, main->qRefines);
+		}
+	}
+	main->roundPlanned = FALSE;
+	main->roundMapped = FALSE;
+	main->qRegion = nullptr;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_send_hevc(rdpShadowClient* client, const BYTE* pSrcData, UINT32 nSrcStep,
                                     UINT32 SrcFormat, UINT16 nWidth, UINT16 nHeight,
@@ -2342,6 +2545,11 @@ static BOOL shadow_client_send_hevc(rdpShadowClient* client, const BYTE* pSrcDat
 	if (shadow_encoder_prepare(encoder, flags) < 0)
 	{
 		WLog_ERR(TAG, "Failed to prepare encoder FREERDP_CODEC_HEVC");
+		return FALSE;
+	}
+	if (!shadow_client_quality_apply(client, encoder))
+	{
+		WLog_ERR(TAG, "HEVC: the picture's QP offsets were refused");
 		return FALSE;
 	}
 
@@ -2974,6 +3182,7 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 	encoder->gfxFrameOut = FALSE;
 	encoder->frameBytes = 0;
 	const UINT64 start = winpr_GetTickCount64NS();
+	encoder->qRegion = avDamage ? avDamage->region : nullptr;
 	const BOOL rc =
 	    shadow_client_encode_surface_gfx(client, pSrcData, nSrcStep, SrcFormat, nXSrc, nYSrc,
 	                                     nWidth, nHeight, srcWidth, srcHeight, damage, avDamage);
@@ -2985,6 +3194,7 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 		                      (UINT32)MIN(encoder->frameBytes, UINT32_MAX), end);
 		shadow_gfx_stats_round(&encoder->gfxStats, encoder->roundStartNs, end);
 	}
+	shadow_client_quality_done(client, rc && encoder->gfxFrameOut);
 	return rc;
 }
 
@@ -3019,6 +3229,7 @@ static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const BYTE* 
 
 	encoder->gfxFrameOut = FALSE;
 	encoder->frameBytes = 0;
+	encoder->qRegion = invalidRegion;
 	const UINT64 start = winpr_GetTickCount64NS();
 	encoder->roundOpen = TRUE;
 	encoder->roundStarted = FALSE;
@@ -3083,6 +3294,7 @@ static BOOL shadow_client_send_outputs_gfx(rdpShadowClient* client, const BYTE* 
 		                      (UINT32)MIN(encoder->frameBytes, UINT32_MAX), end);
 		shadow_gfx_stats_round(&encoder->gfxStats, encoder->roundStartNs, end);
 	}
+	shadow_client_quality_done(client, rc && encoder->gfxFrameOut);
 	return rc;
 }
 
@@ -4666,6 +4878,8 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 	const UINT64 tickNs = winpr_GetTickCount64NS();
 	encoder->bytesHeld = (encoder->queueDepth != SUSPEND_FRAME_ACKNOWLEDGEMENT) &&
 	                     !shadow_gfx_bytes_may_send(&encoder->bytes, tickNs);
+	if (encoder->bytesHeld)
+		encoder->bytesHeldTick = GetTickCount64();
 	shadow_client_gfx_bytes_log(encoder, tickNs);
 	if ((inFlight < encoder->maxInFlight) && !encoder->bytesHeld)
 		return FALSE;
@@ -4692,15 +4906,42 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 	return TRUE;
 }
 
-#if defined(WITH_RDPEUDP_SERVER)
-/* AV1's and AV2's bit rate follows the UDP tunnel's rate (what its congestion window carries),
- * changed in place (no key frame): down at once, up slowly after quiet seconds, never above what
- * the server was given. Only for a target the server was given (a bit rate mode: VBR, CBR, CQ);
- * a quality (0, Q, fixed qp) keeps its quality and the frames wait instead (T2a-1). TCP has no
- * such rate: there the configured bit rate stays. It runs on the client thread, between two
- * encodes, never beside one: the codecs' contexts are this thread's alone. */
+/* AV1's and AV2's bit rate follows the link, changed in place (no key frame): down at once, up
+ * slowly after quiet seconds, never above what the server was given. The link's rate is the UDP
+ * tunnel's (what its congestion window carries) where there is one; else (TCP, QUIC, a relay) the
+ * capacity the frames showed (shadow_quality.h) while the byte pacer paces, and once it no longer
+ * does the given rate comes back step by step. Only for a target the server was given (a bit rate
+ * mode: VBR, CBR, CQ); a quality (0, Q, fixed qp) keeps its quality and the frames wait instead
+ * (T2a-1). It runs on the client thread, between two encodes, never beside one: the codecs'
+ * contexts are this thread's alone. */
 #define SHADOW_LINK_STEP_MS 2000u
 #define SHADOW_LINK_QUIET_MS 4000u
+
+/* The sound on a slow link: the hosts offer Opus at 96 kbit/s, half of a 190 kbit/s link; at
+ * 32 kbit/s Opus still carries speech and music well. Below 1 Mbit/s it steps down, back up above
+ * 1.5 Mbit/s (no flapping in between). Only an encoder that takes a rate in place changes. */
+#define SHADOW_SOUND_SLOW_BPS 32000u
+#define SHADOW_SOUND_SLOW_BELOW 125000u /* bytes per second: 1 Mbit/s */
+#define SHADOW_SOUND_FAST_ABOVE 187500u /* 1.5 Mbit/s */
+
+static void shadow_client_follow_link_sound(rdpShadowClient* client, UINT64 rate)
+{
+	rdpShadowEncoder* encoder = client->encoder;
+	if (!client->rdpsnd || !client->rdpsnd->Activated)
+		return;
+	UINT32 next = encoder->soundBitRate;
+	if (rate < SHADOW_SOUND_SLOW_BELOW)
+		next = SHADOW_SOUND_SLOW_BPS;
+	else if (rate > SHADOW_SOUND_FAST_ABOVE)
+		next = 0;
+	if (next == encoder->soundBitRate)
+		return;
+	if (!rdpsnd_server_set_bitrate(client->rdpsnd, next))
+		return;
+	encoder->soundBitRate = next;
+	WLog_INFO(TAG, "sound: %s for a link of %" PRIu64 " kbit/s",
+	          next ? "Opus at 32 kbit/s" : "the format's bit rate again", rate * 8u / 1000u);
+}
 
 static void shadow_client_follow_link(rdpShadowClient* client)
 {
@@ -4713,18 +4954,38 @@ static void shadow_client_follow_link(rdpShadowClient* client)
 		return;
 	encoder->linkStepTick = now;
 
+	UINT64 rate = 0;
+	BOOL quiet = FALSE;
+#if defined(WITH_RDPEUDP_SERVER)
 	FreeRDP_UdpSendState state = WINPR_C_ARRAY_INIT;
 	state.size = sizeof(state);
-	if (!freerdp_peer_get_udp_send_state(client->context.peer, &state) ||
-	    (state.size < sizeof(state)) || (state.rateBytesPerSecond == 0))
-		return;
-	const BOOL quiet = (now - encoder->udpHeldTick) >= SHADOW_LINK_QUIET_MS;
+	if (freerdp_peer_get_udp_send_state(client->context.peer, &state) &&
+	    (state.size >= sizeof(state)) && (state.rateBytesPerSecond > 0))
+	{
+		rate = state.rateBytesPerSecond;
+		quiet = (now - encoder->udpHeldTick) >= SHADOW_LINK_QUIET_MS;
+	}
+#endif
+	if (rate == 0)
+	{
+		const UINT64 nowNs = winpr_GetTickCount64NS();
+		quiet = (now - encoder->bytesHeldTick) >= SHADOW_LINK_QUIET_MS;
+		if (shadow_gfx_bytes_paced(&encoder->bytes, nowNs))
+			rate = shadow_quality_capacity(&encoder->quality, nowNs);
+		/* not paced (or nothing known): the given rate, back up a step at a time */
+		if (rate == 0)
+		{
+			rate = 1000ull * UINT32_MAX; /* "no limit": x64 in kbit/s still fits */
+			quiet = TRUE;
+		}
+	}
+	shadow_client_follow_link_sound(client, rate);
 
 #if defined(WITH_GFX_AV1)
 	if (encoder->av1 && (server->AV1BitRate > 0) && (server->AV1RateControlMode != FREERDP_AV1_Q))
 	{
-		const UINT32 next = shadow_encoder_link_kbps_next(server->AV1BitRate, encoder->av1LiveKbps,
-		                                                  state.rateBytesPerSecond, quiet);
+		const UINT32 next =
+		    shadow_encoder_link_kbps_next(server->AV1BitRate, encoder->av1LiveKbps, rate, quiet);
 		if ((next > 0) && freerdp_av1_context_set_option(
 		                      encoder->av1, FREERDP_AV1_CONTEXT_OPTION_BITRATE_LIVE, next))
 		{
@@ -4736,8 +4997,8 @@ static void shadow_client_follow_link(rdpShadowClient* client)
 #if defined(WITH_GFX_AV2)
 	if (encoder->av2 && (server->AV2BitRate > 0) && (server->AV2RateControlMode != FREERDP_AV2_Q))
 	{
-		const UINT32 next = shadow_encoder_link_kbps_next(server->AV2BitRate, encoder->av2LiveKbps,
-		                                                  state.rateBytesPerSecond, quiet);
+		const UINT32 next =
+		    shadow_encoder_link_kbps_next(server->AV2BitRate, encoder->av2LiveKbps, rate, quiet);
 		if ((next > 0) && freerdp_av2_context_set_option(
 		                      encoder->av2, FREERDP_AV2_CONTEXT_OPTION_BITRATE_LIVE, next))
 		{
@@ -4749,9 +5010,9 @@ static void shadow_client_follow_link(rdpShadowClient* client)
 #if !defined(WITH_GFX_AV1) && !defined(WITH_GFX_AV2)
 	WINPR_UNUSED(server);
 	WINPR_UNUSED(quiet);
+	WINPR_UNUSED(rate);
 #endif
 }
-#endif
 
 /* What this client's frames did (shadow_gfx_stats.h), counted always, period by period (the
  * counters a client's overlay can be sent). The line is written when asked for
@@ -4890,6 +5151,55 @@ static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS*
 	encoder->gfxHeld = FALSE;
 	encoder->heldSince = 0;
 	return TRUE;
+}
+
+/* The screen is still and some blocks went out coarser (shadow_quality.h): a frame that sharpens
+ * as many as the link has room for, the same pixels again with lower offsets. It waits for the
+ * pacer like any frame, and goes before nothing the user does: the next change comes first. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_quality_refine(rdpShadowClient* client, SHADOW_GFX_STATUS* status,
+                                         SHADOW_FRAME_COPY* copy, SHADOW_INPUT_THREAD* input)
+{
+	WINPR_ASSERT(client);
+	rdpShadowEncoder* main = client->encoder;
+	WINPR_ASSERT(main);
+	if (main->quality.frameMs == 0)
+		return TRUE;
+	SHADOW_QUALITY_GRID* grids[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+	RECTANGLE_16 areas[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+	const UINT32 n = shadow_client_quality_grids(client, grids, areas, FALSE);
+	const UINT64 now = winpr_GetTickCount64NS();
+	if (!shadow_quality_refine_due(&main->quality, grids, n, now) ||
+	    shadow_client_gfx_must_wait(client, status))
+		return TRUE;
+	const UINT32 picked =
+	    shadow_quality_refine_pick(&main->quality, grids, n, now, main->bytes.unacked);
+	if (picked == 0)
+		return TRUE;
+
+	/* the picked blocks are the frame's damage */
+	for (UINT32 gi = 0; gi < n; gi++)
+	{
+		const SHADOW_QUALITY_GRID* g = grids[gi];
+		const UINT32 w = (UINT32)(areas[gi].right - areas[gi].left);
+		const UINT32 h = (UINT32)(areas[gi].bottom - areas[gi].top);
+		for (UINT32 i = 0; g->level && (i < g->cols * g->rows); i++)
+		{
+			if (g->next[i] == g->level[i])
+				continue;
+			RECTANGLE_16 r = shadow_quality_grid_rect(g, i, w, h);
+			r.left += areas[gi].left;
+			r.right += areas[gi].left;
+			r.top += areas[gi].top;
+			r.bottom += areas[gi].top;
+			shadow_client_mark_invalid(client, 1, &r);
+		}
+	}
+	main->refineRound = TRUE;
+	main->roundBlocks = picked;
+	const BOOL rc = shadow_client_send_frame(client, status, copy, input, nullptr);
+	main->refineRound = FALSE;
+	return rc;
 }
 /* TRUE when the client is gone (shadow_pacing_client_gone): its frames wait for acknowledgements
  * and nothing came from it for SHADOW_PACING_GONE_MS, on its connection (input, RTT answers) or as
@@ -5090,6 +5400,10 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		/* frames in flight: look at least every second whether the client is gone */
 		if (client->activated && (shadow_encoder_inflight_frames(client->encoder) > 0))
 			timeout = MIN(timeout, 1000);
+		/* coarser blocks to sharpen once the screen is still */
+		if (client->activated && (client->encoder->quality.frameMs > 0) &&
+		    shadow_client_quality_coarse(client))
+			timeout = MIN(timeout, SHADOW_QUALITY_REFINE_QUIET_MS);
 		if (inputThread.updatePending)
 			timeout = 0;
 		status = WaitForMultipleObjects(nCount, events, FALSE, timeout);
@@ -5399,11 +5713,17 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				goto fail;
 			}
 		}
+		/* a still screen with coarser blocks: sharpen them while nothing else is going out */
+		if (client->activated && !client->suppressOutput && !client->encoder->gfxHeld &&
+		    !inputThread.updatePending &&
+		    !shadow_client_quality_refine(client, &gfxstatus, &frameCopy, &inputThread))
+		{
+			WLog_ERR(TAG, "Failed to send a refine frame");
+			goto fail;
+		}
 		if (client->activated)
 		{
-#if defined(WITH_RDPEUDP_SERVER)
 			shadow_client_follow_link(client);
-#endif
 			shadow_client_gfx_stats(client);
 		}
 
