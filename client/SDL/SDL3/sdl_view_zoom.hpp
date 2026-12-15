@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <utility>
 
 #include "sdl_hidpi.hpp"
@@ -76,6 +77,20 @@ namespace sdl::view
 
 	/** @return the window's pixel of the session's pixel p */
 	[[nodiscard]] Point toWindow(const sdl::hidpi::Fit& fit, Point p);
+
+	/** A cursor in the window's pixels: its hot spot and its size, from its own corner */
+	struct Cursor
+	{
+		Point spot;
+		Point size;
+	};
+
+	/** @param toWindow the window's pixel of a session's pixel, however the session is shown
+	 * @return the cursor as large as the session is shown. Its hot spot is a length like its
+	 * size: where the session starts in the window (bars beside it, a panned view, a screen that
+	 * is not the first one) does not count. */
+	[[nodiscard]] Cursor cursorIn(const std::function<Point(Point)>& toWindow, Point spot,
+	                              Point size);
 
 	class Zoom
 	{

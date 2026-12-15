@@ -268,6 +268,32 @@ static int checkView(const Part& part, Size window, bool enlarge)
 	return 0;
 }
 
+/* a cursor's hot spot stays in the cursor, whichever screen is shown and whatever stands beside it
+ */
+static int checkCursor()
+{
+	const Size session{ 2560, 800 };
+	const Part screens[] = { { 0, 0, session },
+		                     { 0, 0, { 1280, 800 } },
+		                     { 1280, 0, { 1280, 800 } } };
+	for (const auto& window : windows)
+	{
+		for (const auto& part : screens)
+		{
+			const auto whole = sdl::hidpi::fit(part.size.width, part.size.height, window.width,
+			                                   window.height, true);
+			const auto fit = sdl::view::ofPart(whole, part);
+			const auto c = sdl::view::cursorIn([&](Point p) { return sdl::view::toWindow(fit, p); },
+			                                   { 8.0F, 7.0F }, { 32.0F, 24.0F });
+			CHECK(near(c.spot.x, 8.0F * fit.scaleX, 0.01F));
+			CHECK(near(c.spot.y, 7.0F * fit.scaleY, 0.01F));
+			CHECK(near(c.size.x, 32.0F * fit.scaleX, 0.01F));
+			CHECK(near(c.size.y, 24.0F * fit.scaleY, 0.01F));
+		}
+	}
+	return 0;
+}
+
 int TestSDLViewScreen(int argc, char* argv[])
 {
 	(void)argc;
@@ -278,7 +304,7 @@ int TestSDLViewScreen(int argc, char* argv[])
 		return -1;
 	if (checkPick() != 0)
 		return -1;
-	if ((checkSize() != 0) || (checkText() != 0))
+	if ((checkSize() != 0) || (checkText() != 0) || (checkCursor() != 0))
 		return -1;
 	for (const auto& window : windows)
 	{
