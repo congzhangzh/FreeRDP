@@ -247,6 +247,62 @@ fail:
 	return rc;
 }
 
+/* The bytes of one second of a noisy, moving picture */
+static size_t second_of_h264(FREERDP_VIDEO_CONTEXT* video, BYTE* raw, UINT32 width, UINT32 height,
+                             UINT32 bitrate, wStream* out)
+{
+	const size_t size = 1ull * width * height * 3 / 2;
+	size_t bytes = 0;
+	UINT32 noise = 1;
+	for (size_t frame = 0; frame < 30; frame++)
+	{
+		for (size_t x = 0; x < size; x++)
+		{
+			noise = noise * 1103515245u + 12345u;
+			raw[x] = (BYTE)(((x / 8 + frame * 3) & 0x7F) + ((noise >> 16) & 0x1F) + 16);
+		}
+		Stream_ResetPosition(out);
+		if (!freerdp_video_context_reconfigure(video, width, height, 30, bitrate,
+		                                       H264_CAMERA_VIDEO_REAL_TIME) ||
+		    !freerdp_video_sample_convert(video, FREERDP_VIDEO_FORMAT_NV12, raw, size,
+		                                  FREERDP_VIDEO_FORMAT_H264, out))
+			return 0;
+		bytes += Stream_GetPosition(out);
+	}
+	return bytes;
+}
+
+/* A bitrate that changes while the encoder runs is followed: a camera on a link that gets slow */
+static BOOL test_bitrate_followed(void)
+{
+	const UINT32 width = 640;
+	const UINT32 height = 480;
+	if (!freerdp_video_conversion_supported(FREERDP_VIDEO_FORMAT_NV12, FREERDP_VIDEO_FORMAT_H264))
+		return TRUE;
+
+	BOOL rc = FALSE;
+	BYTE* raw = calloc(1, 1ull * width * height * 3 / 2);
+	wStream* out = Stream_New(nullptr, 1024);
+	FREERDP_VIDEO_CONTEXT* video = freerdp_video_context_new(width, height);
+	if (raw && out && video)
+	{
+		/* the first second of each has the encoder's own start */
+		const size_t quality = second_of_h264(video, raw, width, height, 0, out);
+		(void)second_of_h264(video, raw, width, height, 2000000, out);
+		const size_t more = second_of_h264(video, raw, width, height, 2000000, out);
+		(void)second_of_h264(video, raw, width, height, 400000, out);
+		const size_t less = second_of_h264(video, raw, width, height, 400000, out);
+		(void)printf("H.264 bytes in a second: %" PRIuz " at a constant quality, %" PRIuz
+		             " at 2 Mbit/s, %" PRIuz " at 400 kbit/s\n",
+		             quality, more, less);
+		rc = (quality > 0) && (less > 0) && (less < more);
+	}
+	freerdp_video_context_free(video);
+	Stream_Free(out, TRUE);
+	free(raw);
+	return rc;
+}
+
 int TestFreeRDPCodecVideo(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -258,6 +314,8 @@ int TestFreeRDPCodecVideo(int argc, char* argv[])
 	if (!test_short_sample_refused())
 		return -1;
 	if (!test_remote_sizes())
+		return -1;
+	if (!test_bitrate_followed())
 		return -1;
 	return 0;
 }

@@ -148,7 +148,8 @@ BOOL ecam_encoder_context_init(CameraDeviceStream* stream)
 	    stream->currMediaType.FrameRateNumerator / stream->currMediaType.FrameRateDenominator;
 
 	if (!freerdp_video_context_reconfigure(stream->video, stream->currMediaType.Width,
-	                                       stream->currMediaType.Height, framerate, 0,
+	                                       stream->currMediaType.Height, framerate,
+	                                       stream->rate.bitrate, /* 0 without LinkRate */
 	                                       H264_CAMERA_VIDEO_REAL_TIME))
 	{
 		WLog_ERR(TAG, "Failed to configure H.264 encoder");

@@ -39,6 +39,7 @@
 #include <freerdp/primitives.h>
 
 #include "camera_device_filter.h"
+#include "camera_rate.h"
 
 #define ECAM_PROTO_VERSION 0x02
 /* currently supporting 1 stream per device */
@@ -104,6 +105,7 @@ typedef struct
 	wStream* sampleRespBuffer;
 
 	FREERDP_VIDEO_CONTEXT* video;
+	CAM_RATE rate; /* used with the HAL's LinkRate */
 } CameraDeviceStream;
 
 /* Internal callback result asking a request-driven HAL to release the capture device. */
@@ -153,6 +155,9 @@ struct s_ICamHal
 {
 	/* The HAL can release capture when there are no sample requests and restart it later. */
 	BOOL RequestDrivenCapture;
+	/* H.264 keeps to a bit rate and takes less of a slow link (camera_rate.h), so that the desktop
+	 * and the sound come first. Otherwise the quality is constant, whatever it takes. */
+	BOOL LinkRate;
 
 	/** callback to enumerate available camera calling callback for each found item
 	 *

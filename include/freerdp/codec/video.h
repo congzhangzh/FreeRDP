@@ -116,7 +116,8 @@ extern "C"
 	 * @param width Frame width in pixels
 	 * @param height Frame height in pixels
 	 * @param framerate Target framerate (fps)
-	 * @param bitrate Target bitrate (bps), 0 for auto-calculate based on height
+	 * @param bitrate Target bitrate (bps), which may change from one frame to the next; 0 for a
+	 *                constant quality instead, whatever bitrate that takes
 	 * @param usageType H264 usage type (H264_CAMERA_VIDEO_REAL_TIME, etc.)
 	 * @return TRUE on success, FALSE on failure
 	 *

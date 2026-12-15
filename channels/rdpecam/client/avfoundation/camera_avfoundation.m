@@ -898,6 +898,9 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE avfoundation_freerdp_rdpecam_client_subsystem
 		context.modes = [NSMutableDictionary dictionary];
 		hal->context = context;
 		hal->iface.RequestDrivenCapture = TRUE;
+#if !TARGET_OS_OSX
+		hal->iface.LinkRate = TRUE; /* a phone is often on a slow link */
+#endif
 		hal->iface.Enumerate = cam_avfoundation_enumerate;
 		hal->iface.Activate = cam_avfoundation_activate;
 		hal->iface.Deactivate = cam_avfoundation_deactivate;

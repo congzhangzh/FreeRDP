@@ -288,6 +288,8 @@ BOOL freerdp_video_context_reconfigure(FREERDP_VIDEO_CONTEXT* context, UINT32 wi
 		return FALSE;
 	}
 
+	/* a bit rate that was asked for is kept; otherwise the quality is, whatever it takes */
+	const UINT32 rateControl = (bitrate == 0) ? H264_RATECONTROL_CQP : H264_RATECONTROL_VBR;
 	if (bitrate == 0)
 		bitrate = video_get_h264_bitrate(context->log, height);
 
@@ -321,8 +323,7 @@ BOOL freerdp_video_context_reconfigure(FREERDP_VIDEO_CONTEXT* context, UINT32 wi
 	if (!h264_context_set_option(context->h264, H264_CONTEXT_OPTION_BITRATE, bitrate))
 		goto fail;
 
-	if (!h264_context_set_option(context->h264, H264_CONTEXT_OPTION_RATECONTROL,
-	                             H264_RATECONTROL_CQP))
+	if (!h264_context_set_option(context->h264, H264_CONTEXT_OPTION_RATECONTROL, rateControl))
 		goto fail;
 
 	if (!h264_context_set_option(context->h264, H264_CONTEXT_OPTION_QP, 26))
@@ -877,6 +878,8 @@ BOOL freerdp_video_context_reconfigure(FREERDP_VIDEO_CONTEXT* context, UINT32 wi
 		return FALSE;
 	}
 
+	/* a bit rate that was asked for is kept; otherwise the quality is, whatever it takes */
+	const UINT32 rateControl = (bitrate == 0) ? H264_RATECONTROL_CQP : H264_RATECONTROL_VBR;
 	if (bitrate == 0)
 		bitrate = video_get_h264_bitrate(context->log, height);
 
@@ -910,8 +913,7 @@ BOOL freerdp_video_context_reconfigure(FREERDP_VIDEO_CONTEXT* context, UINT32 wi
 	if (!h264_context_set_option(context->h264, H264_CONTEXT_OPTION_USAGETYPE, usageType) ||
 	    !h264_context_set_option(context->h264, H264_CONTEXT_OPTION_FRAMERATE, framerate) ||
 	    !h264_context_set_option(context->h264, H264_CONTEXT_OPTION_BITRATE, bitrate) ||
-	    !h264_context_set_option(context->h264, H264_CONTEXT_OPTION_RATECONTROL,
-	                             H264_RATECONTROL_CQP) ||
+	    !h264_context_set_option(context->h264, H264_CONTEXT_OPTION_RATECONTROL, rateControl) ||
 	    !h264_context_set_option(context->h264, H264_CONTEXT_OPTION_QP, 26) ||
 	    !h264_context_set_option(context->h264, H264_CONTEXT_OPTION_HW_ACCEL, FALSE))
 		goto fail;

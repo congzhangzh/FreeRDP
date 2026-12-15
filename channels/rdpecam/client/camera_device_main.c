@@ -231,6 +231,9 @@ static UINT ecam_dev_send_pending(CameraDevice* dev, size_t streamIndex, CameraD
 	stream->samplesRequested--;
 	stream->haveSample = FALSE;
 
+	if (dev->ihal->LinkRate)
+		cam_rate_sent(&stream->rate, GetTickCount64());
+
 	/* channel write is protected by critical section in dvcman_write_channel */
 	return ecam_channel_write(dev->ecam, stream->hSampleReqChannel, CAM_MSG_ID_SampleResponse,
 	                          output, FALSE /* don't free stream */);
@@ -479,6 +482,8 @@ static UINT ecam_dev_process_start_streams_request(CameraDevice* dev,
 	 * to be done before calling ecam_encoder_context_init
 	 */
 	stream->currMediaType = mediaType;
+	if (dev->ihal->LinkRate)
+		cam_rate_start(&stream->rate, h264_get_max_bitrate(mediaType.Height), GetTickCount64());
 
 	if (!ecam_encoder_context_init(stream))
 	{
@@ -620,6 +625,14 @@ static UINT ecam_dev_process_sample_request(CameraDevice* dev, GENERIC_CHANNEL_C
 
 	stream->samplesRequested++;
 	stream->lastSampleRequestTime = GetTickCount64();
+	if (dev->ihal->LinkRate)
+	{
+		/* a request after a pause says nothing about the link */
+		if (stream->captureRunning)
+			cam_rate_requested(&stream->rate, stream->lastSampleRequestTime);
+		else
+			cam_rate_start(&stream->rate, stream->rate.cap, stream->lastSampleRequestTime);
+	}
 	const UINT ret = ecam_dev_send_pending(dev, streamIndex, stream);
 	if (dev->ihal->RequestDrivenCapture && (ret == CHANNEL_RC_OK) && !stream->captureRunning)
 	{
