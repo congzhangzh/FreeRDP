@@ -14,6 +14,7 @@ set(${MODULE_PREFIX}_TESTS
     TestClientWindowInfoService.c
     TestClientStats.c
     TestClientMonitorScale.c
+    TestClientCliprdrDownload.c
 )
 if(BUILD_TESTING_INTERNAL)
   list(APPEND ${MODULE_PREFIX}_TESTS TestClientTouch.c)
@@ -23,7 +24,8 @@ set(FUZZERS TestFuzzClientRdpFile.c)
 
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
 
-add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS})
+# the download is not exported: the test has its own copy
+add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../client_cliprdr_download.c)
 target_compile_definitions(${MODULE_NAME} PRIVATE TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 set(${MODULE_PREFIX}_LIBS ${${MODULE_PREFIX}_LIBS} freerdp-client)

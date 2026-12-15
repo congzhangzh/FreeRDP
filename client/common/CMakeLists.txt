@@ -32,6 +32,8 @@ set(SRCS
     gfx_default_order.c
     gfx_default_order.h
     client_cliprdr_file.c
+    client_cliprdr_download.c
+    client_cliprdr_download.h
     geometry.c
     monitor.c
     window_info_service.c
@@ -79,6 +81,11 @@ if(WITH_FUSE)
   list(APPEND PRIV_LIBS PkgConfig::FUSE3)
 
   add_compile_definitions(_FILE_OFFSET_BITS=64)
+endif()
+
+# macOS and iOS download the server's files themselves, without a FUSE mount
+if(APPLE AND NOT WITH_FUSE)
+  add_compile_definitions(WITH_CLIPRDR_FILE_DOWNLOAD)
 endif()
 
 cmake_dependent_option(WITH_CLIPRDR_FILE_APPLE "Pasteboard file support" ON "NOT WITH_FUSE;APPLE;NOT IOS" OFF)

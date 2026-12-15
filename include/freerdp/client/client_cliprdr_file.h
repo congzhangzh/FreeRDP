@@ -22,6 +22,7 @@
 #define FREERDP_CLIENT_X11_CLIPRDR_FILE_H
 
 #include <winpr/clipboard.h>
+#include <winpr/shell.h>
 
 #include <freerdp/client/cliprdr.h>
 
@@ -167,6 +168,76 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API char* cliprdr_file_context_get_local_uri_list(CliprdrFileContext* file,
 	                                                          size_t* size);
+
+	/** \brief the server is about to get a piece of one of the client's files (channel thread)
+	 *
+	 * \param userdata the pointer given with the callback
+	 * \param index the file's place in the list the client sent
+	 * \param offset where the piece starts
+	 * \param size the size asked for: it may go past the end of the file
+	 *
+	 * \return \b FALSE to refuse the piece, the server's copy fails then
+	 * \since version 3.36.0
+	 */
+	typedef BOOL (*cliprdr_file_context_upload_fkt)(void* userdata, UINT32 index, UINT64 offset,
+	                                                UINT32 size);
+
+	/** \brief sets who is told of the pieces the server reads, \b nullptr for nobody. Once it
+	 *  returns the earlier callback is not called any more.
+	 * \since version 3.36.0
+	 */
+	FREERDP_API void cliprdr_file_context_set_upload_callback(CliprdrFileContext* file,
+	                                                          cliprdr_file_context_upload_fkt fkt,
+	                                                          void* userdata);
+
+	/** \brief how a download of a server file ended
+	 * \since version 3.36.0
+	 */
+	typedef enum
+	{
+		CLIPRDR_FILE_DOWNLOAD_OK = 0,      /**< the whole file is there */
+		CLIPRDR_FILE_DOWNLOAD_CANCELLED,   /**< the cancel event was set */
+		CLIPRDR_FILE_DOWNLOAD_CHANGED,     /**< the clipboard holds something else by now */
+		CLIPRDR_FILE_DOWNLOAD_REFUSED,     /**< the server did not give the contents */
+		CLIPRDR_FILE_DOWNLOAD_LOST,        /**< no reply in time, or the connection ended */
+		CLIPRDR_FILE_DOWNLOAD_NOT_WRITTEN, /**< the local file could not be written */
+		CLIPRDR_FILE_DOWNLOAD_UNSUPPORTED  /**< not in this build */
+	} CLIPRDR_FILE_DOWNLOAD_RESULT;
+
+	/** \brief told after each piece of a download, on the thread that downloads
+	 * \since version 3.36.0
+	 */
+	typedef void (*cliprdr_file_context_progress_fkt)(void* userdata, UINT32 index, UINT64 done,
+	                                                  UINT64 size);
+
+	/** \brief which clipboard the server's file list belongs to: take it before asking for the
+	 *  list, see \b cliprdr_file_context_download_file
+	 * \since version 3.36.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API UINT32 cliprdr_file_context_download_generation(CliprdrFileContext* file);
+
+	/** \brief downloads a file of the server's list to \b path, where the platform's clipboard
+	 *  has no way to do it by itself (iOS). It blocks: call it on a thread of its own, never on
+	 *  the channel's.
+	 *
+	 * \param file the file context
+	 * \param generation the value \b cliprdr_file_context_download_generation had for the list
+	 * \param listIndex the file's place in the server's list
+	 * \param descriptor the file's entry in the server's list
+	 * \param path the file to write, its name is the caller's choice
+	 * \param cancel an event that ends the download when it is set, may be \b nullptr
+	 * \param progress may be \b nullptr
+	 * \param userdata for \b progress
+	 *
+	 * \return unless it is \b CLIPRDR_FILE_DOWNLOAD_OK there is no file left at \b path
+	 * \since version 3.36.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API CLIPRDR_FILE_DOWNLOAD_RESULT cliprdr_file_context_download_file(
+	    CliprdrFileContext* file, UINT32 generation, UINT32 listIndex,
+	    const FILEDESCRIPTORW* descriptor, const char* path, HANDLE cancel,
+	    cliprdr_file_context_progress_fkt progress, void* userdata);
 
 #ifdef __cplusplus
 }

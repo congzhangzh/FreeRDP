@@ -56,13 +56,15 @@
 
 #include <freerdp/client/client_cliprdr_file.h>
 
+#if defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+#include "client_cliprdr_download.h"
+#endif
+
 #if defined(WITH_CLIPRDR_FILE_APPLE)
 #include <sys/time.h>
 
 #include <winpr/file.h>
 
-#include <freerdp/freerdp.h>
-#include <freerdp/settings.h>
 #include <freerdp/utils/cliprdr_utils.h>
 
 #include "client_cliprdr_file_apple.h"
@@ -194,17 +196,8 @@ struct cliprdr_file_context
 	UINT32 next_stream_id;
 #endif
 
-#if defined(WITH_CLIPRDR_FILE_APPLE)
-	/* The pending FILECONTENTS request of the download queue, answered on the channel
-	 * thread */
-	CRITICAL_SECTION apple_lock;
-	BOOL apple_cancelled;
-	UINT32 apple_generation; /* changes with the server clipboard, see apple_lock */
-	HANDLE apple_contents_event;
-	UINT32 apple_stream_id;
-	BOOL apple_contents_success;
-	BYTE* apple_contents_data;
-	UINT32 apple_contents_size;
+#if defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+	CliprdrDownload* download;
 #endif
 
 	/* File clipping */
@@ -212,6 +205,9 @@ struct cliprdr_file_context
 	UINT32 file_capability_flags;
 
 	UINT32 local_lock_id;
+
+	cliprdr_file_context_upload_fkt upload_fkt; /* guarded by the lock of local_streams */
+	void* upload_userdata;
 
 	wHashTable* local_streams;
 	wLog* log;
@@ -656,21 +652,6 @@ static UINT prepare_clip_data_entry_without_id(CliprdrFileContext* file_context)
 }
 #endif
 
-#if defined(WITH_CLIPRDR_FILE_APPLE)
-/* The clipboard the server files were offered from is gone: their list indices would address
- * the files of another copy now. Fail the pending FILECONTENTS request of such an offer and
- * every later one. */
-static void apple_new_generation(CliprdrFileContext* file)
-{
-	WINPR_ASSERT(file);
-
-	EnterCriticalSection(&file->apple_lock);
-	file->apple_generation++;
-	(void)SetEvent(file->apple_contents_event);
-	LeaveCriticalSection(&file->apple_lock);
-}
-#endif
-
 UINT cliprdr_file_context_notify_new_server_format_list(CliprdrFileContext* file_context)
 {
 	UINT rc = CHANNEL_RC_OK;
@@ -690,8 +671,8 @@ UINT cliprdr_file_context_notify_new_server_format_list(CliprdrFileContext* file
 	else
 		rc = prepare_clip_data_entry_without_id(file_context);
 #endif
-#if defined(WITH_CLIPRDR_FILE_APPLE)
-	apple_new_generation(file_context);
+#if defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+	cliprdr_download_new_generation(file_context->download);
 #endif
 	return rc;
 }
@@ -701,8 +682,8 @@ UINT cliprdr_file_context_notify_new_client_format_list(CliprdrFileContext* file
 	WINPR_ASSERT(file_context);
 	WINPR_ASSERT(file_context->context);
 
-#if defined(WITH_CLIPRDR_FILE_APPLE)
-	apple_new_generation(file_context);
+#if defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+	cliprdr_download_new_generation(file_context->download);
 #endif
 #if defined(WITH_FUSE)
 	if (!clear_no_cdi_entry(file_context))
@@ -1561,123 +1542,6 @@ fail:
 	return nullptr;
 }
 
-static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 generation,
-                                        UINT32 listIndex, UINT32 flags, UINT64 offset, UINT32 size,
-                                        BYTE** pdata, UINT32* plen)
-{
-	WINPR_ASSERT(file);
-	WINPR_ASSERT(pdata);
-	WINPR_ASSERT(plen);
-
-	*pdata = nullptr;
-	*plen = 0;
-
-	CLIPRDR_FILE_CONTENTS_REQUEST request = WINPR_C_ARRAY_INIT;
-	request.common.msgType = CB_FILECONTENTS_REQUEST;
-	request.listIndex = listIndex;
-	request.dwFlags = flags;
-	request.nPositionLow = (UINT32)(offset & 0xFFFFFFFF);
-	request.nPositionHigh = (UINT32)(offset >> 32);
-	request.cbRequested = size;
-
-	/* cliprdr_file_context_uninit() cancels under this lock and then waits for the download
-	 * queue, so the channel is valid for as long as this request is not cancelled. */
-	EnterCriticalSection(&file->apple_lock);
-	CliprdrClientContext* cliprdr = file->apple_cancelled ? nullptr : file->context;
-	if (!cliprdr || !cliprdr->ClientFileContentsRequest || (generation != file->apple_generation))
-	{
-		LeaveCriticalSection(&file->apple_lock);
-		return FALSE;
-	}
-	request.streamId = ++file->apple_stream_id;
-	file->apple_contents_success = FALSE;
-	free(file->apple_contents_data);
-	file->apple_contents_data = nullptr;
-	file->apple_contents_size = 0;
-	(void)ResetEvent(file->apple_contents_event);
-	LeaveCriticalSection(&file->apple_lock);
-
-	if (cliprdr->ClientFileContentsRequest(cliprdr, &request) != CHANNEL_RC_OK)
-		return FALSE;
-
-	rdpContext* context = cliprdr->rdpcontext;
-	WINPR_ASSERT(context);
-
-	HANDLE hdl[2] = { freerdp_abort_event(context), file->apple_contents_event };
-	const UINT32 timeout = freerdp_settings_get_uint32(context->settings, FreeRDP_TcpAckTimeout);
-	if (WaitForMultipleObjects(ARRAYSIZE(hdl), hdl, FALSE, timeout) != WAIT_OBJECT_0 + 1)
-	{
-		WLog_Print(file->log, WLOG_ERROR, "no file contents reply for stream %" PRIu32,
-		           request.streamId);
-		return FALSE;
-	}
-
-	EnterCriticalSection(&file->apple_lock);
-	const BOOL rc = file->apple_contents_success && !file->apple_cancelled &&
-	                (generation == file->apple_generation);
-	if (rc)
-	{
-		*pdata = file->apple_contents_data;
-		*plen = file->apple_contents_size;
-		file->apple_contents_data = nullptr;
-		file->apple_contents_size = 0;
-	}
-	LeaveCriticalSection(&file->apple_lock);
-	return rc;
-}
-
-/* Fail the pending FILECONTENTS request and every later one */
-static void apple_cancel_downloads(CliprdrFileContext* file)
-{
-	WINPR_ASSERT(file);
-
-	EnterCriticalSection(&file->apple_lock);
-	file->apple_cancelled = TRUE;
-	file->apple_generation++;
-	(void)SetEvent(file->apple_contents_event);
-	LeaveCriticalSection(&file->apple_lock);
-}
-
-static UINT
-cliprdr_file_context_apple_contents_response(CliprdrClientContext* cliprdr_context,
-                                             const CLIPRDR_FILE_CONTENTS_RESPONSE* response)
-{
-	WINPR_ASSERT(cliprdr_context);
-	WINPR_ASSERT(response);
-
-	CliprdrFileContext* file = cliprdr_context->custom;
-	WINPR_ASSERT(file);
-
-	EnterCriticalSection(&file->apple_lock);
-	if (response->streamId != file->apple_stream_id)
-	{
-		/* A late reply to a request that already timed out */
-		WLog_Print(file->log, WLOG_WARN,
-		           "file contents response for stale stream %" PRIu32 ", ignoring",
-		           response->streamId);
-		LeaveCriticalSection(&file->apple_lock);
-		return CHANNEL_RC_OK;
-	}
-
-	BOOL success = (response->common.msgFlags & CB_RESPONSE_OK) &&
-	               !(response->common.msgFlags & CB_RESPONSE_FAIL);
-	if (success && response->requestedData && (response->cbRequested > 0))
-	{
-		file->apple_contents_data = malloc(response->cbRequested);
-		if (file->apple_contents_data)
-		{
-			memcpy(file->apple_contents_data, response->requestedData, response->cbRequested);
-			file->apple_contents_size = response->cbRequested;
-		}
-		else
-			success = FALSE;
-	}
-	file->apple_contents_success = success;
-	(void)SetEvent(file->apple_contents_event);
-	LeaveCriticalSection(&file->apple_lock);
-	return CHANNEL_RC_OK;
-}
-
 /* An application that copies the file (the Finder) keeps its modification time */
 static BOOL apple_set_write_time(const FILEDESCRIPTORW* descriptor, const char* path)
 {
@@ -1702,61 +1566,6 @@ static BOOL apple_set_write_time(const FILEDESCRIPTORW* descriptor, const char* 
 	return utimes(path, times) == 0;
 }
 
-static BOOL apple_download_file(CliprdrFileContext* file, UINT32 generation, UINT32 listIndex,
-                                const FILEDESCRIPTORW* descriptor, const char* path)
-{
-	WINPR_ASSERT(file);
-	WINPR_ASSERT(descriptor);
-	WINPR_ASSERT(path);
-
-	UINT64 size = 0;
-	if (descriptor->dwFlags & FD_FILESIZE)
-		size = ((UINT64)descriptor->nFileSizeHigh << 32) | descriptor->nFileSizeLow;
-	else
-	{
-		BYTE* data = nullptr;
-		UINT32 len = 0;
-		const BOOL rc = apple_request_file_contents(file, generation, listIndex, FILECONTENTS_SIZE,
-		                                            0, sizeof(UINT64), &data, &len);
-		if (rc && (len >= sizeof(UINT64)))
-			memcpy(&size, data, sizeof(size));
-		free(data);
-		if (!rc || (len < sizeof(UINT64)))
-			return FALSE;
-	}
-
-	FILE* fp = winpr_fopen(path, "wb");
-	if (!fp)
-		return FALSE;
-
-	BOOL rc = TRUE;
-	const UINT32 chunk = 1024 * 1024;
-	for (UINT64 offset = 0; offset < size;)
-	{
-		const UINT32 requested = (size - offset < chunk) ? (UINT32)(size - offset) : chunk;
-		BYTE* data = nullptr;
-		UINT32 len = 0;
-		if (!apple_request_file_contents(file, generation, listIndex, FILECONTENTS_RANGE, offset,
-		                                 requested, &data, &len) ||
-		    (len == 0) || (len > requested) || (fwrite(data, 1, len, fp) != len))
-		{
-			free(data);
-			rc = FALSE;
-			break;
-		}
-		free(data);
-		offset += len;
-	}
-
-	if (fclose(fp) != 0)
-		rc = FALSE;
-	if (!rc)
-		(void)winpr_DeleteFile(path);
-	else if (!apple_set_write_time(descriptor, path))
-		WLog_Print(file->log, WLOG_WARN, "failed to set the modification time of %s", path);
-	return rc;
-}
-
 /* Download file x unless that was done already. A file that is not complete is removed:
  * better no file than an empty one. A later read creates and downloads it again. */
 static BOOL apple_download_entry(AppleOffer* offer, UINT32 x)
@@ -1766,9 +1575,13 @@ static BOOL apple_download_entry(AppleOffer* offer, UINT32 x)
 	if (offer->done[x])
 		return TRUE;
 
-	if (!apple_download_file(offer->file, offer->generation, x, &offer->files[x], offer->paths[x]))
+	const CLIPRDR_FILE_DOWNLOAD_RESULT rc =
+	    cliprdr_download_file(offer->file->download, offer->generation, x, &offer->files[x],
+	                          offer->paths[x], nullptr, nullptr, nullptr);
+	if (rc != CLIPRDR_FILE_DOWNLOAD_OK)
 	{
-		WLog_Print(offer->file->log, WLOG_ERROR, "failed to download %s", offer->paths[x]);
+		WLog_Print(offer->file->log, WLOG_ERROR, "failed to download %s [%d]", offer->paths[x],
+		           (int)rc);
 		(void)winpr_DeleteFile(offer->paths[x]);
 		return FALSE;
 	}
@@ -2161,6 +1974,10 @@ static UINT cliprdr_file_context_server_file_range_request(
 	if (!rfile)
 		goto fail;
 
+	if (file->upload_fkt && !file->upload_fkt(file->upload_userdata, fileContentsRequest->listIndex,
+	                                          offset, fileContentsRequest->cbRequested))
+		goto fail;
+
 	if (_fseeki64(rfile->fp, WINPR_ASSERTING_INT_CAST(int64_t, offset), SEEK_SET) < 0)
 		goto fail;
 
@@ -2284,6 +2101,18 @@ static UINT cliprdr_file_context_server_file_contents_request(
 	return CHANNEL_RC_OK;
 }
 
+#if defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+static UINT cliprdr_file_context_download_response(CliprdrClientContext* context,
+                                                   const CLIPRDR_FILE_CONTENTS_RESPONSE* response)
+{
+	WINPR_ASSERT(context);
+
+	CliprdrFileContext* file = context->custom;
+	WINPR_ASSERT(file);
+	return cliprdr_download_response(file->download, response);
+}
+#endif
+
 BOOL cliprdr_file_context_init(CliprdrFileContext* file, CliprdrClientContext* cliprdr)
 {
 	WINPR_ASSERT(file);
@@ -2303,11 +2132,9 @@ BOOL cliprdr_file_context_init(CliprdrFileContext* file, CliprdrClientContext* c
 		return FALSE;
 	cliprdr_file_fuse_start(file);
 	return TRUE;
-#elif defined(WITH_CLIPRDR_FILE_APPLE)
-	cliprdr->ServerFileContentsResponse = cliprdr_file_context_apple_contents_response;
-	EnterCriticalSection(&file->apple_lock);
-	file->apple_cancelled = FALSE;
-	LeaveCriticalSection(&file->apple_lock);
+#elif defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+	cliprdr->ServerFileContentsResponse = cliprdr_file_context_download_response;
+	cliprdr_download_attach(file->download, cliprdr);
 	return TRUE;
 #else
 	return TRUE;
@@ -2346,9 +2173,12 @@ BOOL cliprdr_file_context_uninit(CliprdrFileContext* file, CliprdrClientContext*
 			return FALSE;
 	}
 #endif
+#if defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+		/* A download uses the channel: fail it and wait until it is done with it */
+		cliprdr_download_detach(file->download);
+#endif
 #if defined(WITH_CLIPRDR_FILE_APPLE)
-	/* A download uses the channel: fail it, then wait until the download queue is idle */
-	apple_cancel_downloads(file);
+	/* then wait until the download queue is idle */
 	cliprdr_file_apple_detach();
 #endif
 
@@ -2359,7 +2189,7 @@ BOOL cliprdr_file_context_uninit(CliprdrFileContext* file, CliprdrClientContext*
 
 	if (cliprdr)
 	{
-#if defined(WITH_FUSE) || defined(WITH_CLIPRDR_FILE_APPLE)
+#if defined(WITH_FUSE) || defined(WITH_CLIPRDR_FILE_DOWNLOAD)
 		cliprdr->ServerFileContentsResponse = nullptr;
 #endif
 	}
@@ -2797,18 +2627,15 @@ void cliprdr_file_context_free(CliprdrFileContext* file)
 	HashTable_Free(file->inode_table);
 
 #endif
+#if defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+	if (file->download)
+	{
+		cliprdr_download_detach(file->download);
 #if defined(WITH_CLIPRDR_FILE_APPLE)
-	if (file->apple_contents_event)
-	{
 		/* An offer made after cliprdr_file_context_uninit() still refers to this context */
-		apple_cancel_downloads(file);
 		cliprdr_file_apple_detach();
-	}
-	free(file->apple_contents_data);
-	if (file->apple_contents_event)
-	{
-		(void)CloseHandle(file->apple_contents_event);
-		DeleteCriticalSection(&file->apple_lock);
+#endif
+		cliprdr_download_free(file->download);
 	}
 #endif
 	HashTable_Free(file->local_streams);
@@ -3173,14 +3000,9 @@ CliprdrFileContext* cliprdr_file_context_new(void* context)
 	if (!set_base_path(file))
 		goto fail;
 
-#if defined(WITH_CLIPRDR_FILE_APPLE)
-	if (!InitializeCriticalSectionAndSpinCount(&file->apple_lock, 4000))
+#if defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+	if (!(file->download = cliprdr_download_new(file->log)))
 		goto fail;
-	if (!(file->apple_contents_event = CreateEvent(nullptr, TRUE, FALSE, nullptr)))
-	{
-		DeleteCriticalSection(&file->apple_lock);
-		goto fail;
-	}
 #endif
 
 #if defined(WITH_FUSE)
@@ -3328,9 +3150,7 @@ BOOL cliprdr_file_context_set_local_clipboard_data(CliprdrFileContext* file,
 
 	/* Taken before the file list: if the server clipboard changes meanwhile, the offer is
 	 * outdated and must not download anything */
-	EnterCriticalSection(&file->apple_lock);
-	const UINT32 generation = file->apple_generation;
-	LeaveCriticalSection(&file->apple_lock);
+	const UINT32 generation = cliprdr_download_generation(file->download);
 
 	/* Only the file list is fetched now, the contents follow when the files are read */
 	size_t size = 0;
@@ -3360,5 +3180,48 @@ char* cliprdr_file_context_get_local_uri_list(CliprdrFileContext* file, size_t* 
 #else
 	WINPR_UNUSED(file);
 	return nullptr;
+#endif
+}
+
+void cliprdr_file_context_set_upload_callback(CliprdrFileContext* file,
+                                              cliprdr_file_context_upload_fkt fkt, void* userdata)
+{
+	WINPR_ASSERT(file);
+
+	HashTable_Lock(file->local_streams);
+	file->upload_fkt = fkt;
+	file->upload_userdata = userdata;
+	HashTable_Unlock(file->local_streams);
+}
+
+UINT32 cliprdr_file_context_download_generation(CliprdrFileContext* file)
+{
+	WINPR_ASSERT(file);
+#if defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+	return cliprdr_download_generation(file->download);
+#else
+	return 0;
+#endif
+}
+
+CLIPRDR_FILE_DOWNLOAD_RESULT
+cliprdr_file_context_download_file(CliprdrFileContext* file, UINT32 generation, UINT32 listIndex,
+                                   const FILEDESCRIPTORW* descriptor, const char* path,
+                                   HANDLE cancel, cliprdr_file_context_progress_fkt progress,
+                                   void* userdata)
+{
+	WINPR_ASSERT(file);
+#if defined(WITH_CLIPRDR_FILE_DOWNLOAD)
+	return cliprdr_download_file(file->download, generation, listIndex, descriptor, path, cancel,
+	                             progress, userdata);
+#else
+	WINPR_UNUSED(generation);
+	WINPR_UNUSED(listIndex);
+	WINPR_UNUSED(descriptor);
+	WINPR_UNUSED(path);
+	WINPR_UNUSED(cancel);
+	WINPR_UNUSED(progress);
+	WINPR_UNUSED(userdata);
+	return CLIPRDR_FILE_DOWNLOAD_UNSUPPORTED;
 #endif
 }
