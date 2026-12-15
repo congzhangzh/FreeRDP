@@ -100,9 +100,10 @@ static std::string sha256Of(const char* fingerprint, DWORD flags)
 	return pin;
 }
 
-/* a certificate no rule lets in: on iOS that is a pinned server showing another one (its kept
- * certificate was dropped in preConnect, so FreeRDP asks here) */
-static DWORD ios_refuse_certificate(freerdp* instance, const char* host, UINT16 port,
+/* a certificate no rule lets in: a pinned server showing another one (its kept certificate was
+ * dropped in preConnect, so FreeRDP asks here) is refused; a server seen for the first time is
+ * the user's to decide. Nobody else answers: the list gives no /cert rule without a pin. */
+static DWORD ios_verify_certificate(freerdp* instance, const char* host, UINT16 port,
                                     WINPR_ATTR_UNUSED const char* common_name,
                                     WINPR_ATTR_UNUSED const char* subject,
                                     WINPR_ATTR_UNUSED const char* issuer, const char* fingerprint,
@@ -114,14 +115,21 @@ static DWORD ios_refuse_certificate(freerdp* instance, const char* host, UINT16 
 	const char* pins = freerdp_settings_get_string(instance->context->settings,
 	                                               FreeRDP_CertificateAcceptedFingerprints);
 	const bool pinned = pins && (strnlen(pins, 2) > 0);
-	WLog_Print(sdl->getWLog(), WLOG_ERROR,
-	           "the certificate of %s:%" PRIu16 " (SHA-256 %s) is %s: refused, no one is asked",
-	           host ? host : "?", port, sha.c_str(),
-	           pinned ? "not the pinned one" : "not trusted yet");
 	if (pinned)
+	{
+		WLog_Print(sdl->getWLog(), WLOG_ERROR,
+		           "the certificate of %s:%" PRIu16
+		           " (SHA-256 %s) is not the pinned one: refused, no one is asked",
+		           host ? host : "?", port, sha.c_str());
 		sdl->refuseCertificate(
 		    sdl::shell::certNotPinned(sha, sdl::shell::langOf(sdl::ios::language())));
-	return 0;
+		return 0;
+	}
+	/* nothing to compare: nothing to ask */
+	if (!host || sha.empty())
+		return 0;
+	/* 1: trusted and kept (known_hosts2; over QUIC once the user is logged on) */
+	return sdl->askCertificate(std::string(host) + ":" + std::to_string(port), sha) ? 1 : 0;
 }
 
 static DWORD ios_refuse_changed_certificate(
@@ -166,8 +174,9 @@ SdlContext::SdlContext(rdpContext* context)
 	instance->PostFinalDisconnect = postFinalDisconnect;
 	instance->AuthenticateEx = sdl_authenticate_ex;
 #if defined(SDL_PLATFORM_IOS)
-	/* no dialog can open on an iPhone or iPad, and no one is asked: refused, with why */
-	instance->VerifyCertificateEx = ios_refuse_certificate;
+	/* SDL's dialogs cannot open on an iPhone or iPad: a native page asks about a new server, a
+	 * changed certificate is refused, with why */
+	instance->VerifyCertificateEx = ios_verify_certificate;
 	instance->VerifyChangedCertificateEx = ios_refuse_changed_certificate;
 #else
 	instance->VerifyCertificateEx = sdl_verify_certificate_ex;
@@ -440,7 +449,7 @@ BOOL SdlContext::preConnect(freerdp* instance)
 	 * pin only. FreeRDP takes a certificate it kept before (a first use without the pin) ahead
 	 * of the pin (tls.c: a match in the store is accepted, even with deny), so a wrong pin would
 	 * pass unseen: that server's kept certificate is dropped first, as the web client leaves it
-	 * out of its store. Any other certificate then reaches ios_refuse_certificate. */
+	 * out of its store. Any other certificate then reaches ios_verify_certificate. */
 	{
 		const char* pins =
 		    freerdp_settings_get_string(settings, FreeRDP_CertificateAcceptedFingerprints);
@@ -1777,6 +1786,9 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 			default:
 				/* a refused certificate's plain words beat the TLS code it ends with */
 				_endReason = _certRefusal.empty() ? reason : _certRefusal;
+				/* the user's own Cancel needs no telling */
+				if (_certDeclined)
+					_endReason.clear();
 				break;
 		}
 		if (_control)
@@ -2683,6 +2695,40 @@ std::string SdlContext::endReason() const
 void SdlContext::refuseCertificate(const std::string& why)
 {
 	_certRefusal = why;
+}
+
+bool SdlContext::askCertificate(const std::string& server, const std::string& sha256)
+{
+#if defined(SDL_PLATFORM_IOS)
+	const auto key = server + " " + sha256;
+	const auto known = _certAnswers.find(key);
+	if (known != _certAnswers.end())
+		return known->second;
+
+	WLog_Print(getWLog(), WLOG_INFO,
+	           "the certificate of %s (SHA-256 %s) is new here: asking the user", server.c_str(),
+	           sha256.c_str());
+	const auto question = sdl::ios::askCertificate(server, sha256);
+	while ((question->load() == sdl::ios::Answer::None) &&
+	       !freerdp_shall_disconnect_context(context()))
+		Sleep(20);
+	const auto answer = question->load();
+	if (answer == sdl::ios::Answer::None)
+	{
+		sdl::ios::dropCertificateQuestion();
+		return false;
+	}
+	const bool trusted = answer == sdl::ios::Answer::Trust;
+	WLog_Print(getWLog(), WLOG_INFO, "the user %s the certificate of %s",
+	           trusted ? "trusts" : "does not trust", server.c_str());
+	_certAnswers[key] = trusted;
+	_certDeclined = !trusted;
+	return trusted;
+#else
+	std::ignore = server;
+	std::ignore = sha256;
+	return false;
+#endif
 }
 
 SDL_PixelFormat SdlContext::pixelFormat() const

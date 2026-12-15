@@ -235,6 +235,12 @@ class SdlContext
 	[[nodiscard]] std::string endReason() const;
 	/** A certificate was refused: why, in plain words (it becomes the end reason) */
 	void refuseCertificate(const std::string& why);
+
+	/** RDP thread, iOS: a certificate seen for the first time, the user decides (a page over the
+	 * session window; it goes away when the connection ends first). Asked once per certificate and
+	 * connection: an answer holds when QUIC is followed by TCP.
+	 * @return true: trust and remember it */
+	[[nodiscard]] bool askCertificate(const std::string& server, const std::string& sha256);
 	[[nodiscard]] SDL_PixelFormat pixelFormat() const;
 
 	[[nodiscard]] const SdlWindow* getWindowForId(SDL_WindowID id) const;
@@ -454,6 +460,8 @@ class SdlContext
 	int _exitCode = -1;
 	std::string _endReason;
 	std::string _certRefusal;
+	std::map<std::string, bool> _certAnswers; /* server and SHA-256: the user's answer */
+	bool _certDeclined = false;               /* the user pressed Cancel: no note afterwards */
 	std::atomic<bool> _rdpThreadRunning = false;
 	/* set by requestStop(), from a signal handler too: never cleared */
 	mutable std::atomic<bool> _stopRequested = false;

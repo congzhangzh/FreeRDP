@@ -100,7 +100,24 @@ static int checkRefusal()
 	CHECK(didNotConnect("home", "x", Lang::Zh) == "home：没有连接：x");
 	const auto notPinned = certNotPinned(kPin, Lang::En);
 	CHECK(notPinned.find(kPin) != std::string::npos);
-	CHECK(notPinned.find("Nothing was sent") != std::string::npos);
+	/* the words the product owner read: over TCP the user name is in RDP's first packet, so
+	 * never "nothing was sent" */
+	const std::pair<Lang, const char*> unsent[] = {
+		{ Lang::En, "Your password was not sent." },
+		{ Lang::Zh, "密码没有发送。" },
+		{ Lang::Ja, "パスワードは送信されていません。" },
+		{ Lang::Fr, "Votre mot de passe n'a pas été envoyé." }
+	};
+	for (const auto& [lang, text] : unsent)
+	{
+		for (const auto& note : { certNotPinned(kPin, lang), certChanged("aa", "bb", lang) })
+		{
+			CHECK(note.find(text) != std::string::npos);
+			for (const char* wrong :
+			     { "Nothing was sent", "没有向它发送任何内容", "何も送信", "Rien ne lui" })
+				CHECK(note.find(wrong) == std::string::npos);
+		}
+	}
 	CHECK(certNotPinned(kPin, Lang::Ja).find(kPin) != std::string::npos);
 	const auto changed = certChanged("aa", "bb", Lang::Fr);
 	CHECK(changed.find("aa") < changed.find("bb"));
@@ -171,10 +188,9 @@ static int checkArgs()
 	CHECK(has(a, "/u:cong"));
 	CHECK(has(a, "/p:secret"));
 	CHECK(has(a, "/transport:tcp"));
-	/* no pin: the first certificate is trusted; a changed one is refused by the client's own
-	 * callbacks (they say why; deny would refuse without a word) */
-	CHECK(has(a, "/cert:tofu"));
-	CHECK(!hasPrefix(a, "/cert:fingerprint"));
+	/* no pin: no /cert at all. tofu, deny and ignore answer before the client's own callbacks,
+	 * which ask on the first connection and refuse a changed certificate with why */
+	CHECK(!hasPrefix(a, "/cert"));
 
 	b.pin = kPin;
 	b.user.clear();

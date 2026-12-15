@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,21 @@ namespace sdl::ios
 	/** The device's language for the list and the words around a session (BCP 47, e.g.
 	 * "zh-Hans-CN"): the first of the user's preferred languages */
 	[[nodiscard]] std::string language();
+
+	enum class Answer
+	{
+		None, /* not yet */
+		Trust,
+		Cancel
+	};
+
+	/** A server's certificate seen for the first time: a page with the server's name and the
+	 * SHA-256, "Trust and remember" or Cancel, over whatever the app shows. Any thread; it returns
+	 * at once, the answer comes into the value returned (Cancel at once when no page can show). */
+	[[nodiscard]] std::shared_ptr<std::atomic<Answer>>
+	askCertificate(const std::string& server, const std::string& sha256);
+	/** The connection ended before an answer: the page goes away. Any thread. */
+	void dropCertificateQuestion();
 
 	/** The note for a session that failed: "{name}: it did not connect: {why}", in the
 	 * device's language */

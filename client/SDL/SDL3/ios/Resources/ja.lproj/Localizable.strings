@@ -1,4 +1,4 @@
-/* The iPhone app's words: written by make-strings.v2.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v4.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "未保存の変更が 1 件";
 "About" = "このアプリについて";
@@ -22,6 +22,7 @@
 "Empty connection" = "空の接続";
 "Enter a host to connect to." = "接続先のホストを入力してください。";
 "Enter a name or a host first." = "先に名前かホストを入力してください。";
+"Fingerprint (SHA-256)" = "フィンガープリント (SHA-256)";
 "Forget" = "忘れる";
 "Graphics codec" = "グラフィックコーデック";
 "Host" = "ホスト";
@@ -52,6 +53,10 @@
 "The password was not saved.\n\n{error}" = "パスワードは保存されませんでした。\n\n{error}";
 "The server did not accept the password for {user} on {name}.\nTry another one:" = "サーバーは {name} の {user} のパスワードを受け付けませんでした。\n別のパスワードを試してください:";
 "The server's certificate SHA-256 (optional)" = "サーバー証明書のSHA-256(任意)";
+"This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it." = "この端末から初めて接続するサーバーです。信頼する前に、このフィンガープリントがサーバーに表示されるものと同じか確認してください。";
 "Transport" = "転送方式";
+"Trust and remember" = "信頼して保存";
+"Trust this server?" = "このサーバーを信頼しますか？";
 "User" = "ユーザー";
+"Your password was not sent." = "パスワードは送信されていません。";
 "{count} unsaved changes" = "未保存の変更が {count} 件";
