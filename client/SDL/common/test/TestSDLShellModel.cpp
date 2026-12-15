@@ -209,7 +209,7 @@ static int checkArgs()
 		         { { Codec::H264, false, Bits::Auto }, false },
 		         { { Codec::Hevc, true, Bits::Ten }, true } };
 	a = args(b, "");
-	CHECK(has(a, "/gfx:HEVC:i420:10,HEVC:i444:10"));
+	CHECK(has(a, "/gfx:HEVC:i420:10"));
 	/* the desktop's other fields, as its build_args() passes them */
 	CHECK(!hasPrefix(a, "/d:"));
 	CHECK(!has(a, "+sdl-info"));
@@ -241,17 +241,20 @@ static int checkCodecList()
 	build.hevc = true;
 	auto rows = defaultCodecs(build);
 	CHECK(rows.size() == 3);
-	CHECK(gfxList(rows) == "HEVC:i420:10,AVC420,HEVC:i444:10");
+	/* HEVC once: the client refuses a codec named twice, and the default connection with it */
+	CHECK(gfxList(rows) == "HEVC:i420:10,AVC420");
+	CHECK(gfxList({ { { Codec::H264, true, Bits::Auto }, true },
+	                { { Codec::H264, false, Bits::Auto }, true } }) == "AVC444,AVC420");
 	CHECK(rowName(rows[0].form, Lang::En) == "HEVC 4:2:0 10-bit");
 	CHECK(rowName(rows[1].form, Lang::En) == "H.264 4:2:0");
 	CHECK(rowName(rows[2].form, Lang::Fr) == "HEVC 4:4:4 10 bits");
 	build.av1 = true;
 	rows = defaultCodecs(build);
 	CHECK(rows.size() == 4);
-	CHECK(gfxList(rows) == "HEVC:i420:10,AV1:i420,AVC420,HEVC:i444:10");
+	CHECK(gfxList(rows) == "HEVC:i420:10,AV1:i420,AVC420");
 	/* never offered on the phone: AV2, AV1 4:4:4, H.264 4:4:4 */
 	build.av2 = true;
-	CHECK(gfxList(defaultCodecs(build)) == "HEVC:i420:10,AV1:i420,AVC420,HEVC:i444:10");
+	CHECK(gfxList(defaultCodecs(build)) == "HEVC:i420:10,AV1:i420,AVC420");
 
 	/* kept as the desktop's gfx_order, both ways; the order and the ticks survive */
 	build = Build{};
@@ -263,7 +266,7 @@ static int checkCodecList()
 	CHECK(orderWord(rows) == "hevc:on:i444:10,h264:off:i420:auto,hevc:on:i420:10");
 	auto back = orderOf(orderWord(rows), build);
 	CHECK(back.size() == 3);
-	CHECK(gfxList(back) == "HEVC:i444:10,HEVC:i420:10");
+	CHECK(gfxList(back) == "HEVC:i444:10");
 	CHECK(!back[1].on);
 	/* unknown, damaged, doubled or not listed on the phone: dropped; the missing rows come
 	 * back at the end, unticked */
