@@ -20,10 +20,13 @@
 #include "sdl_ios.hpp"
 #include "sdl_shell_model.hpp"
 
+#include <freerdp/log.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
 
+#import <AVFAudio/AVFAudio.h>
 #import <UIKit/UIKit.h>
 
 #import "ios/FRDPBridge.h"
@@ -215,6 +218,22 @@ bool modeOfWord(NSString *word, Transport &mode)
 	return sdl::shell::modeOf(str(word), mode);
 }
 
+/* iOS asks the user once, and keeps the answer: asked here, where the user just chose a connection
+ * with the microphone on, not when a program on the server starts to record */
+void askMicrophone()
+{
+	if (@available(iOS 17.0, *))
+		[AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
+			WLog_INFO(CLIENT_TAG("SDL"), "the microphone: %s by the user",
+			          granted ? "allowed" : "refused");
+		}];
+	else
+		[AVAudioSession.sharedInstance requestRecordPermission:^(BOOL granted) {
+			WLog_INFO(CLIENT_TAG("SDL"), "the microphone: %s by the user",
+			          granted ? "allowed" : "refused");
+		}];
+}
+
 FRDPFields *rowFields(const sdl::shell::CodecRow &row)
 {
 	return @{
@@ -391,6 +410,8 @@ FRDPFields *rowFields(const sdl::shell::CodecRow &row)
 	const std::string refused = sdl::shell::refusal(b.transport, sdl::shell::thisBuild(), lang());
 	if (!refused.empty())
 		return ns(refused);
+	if (b.microphone)
+		askMicrophone();
 	state().args = sdl::shell::args(b, str(password));
 	state().title = sdl::shell::title(b);
 	state().codecs = rows;
