@@ -773,6 +773,12 @@ extern "C"
 	 *  captures into a buffer of its own. @since version 3.34.0 */
 	FREERDP_API void shadow_subsystem_frame_publish(rdpShadowSubsystem* subsystem);
 
+	/** Tells the user of a client (nullptr: of every client) something about the server the
+	 *  session does not show, a whole sentence (ASTATS_NOTICE_SERVER); a client without the
+	 *  FreeRDP::Advanced::Stats channel gets nothing. @since version 3.34.0 */
+	FREERDP_API void shadow_subsystem_notice(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
+	                                         const char* text);
+
 	/** Waits until every client has taken the frame published last (at once when none is out);
 	 *  then the subsystem may write the surface again. @since version 3.34.0 */
 	FREERDP_API void shadow_subsystem_frame_wait(rdpShadowSubsystem* subsystem);

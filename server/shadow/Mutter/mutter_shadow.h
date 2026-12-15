@@ -192,10 +192,22 @@ struct mutter_shadow_subsystem
 	/* the buttons pressed on pointer and not released, bit (BTN_x - BTN_LEFT): Mutter drops a
 	 * device on each monitor change, and a button the old one held stays down in GNOME */
 	uint32_t pointerButtons;
+	/* Mutter is replacing the pointer: the clients' mouse waits until then at most, 0 for no */
+	UINT64 pointerReplaceUntil;
 	uint32_t sequence;
 	uint32_t lockedMods;
 	BOOL lockedModsKnown;
 	UINT64 pointerInput; /* when a client last moved the pointer */
+
+	/* GNOME may close the libei connection with the session going on (a pointer it could not
+	 * add): the subsystem thread connects again (mutter_input_check). */
+	BOOL inputGone;         /* under eiLock: libei said it is disconnected */
+	BOOL inputOff;          /* this GNOME has no ConnectToEIS */
+	UINT64 inputLostAt;     /* 0 with input working */
+	UINT64 inputRetryAt;    /* the next connect */
+	UINT64 inputConnectAt;  /* the last one */
+	UINT32 inputRetryDelay; /* ms, longer with each failure */
+	LONG inputTold;         /* the clients were told that they can only watch */
 
 	/* the cursor the clients draw: its last shape and position */
 	UINT32 cursorHash;

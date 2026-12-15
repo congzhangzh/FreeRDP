@@ -21,6 +21,7 @@
 #include <winpr/cmdline.h>
 
 #include <freerdp/log.h>
+#include <freerdp/channels/astats.h>
 
 #include "shadow.h"
 
@@ -536,6 +537,28 @@ void shadow_subsystem_frame_update(rdpShadowSubsystem* subsystem)
 	/* a frame published without waiting is the clients' until they took it */
 	shadow_multiclient_wait(subsystem->updateEvent);
 	shadow_multiclient_publish_and_wait(subsystem->updateEvent);
+}
+
+void shadow_subsystem_notice(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
+                             const char* text)
+{
+	WINPR_ASSERT(subsystem);
+	if (client)
+	{
+		shadow_client_notice(client, ASTATS_NOTICE_SERVER, text);
+		return;
+	}
+	const rdpShadowServer* server = subsystem->server;
+	if (!server || !server->clients)
+		return;
+	ArrayList_Lock(server->clients);
+	for (size_t x = 0; x < ArrayList_Count(server->clients); x++)
+	{
+		rdpShadowClient* each = ArrayList_GetItem(server->clients, x);
+		if (each)
+			shadow_client_notice(each, ASTATS_NOTICE_SERVER, text);
+	}
+	ArrayList_Unlock(server->clients);
 }
 
 void shadow_subsystem_frame_publish(rdpShadowSubsystem* subsystem)

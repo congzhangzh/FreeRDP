@@ -163,6 +163,8 @@ static BOOL mutter_virtual_size(UINT32* width, UINT32* height)
 #define MUTTER_MSG_CLIPBOARD_PROVIDE 0x10003
 #define MUTTER_MSG_CLIPBOARD_WRITE_DONE 0x10004
 #define MUTTER_MSG_VIRTUAL_SIZE 0x10005
+/* input: nothing to do, it wakes the thread (mutter_input_check) */
+#define MUTTER_MSG_INPUT_GONE 0x100FF
 #define MUTTER_MSG_UNLOCK 0x10006
 #define MUTTER_MSG_LAYOUT 0x10007
 #define MUTTER_MSG_RELOCK 0x10008
@@ -756,6 +758,68 @@ out:
 static void mutter_clipboard_enable(mutterShadowSubsystem* mutter);
 static void mutter_note_foreign_monitors(mutterShadowSubsystem* mutter);
 
+#define MUTTER_INPUT_CALL_TIMEOUT_US 2000000ull
+/* RemoteDesktop.Session.ConnectToEIS, at the session's start and again after GNOME closed the
+ * connection: each call gives a connection of its own, with new devices */
+WINPR_ATTR_NODISCARD
+static BOOL mutter_input_connect(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	sd_bus_message* call = nullptr;
+	sd_bus_message* reply = nullptr;
+	struct ei* ei = nullptr;
+	int fd = -1;
+
+	mutter->inputConnectAt = GetTickCount64();
+	int rc = sd_bus_message_new_method_call(mutter->bus, &call, RD_NAME, mutter->rdSessionPath,
+	                                        RD_SESSION_IFACE, "ConnectToEIS");
+	if (rc >= 0)
+		rc = sd_bus_message_append(call, "a{sv}", 0);
+	if (rc >= 0)
+		rc = sd_bus_call(mutter->bus, call, MUTTER_INPUT_CALL_TIMEOUT_US, &err, &reply);
+	if (rc >= 0)
+		rc = sd_bus_message_read(reply, "h", &fd);
+	if (rc < 0)
+	{
+		if (sd_bus_error_has_name(&err, SD_BUS_ERROR_UNKNOWN_METHOD))
+			mutter->inputOff = TRUE;
+		WLog_WARN(TAG, "ConnectToEIS failed: %s: the clients can only watch%s",
+		          err.message ? err.message : "bad reply",
+		          mutter->inputOff ? "" : " until it works");
+		goto out;
+	}
+
+	/* the reply owns the fd */
+	fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+	ei = (fd >= 0) ? ei_new_sender(mutter) : nullptr;
+	if (!ei)
+	{
+		if (fd >= 0)
+			close(fd);
+		goto out;
+	}
+	ei_configure_name(ei, "FreeRDP shadow server");
+	if (ei_setup_backend_fd(ei, fd) != 0)
+	{
+		WLog_WARN(TAG, "libei setup failed: the clients can only watch until it works");
+		ei = ei_unref(ei);
+	}
+
+out:
+	sd_bus_error_free(&err);
+	sd_bus_message_unref(reply);
+	sd_bus_message_unref(call);
+	if (!ei)
+		return FALSE;
+	EnterCriticalSection(&mutter->eiLock);
+	mutter->ei = ei;
+	mutter->inputGone = FALSE;
+	LeaveCriticalSection(&mutter->eiLock);
+	return TRUE;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL mutter_setup_sessions(mutterShadowSubsystem* mutter, const char* connector)
 {
@@ -849,32 +913,8 @@ static BOOL mutter_setup_sessions(mutterShadowSubsystem* mutter, const char* con
 	mutter_read_stream_parameters(mutter, output);
 
 	/* 5. input */
-	int fd = -1;
-	const int connected =
-	    sd_bus_call_method(mutter->bus, RD_NAME, mutter->rdSessionPath, RD_SESSION_IFACE,
-	                       "ConnectToEIS", &err, &reply, "a{sv}", 0);
-	if ((connected < 0) || (sd_bus_message_read(reply, "h", &fd) < 0))
-	{
-		WLog_WARN(TAG, "ConnectToEIS failed: %s: the clients can only watch",
-		          err.message ? err.message : "bad reply");
-	}
-	else
-	{
-		/* the reply owns the fd */
-		fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-		mutter->ei = ei_new_sender(mutter);
-		if (mutter->ei)
-		{
-			ei_configure_name(mutter->ei, "FreeRDP shadow server");
-			if (ei_setup_backend_fd(mutter->ei, fd) != 0)
-			{
-				WLog_WARN(TAG, "libei setup failed: the clients can only watch");
-				mutter->ei = ei_unref(mutter->ei);
-			}
-		}
-		else
-			close(fd);
-	}
+	if (!mutter_input_connect(mutter))
+		mutter->inputLostAt = GetTickCount64();
 
 	mutter_clipboard_enable(mutter);
 
@@ -1651,6 +1691,8 @@ static void mutter_on_process(void* data)
 #define MUTTER_GAP_WAIT_MS 100
 #define MUTTER_WHOLE_FRAME_PAUSE_MS 30
 #define MUTTER_WHOLE_FRAME_MIN_MS 500
+/* the pointer's replacement by the resume: the clients' mouse waits for it, a few ms */
+#define MUTTER_POINTER_REPLACE_MS 200
 
 static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter);
 
@@ -1686,6 +1728,10 @@ static void mutter_whole_frame_check(mutterOutput* output)
 		output->wholeFrameResumeAt = 0;
 		/* a button pressed during the pause: the resume replaces the pointer (below) */
 		mutter_release_pointer_buttons(output->mutter);
+		EnterCriticalSection(&output->mutter->eiLock);
+		if (output->mutter->pointerReady)
+			output->mutter->pointerReplaceUntil = now + MUTTER_POINTER_REPLACE_MS;
+		LeaveCriticalSection(&output->mutter->eiLock);
 		if (output->stream && (pw_stream_set_active(output->stream, true) < 0))
 			WLog_WARN(TAG, "output %" PRIu32 ": the stream does not stream again", output->index);
 		return;
@@ -2124,8 +2170,9 @@ static BOOL mutter_output_start(mutterShadowSubsystem* mutter, mutterOutput* out
 
 	/* a virtual monitor of its own, or one of GNOME's by its connector */
 	const char* connector =
-	    mutter->virtualMonitor ? ""
-	                           : mutter->connectors[MIN(output->monitor, MUTTER_SHADOW_MAX_MONITORS - 1)];
+	    mutter->virtualMonitor
+	        ? ""
+	        : mutter->connectors[MIN(output->monitor, MUTTER_SHADOW_MAX_MONITORS - 1)];
 	if (!mutter_record_monitor(mutter, output, connector))
 	{
 		mutter_output_stop(mutter, output);
@@ -2913,7 +2960,10 @@ static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 				if (dev == mutter->keyboard)
 					mutter->keyboardReady = TRUE;
 				if (dev == mutter->pointer)
+				{
 					mutter->pointerReady = TRUE;
+					mutter->pointerReplaceUntil = 0;
+				}
 				break;
 			case EI_EVENT_DEVICE_PAUSED:
 				if (dev == mutter->keyboard)
@@ -2939,7 +2989,7 @@ static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 				WLog_DBG(TAG, "keyboard: locked modifiers 0x%08" PRIx32, mutter->lockedMods);
 				break;
 			case EI_EVENT_DISCONNECT:
-				WLog_WARN(TAG, "libei disconnected: the clients can only watch");
+				mutter->inputGone = TRUE;
 				break;
 			default:
 				break;
@@ -2968,6 +3018,44 @@ static void mutter_key(mutterShadowSubsystem* mutter, uint32_t code, BOOL down)
 		mutter->lockedMods ^= MUTTER_MOD_NUM;
 }
 
+/* A client's thread, before and after it posts input. Mutter takes a device away in several
+ * messages (its pointer, button and scroll parts, then the device), and libei 1.5 closes the
+ * whole connection without a word when a motion is sent between two of them: no input any more
+ * (mutter_input_check connects again). So the mouse waits while a pointer is replaced that the
+ * server knows of (mutter_whole_frame_check), a few ms. */
+static void mutter_input_lock(mutterShadowSubsystem* mutter, BOOL mouse)
+{
+	WINPR_ASSERT(mutter);
+
+	EnterCriticalSection(&mutter->eiLock);
+	while (mouse && (GetTickCount64() < mutter->pointerReplaceUntil))
+	{
+		LeaveCriticalSection(&mutter->eiLock);
+		Sleep(2);
+		EnterCriticalSection(&mutter->eiLock);
+	}
+}
+
+static void mutter_input_unlock(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	/* an event outside ei_dispatch: libei just closed the connection. Nothing on its fd tells
+	 * the subsystem thread, which may sleep for a second */
+	BOOL gone = FALSE;
+	if (mutter->ei && !mutter->inputGone)
+	{
+		struct ei_event* e = ei_peek_event(mutter->ei);
+		gone = (e != nullptr);
+		ei_event_unref(e);
+		mutter->inputGone = gone;
+	}
+	LeaveCriticalSection(&mutter->eiLock);
+	if (gone && !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_INPUT_GONE,
+	                               nullptr, nullptr))
+		WLog_WARN(TAG, "cannot wake the subsystem's thread");
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL mutter_shadow_input_synchronize_event(rdpShadowSubsystem* subsystem,
                                                   rdpShadowClient* client, UINT32 flags)
@@ -2976,7 +3064,7 @@ static BOOL mutter_shadow_input_synchronize_event(rdpShadowSubsystem* subsystem,
 	if (!mutter || !client)
 		return FALSE;
 
-	EnterCriticalSection(&mutter->eiLock);
+	mutter_input_lock(mutter, FALSE);
 	WLog_DBG(TAG, "synchronize: client caps %d num %d, session %s 0x%08" PRIx32,
 	         (flags & KBD_SYNC_CAPS_LOCK) ? 1 : 0, (flags & KBD_SYNC_NUM_LOCK) ? 1 : 0,
 	         mutter->lockedModsKnown ? "locked" : "unknown", mutter->lockedMods);
@@ -2996,7 +3084,7 @@ static BOOL mutter_shadow_input_synchronize_event(rdpShadowSubsystem* subsystem,
 			mutter_key(mutter, KEY_NUMLOCK, FALSE);
 		}
 	}
-	LeaveCriticalSection(&mutter->eiLock);
+	mutter_input_unlock(mutter);
 	return TRUE;
 }
 
@@ -3026,10 +3114,10 @@ static BOOL mutter_shadow_input_keyboard_event(rdpShadowSubsystem* subsystem,
 	/* a key is pressed unless the release flag is set (KBD_FLAGS_DOWN marks a repeat) */
 	const BOOL down = (flags & KBD_FLAGS_RELEASE) == 0;
 
-	EnterCriticalSection(&mutter->eiLock);
+	mutter_input_lock(mutter, FALSE);
 	if (mutter->ei)
 		mutter_key(mutter, keycode, down);
-	LeaveCriticalSection(&mutter->eiLock);
+	mutter_input_unlock(mutter);
 	return TRUE;
 }
 
@@ -3200,7 +3288,7 @@ static BOOL mutter_shadow_input_mouse_event(rdpShadowSubsystem* subsystem, rdpSh
 	if (!mutter || !client)
 		return FALSE;
 
-	EnterCriticalSection(&mutter->eiLock);
+	mutter_input_lock(mutter, TRUE);
 	if (mutter->ei && mutter->pointer && mutter->pointerReady)
 	{
 		if (flags & PTR_FLAGS_WHEEL)
@@ -3221,7 +3309,7 @@ static BOOL mutter_shadow_input_mouse_event(rdpShadowSubsystem* subsystem, rdpSh
 				mutter_pointer_button(mutter, BTN_MIDDLE, down);
 		}
 	}
-	LeaveCriticalSection(&mutter->eiLock);
+	mutter_input_unlock(mutter);
 	return TRUE;
 }
 
@@ -3234,7 +3322,7 @@ static BOOL mutter_shadow_input_extended_mouse_event(rdpShadowSubsystem* subsyst
 	if (!mutter || !client)
 		return FALSE;
 
-	EnterCriticalSection(&mutter->eiLock);
+	mutter_input_lock(mutter, TRUE);
 	if (mutter->ei && mutter->pointer && mutter->pointerReady)
 	{
 		mutter_pointer_move(mutter, x, y);
@@ -3245,7 +3333,7 @@ static BOOL mutter_shadow_input_extended_mouse_event(rdpShadowSubsystem* subsyst
 		else if ((flags & PTR_XFLAGS_BUTTON2) != 0)
 			mutter_pointer_button(mutter, BTN_EXTRA, down);
 	}
-	LeaveCriticalSection(&mutter->eiLock);
+	mutter_input_unlock(mutter);
 	return TRUE;
 }
 
@@ -4395,6 +4483,101 @@ static BOOL mutter_shadow_pick_screens(rdpShadowSubsystem* subsystem, UINT32 sel
 	return ok;
 }
 
+#define MUTTER_INPUT_RETRY_MIN_MS 100u
+#define MUTTER_INPUT_RETRY_MAX_MS 5000u
+#define MUTTER_INPUT_TELL_MS 3000u
+#define MUTTER_INPUT_LOST_TEXT                                                                \
+	"The desktop does not take the mouse and keyboard right now; the server keeps trying to " \
+	"connect them again."
+
+/* Subsystem thread. GNOME closes the libei connection with the session going on when it cannot
+ * add a device (12-13 and 12-15: after a stream that streamed again), and nothing brought it
+ * back: the picture went on and no key or click of any client arrived, reconnects included. So
+ * the devices go, and a new connection is made, at once the first time, then with longer waits.
+ * GNOME releases what the old connection's devices held when it drops it. The clients are told
+ * when it takes longer, and when it is over. */
+static void mutter_input_check(mutterShadowSubsystem* mutter, HANDLE* eiEvent)
+{
+	WINPR_ASSERT(mutter);
+	WINPR_ASSERT(eiEvent);
+
+	if (mutter->closed || mutter->inputOff)
+		return;
+
+	const UINT64 now = GetTickCount64();
+	EnterCriticalSection(&mutter->eiLock);
+	/* also a new connection GNOME gives no devices */
+	const BOOL gone =
+	    mutter->ei && (mutter->inputGone ||
+	                   (mutter->inputLostAt && !(mutter->pointerReady && mutter->keyboardReady) &&
+	                    (now - mutter->inputConnectAt > MUTTER_INPUT_RETRY_MAX_MS)));
+	const BOOL ready = mutter->ei && !gone && mutter->pointerReady && mutter->keyboardReady;
+	LeaveCriticalSection(&mutter->eiLock);
+
+	if (ready)
+	{
+		if (mutter->inputLostAt)
+		{
+			WLog_INFO(TAG, "input works again after %" PRIu64 " ms", now - mutter->inputLostAt);
+			if (InterlockedExchange(&mutter->inputTold, 0) != 0)
+				shadow_subsystem_notice(&mutter->common, nullptr,
+				                        "The desktop takes the mouse and keyboard again.");
+			/* GNOME gives devices: no long wait if it closes this one soon */
+			mutter->inputRetryDelay = MIN(mutter->inputRetryDelay, MUTTER_INPUT_RETRY_MIN_MS);
+		}
+		mutter->inputLostAt = 0;
+		return;
+	}
+
+	if (gone)
+	{
+		/* one that worked for a while: at once; one that went at once: later and later */
+		const BOOL worked = now - mutter->inputConnectAt > MUTTER_INPUT_RETRY_MAX_MS;
+		if (worked)
+			mutter->inputRetryDelay = 0;
+		mutter->inputRetryAt = now + mutter->inputRetryDelay;
+		if (!mutter->inputLostAt)
+			mutter->inputLostAt = now;
+		WLog_WARN(TAG,
+		          "GNOME closed the libei connection: connecting the input again in %" PRIu32 " ms",
+		          mutter->inputRetryDelay);
+
+		if (*eiEvent)
+			(void)CloseHandle(*eiEvent);
+		*eiEvent = nullptr;
+		EnterCriticalSection(&mutter->eiLock);
+		mutter->keyboard = ei_device_unref(mutter->keyboard);
+		mutter->pointer = ei_device_unref(mutter->pointer);
+		mutter->keyboardReady = FALSE;
+		mutter->pointerReady = FALSE;
+		mutter->pointerButtons = 0;
+		mutter->pointerReplaceUntil = 0;
+		mutter->lockedModsKnown = FALSE;
+		mutter->ei = ei_unref(mutter->ei);
+		mutter->inputGone = FALSE;
+		LeaveCriticalSection(&mutter->eiLock);
+	}
+
+	if (!mutter->ei && (now >= mutter->inputRetryAt))
+	{
+		mutter->inputRetryDelay = MIN(MAX(2 * mutter->inputRetryDelay, MUTTER_INPUT_RETRY_MIN_MS),
+		                              MUTTER_INPUT_RETRY_MAX_MS);
+		if (mutter_input_connect(mutter))
+			*eiEvent = CreateFileDescriptorEventA(nullptr, FALSE, FALSE, ei_get_fd(mutter->ei),
+			                                      WINPR_FD_READ);
+		else
+			mutter->inputRetryAt = GetTickCount64() + mutter->inputRetryDelay;
+	}
+
+	if (mutter->inputLostAt && (now - mutter->inputLostAt >= MUTTER_INPUT_TELL_MS) &&
+	    (InterlockedExchange(&mutter->inputTold, 1) == 0))
+	{
+		WLog_WARN(TAG, "no input for %" PRIu64 " ms: the clients are told",
+		          now - mutter->inputLostAt);
+		shadow_subsystem_notice(&mutter->common, nullptr, MUTTER_INPUT_LOST_TEXT);
+	}
+}
+
 /* The new node is there: the same PipeWire stream connects to it */
 static void mutter_reconnect(mutterShadowSubsystem* mutter, mutterOutput* output)
 {
@@ -4441,11 +4624,11 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 	events[count++] = MessageQueue_Event(MsgPipe->In);
 	events[count++] = busEvent;
 	events[count++] = pwEvent;
-	if (eiEvent)
-		events[count++] = eiEvent;
 
 	while (1)
 	{
+		/* libei's is the last: it comes and goes with the connection (mutter_input_check) */
+		events[4] = eiEvent;
 		/* sd-bus may want to run before its fd is readable (a queued message, a
 		 * call's deadline): its timeout is an absolute CLOCK_MONOTONIC time */
 		uint64_t usec = UINT64_MAX;
@@ -4471,7 +4654,12 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 				timeout = mutter_whole_frame_timeout(&mutter->outputs[i], timeout);
 		}
 
-		const DWORD status = WaitForMultipleObjects(count, events, FALSE, timeout);
+		/* input that is gone, also without a word on libei's fd (a client's thread found out) */
+		if (mutter->inputLostAt || mutter->inputGone)
+			timeout = MIN(timeout, 50);
+
+		const DWORD status =
+		    WaitForMultipleObjects(eiEvent ? count + 1 : count, events, FALSE, timeout);
 		if ((status == WAIT_FAILED) || (WaitForSingleObject(mutter->stopEvent, 0) == WAIT_OBJECT_0))
 			break;
 
@@ -4529,6 +4717,7 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 			mutter_process_ei_events(mutter);
 			LeaveCriticalSection(&mutter->eiLock);
 		}
+		mutter_input_check(mutter, &eiEvent);
 
 		wMessage message = WINPR_C_ARRAY_INIT;
 		while (MessageQueue_Peek(MsgPipe->In, &message, TRUE))
@@ -5056,6 +5245,8 @@ static BOOL mutter_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShado
 	/* a new client gets the cursor shape with the next one seen */
 	mutter->cursorResend = TRUE;
 	const LONG clients = InterlockedIncrement(&mutter->clients);
+	if (InterlockedCompareExchange(&mutter->inputTold, 0, 0) != 0)
+		shadow_subsystem_notice(subsystem, client, MUTTER_INPUT_LOST_TEXT);
 	shadow_pipewire_audio_clients(mutter->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
 	void* older = nullptr;
 	do
