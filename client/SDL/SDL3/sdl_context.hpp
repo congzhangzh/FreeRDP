@@ -48,6 +48,7 @@
 #include "sdl_topbar_model.hpp"
 #include "sdl_touch_gestures.hpp"
 #include "sdl_view_screen.hpp"
+#include "sdl_drawn_pointer.hpp"
 #include "sdl_view_zoom.hpp"
 #include "sdl_wheel.hpp"
 #include "sdl_server_layout.hpp"
@@ -284,6 +285,20 @@ class SdlContext
 	/** @return the session's pixel under the window's pixel @p pos (render coordinates) as the
 	 * picture is shown now, the nearest one for a finger beside the picture */
 	[[nodiscard]] SDL_Point touchToSession(SDL_WindowID id, const SDL_FPoint& pos) const;
+	/** What one finger is here: a touch where it is (the default), or a laptop's touchpad that
+	 * slides the pointer the client draws. SDL's thread */
+	[[nodiscard]] bool setFinger(sdl::view::Finger finger);
+	[[nodiscard]] sdl::view::Finger finger() const;
+	/** @return the session's pixel a finger's action is at: under @p pos (render coordinates), or
+	 * the pointer's */
+	[[nodiscard]] SDL_Point fingerPlace(SDL_WindowID id, const SDL_FPoint& pos);
+	/** The pointer moves by @p by (render coordinates), an enlarged picture follows it. Drawn
+	 * once the waiting finger events are in. */
+	void slidePointer(SDL_WindowID id, const SDL_FPoint& by);
+	/** SDL's thread, on SDL_EVENT_USER_FINGERS: what the fingers do after a time */
+	[[nodiscard]] bool fingerTick();
+	/** The client shows the server's pointer itself, the system has none to give it to */
+	[[nodiscard]] bool drawsPointer() const;
 	/** two fingers on a phone: the picture under @p from goes to @p to, @p factor times as large
 	 * (render coordinates). Only the view: the session keeps its size, the server is not told.
 	 * Drawn once the waiting finger events are in. */
@@ -455,6 +470,7 @@ class SdlContext
 	bool _cursor_visible = true;
 	std::unique_ptr<rdpPointer, void (*)(rdpPointer*)> _cursor;
 	CursorType _cursorType = CURSOR_NULL;
+	bool _cursorTold = false; /**< by the server, in this client's life */
 	std::vector<SDL_DisplayID> _monitorIds;
 	bool _followAllDisplays = false;
 	std::mutex _queue_mux;
@@ -517,6 +533,20 @@ class SdlContext
 	std::atomic<bool> _partShown{ false };          /* it shows one screen, for drawMode() */
 	SDL_WindowID _zoomDirty = 0; /* the window whose zoomed picture waits to be drawn */
 	bool _zoomLog = false;       /* the zoom changed since it was last logged */
+	/* a finger as a touchpad, main thread only */
+	void fingerSchedule();
+	[[nodiscard]] sdl::hidpi::Fit shownFit(SdlWindow& window);
+	void placePointer(SdlWindow& window);
+	void pointerImage();
+	void drawPointer();
+	void followPointer(SdlWindow& window);
+	sdl::view::Finger _finger = sdl::view::Finger::Touch;
+	sdl::view::DrawnPointer _pointer;
+	sdl::view::PointerImage _pointerImage;
+	SDL_WindowID _pointerWindow = 0;        /* where it is drawn */
+	SDL_WindowID _pointerDirty = 0;         /* the window that waits to be drawn for it */
+	uint64_t _fingerDue = 0;                /* the gestures' timer, 0 for none */
+	std::set<SDL_FingerID> _channelFingers; /* down in the touch channel */
 	sdlClip _clip;
 	SdlRail _rail;
 

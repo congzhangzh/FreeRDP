@@ -64,6 +64,8 @@ enum
 	SDL_EVENT_USER_TOPBAR,
 	/* the server takes long to answer (code: ms): told once per connection */
 	SDL_EVENT_USER_SLOW_LINK,
+	/* the fingers' timer: a tap in Pointer mode lets its button go */
+	SDL_EVENT_USER_FINGERS,
 	/* the server told a new screen list: the windows of /server-screens:...,windows take
 	 * their names from it */
 	SDL_EVENT_USER_SCREENS,

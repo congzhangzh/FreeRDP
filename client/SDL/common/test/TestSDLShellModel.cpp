@@ -267,6 +267,8 @@ static int checkArgs()
 	/* the Screens menu is this phone's own view, and starts with the last pick */
 	CHECK(has(a, "/sdl-screen:all"));
 	CHECK(!hasPrefix(a, "/server-screens"));
+	CHECK(has(a, "/sdl-finger:touch"));
+	b.pointer = true;
 	b.screen = 2;
 	b.domain = "LAB";
 	b.stats = true;
@@ -275,6 +277,7 @@ static int checkArgs()
 	b.microphone = true;
 	b.logLevel = "DEBUG";
 	a = args(b, "");
+	CHECK(has(a, "/sdl-finger:pointer") && !has(a, "/sdl-finger:touch"));
 	CHECK(has(a, "/d:LAB"));
 	CHECK(has(a, "+sdl-info") && has(a, "+astats"));
 	CHECK(has(a, "-clipboard"));
@@ -407,6 +410,7 @@ static int checkFields()
 	a.logLevel = "WARN";
 	a.rememberPassword = false;
 	a.screen = 2;
+	a.pointer = true;
 	a.codecs = defaultCodecs(thisBuild());
 	if (!a.codecs.empty())
 		a.codecs.front().on = false;
@@ -426,6 +430,7 @@ static int checkFields()
 	CHECK(back.logLevel == "WARN");
 	CHECK(!back.rememberPassword);
 	CHECK((back.screen == 2) && (fields.at("screen") == "2"));
+	CHECK(back.pointer && (fields.at("finger") == "pointer"));
 	CHECK(orderWord(back.codecs) == orderWord(a.codecs));
 	CHECK(fields.at("gfx") == gfxList(a.codecs));
 	CHECK(fields.at("stats") == "true");
@@ -444,6 +449,7 @@ static int checkFields()
 	CHECK(back.logLevel == "(default)");
 	CHECK(back.rememberPassword);
 	CHECK(back.screen == 0);
+	CHECK(!back.pointer);
 	for (const char* bad : { "0", "17", "two", "1,2" })
 	{
 		CHECK(fromFields({ { "host", "h" }, { "screen", bad } }, back));

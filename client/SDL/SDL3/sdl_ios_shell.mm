@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <functional>
+#include <utility>
 
 #import <AVFAudio/AVFAudio.h>
 #import <UIKit/UIKit.h>
@@ -494,18 +496,27 @@ bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, st
 	return true;
 }
 
-void sdl::ios::rememberScreen(uint32_t screen)
+/* what the user changed in the running session, in the saved connection it was started from */
+static void remember(const std::function<bool(Bookmark &)> &change)
 {
 	@autoreleasepool
 	{
 		auto list = load();
 		const auto it = std::find_if(list.begin(), list.end(), [](const Bookmark &have)
 		                             { return sdl::shell::title(have) == state().title; });
-		if ((it == list.end()) || (it->screen == screen))
-			return;
-		it->screen = screen;
-		store(list);
+		if ((it != list.end()) && change(*it))
+			store(list);
 	}
+}
+
+void sdl::ios::rememberScreen(uint32_t screen)
+{
+	remember([screen](Bookmark &have) { return std::exchange(have.screen, screen) != screen; });
+}
+
+void sdl::ios::rememberFinger(bool pointer)
+{
+	remember([pointer](Bookmark &have) { return std::exchange(have.pointer, pointer) != pointer; });
 }
 
 namespace

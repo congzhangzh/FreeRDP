@@ -20,6 +20,7 @@
 #include <freerdp/config.h>
 
 #include "sdl_shell_model.hpp"
+#include "sdl_drawn_pointer.hpp"
 #include "sdl_view_screen.hpp"
 
 #include <algorithm>
@@ -32,6 +33,8 @@
 
 namespace sdl::shell
 {
+	using sdl::view::Finger;
+
 	namespace
 	{
 		using Words = std::array<const char*, 3>; /* zh, ja, fr; English is the key */
@@ -940,6 +943,8 @@ namespace sdl::shell
 		out.emplace_back("+gfx-codec-strict");
 		/* the screen it showed last, on this phone only */
 		out.push_back("/sdl-screen:" + sdl::view::screenWord(bookmark.screen));
+		out.push_back("/sdl-finger:" +
+		              sdl::view::fingerWord(bookmark.pointer ? Finger::Pointer : Finger::Touch));
 		if (bookmark.stats)
 		{
 			out.emplace_back("+sdl-info");
@@ -974,7 +979,9 @@ namespace sdl::shell
 			     { "microphone", yes(bookmark.microphone) },
 			     { "log_level", bookmark.logLevel },
 			     { "remember_password", yes(bookmark.rememberPassword) },
-			     { "screen", sdl::view::screenWord(bookmark.screen) } };
+			     { "screen", sdl::view::screenWord(bookmark.screen) },
+			     { "finger",
+			       sdl::view::fingerWord(bookmark.pointer ? Finger::Pointer : Finger::Touch) } };
 	}
 
 	bool fromFields(const Fields& fields, Bookmark& bookmark)
@@ -1013,6 +1020,7 @@ namespace sdl::shell
 		if (std::find(levels.begin(), levels.end(), level) != levels.end())
 			out.logLevel = level;
 		out.screen = sdl::view::parseScreen(get("screen")).value_or(0);
+		out.pointer = sdl::view::parseFinger(get("finger")) == Finger::Pointer;
 		uint16_t port = 0;
 		if (portOf(get("port"), port))
 			out.port = port;

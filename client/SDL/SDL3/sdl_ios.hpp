@@ -51,6 +51,8 @@ namespace sdl::ios
 	 * saved connection, for its next start. Nothing is kept for a connection not in the list.
 	 * Main thread. */
 	void rememberScreen(uint32_t screen);
+	/** The same for what one finger is: it slides the pointer, or it is a touch. Main thread. */
+	void rememberFinger(bool pointer);
 
 	/** The device's language for the list and the words around a session (BCP 47, e.g.
 	 * "zh-Hans-CN"): the first of the user's preferred languages */

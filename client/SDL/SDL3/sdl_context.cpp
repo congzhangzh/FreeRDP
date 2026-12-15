@@ -74,6 +74,7 @@ static constexpr auto sdl_astats = "sdl-astats";
 static constexpr auto sdl_topbar = "sdl-topbar";
 static constexpr auto server_screens = "server-screens";
 static constexpr auto sdl_screen = "sdl-screen";
+static constexpr auto sdl_finger = "sdl-finger";
 #if !defined(__EMSCRIPTEN__)
 static constexpr auto sdl_stats_ipc = "sdl-stats-ipc";
 static constexpr auto sdl_control = "control";
@@ -258,6 +259,12 @@ SdlContext::SdlContext(rdpContext* context)
 	      "for nothing and other clients keep their picture, unlike /server-screens. With it the "
 	      "top bar's Screens picks the same way. A FreeRDP server only (the statistics channel, "
 	      "/sdl-astats)." });
+
+	_args.push_back(
+	    { sdl_finger, COMMAND_LINE_VALUE_REQUIRED, "touch|pointer", "touch", nullptr, -1, nullptr,
+	      "What one finger on a touch screen does. touch (default): it clicks where it taps. "
+	      "pointer: it slides the pointer like a laptop's touchpad; a tap clicks where the "
+	      "pointer is, a tap and a touch right after it that slides is a drag." });
 
 	_args.push_back(
 	    { sdl_astats, COMMAND_LINE_VALUE_BOOL, nullptr, "on", nullptr, -1, nullptr,
@@ -2313,7 +2320,12 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 		                   (f.scaleY != _localScale.y) || (f.offsetX != _localOffset.x) ||
 		                   (f.offsetY != _localOffset.y);
 		if (viewOnly && !moved)
+		{
+			/* the picture stays, the pointer in it moved */
+			if (_pointerDirty == window.id())
+				drawPointer();
 			return true;
+		}
 		_viewChanged = false;
 		_localScale = { f.scaleX, f.scaleY };
 		_localOffset = { f.offsetX, f.offsetY };
@@ -2372,8 +2384,190 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 		}
 	}
 
+	placePointer(window);
 	window.updateSurface((&window == overlayWindow()) ? &_overlay : nullptr);
 	return true;
+}
+
+static Uint32 fingerTimer(void* /* userdata */, SDL_TimerID /* id */, Uint32 /* interval */)
+{
+	std::ignore = sdl_push_user_event(SDL_EVENT_USER_FINGERS);
+	return 0;
+}
+
+/* the session's place in the window as it is drawn next (the zoom may have moved on already) */
+sdl::hidpi::Fit SdlContext::shownFit(SdlWindow& window)
+{
+	const auto gdi = context()->gdi;
+	if (!gdi)
+		return {};
+	if (useLocalScale())
+		return localFit(window, static_cast<int32_t>(gdi->width),
+		                static_cast<int32_t>(gdi->height));
+	const auto m = mapping(window);
+	return { m.scaleX, m.scaleY, static_cast<float>(m.offsetX) * m.scaleX,
+		     static_cast<float>(m.offsetY) * m.scaleY };
+}
+
+bool SdlContext::drawsPointer() const
+{
+	return sdl::hidpi::onMobile || (_finger == sdl::view::Finger::Pointer);
+}
+
+void SdlContext::pointerImage()
+{
+	const auto serial = _pointerImage.serial + 1;
+	_pointerImage = {};
+	if (_cursorType == CURSOR_IMAGE)
+		_pointerImage = sdl_Pointer_Image(_cursor.get());
+	if (_pointerImage.pixels.empty())
+		_pointerImage = sdl::view::arrow();
+	_pointerImage.serial = serial;
+}
+
+/* where the window draws the pointer, from its next present on */
+void SdlContext::placePointer(SdlWindow& window)
+{
+	const auto gdi = context()->gdi;
+	if (_pointerWindow == 0)
+	{
+		if (auto* first = overlayWindow())
+			_pointerWindow = first->id();
+	}
+	/* hidden by the server's word only: one that told nothing yet has a pointer all the same */
+	const bool hidden = _cursorTold && (_cursorType == CURSOR_NULL);
+	if ((_finger != sdl::view::Finger::Pointer) || hidden || !gdi ||
+	    (window.id() != _pointerWindow))
+	{
+		window.setPointer(nullptr, pixelFormat(), {});
+		return;
+	}
+	const auto fit = shownFit(window);
+	const auto at = _pointer.atOr(fit, fitSize(window));
+	if (_pointerImage.pixels.empty())
+		pointerImage();
+	const float density = SDL_GetWindowPixelDensity(window.window());
+	window.setPointer(&_pointerImage, pixelFormat(),
+	                  sdl::view::pointerRect(sdl::view::toWindow(fit, at), _pointerImage.spot,
+	                                         _pointerImage.size, fit.scaleX,
+	                                         (density > 0.0F) ? density : 1.0F));
+}
+
+void SdlContext::drawPointer()
+{
+	auto* window = getWindowForId(_pointerWindow);
+	if (!window || !isConnected())
+		return;
+	placePointer(*window);
+	window->updateSurface((window == overlayWindow()) ? &_overlay : nullptr);
+}
+
+/* an enlarged picture goes where the pointer goes, a thumb's width from the edge */
+void SdlContext::followPointer(SdlWindow& window)
+{
+	const auto gdi = context()->gdi;
+	if (!gdi || !useLocalScale())
+		return;
+	const auto part = viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height));
+	const float density = SDL_GetWindowPixelDensity(window.window());
+	constexpr float thumb = 60.0F;
+	const auto at = _pointer.at();
+	if (_zoom.follow(wholeFit(window, part.size), part.size, fitSize(window),
+	                 { at.x - static_cast<float>(part.x), at.y - static_cast<float>(part.y) },
+	                 thumb * ((density > 0.0F) ? density : 1.0F)))
+		_zoomDirty = window.id();
+}
+
+void SdlContext::slidePointer(SDL_WindowID id, const SDL_FPoint& by)
+{
+	auto* window = getWindowForId(id);
+	const auto gdi = context()->gdi;
+	if (!window || !gdi)
+		return;
+	if (_pointerWindow != id)
+	{
+		if (auto* old = getWindowForId(_pointerWindow))
+			old->setPointer(nullptr, pixelFormat(), {});
+		_pointerWindow = id;
+	}
+	_pointer.slide({ by.x, by.y }, shownFit(*window),
+	               viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height)),
+	               fitSize(*window), SDL_GetTicks());
+	followPointer(*window);
+	_pointerDirty = id;
+}
+
+sdl::view::Finger SdlContext::finger() const
+{
+	return _finger;
+}
+
+bool SdlContext::setFinger(sdl::view::Finger finger)
+{
+	if (finger == _finger)
+		return true;
+	/* what the fingers hold down is let go as they held it */
+	const auto id = (_pointerWindow != 0) ? _pointerWindow : _topBarWindow;
+	const auto rest = _touchGestures.cancel();
+	if (isConnected() && !SdlTouch::run(this, id, rest))
+		return false;
+	_finger = finger;
+	WLog_Print(_log, WLOG_INFO, "finger: %s", sdl::view::fingerWord(finger).c_str());
+#if defined(SDL_PLATFORM_IOS)
+	sdl::ios::rememberFinger(finger == sdl::view::Finger::Pointer);
+#endif
+	if (!isConnected())
+		return true;
+	if (!restoreCursor())
+		return false;
+	drawPointer();
+	return true;
+}
+
+SDL_Point SdlContext::fingerPlace(SDL_WindowID id, const SDL_FPoint& pos)
+{
+	if (_finger == sdl::view::Finger::Touch)
+	{
+		/* the pointer is where the last tap was, should it be wanted */
+		const auto p = touchToSession(id, pos);
+		_pointer.place({ static_cast<float>(p.x), static_cast<float>(p.y) });
+		return p;
+	}
+	/* a tap before the first slide is where the pointer shows */
+	if (auto* window = getWindowForId(id); window && !_pointer.placed())
+		_pointer.place(_pointer.atOr(shownFit(*window), fitSize(*window)));
+	const auto at = _pointer.at();
+	SDL_Point p{ static_cast<int>(std::floor(at.x)), static_cast<int>(std::floor(at.y)) };
+	const auto gdi = context()->gdi;
+	if (gdi && (gdi->width > 0) && (gdi->height > 0))
+	{
+		p.x = std::clamp(p.x, 0, static_cast<int>(gdi->width) - 1);
+		p.y = std::clamp(p.y, 0, static_cast<int>(gdi->height) - 1);
+	}
+	return p;
+}
+
+bool SdlContext::fingerTick()
+{
+	_fingerDue = 0;
+	const auto actions = _touchGestures.tick(SDL_GetTicks());
+	if (isConnected() && !SdlTouch::run(this, _pointerWindow, actions))
+		return false;
+	fingerSchedule();
+	return true;
+}
+
+void SdlContext::fingerSchedule()
+{
+	const auto due = _touchGestures.deadline();
+	if (!due || ((_fingerDue != 0) && (_fingerDue <= *due)))
+		return;
+	const uint64_t now = SDL_GetTicks();
+	const auto wait = (*due > now) ? (*due - now) : 1;
+	if (SDL_AddTimer(static_cast<Uint32>(wait), fingerTimer, nullptr) != 0)
+		_fingerDue = *due;
+	else
+		WLog_Print(_log, WLOG_WARN, "finger: no timer: %s", SDL_GetError());
 }
 
 sdl::touch::Gestures& SdlContext::touchGestures()
@@ -2416,14 +2610,20 @@ void SdlContext::zoomView(SDL_WindowID id, const SDL_FPoint& from, const SDL_FPo
 
 bool SdlContext::flushZoom()
 {
-	if (_zoomDirty != 0)
+	if ((_zoomDirty != 0) || (_pointerDirty != 0))
 	{
 		/* a phone tells 120 places a second for each finger: only the newest is drawn */
 		if (SDL_HasEvent(SDL_EVENT_FINGER_MOTION))
 			return true;
 		auto* window = getWindowForId(_zoomDirty);
+		/* the picture is drawn with the pointer in it */
+		const bool pointerToo = _pointerDirty == _zoomDirty;
+		if ((_pointerDirty != 0) && !pointerToo)
+			drawPointer();
 		_zoomDirty = 0;
-		if (window && !drawToWindow(*window, {}, true))
+		const bool ok = !window || drawToWindow(*window, {}, true);
+		_pointerDirty = 0;
+		if (!ok)
 			return false;
 	}
 	if (_zoomLog && _touchGestures.idle())
@@ -3106,6 +3306,13 @@ bool SdlContext::showsPoint(const SdlWindow& window, const SDL_FPoint& pos) cons
 
 bool SdlContext::moveMouseTo(const SDL_FPoint& pos)
 {
+	if (drawsPointer())
+	{
+		if (_pointer.tell({ pos.x, pos.y }, SDL_GetTicks()) &&
+		    (_finger == sdl::view::Finger::Pointer))
+			drawPointer();
+		return true;
+	}
 	/* several windows on one desktop: the one that shows the point, first the one the pointer is
 	 * in (two may show the same screen) */
 	if (_followsServer || perMonitor())
@@ -3499,18 +3706,27 @@ bool SdlContext::handleFinger(const SDL_TouchFingerEvent& ev)
 	/* in the window's pixels, as the bar lays itself out */
 	if (topBarFinger(ev, copy.tfinger.x, copy.tfinger.y))
 		return true;
-	if (SdlTouch::touchChannel(this))
+	/* a finger stays where it went down, also when the mode changes under it */
+	const bool down = ev.type == SDL_EVENT_FINGER_DOWN;
+	if (down && (_finger == sdl::view::Finger::Touch) && SdlTouch::touchChannel(this))
+		_channelFingers.insert(ev.fingerID);
+	if (_channelFingers.count(ev.fingerID) != 0)
 	{
+		if (!down && (ev.type != SDL_EVENT_FINGER_MOTION))
+			_channelFingers.erase(ev.fingerID);
+		if (!SdlTouch::touchChannel(this))
+			return true;
 		removeScaling(ev.windowID, copy.tfinger.dx, copy.tfinger.dy, true);
 		removeScaling(ev.windowID, copy.tfinger.x, copy.tfinger.y);
 		applyMonitorOffset(copy.tfinger.windowID, copy.tfinger.x, copy.tfinger.y);
-		return SdlTouch::handleEvent(this, copy.tfinger);
+		return SdlTouch::channel(this, copy.tfinger);
 	}
 	/* The gestures read the window's pixels: the session's move under the fingers while they
 	 * zoom. Their distances are a finger's, in points: the window's pixels per point. */
 	sdl::touch::Config config;
 	const float density = SDL_GetWindowPixelDensity(window->window());
 	config.pixelsPerPoint = (density > 0.0F) ? density : 1.0F;
+	config.pointer = _finger == sdl::view::Finger::Pointer;
 	const auto gdi = context()->gdi;
 	if (sdl::hidpi::onMobile && gdi && useLocalScale())
 	{
@@ -3520,7 +3736,9 @@ bool SdlContext::handleFinger(const SDL_TouchFingerEvent& ev)
 		config.enlarged = _zoom.enlarged(wholeFit(*window, size), size);
 	}
 	_touchGestures.setConfig(config);
-	return SdlTouch::handleEvent(this, copy.tfinger);
+	const bool rc = SdlTouch::gesture(this, copy.tfinger);
+	fingerSchedule();
+	return rc;
 }
 
 void SdlContext::addOrUpdateDisplay(SDL_DisplayID id)
@@ -3866,7 +4084,10 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
 	{
 		/* a finger lifted while the connection is made again is never told: none is down */
 		if ((ev.type >= SDL_EVENT_FINGER_DOWN) && (ev.type <= SDL_EVENT_FINGER_CANCELED))
+		{
 			std::ignore = _touchGestures.cancel();
+			_channelFingers.clear();
+		}
 		return true;
 	}
 
@@ -4017,6 +4238,17 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 				return -2;
 			}
 			sdl->_screenPick.enable(*screen);
+		}
+		else if (strcmp(arg->Name, sdl_finger) == 0)
+		{
+			const auto finger = sdl::view::parseFinger(arg->Value ? arg->Value : "");
+			if (!finger)
+			{
+				WLog_Print(sdl->getWLog(), WLOG_ERROR, "/%s:%s: touch or pointer", sdl_finger,
+				           arg->Value ? arg->Value : "");
+				return -2;
+			}
+			sdl->_finger = *finger;
 		}
 		else if (strcmp(arg->Name, sdl_view) == 0)
 		{
@@ -4601,6 +4833,7 @@ rdpClientContext* SdlContext::common() const
 bool SdlContext::setCursor(CursorType type)
 {
 	_cursorType = type;
+	_cursorTold = true;
 	return restoreCursor();
 }
 
@@ -4622,6 +4855,18 @@ rdpPointer* SdlContext::cursor() const
 bool SdlContext::restoreCursor()
 {
 	WLog_Print(getWLog(), WLOG_TRACE, "restore cursor: %d", _cursorType);
+	if (drawsPointer())
+	{
+		/* a phone's SDL makes no cursor of a picture, with a Bluetooth mouse either */
+		setHasCursor(_cursorType != CURSOR_NULL);
+		pointerImage();
+		if (_finger == sdl::view::Finger::Pointer)
+		{
+			std::ignore = SDL_HideCursor();
+			drawPointer();
+		}
+		return true;
+	}
 	switch (_cursorType)
 	{
 		case CURSOR_NULL:

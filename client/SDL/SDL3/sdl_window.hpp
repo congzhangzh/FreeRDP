@@ -30,6 +30,7 @@
 
 #include <freerdp/settings_types.h>
 
+#include "sdl_drawn_pointer.hpp"
 #include "sdl_hidpi.hpp"
 #include "sdl_server_layout.hpp"
 
@@ -190,6 +191,12 @@ class SdlWindow
 	[[nodiscard]] bool setVideoOverlay(Uint64 id, const void* pixels, int pitch, int w, int h,
 	                                   const SDL_FRect& dst, const std::vector<SDL_FRect>& clip,
 	                                   bool visible);
+	/** The pointer the client draws, over the session and under the bar, from the next present on:
+	 * @param image nullptr for none
+	 * @param dst render coordinates */
+	void setPointer(const sdl::view::PointerImage* image, SDL_PixelFormat format,
+	                const sdl::view::Rect& dst);
+
 	/** @brief drops the overlays `keep` returns false for */
 	void pruneVideoOverlays(const std::function<bool(Uint64)>& keep);
 
@@ -235,6 +242,15 @@ class SdlWindow
 	};
 	std::map<Uint64, VideoOverlay> _videoOverlays;
 	void drawVideoOverlays();
+
+	struct Pointer
+	{
+		SDL_Texture* texture = nullptr;
+		uint64_t serial = 0;
+		SDL_FRect dst{};
+		bool visible = false;
+	};
+	Pointer _pointer;
 
 	SDL_Renderer* _renderer = nullptr;
 	SDL_Texture* _renderTarget = nullptr;

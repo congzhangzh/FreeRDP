@@ -355,6 +355,10 @@ class EventWatch
 					case SDL_EVENT_USER_SLOW_LINK:
 						sdl->slowLink(static_cast<uint32_t>(windowEvent.user.code));
 						break;
+					case SDL_EVENT_USER_FINGERS:
+						if (!sdl->fingerTick())
+							throw ErrorMsg{ -1, windowEvent.type, "sdl->fingerTick" };
+						break;
 					case SDL_EVENT_USER_SCREENS:
 						sdl->screenListChanged();
 						break;

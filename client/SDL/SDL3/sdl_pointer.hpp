@@ -21,6 +21,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "sdl_drawn_pointer.hpp"
 #include "sdl_types.hpp"
 
 #include <freerdp/graphics.h>
@@ -28,6 +29,10 @@
 [[nodiscard]] bool sdl_register_pointer(rdpGraphics* graphics);
 
 [[nodiscard]] bool sdl_Pointer_Set_Process(SdlContext* sdl);
+
+/** The cursor's own picture, as the server sent it: for a client that draws it itself.
+ * No pixels when it has none. */
+[[nodiscard]] sdl::view::PointerImage sdl_Pointer_Image(const rdpPointer* pointer);
 
 void sdl_Pointer_FreeCopy(rdpPointer* pointer);
 void sdl_PointerFreeCopyAll(rdpPointer* pointer);

@@ -22,6 +22,7 @@
 #include <winpr/wtypes.h>
 
 #include <SDL3/SDL.h>
+#include "sdl_touch_gestures.hpp"
 #include "sdl_types.hpp"
 
 class SdlTouch
@@ -31,14 +32,18 @@ class SdlTouch
 	[[nodiscard]] static bool handleEvent(SdlContext* sdl, const SDL_MouseWheelEvent& ev);
 	[[nodiscard]] static bool handleEvent(SdlContext* sdl, const SDL_MouseButtonEvent& ev);
 
-	/** A finger, in the session's pixels for the touch channel, else in the window's pixels */
-	[[nodiscard]] static bool handleEvent(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
+	/** A finger, in the session's pixels for the touch channel */
+	[[nodiscard]] static bool channel(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
+	/** A finger, in the window's pixels: it is a mouse (sdl_touch_gestures) */
+	[[nodiscard]] static bool gesture(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
+	/** What the fingers did, in the window id */
+	[[nodiscard]] static bool run(SdlContext* sdl, SDL_WindowID id,
+	                              const std::vector<sdl::touch::Action>& actions);
 
 	/** The server reads fingers itself ([MS-RDPEI]); else they are a mouse (sdl_touch_gestures) */
 	[[nodiscard]] static bool touchChannel(SdlContext* sdl);
 
   private:
-	[[nodiscard]] static bool gesture(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
 	[[nodiscard]] static bool touchDown(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
 	[[nodiscard]] static bool touchUp(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
 	[[nodiscard]] static bool touchCancel(SdlContext* sdl, const SDL_TouchFingerEvent& ev);

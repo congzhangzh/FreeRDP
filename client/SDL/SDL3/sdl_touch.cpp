@@ -265,12 +265,18 @@ bool SdlTouch::gesture(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 		default:
 			return true;
 	}
+	return run(sdl, ev.windowID, actions);
+}
 
+bool SdlTouch::run(SdlContext* sdl, SDL_WindowID id, const std::vector<sdl::touch::Action>& actions)
+{
+	WINPR_ASSERT(sdl);
 	auto* common = sdl->common();
 	const auto button = [&](UINT16 flags, const sdl::touch::Action& a, const char* what)
 	{
-		/* the gesture is in the window's pixels: the session's under it, as it is shown now */
-		const auto p = sdl->touchToSession(ev.windowID, SDL_FPoint{ a.x, a.y });
+		/* the gesture is in the window's pixels: the session's under it, as it is shown now; in
+		 * Pointer mode it says nothing of a place, the pointer does */
+		const auto p = sdl->fingerPlace(id, SDL_FPoint{ a.x, a.y });
 		return sdl::utils::inputSent(
 		    sdl->context(), sdl->getWLog(),
 		    freerdp_client_send_button_event(common, FALSE, flags, p.x, p.y), what);
@@ -301,11 +307,14 @@ bool SdlTouch::gesture(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 				rc = send_mouse_wheel(sdl, PTR_FLAGS_HWHEEL, a.delta);
 				break;
 			case Kind::Keyboard:
-				rc = sdl->toggleScreenKeyboard(ev.windowID);
+				rc = sdl->toggleScreenKeyboard(id);
 				break;
 			case Kind::View:
-				sdl->zoomView(ev.windowID, SDL_FPoint{ a.fromX, a.fromY }, SDL_FPoint{ a.x, a.y },
-				              a.factor);
+				sdl->zoomView(id, SDL_FPoint{ a.fromX, a.fromY }, SDL_FPoint{ a.x, a.y }, a.factor);
+				break;
+			case Kind::Slide:
+				sdl->slidePointer(id, SDL_FPoint{ a.x, a.y });
+				rc = button(PTR_FLAGS_MOVE, a, "touch: pointer move");
 				break;
 		}
 		if (!rc)
@@ -314,11 +323,8 @@ bool SdlTouch::gesture(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 	return true;
 }
 
-bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
+bool SdlTouch::channel(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 {
-	/* ev is in the window's pixels for the gestures, in the session's for the channel */
-	if (!touchChannel(sdl))
-		return gesture(sdl, ev);
 	switch (ev.type)
 	{
 		case SDL_EVENT_FINGER_CANCELED:

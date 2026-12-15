@@ -17,6 +17,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <utility>
 #include <limits>
 #include <sstream>
 #include <cmath>
@@ -161,13 +162,14 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
 
 SdlWindow::SdlWindow(SdlWindow&& other) noexcept
     : _window(other._window), _videoOverlays(std::move(other._videoOverlays)),
-      _renderer(other._renderer), _renderTarget(other._renderTarget),
-      _gdiTexture(other._gdiTexture), _overlayPainter(std::move(other._overlayPainter)),
-      _topBar(other._topBar), _barsWindow(other._barsWindow),
-      _topBarPainter(std::move(other._topBarPainter)), _gdiTextureW(other._gdiTextureW),
-      _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
-      _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
-      _monitor(other._monitor), _serverSource(other._serverSource), _ownSource(other._ownSource),
+      _pointer(std::exchange(other._pointer, {})), _renderer(other._renderer),
+      _renderTarget(other._renderTarget), _gdiTexture(other._gdiTexture),
+      _overlayPainter(std::move(other._overlayPainter)), _topBar(other._topBar),
+      _barsWindow(other._barsWindow), _topBarPainter(std::move(other._topBarPainter)),
+      _gdiTextureW(other._gdiTextureW), _gdiTextureH(other._gdiTextureH),
+      _initialW(other._initialW), _initialH(other._initialH), _displayID(other._displayID),
+      _offset_x(other._offset_x), _offset_y(other._offset_y), _monitor(other._monitor),
+      _serverSource(other._serverSource), _ownSource(other._ownSource),
       _serverClear(other._serverClear), _parked(other._parked), _closed(other._closed)
 {
 	other._videoOverlays.clear();
@@ -181,6 +183,8 @@ SdlWindow::~SdlWindow()
 {
 	for (auto& o : _videoOverlays)
 		SDL_DestroyTexture(o.second.texture);
+	if (_pointer.texture)
+		SDL_DestroyTexture(_pointer.texture);
 	/* its text lives in the renderer */
 	_overlayPainter.reset();
 	_topBarPainter.reset();
@@ -1018,6 +1022,8 @@ void SdlWindow::updateSurface(const SdlOverlay* overlay)
 	if (!SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr))
 		return;
 	drawVideoOverlays();
+	if (_pointer.visible)
+		std::ignore = SDL_RenderTexture(_renderer, _pointer.texture, nullptr, &_pointer.dst);
 	/* over the picture, never into it */
 	if (overlay && overlay->visible())
 		drawOverlay(*overlay);
@@ -1089,6 +1095,31 @@ bool SdlWindow::setVideoOverlay(Uint64 id, const void* pixels, int pitch, int w,
 	o.clip = clip;
 	o.visible = visible;
 	return true;
+}
+
+void SdlWindow::setPointer(const sdl::view::PointerImage* image, SDL_PixelFormat format,
+                           const sdl::view::Rect& dst)
+{
+	_pointer.visible = false;
+	if (!image || !_renderer || (image->size.width <= 0) || (image->size.height <= 0))
+		return;
+	if (!_pointer.texture || (_pointer.serial != image->serial))
+	{
+		if (_pointer.texture)
+			SDL_DestroyTexture(_pointer.texture);
+		_pointer.texture = SDL_CreateTexture(_renderer, format, SDL_TEXTUREACCESS_STATIC,
+		                                     image->size.width, image->size.height);
+		if (!_pointer.texture || !SDL_UpdateTexture(_pointer.texture, nullptr, image->pixels.data(),
+		                                            image->size.width * 4))
+		{
+			SDL_LogError(SDL_LOG_CATEGORY_RENDER, "the pointer's picture: %s", SDL_GetError());
+			return;
+		}
+		std::ignore = SDL_SetTextureBlendMode(_pointer.texture, SDL_BLENDMODE_BLEND);
+		_pointer.serial = image->serial;
+	}
+	_pointer.dst = { dst.x, dst.y, dst.width, dst.height };
+	_pointer.visible = true;
 }
 
 void SdlWindow::pruneVideoOverlays(const std::function<bool(Uint64)>& keep)

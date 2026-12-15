@@ -312,6 +312,18 @@ bool sdl_Pointer_Set_Process(SdlContext* sdl)
 	return true;
 }
 
+sdl::view::PointerImage sdl_Pointer_Image(const rdpPointer* pointer)
+{
+	sdl::view::PointerImage image;
+	const auto* ptr = reinterpret_cast<const sdlPointer*>(pointer);
+	if (!ptr || !ptr->data || (ptr->size < (4ull * pointer->width * pointer->height)))
+		return image;
+	image.size = { static_cast<int32_t>(pointer->width), static_cast<int32_t>(pointer->height) };
+	image.spot = { static_cast<float>(pointer->xPos), static_cast<float>(pointer->yPos) };
+	image.pixels.assign(ptr->data, ptr->data + ptr->size);
+	return image;
+}
+
 [[nodiscard]] static BOOL sdl_Pointer_SetNull(rdpContext* context)
 {
 	WINPR_UNUSED(context);
