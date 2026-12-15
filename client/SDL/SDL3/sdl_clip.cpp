@@ -32,6 +32,9 @@
 
 #include <string_view>
 #include "sdl_clip.hpp"
+#if defined(WITH_SDL_CLIP_FILES)
+#include "sdl_ios.hpp"
+#endif
 #include "sdl_context.hpp"
 #include "sdl_stall.hpp"
 
@@ -226,6 +229,12 @@ static bool operator==(const CLIPRDR_FORMAT& lhs, const CLIPRDR_FORMAT& rhs)
 	return (lhs.formatId == rhs.formatId);
 }
 
+#if defined(WITH_SDL_CLIP_FILES)
+/* the request for the server's file list, see requestFileList() */
+static const char s_mime_file_list[] = "x-freerdp-file-list";
+static sdlClip* s_files_clip = nullptr; /* main thread */
+#endif
+
 sdlClip::sdlClip(SdlContext* sdl)
     : _sdl(sdl), _file(cliprdr_file_context_new(this)), _log(WLog_Get(TAG)),
       _system(ClipboardCreate()), _event(CreateEventA(nullptr, TRUE, FALSE, nullptr)),
@@ -238,10 +247,33 @@ sdlClip::sdlClip(SdlContext* sdl)
 	_mime_uuid = ss.str();
 
 	std::ignore = cliprdr_file_context_set_locally_available(_file, TRUE);
+#if defined(WITH_SDL_CLIP_FILES)
+	_save_cancel = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+	cliprdr_file_context_set_upload_callback(
+	    _file,
+	    [](void* userdata, UINT32 index, UINT64 offset, UINT32 size) -> BOOL
+	    {
+		    return static_cast<sdlClip*>(userdata)->_copies.asked(index, offset, size,
+		                                                          SDL_GetTicks());
+	    },
+	    this);
+	s_files_clip = this;
+	sdl::ios::filesSession(true);
+#endif
 }
 
 sdlClip::~sdlClip()
 {
+#if defined(WITH_SDL_CLIP_FILES)
+	if (s_files_clip == this)
+		s_files_clip = nullptr;
+	std::ignore = SetEvent(_save_cancel);
+	if (_save.joinable())
+		_save.join();
+	std::ignore = CloseHandle(_save_cancel);
+	sdl::ios::filesLost(_copies.lastWord(sdl::shell::langOf(sdl::ios::language()), SDL_GetTicks()));
+	sdl::ios::filesSession(false);
+#endif
 #if defined(__EMSCRIPTEN__)
 	{
 		std::scoped_lock web(s_web_lock);
@@ -308,6 +340,10 @@ bool sdlClip::uninit(CliprdrClientContext* clip)
 	_sync = false;
 	if (!cliprdr_file_context_uninit(_file, _ctx))
 		return false;
+#if defined(WITH_SDL_CLIP_FILES)
+	_local_files.clear();
+	_copies.connectionLost(SDL_GetTicks());
+#endif
 	_ctx = nullptr;
 	clip->custom = nullptr;
 	_server_requests.clear();
@@ -379,8 +415,13 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 			return true;
 
 		/* SDL copies the mime type strings */
-		return SDL_SetClipboardData(sdlClip::ClipDataCb, sdlClip::ClipCleanCb, this, cmimes.data(),
-		                            cmimes.size());
+		const bool set = SDL_SetClipboardData(sdlClip::ClipDataCb, sdlClip::ClipCleanCb, this,
+		                                      cmimes.data(), cmimes.size());
+#if defined(WITH_SDL_CLIP_FILES)
+		/* after SDL, which may have read text with ClipDataCb() just now */
+		requestFileList();
+#endif
+		return set;
 	}
 
 	if (ev.timestamp == _last_timestamp)
@@ -404,6 +445,10 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		ClipboardLockGuard systemlock(_system);
 		std::scoped_lock lock(_lock);
 		clearServerFormats();
+#if defined(WITH_SDL_CLIP_FILES)
+		_local_files.clear();
+		_copies.offerGone();
+#endif
 	}
 
 	const std::string mime_html = s_mime_html;
@@ -752,6 +797,9 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 	std::scoped_lock lock(clipboard->_lock);
 
 	clipboard->clearServerFormats();
+#if defined(WITH_SDL_CLIP_FILES)
+	clipboard->_copies.offerGone();
+#endif
 	/* _system may still hold local clipboard data converted for an earlier server request.
 	 * ClipDataCb converts from _system before asking the server, so left in place it would
 	 * answer the next local paste with that stale local data instead of the new server data. */
@@ -879,10 +927,20 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 
 	const auto offered = localMimeTypes();
 
+	std::string files; /* the ones the user picked, which are on no clipboard here */
+#if defined(WITH_SDL_CLIP_FILES)
+	{
+		ClipboardLockGuard systemlock(_system);
+		std::scoped_lock lock(_lock);
+		if (formatId == ClipboardGetFormatId(_system, s_type_FileGroupDescriptorW))
+			files = _local_files;
+	}
+#endif
+
 	/* The local clipboard still holds what this session received from the server (the
 	 * server asked before our format list reached it). Reading it through SDL would call
 	 * ClipDataCb and ask the server for its own data, so fail the request instead. */
-	if (hasMime(offered, _mime_uuid.c_str()))
+	if (files.empty() && hasMime(offered, _mime_uuid.c_str()))
 	{
 		WLog_Print(_log, WLOG_DEBUG, "local clipboard holds server data, not answering request");
 		return {};
@@ -986,7 +1044,12 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 		 * the channel thread needs the locks to deliver server data. */
 		size_t size = 0;
 		std::shared_ptr<void> sdldata;
-		if (formatId == fileFormatId)
+		if (!files.empty())
+		{
+			sdldata = std::shared_ptr<void>(strdup(files.c_str()), free);
+			size = files.size();
+		}
+		else if (formatId == fileFormatId)
 			sdldata =
 			    std::shared_ptr<void>(cliprdr_file_context_get_local_uri_list(_file, &size), free);
 		if (!sdldata)
@@ -1161,6 +1224,10 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
 #endif
 	ClipboardLockGuard systemlock(clipboard->_system);
 	std::scoped_lock lock(clipboard->_lock);
+#if defined(WITH_SDL_CLIP_FILES)
+	if (clipboard->takeFileList(formatDataResponse))
+		return CHANNEL_RC_OK;
+#endif
 	if (clipboard->_request_queue.empty())
 	{
 		/* The matching request already timed out (see the wait below) and was
@@ -1503,6 +1570,161 @@ const char* CliprdrFormat::formatName() const
 		return nullptr;
 	return _formatName.c_str();
 }
+
+#if defined(WITH_SDL_CLIP_FILES)
+sdlClip* sdlClip::current()
+{
+	return s_files_clip;
+}
+
+sdl::files::Copies& sdlClip::copies()
+{
+	return _copies;
+}
+
+bool sdlClip::takesFiles()
+{
+	std::scoped_lock lock(_lock);
+	return (cliprdr_file_context_remote_get_flags(_file) & CB_STREAM_FILECLIP_ENABLED) != 0;
+}
+
+bool sdlClip::takesHugeFiles()
+{
+	std::scoped_lock lock(_lock);
+	return (cliprdr_file_context_remote_get_flags(_file) & CB_HUGE_FILE_SUPPORT_ENABLED) != 0;
+}
+
+bool sdlClip::isConnected()
+{
+	std::scoped_lock lock(_lock);
+	return _ctx && _sync;
+}
+
+bool sdlClip::offerFiles(const std::vector<sdl::files::Entry>& files,
+                         const std::vector<std::string>& paths, bool jpeg)
+{
+	WINPR_ASSERT(files.size() == paths.size());
+
+	ClipboardLockGuard systemlock(_system);
+	std::scoped_lock lock(_lock);
+	if (!_ctx || !_sync || files.empty())
+		return false;
+
+	clearServerFormats();
+	_copies.offerGone();
+	if (cliprdr_file_context_notify_new_client_format_list(_file) != CHANNEL_RC_OK)
+		return false;
+
+	_local_files = sdl::files::uriList(paths);
+	_copies.picked(files, SDL_GetTicks(), jpeg);
+
+	char name[] = "FileGroupDescriptorW";
+	CLIPRDR_FORMAT format = {};
+	format.formatId = ClipboardRegisterFormat(_system, s_type_FileGroupDescriptorW);
+	format.formatName = name;
+	CLIPRDR_FORMAT_LIST list = {};
+	list.common.msgType = CB_FORMAT_LIST;
+	list.numFormats = 1;
+	list.formats = &format;
+	WINPR_ASSERT(_ctx->ClientFormatList);
+	return _ctx->ClientFormatList(_ctx, &list) == CHANNEL_RC_OK;
+}
+
+/* Only the list of what the server copied: the contents follow when the user saves them */
+void sdlClip::requestFileList()
+{
+	ClipboardLockGuard systemlock(_system);
+	std::scoped_lock lock(_lock);
+	if (!_ctx || !_sync)
+		return;
+	for (const auto& format : _serverFormats)
+	{
+		if (format.formatName() && (strcmp(format.formatName(), s_type_FileGroupDescriptorW) == 0))
+		{
+			_files_generation = cliprdr_file_context_download_generation(_file);
+			std::ignore = SendDataRequest(format.formatId(), s_mime_file_list);
+			return;
+		}
+	}
+}
+
+/* called with the locks held */
+bool sdlClip::takeFileList(const CLIPRDR_FORMAT_DATA_RESPONSE* response)
+{
+	if (_request_queue.empty() || (_request_queue.front().mime() != s_mime_file_list))
+		return false;
+	_request_queue.pop();
+
+	if ((response->common.msgFlags & CB_RESPONSE_OK) == 0)
+	{
+		WLog_Print(_log, WLOG_WARN, "the server did not give the list of its files");
+		return true;
+	}
+	if (_files_generation != cliprdr_file_context_download_generation(_file))
+		return true; /* of an earlier copy */
+
+	auto offer = sdl::files::parseOffer(response->requestedFormatData, response->common.dataLen);
+	offer.generation = _files_generation;
+	WLog_Print(_log, WLOG_DEBUG,
+	           "the server copied %" PRIuz " files, left out: %" PRIuz " folders, %" PRIuz " names",
+	           offer.files.size(), offer.folders, offer.unusable);
+	if (!_copies.offered(std::move(offer), SDL_GetTicks()))
+	{
+		/* Our own files, announced back: the server still reads them from us, but its format
+		 * list made the file context forget them */
+		if (!_local_files.empty())
+			std::ignore = cliprdr_file_context_update_client_data(_file, _local_files.c_str(),
+			                                                      _local_files.size());
+	}
+	return true;
+}
+
+bool sdlClip::saveFiles(
+    const std::string& workDir, std::function<std::optional<uint64_t>()> space,
+    std::function<sdl::files::Place(const std::string& path, const std::string& name)> place,
+    std::function<void()> done)
+{
+	const auto offer = _copies.offer();
+	if (!offer || !_copies.startSaving(SDL_GetTicks()))
+		return false;
+
+	/* startSaving() says that the last one is over, its thread only has to return */
+	if (_save.joinable())
+		_save.join();
+	std::ignore = ResetEvent(_save_cancel);
+
+	sdl::files::Platform platform;
+	platform.space = std::move(space);
+	platform.place = std::move(place);
+	platform.fetch = [this, generation = offer->generation](
+	                     const sdl::files::Entry& file, const std::string& path,
+	                     const sdl::files::Platform::Progress& progress)
+	{
+		return cliprdr_file_context_download_file(
+		    _file, generation, file.index, &file.descriptor, path.c_str(), _save_cancel,
+		    [](void* userdata, UINT32, UINT64 bytes, UINT64)
+		    { (*static_cast<const sdl::files::Platform::Progress*>(userdata))(bytes); },
+		    const_cast<sdl::files::Platform::Progress*>(&progress));
+	};
+	_save = std::thread(
+	    [this, offer = *offer, workDir, platform = std::move(platform), done = std::move(done)]
+	    {
+		    const auto result = sdl::files::save(offer, workDir, platform, [this](uint64_t bytes)
+		                                         { _copies.progress(bytes); });
+		    WLog_Print(_log, WLOG_INFO, "saved %" PRIuz " of %" PRIuz " files [%d]", result.saved,
+		               offer.files.size(), static_cast<int>(result.end));
+		    done();
+		    _copies.saved(result, SDL_GetTicks());
+	    });
+	return true;
+}
+
+void sdlClip::cancelFiles()
+{
+	if (_copies.cancel(SDL_GetTicks()))
+		std::ignore = SetEvent(_save_cancel);
+}
+#endif
 
 #if defined(__EMSCRIPTEN__)
 /* Browser clipboard (text and images). The page calls freerdp_web_clipboard_offer() with what

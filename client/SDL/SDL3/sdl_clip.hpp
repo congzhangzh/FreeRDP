@@ -35,6 +35,11 @@
 #include "sdl_types.hpp"
 #include "sdl_utils.hpp"
 #include "sdl_web_clip_offers.hpp"
+#if defined(WITH_SDL_CLIP_FILES)
+#include <thread>
+
+#include "sdl_clip_files.hpp"
+#endif
 
 /** @brief a clipboard format request */
 class ClipRequest
@@ -197,4 +202,44 @@ class sdlClip
 	bool _reading_server = false;
 	std::string _uuid;
 	std::string _mime_uuid;
+
+#if defined(WITH_SDL_CLIP_FILES)
+	/* The platform has no file clipboard (iOS): the app picks the files to send and the folder
+	 * to save to. All of it is called on the main thread. */
+  public:
+	/** The running session's, nullptr without one */
+	[[nodiscard]] static sdlClip* current();
+
+	[[nodiscard]] sdl::files::Copies& copies();
+	/** the server said that it takes part in copying files */
+	[[nodiscard]] bool takesFiles();
+	/** and files of 2 GB and more */
+	[[nodiscard]] bool takesHugeFiles();
+	/** the channel is there: the user's "Clipboard" switch is on */
+	[[nodiscard]] bool isConnected();
+	/** Offer files to the server, whose name in \p paths is the one the server gets. They must
+	 *  stay until the next offer or the end of the session.
+	 *  @return false when the channel is not ready */
+	[[nodiscard]] bool offerFiles(const std::vector<sdl::files::Entry>& files,
+	                              const std::vector<std::string>& paths, bool jpeg);
+	/** Save what the server offers, on a thread of its own: \p space and \p place are called
+	 *  there and must not wait for the main thread. \p done is called last, there too.
+	 *  @return false when there is nothing to save, or a save is running: then nothing is called */
+	[[nodiscard]] bool saveFiles(
+	    const std::string& workDir, std::function<std::optional<uint64_t>()> space,
+	    std::function<sdl::files::Place(const std::string& path, const std::string& name)> place,
+	    std::function<void()> done);
+	/** The bar's Cancel */
+	void cancelFiles();
+
+  private:
+	void requestFileList();
+	[[nodiscard]] bool takeFileList(const CLIPRDR_FORMAT_DATA_RESPONSE* response);
+
+	sdl::files::Copies _copies;
+	std::string _local_files;     /* text/uri-list of the files offered, guarded by _lock */
+	UINT32 _files_generation = 0; /* of the list that was asked for, guarded by _lock */
+	HANDLE _save_cancel = nullptr;
+	std::thread _save;
+#endif
 };
