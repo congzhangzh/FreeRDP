@@ -31,11 +31,13 @@ class SdlTouch
 	[[nodiscard]] static bool handleEvent(SdlContext* sdl, const SDL_MouseWheelEvent& ev);
 	[[nodiscard]] static bool handleEvent(SdlContext* sdl, const SDL_MouseButtonEvent& ev);
 
+	/** A finger, in the session's pixels for the touch channel, else in the window's pixels */
 	[[nodiscard]] static bool handleEvent(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
 
-  private:
 	/** The server reads fingers itself ([MS-RDPEI]); else they are a mouse (sdl_touch_gestures) */
 	[[nodiscard]] static bool touchChannel(SdlContext* sdl);
+
+  private:
 	[[nodiscard]] static bool gesture(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
 	[[nodiscard]] static bool touchDown(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
 	[[nodiscard]] static bool touchUp(SdlContext* sdl, const SDL_TouchFingerEvent& ev);

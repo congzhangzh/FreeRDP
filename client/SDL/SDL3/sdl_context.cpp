@@ -2073,7 +2073,7 @@ void SdlContext::updateMonitorDataFromOffsets()
 	}
 }
 
-bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects)
+bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects, bool viewOnly)
 {
 	/* the lock first: postDisconnect() says "not connected", then frees the GDI and the
 	 * surface over its buffer under this lock, so a session that ends during a draw is either
@@ -2133,14 +2133,25 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 		const bool moved = _viewChanged || (f.scaleX != _localScale.x) ||
 		                   (f.scaleY != _localScale.y) || (f.offsetX != _localOffset.x) ||
 		                   (f.offsetY != _localOffset.y);
+		if (viewOnly && !moved)
+			return true;
 		_viewChanged = false;
 		_localScale = { f.scaleX, f.scaleY };
 		_localOffset = { f.offsetX, f.offsetY };
+		const bool zoomed = viewOnly || _zoom.enlarged(wholeFit(window, gdi->width, gdi->height),
+		                                               { static_cast<int32_t>(gdi->width),
+		                                                 static_cast<int32_t>(gdi->height) });
 		if (moved && !window.fill())
 			return false;
 		const std::vector<SDL_Rect> all; /* empty: the whole session */
 		const auto& todo = moved ? all : rects;
-		if (sdl::hidpi::isOneToOne(f))
+		if (zoomed)
+		{
+			gpuVideoNotShown("the picture is enlarged");
+			if (!window.drawWhole(surface, _localScale, _localOffset, rects, viewOnly))
+				return false;
+		}
+		else if (sdl::hidpi::isOneToOne(f))
 		{
 			/* the window has the session's size (/size without /dynamic-resolution): pixel
 			 * for pixel at the fit's place, the GPU's video too */
@@ -2182,6 +2193,61 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 sdl::touch::Gestures& SdlContext::touchGestures()
 {
 	return _touchGestures;
+}
+
+SDL_Point SdlContext::touchToSession(SDL_WindowID id, const SDL_FPoint& pos) const
+{
+	float x = pos.x;
+	float y = pos.y;
+	removeScaling(id, x, y);
+	applyMonitorOffset(id, x, y);
+	SDL_Point p{ static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)) };
+	const auto gdi = context()->gdi;
+	if (gdi && (gdi->width > 0) && (gdi->height > 0))
+	{
+		p.x = std::clamp(p.x, 0, static_cast<int>(gdi->width) - 1);
+		p.y = std::clamp(p.y, 0, static_cast<int>(gdi->height) - 1);
+	}
+	return p;
+}
+
+void SdlContext::zoomView(SDL_WindowID id, const SDL_FPoint& from, const SDL_FPoint& to,
+                          float factor)
+{
+	auto* window = getWindowForId(id);
+	const auto gdi = context()->gdi;
+	if (!window || !gdi || !useLocalScale())
+		return;
+	const sdl::view::Size session{ static_cast<int32_t>(gdi->width),
+		                           static_cast<int32_t>(gdi->height) };
+	const auto whole = wholeFit(*window, session.width, session.height);
+	if (_zoom.move(whole, session, fitSize(*window), { from.x, from.y }, { to.x, to.y }, factor))
+	{
+		_zoomDirty = id;
+		_zoomLog = true;
+	}
+}
+
+bool SdlContext::flushZoom()
+{
+	if (_zoomDirty != 0)
+	{
+		/* a phone tells 120 places a second for each finger: only the newest is drawn */
+		if (SDL_HasEvent(SDL_EVENT_FINGER_MOTION))
+			return true;
+		auto* window = getWindowForId(_zoomDirty);
+		_zoomDirty = 0;
+		if (window && !drawToWindow(*window, {}, true))
+			return false;
+	}
+	if (_zoomLog && _touchGestures.idle())
+	{
+		_zoomLog = false;
+		WLog_Print(_log, WLOG_INFO, "zoom: %.2f pixels per session pixel, the picture at %.0f,%.0f",
+		           static_cast<double>(_localScale.x), static_cast<double>(_localOffset.x),
+		           static_cast<double>(_localOffset.y));
+	}
+	return true;
 }
 
 bool SdlContext::toggleScreenKeyboard(SDL_WindowID id)
@@ -3153,7 +3219,13 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
 
 bool SdlContext::handleEvent(const SDL_TouchFingerEvent& ev)
 {
-	if (!getWindowForId(ev.windowID))
+	return handleFinger(ev) && flushZoom();
+}
+
+bool SdlContext::handleFinger(const SDL_TouchFingerEvent& ev)
+{
+	auto* window = getWindowForId(ev.windowID);
+	if (!window)
 		return true;
 	SDL_Event copy{};
 	copy.tfinger = ev;
@@ -3162,21 +3234,27 @@ bool SdlContext::handleEvent(const SDL_TouchFingerEvent& ev)
 	/* in the window's pixels, as the bar lays itself out */
 	if (topBarFinger(ev, copy.tfinger.x, copy.tfinger.y))
 		return true;
-	removeScaling(ev.windowID, copy.tfinger.dx, copy.tfinger.dy, true);
-	removeScaling(ev.windowID, copy.tfinger.x, copy.tfinger.y);
-	applyMonitorOffset(copy.tfinger.windowID, copy.tfinger.x, copy.tfinger.y);
-	/* the gestures' distances are a finger's, in points: the session's pixels per point */
-	if (auto* window = getWindowForId(ev.windowID))
+	if (SdlTouch::touchChannel(this))
 	{
-		float ppx = SDL_GetWindowPixelDensity(window->window());
-		float ppy = 0.0F;
-		if (ppx <= 0.0F)
-			ppx = 1.0F;
-		removeScaling(ev.windowID, ppx, ppy, true);
-		sdl::touch::Config config;
-		config.pixelsPerPoint = (ppx > 0.0F) ? ppx : 1.0F;
-		_touchGestures.setConfig(config);
+		removeScaling(ev.windowID, copy.tfinger.dx, copy.tfinger.dy, true);
+		removeScaling(ev.windowID, copy.tfinger.x, copy.tfinger.y);
+		applyMonitorOffset(copy.tfinger.windowID, copy.tfinger.x, copy.tfinger.y);
+		return SdlTouch::handleEvent(this, copy.tfinger);
 	}
+	/* The gestures read the window's pixels: the session's move under the fingers while they
+	 * zoom. Their distances are a finger's, in points: the window's pixels per point. */
+	sdl::touch::Config config;
+	const float density = SDL_GetWindowPixelDensity(window->window());
+	config.pixelsPerPoint = (density > 0.0F) ? density : 1.0F;
+	const auto gdi = context()->gdi;
+	if (sdl::hidpi::onMobile && gdi && useLocalScale())
+	{
+		const sdl::view::Size session{ static_cast<int32_t>(gdi->width),
+			                           static_cast<int32_t>(gdi->height) };
+		config.zoom = true;
+		config.enlarged = _zoom.enlarged(wholeFit(*window, session.width, session.height), session);
+	}
+	_touchGestures.setConfig(config);
 	return SdlTouch::handleEvent(this, copy.tfinger);
 }
 
@@ -3364,13 +3442,15 @@ void SdlContext::removeLocalScaling(float& x, float& y, bool delta) const
 {
 	if (!useLocalScale())
 		return;
+	sdl::hidpi::Fit shown{ _localScale.x, _localScale.y, 0.0f, 0.0f };
 	if (!delta)
 	{
-		x -= _localOffset.x;
-		y -= _localOffset.y;
+		shown.offsetX = _localOffset.x;
+		shown.offsetY = _localOffset.y;
 	}
-	x /= _localScale.x;
-	y /= _localScale.y;
+	const auto p = sdl::view::toSession(shown, { x, y });
+	x = p.x;
+	y = p.y;
 }
 
 void SdlContext::removeScaling(SDL_WindowID id, float& x, float& y, bool delta) const
@@ -3504,13 +3584,19 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
 	}
 
 	if (!isConnected())
+	{
+		/* a finger lifted while the connection is made again is never told: none is down */
+		if ((ev.type >= SDL_EVENT_FINGER_DOWN) && (ev.type <= SDL_EVENT_FINGER_CANCELED))
+			std::ignore = _touchGestures.cancel();
 		return true;
+	}
 
 	switch (ev.type)
 	{
 		case SDL_EVENT_FINGER_DOWN:
 		case SDL_EVENT_FINGER_UP:
 		case SDL_EVENT_FINGER_MOTION:
+		case SDL_EVENT_FINGER_CANCELED:
 		{
 			const auto& cev = ev.tfinger;
 			return handleEvent(cev);
@@ -3797,13 +3883,10 @@ bool SdlContext::useLocalScale() const
 	return drawMode() != sdl::hidpi::Draw::Mapped;
 }
 
-sdl::hidpi::Fit SdlContext::localFit(SdlWindow& window, int32_t sessionWidth,
-                                     int32_t sessionHeight) const
+sdl::view::Size SdlContext::fitSize(SdlWindow& window)
 {
-	/* the whole session in the window, the aspect kept and centred (/sdl-view:fit; in the
-	 * browser the canvas following the page, setResizeable), or stretched (/smart-sizing).
-	 * On a desktop in the window's real pixels: under /sdl-hidpi:scale:N rect() is the
-	 * session's size the window asks for, not what it has. */
+	/* On a desktop the window's real pixels: under /sdl-hidpi:scale:N rect() is the session's
+	 * size the window asks for, not what it has. */
 	const auto size = window.rect();
 	auto fitW = size.w;
 	auto fitH = size.h;
@@ -3817,8 +3900,25 @@ sdl::hidpi::Fit SdlContext::localFit(SdlWindow& window, int32_t sessionWidth,
 			fitH = ph;
 		}
 	}
-	return sdl::hidpi::fit(sessionWidth, sessionHeight, fitW, fitH,
+	return { fitW, fitH };
+}
+
+sdl::hidpi::Fit SdlContext::wholeFit(SdlWindow& window, int32_t sessionWidth,
+                                     int32_t sessionHeight) const
+{
+	/* the whole session in the window, the aspect kept and centred (/sdl-view:fit; in the
+	 * browser the canvas following the page, setResizeable), or stretched (/smart-sizing) */
+	const auto size = fitSize(window);
+	return sdl::hidpi::fit(sessionWidth, sessionHeight, size.width, size.height,
 	                       drawMode() == sdl::hidpi::Draw::Fit);
+}
+
+sdl::hidpi::Fit SdlContext::localFit(SdlWindow& window, int32_t sessionWidth,
+                                     int32_t sessionHeight) const
+{
+	/* with the phone's zoom: the drawing and the taps both go by it */
+	return _zoom.apply(wholeFit(window, sessionWidth, sessionHeight),
+	                   { sessionWidth, sessionHeight }, fitSize(window));
 }
 
 /* Mainloop timer, so it runs on the RDP thread: the main thread must not send a PDU itself (a

@@ -19,13 +19,15 @@
 
 #include "sdl_touch_gestures.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace sdl::touch
 {
 	bool Action::operator==(const Action& other) const
 	{
-		return (kind == other.kind) && (x == other.x) && (y == other.y) && (delta == other.delta);
+		return (kind == other.kind) && (x == other.x) && (y == other.y) && (delta == other.delta) &&
+		       (fromX == other.fromX) && (fromY == other.fromY) && (factor == other.factor);
 	}
 
 	Gestures::Gestures(Config config) : _config(config)
@@ -66,9 +68,38 @@ namespace sdl::touch
 	{
 		Action a;
 		a.kind = kind;
-		a.x = static_cast<int32_t>(std::lround(p.x));
-		a.y = static_cast<int32_t>(std::lround(p.y));
+		a.x = p.x;
+		a.y = p.y;
 		return a;
+	}
+
+	/* the distance of two fingers; a hand's width of noise apart they would zoom wildly */
+	float Gestures::spread() const
+	{
+		if (_fingers.size() != 2)
+			return 0.0F;
+		const auto& a = _fingers.begin()->second;
+		const auto& b = _fingers.rbegin()->second;
+		return std::max(std::hypot(a.x - b.x, a.y - b.y),
+		                _config.leastSpreadPoints * _config.pixelsPerPoint);
+	}
+
+	/* the fingers on the screen changed: what they do next counts from where they are */
+	void Gestures::startPair()
+	{
+		_scrollFrom = centroid();
+		_spread = spread();
+		_spreadStart = _spread;
+		_pinching = false;
+		_moved.clear();
+	}
+
+	void Gestures::startDrag(std::vector<Action>& out, Point to)
+	{
+		_state = State::Drag;
+		out.push_back(at(Action::Kind::Move, _start));
+		out.push_back(at(Action::Kind::LeftDown, _start));
+		out.push_back(at(Action::Kind::Move, to));
 	}
 
 	std::vector<Action> Gestures::down(int64_t finger, float x, float y, uint64_t now)
@@ -85,24 +116,40 @@ namespace sdl::touch
 				_startMs = now;
 				_most = 1;
 				_scrolled = false;
+				_pair = Pair::None;
 				break;
 			case State::Press:
 				/* a second finger before the first moved: two fingers, a scroll or a tap */
 				_state = State::Multi;
-				_scrollFrom = centroid();
+				startPair();
 				_wheelRest = 0.0F;
 				_hwheelRest = 0.0F;
 				break;
 			case State::Multi:
 				/* a third finger: the scroll restarts from the new centre */
-				_scrollFrom = centroid();
+				startPair();
+				break;
+			case State::Done:
+				/* one finger stayed after a zoom and the other is back: the zoom goes on */
+				if ((_pair == Pair::View) && (_fingers.size() == 2))
+				{
+					_state = State::Multi;
+					startPair();
+				}
 				break;
 			case State::Drag:
-			case State::Done:
 				/* the drag keeps its one finger; others are ignored */
 				break;
 		}
 		return out;
+	}
+
+	static Action amount(Action::Kind kind, int32_t delta)
+	{
+		Action a;
+		a.kind = kind;
+		a.delta = delta;
+		return a;
 	}
 
 	void Gestures::scroll(std::vector<Action>& out)
@@ -126,9 +173,83 @@ namespace sdl::touch
 		_wheelRest -= static_cast<float>(wheel);
 		_hwheelRest -= static_cast<float>(hwheel);
 		if (wheel != 0)
-			out.push_back(Action{ Action::Kind::Wheel, 0, 0, wheel });
+			out.push_back(amount(Action::Kind::Wheel, wheel));
 		if (hwheel != 0)
-			out.push_back(Action{ Action::Kind::HWheel, 0, 0, hwheel });
+			out.push_back(amount(Action::Kind::HWheel, hwheel));
+	}
+
+	/* two fingers zoom and move the picture: what was between them stays between them */
+	void Gestures::view(std::vector<Action>& out)
+	{
+		const auto c = centroid();
+		const float d = spread();
+		/* moving it, the fingers' distance trembles: it zooms from a finger's slop on */
+		if (!_pinching && (std::fabs(d - _spreadStart) >= slop()))
+		{
+			_pinching = true;
+			_spread = d;
+		}
+		Action a = at(Action::Kind::View, c);
+		a.fromX = _scrollFrom.x;
+		a.fromY = _scrollFrom.y;
+		a.factor = (_pinching && (_spread > 0.0F)) ? (d / _spread) : 1.0F;
+		if (_pinching)
+			_spread = d;
+		_scrollFrom = c;
+		if ((a.x != a.fromX) || (a.y != a.fromY) || (a.factor != 1.0F))
+			out.push_back(a);
+	}
+
+	/* two fingers moved, both where they are now */
+	void Gestures::pair(std::vector<Action>& out)
+	{
+		_moved.clear();
+		if (!_config.zoom)
+		{
+			scroll(out);
+			return;
+		}
+		if (_fingers.size() != 2)
+			return;
+		const auto c = centroid();
+		const float move = std::hypot(c.x - _scrollFrom.x, c.y - _scrollFrom.y);
+		const float pinch = std::fabs(spread() - _spreadStart);
+		switch (_pair)
+		{
+			case Pair::None:
+				if (std::max(move, pinch) < slop())
+					return;
+				_scrolled = true;
+				if (!_config.enlarged && (pinch <= move))
+				{
+					_pair = Pair::Scroll;
+					scroll(out);
+					return;
+				}
+				_pair = Pair::View;
+				/* from here on: the picture does not jump by the slop */
+				_pinching = pinch > move;
+				_scrollFrom = c;
+				_spread = spread();
+				if (!_pinching)
+					_spreadStart = _spread;
+				return;
+			case Pair::Scroll:
+				/* scrolling, the fingers then clearly go apart or together: a zoom after all */
+				if (pinch < (4.0F * slop()))
+				{
+					scroll(out);
+					return;
+				}
+				_pair = Pair::View;
+				_pinching = true;
+				_scrollFrom = c;
+				_spread = spread();
+				return;
+			case Pair::View:
+				view(out);
+				return;
+		}
 	}
 
 	std::vector<Action> Gestures::motion(int64_t finger, float x, float y, uint64_t now)
@@ -137,31 +258,33 @@ namespace sdl::touch
 		auto it = _fingers.find(finger);
 		if (it == _fingers.end())
 			return out;
+		/* The fingers of one moment come one event after the other: two that go down together,
+		 * one looked at before the other, seem to part. They are looked at when each has moved,
+		 * or when one moves again (the other rests). */
+		if ((_state == State::Multi) && (_moved.count(finger) != 0))
+			pair(out);
 		it->second = Point{ x, y };
 		switch (_state)
 		{
 			case State::Press:
-				if (std::hypot(x - _start.x, y - _start.y) >= slop())
-				{
-					/* moved: a drag from where the finger went down */
-					_state = State::Drag;
-					out.push_back(at(Action::Kind::Move, _start));
-					out.push_back(at(Action::Kind::LeftDown, _start));
-					out.push_back(at(Action::Kind::Move, Point{ x, y }));
-				}
+				/* moved: a drag from where the finger went down */
+				if ((std::hypot(x - _start.x, y - _start.y) >= slop()) &&
+				    (!_config.zoom || ((now - _startMs) >= _config.dragDelayMs)))
+					startDrag(out, Point{ x, y });
 				break;
 			case State::Drag:
 				if (finger == _first)
 					out.push_back(at(Action::Kind::Move, Point{ x, y }));
 				break;
 			case State::Multi:
-				scroll(out);
+				_moved.insert(finger);
+				if (_moved.size() >= _fingers.size())
+					pair(out);
 				break;
 			case State::Idle:
 			case State::Done:
 				break;
 		}
-		(void)now;
 		return out;
 	}
 
@@ -175,6 +298,14 @@ namespace sdl::touch
 		switch (_state)
 		{
 			case State::Press:
+				/* a quick flick, over before the drag's delay */
+				if (std::hypot(x - _start.x, y - _start.y) >= slop())
+				{
+					startDrag(out, Point{ x, y });
+					out.push_back(at(Action::Kind::LeftUp, Point{ x, y }));
+					_state = State::Done;
+					break;
+				}
 				/* lifted without moving: a tap, or a long press */
 				out.push_back(at(Action::Kind::Move, _start));
 				if ((now - _startMs) >= _config.longPressMs)
@@ -195,7 +326,7 @@ namespace sdl::touch
 				}
 				break;
 			case State::Multi:
-				scroll(out);
+				pair(out);
 				/* the first finger lifted ends the gesture: a tap when nothing scrolled */
 				if (!_scrolled && ((now - _startMs) <= _config.multiTapMs))
 				{
@@ -205,7 +336,7 @@ namespace sdl::touch
 						out.push_back(at(Action::Kind::RightClick, _start));
 					}
 					else if (_most == 3)
-						out.push_back(Action{ Action::Kind::Keyboard, 0, 0, 0 });
+						out.push_back(amount(Action::Kind::Keyboard, 0));
 				}
 				_state = State::Done;
 				break;
