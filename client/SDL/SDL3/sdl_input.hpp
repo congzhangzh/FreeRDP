@@ -70,9 +70,12 @@ class sdlInput
 
 	/** Every key and button the server holds down goes up (the app is left) */
 	[[nodiscard]] bool letGo();
-	/** A phone's hardware keyboard held down: when its next repeat is due, and sending it */
+	/** A key held on a phone (its hardware keyboard or the key row): when its next repeat is due,
+	 * and sending it */
 	[[nodiscard]] std::optional<uint64_t> repeatDue() const;
 	[[nodiscard]] bool repeatTick(uint64_t now);
+	/** A key of the key row went down or up: held, it repeats as well */
+	void rowKey(uint32_t code, bool down, uint64_t now);
 
 	[[nodiscard]] static BOOL keyboard_set_indicators(rdpContext* context, UINT16 led_flags);
 	[[nodiscard]] static BOOL keyboard_set_ime_status(rdpContext* context, UINT16 imeId,

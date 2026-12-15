@@ -2587,12 +2587,14 @@ bool SdlContext::sendRow(const std::vector<sdl::keys::Event>& events)
 	bool rc = true;
 	for (const auto& e : events)
 	{
+		_input.rowKey(e.code, e.down, SDL_GetTicks());
 		if (isConnected())
 			rc &= sdl::utils::inputSent(
 			    context(), _log,
 			    freerdp_input_send_keyboard_event_ex(context()->input, e.down, FALSE, e.code),
 			    "key row");
 	}
+	fingerSchedule();
 #if defined(SDL_PLATFORM_IOS)
 	sdl::ios::keyRowLit(_keyRow.lit());
 #endif
@@ -3828,6 +3830,9 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
 {
 	SDL_Event copy = {};
 	copy.button = ev;
+	/* AssistiveTouch may have been switched meanwhile; a release follows its press */
+	if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+		mouseChanged();
 	if (_mouseSlides || _mouseFingers)
 	{
 		if (!_mousePressed)
@@ -4342,6 +4347,10 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
 		}
 		case SDL_EVENT_WILL_ENTER_BACKGROUND:
 			return letGo();
+		case SDL_EVENT_MOUSE_REMOVED:
+		case SDL_EVENT_KEYBOARD_REMOVED:
+			/* gone with a key or button down: nobody tells its release */
+			return !sdl::hidpi::onMobile || letGo();
 #if SDL_VERSION_ATLEAST(3, 4, 0)
 		case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN:
 			return sendRow(_keyRow.release());

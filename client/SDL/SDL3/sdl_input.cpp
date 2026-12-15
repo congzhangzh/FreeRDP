@@ -953,6 +953,14 @@ std::optional<uint64_t> sdlInput::repeatDue() const
 	return _repeat.deadline();
 }
 
+void sdlInput::rowKey(uint32_t code, bool down, uint64_t now)
+{
+	if (down)
+		_repeat.down(code, now);
+	else
+		_repeat.up(code);
+}
+
 bool sdlInput::repeatTick(uint64_t now)
 {
 	const auto key = _repeat.tick(now);
