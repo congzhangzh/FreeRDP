@@ -271,6 +271,16 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL CameraDevice* ecam_dev_create(CameraPlugin* ecam, const char* deviceId,
                                             const char* deviceName);
 
+/**
+ * @brief For a request-driven HAL whose capture ended by itself (permission refused, the camera
+ * taken away): answers the sample requests that wait with \b code, so that the server's program
+ * gets an error instead of waiting for ever. The next request starts the capture again
+ * (StartStream), or gets that call's error.
+ * Call it where samples are delivered from, while the stream's device is valid.
+ */
+FREERDP_LOCAL void ecam_dev_capture_lost(CameraDevice* dev, size_t streamIndex,
+                                         CAM_ERROR_CODE code);
+
 /* video encoding interface */
 WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL ecam_encoder_context_init(CameraDeviceStream* stream);
 

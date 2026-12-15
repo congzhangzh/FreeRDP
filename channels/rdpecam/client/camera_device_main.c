@@ -322,6 +322,36 @@ out:
 	return ret;
 }
 
+void ecam_dev_capture_lost(CameraDevice* dev, size_t streamIndex, CAM_ERROR_CODE code)
+{
+	WINPR_ASSERT(dev);
+
+	if (streamIndex >= ECAM_DEVICE_MAX_STREAMS)
+		return;
+
+	CameraDeviceStream* stream = &dev->streams[streamIndex];
+
+	EnterCriticalSection(&stream->lock);
+	const LONG waiting = stream->streaming ? stream->samplesRequested : 0;
+	GENERIC_CHANNEL_CALLBACK* hchannel = stream->hSampleReqChannel;
+	stream->captureRunning = FALSE;
+	stream->samplesRequested = 0;
+	stream->haveSample = FALSE;
+	LeaveCriticalSection(&stream->lock);
+
+	WLog_WARN(TAG, "Capture ended by itself: %" PRId32 " waiting sample requests get an error",
+	          (INT32)waiting);
+	for (LONG x = 0; x < waiting; x++)
+	{
+		const UINT rc = ecam_dev_send_sample_error_response(dev, hchannel, streamIndex, code);
+		if (rc != CHANNEL_RC_OK)
+		{
+			WLog_WARN(TAG, "Sample error response failed: %" PRIu32, rc);
+			break;
+		}
+	}
+}
+
 static void ecam_dev_stop_stream(CameraDevice* dev, size_t streamIndex)
 {
 	WINPR_ASSERT(dev);
