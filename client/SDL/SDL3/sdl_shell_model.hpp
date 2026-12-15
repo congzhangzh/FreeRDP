@@ -192,11 +192,12 @@ namespace sdl::shell
 	 * WebTransport on one port. On false, why says what is wrong (a word() key). */
 	[[nodiscard]] bool parseLink(const std::string& text, Bookmark& bookmark, std::string& why);
 
-	/** The command line of a connection (without the program name). The certificate is
-	 * checked before the user name or password leaves the phone: with a pin only that
-	 * certificate passes; without one the first is trusted (tofu) and a changed one is refused.
-	 * No deny: the client's own certificate callbacks refuse, never ask, and say why with the
-	 * SHA-256 the server showed (deny would refuse before them, without a word). */
+	/** The command line of a connection (without the program name). The certificate is checked
+	 * before the password leaves the phone (over QUIC before the user name too; over TCP RDP's
+	 * first packet names the user, before TLS): with a pin only that certificate passes, without
+	 * one the client asks the user on the first connection. No tofu (it would trust the first one
+	 * unasked) and no deny: both answer ahead of the client's own certificate callbacks, which
+	 * ask, or refuse and say why with the SHA-256 the server showed. */
 	[[nodiscard]] std::vector<std::string> args(const Bookmark& bookmark,
 	                                            const std::string& password);
 

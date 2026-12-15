@@ -1,4 +1,4 @@
-/* The iPhone app's words: written by make-strings.v2.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v4.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "1 modification non enregistrée";
 "About" = "À propos";
@@ -22,6 +22,7 @@
 "Empty connection" = "Connexion vide";
 "Enter a host to connect to." = "Saisissez l'hôte auquel se connecter.";
 "Enter a name or a host first." = "Saisissez d'abord un nom ou un hôte.";
+"Fingerprint (SHA-256)" = "Empreinte (SHA-256)";
 "Forget" = "Oublier";
 "Graphics codec" = "Codec graphique";
 "Host" = "Hôte";
@@ -52,6 +53,10 @@
 "The password was not saved.\n\n{error}" = "Le mot de passe n'a pas été enregistré.\n\n{error}";
 "The server did not accept the password for {user} on {name}.\nTry another one:" = "Le serveur n'a pas accepté le mot de passe de {user} sur {name}.\nEssayez-en un autre :";
 "The server's certificate SHA-256 (optional)" = "SHA-256 du certificat du serveur (facultatif)";
+"This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it." = "Ce téléphone ne connaît pas encore ce serveur. Avant de lui faire confiance, comparez cette empreinte à celle que le serveur affiche.";
 "Transport" = "Transport";
+"Trust and remember" = "Faire confiance et mémoriser";
+"Trust this server?" = "Faire confiance à ce serveur ?";
 "User" = "Utilisateur";
+"Your password was not sent." = "Votre mot de passe n'a pas été envoyé.";
 "{count} unsaved changes" = "{count} modifications non enregistrées";

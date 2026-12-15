@@ -678,16 +678,16 @@ namespace sdl::shell
 		const std::string form = pick(
 		    lang,
 		    "The server showed a certificate other than the one pinned for it (its SHA-256: "
-		    "{sha}). Nothing was sent to it. If its certificate changed on purpose, paste its new "
-		    "ready link.",
+		    "{sha}). Your password was not sent. If its certificate changed on purpose, paste "
+		    "its new ready link.",
 		    { "服务器出示的证书不是为它固定的那个（其 SHA-256："
-		      "{sha}）。没有向它发送任何内容。如果它的证书是有意更换的，请粘贴它新的就绪链接。",
+		      "{sha}）。密码没有发送。如果它的证书是有意更换的，请粘贴它新的就绪链接。",
 		      "サーバーが示した証明書は、固定された証明書ではありません(そのSHA-256: "
-		      "{sha})。何も送信していません。証明書を意図して変えた場合は、新しい準備済みリンクを"
-		      "貼り付けてください。",
+		      "{sha})。パスワードは送信されていません。"
+		      "証明書を意図して変えた場合は、新しい準備済みリンクを貼り付けてください。",
 		      "Le serveur a présenté un autre certificat que celui épinglé pour lui (son SHA-256 : "
-		      "{sha}). Rien ne lui a été envoyé. Si son certificat a changé volontairement, collez "
-		      "son nouveau lien prêt." });
+		      "{sha}). Votre mot de passe n'a pas été envoyé. Si son certificat a changé "
+		      "volontairement, collez son nouveau lien prêt." });
 		return replaced(form, "{sha}", sha256);
 	}
 
@@ -696,17 +696,17 @@ namespace sdl::shell
 		const std::string form = pick(
 		    lang,
 		    "The server's certificate changed since it was first trusted (SHA-256 then: {was}; "
-		    "now: {now}). Nothing was sent to it. If it changed on purpose, paste its ready link, "
+		    "now: {now}). Your password was not sent. If it changed on purpose, paste its ready link, "
 		    "which carries the new one.",
 		    { "服务器的证书自首次信任以来已经改变（当时的 SHA-256：{was}；现在："
-		      "{now}）。没有向它发送任何内容。如果是有意更换的，请粘贴它的就绪链接，其中带有新的"
+		      "{now}）。密码没有发送。如果是有意更换的，请粘贴它的就绪链接，其中带有新的"
 		      "证书。",
 		      "サーバーの証明書が、最初に信頼したときから変わっています(当時のSHA-256: "
 		      "{was}、現在: "
-		      "{now})。何も送信していません。意図して変えた場合は、新しい証明書を含む準備済みリン"
+		      "{now})。パスワードは送信されていません。意図して変えた場合は、新しい証明書を含む準備済みリン"
 		      "クを貼り付けてください。",
 		      "Le certificat du serveur a changé depuis la première confiance (SHA-256 alors : "
-		      "{was} ; maintenant : {now}). Rien ne lui a été envoyé. S'il a changé "
+		      "{was} ; maintenant : {now}). Votre mot de passe n'a pas été envoyé. S'il a changé "
 		      "volontairement, collez son lien prêt, qui porte le nouveau." });
 		return replaced(replaced(form, "{was}", was), "{now}", now);
 	}
@@ -807,8 +807,6 @@ namespace sdl::shell
 			out.push_back("/p:" + password);
 		if (!bookmark.pin.empty())
 			out.push_back("/cert:fingerprint:sha256:" + bookmark.pin);
-		else
-			out.emplace_back("/cert:tofu");
 		out.push_back(std::string("/transport:") + modeWord(bookmark.transport));
 		/* the ticked codecs and nothing else: the list is kept, never swapped for another
 		 * codec (the desktop's +gfx-codec-strict) */

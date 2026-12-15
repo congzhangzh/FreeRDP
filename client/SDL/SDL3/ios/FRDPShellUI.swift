@@ -42,6 +42,12 @@ final class FRDPShellUI: NSObject, FRDPShellUIMaker {
 	static func makeShellController() -> UIViewController {
 		UIHostingController(rootView: ConnectionsView())
 	}
+
+	static func makeCertificateController(
+		_ server: String, sha256: String, answer: @escaping (Bool) -> Void
+	) -> UIViewController {
+		UIHostingController(rootView: CertificateView(server: server, sha256: sha256, answer: answer))
+	}
 }
 
 typealias Fields = [String: String]
@@ -385,6 +391,50 @@ struct PasswordSheet: View {
 	func start() {
 		dismiss()
 		shell.start(fields, password)
+	}
+}
+
+/* The first connection to a server: its name and its certificate's SHA-256. The password waits
+ * for the answer. No swipe closes it, so leaving it always is an answer. */
+struct CertificateView: View {
+	let server: String
+	let sha256: String
+	let answer: (Bool) -> Void
+
+	/* 8 groups of 8 digits: what the eye can compare */
+	var grouped: String {
+		stride(from: 0, to: sha256.count, by: 8).map { i in
+			String(sha256.dropFirst(i).prefix(8))
+		}.joined(separator: " ")
+	}
+
+	var body: some View {
+		NavigationStack {
+			Form {
+				Section {
+					Text(server).font(.headline).textSelection(.enabled)
+				} footer: {
+					Text(
+						T("This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it.")
+					)
+				}
+				Section(T("Fingerprint (SHA-256)")) {
+					Text(grouped).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+				}
+				Section {
+					Button(T("Trust and remember")) { answer(true) }
+				} footer: {
+					Text(T("Your password was not sent."))
+				}
+			}
+			.navigationTitle(T("Trust this server?"))
+			.navigationBarTitleDisplayMode(.inline)
+			.toolbar {
+				ToolbarItem(placement: .cancellationAction) {
+					Button(T("Cancel")) { answer(false) }
+				}
+			}
+		}
 	}
 }
 
