@@ -41,6 +41,11 @@ set(TEST_SHADOW_HEVC_SRCS "")
 if(WITH_GFX_AZURE)
   list(APPEND ${MODULE_PREFIX}_TESTS TestShadowGfxHevcCaps.c)
   set(TEST_SHADOW_HEVC_SRCS ../shadow_gfx_caps.c)
+  # a session's encoder; its stand-ins for the server's functions clash with a static library
+  if(BUILD_SHARED_LIBS)
+    list(APPEND ${MODULE_PREFIX}_TESTS TestShadowEncoderFree.c)
+    list(APPEND TEST_SHADOW_HEVC_SRCS ../shadow_encoder.c)
+  endif()
 endif()
 # AV1 and AV2: the confirm's 10-bit bit, never an echo of the client's
 if(WITH_GFX_AV1 OR WITH_GFX_AV2)
