@@ -65,6 +65,9 @@ typedef NSDictionary<NSString *, NSString *> FRDPFields;
 /** The fields' "gfx" and "gfx_order" for these rows */
 + (FRDPFields *)codecFieldsOf:(NSArray<FRDPFields *> *)rows NS_SWIFT_NAME(codecFields(of:));
 
+/** Whether this build can send the phone's cameras to the remote desktop */
++ (BOOL)hasCamera NS_SWIFT_NAME(hasCamera());
+
 /** The transport modes (their words: auto, quic, tcp+udp, tcp), and for each its name, its gray
  *  help line and why this build refuses it ("" when it does not), in the user's language */
 + (NSArray<NSString *> *)transportModes NS_SWIFT_NAME(transportModes());

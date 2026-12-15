@@ -263,6 +263,7 @@ static int checkArgs()
 	CHECK(has(a, "+clipboard"));
 	CHECK(has(a, "/sound"));
 	CHECK(!has(a, "/microphone"));
+	CHECK(!hasPrefix(a, "/dvc:rdpecam"));
 	CHECK(!hasPrefix(a, "/log-level:"));
 	/* the Screens menu is this phone's own view, and starts with the last pick */
 	CHECK(has(a, "/sdl-screen:all"));
@@ -275,6 +276,7 @@ static int checkArgs()
 	b.clipboard = false;
 	b.sound = false;
 	b.microphone = true;
+	b.camera = true;
 	b.logLevel = "DEBUG";
 	a = args(b, "");
 	CHECK(has(a, "/sdl-finger:pointer") && !has(a, "/sdl-finger:touch"));
@@ -283,6 +285,7 @@ static int checkArgs()
 	CHECK(has(a, "-clipboard"));
 	CHECK(!has(a, "/sound"));
 	CHECK(has(a, "/microphone"));
+	CHECK(has(a, "/dvc:rdpecam") == thisBuild().camera);
 	CHECK(has(a, "/log-level:DEBUG"));
 	CHECK(has(a, "/sdl-screen:2") && !has(a, "/sdl-screen:all"));
 	return 0;
@@ -407,6 +410,7 @@ static int checkFields()
 	a.stats = true;
 	a.clipboard = false;
 	a.microphone = true;
+	a.camera = true;
 	a.logLevel = "WARN";
 	a.rememberPassword = false;
 	a.screen = 2;
@@ -426,7 +430,7 @@ static int checkFields()
 	CHECK(back.pin == kPin);
 	CHECK(back.transport == Transport::TcpUdp);
 	CHECK(back.domain == "LAB");
-	CHECK(back.stats && !back.clipboard && back.sound && back.microphone);
+	CHECK(back.stats && !back.clipboard && back.sound && back.microphone && back.camera);
 	CHECK(back.logLevel == "WARN");
 	CHECK(!back.rememberPassword);
 	CHECK((back.screen == 2) && (fields.at("screen") == "2"));
@@ -445,7 +449,7 @@ static int checkFields()
 	CHECK(back.pin.empty());
 	/* saved before the codec list: the Default order; the switches keep their defaults */
 	CHECK(orderWord(back.codecs) == orderWord(defaultCodecs(thisBuild())));
-	CHECK(!back.stats && back.clipboard && back.sound && !back.microphone);
+	CHECK(!back.stats && back.clipboard && back.sound && !back.microphone && !back.camera);
 	CHECK(back.logLevel == "(default)");
 	CHECK(back.rememberPassword);
 	CHECK(back.screen == 0);

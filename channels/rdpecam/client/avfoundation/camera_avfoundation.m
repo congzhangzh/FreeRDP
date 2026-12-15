@@ -27,7 +27,16 @@
 
 #define CAM_AVFOUNDATION_MEDIA_FORMAT CAM_MEDIA_FORMAT_NV12
 
-/* Prompt on first channel use; AVFoundation withholds camera frames until consent. */
+/* A phone's user just has to know why the remote program shows no picture: the app says it. */
+static void cam_avfoundation_tell_refused(void)
+{
+#if !TARGET_OS_OSX
+	[[NSNotificationCenter defaultCenter] postNotificationName:@RDPECAM_REFUSED_NOTIFICATION
+	                                                    object:nil];
+#endif
+}
+
+/* Prompt on first use; AVFoundation withholds camera frames until consent. */
 WINPR_ATTR_NODISCARD
 static BOOL cam_avfoundation_request_access(void)
 {
@@ -55,7 +64,10 @@ static BOOL cam_avfoundation_request_access(void)
 			[AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
 			                         completionHandler:^(BOOL granted) {
 				                         if (!granted)
+				                         {
 					                         WLog_WARN(TAG, "Camera access denied by user");
+					                         cam_avfoundation_tell_refused();
+				                         }
 				                         atomic_store(&pending, false);
 			                         }];
 		}
@@ -444,9 +456,13 @@ static UINT cam_avfoundation_enumerate(ICamHal *hal, ICamHalEnumCallback callbac
 	 * no camera access, so it asks for none (nothing captures) */
 	@autoreleasepool
 	{
+#if TARGET_OS_OSX
 		/* Request permission when the server first enumerates cameras. */
 		if (channel && !cam_avfoundation_request_access())
 			return 0;
+#endif
+		/* iOS: servers enumerate at connect, and naming the cameras needs no permission. So the
+		 * question comes with the first stream, when the user opened a program that uses one. */
 		NSMutableArray<AVCaptureDeviceType> *types =
 		    [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
 #if TARGET_OS_OSX
@@ -628,7 +644,10 @@ static CAM_ERROR_CODE cam_avfoundation_start(ICamHal *hal, CameraDevice *device,
 		    !mediaType->FrameRateNumerator || !mediaType->FrameRateDenominator)
 			return CAM_ERROR_CODE_InvalidMediaType;
 		if (!cam_avfoundation_request_access())
+		{
+			cam_avfoundation_tell_refused();
 			return CAM_ERROR_CODE_OperationNotSupported;
+		}
 		FreeRDPCameraAVFoundation *context = cam_avfoundation_context(hal);
 		NSString *key = @(device->deviceId);
 		AVCaptureDevice *camera = nil;

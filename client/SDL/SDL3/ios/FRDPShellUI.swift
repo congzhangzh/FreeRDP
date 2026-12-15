@@ -490,8 +490,8 @@ struct EditorView: View {
 		("name", "Name"), ("host", "Host"), ("port", "Port"), ("user", "User"), ("domain", "Domain"),
 		("remember_password", "Remember it in the system keyring"), ("pin", "Certificate"),
 		("gfx_order", "Graphics codec"), ("stats", "Show live stats"), ("clipboard", "Clipboard"),
-		("sound", "Play remote sound here"), ("microphone", "Microphone"), ("transport", "Transport"),
-		("log_level", "Log level"),
+		("sound", "Play remote sound here"), ("microphone", "Microphone"), ("camera", "Camera"),
+		("transport", "Transport"), ("log_level", "Log level"),
 	]
 
 	var current: Fields {
@@ -698,6 +698,9 @@ struct EditorView: View {
 			Toggle(T("Clipboard"), isOn: flag("clipboard"))
 			Toggle(T("Play remote sound here"), isOn: flag("sound"))
 			Toggle(T("Microphone"), isOn: flag("microphone"))
+			if FRDPShellBridge.hasCamera() {
+				Toggle(T("Camera"), isOn: flag("camera"))
+			}
 		}
 	}
 

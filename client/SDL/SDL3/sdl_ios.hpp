@@ -100,6 +100,10 @@ namespace sdl::ios
 	void filesLost(const std::string& line);
 	[[nodiscard]] std::string filesLost();
 
+	/** A connection with the "Camera" switch on starts: tell the user, once, when a program in the
+	 * session wants the camera and iOS does not allow it. sdl_ios_camera.mm, main thread. */
+	void watchCamera();
+
 	enum class Answer
 	{
 		None, /* not yet */

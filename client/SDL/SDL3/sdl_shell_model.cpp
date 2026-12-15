@@ -376,6 +376,9 @@ namespace sdl::shell
 #if defined(WITH_GFX_AV2)
 		build.av2 = true;
 #endif
+#if defined(CHANNEL_RDPECAM_CLIENT)
+		build.camera = true;
+#endif
 		build.h264 = true; /* the GFX channel leaves AVC out where nothing decodes it */
 		return build;
 	}
@@ -955,6 +958,8 @@ namespace sdl::shell
 			out.emplace_back("/sound");
 		if (bookmark.microphone)
 			out.emplace_back("/microphone");
+		if (bookmark.camera && thisBuild().camera)
+			out.emplace_back("/dvc:rdpecam");
 		if (bookmark.logLevel != "(default)")
 			out.push_back("/log-level:" + bookmark.logLevel);
 		return out;
@@ -977,6 +982,7 @@ namespace sdl::shell
 			     { "clipboard", yes(bookmark.clipboard) },
 			     { "sound", yes(bookmark.sound) },
 			     { "microphone", yes(bookmark.microphone) },
+			     { "camera", yes(bookmark.camera) },
 			     { "log_level", bookmark.logLevel },
 			     { "remember_password", yes(bookmark.rememberPassword) },
 			     { "screen", sdl::view::screenWord(bookmark.screen) },
@@ -1014,6 +1020,7 @@ namespace sdl::shell
 		flag("clipboard", out.clipboard);
 		flag("sound", out.sound);
 		flag("microphone", out.microphone);
+		flag("camera", out.camera);
 		flag("remember_password", out.rememberPassword);
 		const auto level = get("log_level");
 		const auto& levels = logLevels();

@@ -101,6 +101,7 @@ namespace sdl::shell
 		bool clipboard = true;
 		bool sound = true;
 		bool microphone = false;
+		bool camera = false;
 		/** "(default)", or a FreeRDP log level: OFF FATAL ERROR WARN INFO DEBUG TRACE */
 		std::string logLevel = "(default)";
 		bool rememberPassword = true;
@@ -119,6 +120,7 @@ namespace sdl::shell
 		bool av1 = false;
 		bool av2 = false;
 		bool h264 = false;
+		bool camera = false;
 	};
 
 	/** The language of a BCP 47 tag ("zh-Hans-CN", "ja-JP", "fr-CA"); English for any other */
@@ -216,7 +218,7 @@ namespace sdl::shell
 	                                            const std::string& password);
 
 	/** A bookmark as text fields with the desktop's names (name, host, port, user, domain, pin,
-	 * transport, gfx, gfx_order, stats, clipboard, sound, microphone, log_level,
+	 * transport, gfx, gfx_order, stats, clipboard, sound, microphone, camera, log_level,
 	 * remember_password, screen, finger; "true"/"false" for the switches), for the platform's own
 	 * store: no JSON library needed. The password is never one. */
 	using Fields = std::map<std::string, std::string>;

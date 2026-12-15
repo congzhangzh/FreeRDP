@@ -54,6 +54,12 @@
  *  @since version 3.34.0 */
 #define RDPECAM_LIST_ARG "list"
 
+/** @brief iOS: the NSNotification the camera channel posts (from any thread) when a program in
+ *  the session wants the camera and iOS does not let the app use it: refused now, or earlier in
+ *  Settings.
+ *  @since version 3.34.0 */
+#define RDPECAM_REFUSED_NOTIFICATION "org.freerdp.rdpecam.refused"
+
 #ifdef __cplusplus
 extern "C"
 {

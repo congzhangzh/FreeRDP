@@ -100,8 +100,8 @@ FRDPFields *fieldsTo(const sdl::shell::Fields &fields)
 
 /* The saved connections, as the desktop keeps them (rdp-kit-client app.py, profiles.json):
  * one JSON file, {name: {field: value}}, the switches as JSON booleans, the rest as text. */
-const std::array<const char *, 5> kSwitches = { "stats", "clipboard", "sound", "microphone",
-	                                            "remember_password" };
+const std::array<const char *, 6> kSwitches = { "stats",      "clipboard", "sound",
+	                                            "microphone", "camera",    "remember_password" };
 
 bool isSwitch(const std::string &key)
 {
@@ -358,6 +358,11 @@ FRDPFields *rowFields(const sdl::shell::CodecRow &row)
 	    @{ @"gfx": ns(sdl::shell::gfxList(list)), @"gfx_order": ns(sdl::shell::orderWord(list)) };
 }
 
++ (BOOL)hasCamera
+{
+	return sdl::shell::thisBuild().camera ? YES : NO;
+}
+
 + (NSArray<NSString *> *)transportModes
 {
 	NSMutableArray *out = [NSMutableArray array];
@@ -414,6 +419,9 @@ FRDPFields *rowFields(const sdl::shell::CodecRow &row)
 		return ns(refused);
 	if (b.microphone)
 		askMicrophone();
+	/* iOS's own question about the camera comes when a program in the session first uses it */
+	if (b.camera)
+		sdl::ios::watchCamera();
 	state().args = sdl::shell::args(b, str(password));
 	state().title = sdl::shell::title(b);
 	state().codecs = rows;
