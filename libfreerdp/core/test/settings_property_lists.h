@@ -343,6 +343,7 @@ static const size_t uint32_list_indices[] = {
 	FreeRDP_RemoteFxRlgrMode,
 	FreeRDP_RemoteWndSupportLevel,
 	FreeRDP_RequestedProtocols,
+	FreeRDP_ScreensOnServer,
 	FreeRDP_SelectedProtocol,
 	FreeRDP_ServerCertificateLength,
 	FreeRDP_ServerLicenseProductIssuersCount,

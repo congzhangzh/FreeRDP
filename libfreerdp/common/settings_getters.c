@@ -2049,6 +2049,9 @@ UINT32 freerdp_settings_get_uint32(WINPR_ATTR_UNUSED const rdpSettings* settings
 		case FreeRDP_RequestedProtocols:
 			return settings->RequestedProtocols;
 
+		case FreeRDP_ScreensOnServer:
+			return settings->ScreensOnServer;
+
 		case FreeRDP_SelectedProtocol:
 			return settings->SelectedProtocol;
 
@@ -2608,6 +2611,10 @@ BOOL freerdp_settings_set_uint32(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_RequestedProtocols:
 			settings->RequestedProtocols = cnv.c;
+			break;
+
+		case FreeRDP_ScreensOnServer:
+			settings->ScreensOnServer = cnv.c;
 			break;
 
 		case FreeRDP_SelectedProtocol:

@@ -265,6 +265,17 @@ BOOL astats_server_context_picked(astats_server_context* context, UINT32 list, B
 	return astats_server_write(context);
 }
 
+BOOL astats_server_context_screens_did(astats_server_context* context,
+                                       const ASTATS_SCREENS_DID* did)
+{
+	if (!context || !did || (context->state != ASTATS_SERVER_OPEN))
+		return FALSE;
+	Stream_ResetPosition(context->s);
+	if (!astats_write_screens_did(context->s, did))
+		return FALSE;
+	return astats_server_write(context);
+}
+
 BOOL astats_server_context_notice(astats_server_context* context, BYTE area, const char* text)
 {
 	if (!context || !text)

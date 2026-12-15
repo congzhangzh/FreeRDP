@@ -228,6 +228,22 @@ static inline BOOL astats_write_picked(wStream* s, UINT32 list, BYTE result)
 	return TRUE;
 }
 
+/** a SCREENS_DID PDU */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_write_screens_did(wStream* s, const ASTATS_SCREENS_DID* did)
+{
+	WINPR_ASSERT(s);
+	if (!did || !Stream_EnsureRemainingCapacity(s, 8))
+		return FALSE;
+	Stream_Write_UINT16(s, ASTATS_PDU_SCREENS_DID);
+	Stream_Write_UINT16(s, ASTATS_VERSION);
+	Stream_Write_UINT8(s, did->wish);
+	Stream_Write_UINT8(s, did->result);
+	Stream_Write_UINT8(s, did->before);
+	Stream_Write_UINT8(s, did->now);
+	return TRUE;
+}
+
 static inline BOOL astats_write_notice(wStream* s, BYTE area, const char* text)
 {
 	WINPR_ASSERT(s);
@@ -325,6 +341,7 @@ typedef struct
 	BYTE noticeArea; /* NOTICE: ASTATS_NOTICE_*, and its text (control characters as '?') */
 	char notice[ASTATS_NOTICE_MAX + 1];
 	ASTATS_WEBTRANSPORT webTransport;
+	ASTATS_SCREENS_DID did; /* SCREENS_DID */
 } ASTATS_PDU;
 
 /* one SCREENS entry: its length byte, the fields this reader knows, the rest skipped */
@@ -481,6 +498,14 @@ static inline BOOL astats_read(wStream* s, ASTATS_PDU* pdu)
 				return FALSE;
 			Stream_Read_UINT32(s, pdu->pickedList);
 			Stream_Read_UINT8(s, pdu->pickedResult);
+			return TRUE;
+		case ASTATS_PDU_SCREENS_DID:
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 4))
+				return FALSE;
+			Stream_Read_UINT8(s, pdu->did.wish);
+			Stream_Read_UINT8(s, pdu->did.result);
+			Stream_Read_UINT8(s, pdu->did.before);
+			Stream_Read_UINT8(s, pdu->did.now);
 			return TRUE;
 		case ASTATS_PDU_NOTICE:
 		{
@@ -686,6 +711,27 @@ static inline const char* astats_pick_result_text(BYTE result)
 			return "another session shares this picture";
 		default:
 			return "refused (a reason this client does not know)";
+	}
+}
+
+/** ASTATS_PDU_SCREENS_DID's result for the log */
+WINPR_ATTR_NODISCARD
+static inline const char* astats_did_result_text(BYTE result)
+{
+	switch (result)
+	{
+		case ASTATS_DID_MADE:
+			return "made as this device asked";
+		case ASTATS_DID_KEPT:
+			return "kept as they were";
+		case ASTATS_DID_OTHER_DEVICE:
+			return "not changed, another device is using them";
+		case ASTATS_DID_REAL:
+			return "not changed, the server shows its real screens";
+		case ASTATS_DID_VIEW_ONLY:
+			return "not changed, this connection is view only";
+		default:
+			return "an answer this client does not know";
 	}
 }
 

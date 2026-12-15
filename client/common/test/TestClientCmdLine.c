@@ -6,6 +6,7 @@
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/channels/audin.h>
 #include <freerdp/channels/rdpsnd.h>
+#include <freerdp/channels/astats.h>
 #if defined(WITH_GFX_AV1)
 #include <freerdp/codec/av1.h>
 #endif
@@ -913,6 +914,45 @@ static BOOL check_transport_unset(rdpSettings* settings)
 }
 #endif
 
+/* /screens-on-server: the wish, and the statistics channel the answer comes on */
+static BOOL check_screens(const rdpSettings* settings, UINT32 wish, BOOL astats)
+{
+	const UINT32 got = freerdp_settings_get_uint32(settings, FreeRDP_ScreensOnServer);
+#if defined(CHANNEL_ASTATS_CLIENT)
+	const BOOL gotAstats =
+	    freerdp_dynamic_channel_collection_find(settings, ASTATS_CHANNEL_NAME) != nullptr;
+#else
+	const BOOL gotAstats = astats;
+#endif
+	if ((got != wish) || (gotAstats != astats))
+	{
+		TEST_FAILURE("screens on the server: %" PRIu32 " astats %d, want %" PRIu32 " %d\n", got,
+		             gotAstats, wish, astats);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL check_screens_auto(rdpSettings* settings)
+{
+	return check_screens(settings, ASTATS_SCREENS_AUTO, TRUE);
+}
+
+static BOOL check_screens_make(rdpSettings* settings)
+{
+	return check_screens(settings, ASTATS_SCREENS_MAKE, TRUE);
+}
+
+static BOOL check_screens_keep(rdpSettings* settings)
+{
+	return check_screens(settings, ASTATS_SCREENS_KEEP, TRUE);
+}
+
+static BOOL check_screens_unset(rdpSettings* settings)
+{
+	return check_screens(settings, ASTATS_SCREENS_UNSET, FALSE);
+}
+
 static BOOL check_settings_modem_with_fonts(rdpSettings* settings)
 {
 	BOOL result = TRUE;
@@ -1362,6 +1402,26 @@ static BOOL check_settings_rdpecam_devices(rdpSettings* settings)
 #endif
 
 static const test tests[] = {
+	{ 0,
+	  check_screens_auto,
+	  { "testfreerdp", "/screens-on-server:auto", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_screens_make,
+	  { "testfreerdp", "/screens-on-server:MAKE", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_screens_keep,
+	  { "testfreerdp", "/astats", "/screens-on-server:keep", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_screens_unset,
+	  { "testfreerdp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR,
+	  nullptr,
+	  { "testfreerdp", "/screens-on-server:own", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
 	{ COMMAND_LINE_STATUS_PRINT_HELP,
 	  check_settings_smartcard_no_redirection,
 	  { "testfreerdp", "--help", nullptr },

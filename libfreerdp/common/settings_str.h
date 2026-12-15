@@ -447,6 +447,7 @@ static const struct settings_str_entry settings_map[] = {
 	{ FreeRDP_RemoteWndSupportLevel, FREERDP_SETTINGS_TYPE_UINT32,
 	  "FreeRDP_RemoteWndSupportLevel" },
 	{ FreeRDP_RequestedProtocols, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_RequestedProtocols" },
+	{ FreeRDP_ScreensOnServer, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_ScreensOnServer" },
 	{ FreeRDP_SelectedProtocol, FREERDP_SETTINGS_TYPE_UINT32, "FreeRDP_SelectedProtocol" },
 	{ FreeRDP_ServerCertificateLength, FREERDP_SETTINGS_TYPE_UINT32,
 	  "FreeRDP_ServerCertificateLength" },

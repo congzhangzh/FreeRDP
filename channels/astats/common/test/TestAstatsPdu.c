@@ -444,6 +444,31 @@ int TestAstatsPdu(int argc, char* argv[])
 		CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, shortEntry, sizeof(shortEntry)), &pdu));
 	}
 
+	/* SCREENS_DID */
+	{
+		const ASTATS_SCREENS_DID did = { ASTATS_SCREENS_MAKE, ASTATS_DID_OTHER_DEVICE, 2, 2 };
+		Stream_ResetPosition(s);
+		CHECK(astats_write_screens_did(s, &did));
+		{
+			const BYTE bytes[] = { 10, 0, 1, 0, 2, 2, 2, 2 };
+			CHECK(Stream_GetPosition(s) == sizeof(bytes));
+			CHECK(memcmp(Stream_Buffer(s), bytes, sizeof(bytes)) == 0);
+		}
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu));
+		CHECK(pdu.pduType == ASTATS_PDU_SCREENS_DID);
+		CHECK((pdu.did.wish == ASTATS_SCREENS_MAKE) &&
+		      (pdu.did.result == ASTATS_DID_OTHER_DEVICE) && (pdu.did.before == 2) &&
+		      (pdu.did.now == 2));
+		/* cut */
+		Stream_ResetPosition(s);
+		Stream_SetLength(s, 7);
+		CHECK(!astats_read(s, &pdu));
+		CHECK(!astats_write_screens_did(s, nullptr));
+		CHECK(strstr(astats_did_result_text(99), "does not know") != nullptr);
+	}
+
 	/* PICK (client to server) and PICKED (server to client) */
 	{
 		ASTATS_PICK pick = { 0 };

@@ -268,6 +268,7 @@
 		"FreeRDP_MultitransportFlags": 1.0,
 		"FreeRDP_QuicPort": 0.0,
 		"FreeRDP_TransportMode": 0.0,
+		"FreeRDP_ScreensOnServer": 0.0,
 		"FreeRDP_CompressionLevel": 3.0,
 		"FreeRDP_ClientSessionId": 0.0,
 		"FreeRDP_AutoReconnectMaxRetries": 20.0,

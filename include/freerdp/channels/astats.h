@@ -101,6 +101,17 @@
  *    ASTATS_MAX_WT_HASHES), count SHA-256 hashes of 32 bytes (the certificates a page pins,
  *    oldest first), then a name: UINT8 length, that many bytes of the host name browsers use
  *    (length 0: the name the client already reached the server by). Since 2026-12.
+ *  - ASTATS_PDU_SCREENS_DID, server to client: what the server did with the screens this client
+ *    asked for when it connected ("Screens on the server"). The wish itself is not a PDU: the
+ *    server sets its screens before any dynamic channel opens, so a client names it in its
+ *    connect request, as the name of one more static channel that carries nothing
+ *    (ASTATS_SCREENS_CHANNEL_*; without one the server's own rules apply, and a server that
+ *    does not know the name ignores it). UINT8 wish (ASTATS_SCREENS_*), UINT8 result
+ *    (ASTATS_DID_*), UINT8 screens before, UINT8 screens now. It comes before the first SCREENS
+ *    list: a client that named a wish and gets a list without it knows the server is too old.
+ *    A client without a wish gets it only when another device's screens were kept
+ *    (ASTATS_DID_OTHER_DEVICE); so may any client later, once, when its own screens changed and
+ *    the server did not follow. Since 2026-12.
  * A reader skips PDU types and ids it does not know, so new ones are added without a new
  * version.
  * @{ */
@@ -130,6 +141,31 @@ typedef enum
 /* the longest text an ASTATS_PDU_NOTICE carries; a longer one is cut */
 #define ASTATS_NOTICE_MAX 255u
 #define ASTATS_PDU_WEBTRANSPORT 9u
+#define ASTATS_PDU_SCREENS_DID 10u
+
+/* "Screens on the server", what a client wishes (FreeRDP_ScreensOnServer): never renumbered */
+typedef enum
+{
+	ASTATS_SCREENS_UNSET = 0, /**< the server's own rules */
+	ASTATS_SCREENS_AUTO = 1,  /**< a session is there: its screens stay; none: the client's */
+	ASTATS_SCREENS_MAKE = 2,  /**< the client's screens, the session's others go */
+	ASTATS_SCREENS_KEEP = 3   /**< the session's screens, nothing made or removed */
+} ASTATS_SCREENS_WISH;
+
+/* the static channel (at most 7 characters) that says it in the connect request */
+#define ASTATS_SCREENS_CHANNEL_AUTO "SCRAUTO"
+#define ASTATS_SCREENS_CHANNEL_MAKE "SCRMAKE"
+#define ASTATS_SCREENS_CHANNEL_KEEP "SCRKEEP"
+
+/* ASTATS_PDU_SCREENS_DID's result: never renumbered, new ones appended */
+typedef enum
+{
+	ASTATS_DID_MADE = 0,         /**< the session has the client's screens */
+	ASTATS_DID_KEPT = 1,         /**< the session's screens stayed, as wished or unchanged */
+	ASTATS_DID_OTHER_DEVICE = 2, /**< not changed: they are another connected device's */
+	ASTATS_DID_REAL = 3,         /**< not changed: the server shows its real screens */
+	ASTATS_DID_VIEW_ONLY = 4     /**< not changed: this client may only look */
+} ASTATS_DID_RESULT;
 
 /* ASTATS_PDU_PICKED's result: never renumbered, new ones appended */
 typedef enum
@@ -237,6 +273,15 @@ typedef struct
 	BYTE count; /**< 1 to ASTATS_MAX_SCREENS */
 	BYTE ids[ASTATS_MAX_SCREENS];
 } ASTATS_PICK;
+
+/** ASTATS_PDU_SCREENS_DID: what the server did with the screens */
+typedef struct
+{
+	BYTE wish;   /**< ASTATS_SCREENS_* */
+	BYTE result; /**< ASTATS_DID_* */
+	BYTE before; /**< screens the session had */
+	BYTE now;    /**< and has */
+} ASTATS_SCREENS_DID;
 
 /* the most hashes an ASTATS_PDU_WEBTRANSPORT carries (a year of 13-day certificates) */
 #define ASTATS_MAX_WT_HASHES 40u

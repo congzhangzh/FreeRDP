@@ -18,6 +18,7 @@
 #include <winpr/crt.h>
 #include <winpr/stream.h>
 
+#include <freerdp/channels/astats.h>
 #include <freerdp/peer.h>
 #include <freerdp/transport_io.h>
 
@@ -90,6 +91,77 @@ static BOOL test_disconnect_provider_ultimatum(rdpMcs* mcs, enum Disconnect_Ulti
 	return TRUE;
 }
 
+/* "Screens on the server" goes as a static channel's name, after the client's own channels, and
+ * again at a reconnect; nothing is added without a wish */
+static BOOL connectHasName = FALSE;
+static const char* connectName = nullptr;
+
+static int capture_connect_initial(WINPR_ATTR_UNUSED rdpTransport* transport, wStream* s)
+{
+	const size_t length = Stream_GetPosition(s);
+	const BYTE* data = Stream_Buffer(s);
+	connectHasName = FALSE;
+	for (size_t x = 0; connectName && (x + CHANNEL_NAME_LEN + 1 <= length); x++)
+	{
+		if (memcmp(&data[x], connectName, CHANNEL_NAME_LEN + 1) == 0)
+			connectHasName = TRUE;
+	}
+	return (int)length;
+}
+
+static BOOL test_screens_channel(rdpMcs* mcs, UINT32 wish, const char* name)
+{
+	rdpSettings* settings = mcs->context->settings;
+	const UINT32 own = freerdp_settings_get_uint32(settings, FreeRDP_ChannelCount);
+	if (!freerdp_settings_set_uint32(settings, FreeRDP_ScreensOnServer, wish))
+		return FALSE;
+	connectName = name ? name : ASTATS_SCREENS_CHANNEL_KEEP;
+	/* twice: a connect and a reconnect */
+	for (int x = 0; x < 2; x++)
+	{
+		if (!mcs_client_begin(mcs))
+		{
+			(void)fprintf(stderr, "wish %" PRIu32 ": no connect request\n", wish);
+			return FALSE;
+		}
+		const UINT32 want = own + (name ? 1 : 0);
+		if ((mcs->channelCount != want) || (connectHasName != (name != nullptr)) ||
+		    (name && (strcmp(mcs->channels[own].Name, name) != 0)))
+		{
+			(void)fprintf(stderr, "wish %" PRIu32 ": %" PRIu32 " channels, want %" PRIu32 ", %s\n",
+			              wish, mcs->channelCount, want,
+			              connectHasName ? "named in the request" : "not named in the request");
+			return FALSE;
+		}
+	}
+	return freerdp_settings_get_uint32(settings, FreeRDP_ChannelCount) == own;
+}
+
+static BOOL test_screens_channels(rdpContext* context)
+{
+	const rdpTransportIo* io = freerdp_get_io_callbacks(context);
+	if (!io)
+		return FALSE;
+	rdpTransportIo capture = *io;
+	capture.WritePdu = capture_connect_initial;
+	if (!freerdp_set_io_callbacks(context, &capture))
+		return FALSE;
+
+	/* the client has one channel of its own */
+	CHANNEL_DEF def = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(def.name, sizeof(def.name), "cliprdr");
+	if (!freerdp_settings_set_pointer_array(context->settings, FreeRDP_ChannelDefArray, 0, &def) ||
+	    !freerdp_settings_set_uint32(context->settings, FreeRDP_ChannelCount, 1))
+		return FALSE;
+
+	rdpMcs* mcs = context->rdp->mcs;
+	return test_screens_channel(mcs, ASTATS_SCREENS_UNSET, nullptr) &&
+	       test_screens_channel(mcs, ASTATS_SCREENS_AUTO, ASTATS_SCREENS_CHANNEL_AUTO) &&
+	       test_screens_channel(mcs, ASTATS_SCREENS_MAKE, ASTATS_SCREENS_CHANNEL_MAKE) &&
+	       test_screens_channel(mcs, ASTATS_SCREENS_KEEP, ASTATS_SCREENS_CHANNEL_KEEP) &&
+	       test_screens_channel(mcs, 99, nullptr);
+}
+
 int TestMcs(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	int rc = -1;
@@ -130,6 +202,9 @@ int TestMcs(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 		                                        0x00))
 			goto fail;
 	}
+
+	if (!test_screens_channels(client->context))
+		goto fail;
 
 	rc = 0;
 fail:

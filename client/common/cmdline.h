@@ -513,6 +513,12 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "Scaling factor for desktop applications (value between 100 and 500)" },
 	{ "scale-device", COMMAND_LINE_VALUE_REQUIRED, "100|140|180", "100", nullptr, -1, nullptr,
 	  "Scaling factor for app store applications" },
+	{ "screens-on-server", COMMAND_LINE_VALUE_REQUIRED, "auto|make|keep", nullptr, nullptr, -1,
+	  nullptr,
+	  "What a server with screens of its own making does with them for this client. auto: the "
+	  "session's screens stay, a new session gets this client's; make: this client's screens, the "
+	  "session's others go and their windows move; keep: nothing is made or removed. Not given: "
+	  "the server's own rules. Screens another connected device made are never changed" },
 	{ "sec", COMMAND_LINE_VALUE_REQUIRED,
 	  "rdp[:[on|off]]|tls[:[on|off]]|nla[:[on|off]]|ext[:[on|off]]|aad[:[on|off]]", nullptr,
 	  nullptr, -1, nullptr,

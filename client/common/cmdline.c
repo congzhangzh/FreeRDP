@@ -1565,6 +1565,29 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 			return fail_at(arg, COMMAND_LINE_ERROR);
 	}
 #endif
+	CommandLineSwitchCase(arg, "screens-on-server")
+	{
+		UINT32 wish = ASTATS_SCREENS_UNSET;
+		if (_stricmp(arg->Value, "auto") == 0)
+			wish = ASTATS_SCREENS_AUTO;
+		else if (_stricmp(arg->Value, "make") == 0)
+			wish = ASTATS_SCREENS_MAKE;
+		else if (_stricmp(arg->Value, "keep") == 0)
+			wish = ASTATS_SCREENS_KEEP;
+		else
+		{
+			WLog_ERR(TAG, "/screens-on-server:%s: auto, make or keep", arg->Value);
+			return fail_at(arg, COMMAND_LINE_ERROR_UNEXPECTED_VALUE);
+		}
+		if (!freerdp_settings_set_uint32(settings, FreeRDP_ScreensOnServer, wish))
+			return fail_at(arg, COMMAND_LINE_ERROR);
+#if defined(CHANNEL_ASTATS_CLIENT)
+		/* the server's answer comes on it */
+		const char* const p[] = { ASTATS_CHANNEL_NAME };
+		if (!freerdp_client_add_dynamic_channel(settings, ARRAYSIZE(p), p))
+			return fail_at(arg, COMMAND_LINE_ERROR);
+#endif
+	}
 	CommandLineSwitchCase(arg, "transport")
 	{
 		/* what the mode implies for /quic and /multitransport is applied once every option is

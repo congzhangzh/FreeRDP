@@ -416,6 +416,35 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API UINT32 client_common_retry_max(const rdpSettings* settings, const char* what);
 
+	/** What a client says to its user about "Screens on the server" (FreeRDP_ScreensOnServer,
+	 *  /screens-on-server); client_common_screens_answer(). @since version 3.35.0 */
+	typedef enum
+	{
+		CLIENT_SCREENS_NOTHING = 0,    /**< no wish and nothing refused: nothing to say */
+		CLIENT_SCREENS_WAITING,        /**< no answer yet */
+		CLIENT_SCREENS_MADE,           /**< the session has this client's screens */
+		CLIENT_SCREENS_KEPT,           /**< the session's screens stayed, as wished */
+		CLIENT_SCREENS_OTHER_DEVICE,   /**< not changed: another device is using them */
+		CLIENT_SCREENS_REAL,           /**< not changed: the server shows its real screens */
+		CLIENT_SCREENS_VIEW_ONLY,      /**< not changed: this connection is view only */
+		CLIENT_SCREENS_TOO_OLD,        /**< a server of ours that does not know the wish: it used
+		                                *   its own rules, the screens may have changed */
+		CLIENT_SCREENS_UNKNOWN_SERVER, /**< another server (Windows, xrdp): it decides itself */
+		CLIENT_SCREENS_UNKNOWN_ANSWER  /**< a newer server's answer this client does not know */
+	} CLIENT_SCREENS_ANSWER;
+
+	/**
+	 * @brief What the server did with the wish for its screens
+	 *
+	 * @param context The client's context
+	 * @param connectedMs How long the connection is active, in milliseconds: a server without
+	 * the statistics channel never answers, which is certain only after a while (10 s)
+	 * @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API CLIENT_SCREENS_ANSWER client_common_screens_answer(const rdpContext* context,
+	                                                               UINT64 connectedMs);
+
 	/**
 	 * @brief Tries to reconnect a session that lost network
 	 *

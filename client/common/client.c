@@ -49,6 +49,8 @@
 #include <freerdp/event.h>
 #include <freerdp/utils/smartcardlogon.h>
 #include <freerdp/session.h>
+#include <freerdp/metrics.h>
+#include <freerdp/channels/astats.h>
 
 #if defined(CHANNEL_AINPUT_CLIENT)
 #include <freerdp/client/ainput.h>
@@ -1460,6 +1462,38 @@ UINT32 client_common_retry_max(const rdpSettings* settings, const char* what)
 	if ((max == 0) || (max > UINT32_MAX - more) || !client_retry_starts_short(settings, what))
 		return max;
 	return max + more;
+}
+
+CLIENT_SCREENS_ANSWER client_common_screens_answer(const rdpContext* context, UINT64 connectedMs)
+{
+	WINPR_ASSERT(context);
+
+	const rdpMetrics* metrics = context->metrics;
+	if (metrics && (metrics->ServerScreensDidAnswers > 0))
+	{
+		switch (metrics->ServerScreensDidResult)
+		{
+			case ASTATS_DID_MADE:
+				return CLIENT_SCREENS_MADE;
+			case ASTATS_DID_KEPT:
+				return CLIENT_SCREENS_KEPT;
+			case ASTATS_DID_OTHER_DEVICE:
+				return CLIENT_SCREENS_OTHER_DEVICE;
+			case ASTATS_DID_REAL:
+				return CLIENT_SCREENS_REAL;
+			case ASTATS_DID_VIEW_ONLY:
+				return CLIENT_SCREENS_VIEW_ONLY;
+			default:
+				return CLIENT_SCREENS_UNKNOWN_ANSWER;
+		}
+	}
+	if (freerdp_settings_get_uint32(context->settings, FreeRDP_ScreensOnServer) ==
+	    ASTATS_SCREENS_UNSET)
+		return CLIENT_SCREENS_NOTHING;
+	/* the answer comes before the first list of screens */
+	if (metrics && (metrics->ServerScreensUpdates > 0))
+		return CLIENT_SCREENS_TOO_OLD;
+	return (connectedMs < 10000) ? CLIENT_SCREENS_WAITING : CLIENT_SCREENS_UNKNOWN_SERVER;
 }
 
 SSIZE_T client_common_retry_dialog(freerdp* instance, const char* what, size_t current,

@@ -159,6 +159,18 @@ static UINT astats_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 					WLog_WARN(TAG, "server pick %" PRIu32 ": %s (%" PRIu8 ")", pdu->pickedList,
 					          astats_pick_result_text(pdu->pickedResult), pdu->pickedResult);
 				break;
+			case ASTATS_PDU_SCREENS_DID:
+				metrics->ServerScreensDidWish = pdu->did.wish;
+				metrics->ServerScreensDidResult = pdu->did.result;
+				metrics->ServerScreensDidBefore = pdu->did.before;
+				metrics->ServerScreensDidNow = pdu->did.now;
+				metrics->ServerScreensDidAnswers++;
+				WLog_INFO(TAG,
+				          "screens on the server (wish %" PRIu8 "): %s, %" PRIu8 " before, %" PRIu8
+				          " now",
+				          pdu->did.wish, astats_did_result_text(pdu->did.result), pdu->did.before,
+				          pdu->did.now);
+				break;
 			case ASTATS_PDU_NOTICE:
 				(void)_snprintf(metrics->ServerNotice, sizeof(metrics->ServerNotice), "%s",
 				                pdu->notice);

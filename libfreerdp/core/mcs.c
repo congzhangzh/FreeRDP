@@ -26,6 +26,7 @@
 #include <winpr/crt.h>
 #include <winpr/assert.h>
 #include <freerdp/log.h>
+#include <freerdp/channels/astats.h>
 
 #include "gcc.h"
 
@@ -298,6 +299,37 @@ static BOOL mcs_write_connect_response(wStream* s, rdpMcs* mcs, wStream* userDat
 static BOOL mcs_read_domain_mcspdu_header(wLog* log, wStream* s, DomainMCSPDU domainMCSPDU,
                                           UINT16* length, DomainMCSPDU* actual);
 
+/* "Screens on the server": the wish goes as the name of one more static channel, the only place
+ * a server reads before it sets its screens. Nothing opens it, on either side. */
+static void mcs_add_screens_channel(rdpMcs* mcs, const rdpSettings* settings)
+{
+	const char* name = nullptr;
+	switch (freerdp_settings_get_uint32(settings, FreeRDP_ScreensOnServer))
+	{
+		case ASTATS_SCREENS_AUTO:
+			name = ASTATS_SCREENS_CHANNEL_AUTO;
+			break;
+		case ASTATS_SCREENS_MAKE:
+			name = ASTATS_SCREENS_CHANNEL_MAKE;
+			break;
+		case ASTATS_SCREENS_KEEP:
+			name = ASTATS_SCREENS_CHANNEL_KEEP;
+			break;
+		default:
+			return;
+	}
+	if (mcs->channelCount >= mcs->channelMaxCount)
+	{
+		WLog_Print(mcs->log, WLOG_WARN,
+		           "%" PRIu32 " static channels: no room to ask for the screens on the server (%s)",
+		           mcs->channelCount, name);
+		return;
+	}
+	rdpMcsChannel* cur = &mcs->channels[mcs->channelCount++];
+	(void)_snprintf(cur->Name, sizeof(cur->Name), "%s", name);
+	cur->options = CHANNEL_OPTION_INITIALIZED;
+}
+
 static int mcs_initialize_client_channels(rdpMcs* mcs, const rdpSettings* settings)
 {
 	if (!mcs || !settings)
@@ -319,6 +351,7 @@ static int mcs_initialize_client_channels(rdpMcs* mcs, const rdpSettings* settin
 		CopyMemory(cur->Name, defchannel->name, CHANNEL_NAME_LEN);
 		cur->options = defchannel->options;
 	}
+	mcs_add_screens_channel(mcs, settings);
 
 	return 0;
 }

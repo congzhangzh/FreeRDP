@@ -88,6 +88,11 @@ extern "C"
 	FREERDP_API BOOL astats_server_context_picked(astats_server_context* context, UINT32 list,
 	                                              BYTE result);
 
+	/** sends ASTATS_PDU_SCREENS_DID: what the server did with the screens the client wished for.
+	 *  FALSE while the channel is not open. @since version 3.35.0 */
+	FREERDP_API BOOL astats_server_context_screens_did(astats_server_context* context,
+	                                                   const ASTATS_SCREENS_DID* did);
+
 	/** sends ASTATS_PDU_NOTICE: a sentence for the user (area ASTATS_NOTICE_*, UTF-8, cut at
 	 *  ASTATS_NOTICE_MAX bytes). FALSE while the channel is not open. @since version 3.34.0 */
 	FREERDP_API BOOL astats_server_context_notice(astats_server_context* context, BYTE area,

@@ -120,6 +120,15 @@ extern "C"
 		 *  answer from 192.0.2.5:3389 over UDP in 5.0 s (is UDP 3389 open/forwarded?)". ""
 		 *  otherwise, and again at the next connect. @since version 3.35.0 */
 		char TransportRefusal[256];
+		/** what the server did with its screens (ASTATS_PDU_SCREENS_DID): this client's wish
+		 *  (ASTATS_SCREENS_*), the result (ASTATS_DID_*), the number of screens before and now;
+		 *  ServerScreensDidAnswers counts the answers, written last.
+		 *  client_common_screens_answer() reads them. @since version 3.35.0 */
+		UINT32 ServerScreensDidWish;
+		UINT32 ServerScreensDidResult;
+		UINT32 ServerScreensDidBefore;
+		UINT32 ServerScreensDidNow;
+		UINT32 ServerScreensDidAnswers;
 	};
 	typedef struct rdp_metrics rdpMetrics;
 
