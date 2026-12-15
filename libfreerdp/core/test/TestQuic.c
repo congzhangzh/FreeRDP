@@ -909,12 +909,12 @@ static BOOL tcp_took(SOCKET listener, UINT32 ms)
 
 static char* s_config = nullptr; /* never the user's own: /transport:auto keeps a file there */
 
-static rdpContext* mode_context(UINT32 mode, BOOL quicTransport)
+static rdpContext* mode_context_size(UINT32 mode, BOOL quicTransport, size_t size)
 {
 	RDP_CLIENT_ENTRY_POINTS ep = WINPR_C_ARRAY_INIT;
 	ep.Size = sizeof(RDP_CLIENT_ENTRY_POINTS);
 	ep.Version = RDP_CLIENT_INTERFACE_VERSION;
-	ep.ContextSize = sizeof(rdpClientContext);
+	ep.ContextSize = (DWORD)size;
 	rdpContext* context = freerdp_client_context_new(&ep);
 	if (!context)
 		return nullptr;
@@ -931,6 +931,11 @@ static rdpContext* mode_context(UINT32 mode, BOOL quicTransport)
 		return nullptr;
 	}
 	return context;
+}
+
+static rdpContext* mode_context(UINT32 mode, BOOL quicTransport)
+{
+	return mode_context_size(mode, quicTransport, sizeof(rdpClientContext));
 }
 
 static BOOL starts(const char* s, const char* prefix)
@@ -1485,6 +1490,145 @@ static int run_mode_negos(rdpQuicListener* listener, UINT16 port)
 	return run_mode_nego(listener, port, FREERDP_TRANSPORT_MODE_QUIC, FALSE, words);
 }
 
+/* Who is at the other end comes first: until the user trusts the certificate, the server gets
+ * not one byte of RDP over QUIC. Its first packet names the user (Cookie: mstshash=), so that
+ * name leaves only after the answer, inside QUIC's encryption. */
+typedef struct
+{
+	rdpQuicListener* listener;
+	volatile LONG stop;
+	volatile LONG took; /* the listener hands a connection over at its first byte of data */
+	volatile LONG got;  /* bytes the server read */
+	char bytes[512];
+} certServer;
+
+typedef struct
+{
+	rdpClientContext common; /* first: the context FreeRDP allocates */
+	certServer* srv;
+	DWORD answer;
+	int asked;
+	LONG tookBefore; /* what the server had when the user answered */
+	LONG gotBefore;
+} certContext;
+
+static DWORD cert_slow_user(freerdp* instance, WINPR_ATTR_UNUSED const char* host,
+                            WINPR_ATTR_UNUSED UINT16 port, WINPR_ATTR_UNUSED const char* common,
+                            WINPR_ATTR_UNUSED const char* subject,
+                            WINPR_ATTR_UNUSED const char* issuer,
+                            WINPR_ATTR_UNUSED const char* fingerprint,
+                            WINPR_ATTR_UNUSED DWORD flags)
+{
+	certContext* ctx = (certContext*)instance->context;
+	ctx->asked++;
+	Sleep(1000); /* time enough for anything sent early to arrive */
+	ctx->tookBefore = InterlockedCompareExchange(&ctx->srv->took, 0, 0);
+	ctx->gotBefore = InterlockedCompareExchange(&ctx->srv->got, 0, 0);
+	return ctx->answer;
+}
+
+static DWORD WINAPI cert_server_thread(LPVOID arg)
+{
+	certServer* srv = arg;
+	rdpQuicConn* sconn = nullptr;
+	/* the event may still be set from an earlier connection: until there is one to take */
+	while (!sconn && (InterlockedCompareExchange(&srv->stop, 0, 0) == 0))
+	{
+		(void)WaitForSingleObject(quic_listener_get_event(srv->listener), 10);
+		sconn = quic_listener_accept(srv->listener);
+		if (!sconn)
+			Sleep(1);
+	}
+	if (!sconn)
+		return 0;
+	(void)InterlockedExchange(&srv->took, 1);
+	rdpTransportLayer* layer = quic_conn_new_layer(sconn, nullptr);
+	if (!layer)
+	{
+		quic_conn_unref(sconn);
+		return 0;
+	}
+	while (InterlockedCompareExchange(&srv->stop, 0, 0) == 0)
+	{
+		const LONG have = InterlockedCompareExchange(&srv->got, 0, 0);
+		const int room = (int)sizeof(srv->bytes) - 1 - (int)have;
+		const int rc = (room > 0) ? layer->Read(layer->userContext, &srv->bytes[have], room) : 0;
+		if (rc > 0)
+			(void)InterlockedExchange(&srv->got, have + rc);
+		else
+			Sleep(10);
+	}
+	transport_layer_free(layer);
+	return 0;
+}
+
+static int run_cert_first(rdpQuicListener* listener, UINT16 port, DWORD answer)
+{
+	static const char named[] = "Cookie: mstshash=quicuser";
+	int rc = -1;
+	certServer srv = WINPR_C_ARRAY_INIT;
+	srv.listener = listener;
+	rdpContext* context = mode_context_size(FREERDP_TRANSPORT_MODE_QUIC, FALSE, sizeof(certContext));
+	if (!context)
+		return -1;
+	certContext* ctx = (certContext*)context;
+	ctx->srv = &srv;
+	ctx->answer = answer;
+	context->instance->VerifyCertificateEx = cert_slow_user;
+	rdpNego* nego = nego_new(freerdp_get_transport(context));
+	HANDLE thread = nullptr;
+	/* a throwaway certificate on a random port, in no known hosts file: the user is asked */
+	if (!nego || !freerdp_settings_set_bool(context->settings, FreeRDP_IgnoreCertificate, FALSE) ||
+	    !nego_set_target(nego, "127.0.0.1", port) || !nego_set_cookie(nego, "quicuser"))
+		goto out;
+	nego_set_cookie_max_length(nego, 255);
+	nego_set_negotiation_enabled(nego, TRUE);
+	nego_enable_rdp(nego, FALSE);
+	nego_enable_nla(nego, FALSE);
+	nego_enable_ext(nego, FALSE);
+	nego_enable_rdstls(nego, FALSE);
+	nego_enable_aad(nego, FALSE);
+	nego_enable_tls(nego, TRUE);
+	thread = CreateThread(nullptr, 0, cert_server_thread, &srv, 0, nullptr);
+	if (!thread)
+		goto out;
+
+	/* trusted: it sends its request and gives up without a reply (5 s) */
+	const BOOL ok = nego_connect(nego);
+	Sleep(200);
+	(void)InterlockedExchange(&srv.stop, 1);
+	(void)WaitForSingleObject(thread, 15000);
+	const LONG total = InterlockedCompareExchange(&srv.got, 0, 0);
+	BOOL hasName = FALSE;
+	for (size_t x = 0; x + sizeof(named) - 1 <= (size_t)total; x++)
+	{
+		if (memcmp(&srv.bytes[x], named, sizeof(named) - 1) == 0)
+			hasName = TRUE;
+	}
+	printf("certificate %s: asked %d time(s), %" PRId32 " byte(s) before the answer, %" PRId32
+	       " after, the user's name %s\n",
+	       answer ? "trusted" : "refused", ctx->asked, ctx->gotBefore, total,
+	       hasName ? "sent" : "not sent");
+	const LONG took = InterlockedCompareExchange(&srv.took, 0, 0);
+	if (ok || (ctx->asked != 1) || (ctx->tookBefore != 0) || (ctx->gotBefore != 0))
+		(void)fprintf(stderr, "certificate: want one question and no data before its answer\n");
+	else if (answer ? (!took || !hasName) : (took || (total != 0)))
+		(void)fprintf(stderr, "certificate: want the name after a yes, no data after a no\n");
+	else
+		rc = 0;
+out:
+	(void)InterlockedExchange(&srv.stop, 1);
+	if (thread)
+	{
+		(void)WaitForSingleObject(thread, 15000);
+		(void)CloseHandle(thread);
+	}
+	nego_free(nego);
+	(void)transport_disconnect(freerdp_get_transport(context));
+	freerdp_client_context_free(context);
+	return rc;
+}
+
 int TestQuic(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -1579,6 +1723,9 @@ int TestQuic(int argc, char* argv[])
 	if (run_mode_proxy() != 0)
 		goto out;
 	if (run_mode_negos(listener, port) != 0)
+		goto out;
+	/* 2: for this connection only, nothing is written to the user's known hosts */
+	if ((run_cert_first(listener, port, 0) != 0) || (run_cert_first(listener, port, 2) != 0))
 		goto out;
 
 	rc = 0;
