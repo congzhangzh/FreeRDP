@@ -86,6 +86,9 @@ class SdlWindow
 	[[nodiscard]] std::pair<sdl_server_layout::Rect, float> serverTarget() const;
 	/** Draw rects of the session that fall in the window's source */
 	[[nodiscard]] bool drawServerSource(SDL_Surface* surface, const std::vector<SDL_Rect>& rects);
+	/** What is drawn from now on stays inside clip (window pixels); none: the whole window. It
+	 * bounds neither fill() nor updateSurface() */
+	[[nodiscard]] bool setClip(const std::optional<SDL_Rect>& clip);
 	/** A window with no server monitor: hidden while the client follows the server */
 	void park(bool parked);
 	[[nodiscard]] bool parked() const;

@@ -44,6 +44,28 @@ namespace sdl::view
 		float y = 0.0F;
 	};
 
+	/** A part of the session, in its pixels: one of the server's screens */
+	struct Part
+	{
+		int32_t x = 0;
+		int32_t y = 0;
+		Size size;
+
+		bool operator==(const Part& other) const;
+	};
+
+	/** @param fit the fit of the part alone in the window (sdl::hidpi::fit of its size, Zoom)
+	 * @return the same fit for the whole session's pixels: the part is drawn where fit has it */
+	[[nodiscard]] sdl::hidpi::Fit ofPart(const sdl::hidpi::Fit& fit, const Part& part);
+
+	/** @param fit the session's fit (ofPart)
+	 * @return where the part shows in the window (its pixels, inside the window): what is drawn
+	 * beside it is another part of the session */
+	[[nodiscard]] Part shownAt(const sdl::hidpi::Fit& fit, const Part& part, Size window);
+
+	/** @return the session's pixel p, or the nearest one inside the part */
+	[[nodiscard]] Point inPart(const Part& part, Point p);
+
 	/** How far it enlarges: this many times the whole picture, and at least to this many of the
 	 * window's pixels per session pixel (a two-monitor desktop is fitted at a half and less) */
 	constexpr double maxZoom = 5.0;

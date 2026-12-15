@@ -47,6 +47,7 @@
 #include "sdl_slow_link.hpp"
 #include "sdl_topbar_model.hpp"
 #include "sdl_touch_gestures.hpp"
+#include "sdl_view_screen.hpp"
 #include "sdl_view_zoom.hpp"
 #include "sdl_wheel.hpp"
 #include "sdl_server_layout.hpp"
@@ -139,6 +140,9 @@ class SdlContext
 	 * again (a new picture can come before its list, matched by place to the old one: a closed
 	 * screen's number on another monitor); else only named */
 	void screenListChanged();
+	/** This device's own view (/sdl-screen): show one of the server's screens, 0 for all. The
+	 * server is not told. SDL's thread */
+	[[nodiscard]] bool pickScreen(uint32_t number);
 	/** A window per screen closed by the user: its screen leaves the pick (true), or the
 	 * session ends (false: the last window, or not a screen's window) */
 	[[nodiscard]] bool closeScreenWindow(SDL_WindowID id);
@@ -331,14 +335,19 @@ class SdlContext
 	[[nodiscard]] bool resizeToScale(SdlWindow* window);
 	[[nodiscard]] bool useLocalScale() const;
 	/** the session fitted to @p window (fit() over the window's real pixels), for a view that
-	 *  scales locally (useLocalScale()) */
+	 *  scales locally (useLocalScale()), with the zoom; with a screen picked that screen is
+	 *  fitted, and the rest of the session lies beside it */
 	[[nodiscard]] sdl::hidpi::Fit localFit(SdlWindow& window, int32_t sessionWidth,
 	                                       int32_t sessionHeight) const;
 	/** the window's real pixels localFit() goes by */
 	[[nodiscard]] static sdl::view::Size fitSize(SdlWindow& window);
-	/** the whole session in the window, before the zoom */
-	[[nodiscard]] sdl::hidpi::Fit wholeFit(SdlWindow& window, int32_t sessionWidth,
-	                                       int32_t sessionHeight) const;
+	/** what the window shows before the zoom: @p size (viewPart()'s) whole in the window */
+	[[nodiscard]] sdl::hidpi::Fit wholeFit(SdlWindow& window, sdl::view::Size size) const;
+	/** the part of a session of this size the view shows: the picked screen, or all of it */
+	[[nodiscard]] sdl::view::Part viewPart(int32_t sessionWidth, int32_t sessionHeight) const;
+	/** the picked screen's part worked out again, for the server's list and the picture now
+	 * @return true when another part shows: it is to be drawn (redrawView()) */
+	bool updateScreenView();
 	/** a finger: handleEvent() without the redraw of a zoom */
 	[[nodiscard]] bool handleFinger(const SDL_TouchFingerEvent& ev);
 	/** the zoomed picture drawn, unless more finger moves wait */
@@ -488,9 +497,11 @@ class SdlContext
 	sdlDispContext _disp;
 	sdlInput _input;
 	sdl::touch::Gestures _touchGestures;
-	sdl::view::Zoom _zoom;       /* main thread only, as the drawing */
-	SDL_WindowID _zoomDirty = 0; /* the window whose zoomed picture waits to be drawn */
-	bool _zoomLog = false;       /* the zoom changed since it was last logged */
+	sdl::view::Zoom _zoom;                 /* main thread only, as the drawing */
+	sdl::view::ScreenPick _screenPick;     /* main thread only */
+	std::atomic<bool> _partShown{ false }; /* it shows one screen, for drawMode() */
+	SDL_WindowID _zoomDirty = 0;           /* the window whose zoomed picture waits to be drawn */
+	bool _zoomLog = false;                 /* the zoom changed since it was last logged */
 	sdlClip _clip;
 	SdlRail _rail;
 

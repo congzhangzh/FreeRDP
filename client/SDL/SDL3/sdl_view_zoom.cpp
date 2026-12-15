@@ -32,6 +32,45 @@ namespace sdl::view
 		return (width == other.width) && (height == other.height);
 	}
 
+	bool Part::operator==(const Part& other) const
+	{
+		return (x == other.x) && (y == other.y) && (size == other.size);
+	}
+
+	sdl::hidpi::Fit ofPart(const sdl::hidpi::Fit& fit, const Part& part)
+	{
+		auto f = fit;
+		f.offsetX -= static_cast<float>(part.x) * fit.scaleX;
+		f.offsetY -= static_cast<float>(part.y) * fit.scaleY;
+		return f;
+	}
+
+	Part shownAt(const sdl::hidpi::Fit& fit, const Part& part, Size window)
+	{
+		/* each edge rounded and kept in the window */
+		const auto edge = [](double at, int32_t size)
+		{ return std::clamp(static_cast<int32_t>(std::lround(at)), 0, std::max(size, 0)); };
+		const double scaleX = fit.scaleX;
+		const double scaleY = fit.scaleY;
+		const auto left = edge((part.x * scaleX) + fit.offsetX, window.width);
+		const auto top = edge((part.y * scaleY) + fit.offsetY, window.height);
+		const auto right =
+		    edge(((1.0 * part.x + part.size.width) * scaleX) + fit.offsetX, window.width);
+		const auto bottom =
+		    edge(((1.0 * part.y + part.size.height) * scaleY) + fit.offsetY, window.height);
+		return { left, top, { right - left, bottom - top } };
+	}
+
+	Point inPart(const Part& part, Point p)
+	{
+		const auto keep = [](float at, int32_t from, int32_t size)
+		{
+			const auto first = static_cast<float>(from);
+			return std::clamp(at, first, first + static_cast<float>(std::max(size, 1) - 1));
+		};
+		return { keep(p.x, part.x, part.size.width), keep(p.y, part.y, part.size.height) };
+	}
+
 	Point toSession(const sdl::hidpi::Fit& fit, Point p)
 	{
 		return Point{ (p.x - fit.offsetX) / fit.scaleX, (p.y - fit.offsetY) / fit.scaleY };
