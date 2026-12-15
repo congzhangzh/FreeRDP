@@ -698,6 +698,12 @@ sdl::ios::FilesState sdl::ios::filesState()
 	return (clip->takesFiles() || clip->copies().offer()) ? FilesState::Ready : FilesState::Refused;
 }
 
+bool sdl::ios::filesBusy()
+{
+	auto clip = sdlClip::current();
+	return clip && clip->copies().busy(SDL_GetTicks());
+}
+
 void sdl::ios::filesMenu()
 {
 	@autoreleasepool

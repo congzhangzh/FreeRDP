@@ -90,6 +90,8 @@ namespace sdl::ios
 		Ready
 	};
 	[[nodiscard]] FilesState filesState();
+	/** Files are being copied, either way: ask before the session ends */
+	[[nodiscard]] bool filesBusy();
 	/** The "Files" button: choose files or photos to send, or save what was copied remotely */
 	void filesMenu();
 	/** A session's clipboard starts or ends (sdlClip): the bar, and the app's own copies go */

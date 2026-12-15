@@ -355,19 +355,24 @@ static bool testSending()
 	CHECK(copies.asked(0, UINT64_MAX - 1, UINT64_MAX, 70003));
 	CHECK(!copies.asked(2, 0, 1, 70004));
 	CHECK(*copies.bar(Lang::En, 70005).progress == 0.25F);
+	CHECK(copies.busy(70005));
 	/* the server stopped reading: nothing is claimed */
 	CHECK(!copies.bar(Lang::En, 200000).visible);
+	CHECK(!copies.busy(200000));
 
 	CHECK(copies.asked(1, 0, 3000, 200001));
 	bar = copies.bar(Lang::En, 200002);
 	CHECK(bar.visible && !bar.progress && (bar.text == "Copied to the session"));
+	CHECK(!copies.busy(200002));
 
 	/* pasted a second time */
 	CHECK(copies.asked(0, 0, 500, 300000));
 	CHECK(copies.bar(Lang::En, 300001).text == "Copying to the session: 12%");
 
 	/* cancelled: every later piece is refused, and the line says no more than that */
+	CHECK(copies.busy(300001));
 	CHECK(!copies.cancel(300002));
+	CHECK(!copies.busy(300002));
 	CHECK(!copies.asked(0, 500, 500, 300003));
 	CHECK(copies.bar(Lang::En, 300004).text.find("The copy stopped. Check the session") == 0);
 	copies.picked({ entry("c", 10) }, 300005);
@@ -408,7 +413,9 @@ static bool testSaving()
 	CHECK(!copies.bar(Lang::En, 60000).visible);
 	CHECK(copies.offer() && (copies.offer()->files.size() == 3));
 
+	CHECK(!copies.busy(60000));
 	CHECK(copies.startSaving(60001));
+	CHECK(copies.busy(60001));
 	CHECK(!copies.startSaving(60002));
 	copies.progress(2000);
 	bar = copies.bar(Lang::En, 60003);
@@ -416,6 +423,7 @@ static bool testSaving()
 	CHECK(copies.cancel(60004));
 	copies.saved({ End::Cancelled, 1 }, 60005);
 	CHECK(copies.bar(Lang::En, 60006).text == "Saved 1 of 3. The copy stopped.");
+	CHECK(!copies.busy(60006));
 	CHECK(!copies.cancel(60007));
 
 	CHECK(copies.startSaving(70000));

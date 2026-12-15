@@ -543,6 +543,12 @@ namespace sdl::files
 		return false;
 	}
 
+	bool Copies::busy(uint64_t now) const
+	{
+		const std::scoped_lock lock(_lock);
+		return _saving || ((_lastAsked != 0) && (now < _lastAsked + askedTime));
+	}
+
 	void Copies::connectionLost(uint64_t now)
 	{
 		const std::scoped_lock lock(_lock);

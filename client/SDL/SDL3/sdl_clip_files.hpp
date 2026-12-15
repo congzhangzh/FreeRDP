@@ -172,6 +172,8 @@ namespace sdl::files
 		/** stops what the bar shows the progress of; true when that is the saving (the caller ends
 		 * the download) */
 		[[nodiscard]] bool cancel(uint64_t now);
+		/** files are being copied, either way: what the bar shows the progress of */
+		[[nodiscard]] bool busy(uint64_t now) const;
 		void connectionLost(uint64_t now);
 		/** a line of its own, e.g. "This host doesn't take files" (a text() key),
 		 * until the next one when \p stay */
