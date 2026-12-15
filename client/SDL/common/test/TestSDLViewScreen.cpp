@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "../../SDL3/sdl_hidpi.hpp"
@@ -147,6 +148,68 @@ static int checkPick()
 	return 0;
 }
 
+/* when the window's size is kept from the server: it would take it for this device's wish, and
+ * change the screens every other device sees */
+static int checkSize()
+{
+	const auto two =
+	    parseScreens("1: 1280x800 at 0,0 (primary, shared); 2: 1280x800 at 1280,0 (shared)");
+	const auto alone = parseScreens("1: 1280x800 at 0,0 (primary, shared)");
+	const Size both{ 2560, 800 };
+	const Size single{ 1280, 800 };
+
+	/* all the screens, or no view of its own: as before */
+	ScreenPick pick;
+	CHECK(!pick.holdsSize());
+	pick.enable(0);
+	CHECK(!pick.holdsSize());
+	std::ignore = pick.update(two, both);
+	CHECK(!pick.holdsSize());
+
+	pick.pick(2);
+	std::ignore = pick.update(two, both);
+	CHECK(pick.holdsSize());
+	std::ignore = pick.update(two, single); /* the server's screens are changing */
+	CHECK(pick.holdsSize());
+	/* the screen it looked at is gone: the one left is another device's, not to be resized */
+	std::ignore = pick.update(alone, single);
+	CHECK(!pick.shown().part && pick.holdsSize());
+	pick.pick(0);
+	std::ignore = pick.update(alone, single);
+	CHECK(!pick.holdsSize());
+
+	/* a kept pick, from the connect on: held until the list tells there is no such screen */
+	ScreenPick kept;
+	kept.enable(2);
+	CHECK(kept.holdsSize());
+	std::ignore = kept.update({}, both);
+	CHECK(kept.holdsSize());
+	std::ignore = kept.update(alone, single);
+	CHECK(!kept.holdsSize());
+	std::ignore = kept.update(two, both); /* another device brought it */
+	CHECK(kept.holdsSize());
+
+	/* an old server never tells a list: the window's size is told, as without the pick */
+	ScreenPick old;
+	old.enable(2);
+	std::ignore = old.update({}, single, true);
+	CHECK(!old.holdsSize());
+	return 0;
+}
+
+static int checkText()
+{
+	const auto two =
+	    parseScreens("1: 1280x800 at 0,0 (primary, shared); 2: 1280x800 at 1280,0 (shared)");
+	const Size both{ 2560, 800 };
+	using sdl::view::shownText;
+	CHECK(shownText(shownScreen(two, 2, both), 2) == "2 (1280x800 at 1280,0)");
+	CHECK(shownText(shownScreen(two, 0, both), 0) == "all");
+	CHECK(shownText(shownScreen(two, 3, both), 3) ==
+	      "all (screen 3: the server has no such screen)");
+	return 0;
+}
+
 /* a picked part in a window, at some zoom: fitted, its own pixels under the finger, nothing of its
  * neighbour drawn or reached */
 static int checkView(const Part& part, Size window, bool enlarge)
@@ -214,6 +277,8 @@ int TestSDLViewScreen(int argc, char* argv[])
 	if (checkParts() != 0)
 		return -1;
 	if (checkPick() != 0)
+		return -1;
+	if ((checkSize() != 0) || (checkText() != 0))
 		return -1;
 	for (const auto& window : windows)
 	{

@@ -143,6 +143,9 @@ class SdlContext
 	/** This device's own view (/sdl-screen): show one of the server's screens, 0 for all. The
 	 * server is not told. SDL's thread */
 	[[nodiscard]] bool pickScreen(uint32_t number);
+	/** This device's own view shows one screen (or will, once the server told its list): the
+	 * window's size is not asked of the server. SDL's thread */
+	[[nodiscard]] bool holdsSize() const;
 	/** A window per screen closed by the user: its screen leaves the pick (true), or the
 	 * session ends (false: the last window, or not a screen's window) */
 	[[nodiscard]] bool closeScreenWindow(SDL_WindowID id);
@@ -348,6 +351,16 @@ class SdlContext
 	/** the picked screen's part worked out again, for the server's list and the picture now
 	 * @return true when another part shows: it is to be drawn (redrawView()) */
 	bool updateScreenView();
+	/** the bar's Screens picks on this device, and nothing is asked of the server */
+	[[nodiscard]] bool ownView() const;
+	/** /multimon in full screen: each window shows a part as its source (SdlWindow::ownSource) */
+	[[nodiscard]] bool perMonitor() const;
+	/** /multimon in full screen on several displays: each has its own pick, none is kept */
+	[[nodiscard]] bool severalPicks() const;
+	/** the picks of the displays are dropped: full screen was left or entered */
+	void dropPicks();
+	/** @return the window shows this pixel of the session (/multimon in full screen) */
+	[[nodiscard]] bool showsPoint(const SdlWindow& window, const SDL_FPoint& pos) const;
 	/** a finger: handleEvent() without the redraw of a zoom */
 	[[nodiscard]] bool handleFinger(const SDL_TouchFingerEvent& ev);
 	/** the zoomed picture drawn, unless more finger moves wait */
@@ -497,11 +510,12 @@ class SdlContext
 	sdlDispContext _disp;
 	sdlInput _input;
 	sdl::touch::Gestures _touchGestures;
-	sdl::view::Zoom _zoom;                 /* main thread only, as the drawing */
-	sdl::view::ScreenPick _screenPick;     /* main thread only */
-	std::atomic<bool> _partShown{ false }; /* it shows one screen, for drawMode() */
-	SDL_WindowID _zoomDirty = 0;           /* the window whose zoomed picture waits to be drawn */
-	bool _zoomLog = false;                 /* the zoom changed since it was last logged */
+	sdl::view::Zoom _zoom;                          /* main thread only, as the drawing */
+	sdl::view::ScreenPick _screenPick;              /* main thread only */
+	std::map<SDL_WindowID, uint32_t> _monitorPicks; /* severalPicks(), main thread only */
+	std::atomic<bool> _partShown{ false };          /* it shows one screen, for drawMode() */
+	SDL_WindowID _zoomDirty = 0; /* the window whose zoomed picture waits to be drawn */
+	bool _zoomLog = false;       /* the zoom changed since it was last logged */
 	sdlClip _clip;
 	SdlRail _rail;
 

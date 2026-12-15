@@ -59,6 +59,10 @@ class sdlDispContext
 	 * replaces when a window or display changes, so it is only read and sent there. */
 	[[nodiscard]] bool handleLayoutEvent(int request);
 
+	/** On the event thread: the window's size was held back (SdlContext::holdsSize()) and is to
+	 * be told after all, as to a server met anew */
+	[[nodiscard]] bool tellSize();
+
   private:
 	[[nodiscard]] UINT DisplayControlCaps(UINT32 maxNumMonitors, UINT32 maxMonitorAreaFactorA,
 	                                      UINT32 maxMonitorAreaFactorB);

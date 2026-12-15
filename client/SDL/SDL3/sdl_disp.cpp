@@ -221,6 +221,19 @@ Uint32 sdlDispContext::OnTimer(void* param, [[maybe_unused]] SDL_TimerID timerID
 	return interval;
 }
 
+/* the session a layout asks for: its monitors' box (/sdl-view fits a session of another size) */
+static std::pair<int32_t, int32_t> boxOf(const std::vector<DISPLAY_CONTROL_MONITOR_LAYOUT>& layouts)
+{
+	int32_t right = 0;
+	int32_t bottom = 0;
+	for (const auto& l : layouts)
+	{
+		right = std::max(right, l.Left + static_cast<int32_t>(l.Width));
+		bottom = std::max(bottom, l.Top + static_cast<int32_t>(l.Height));
+	}
+	return { right, bottom };
+}
+
 bool sdlDispContext::sendLayout(const rdpMonitor* monitors, size_t nmonitors)
 {
 	WINPR_ASSERT(monitors);
@@ -304,6 +317,19 @@ bool sdlDispContext::sendLayout(const rdpMonitor* monitors, size_t nmonitors)
 	if (!settings_changed(layouts))
 		return true;
 
+	/* one of the server's screens is shown (/sdl-screen): it stays that size, whatever the
+	 * window's. The layout counts as told, so going back to all the screens asks for nothing
+	 * either: only the next change of the window does. */
+	if (_sdl->holdsSize())
+	{
+		WLog_Print(_sdl->getWLog(), WLOG_INFO,
+		           "layout not sent: one of the server's screens is shown");
+		const auto [width, height] = boxOf(layouts);
+		_sdl->noteAskedSize(width, height);
+		_last_sent_layout = std::move(layouts);
+		return true;
+	}
+
 	for (const auto& l : layouts)
 		WLog_Print(_sdl->getWLog(), WLOG_DEBUG,
 		           "layout: %" PRIu32 "x%" PRIu32 "%+" PRId32 "%+" PRId32 " scale %" PRIu32
@@ -339,15 +365,8 @@ bool sdlDispContext::sendLayout(const rdpMonitor* monitors, size_t nmonitors)
 	for (const auto& l : layouts)
 		sent.push_back(
 		    { l.Left, l.Top, static_cast<int32_t>(l.Width), static_cast<int32_t>(l.Height) });
-	/* the session this asks for: their box (/sdl-view fits a session of another size) */
-	int32_t right = 0;
-	int32_t bottom = 0;
-	for (const auto& r : sent)
-	{
-		right = std::max(right, r.x + r.w);
-		bottom = std::max(bottom, r.y + r.h);
-	}
-	_sdl->noteAskedSize(right, bottom);
+	const auto [width, height] = boxOf(layouts);
+	_sdl->noteAskedSize(width, height);
 	_sdl->noteSentLayout(std::move(sent));
 	_last_sent_layout = std::move(layouts);
 	return true;
@@ -394,6 +413,11 @@ bool sdlDispContext::handleLayoutEvent(int request)
 		default:
 			return addTimer();
 	}
+}
+
+bool sdlDispContext::tellSize()
+{
+	return handleLayoutEvent(LAYOUT_CAPS);
 }
 
 bool sdlDispContext::updateMonitor(SDL_WindowID id)

@@ -80,6 +80,12 @@ class SdlWindow
 	 * (session pixels), letterboxed in it; none shows as before. A new source clears the
 	 * window's bars once. */
 	void setServerSource(const std::optional<sdl_server_layout::Rect>& source);
+	/** The user's pick for this window (/sdl-screen with /multimon): shown in place of the
+	 * server source or the window's own part until it is none again
+	 * @return true when it changed */
+	[[nodiscard]] bool setOwnSource(const std::optional<sdl_server_layout::Rect>& source);
+	[[nodiscard]] const std::optional<sdl_server_layout::Rect>& ownSource() const;
+	/** @return the part shown as a source: the user's pick, else the server's */
 	[[nodiscard]] const std::optional<sdl_server_layout::Rect>& serverSource() const;
 	/** @return where the source is drawn now (window pixels) and its scale: from the window's
 	 * size at the time, which may change after it was placed */
@@ -247,6 +253,7 @@ class SdlWindow
 	Sint32 _offset_y = 0;
 	rdpMonitor _monitor{};
 	std::optional<sdl_server_layout::Rect> _serverSource;
+	std::optional<sdl_server_layout::Rect> _ownSource;
 	bool _serverClear = false;
 	bool _parked = false;
 	bool _closed = false;

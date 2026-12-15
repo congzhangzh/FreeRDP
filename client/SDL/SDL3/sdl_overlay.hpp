@@ -94,6 +94,7 @@ class SdlOverlay
 	struct BarInfo
 	{
 		std::vector<sdl::overlay::ServerScreen> screens;
+		bool silent = false; /**< no list, and none will come: an old server */
 		std::string live;
 	};
 	/** Any thread */

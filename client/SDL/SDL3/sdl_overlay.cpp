@@ -448,8 +448,11 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 	bool changed = false;
 	{
 		std::scoped_lock lock(_barLock);
-		changed = (screens != _barScreens);
+		const bool silent =
+		    screens.empty() && sdl::overlay::serverSilent(*_logNames, reading, seconds);
+		changed = (screens != _barScreens) || (silent != _barInfo.silent);
 		_barScreens = screens;
+		_barInfo.silent = silent;
 		_barInfo.screens = sdl::overlay::parseScreens(screens);
 		_barInfo.live = sdl::overlay::livePair(*_logNames, reading, "\xC2\xBB");
 	}

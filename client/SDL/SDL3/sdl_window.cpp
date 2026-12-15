@@ -167,7 +167,7 @@ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
       _topBarPainter(std::move(other._topBarPainter)), _gdiTextureW(other._gdiTextureW),
       _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
       _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
-      _monitor(other._monitor), _serverSource(other._serverSource),
+      _monitor(other._monitor), _serverSource(other._serverSource), _ownSource(other._ownSource),
       _serverClear(other._serverClear), _parked(other._parked), _closed(other._closed)
 {
 	other._videoOverlays.clear();
@@ -524,17 +524,32 @@ void SdlWindow::setServerSource(const std::optional<sdl_server_layout::Rect>& so
 	if (source == _serverSource)
 		return;
 	_serverSource = source;
-	_serverClear = source.has_value();
+	_serverClear = serverSource().has_value();
+}
+
+bool SdlWindow::setOwnSource(const std::optional<sdl_server_layout::Rect>& source)
+{
+	if (source == _ownSource)
+		return false;
+	_ownSource = source;
+	_serverClear = serverSource().has_value();
+	return true;
+}
+
+const std::optional<sdl_server_layout::Rect>& SdlWindow::ownSource() const
+{
+	return _ownSource;
 }
 
 const std::optional<sdl_server_layout::Rect>& SdlWindow::serverSource() const
 {
-	return _serverSource;
+	return _ownSource ? _ownSource : _serverSource;
 }
 
 std::pair<sdl_server_layout::Rect, float> SdlWindow::serverTarget() const
 {
-	if (!_serverSource || !_window)
+	const auto& source = serverSource();
+	if (!source || !_window)
 		return { {}, 1.0f };
 	/* the window's real pixels, which its render target has: rect() is in the session's pixels
 	 * under /sdl-hidpi:scale:N */
@@ -542,15 +557,15 @@ std::pair<sdl_server_layout::Rect, float> SdlWindow::serverTarget() const
 	int h = 0;
 	if (!SDL_GetWindowSizeInPixels(_window, &w, &h))
 		return { {}, 1.0f };
-	return sdl_server_layout::letterbox(*_serverSource, { 0, 0, w, h });
+	return sdl_server_layout::letterbox(*source, { 0, 0, w, h });
 }
 
 bool SdlWindow::drawServerSource(SDL_Surface* surface, const std::vector<SDL_Rect>& rects)
 {
 	WINPR_ASSERT(surface);
-	if (!_serverSource || !_renderer)
+	if (!serverSource() || !_renderer)
 		return true;
-	const auto& source = *_serverSource;
+	const auto& source = *serverSource();
 	const auto [target, scale] = serverTarget();
 	if ((target.w <= 0) || (target.h <= 0))
 		return true;
