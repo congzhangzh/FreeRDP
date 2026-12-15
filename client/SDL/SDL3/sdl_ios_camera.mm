@@ -70,22 +70,25 @@ void sayRefused()
 
 	UIAlertController *alert = [UIAlertController
 	    alertControllerWithTitle:word("Camera", "摄像头", "カメラ", "Caméra")
-	                     message:word("A program in the session asked for the camera, but this "
-	                                  "app may not use it. Allow it in iOS Settings.",
-	                                  "会话中的程序请求使用摄像头，但此应用没有权限。请在 iOS“"
-	                                  "设置”中允许。",
-	                                  "セッション内のプログラムがカメラを要求しましたが、このア"
-	                                  "プリには許可がありません。iOSの「設定」で許可してくださ"
-	                                  "い。",
-	                                  "Un programme de la session a demandé la caméra, mais "
-	                                  "cette app n'y a pas accès. Autorisez-la dans Réglages "
-	                                  "iOS.")
+	                     message:
+	                         word("A program in the session wants to use the camera, but this app "
+	                              "isn't allowed to. You can allow it in iOS Settings. iOS then "
+	                              "closes this app: connect again afterwards.",
+	                              "会话中的程序想使用摄像头，但此 App 没有权限。可以在 "
+	                              "iOS“设置”中允许。之后 iOS 会关闭此 App，请重新连接。",
+	                              "セッション内のプログラムがカメラを使おうとしましたが、このアプリ"
+	                              "には許可がありません。iOSの「設定」で許可できます。変更するとiOS"
+	                              "がこのアプリを終了するため、もう一度接続してください。",
+	                              "Un programme de la session veut utiliser la caméra, mais cette "
+	                              "app n'y est pas autorisée. Vous pouvez l'autoriser dans "
+	                              "Réglages. iOS ferme alors l'app : reconnectez-vous ensuite.")
 	              preferredStyle:UIAlertControllerStyleAlert];
-	[alert addAction:[UIAlertAction actionWithTitle:word("Not now", "以后再说", "後で", "Plus tard")
-	                                          style:UIAlertActionStyleCancel
-	                                        handler:^(UIAlertAction *) {
-		                                        closeNotice();
-	                                        }]];
+	[alert addAction:[UIAlertAction
+	                     actionWithTitle:word("Not now", "以后再说", "今はしない", "Plus tard")
+	                               style:UIAlertActionStyleCancel
+	                             handler:^(UIAlertAction *) {
+		                             closeNotice();
+	                             }]];
 	[alert
 	    addAction:[UIAlertAction
 	                  actionWithTitle:word("Open Settings", "打开“设置”", "「設定」を開く",

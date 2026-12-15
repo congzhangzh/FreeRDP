@@ -66,7 +66,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>FreeRDP connects to remote desktops and gateways on your local network.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>FreeRDP uses your camera when you enable camera redirection to a remote desktop.</string>
+	<string>Programs in your remote session can use this device's cameras while you are connected.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>FreeRDP uses your microphone when you enable microphone redirection to a remote desktop.</string>
 </dict>

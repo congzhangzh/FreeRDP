@@ -1,0 +1,2 @@
+/* iOS's own question for the camera */
+NSCameraUsageDescription = "Programs in your remote session can use this device's cameras while you are connected.";

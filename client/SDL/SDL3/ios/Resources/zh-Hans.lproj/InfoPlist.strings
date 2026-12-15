@@ -1,0 +1,2 @@
+/* iOS's own question for the camera */
+NSCameraUsageDescription = "连接期间，远程会话中的程序可以使用此设备的摄像头。";

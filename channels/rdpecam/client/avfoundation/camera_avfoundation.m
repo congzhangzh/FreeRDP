@@ -64,10 +64,7 @@ static BOOL cam_avfoundation_request_access(void)
 			[AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
 			                         completionHandler:^(BOOL granted) {
 				                         if (!granted)
-				                         {
 					                         WLog_WARN(TAG, "Camera access denied by user");
-					                         cam_avfoundation_tell_refused();
-				                         }
 				                         atomic_store(&pending, false);
 			                         }];
 		}
@@ -136,11 +133,13 @@ static BOOL cam_avfoundation_configure_camera(AVCaptureDevice *camera,
 	UINT32 _height;
 	BOOL _captureLogged;
 	BOOL _sampleLogged;
+	BOOL _stopped;
 	atomic_bool _drained;
 }
 @property(nonatomic, retain) AVCaptureSession *session;
 @property(nonatomic, retain) AVCaptureVideoDataOutput *output;
 - (void)stop;
+- (void)captureLost:(CAM_ERROR_CODE)code;
 @end
 
 static void cam_avfoundation_deliver(FreeRDPCameraAVFoundationStream *stream, const BYTE *data,
@@ -354,8 +353,28 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 	}
 }
 
+/** The capture can not go on: the server's program gets an error for what it asked. On the
+ *  sample queue, where the device is valid or gone for good. */
+- (void)captureLost:(CAM_ERROR_CODE)code
+{
+	if (!_device || atomic_exchange(&_drained, true))
+		return;
+	ecam_dev_capture_lost(_device, _streamIndex, code);
+	AVCaptureSession *session = self.session;
+	dispatch_async(_controlQueue, ^{
+		@autoreleasepool
+		{
+			[session stopRunning];
+		}
+	});
+}
+
 - (void)stop
 {
+	/* once: the last reference can go on the sample queue, which stop waits for */
+	if (_stopped)
+		return;
+	_stopped = YES;
 	[self.output setSampleBufferDelegate:nil queue:NULL];
 	AVCaptureSession *session = self.session;
 	if (_controlQueue)
@@ -368,7 +387,8 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 	/* Drain the delegate before freeing buffers; do not capture self during deallocation. */
 	if (_sampleQueue)
 		dispatch_sync(_sampleQueue, ^{
-		              });
+			_device = NULL;
+		});
 	if (_transfer)
 	{
 		if (@available(iOS 16.0, *))
@@ -383,7 +403,6 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 	}
 	Stream_Free(_rawSample, TRUE);
 	_rawSample = NULL;
-	_device = NULL;
 }
 
 - (void)dealloc
@@ -645,7 +664,9 @@ static CAM_ERROR_CODE cam_avfoundation_start(ICamHal *hal, CameraDevice *device,
 			return CAM_ERROR_CODE_InvalidMediaType;
 		if (!cam_avfoundation_request_access())
 		{
-			cam_avfoundation_tell_refused();
+			/* only when a program opens the camera, not for each sample it then asks for */
+			if (!device->streams[streamIndex].streaming)
+				cam_avfoundation_tell_refused();
 			return CAM_ERROR_CODE_OperationNotSupported;
 		}
 		FreeRDPCameraAVFoundation *context = cam_avfoundation_context(hal);
@@ -683,6 +704,21 @@ static CAM_ERROR_CODE cam_avfoundation_start(ICamHal *hal, CameraDevice *device,
 			return error;
 		}
 		context.streams[key] = stream;
+#if !TARGET_OS_OSX
+		/* iOS's question is still open: black pictures until it is answered, then the camera's
+		 * own, or the end of this capture. The answer is also given when it came meanwhile. */
+		if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] !=
+		    AVAuthorizationStatusAuthorized)
+			[AVCaptureDevice
+			    requestAccessForMediaType:AVMediaTypeVideo
+			            completionHandler:^(BOOL granted) {
+				            if (granted)
+					            return;
+				            dispatch_async(stream->_sampleQueue, ^{
+					            [stream captureLost:CAM_ERROR_CODE_OperationNotSupported];
+				            });
+			            }];
+#endif
 		[stream release];
 		return CAM_ERROR_CODE_None;
 	}

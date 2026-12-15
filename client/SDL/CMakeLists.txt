@@ -161,7 +161,10 @@ elseif(IOS AND TARGET sdl3-freerdp)
   # the screens' words (SDL3/ios/Resources/<language>.lproj/Localizable.strings): the bundle on iOS is flat, so
   # each folder sits at its top
   foreach(_lang en zh-Hans ja fr)
-    set(_words ${CMAKE_CURRENT_SOURCE_DIR}/SDL3/ios/Resources/${_lang}.lproj/Localizable.strings)
+    # InfoPlist.strings: the text of iOS's own questions, Info.plist's in the other languages
+    set(_words ${CMAKE_CURRENT_SOURCE_DIR}/SDL3/ios/Resources/${_lang}.lproj/Localizable.strings
+               ${CMAKE_CURRENT_SOURCE_DIR}/SDL3/ios/Resources/${_lang}.lproj/InfoPlist.strings
+    )
     target_sources(sdl3-freerdp PRIVATE ${_words})
     set_source_files_properties(
       ${_words} TARGET_DIRECTORY sdl3-freerdp PROPERTIES MACOSX_PACKAGE_LOCATION ${_lang}.lproj

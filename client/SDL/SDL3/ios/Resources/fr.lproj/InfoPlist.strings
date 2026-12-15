@@ -1,0 +1,2 @@
+/* iOS's own question for the camera */
+NSCameraUsageDescription = "Pendant la connexion, les programmes de votre session à distance peuvent utiliser les caméras de cet appareil.";
