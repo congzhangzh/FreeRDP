@@ -66,6 +66,13 @@ static BOOL test_init(rdpContext* context, UINT32 width, UINT32 height, BOOL rea
 		(void)fprintf(stderr, "the ready graphics pipeline is not published\n");
 		goto out;
 	}
+	/* every surface opens its own H.264 decoder: one here would hold a GPU device for nothing */
+	if (!gfx->codecs || gfx->codecs->h264)
+	{
+		(void)fprintf(stderr, "the graphics pipeline opened an H.264 decoder of its own\n");
+		gdi_graphics_pipeline_uninit(&gdi, gfx);
+		goto out;
+	}
 	EnterCriticalSection(&gfx->mux); /* ready, as whoever finds it there uses it */
 	LeaveCriticalSection(&gfx->mux);
 	gdi_graphics_pipeline_uninit(&gdi, gfx);
