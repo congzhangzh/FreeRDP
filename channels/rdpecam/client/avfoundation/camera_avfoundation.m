@@ -118,6 +118,68 @@ static BOOL cam_avfoundation_configure_camera(AVCaptureDevice *camera,
 	return TRUE;
 }
 
+#if !TARGET_OS_OSX && (__IPHONE_OS_VERSION_MAX_ALLOWED >= 170000)
+#define CAM_AVFOUNDATION_FOLLOWS_ROTATION 1
+/* Keeps the picture upright while the phone turns. The angle is observed on the main queue, where
+ * the coordinator changes it; an object of its own, kept by the blocks it runs in, so that the
+ * stream can end on any thread. */
+API_AVAILABLE(ios(17.0))
+@interface FreeRDPCameraRotation : NSObject
+@property(nonatomic, retain) AVCaptureDevice *camera;
+@property(nonatomic, retain) AVCaptureConnection *connection;
+@property(nonatomic, retain) AVCaptureDeviceRotationCoordinator *coordinator;
+- (void)begin;
+- (void)end;
+@end
+
+@implementation FreeRDPCameraRotation
+- (void)begin
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+		AVCaptureDeviceRotationCoordinator *coordinator =
+		    [[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:self.camera
+		                                                  previewLayer:nil];
+		self.coordinator = coordinator;
+		[coordinator release];
+		[self.coordinator addObserver:self
+		                   forKeyPath:@"videoRotationAngleForHorizonLevelCapture"
+		                      options:NSKeyValueObservingOptionInitial
+		                      context:NULL];
+	});
+}
+
+- (void)observeValueForKeyPath:(NSString *)path
+                      ofObject:(id)object
+                        change:(NSDictionary *)change
+                       context:(void *)context
+{
+	const CGFloat angle = self.coordinator.videoRotationAngleForHorizonLevelCapture;
+	if ((self.connection.videoRotationAngle == angle) ||
+	    ![self.connection isVideoRotationAngleSupported:angle])
+		return;
+	self.connection.videoRotationAngle = angle;
+	WLog_INFO(TAG, "Camera capture rotation: now %.0f degrees", angle);
+}
+
+- (void)end
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[self.coordinator removeObserver:self
+		                      forKeyPath:@"videoRotationAngleForHorizonLevelCapture"];
+		self.coordinator = nil;
+	});
+}
+
+- (void)dealloc
+{
+	[_camera release];
+	[_connection release];
+	[_coordinator release];
+	[super dealloc];
+}
+@end
+#endif
+
 @interface FreeRDPCameraAVFoundationStream : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 {
   @public
@@ -138,8 +200,13 @@ static BOOL cam_avfoundation_configure_camera(AVCaptureDevice *camera,
 }
 @property(nonatomic, retain) AVCaptureSession *session;
 @property(nonatomic, retain) AVCaptureVideoDataOutput *output;
+/* a FreeRDPCameraRotation where the system has it */
+@property(nonatomic, retain) id rotation;
 - (void)stop;
 - (void)captureLost:(CAM_ERROR_CODE)code;
+#if !TARGET_OS_OSX
+- (void)observeSession;
+#endif
 @end
 
 static void cam_avfoundation_deliver(FreeRDPCameraAVFoundationStream *stream, const BYTE *data,
@@ -253,6 +320,22 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 		}
 		else
 			WLog_WARN(TAG, "Camera does not support rotation by %.0f degrees", angle);
+#if defined(CAM_AVFOUNDATION_FOLLOWS_ROTATION)
+		FreeRDPCameraRotation *rotation = [[[FreeRDPCameraRotation alloc] init] autorelease];
+		rotation.camera = camera;
+		rotation.connection = connection;
+		stream.rotation = rotation;
+		[rotation begin];
+#endif
+	}
+#endif
+#if !TARGET_OS_OSX
+	/* the other side sees the user as a person in front of them does, text readable */
+	AVCaptureConnection *video = [stream.output connectionWithMediaType:AVMediaTypeVideo];
+	if (video.supportsVideoMirroring)
+	{
+		video.automaticallyAdjustsVideoMirroring = NO;
+		video.videoMirrored = NO;
 	}
 #endif
 
@@ -274,6 +357,9 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 		return CAM_ERROR_CODE_UnexpectedError;
 	}
 	[stream.output setSampleBufferDelegate:stream queue:stream->_sampleQueue];
+#if !TARGET_OS_OSX
+	[stream observeSession];
+#endif
 	/* startRunning/stopRunning are blocking and must stay off the application's main queue. */
 	dispatch_sync(stream->_controlQueue, ^{
 		@autoreleasepool
@@ -369,12 +455,59 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 	});
 }
 
+#if !TARGET_OS_OSX
+/** iOS takes the camera away while the app is in the background or another app has it, and
+ *  gives it back by itself: the requests wait for that picture. An error is the end: the
+ *  program is told, and its next request starts the camera again. */
+- (void)observeSession
+{
+	NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+	[center addObserver:self
+	           selector:@selector(sessionInterrupted:)
+	               name:AVCaptureSessionWasInterruptedNotification
+	             object:self.session];
+	[center addObserver:self
+	           selector:@selector(sessionResumed:)
+	               name:AVCaptureSessionInterruptionEndedNotification
+	             object:self.session];
+	[center addObserver:self
+	           selector:@selector(sessionFailed:)
+	               name:AVCaptureSessionRuntimeErrorNotification
+	             object:self.session];
+}
+
+- (void)sessionInterrupted:(NSNotification *)note
+{
+	NSNumber *reason = note.userInfo[AVCaptureSessionInterruptionReasonKey];
+	WLog_INFO(TAG, "Camera capture interrupted by iOS, reason %d", reason.intValue);
+}
+
+- (void)sessionResumed:(NSNotification *)note
+{
+	WLog_INFO(TAG, "Camera capture goes on");
+}
+
+- (void)sessionFailed:(NSNotification *)note
+{
+	NSError *error = note.userInfo[AVCaptureSessionErrorKey];
+	WLog_WARN(TAG, "Camera capture failed: %s", error.localizedDescription.UTF8String);
+	dispatch_async(_sampleQueue, ^{
+		[self captureLost:CAM_ERROR_CODE_UnexpectedError];
+	});
+}
+#endif
+
 - (void)stop
 {
 	/* once: the last reference can go on the sample queue, which stop waits for */
 	if (_stopped)
 		return;
 	_stopped = YES;
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
+#if defined(CAM_AVFOUNDATION_FOLLOWS_ROTATION)
+	if (@available(iOS 17.0, *))
+		[(FreeRDPCameraRotation *)self.rotation end];
+#endif
 	[self.output setSampleBufferDelegate:nil queue:NULL];
 	AVCaptureSession *session = self.session;
 	if (_controlQueue)
@@ -410,6 +543,7 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 	[self stop];
 	[_session release];
 	[_output release];
+	[_rotation release];
 	if (_sampleQueue)
 		dispatch_release(_sampleQueue);
 	if (_controlQueue)
