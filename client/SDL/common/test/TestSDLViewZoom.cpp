@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <tuple>
 #include <vector>
 
 #include "../../SDL3/sdl_hidpi.hpp"
@@ -255,6 +256,35 @@ static int checkTaps(Size session, Size window)
 	return 0;
 }
 
+/* an enlarged picture goes where the pointer goes, as far as it must and no further */
+static int checkFollow(const Size& session, const Size& window)
+{
+	const auto whole =
+	    sdl::hidpi::fit(session.width, session.height, window.width, window.height, true);
+	const auto w = static_cast<float>(window.width);
+	const auto h = static_cast<float>(window.height);
+	constexpr float margin = 120.0F;
+	Zoom zoom;
+	CHECK(!zoom.follow(whole, session, window, { 0.0F, 0.0F }, margin)); /* not enlarged */
+	CHECK(zoom.move(whole, session, window, { w / 2, h / 2 }, { w / 2, h / 2 }, 4.0F));
+	const auto before = zoom.apply(whole, session, window);
+	const auto middle = sdl::view::toSession(before, { w / 2, h / 2 });
+	CHECK(!zoom.follow(whole, session, window, middle, margin));
+	for (int i = 0; i <= 40; i++)
+	{
+		const float k = static_cast<float>(i) / 40.0F;
+		const Point p{ k * static_cast<float>(session.width - 1),
+			           (1.0F - k) * static_cast<float>(session.height - 1) };
+		std::ignore = zoom.follow(whole, session, window, p, margin);
+		const auto f = zoom.apply(whole, session, window);
+		CHECK(f.scaleX == before.scaleX);
+		const auto at = sdl::view::toWindow(f, p);
+		CHECK((at.x >= -1.0F) && (at.x <= (w + 1.0F)) && (at.y >= -1.0F) && (at.y <= (h + 1.0F)));
+		CHECK(!zoom.follow(whole, session, window, p, margin));
+	}
+	return 0;
+}
+
 int TestSDLViewZoom(int argc, char* argv[])
 {
 	(void)argc;
@@ -272,6 +302,8 @@ int TestSDLViewZoom(int argc, char* argv[])
 			if (checkMove(session, window) != 0)
 				return -1;
 			if (checkTaps(session, window) != 0)
+				return -1;
+			if (checkFollow(session, window) != 0)
 				return -1;
 		}
 	}

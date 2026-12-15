@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <tuple>
 #include <vector>
 
 #include "../../SDL3/sdl_touch_gestures.hpp"
@@ -8,14 +9,14 @@ using sdl::touch::Config;
 using sdl::touch::Gestures;
 using Kind = sdl::touch::Action::Kind;
 
-#define CHECK(cond)                                                       \
-	do                                                                    \
-	{                                                                     \
-		if (!(cond))                                                      \
-		{                                                                 \
+#define CHECK(cond)                                                          \
+	do                                                                       \
+	{                                                                        \
+		if (!(cond))                                                         \
+		{                                                                    \
 			(void)fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #cond); \
-			return -1;                                                    \
-		}                                                                 \
+			return -1;                                                       \
+		}                                                                    \
 	} while (0)
 
 static Action act(Kind kind, float x = 0.0F, float y = 0.0F, int32_t delta = 0)
@@ -425,6 +426,148 @@ static int checkPhoneFingers()
 	return 0;
 }
 
+/* Pointer mode: one finger is a laptop's touchpad */
+static int checkPointer()
+{
+	Config c = phone();
+	c.pointer = true;
+	c.pixelsPerPoint = 3.0F;
+	const auto down = act(Kind::LeftDown);
+	const auto up = act(Kind::LeftUp);
+
+	/* sliding moves the pointer and presses nothing, from the slop on without a jump */
+	{
+		Gestures g(c);
+		std::vector<Action> all;
+		append(all, g.down(1, 300.0F, 300.0F, 0));
+		for (uint64_t i = 1; i <= 20; i++)
+			append(all, g.motion(1, 300.0F + (6.0F * static_cast<float>(i)), 300.0F, i * 16));
+		append(all, g.up(1, 420.0F, 300.0F, 336));
+		CHECK(only(all, Kind::Slide));
+		CHECK(!g.deadline());
+		float x = 0.0F;
+		for (const auto& a : all)
+		{
+			CHECK(a.y == 0.0F);
+			x += a.x;
+		}
+		CHECK((x > 80.0F) && (x < 130.0F));
+	}
+	/* a fast finger takes the pointer further than a slow one */
+	{
+		const auto way = [&c](uint64_t ms)
+		{
+			Gestures g(c);
+			std::vector<Action> all;
+			append(all, g.down(1, 0.0F, 0.0F, 0));
+			for (uint64_t i = 1; i <= 10; i++)
+				append(all, g.motion(1, 30.0F * static_cast<float>(i), 0.0F, i * ms));
+			float x = 0.0F;
+			for (const auto& a : all)
+				x += a.x;
+			return x;
+		};
+		CHECK(way(5) > (1.5F * way(100)));
+	}
+	/* a tap presses at once and lets go when its time is over */
+	{
+		Gestures g(c);
+		CHECK(g.down(1, 50.0F, 50.0F, 0).empty());
+		CHECK(g.up(1, 51.0F, 50.0F, 80) == (std::vector<Action>{ down }));
+		CHECK(g.deadline() && (*g.deadline() == (80 + c.tapHoldMs)));
+		CHECK(g.tick(100).empty());
+		CHECK(g.tick(80 + c.tapHoldMs) == (std::vector<Action>{ up }));
+		CHECK(!g.deadline());
+		CHECK(g.tick(5000).empty());
+	}
+	/* two taps: a double click */
+	{
+		Gestures g(c);
+		std::vector<Action> all;
+		append(all, g.down(1, 50.0F, 50.0F, 0));
+		append(all, g.up(1, 50.0F, 50.0F, 60));
+		append(all, g.down(2, 52.0F, 50.0F, 160));
+		append(all, g.up(2, 52.0F, 50.0F, 220));
+		append(all, g.tick(1000));
+		CHECK(all == (std::vector<Action>{ down, up, down, up }));
+	}
+	/* a tap, then the finger is back and slides: a drag, with one press and nothing let go
+	 * before the finger lifts, however long it rests */
+	{
+		Gestures g(c);
+		std::vector<Action> all;
+		append(all, g.down(1, 50.0F, 50.0F, 0));
+		append(all, g.up(1, 50.0F, 50.0F, 60));
+		append(all, g.down(2, 52.0F, 50.0F, 200));
+		CHECK(!g.deadline());
+		append(all, g.tick(900));
+		for (uint64_t i = 1; i <= 10; i++)
+			append(all, g.motion(2, 52.0F + (9.0F * static_cast<float>(i)), 50.0F, 900 + (i * 16)));
+		CHECK((count(all, Kind::LeftDown) == 1) && (count(all, Kind::LeftUp) == 0));
+		CHECK(all.front() == down);
+		/* another finger does not end it */
+		append(all, g.down(3, 400.0F, 400.0F, 1100));
+		append(all, g.up(3, 400.0F, 400.0F, 1150));
+		CHECK(count(all, Kind::LeftUp) == 0);
+		append(all, g.up(2, 142.0F, 50.0F, 1200));
+		CHECK((count(all, Kind::LeftDown) == 1) && (count(all, Kind::LeftUp) == 1));
+		CHECK(all.back() == up);
+		CHECK(count(all, Kind::Slide) >= 8);
+	}
+	/* the timer comes late: the old click ends before the new touch counts */
+	{
+		Gestures g(c);
+		std::ignore = g.down(1, 50.0F, 50.0F, 0);
+		std::ignore = g.up(1, 50.0F, 50.0F, 60);
+		CHECK(g.down(1, 50.0F, 50.0F, 900) == (std::vector<Action>{ up }));
+		CHECK(g.motion(1, 90.0F, 50.0F, 950).empty()); /* the slop: it starts to slide */
+		CHECK(only(g.motion(1, 120.0F, 50.0F, 966), Kind::Slide));
+	}
+	/* held still: a right click at the pointer; two fingers tapped too, also right after a tap */
+	{
+		Gestures g(c);
+		CHECK(g.down(1, 50.0F, 50.0F, 0).empty());
+		CHECK(g.up(1, 50.0F, 50.0F, 700) == (std::vector<Action>{ act(Kind::RightClick) }));
+		std::ignore = g.down(1, 50.0F, 50.0F, 2000);
+		CHECK(g.up(1, 50.0F, 50.0F, 2050) == (std::vector<Action>{ down }));
+		std::vector<Action> all;
+		append(all, g.down(1, 50.0F, 50.0F, 2100));
+		append(all, g.down(2, 150.0F, 50.0F, 2110));
+		append(all, g.up(1, 50.0F, 50.0F, 2180));
+		append(all, g.up(2, 150.0F, 50.0F, 2190));
+		CHECK(count(all, Kind::RightClick) == 1);
+		CHECK((count(all, Kind::LeftUp) == 1) && (count(all, Kind::LeftDown) == 0));
+		CHECK(all.front() == up);
+	}
+	/* a second finger while the first slides: they scroll, nothing is pressed */
+	{
+		Gestures g(c);
+		std::vector<Action> all;
+		append(all, g.down(1, 300.0F, 300.0F, 0));
+		append(all, g.motion(1, 320.0F, 300.0F, 30));
+		append(all, g.down(2, 420.0F, 300.0F, 60));
+		for (uint64_t i = 1; i <= 10; i++)
+		{
+			const float y = 300.0F + (15.0F * static_cast<float>(i));
+			append(all, g.motion(1, 320.0F, y, 60 + (i * 16)));
+			append(all, g.motion(2, 420.0F, y, 60 + (i * 16)));
+		}
+		append(all, g.up(1, 320.0F, 450.0F, 300));
+		append(all, g.up(2, 420.0F, 450.0F, 310));
+		CHECK(sum(all, Kind::Wheel) > 0);
+		CHECK((count(all, Kind::LeftDown) == 0) && (count(all, Kind::RightClick) == 0));
+	}
+	/* the system takes the finger in a drag, or after a tap: the button is let go */
+	{
+		Gestures g(c);
+		std::ignore = g.down(1, 50.0F, 50.0F, 0);
+		std::ignore = g.up(1, 50.0F, 50.0F, 60);
+		CHECK(g.cancel() == (std::vector<Action>{ up }));
+		CHECK(g.cancel().empty() && !g.deadline());
+	}
+	return 0;
+}
+
 int TestSDLTouchGestures(int argc, char* argv[])
 {
 	(void)argc;
@@ -444,6 +587,8 @@ int TestSDLTouchGestures(int argc, char* argv[])
 	if (checkPinchOrScroll() != 0)
 		return -1;
 	if (checkPhoneFingers() != 0)
+		return -1;
+	if (checkPointer() != 0)
 		return -1;
 	return 0;
 }

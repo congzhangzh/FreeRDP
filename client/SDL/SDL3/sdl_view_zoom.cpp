@@ -183,4 +183,24 @@ namespace sdl::view
 		return !was || differs(scale, old.scaleX, scale * 1e-6) || differs(x, old.x, 1e-3) ||
 		       differs(y, old.y, 1e-3);
 	}
+
+	bool Zoom::follow(const sdl::hidpi::Fit& whole, Size session, Size window, Point p,
+	                  float margin)
+	{
+		if (!usable(whole, session, window) || !enlarged(whole, session))
+			return false;
+		const auto at = toWindow(apply(whole, session, window), p);
+		const auto into = [margin](float v, int32_t size)
+		{
+			const auto end = static_cast<float>(size);
+			const float m = std::min(margin, end / 4.0F);
+			const float to = std::clamp(v, m, end - m);
+			/* the shown place is rounded to whole pixels: a rest under one is not a move */
+			return (std::fabs(to - v) <= 1.0F) ? v : to;
+		};
+		const Point to{ into(at.x, window.width), into(at.y, window.height) };
+		if ((to.x == at.x) && (to.y == at.y))
+			return false;
+		return move(whole, session, window, at, to, 1.0F);
+	}
 } // namespace sdl::view

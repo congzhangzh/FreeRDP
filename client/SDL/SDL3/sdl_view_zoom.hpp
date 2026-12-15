@@ -113,6 +113,11 @@ namespace sdl::view
 		bool move(const sdl::hidpi::Fit& whole, Size session, Size window, Point from, Point to,
 		          float factor);
 
+		/** The pointer is at the session's pixel p: an enlarged picture moves as far as it must
+		 * to show it, margin window pixels from the edge, where the session goes on there
+		 * @return true when the picture changed */
+		bool follow(const sdl::hidpi::Fit& whole, Size session, Size window, Point p, float margin);
+
 	  private:
 		struct Place
 		{

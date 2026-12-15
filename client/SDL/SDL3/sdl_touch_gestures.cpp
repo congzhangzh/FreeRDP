@@ -102,9 +102,50 @@ namespace sdl::touch
 		out.push_back(at(Action::Kind::Move, to));
 	}
 
-	std::vector<Action> Gestures::down(int64_t finger, float x, float y, uint64_t now)
+	/* As far as the finger went, less for a slow one (a small target), more for a fast one: a
+	 * phone is smaller than the desktop it shows */
+	void Gestures::slide(std::vector<Action>& out, Point to, uint64_t now)
+	{
+		const float dx = to.x - _slideFrom.x;
+		const float dy = to.y - _slideFrom.y;
+		if ((dx == 0.0F) && (dy == 0.0F))
+			return;
+		const auto ms =
+		    static_cast<float>(std::max<uint64_t>((now > _slideMs) ? now - _slideMs : 0, 1));
+		const float speed = std::hypot(dx, dy) / _config.pixelsPerPoint / ms; /* points per ms */
+		const float gain = std::clamp(0.8F + (1.2F * speed), 0.8F, 2.6F);
+		_slideFrom = to;
+		_slideMs = now;
+		out.push_back(at(Action::Kind::Slide, Point{ dx * gain, dy * gain }));
+	}
+
+	void Gestures::letGo(std::vector<Action>& out)
+	{
+		if (_held)
+			out.push_back(at(Action::Kind::LeftUp, {}));
+		_held = false;
+		_heldUntil = 0;
+	}
+
+	std::vector<Action> Gestures::tick(uint64_t now)
 	{
 		std::vector<Action> out;
+		if (_held && _fingers.empty() && (now >= _heldUntil))
+			letGo(out);
+		return out;
+	}
+
+	std::optional<uint64_t> Gestures::deadline() const
+	{
+		if (_held && _fingers.empty())
+			return _heldUntil;
+		return std::nullopt;
+	}
+
+	std::vector<Action> Gestures::down(int64_t finger, float x, float y, uint64_t now)
+	{
+		/* a tap's time may be over with its timer still on the way */
+		auto out = tick(now);
 		_fingers[finger] = Point{ x, y };
 		_most = std::max(_most, _fingers.size());
 		switch (_state)
@@ -118,7 +159,13 @@ namespace sdl::touch
 				_scrolled = false;
 				_pair = Pair::None;
 				break;
+			case State::Slide:
+				/* a drag keeps its one finger */
+				if (_held)
+					break;
+				[[fallthrough]];
 			case State::Press:
+				letGo(out);
 				/* a second finger before the first moved: two fingers, a scroll or a tap */
 				_state = State::Multi;
 				startPair();
@@ -267,6 +314,17 @@ namespace sdl::touch
 		switch (_state)
 		{
 			case State::Press:
+				if (_config.pointer)
+				{
+					if (std::hypot(x - _start.x, y - _start.y) <
+					    (_config.slidePoints * _config.pixelsPerPoint))
+						break;
+					/* from here on: the pointer does not jump by the slop */
+					_state = State::Slide;
+					_slideFrom = Point{ x, y };
+					_slideMs = now;
+					break;
+				}
 				/* moved: a drag from where the finger went down */
 				if ((std::hypot(x - _start.x, y - _start.y) >= slop()) &&
 				    (!_config.zoom || ((now - _startMs) >= _config.dragDelayMs)))
@@ -275,6 +333,10 @@ namespace sdl::touch
 			case State::Drag:
 				if (finger == _first)
 					out.push_back(at(Action::Kind::Move, Point{ x, y }));
+				break;
+			case State::Slide:
+				if (finger == _first)
+					slide(out, Point{ x, y }, now);
 				break;
 			case State::Multi:
 				_moved.insert(finger);
@@ -298,6 +360,21 @@ namespace sdl::touch
 		switch (_state)
 		{
 			case State::Press:
+				if (_config.pointer)
+				{
+					const bool again = _held;
+					letGo(out);
+					_state = State::Done;
+					if ((now - _startMs) < _config.longPressMs)
+					{
+						out.push_back(at(Action::Kind::LeftDown, {}));
+						_held = true;
+						_heldUntil = now + _config.tapHoldMs;
+					}
+					else if (!again)
+						out.push_back(at(Action::Kind::RightClick, {}));
+					break;
+				}
 				/* a quick flick, over before the drag's delay */
 				if (std::hypot(x - _start.x, y - _start.y) >= slop())
 				{
@@ -322,6 +399,14 @@ namespace sdl::touch
 				{
 					out.push_back(at(Action::Kind::Move, Point{ x, y }));
 					out.push_back(at(Action::Kind::LeftUp, Point{ x, y }));
+					_state = State::Done;
+				}
+				break;
+			case State::Slide:
+				if (finger == _first)
+				{
+					slide(out, Point{ x, y }, now);
+					letGo(out);
 					_state = State::Done;
 				}
 				break;
@@ -358,6 +443,7 @@ namespace sdl::touch
 		std::vector<Action> out;
 		if ((_state == State::Drag) && (_fingers.count(_first) != 0))
 			out.push_back(at(Action::Kind::LeftUp, _fingers[_first]));
+		letGo(out);
 		_fingers.clear();
 		_state = State::Idle;
 		_most = 0;

@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -29,7 +30,9 @@
  * touch channel ([MS-RDPEI]): a tap clicks, a long press is a right click, a drag holds the left
  * button, two fingers scroll, a two-finger tap is a right click, a three-finger tap asks for the
  * keyboard. On a phone (Config::zoom) two fingers are also the view's: a pinch enlarges the
- * picture, and while it is enlarged they move it instead of scrolling. Plain numbers in and out, no
+ * picture, and while it is enlarged they move it instead of scrolling. With Config::pointer one
+ * finger works as on a laptop's touchpad: it slides a pointer, a tap clicks where that is, a tap
+ * and a touch right after it that slides is a drag. Plain numbers in and out, no
  * SDL: positions in the window's pixels (the session's move under the fingers with the zoom; the
  * caller maps each action when it is sent), times in ms. */
 namespace sdl::touch
@@ -49,6 +52,11 @@ namespace sdl::touch
 		 * land one after the other does not press the button first */
 		uint64_t dragDelayMs = 80;
 		float leastSpreadPoints = 20.0F; /**< fingers nearer than that count as that far apart */
+		bool pointer = false;            /**< one finger slides the pointer (Slide) */
+		float slidePoints = 3.0F;        /**< with pointer: a tap moves less than that */
+		/** with pointer: a tap presses the button at once and lets go that much later, unless
+		 * the finger is back by then: sliding it is a drag, and no double click came before */
+		uint64_t tapHoldMs = 200;
 	};
 
 	struct Action
@@ -62,7 +70,9 @@ namespace sdl::touch
 			Wheel,      /**< delta: positive scrolls up (the picture follows the fingers down) */
 			HWheel,     /**< delta: positive scrolls right (the fingers move left) */
 			Keyboard,   /**< show or hide the on-screen keyboard */
-			View        /**< the picture under fromX,fromY goes to x,y, factor times as large */
+			View,       /**< the picture under fromX,fromY goes to x,y, factor times as large */
+			Slide       /**< the pointer moves by x,y window pixels; with Config::pointer the
+			             * buttons are at the pointer, their x,y say nothing */
 		};
 		Kind kind = Kind::Move;
 		float x = 0.0F;
@@ -87,6 +97,11 @@ namespace sdl::touch
 		/** The system took the fingers (a call, a system gesture): a held button is let go */
 		[[nodiscard]] std::vector<Action> cancel();
 
+		/** With Config::pointer: the button of a tap is let go when its time is over */
+		[[nodiscard]] std::vector<Action> tick(uint64_t now);
+		/** When tick() has something to do next */
+		[[nodiscard]] std::optional<uint64_t> deadline() const;
+
 		/** No finger down */
 		[[nodiscard]] bool idle() const;
 
@@ -96,6 +111,7 @@ namespace sdl::touch
 			Idle,
 			Press, /**< one finger, not moved yet: a tap, a long press or a drag to come */
 			Drag,  /**< one finger moved: the left button held */
+			Slide, /**< one finger moves the pointer, the button held or not (_held) */
 			Multi, /**< two or more fingers: a scroll, a zoom or a tap */
 			Done   /**< the gesture is over, the remaining fingers wait to be lifted */
 		};
@@ -121,6 +137,8 @@ namespace sdl::touch
 		void pair(std::vector<Action>& out);
 		void view(std::vector<Action>& out);
 		void startDrag(std::vector<Action>& out, Point to);
+		void slide(std::vector<Action>& out, Point to, uint64_t now);
+		void letGo(std::vector<Action>& out);
 		[[nodiscard]] static Action at(Action::Kind kind, Point p);
 		void scroll(std::vector<Action>& out);
 
@@ -137,6 +155,10 @@ namespace sdl::touch
 		float _spread = 0.0F;   /**< the fingers' distance the next factor counts from */
 		float _spreadStart = 0.0F;
 		std::set<int64_t> _moved; /**< moved since the pair was last looked at */
+		bool _held = false;       /**< Config::pointer: the button is down */
+		uint64_t _heldUntil = 0;  /**< without a finger: let go then */
+		Point _slideFrom;
+		uint64_t _slideMs = 0;
 		Point _scrollFrom;
 		float _wheelRest = 0.0F;
 		float _hwheelRest = 0.0F;
