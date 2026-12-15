@@ -1779,6 +1779,9 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 			case sdl::error::SUCCESS:
 			case sdl::error::DISCONNECT:
 			case sdl::error::LOGOFF:
+				/* a quiet end, unless it came before any picture */
+				_endReason = _everConnected ? std::string() : reason;
+				break;
 			case sdl::error::DISCONNECT_BY_USER:
 			case sdl::error::CONNECT_CANCELLED:
 				_endReason.clear();
@@ -4167,6 +4170,8 @@ bool SdlContext::redraw(bool suppress) const
 void SdlContext::setConnected(bool val)
 {
 	_connected = val;
+	if (val)
+		_everConnected = true;
 }
 
 /* /control: what a dialog would ask fails the connect, the reason logged */

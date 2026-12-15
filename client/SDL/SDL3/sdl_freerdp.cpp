@@ -945,7 +945,10 @@ int main(int argc, char* argv[])
 			/* the command line held the password */
 			for (auto& arg : picked)
 				std::fill(arg.begin(), arg.end(), '\0');
-			note = ((rc != 0) && !error.empty()) ? sdl::ios::endedNote(title, error) : "";
+			/* it never ran (a user's own end is a code above 0): no way back without a word */
+			if ((rc < 0) && error.empty())
+				error = "the session could not start (" + std::to_string(rc) + ")";
+			note = error.empty() ? "" : sdl::ios::endedNote(title, error);
 			if (!note.empty())
 				WLog_INFO(CLIENT_TAG("SDL"), "back to the list: %s", note.c_str());
 		}
