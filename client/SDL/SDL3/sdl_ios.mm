@@ -76,6 +76,12 @@ static UIColor *keyColor(bool lit)
 	if (!self)
 		return nil;
 	self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+	/* iOS draws nothing behind the row: white keys on a light desktop were hard to see */
+	self.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+		return (traits.userInterfaceStyle == UIUserInterfaceStyleDark)
+		           ? [UIColor colorWithWhite:0.16 alpha:0.92]
+		           : [UIColor colorWithWhite:0.76 alpha:0.92];
+	}];
 	_scroll = [[UIScrollView alloc] initWithFrame:self.bounds];
 	_scroll.showsHorizontalScrollIndicator = NO;
 	_scroll.alwaysBounceHorizontal = YES;
