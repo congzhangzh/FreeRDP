@@ -140,6 +140,11 @@ namespace sdl::topbar
 		_safeRight = std::max(right, 0.0F);
 	}
 
+	void TopBar::setHeight(float height)
+	{
+		_height = std::max(height, 0.0F);
+	}
+
 	float TopBar::tooWide() const
 	{
 		return _tooWide;
@@ -147,7 +152,7 @@ namespace sdl::topbar
 
 	bool TopBar::drawsBar(bool barsWindow) const
 	{
-		return barsWindow && (_open || !_note.empty());
+		return barsWindow && (_open || _state.touch || !_note.empty());
 	}
 
 	void TopBar::show(uint64_t now)
@@ -169,7 +174,11 @@ namespace sdl::topbar
 	{
 		_note = std::move(text);
 		_noteAt = now;
-		_noteFor = forMs;
+		/* a sentence takes longer than a word on a phone: about 60 ms a letter, never less than the
+		 * caller's own time */
+		_noteFor = _state.touch
+		               ? std::max<uint64_t>(forMs, std::clamp<uint64_t>(_note.size() * 60, noteMs, 8000))
+		               : forMs;
 		if (_note.empty())
 			_noteAt.reset();
 	}
@@ -191,6 +200,11 @@ namespace sdl::topbar
 
 	void TopBar::layout(const Measure& measure)
 	{
+		if (_state.touch)
+		{
+			layoutTouch(measure);
+			return;
+		}
 		const auto told = _state.screensTold && !_state.screens.empty();
 		std::vector<Item> list = {
 			{ Action::Screens, screensText(_state), {}, _menu, told },
@@ -216,19 +230,6 @@ namespace sdl::topbar
 			  true },
 			{ Action::Pin, _pinned ? "Pinned" : "Pin", {}, _pinned, true },
 		};
-		if (_state.touch)
-		{
-			list.erase(std::remove_if(list.begin(), list.end(),
-			                          [](const Item& item)
-			                          {
-				                          return (item.action == Action::Fullscreen) ||
-				                                 (item.action == Action::Usb) ||
-				                                 (item.action == Action::Camera);
-			                          }),
-			           list.end());
-			list.insert(list.begin(),
-			            Item{ Action::Keyboard, "Keyboard", {}, _state.keyboard, true });
-		}
 
 		/* whole pixels: text drawn between two samples blurs into its neighbours */
 		const float pad = std::round(itemPad * _scale);
@@ -376,6 +377,8 @@ namespace sdl::topbar
 
 	TopBar::Click TopBar::press(float x, float y, uint64_t now)
 	{
+		if (_state.touch)
+			return pressTouch(x, y, now);
 		Click click;
 		if (!_open)
 			return click;
@@ -451,7 +454,8 @@ namespace sdl::topbar
 			close();
 			redraw = true;
 		}
-		if (reached(_askedAt, now, confirmMs))
+		/* the touch bar asks in its open list, until that closes */
+		if (!_state.touch && reached(_askedAt, now, confirmMs))
 		{
 			_askedAt.reset();
 			redraw = true;
@@ -475,7 +479,8 @@ namespace sdl::topbar
 		};
 		if (_open && !_pinned)
 			earliest(_leftAt, hideMs);
-		earliest(_askedAt, confirmMs);
+		if (!_state.touch)
+			earliest(_askedAt, confirmMs);
 		earliest(_noteAt, _noteFor);
 		return next;
 	}
@@ -487,6 +492,11 @@ namespace sdl::topbar
 
 	bool TopBar::covers(float x, float y) const
 	{
+		if (_state.touch)
+		{
+			/* beside an open list a touch only closes it: it clicks nothing on the server */
+			return _menu || _bar.contains(x, y);
+		}
 		return _open && (_bar.contains(x, y) || (_menu && _menuRect.contains(x, y)));
 	}
 
@@ -498,6 +508,11 @@ namespace sdl::topbar
 	bool TopBar::pinned() const
 	{
 		return _pinned;
+	}
+
+	bool TopBar::touch() const
+	{
+		return _state.touch;
 	}
 
 	bool TopBar::menuOpen() const

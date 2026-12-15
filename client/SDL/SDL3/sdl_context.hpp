@@ -612,6 +612,7 @@ class SdlContext
 	std::unique_ptr<sdl::topbar::TopBar> _topBar;
 	/* fingers that went down on the bar: their motion and lifting are the bar's too */
 	std::set<SDL_FingerID> _topBarFingers;
+	sdl::shell::Lang _barLang = sdl::shell::Lang::En; /**< the touch bar's */
 	SDL_WindowID _topBarWindow = 0;
 	sdl::topbar::Place _topBarPlace = sdl::topbar::Place::Centre;
 	uint64_t _topBarDue = 0;
@@ -646,6 +647,8 @@ class SdlContext
 	[[nodiscard]] bool topBarButton(const SDL_MouseButtonEvent& ev);
 	void topBarLeave(SDL_WindowID id);
 	[[nodiscard]] bool topBarRun(const sdl::topbar::TopBar::Click& click);
+	void topBarClick(const sdl::topbar::TopBar::Click& click);
+	[[nodiscard]] bool viewPhone(bool fit);
 	[[nodiscard]] bool sendCtrlAltDel();
 	std::vector<rdpPointer*> _valid_pointers;
 	bool _credentialsRead = false;

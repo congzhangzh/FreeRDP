@@ -51,6 +51,27 @@ class SdlTopBarPainter
 	[[nodiscard]] float measure(const std::string& value);
 	void clear();
 	void logLayout(const sdl::topbar::TopBar& bar);
+	/** The bar of a phone or a tablet: pictures of the system's font and symbols */
+	struct Picture
+	{
+		SDL_Texture* texture = nullptr;
+		float w = 0.0F;
+		float h = 0.0F;
+	};
+	enum class Kind
+	{
+		Text,
+		Symbol
+	};
+	void drawTouch(sdl::topbar::TopBar& bar, int width, int height, float scale);
+	void drawPlace(const sdl::topbar::Item& item, float scale, bool held);
+	void drawRow(const sdl::topbar::Item& item, float scale, bool held);
+	[[nodiscard]] const Picture* picture(Kind kind, const std::string& what, float pixels);
+	[[nodiscard]] float touchMeasure(const std::string& value, float pixels);
+	void clearTouch();
+	std::unordered_map<std::string, Picture> _pictures;
+	std::unordered_map<std::string, float> _widths;
+
 	void drawItems(const std::vector<sdl::topbar::Item>& items,
 	               const std::optional<size_t>& hovered, bool asking);
 

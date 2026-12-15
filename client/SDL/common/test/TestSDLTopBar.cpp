@@ -6,6 +6,7 @@
 
 #include "../../SDL3/sdl_topbar_model.hpp"
 
+using sdl::shell::Lang;
 using sdl::topbar::Action;
 using sdl::topbar::State;
 using sdl::topbar::TopBar;
@@ -265,88 +266,384 @@ static int checkItems()
 	return 0;
 }
 
-/* a phone or a tablet: the keyboard first, no full screen (it always is), no state-only items */
-static int checkTouch()
+/* about what iOS's font needs at 16 points, 3 pixels a point */
+static float phoneMeasure(const std::string& text)
+{
+	float w = 0.0F;
+	for (const char c : text)
+	{
+		const auto u = static_cast<unsigned char>(c);
+		if (u < 0x80)
+			w += 25.0F;
+		else if (u >= 0xE0)
+			w += 48.0F; /* a Chinese or Japanese character */
+		else if (u >= 0xC0)
+			w += 25.0F;
+	}
+	return w;
+}
+
+static State phoneState(Lang lang = Lang::En)
 {
 	State state = twoScreens();
 	state.touch = true;
-	/* an iPhone in landscape: 874 points wide, 3 pixels a point */
+	state.ownView = true;
+	state.canActual = true;
+	state.lang = lang;
+	return state;
+}
+
+/* an iPhone 16 upright, its camera island above */
+static void upright(TopBar& bar)
+{
+	bar.setFrame(1179.0F, 3.0F);
+	bar.setHeight(2556.0F);
+	bar.setSafe(0.0F, 177.0F, 0.0F);
+	bar.layout(phoneMeasure);
+}
+
+static void onItsSide(TopBar& bar)
+{
+	bar.setFrame(2556.0F, 3.0F);
+	bar.setHeight(1179.0F);
+	bar.setSafe(177.0F, 0.0F, 177.0F);
+	bar.layout(phoneMeasure);
+}
+
+static std::vector<Action> actions(const std::vector<sdl::topbar::Item>& items)
+{
+	std::vector<Action> list;
+	for (const auto& item : items)
+		list.push_back(item.action);
+	return list;
+}
+
+/* a finger taps it: down, up, laid out again as the painter does */
+static TopBar::Click tap(TopBar& bar, const sdl::topbar::Rect& r, uint64_t now = 0)
+{
+	std::ignore = bar.hold(midX(r), midY(r));
+	const auto click = bar.release(midX(r), midY(r), now);
+	bar.layout(phoneMeasure);
+	return click;
+}
+
+static const sdl::topbar::Item* row(const TopBar& bar, const std::string& text)
+{
+	for (const auto& item : bar.menuItems())
+	{
+		if (item.text == text)
+			return &item;
+	}
+	return nullptr;
+}
+
+/* a phone: five places, the rest under More */
+static int checkTouch()
+{
 	TopBar bar(true);
-	bar.setFrame(2622.0F, 3.0F);
+	auto state = phoneState();
+	state.files = true;
 	bar.setState(state);
-	bar.layout(measure);
-	std::vector<Action> order;
-	for (const auto& item : bar.items())
-		order.push_back(item.action);
-	CHECK(order ==
-	      std::vector<Action>({ Action::Keyboard, Action::Screens, Action::View, Action::Info,
-	                            Action::CtrlAltDel, Action::Disconnect, Action::Pin }));
-	const auto box = bar.bar();
-	CHECK((box.x > 0.0F) && (box.x + box.w <= 2622.0F));
+	upright(bar);
+	CHECK(actions(bar.items()) ==
+	      std::vector<Action>(
+	          { Action::Keyboard, Action::Finger, Action::Screens, Action::Files, Action::More }));
+	CHECK(tap(bar, find(bar, Action::Keyboard)->rect).action == Action::Keyboard);
+	CHECK(tap(bar, find(bar, Action::Files)->rect).action == Action::Files);
+	CHECK(find(bar, Action::Finger)->text == "Touch");
+	CHECK(tap(bar, find(bar, Action::Finger)->rect).action == Action::Finger);
 
-	const auto* keyboard = find(bar, Action::Keyboard);
-	CHECK(keyboard && (keyboard->text == "Keyboard") && !keyboard->on && keyboard->enabled);
-	const auto click = bar.press(midX(keyboard->rect), midY(keyboard->rect), 0);
-	CHECK(click.taken && (click.action == Action::Keyboard));
-
-	/* shown: drawn as switched on */
+	/* it says the mode that is on; nothing to offer, no place */
+	state.pointer = true;
 	state.keyboard = true;
+	state.files = false;
+	state.screens.resize(1);
 	bar.setState(state);
-	bar.layout(measure);
+	upright(bar);
+	CHECK(actions(bar.items()) ==
+	      std::vector<Action>({ Action::Keyboard, Action::Finger, Action::More }));
+	CHECK(find(bar, Action::Finger)->text == "Pointer");
 	CHECK(find(bar, Action::Keyboard)->on);
+
+	/* More */
+	bar.setState(phoneState());
+	upright(bar);
+	CHECK(tap(bar, find(bar, Action::More)->rect).action == Action::None);
+	CHECK(bar.menuOpen() && find(bar, Action::More)->on);
+	CHECK(actions(bar.menuItems()) ==
+	      std::vector<Action>({ Action::View, Action::View, Action::Info, Action::CtrlAltDel,
+	                            Action::Pin, Action::Disconnect }));
+	CHECK(row(bar, "Fit to the screen")->on && !row(bar, "Actual size (1:1)")->on);
+	CHECK(row(bar, "Keep the bar visible")->on && row(bar, "Disconnect")->danger);
+	/* the view that is on: the list closes, nothing changes */
+	CHECK(tap(bar, row(bar, "Fit to the screen")->rect).action == Action::None);
+	CHECK(!bar.menuOpen());
+	std::ignore = tap(bar, find(bar, Action::More)->rect);
+	const auto view = tap(bar, row(bar, "Actual size (1:1)")->rect);
+	CHECK((view.action == Action::View) && !view.fit);
+	/* enlarged by two fingers: neither is on, both can be had */
+	state = phoneState();
+	state.fit = false;
+	bar.setState(state);
+	upright(bar);
+	std::ignore = tap(bar, find(bar, Action::More)->rect);
+	CHECK(!row(bar, "Fit to the screen")->on && !row(bar, "Actual size (1:1)")->on);
+	CHECK(tap(bar, row(bar, "Fit to the screen")->rect).fit);
+
+	/* two taps end the session, no second question */
+	std::ignore = tap(bar, find(bar, Action::More)->rect);
+	CHECK(tap(bar, row(bar, "Disconnect")->rect).action == Action::Disconnect);
+	/* but one while a file is copied, asked as long as the list is open */
+	state = phoneState();
+	state.copying = true;
+	bar.setState(state);
+	upright(bar);
+	std::ignore = tap(bar, find(bar, Action::More)->rect, 1000);
+	CHECK(tap(bar, row(bar, "Disconnect")->rect, 1000).action == Action::None);
+	CHECK(bar.asking() && bar.menuOpen() && !bar.deadline() && !bar.tick(60000));
+	const auto* question = row(bar, "Files are still being copied. Disconnect anyway?");
+	CHECK(question && !question->enabled);
+	CHECK(tap(bar, question->rect, 60000).action == Action::None);
+	CHECK(tap(bar, row(bar, "Disconnect")->rect, 60001).action == Action::Disconnect);
+	std::ignore = tap(bar, find(bar, Action::More)->rect, 70000);
+	std::ignore = tap(bar, row(bar, "Disconnect")->rect, 70000);
+	std::ignore = tap(bar, { 600.0F, 2000.0F, 1.0F, 1.0F }, 70001);
+	CHECK(!bar.asking() && !bar.menuOpen());
 
 	/* a desktop keeps its bar */
 	auto desktop = laidOut(true);
 	CHECK(find(desktop, Action::Keyboard) == nullptr);
+	CHECK(find(desktop, Action::More) == nullptr);
 	CHECK(find(desktop, Action::Fullscreen) != nullptr);
 	return 0;
 }
 
-/* an iPhone: the bar stays out of the camera island and the rounded corners; upright it is too
- * wide, the Info item is short and the painter is told by how much */
-static int checkSafeArea()
+/* the screens of this phone's own view */
+static int checkTouchScreens()
 {
-	State state = twoScreens();
-	state.touch = true;
-	state.live = "HEVC 4:2:0 10-bit - Kvazaar (sw) > libavcodec (sw)";
 	TopBar bar(true);
+	auto state = phoneState();
+	CHECK(state.screens.size() == 2);
+	state.screens.at(0).primary = true;
+	state.screens.at(1).height = 800;
+	state.screens.at(0).shared = true;
+	state.screens.at(1).shared = false;
 	bar.setState(state);
+	upright(bar);
+	std::ignore = tap(bar, find(bar, Action::Screens)->rect);
+	CHECK(bar.menuItems().size() == 3);
+	CHECK(row(bar, "All screens")->on);
+	CHECK(row(bar, "Screen 1 \xC2\xB7 1280 \xC3\x97 720 \xC2\xB7 main")->enabled);
+	const auto* closed =
+	    row(bar, "Screen 2 \xC2\xB7 1280 \xC3\x97 800 \xC2\xB7 not shared by the server");
+	CHECK(closed && !closed->enabled);
+	CHECK(tap(bar, closed->rect).action == Action::None);
+	CHECK(bar.menuOpen());
+	const auto click = tap(bar, bar.menuItems().at(1).rect);
+	CHECK((click.action == Action::Screen) && (click.screen == 1) && !bar.menuOpen());
+	/* one list at a time */
+	std::ignore = tap(bar, find(bar, Action::Screens)->rect);
+	std::ignore = tap(bar, find(bar, Action::More)->rect);
+	CHECK(bar.menuOpen() && row(bar, "Info"));
+	std::ignore = tap(bar, find(bar, Action::More)->rect);
+	CHECK(!bar.menuOpen());
+	/* an open list keeps every touch from the server */
+	CHECK(!bar.takes(600.0F, 2000.0F));
+	std::ignore = tap(bar, find(bar, Action::More)->rect);
+	CHECK(bar.takes(600.0F, 2000.0F));
+	/* fit is as large as 1:1 already */
+	state.canActual = false;
+	bar.setState(state);
+	upright(bar);
+	CHECK(bar.menuOpen() && !row(bar, "Actual size (1:1)")->enabled);
+	/* a finger that slides off what it held does nothing */
+	const auto info = row(bar, "Info")->rect;
+	std::ignore = bar.hold(midX(info), midY(info));
+	CHECK(bar.menuHovered().has_value());
+	CHECK(bar.release(600.0F, 2300.0F, 0).action == Action::None);
+	CHECK(bar.menuOpen() && !bar.menuHovered());
+	return 0;
+}
 
-	/* landscape, 874 x 402 points, 3 pixels a point: 59 points of island side and corner */
-	bar.setFrame(2622.0F, 3.0F);
-	bar.setSafe(177.0F, 0.0F, 177.0F);
-	bar.layout(measure);
-	auto box = bar.bar();
-	CHECK((box.x >= 177.0F) && (box.x + box.w <= 2622.0F - 177.0F) && (box.y == 0.0F));
-	CHECK(bar.tooWide() <= 1.0F);
+/* "Keep the bar visible" off: it hides, and a handle brings it back */
+static int checkTouchHides()
+{
+	TopBar bar(true);
+	bar.setState(phoneState());
+	upright(bar);
+	std::ignore = tap(bar, find(bar, Action::More)->rect, 1000);
+	CHECK(tap(bar, row(bar, "Keep the bar visible")->rect, 1000).action == Action::Pin);
+	CHECK(!bar.pinned() && bar.open());
+	/* an open list does not hide under the finger */
+	std::ignore = tap(bar, find(bar, Action::More)->rect, 2000);
+	CHECK(!bar.deadline() && !bar.tick(90000) && bar.open());
+	std::ignore = tap(bar, { 600.0F, 2000.0F, 1.0F, 1.0F }, 90000);
+	CHECK(bar.deadline() == 90000 + TopBar::hideMs);
+	CHECK(bar.tick(90000 + TopBar::hideMs) && !bar.open());
+	for (auto* turn : { upright, onItsSide })
+	{
+		turn(bar);
+		CHECK(bar.drawsBar(true) && !bar.drawsBar(false));
+		CHECK(actions(bar.items()) == std::vector<Action>({ Action::Handle }));
+		const auto handle = bar.bar();
+		CHECK((handle.w >= 180.0F) && (handle.h >= 60.0F) && (handle.w < 300.0F));
+		CHECK(bar.takes(midX(handle), midY(handle)) && !bar.takes(200.0F, midY(handle)));
+	}
+	CHECK(tap(bar, bar.bar(), 100000).action == Action::None);
+	CHECK(bar.open() && (bar.items().size() == 4));
+	CHECK(bar.deadline() == 100000 + TopBar::hideMs);
+	return 0;
+}
 
-	/* upright, 402 points wide, the island 59 points from the top */
-	bar.setFrame(1206.0F, 3.0F);
-	bar.setSafe(0.0F, 177.0F, 0.0F);
-	bar.note("a note", 0);
-	bar.layout(measure);
-	box = bar.bar();
-	CHECK(box.y == 177.0F);
-	for (const auto& item : bar.items())
-		CHECK(item.rect.y == 177.0F);
-	CHECK(find(bar, Action::Info)->text == "Info");
-	CHECK(std::fabs(bar.tooWide() - box.w / 1206.0F) < 0.001F);
-	CHECK(bar.noteRect().y > 177.0F);
-	/* a finger on an item, below the island, presses it */
-	const auto* view = find(bar, Action::View);
-	CHECK(bar.press(midX(view->rect), midY(view->rect), 0).action == Action::View);
-	/* the screens' menu opens under the bar, not under the island */
-	const auto* screens = find(bar, Action::Screens);
-	std::ignore = bar.press(midX(screens->rect), midY(screens->rect), 0);
-	bar.layout(measure);
-	CHECK(bar.menuOpen() && (bar.menu().y > 177.0F));
+/* every language, upright and on its side: as high as a finger needs, nothing outside the safe
+ * area, nothing over another, every text whole */
+static int checkTouchFits()
+{
+	for (const auto lang : { Lang::En, Lang::Zh, Lang::Ja, Lang::Fr })
+	{
+		for (auto* turn : { upright, onItsSide })
+		{
+			for (size_t screens : { 2, 5, 16 })
+			{
+				auto state = phoneState(lang);
+				state.files = true;
+				state.copying = true;
+				state.screens.resize(1);
+				while (state.screens.size() < screens)
+				{
+					auto screen = state.screens.front();
+					screen.number = static_cast<uint32_t>(state.screens.size()) + 1;
+					screen.primary = false;
+					screen.shared = false;
+					state.screens.push_back(screen);
+				}
+				TopBar bar(true);
+				bar.setState(state);
+				bar.note(sdl::topbar::fingerNote(true, lang), 0);
+				turn(bar);
+				const bool side = turn == onItsSide;
+				const float left = side ? 177.0F : 0.0F;
+				const float right = side ? (2556.0F - 177.0F) : 1179.0F;
+				const float top = side ? 0.0F : 177.0F;
+				const float end = side ? 1179.0F : 2556.0F;
+				const auto inside = [&](const sdl::topbar::Rect& r)
+				{
+					return (r.x >= left) && (r.x + r.w <= right) && (r.y >= top) &&
+					       (r.y + r.h <= end) && (std::floor(r.x) == r.x);
+				};
+				CHECK(inside(bar.bar()) && inside(bar.noteRect()));
+				CHECK(bar.items().size() == 5);
+				float x = bar.bar().x;
+				for (const auto& item : bar.items())
+				{
+					CHECK((item.rect.x == x) && (item.rect.h == 132.0F) && (item.rect.w >= 132.0F));
+					/* its word is drawn at 11 points under its picture */
+					CHECK((phoneMeasure(item.text) * 11.0F / 16.0F) <= item.rect.w);
+					x += item.rect.w;
+				}
+				for (const auto place : { Action::Screens, Action::More })
+				{
+					std::ignore = tap(bar, find(bar, place)->rect);
+					if (place == Action::More)
+						std::ignore = tap(bar, bar.menuItems().back().rect); /* it asks */
+					turn(bar);
+					CHECK(bar.menuOpen() && (bar.menuItems().size() >= 3));
+					/* 17 rows do not fit a phone on its side */
+					if ((screens < 16) || !side)
+						CHECK(inside(bar.menu()));
+					float y = bar.menu().y;
+					CHECK(y >= bar.bar().y + bar.bar().h);
+					for (const auto& item : bar.menuItems())
+					{
+						CHECK((item.rect.y == y) && (item.rect.h >= 90.0F));
+						y += item.rect.h;
+						std::string whole;
+						for (const auto& line : item.lines)
+						{
+							CHECK(phoneMeasure(line) <= item.rect.w);
+							whole += line;
+						}
+						CHECK(whole.size() + item.lines.size() >= item.text.size());
+					}
+				}
+			}
+		}
+	}
+	return 0;
+}
 
-	/* no safe insets (a desktop window): the long Info text, the bar at the top */
-	bar.setFrame(8000.0F, 1.0F);
-	bar.setSafe(0.0F, 0.0F, 0.0F);
-	bar.layout(measure);
-	CHECK(bar.bar().y == 0.0F);
-	CHECK(find(bar, Action::Info)->text == state.live);
+static int checkWrapped()
+{
+	using Lines = std::vector<std::string>;
+	const auto letters = [](const std::string& text)
+	{
+		float n = 0.0F;
+		for (const char c : text)
+			n += ((static_cast<unsigned char>(c) & 0xC0U) != 0x80U) ? 1.0F : 0.0F;
+		return n;
+	};
+	using sdl::topbar::wrapped;
+	CHECK(wrapped("one two three", 7.0F, letters) == Lines({ "one two", "three" }) ||
+	      wrapped("one two three", 7.0F, letters) == Lines({ "one", "two", "three" }));
+	CHECK(wrapped("one two", 20.0F, letters) == Lines({ "one two" }));
+	CHECK(wrapped("", 20.0F, letters).empty());
+	/* a word wider than the row stays whole */
+	CHECK(wrapped("a wonderful b", 5.0F, letters) == Lines({ "a", "wonderful", "b" }));
+	/* no mark at a line's start */
+	for (float width = 4.0F; width < 30.0F; width += 1.0F)
+	{
+		const std::string text = "滑动可移动指针，轻点即单击。拖动：轻点后立即再次按住并滑动。";
+		std::string whole;
+		for (const auto& line : wrapped(text, width, letters))
+		{
+			CHECK(letters(line) <= width);
+			CHECK((line.rfind("，", 0) != 0) && (line.rfind("。", 0) != 0) &&
+			      (line.rfind("：", 0) != 0));
+			whole += line;
+		}
+		CHECK(whole == text);
+	}
+	return 0;
+}
+
+/* the owner's words */
+static int checkTouchWords()
+{
+	using sdl::topbar::barWord;
+	CHECK(barWord("Disconnect", Lang::Zh) == "断开");
+	CHECK(barWord("Pointer", Lang::Ja) == "ポインター");
+	CHECK(barWord("Files", Lang::Fr) == "Fichiers");
+	CHECK(barWord("More", Lang::En) == "More");
+	CHECK(barWord("Ctrl+Alt+Del", Lang::Fr) == "Ctrl+Alt+Del");
+	for (const auto lang : { Lang::Zh, Lang::Ja, Lang::Fr })
+	{
+		for (const bool pointer : { true, false })
+			CHECK(sdl::topbar::fingerNote(pointer, lang) !=
+			      sdl::topbar::fingerNote(pointer, Lang::En));
+	}
+	/* the same English in the connection list: the same word there */
+	for (const char* english :
+	     { "Keyboard", "Touch", "Pointer", "Screens", "Files", "More", "All screens", "main",
+	       "Fit to the screen", "Actual size (1:1)", "Info", "Keep the bar visible", "Disconnect" })
+	{
+		for (const auto lang : { Lang::Zh, Lang::Ja, Lang::Fr })
+		{
+			CHECK(barWord(english, lang) != "");
+			const auto list = sdl::shell::word(english, lang);
+			CHECK((list == english) || (list == barWord(english, lang)));
+		}
+	}
+	auto screen = twoScreens().screens.front();
+	screen.primary = true;
+	screen.shared = true;
+	CHECK(sdl::topbar::touchScreenText(screen, Lang::Zh) == "屏幕 1 · 1280 × 720 · 主屏幕");
+	/* a sentence stays longer than a word */
+	TopBar bar(true);
+	bar.setState(phoneState());
+	bar.note("Files", 0);
+	CHECK(bar.deadline() == TopBar::noteMs);
+	bar.note(sdl::topbar::fingerNote(true, Lang::En), 0);
+	CHECK(*bar.deadline() >= 4500);
 	return 0;
 }
 
@@ -583,7 +880,8 @@ int TestSDLTopBar(int argc, char* argv[])
 	(void)argv;
 	for (auto* check : { checkHidden, checkShown, checkNote, checkFullscreenReveal, checkHide,
 	                     checkItems, checkDisconnect, checkScreens, checkOwnScreens, checkShortPair,
-	                     checkNarrow, checkEachWindow, checkPlaces, checkTouch, checkSafeArea })
+	                     checkNarrow, checkEachWindow, checkPlaces, checkTouch, checkTouchScreens,
+	                     checkTouchHides, checkTouchFits, checkWrapped, checkTouchWords })
 	{
 		const int rc = check();
 		if (rc != 0)

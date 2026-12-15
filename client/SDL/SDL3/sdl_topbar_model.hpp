@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "sdl_overlay_model.hpp"
+#include "sdl_shell_model.hpp"
 
 /* The bar at the top of a session window. One state for the whole client, whatever its windows:
  * pinned, it is always shown; unpinned, it hides 3 s after the pointer left it; hidden, nothing
@@ -37,7 +38,11 @@
  * for noteMs whether the bar is shown or not. Each item runs one of the client's actions; what is
  * pressed on the bar never reaches the server. Nothing here draws or knows SDL: the window's
  * painter draws what this lays out, the context runs the actions, so the unit tests drive it with
- * plain numbers. */
+ * plain numbers.
+ *
+ * A phone or a tablet (State::touch) has a bar of its own (sdl_topbar_touch.cpp): five places as
+ * high as a finger needs, the rest in the list under "More", in the device's language. Hidden, it
+ * leaves a small handle, as no pointer and no full screen change brings it back there. */
 namespace sdl::topbar
 {
 	struct Rect
@@ -80,7 +85,12 @@ namespace sdl::topbar
 		CtrlAltDel,
 		Disconnect, /**< asked twice: the first click only asks */
 		Pin,
-		Keyboard /**< the on-screen keyboard (a phone or a tablet) */
+		Keyboard, /**< the on-screen keyboard (a phone or a tablet) */
+		Finger,   /**< one finger is a touch <-> slides the pointer */
+		Files,    /**< the phone's files for the server, and back */
+		More,     /**< opens the list of the rest */
+		Handle,   /**< the hidden bar's: shows it */
+		Text      /**< a line of words, nothing to press */
 	};
 
 	struct Item
@@ -91,6 +101,10 @@ namespace sdl::topbar
 		bool on = false;     /**< drawn as switched on */
 		bool enabled = true; /**< a click does something */
 		uint32_t screen = 0; /**< Action::Screen: the screen's number, 0 = all of them */
+		/** The touch bar's: an SF Symbol's name, empty for none */
+		std::string icon = {};
+		bool danger = false;                 /**< it ends something */
+		std::vector<std::string> lines = {}; /**< the text, broken to fit its row */
 	};
 
 	/** The client's state the bar shows, set before it is laid out */
@@ -112,6 +126,13 @@ namespace sdl::topbar
 		 * sends: one is ticked, a screen outside the server's picture can't be picked */
 		bool ownView = false;
 		uint32_t ownScreen = 0; /**< the screen shown, 0 = all */
+		/** The touch bar's */
+		shell::Lang lang = shell::Lang::En;
+		bool pointer = false;   /**< one finger slides the pointer */
+		bool actual = false;    /**< the picture is enlarged to 1:1, which is not fit */
+		bool canActual = false; /**< 1:1 is larger than fit */
+		bool files = false;     /**< there is something to do with files */
+		bool copying = false;   /**< a file is being copied: Disconnect asks first */
 	};
 
 	/** The width of a text in the window's pixels */
@@ -130,6 +151,8 @@ namespace sdl::topbar
 		/** The window's safe insets in pixels (an iPhone's camera island, its rounded corners):
 		 * the bar, its note and its menu stay inside them. A desktop window has none */
 		void setSafe(float left, float top, float right);
+		/** The touch bar's lists are no higher than the window */
+		void setHeight(float height);
 		/** After layout(): the bar's width over the room it has, above 1 when it does not fit
 		 * even with the short Info; the painter lays it out again at a smaller scale */
 		[[nodiscard]] float tooWide() const;
@@ -164,9 +187,15 @@ namespace sdl::topbar
 			bool redraw = false;
 			Action action = Action::None; /**< for the context to run */
 			uint32_t screen = 0;
+			bool fit = false; /**< the touch bar's Action::View: fit, else 1:1 */
 		};
 		/** A press of a button at x,y */
 		[[nodiscard]] Click press(float x, float y, uint64_t now);
+		/** A finger went down on the touch bar: what is under it is shown as held.
+		 * @return true to redraw */
+		[[nodiscard]] bool hold(float x, float y);
+		/** It lifts: an action runs when it is still on what it held */
+		[[nodiscard]] Click release(float x, float y, uint64_t now);
 
 		/** Timers: opening, hiding, the disconnect question. @return true to redraw */
 		[[nodiscard]] bool tick(uint64_t now);
@@ -180,6 +209,7 @@ namespace sdl::topbar
 
 		[[nodiscard]] bool open() const;
 		[[nodiscard]] bool pinned() const;
+		[[nodiscard]] bool touch() const;
 		[[nodiscard]] bool menuOpen() const;
 		[[nodiscard]] bool asking() const;
 		[[nodiscard]] Rect bar() const;
@@ -191,8 +221,18 @@ namespace sdl::topbar
 		[[nodiscard]] std::optional<size_t> menuHovered() const;
 
 	  private:
+		enum class List
+		{
+			Screens,
+			More
+		};
+
 		void close();
 		void show(uint64_t now);
+		void layoutTouch(const Measure& measure);
+		[[nodiscard]] std::vector<Item> touchPlaces() const;
+		[[nodiscard]] std::vector<Item> touchList() const;
+		[[nodiscard]] Click pressTouch(float x, float y, uint64_t now);
 		[[nodiscard]] std::optional<size_t> hit(const std::vector<Item>& list, float x,
 		                                        float y) const;
 
@@ -207,11 +247,13 @@ namespace sdl::topbar
 		bool _pinned = false;
 		Place _place = Place::Centre;
 		bool _menu = false;
+		List _list = List::Screens; /**< the touch bar's open list */
+		float _height = 0.0F;
+		uint64_t _noteFor = noteMs;
 		std::optional<uint64_t> _leftAt;  /**< the open bar, unpinned */
 		std::optional<uint64_t> _askedAt; /**< "Disconnect? yes" */
 		std::string _note;
 		std::optional<uint64_t> _noteAt;
-		uint64_t _noteFor = noteMs;
 		Rect _noteRect;
 		std::optional<size_t> _hover;
 		std::optional<size_t> _menuHover;
@@ -220,6 +262,19 @@ namespace sdl::topbar
 		std::vector<Item> _items;
 		std::vector<Item> _menuItems;
 	};
+
+	/** A word of the touch bar in the device's language: where the connection list has the same
+	 * English, it says the same */
+	[[nodiscard]] std::string barWord(const std::string& english, shell::Lang lang);
+	/** What one finger does now, said once when it changes */
+	[[nodiscard]] std::string fingerNote(bool pointer, shell::Lang lang);
+	/** "Screen 2 · 1280 × 800 · main" in the touch bar's list */
+	[[nodiscard]] std::string touchScreenText(const overlay::ServerScreen& screen,
+	                                          shell::Lang lang);
+	/** The text in lines no wider than width, broken after a space or between Chinese and
+	 * Japanese characters (never before a closing mark) */
+	[[nodiscard]] std::vector<std::string> wrapped(const std::string& text, float width,
+	                                               const Measure& measure);
 
 	/** The text of the screens item: "Screens 1 of 2" (shown of all; this device's own view:
 	 * "Screens: all", "Screen 2 of 2"), or that the server doesn't tell them */

@@ -949,8 +949,11 @@ bool SdlContext::createWindows()
 	if ((_topBarMode != TopBarMode::Off) && !_rail.enabled() && !_windows.empty())
 	{
 		if (!_topBar)
-			_topBar = std::make_unique<sdl::topbar::TopBar>(_topBarMode == TopBarMode::Pinned,
-			                                                _topBarPlace);
+#if defined(SDL_PLATFORM_IOS)
+			_barLang = sdl::shell::langOf(sdl::ios::language());
+#endif
+		_topBar =
+		    std::make_unique<sdl::topbar::TopBar>(_topBarMode == TopBarMode::Pinned, _topBarPlace);
 		topBarAttach(_windows.begin()->first);
 		topBarSpread();
 	}
@@ -2766,8 +2769,23 @@ void SdlContext::topBarState()
 	state.screens = info.screens;
 	state.screensTold = !info.screens.empty();
 	state.touch = sdl::hidpi::onMobile;
+	state.lang = _barLang;
+	state.pointer = _finger == sdl::view::Finger::Pointer;
 	if (auto* host = topBarHost())
+	{
 		state.keyboard = SDL_TextInputActive(host->window());
+		const auto gdi = context()->gdi;
+		if (state.touch && gdi)
+		{
+			const auto size =
+			    viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height)).size;
+			const auto whole = wholeFit(*host, size);
+			const auto now = _zoom.apply(whole, size, fitSize(*host));
+			state.fit = !_zoom.enlarged(whole, size);
+			state.actual = !state.fit && (std::fabs(now.scaleX - 1.0F) < 0.01F);
+			state.canActual = whole.scaleX < 0.99F;
+		}
+	}
 	_topBar->setState(std::move(state));
 }
 
@@ -2909,7 +2927,16 @@ bool SdlContext::topBarFinger(const SDL_TouchFingerEvent& ev, float x, float y)
 	{
 		const bool ours = _topBarFingers.count(ev.fingerID) != 0;
 		if (ours && (ev.type != SDL_EVENT_FINGER_MOTION))
+		{
 			_topBarFingers.erase(ev.fingerID);
+			if (_topBar->touch() && _topBarFingers.empty())
+			{
+				/* one that the system took (it is over the app's edge) presses nothing */
+				const bool lifted = ev.type == SDL_EVENT_FINGER_UP;
+				topBarClick(
+				    _topBar->release(lifted ? x : -1.0F, lifted ? y : -1.0F, SDL_GetTicks()));
+			}
+		}
 		return ours;
 	}
 	topBarAttach(ev.windowID);
@@ -2922,14 +2949,54 @@ bool SdlContext::topBarFinger(const SDL_TouchFingerEvent& ev, float x, float y)
 			topBarRedraw();
 		return false;
 	}
+	const bool first = _topBarFingers.empty();
 	_topBarFingers.insert(ev.fingerID);
-	const auto click = _topBar->press(x, y, SDL_GetTicks());
+	if (!_topBar->touch())
+		topBarClick(_topBar->press(x, y, SDL_GetTicks()));
+	else if (first && _topBar->hold(x, y))
+		topBarRedraw();
+	return true;
+}
+
+void SdlContext::topBarClick(const sdl::topbar::TopBar::Click& click)
+{
 	const bool rc = topBarRun(click);
 	topBarRedraw();
 	topBarSchedule();
 	if (!rc)
 		WLog_Print(_log, WLOG_WARN, "top bar: the touch's action failed");
-	return true;
+}
+
+/* A phone's two views: the whole picture, or enlarged to a pixel of the session for each of the
+ * phone's. Both are the fingers' zoom, so two of them move it and an enlarged one follows the
+ * pointer. */
+bool SdlContext::viewPhone(bool fit)
+{
+	auto* window = topBarHost();
+	const auto gdi = context()->gdi;
+	if (!window || !gdi)
+		return true;
+	const auto size =
+	    viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height)).size;
+	const auto whole = wholeFit(*window, size);
+	const auto frame = fitSize(*window);
+	if (fit)
+		_zoom.reset();
+	else
+	{
+		const auto now = _zoom.apply(whole, size, frame);
+		if (!(now.scaleX > 0.0F))
+			return true;
+		sdl::view::Point at{ static_cast<float>(frame.width) / 2.0F,
+			                 static_cast<float>(frame.height) / 2.0F };
+		if (_finger == sdl::view::Finger::Pointer)
+			at = sdl::view::toWindow(shownFit(*window), _pointer.atOr(shownFit(*window), frame));
+		std::ignore = _zoom.move(whole, size, frame, at, at, 1.0F / now.scaleX);
+	}
+	WLog_Print(_log, WLOG_INFO, "view: %s", fit ? "fit" : "1:1");
+	_zoomDirty = window->id();
+	_zoomLog = true;
+	return flushZoom();
 }
 
 bool SdlContext::sendCtrlAltDel()
@@ -2955,7 +3022,7 @@ bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
 	{
 		case Action::View:
 			WLog_Print(_log, WLOG_INFO, "top bar: view");
-			return toggleView();
+			return _topBar->touch() ? viewPhone(click.fit) : toggleView();
 		case Action::Info:
 			WLog_Print(_log, WLOG_INFO, "top bar: info");
 			if (!toggleOverlay())
@@ -2979,6 +3046,15 @@ bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
 		case Action::Keyboard:
 			WLog_Print(_log, WLOG_INFO, "top bar: keyboard");
 			return toggleScreenKeyboard(_topBarWindow);
+		case Action::Finger:
+		{
+			using sdl::view::Finger;
+			const bool pointer = _finger != Finger::Pointer;
+			if (!setFinger(pointer ? Finger::Pointer : Finger::Touch))
+				return false;
+			topBarNote(sdl::topbar::fingerNote(pointer, _barLang));
+			return true;
+		}
 		case Action::Screen:
 		{
 			if (ownView())

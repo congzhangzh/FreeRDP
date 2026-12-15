@@ -63,6 +63,7 @@ set(SRCS
     sdl_slow_link.hpp
     sdl_topbar_model.hpp
     sdl_topbar_model.cpp
+    sdl_topbar_touch.cpp
     sdl_topbar.hpp
     sdl_topbar.cpp
     sdl_stats_json.hpp

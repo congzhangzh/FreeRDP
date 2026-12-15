@@ -37,6 +37,15 @@ namespace sdl::ios
 	 * @return the keyboard's language (e.g. "en-US"), empty if SDL's text field was not found */
 	[[nodiscard]] std::string rawKeyboard(SDL_Window* window);
 
+	/** A line of text in the system's font, which has every language's letters: white on clear.
+	 * @param pixels the font's size
+	 * @return nullptr when there is nothing to draw */
+	[[nodiscard]] SDL_Surface* textPicture(const std::string& text, float pixels);
+	/** The width that line takes */
+	[[nodiscard]] float textWidth(const std::string& text, float pixels);
+	/** One of the system's symbols (SF Symbols), white on clear, as high as text of that size */
+	[[nodiscard]] SDL_Surface* symbolPicture(const std::string& name, float pixels);
+
 	/** The connection list (UIKit, before any session window): saved connections, a ready
 	 * link from the clipboard, the four transport modes. Returns once the user pressed Connect.
 	 * @param note a line shown above the list (how the last session ended), may be empty

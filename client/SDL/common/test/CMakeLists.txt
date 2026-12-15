@@ -30,7 +30,8 @@ target_link_libraries(${MODULE_NAME} PRIVATE ${${MODULE_PREFIX}_LIBS})
 if(WITH_CLIENT_SDL3)
   target_sources(
     ${MODULE_NAME} PRIVATE ../../SDL3/sdl_overlay_model.cpp ../../SDL3/sdl_stats_json.cpp ../../SDL3/sdl_hidpi.cpp
-                           ../../SDL3/sdl_topbar_model.cpp ../../SDL3/sdl_grab_model.cpp
+                           ../../SDL3/sdl_topbar_model.cpp ../../SDL3/sdl_topbar_touch.cpp
+                           ../../SDL3/sdl_grab_model.cpp
                            ../../SDL3/sdl_touch_gestures.cpp ../../SDL3/sdl_view_zoom.cpp
                            ../../SDL3/sdl_view_screen.cpp ../../SDL3/sdl_drawn_pointer.cpp
                            ../../SDL3/sdl_shell_model.cpp
