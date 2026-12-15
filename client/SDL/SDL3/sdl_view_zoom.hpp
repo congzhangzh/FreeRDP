@@ -1,0 +1,95 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * SDL Client: the enlarged picture of a small screen (two-finger zoom)
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <utility>
+
+#include "sdl_hidpi.hpp"
+
+/** The phone's own view of a session fitted to its screen: two fingers enlarge it and move the
+ * enlarged picture. The session keeps its size and layout, the server sees nothing of it. The zoom
+ * changes the Fit the session is drawn by, and a tap is mapped by the same Fit, so what is under
+ * the finger is what is clicked, at every zoom. No SDL: plain numbers, tested without a screen. */
+namespace sdl::view
+{
+	struct Size
+	{
+		int32_t width = 0;
+		int32_t height = 0;
+
+		bool operator==(const Size& other) const;
+	};
+
+	struct Point
+	{
+		float x = 0.0F;
+		float y = 0.0F;
+	};
+
+	/** How far it enlarges: this many times the whole picture, and at least to this many of the
+	 * window's pixels per session pixel (a two-monitor desktop is fitted at a half and less) */
+	constexpr double maxZoom = 5.0;
+	constexpr double maxPixels = 4.0;
+
+	/** @return the session's pixel under the window's pixel p */
+	[[nodiscard]] Point toSession(const sdl::hidpi::Fit& fit, Point p);
+
+	/** @return the window's pixel of the session's pixel p */
+	[[nodiscard]] Point toWindow(const sdl::hidpi::Fit& fit, Point p);
+
+	class Zoom
+	{
+	  public:
+		/** The whole picture again */
+		void reset();
+
+		/** @param whole the fit of the whole session in the window (sdl::hidpi::fit)
+		 * @return the fit to draw by: whole itself, or enlarged, the picture never leaving a gap
+		 * at an edge it can fill, on whole pixels. A turned phone keeps the text's size and the
+		 * middle of the picture; another session size shows the whole. */
+		[[nodiscard]] sdl::hidpi::Fit apply(const sdl::hidpi::Fit& whole, Size session,
+		                                    Size window) const;
+
+		/** The picture is larger than the whole one */
+		[[nodiscard]] bool enlarged(const sdl::hidpi::Fit& whole, Size session) const;
+
+		/** Two fingers moved: what was under from is now under to, factor times as large
+		 * @return true when the picture changed */
+		bool move(const sdl::hidpi::Fit& whole, Size session, Size window, Point from, Point to,
+		          float factor);
+
+	  private:
+		struct Place
+		{
+			double scaleX = 1.0;
+			double scaleY = 1.0;
+			double x = 0.0;
+			double y = 0.0;
+		};
+		[[nodiscard]] Place place(const sdl::hidpi::Fit& whole, Size session, Size window) const;
+
+		bool _on = false;
+		double _scale = 1.0;   /**< the window's pixels per session pixel, on the x axis */
+		double _centerX = 0.0; /**< the session's pixel in the window's middle */
+		double _centerY = 0.0;
+		Size _session;
+	};
+} // namespace sdl::view

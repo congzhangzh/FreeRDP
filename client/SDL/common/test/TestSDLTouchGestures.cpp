@@ -18,9 +18,14 @@ using Kind = sdl::touch::Action::Kind;
 		}                                                                 \
 	} while (0)
 
-static Action act(Kind kind, int32_t x = 0, int32_t y = 0, int32_t delta = 0)
+static Action act(Kind kind, float x = 0.0F, float y = 0.0F, int32_t delta = 0)
 {
-	return Action{ kind, x, y, delta };
+	Action a;
+	a.kind = kind;
+	a.x = x;
+	a.y = y;
+	a.delta = delta;
+	return a;
 }
 
 static void append(std::vector<Action>& all, const std::vector<Action>& more)
@@ -172,7 +177,7 @@ static int checkThreeFingers()
 
 static int checkScale()
 {
-	/* a session shown at half its size: a finger's 10 points are 20 of its pixels */
+	/* a screen of two pixels a point: a finger's 10 points are 20 of its pixels */
 	Config config;
 	config.pixelsPerPoint = 2.0F;
 	Gestures g(config);
@@ -193,6 +198,233 @@ static int checkScale()
 	return 0;
 }
 
+static Config phone(bool enlarged = false)
+{
+	Config config;
+	config.zoom = true;
+	config.enlarged = enlarged;
+	return config;
+}
+
+/* what the fingers did to the picture, all View actions together */
+static float zoomed(const std::vector<Action>& all)
+{
+	float factor = 1.0F;
+	for (const auto& a : all)
+	{
+		if (a.kind == Kind::View)
+			factor *= a.factor;
+	}
+	return factor;
+}
+
+static bool only(const std::vector<Action>& all, Kind kind)
+{
+	return !all.empty() && (count(all, kind) == all.size());
+}
+
+static int checkPinch()
+{
+	/* apart, one finger's event after the other's: the picture grows, nothing else is sent */
+	Gestures g(phone());
+	std::vector<Action> all;
+	append(all, g.down(1, 200.0F, 200.0F, 0));
+	append(all, g.down(2, 300.0F, 200.0F, 5));
+	for (int i = 1; i <= 20; i++)
+	{
+		const auto d = static_cast<float>(i) * 5.0F;
+		append(all, g.motion(1, 200.0F - d, 200.0F, 10 + i));
+		append(all, g.motion(2, 300.0F + d, 200.0F, 10 + i));
+	}
+	append(all, g.up(1, 100.0F, 200.0F, 100));
+	append(all, g.up(2, 400.0F, 200.0F, 101));
+	CHECK(only(all, Kind::View));
+	/* 100 to 300, less the first two steps (the slop): from 110 or 120 on */
+	CHECK(zoomed(all) > 2.4F);
+	CHECK(zoomed(all) < 2.8F);
+	/* the middle of the fingers stayed, and so does the picture under it */
+	for (const auto& a : all)
+	{
+		CHECK(a.x == 250.0F);
+		CHECK(a.fromX == 250.0F);
+	}
+	CHECK(g.idle());
+
+	/* together: smaller */
+	all.clear();
+	append(all, g.down(1, 100.0F, 100.0F, 1000));
+	append(all, g.down(2, 100.0F, 300.0F, 1001));
+	for (int i = 1; i <= 10; i++)
+	{
+		const auto d = static_cast<float>(i) * 5.0F;
+		append(all, g.motion(1, 100.0F, 100.0F + d, 1010 + i));
+		append(all, g.motion(2, 100.0F, 300.0F - d, 1010 + i));
+	}
+	append(all, g.up(2, 100.0F, 250.0F, 1100));
+	append(all, g.up(1, 100.0F, 150.0F, 1101));
+	CHECK(only(all, Kind::View));
+	CHECK(zoomed(all) < 0.6F);
+	CHECK(zoomed(all) > 0.45F);
+
+	/* one finger rests, the other goes: a pinch too */
+	all.clear();
+	append(all, g.down(1, 100.0F, 100.0F, 2000));
+	append(all, g.down(2, 200.0F, 100.0F, 2001));
+	for (int i = 1; i <= 20; i++)
+		append(all, g.motion(2, 200.0F + (static_cast<float>(i) * 5.0F), 100.0F, 2010 + i));
+	append(all, g.up(1, 100.0F, 100.0F, 2100));
+	append(all, g.up(2, 300.0F, 100.0F, 2101));
+	CHECK(only(all, Kind::View));
+	CHECK(zoomed(all) > 1.6F);
+
+	/* a pinch is no scroll on a server's desktop without the phone's zoom */
+	Gestures desktop;
+	all.clear();
+	append(all, desktop.down(1, 200.0F, 200.0F, 0));
+	append(all, desktop.down(2, 300.0F, 200.0F, 5));
+	append(all, desktop.motion(1, 100.0F, 200.0F, 10));
+	append(all, desktop.motion(2, 400.0F, 200.0F, 11));
+	append(all, desktop.up(1, 100.0F, 200.0F, 20));
+	append(all, desktop.up(2, 400.0F, 200.0F, 21));
+	CHECK(count(all, Kind::View) == 0);
+	CHECK(sum(all, Kind::Wheel) == 0);
+	return 0;
+}
+
+static int checkPinchOrScroll()
+{
+	/* the whole picture shown: two fingers down together scroll, though a fast finger's event
+	 * comes 40 points ahead of the other's, and one is above the other */
+	Gestures g(phone());
+	std::vector<Action> all;
+	append(all, g.down(1, 100.0F, 100.0F, 0));
+	append(all, g.down(2, 100.0F, 160.0F, 1));
+	for (int i = 1; i <= 4; i++)
+	{
+		const auto d = static_cast<float>(i) * 40.0F;
+		append(all, g.motion(1, 100.0F, 100.0F + d, 10 * i));
+		append(all, g.motion(2, 100.0F, 160.0F + d, 10 * i));
+	}
+	append(all, g.up(1, 100.0F, 260.0F, 60));
+	append(all, g.up(2, 100.0F, 320.0F, 61));
+	CHECK(only(all, Kind::Wheel));
+	CHECK(sum(all, Kind::Wheel) == 640); /* 160 points * 4, as without the zoom */
+
+	/* enlarged: the same drag moves the picture, and a small tremble does not zoom */
+	g.setConfig(phone(true));
+	all.clear();
+	append(all, g.down(1, 100.0F, 100.0F, 1000));
+	append(all, g.down(2, 200.0F, 100.0F, 1001));
+	for (int i = 1; i <= 20; i++)
+	{
+		const auto d = static_cast<float>(i) * 5.0F;
+		const float tremble = ((i % 2) == 0) ? 3.0F : -3.0F;
+		append(all, g.motion(1, 100.0F, 100.0F + d, 1010 + i));
+		append(all, g.motion(2, 200.0F + tremble, 100.0F + d, 1010 + i));
+	}
+	append(all, g.up(1, 100.0F, 200.0F, 1100));
+	append(all, g.up(2, 203.0F, 200.0F, 1101));
+	CHECK(only(all, Kind::View));
+	CHECK(zoomed(all) == 1.0F);
+	float moved = 0.0F;
+	for (const auto& a : all)
+		moved += a.y - a.fromY;
+	CHECK(moved >= 85.0F); /* 100 less the slop */
+	CHECK(moved <= 100.0F);
+
+	/* a scroll that clearly becomes a pinch */
+	g.setConfig(phone());
+	all.clear();
+	append(all, g.down(1, 100.0F, 100.0F, 2000));
+	append(all, g.down(2, 200.0F, 100.0F, 2001));
+	append(all, g.motion(1, 100.0F, 120.0F, 2010));
+	append(all, g.motion(2, 200.0F, 120.0F, 2010));
+	CHECK(only(all, Kind::Wheel));
+	append(all, g.motion(1, 60.0F, 120.0F, 2020));
+	append(all, g.motion(2, 240.0F, 120.0F, 2020));
+	append(all, g.motion(1, 10.0F, 120.0F, 2030));
+	append(all, g.motion(2, 290.0F, 120.0F, 2030));
+	CHECK(zoomed(all) > 1.5F);
+	append(all, g.up(1, 10.0F, 120.0F, 2040));
+	append(all, g.up(2, 290.0F, 120.0F, 2041));
+	CHECK(count(all, Kind::LeftDown) == 0);
+	CHECK(count(all, Kind::RightClick) == 0);
+	return 0;
+}
+
+static int checkPhoneFingers()
+{
+	/* the first finger already slides when the second lands: no button is pressed */
+	Gestures g(phone());
+	std::vector<Action> all;
+	append(all, g.down(1, 100.0F, 100.0F, 0));
+	append(all, g.motion(1, 88.0F, 100.0F, 16));
+	append(all, g.motion(1, 84.0F, 100.0F, 32));
+	append(all, g.down(2, 200.0F, 100.0F, 40));
+	append(all, g.motion(1, 60.0F, 100.0F, 50));
+	append(all, g.motion(2, 240.0F, 100.0F, 50));
+	append(all, g.motion(1, 40.0F, 100.0F, 60));
+	append(all, g.motion(2, 260.0F, 100.0F, 60));
+	append(all, g.up(1, 40.0F, 100.0F, 70));
+	CHECK(only(all, Kind::View));
+
+	/* that finger stays away, the other never left: back down, it zooms on */
+	append(all, g.down(3, 40.0F, 100.0F, 300));
+	append(all, g.motion(3, 20.0F, 100.0F, 310));
+	append(all, g.motion(2, 280.0F, 100.0F, 310));
+	const float before = zoomed(all);
+	append(all, g.motion(3, 0.0F, 100.0F, 320));
+	append(all, g.motion(2, 300.0F, 100.0F, 320));
+	CHECK(zoomed(all) > before);
+	append(all, g.up(3, 0.0F, 100.0F, 330));
+	append(all, g.up(2, 300.0F, 100.0F, 331));
+	CHECK(only(all, Kind::View));
+	CHECK(g.idle());
+
+	/* one finger alone drags as ever, a moment later, from where it went down */
+	all.clear();
+	append(all, g.down(1, 100.0F, 100.0F, 1000));
+	append(all, g.motion(1, 130.0F, 100.0F, 1020));
+	CHECK(all.empty());
+	append(all, g.motion(1, 150.0F, 100.0F, 1090));
+	append(all, g.up(1, 160.0F, 100.0F, 1200));
+	CHECK(all == (std::vector<Action>{
+	                 act(Kind::Move, 100.0F, 100.0F), act(Kind::LeftDown, 100.0F, 100.0F),
+	                 act(Kind::Move, 150.0F, 100.0F), act(Kind::Move, 160.0F, 100.0F),
+	                 act(Kind::LeftUp, 160.0F, 100.0F) }));
+	/* and a flick that is over before that is not lost, nor taken for a tap */
+	all.clear();
+	append(all, g.down(1, 100.0F, 100.0F, 2000));
+	append(all, g.motion(1, 140.0F, 100.0F, 2020));
+	append(all, g.up(1, 150.0F, 100.0F, 2040));
+	CHECK(all == (std::vector<Action>{
+	                 act(Kind::Move, 100.0F, 100.0F), act(Kind::LeftDown, 100.0F, 100.0F),
+	                 act(Kind::Move, 150.0F, 100.0F), act(Kind::LeftUp, 150.0F, 100.0F) }));
+
+	/* a two-finger tap is a right click still, three fingers the keyboard, enlarged or not */
+	for (const bool enlarged : { false, true })
+	{
+		Gestures t(phone(enlarged));
+		all.clear();
+		append(all, t.down(1, 100.0F, 100.0F, 0));
+		append(all, t.down(2, 200.0F, 100.0F, 20));
+		append(all, t.motion(2, 203.0F, 102.0F, 60));
+		append(all, t.up(1, 101.0F, 100.0F, 150));
+		append(all, t.up(2, 203.0F, 102.0F, 160));
+		CHECK(all == (std::vector<Action>{ act(Kind::Move, 100.0F, 100.0F),
+		                                   act(Kind::RightClick, 100.0F, 100.0F) }));
+		all.clear();
+		append(all, t.down(1, 100.0F, 100.0F, 1000));
+		append(all, t.down(2, 150.0F, 100.0F, 1010));
+		append(all, t.down(3, 200.0F, 100.0F, 1020));
+		append(all, t.up(1, 100.0F, 100.0F, 1200));
+		append(all, t.up(2, 150.0F, 100.0F, 1210));
+		append(all, t.up(3, 200.0F, 100.0F, 1220));
+		CHECK(all == (std::vector<Action>{ act(Kind::Keyboard) }));
+	}
+	return 0;
+}
+
 int TestSDLTouchGestures(int argc, char* argv[])
 {
 	(void)argc;
@@ -206,6 +438,12 @@ int TestSDLTouchGestures(int argc, char* argv[])
 	if (checkThreeFingers() != 0)
 		return -1;
 	if (checkScale() != 0)
+		return -1;
+	if (checkPinch() != 0)
+		return -1;
+	if (checkPinchOrScroll() != 0)
+		return -1;
+	if (checkPhoneFingers() != 0)
 		return -1;
 	return 0;
 }

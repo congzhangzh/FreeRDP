@@ -46,6 +46,7 @@
 #include "sdl_overlay.hpp"
 #include "sdl_topbar_model.hpp"
 #include "sdl_touch_gestures.hpp"
+#include "sdl_view_zoom.hpp"
 #include "sdl_wheel.hpp"
 #include "sdl_server_layout.hpp"
 
@@ -220,7 +221,10 @@ class SdlContext
 	[[nodiscard]] bool updateWindow(SDL_WindowID id);
 
 	[[nodiscard]] bool drawToWindows(const std::vector<SDL_Rect>& rects = {});
-	[[nodiscard]] bool drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects = {});
+	/** @param viewOnly the session's picture is the one drawn last, only its place in the window
+	 * changed (a zoom): nothing is uploaded again */
+	[[nodiscard]] bool drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects = {},
+	                                bool viewOnly = false);
 	[[nodiscard]] bool minimizeAllWindows();
 	[[nodiscard]] int exitCode() const;
 	/** Why the session failed, in one line; empty when it ended normally (or by the user) */
@@ -260,6 +264,13 @@ class SdlContext
 	[[nodiscard]] SdlOverlay& getOverlay();
 	/** Fingers as a mouse, for a server without the touch channel */
 	[[nodiscard]] sdl::touch::Gestures& touchGestures();
+	/** @return the session's pixel under the window's pixel @p pos (render coordinates) as the
+	 * picture is shown now, the nearest one for a finger beside the picture */
+	[[nodiscard]] SDL_Point touchToSession(SDL_WindowID id, const SDL_FPoint& pos) const;
+	/** two fingers on a phone: the picture under @p from goes to @p to, @p factor times as large
+	 * (render coordinates). Only the view: the session keeps its size, the server is not told.
+	 * Drawn once the waiting finger events are in. */
+	void zoomView(SDL_WindowID id, const SDL_FPoint& from, const SDL_FPoint& to, float factor);
 	/** The on-screen keyboard (iPhone, iPad) of a session window shown or hidden */
 	[[nodiscard]] bool toggleScreenKeyboard(SDL_WindowID id);
 	/** A finger on the shown bar presses it, as a pointer would. @return true if it is the bar's */
@@ -313,6 +324,15 @@ class SdlContext
 	 *  scales locally (useLocalScale()) */
 	[[nodiscard]] sdl::hidpi::Fit localFit(SdlWindow& window, int32_t sessionWidth,
 	                                       int32_t sessionHeight) const;
+	/** the window's real pixels localFit() goes by */
+	[[nodiscard]] static sdl::view::Size fitSize(SdlWindow& window);
+	/** the whole session in the window, before the zoom */
+	[[nodiscard]] sdl::hidpi::Fit wholeFit(SdlWindow& window, int32_t sessionWidth,
+	                                       int32_t sessionHeight) const;
+	/** a finger: handleEvent() without the redraw of a zoom */
+	[[nodiscard]] bool handleFinger(const SDL_TouchFingerEvent& ev);
+	/** the zoomed picture drawn, unless more finger moves wait */
+	[[nodiscard]] bool flushZoom();
 	/** _gpuVideo.notShown(), and when that turned the GPU-only video off, the whole session
 	 *  asked for again (what the GPU showed is not in the GDI primary) */
 	void gpuVideoNotShown(const char* why);
@@ -451,6 +471,9 @@ class SdlContext
 	sdlDispContext _disp;
 	sdlInput _input;
 	sdl::touch::Gestures _touchGestures;
+	sdl::view::Zoom _zoom;       /* main thread only, as the drawing */
+	SDL_WindowID _zoomDirty = 0; /* the window whose zoomed picture waits to be drawn */
+	bool _zoomLog = false;       /* the zoom changed since it was last logged */
 	sdlClip _clip;
 	SdlRail _rail;
 
