@@ -147,10 +147,11 @@ namespace sdl::topbar
 		return true;
 	}
 
-	void TopBar::note(std::string text, uint64_t now)
+	void TopBar::note(std::string text, uint64_t now, uint64_t forMs)
 	{
 		_note = std::move(text);
 		_noteAt = now;
+		_noteFor = forMs;
 		if (_note.empty())
 			_noteAt.reset();
 	}
@@ -387,7 +388,7 @@ namespace sdl::topbar
 			_askedAt.reset();
 			redraw = true;
 		}
-		if (reached(_noteAt, now, noteMs))
+		if (reached(_noteAt, now, _noteFor))
 		{
 			_note.clear();
 			_noteAt.reset();
@@ -407,7 +408,7 @@ namespace sdl::topbar
 		if (_open && !_pinned)
 			earliest(_leftAt, hideMs);
 		earliest(_askedAt, confirmMs);
-		earliest(_noteAt, noteMs);
+		earliest(_noteAt, _noteFor);
 		return next;
 	}
 

@@ -314,6 +314,22 @@ bool SdlContext::shallAbort(bool ignoreDialogs)
 	return false;
 }
 
+/* the server's measurements, on the session's thread */
+BOOL SdlContext::networkCharacteristics(rdpAutoDetect* autodetect,
+                                        WINPR_ATTR_UNUSED RDP_TRANSPORT_TYPE transport,
+                                        WINPR_ATTR_UNUSED UINT16 sequenceNumber,
+                                        const rdpNetworkCharacteristicsResult* result)
+{
+	WINPR_ASSERT(autodetect);
+	WINPR_ASSERT(result);
+
+	auto sdl = get_context(autodetect->context);
+	if (const auto ms =
+	        sdl->_slowLink.report(result->averageRTT, autodetect->netCharBaseRTT, SDL_GetTicks()))
+		std::ignore = sdl_push_user_event(SDL_EVENT_USER_SLOW_LINK, static_cast<int>(*ms));
+	return TRUE;
+}
+
 /* Called before a connection is established.
  * Set all configuration options to support and load channels here. */
 BOOL SdlContext::preConnect(freerdp* instance)
@@ -325,6 +341,11 @@ BOOL SdlContext::preConnect(freerdp* instance)
 
 	auto settings = instance->context->settings;
 	WINPR_ASSERT(settings);
+
+	/* an automatic reconnect does not come through here: what was said stays said */
+	sdl->_slowLink.reset();
+	if (auto autodetect = instance->context->autodetect)
+		autodetect->NetworkCharacteristicsResult = networkCharacteristics;
 
 	if (!freerdp_settings_set_bool(settings, FreeRDP_CertificateCallbackPreferPEM, TRUE))
 		return FALSE;
@@ -2121,11 +2142,18 @@ void SdlContext::topBarSchedule()
 		_topBarDue = *due;
 }
 
-void SdlContext::topBarNote(const std::string& text)
+void SdlContext::slowLink(uint32_t averageMs)
+{
+	const auto text = sdl::slowlink::text(averageMs);
+	WLog_Print(_log, WLOG_WARN, "%s", text.c_str());
+	topBarNote(text, sdl::slowlink::noteMs);
+}
+
+void SdlContext::topBarNote(const std::string& text, uint64_t forMs)
 {
 	if (!_topBar)
 		return;
-	_topBar->note(text, SDL_GetTicks());
+	_topBar->note(text, SDL_GetTicks(), forMs);
 	topBarRedraw();
 	topBarSchedule();
 }

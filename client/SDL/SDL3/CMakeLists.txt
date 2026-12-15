@@ -52,6 +52,7 @@ set(SRCS
     sdl_overlay_model.cpp
     sdl_grab_model.hpp
     sdl_grab_model.cpp
+    sdl_slow_link.hpp
     sdl_topbar_model.hpp
     sdl_topbar_model.cpp
     sdl_topbar.hpp

@@ -296,6 +296,11 @@ static int checkNetworkAndAudio()
 	EXPECT(find(rows, "Audio codec"), "OPUS");
 	EXPECT(find(rows, "Audio received"), "50.0 /s, 500 total, 4 dropped, 42 ms delay");
 
+	now.values.at(RTT) = 800;
+	now.values.at(RTT_BASE) = 231;
+	rows = sdl::overlay::realtimeRows(n, now, &prev, {});
+	EXPECT(find(rows, rttLabel), "800 ms (lowest 231), slow: picture, typing and sound may lag");
+
 	/* a client without the graphics channel's statistics: no codec row at all */
 	const Names few({ "NETWORK_BYTES_RECEIVED" });
 	rows = sdl::overlay::realtimeRows(few, reading(1), nullptr, {});

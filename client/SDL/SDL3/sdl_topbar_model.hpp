@@ -127,8 +127,8 @@ namespace sdl::topbar
 		 * unless the pointer is on it); a shown one stays. @return true to redraw */
 		[[nodiscard]] bool reveal(uint64_t now);
 
-		/** A short note under the bar's place, gone noteMs later; a new one replaces it */
-		void note(std::string text, uint64_t now);
+		/** A short note under the bar's place, gone forMs later; a new one replaces it */
+		void note(std::string text, uint64_t now, uint64_t forMs = noteMs);
 		/** The note shown, empty for none */
 		[[nodiscard]] const std::string& noteText() const;
 		/** Where the note is drawn, after layout() */
@@ -192,6 +192,7 @@ namespace sdl::topbar
 		std::optional<uint64_t> _askedAt; /**< "Disconnect? yes" */
 		std::string _note;
 		std::optional<uint64_t> _noteAt;
+		uint64_t _noteFor = noteMs;
 		Rect _noteRect;
 		std::optional<size_t> _hover;
 		std::optional<size_t> _menuHover;

@@ -30,6 +30,7 @@
 #include <freerdp/codec/audio.h>
 
 #include "sdl_overlay_model.hpp"
+#include "sdl_slow_link.hpp"
 
 namespace sdl::overlay
 {
@@ -308,10 +309,13 @@ namespace sdl::overlay
 		if (const auto rtt = names.get(now, "NETWORK_RTT_AVERAGE_MS"))
 		{
 			const auto base = names.get(now, "NETWORK_RTT_BASE_MS").value_or(0);
-			rows.push_back(
-			    { "Round trip (measured by the server)",
-			      (*rtt != 0) ? std::to_string(*rtt) + " ms (lowest " + std::to_string(base) + ")"
-			                  : "not measured" });
+			rows.push_back({ "Round trip (measured by the server)",
+			                 (*rtt != 0) ? std::to_string(*rtt) + " ms (lowest " +
+			                                   std::to_string(base) + ")" +
+			                                   (slowlink::slow(*rtt, base)
+			                                        ? ", slow: picture, typing and sound may lag"
+			                                        : "")
+			                             : "not measured" });
 		}
 		if (const auto kbps = names.get(now, "NETWORK_BANDWIDTH_KBPS"))
 			rows.push_back({ "Bandwidth (measured by the server)",

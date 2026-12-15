@@ -155,6 +155,7 @@ bool sdl_push_user_event(Uint32 type, ...)
 			event->code = va_arg(ap, int); /* RAIL_WMSZ_* move/resize type */
 			break;
 		case SDL_EVENT_USER_DISPLAY_LAYOUT:
+		case SDL_EVENT_USER_SLOW_LINK:
 			event->code = va_arg(ap, int);
 			break;
 		case SDL_EVENT_USER_WINDOW_MINIMIZE:
@@ -426,6 +427,7 @@ namespace sdl::utils
 			EV_CASE_STR(SDL_EVENT_USER_RAIL_MOVE);
 			EV_CASE_STR(SDL_EVENT_USER_OVERLAY);
 			EV_CASE_STR(SDL_EVENT_USER_TOPBAR);
+			EV_CASE_STR(SDL_EVENT_USER_SLOW_LINK);
 			EV_CASE_STR(SDL_EVENT_USER_SCREENS);
 			EV_CASE_STR(SDL_EVENT_USER_DISPLAY_LAYOUT);
 			EV_CASE_STR(SDL_EVENT_USER_SERVER_LAYOUT);

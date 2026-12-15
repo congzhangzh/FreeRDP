@@ -131,6 +131,13 @@ static int checkNote()
 	CHECK(bar.deadline() == 5000 + TopBar::noteMs);
 	CHECK(bar.tick(5000 + TopBar::noteMs) && bar.open() && bar.noteText().empty());
 	CHECK(bar.tick(5000 + TopBar::hideMs) && !bar.open());
+
+	/* a note with a time of its own, and the next one without */
+	bar.note("slow", 20000, 10000);
+	CHECK(bar.deadline() == 30000);
+	CHECK(!bar.tick(29999) && bar.tick(30000) && bar.noteText().empty());
+	bar.note("x", 40000);
+	CHECK(bar.deadline() == 40000 + TopBar::noteMs);
 	return 0;
 }
 

@@ -44,6 +44,7 @@
 #include "sdl_input.hpp"
 #include "sdl_rail.hpp"
 #include "sdl_overlay.hpp"
+#include "sdl_slow_link.hpp"
 #include "sdl_topbar_model.hpp"
 #include "sdl_wheel.hpp"
 #include "sdl_server_layout.hpp"
@@ -104,7 +105,10 @@ class SdlContext
 	/** SDL's thread, entering or leaving full screen: a hidden bar shows for a while */
 	void topBarReveal();
 	/** SDL's thread, a short note under the bar's place (the grab's "Ctrl+Alt releases") */
-	void topBarNote(const std::string& text);
+	void topBarNote(const std::string& text, uint64_t forMs = sdl::topbar::TopBar::noteMs);
+	/** SDL's thread, on SDL_EVENT_USER_SLOW_LINK: the log and a note in the session, no window:
+	 * nothing takes the keyboard or a click */
+	void slowLink(uint32_t averageMs);
 	/** SDL's thread: a window entered or left full screen, whatever asked for it (the client,
 	 * the window manager): the bar shows, a lone window's state follows */
 	void fullscreenChanged(SDL_WindowID id, bool enter);
@@ -319,6 +323,10 @@ class SdlContext
 	[[nodiscard]] sdl::hidpi::Mapping mapping(const SdlWindow& window) const;
 
 	[[nodiscard]] static BOOL preConnect(freerdp* instance);
+	[[nodiscard]] static BOOL networkCharacteristics(rdpAutoDetect* autodetect,
+	                                                 RDP_TRANSPORT_TYPE transport,
+	                                                 UINT16 sequenceNumber,
+	                                                 const rdpNetworkCharacteristicsResult* result);
 	[[nodiscard]] static BOOL postConnect(freerdp* instance);
 	static void postDisconnect(freerdp* instance);
 	static void postFinalDisconnect(freerdp* instance);
@@ -502,6 +510,8 @@ class SdlContext
 	SDL_WindowID _topBarWindow = 0;
 	sdl::topbar::Place _topBarPlace = sdl::topbar::Place::Centre;
 	uint64_t _topBarDue = 0;
+	/* the session's thread only */
+	sdl::slowlink::Watch _slowLink;
 	/* /server-screens:...,windows: a window for each of the server's monitors (no /multimon);
 	 * the windows made for it beyond the first, SDL's thread only */
 	bool _screenWindows = false;
