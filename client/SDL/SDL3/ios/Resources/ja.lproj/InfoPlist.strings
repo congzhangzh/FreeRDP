@@ -1,2 +1,4 @@
-/* iOS's own question for the camera */
+/* iOS's own questions for the camera, the microphone and the local network */
 NSCameraUsageDescription = "接続中、リモートセッションのプログラムがこのデバイスのカメラを使えるようになります。";
+NSMicrophoneUsageDescription = "接続中、リモートセッションのプログラムがこのデバイスのマイクを使えるようになります。";
+NSLocalNetworkUsageDescription = "このアプリは、ローカルネットワーク上のコンピューターに接続します。";

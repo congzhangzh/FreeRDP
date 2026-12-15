@@ -1,2 +1,4 @@
-/* iOS's own question for the camera */
+/* iOS's own questions for the camera, the microphone and the local network */
 NSCameraUsageDescription = "Programs in your remote session can use this device's cameras while you are connected.";
+NSMicrophoneUsageDescription = "Programs in your remote session can use this device's microphone while you are connected.";
+NSLocalNetworkUsageDescription = "This app connects to computers on your local network.";

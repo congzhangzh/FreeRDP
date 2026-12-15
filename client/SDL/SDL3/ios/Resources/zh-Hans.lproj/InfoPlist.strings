@@ -1,2 +1,4 @@
-/* iOS's own question for the camera */
+/* iOS's own questions for the camera, the microphone and the local network */
 NSCameraUsageDescription = "连接期间，远程会话中的程序可以使用此设备的摄像头。";
+NSMicrophoneUsageDescription = "连接期间，远程会话中的程序可以使用此设备的麦克风。";
+NSLocalNetworkUsageDescription = "此 App 需要连接本地网络中的电脑。";
