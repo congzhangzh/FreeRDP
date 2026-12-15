@@ -3796,9 +3796,10 @@ static SSIZE_T control_retry(freerdp* instance, const char* what, size_t current
 	auto settings = instance->context->settings;
 	if (!freerdp_settings_get_bool(settings, FreeRDP_AutoReconnectionEnabled))
 		return -1;
-	if (current >= freerdp_settings_get_uint32(settings, FreeRDP_AutoReconnectMaxRetries))
+	const char* kind = what ? what : "connection";
+	if (current >= client_common_retry_max(settings, kind))
 		return -1;
-	const size_t delay = freerdp_settings_get_uint32(settings, FreeRDP_TcpConnectTimeout);
+	const size_t delay = client_common_retry_delay(settings, kind, current);
 	WLog_Print(get_context(instance->context)->getWLog(), WLOG_INFO,
 	           "/control: [%s] retry %" PRIuz ", in %" PRIuz " ms", what ? what : "?", current + 1,
 	           delay);
