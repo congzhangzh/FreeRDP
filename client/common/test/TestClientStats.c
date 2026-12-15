@@ -29,10 +29,12 @@
 #include <freerdp/addin.h>
 #include <freerdp/autodetect.h>
 #include <freerdp/client.h>
+#include <freerdp/channels/astats.h>
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/constants.h>
 #include <freerdp/freerdp.h>
+#include <freerdp/metrics.h>
 
 #if defined(CHANNEL_RDPGFX_CLIENT) || defined(CHANNEL_RDPSND_CLIENT)
 #include <freerdp/dvc.h>
@@ -46,7 +48,6 @@
 #include <freerdp/gdi/gfx.h>
 
 #include <freerdp/client/astats.h>
-#include <freerdp/metrics.h>
 
 #include "../client_stats.h"
 #endif
@@ -1327,6 +1328,71 @@ static rdpContext* new_context(void)
 	return freerdp_client_context_new(&entry);
 }
 
+WINPR_ATTR_NODISCARD
+static BOOL is_answer(const rdpContext* context, UINT64 connectedMs, CLIENT_SCREENS_ANSWER want,
+                      const char* what)
+{
+	const CLIENT_SCREENS_ANSWER got = client_common_screens_answer(context, connectedMs);
+	if (got == want)
+		return TRUE;
+	(void)fprintf(stderr, "screens on the server, %s: answer %d, want %d\n", what, (int)got,
+	              (int)want);
+	return FALSE;
+}
+
+/* what a client says about "Screens on the server": one connection after the other */
+WINPR_ATTR_NODISCARD
+static BOOL check_screens_answer(rdpContext* context)
+{
+	static const struct
+	{
+		UINT32 result;
+		CLIENT_SCREENS_ANSWER want;
+	} results[] = { { ASTATS_DID_MADE, CLIENT_SCREENS_MADE },
+		            { ASTATS_DID_KEPT, CLIENT_SCREENS_KEPT },
+		            { ASTATS_DID_OTHER_DEVICE, CLIENT_SCREENS_OTHER_DEVICE },
+		            { ASTATS_DID_REAL, CLIENT_SCREENS_REAL },
+		            { ASTATS_DID_VIEW_ONLY, CLIENT_SCREENS_VIEW_ONLY },
+		            { 77, CLIENT_SCREENS_UNKNOWN_ANSWER } };
+	rdpMetrics* metrics = context->metrics;
+	rdpSettings* settings = context->settings;
+	const UINT32 lists = metrics->ServerScreensUpdates;
+	metrics->ServerScreensUpdates = 0;
+
+	/* no wish: nothing to say, however long and whatever the server lists */
+	BOOL rc = is_answer(context, 60000, CLIENT_SCREENS_NOTHING, "no wish");
+	metrics->ServerScreensUpdates = 1;
+	rc = is_answer(context, 60000, CLIENT_SCREENS_NOTHING, "no wish, a list") && rc;
+	metrics->ServerScreensUpdates = 0;
+
+	/* a wish and no answer: wait, then it is a server that does not know the channel */
+	if (!freerdp_settings_set_uint32(settings, FreeRDP_ScreensOnServer, ASTATS_SCREENS_MAKE))
+		return FALSE;
+	rc = is_answer(context, 0, CLIENT_SCREENS_WAITING, "just connected") && rc;
+	rc = is_answer(context, 9999, CLIENT_SCREENS_WAITING, "9.999 s") && rc;
+	rc = is_answer(context, 10000, CLIENT_SCREENS_UNKNOWN_SERVER, "10 s") && rc;
+	/* a list without an answer before it: an older server of ours, known at once */
+	metrics->ServerScreensUpdates = 1;
+	rc = is_answer(context, 0, CLIENT_SCREENS_TOO_OLD, "a list, no answer") && rc;
+
+	/* an answer wins over the list that follows it, and needs no wish (a refusal) */
+	metrics->ServerScreensDidAnswers = 1;
+	for (size_t x = 0; x < ARRAYSIZE(results); x++)
+	{
+		metrics->ServerScreensDidResult = results[x].result;
+		rc = is_answer(context, 0, results[x].want, "answered") && rc;
+	}
+	if (!freerdp_settings_set_uint32(settings, FreeRDP_ScreensOnServer, ASTATS_SCREENS_UNSET))
+		return FALSE;
+	metrics->ServerScreensDidResult = ASTATS_DID_OTHER_DEVICE;
+	rc = is_answer(context, 0, CLIENT_SCREENS_OTHER_DEVICE, "refused without a wish") && rc;
+
+	metrics->ServerScreensDidAnswers = 0;
+	metrics->ServerScreensDidResult = 0;
+	metrics->ServerScreensUpdates = lists;
+	return rc;
+}
+
 int TestClientStats(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	if (!check_names() || !check_string_names() || !check_name_helpers())
@@ -1338,7 +1404,8 @@ int TestClientStats(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 	if (!context)
 		return -1;
 
-	BOOL rc = check_autodetect(context) && check_server(context) && check_server_gfx(context);
+	BOOL rc = check_screens_answer(context) && check_autodetect(context) && check_server(context) &&
+	          check_server_gfx(context);
 #if defined(CHANNEL_RDPGFX_CLIENT)
 	rc = rc && check_gfx(context);
 #endif
