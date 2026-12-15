@@ -318,7 +318,7 @@ namespace sdl::topbar
 		if (!_note.empty())
 		{
 			const float pad = px(listPad);
-			const float most = std::min(room, px(480.0F)) - (2.0F * pad);
+			const float most = std::min(room - (2.0F * px(listGap)), px(480.0F)) - (2.0F * pad);
 			const auto lines = wrapped(_note, most, measure);
 			float widest = 0.0F;
 			for (const auto& line : lines)

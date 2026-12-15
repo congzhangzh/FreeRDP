@@ -282,9 +282,17 @@ bool SdlTouch::run(SdlContext* sdl, SDL_WindowID id, const std::vector<sdl::touc
 		    freerdp_client_send_button_event(common, FALSE, flags, p.x, p.y), what);
 	};
 	using Kind = sdl::touch::Action::Kind;
+	const bool pointer = sdl->finger() == sdl::view::Finger::Pointer;
 	for (const auto& a : actions)
 	{
 		bool rc = true;
+		/* A press is where the server's pointer is, and some servers (X11) read no place in it.
+		 * Another client or the server itself may have moved the pointer since the last slide:
+		 * the press is where this client shows it. */
+		const bool press =
+		    (a.kind == Kind::LeftDown) || (a.kind == Kind::LeftUp) || (a.kind == Kind::RightClick);
+		if (pointer && press && !button(PTR_FLAGS_MOVE, a, "touch: pointer move"))
+			return false;
 		switch (a.kind)
 		{
 			case Kind::Move:
