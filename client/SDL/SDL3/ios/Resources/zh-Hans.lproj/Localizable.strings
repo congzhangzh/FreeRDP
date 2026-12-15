@@ -1,4 +1,4 @@
-/* The iPhone app's words: written by make-strings.v2.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v4.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "1 处更改未保存";
 "About" = "关于";
@@ -22,6 +22,7 @@
 "Empty connection" = "空白连接";
 "Enter a host to connect to." = "请输入要连接的主机。";
 "Enter a name or a host first." = "请先输入名称或主机。";
+"Fingerprint (SHA-256)" = "指纹 (SHA-256)";
 "Forget" = "忘记";
 "Graphics codec" = "图形编解码器";
 "Host" = "主机";
@@ -52,6 +53,10 @@
 "The password was not saved.\n\n{error}" = "密码没有保存。\n\n{error}";
 "The server did not accept the password for {user} on {name}.\nTry another one:" = "服务器没有接受 {name} 上 {user} 的密码。\n请换一个试试：";
 "The server's certificate SHA-256 (optional)" = "服务器证书的 SHA-256（可选）";
+"This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it." = "这部手机还不认识这台服务器。信任之前，请核对这个指纹与服务器显示的是否一致。";
 "Transport" = "传输方式";
+"Trust and remember" = "信任并记住";
+"Trust this server?" = "信任这台服务器吗？";
 "User" = "用户";
+"Your password was not sent." = "密码没有发送。";
 "{count} unsaved changes" = "{count} 处更改未保存";

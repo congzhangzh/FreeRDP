@@ -1,4 +1,4 @@
-/* The iPhone app's words: written by make-strings.v2.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v4.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "1 unsaved change";
 "About" = "About";
@@ -22,6 +22,7 @@
 "Empty connection" = "Empty connection";
 "Enter a host to connect to." = "Enter a host to connect to.";
 "Enter a name or a host first." = "Enter a name or a host first.";
+"Fingerprint (SHA-256)" = "Fingerprint (SHA-256)";
 "Forget" = "Forget";
 "Graphics codec" = "Graphics codec";
 "Host" = "Host";
@@ -52,6 +53,10 @@
 "The password was not saved.\n\n{error}" = "The password was not saved.\n\n{error}";
 "The server did not accept the password for {user} on {name}.\nTry another one:" = "The server did not accept the password for {user} on {name}.\nTry another one:";
 "The server's certificate SHA-256 (optional)" = "The server's certificate SHA-256 (optional)";
+"This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it." = "This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it.";
 "Transport" = "Transport";
+"Trust and remember" = "Trust and remember";
+"Trust this server?" = "Trust this server?";
 "User" = "User";
+"Your password was not sent." = "Your password was not sent.";
 "{count} unsaved changes" = "{count} unsaved changes";

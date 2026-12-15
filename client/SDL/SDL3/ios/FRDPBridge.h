@@ -28,6 +28,12 @@ NS_ASSUME_NONNULL_BEGIN
  *  Objective-C++ side needs no header generated from the Swift code. */
 @protocol FRDPShellUIMaker <NSObject>
 + (UIViewController *)makeShellController;
+/** The first connection to a server: its certificate's SHA-256, trust it or not. The answer is
+ *  called once, on the main thread. */
++ (UIViewController *)makeCertificateController:(NSString *)server
+                                         sha256:(NSString *)sha256
+                                         answer:(void (^)(BOOL trust))answer
+    NS_SWIFT_NAME(makeCertificateController(_:sha256:answer:));
 @end
 
 /** Posted each time the screens show again (after a session ended): reload, show the note */

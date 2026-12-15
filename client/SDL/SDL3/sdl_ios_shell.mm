@@ -471,6 +471,69 @@ bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, st
 	return true;
 }
 
+namespace
+{
+UIWindow *certificateWindow = nil;
+__weak UIWindow *certificateBefore = nil;
+
+void closeCertificateWindow()
+{
+	if (!certificateWindow)
+		return;
+	certificateWindow.hidden = YES;
+	certificateWindow.rootViewController = nil;
+	certificateWindow = nil;
+	if (certificateBefore && !certificateBefore.hidden)
+		[certificateBefore makeKeyWindow];
+}
+} // namespace
+
+std::shared_ptr<std::atomic<sdl::ios::Answer>>
+sdl::ios::askCertificate(const std::string &server, const std::string &sha256)
+{
+	auto answer = std::make_shared<std::atomic<Answer>>(Answer::None);
+	/* SDL's event loop runs the main run loop, and with it the main queue */
+	dispatch_async(dispatch_get_main_queue(), ^{
+	  @autoreleasepool
+	  {
+		  UIWindowScene *scene = sceneNow();
+		  Class screens = NSClassFromString(@"FRDPShellUI");
+		  if (!scene || ![screens conformsToProtocol:@protocol(FRDPShellUIMaker)])
+		  {
+			  answer->store(Answer::Cancel);
+			  return;
+		  }
+		  closeCertificateWindow();
+		  for (UIWindow *window in scene.windows)
+		  {
+			  if (window.isKeyWindow)
+				  certificateBefore = window;
+		  }
+		  certificateWindow = [[UIWindow alloc] initWithWindowScene:scene];
+		  certificateWindow.windowLevel = UIWindowLevelAlert;
+		  certificateWindow.rootViewController =
+		      [screens makeCertificateController:ns(server)
+		                                  sha256:ns(sha256)
+		                                  answer:^(BOOL trust) {
+			                                answer->store(trust ? Answer::Trust : Answer::Cancel);
+			                                closeCertificateWindow();
+		                                  }];
+		  [certificateWindow makeKeyAndVisible];
+	  }
+	});
+	return answer;
+}
+
+void sdl::ios::dropCertificateQuestion()
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+	  @autoreleasepool
+	  {
+		  closeCertificateWindow();
+	  }
+	});
+}
+
 std::string sdl::ios::language()
 {
 	@autoreleasepool
