@@ -20,6 +20,7 @@
 #include <freerdp/config.h>
 
 #include "sdl_shell_model.hpp"
+#include "sdl_view_screen.hpp"
 
 #include <algorithm>
 #include <array>
@@ -707,14 +708,17 @@ namespace sdl::shell
 		const std::string form = pick(
 		    lang,
 		    "The server's certificate changed since it was first trusted (SHA-256 then: {was}; "
-		    "now: {now}). Your password was not sent. If it changed on purpose, paste its ready link, "
+		    "now: {now}). Your password was not sent. If it changed on purpose, paste its ready "
+		    "link, "
 		    "which carries the new one.",
 		    { "服务器的证书自首次信任以来已经改变（当时的 SHA-256：{was}；现在："
 		      "{now}）。密码没有发送。如果是有意更换的，请粘贴它的就绪链接，其中带有新的"
 		      "证书。",
 		      "サーバーの証明書が、最初に信頼したときから変わっています(当時のSHA-256: "
 		      "{was}、現在: "
-		      "{now})。パスワードは送信されていません。意図して変えた場合は、新しい証明書を含む準備済みリン"
+		      "{now})"
+		      "。パスワードは送信されていません。意図して変えた場合は、新しい証明書を含む準備済みリ"
+		      "ン"
 		      "クを貼り付けてください。",
 		      "Le certificat du serveur a changé depuis la première confiance (SHA-256 alors : "
 		      "{was} ; maintenant : {now}). Votre mot de passe n'a pas été envoyé. S'il a changé "
@@ -823,6 +827,8 @@ namespace sdl::shell
 		 * codec (the desktop's +gfx-codec-strict) */
 		out.push_back("/gfx:" + gfxList(codecsOf(bookmark, thisBuild())));
 		out.emplace_back("+gfx-codec-strict");
+		/* the screen it showed last, on this phone only */
+		out.push_back("/sdl-screen:" + sdl::view::screenWord(bookmark.screen));
 		if (bookmark.stats)
 		{
 			out.emplace_back("+sdl-info");
@@ -856,7 +862,8 @@ namespace sdl::shell
 			     { "sound", yes(bookmark.sound) },
 			     { "microphone", yes(bookmark.microphone) },
 			     { "log_level", bookmark.logLevel },
-			     { "remember_password", yes(bookmark.rememberPassword) } };
+			     { "remember_password", yes(bookmark.rememberPassword) },
+			     { "screen", sdl::view::screenWord(bookmark.screen) } };
 	}
 
 	bool fromFields(const Fields& fields, Bookmark& bookmark)
@@ -894,6 +901,7 @@ namespace sdl::shell
 		const auto& levels = logLevels();
 		if (std::find(levels.begin(), levels.end(), level) != levels.end())
 			out.logLevel = level;
+		out.screen = sdl::view::parseScreen(get("screen")).value_or(0);
 		uint16_t port = 0;
 		if (portOf(get("port"), port))
 			out.port = port;

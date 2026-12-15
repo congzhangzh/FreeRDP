@@ -21,6 +21,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -46,6 +47,11 @@ namespace sdl::ios
 	[[nodiscard]] bool shell(const std::string& note, std::vector<std::string>& args,
 	                         std::string& title);
 
+	/** The user picked another of the server's screens (0: all): kept in the running session's
+	 * saved connection, for its next start. Nothing is kept for a connection not in the list.
+	 * Main thread. */
+	void rememberScreen(uint32_t screen);
+
 	/** The device's language for the list and the words around a session (BCP 47, e.g.
 	 * "zh-Hans-CN"): the first of the user's preferred languages */
 	[[nodiscard]] std::string language();
@@ -60,8 +66,8 @@ namespace sdl::ios
 	/** A server's certificate seen for the first time: a page with the server's name and the
 	 * SHA-256, "Trust and remember" or Cancel, over whatever the app shows. Any thread; it returns
 	 * at once, the answer comes into the value returned (Cancel at once when no page can show). */
-	[[nodiscard]] std::shared_ptr<std::atomic<Answer>>
-	askCertificate(const std::string& server, const std::string& sha256);
+	[[nodiscard]] std::shared_ptr<std::atomic<Answer>> askCertificate(const std::string& server,
+	                                                                  const std::string& sha256);
 	/** The connection ended before an answer: the page goes away. Any thread. */
 	void dropCertificateQuestion();
 
