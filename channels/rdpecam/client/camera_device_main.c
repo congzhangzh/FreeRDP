@@ -209,6 +209,14 @@ static UINT ecam_dev_send_pending(CameraDevice* dev, size_t streamIndex, CameraD
 		return CHANNEL_RC_OK;
 	}
 
+	/* the camera gives way on a slow link: a later picture answers the request */
+	if (dev->ihal->LinkRate && mediaSupportDrops(stream->formats.inputFormat) &&
+	    !cam_rate_ready(&stream->rate, GetTickCount64()))
+	{
+		WLog_VRB(TAG, "Frame skipped: the link is busy");
+		return CHANNEL_RC_OK;
+	}
+
 	wStream* output = ecam_dev_prepare_sample_response(dev, streamIndex);
 	if (!output)
 		return CHANNEL_RC_OK;
@@ -232,7 +240,7 @@ static UINT ecam_dev_send_pending(CameraDevice* dev, size_t streamIndex, CameraD
 	stream->haveSample = FALSE;
 
 	if (dev->ihal->LinkRate)
-		cam_rate_sent(&stream->rate, GetTickCount64());
+		cam_rate_sent(&stream->rate, Stream_GetPosition(output), GetTickCount64());
 
 	/* channel write is protected by critical section in dvcman_write_channel */
 	return ecam_channel_write(dev->ecam, stream->hSampleReqChannel, CAM_MSG_ID_SampleResponse,
@@ -631,7 +639,7 @@ static UINT ecam_dev_process_sample_request(CameraDevice* dev, GENERIC_CHANNEL_C
 		if (stream->captureRunning)
 			cam_rate_requested(&stream->rate, stream->lastSampleRequestTime);
 		else
-			cam_rate_start(&stream->rate, stream->rate.cap, stream->lastSampleRequestTime);
+			cam_rate_start(&stream->rate, stream->rate.begin, stream->lastSampleRequestTime);
 	}
 	const UINT ret = ecam_dev_send_pending(dev, streamIndex, stream);
 	if (dev->ihal->RequestDrivenCapture && (ret == CHANNEL_RC_OK) && !stream->captureRunning)
