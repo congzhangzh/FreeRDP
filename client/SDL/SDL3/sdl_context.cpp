@@ -35,6 +35,7 @@
 #include "sdl_prefs.hpp"
 #include "sdl_refused_login.hpp"
 #include "sdl_session_end.hpp"
+#include "sdl_stall.hpp"
 #include "sdl_control.hpp"
 
 #include <sdl_common_utils.hpp>
@@ -302,7 +303,11 @@ void SdlContext::cleanup()
 
 bool SdlContext::shallAbort(bool ignoreDialogs)
 {
-	std::unique_lock lock(_critical);
+	std::unique_lock lock(_critical, std::defer_lock);
+	{
+		const sdl::stall::Step step("waiting for the session's lock");
+		lock.lock();
+	}
 	if (freerdp_shall_disconnect_context(context()))
 	{
 		if (ignoreDialogs)
@@ -1932,7 +1937,11 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 	/* the lock first: postDisconnect() says "not connected", then frees the GDI and the
 	 * surface over its buffer under this lock, so a session that ends during a draw is either
 	 * seen as gone here or waits until the draw is done */
-	std::unique_lock lock(_critical);
+	std::unique_lock lock(_critical, std::defer_lock);
+	{
+		const sdl::stall::Step step("waiting for the session's lock");
+		lock.lock();
+	}
 	if (!isConnected())
 		return true;
 

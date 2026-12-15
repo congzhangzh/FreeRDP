@@ -76,6 +76,7 @@
 #include "sdl_monitor.hpp"
 #include "sdl_pointer.hpp"
 #include "sdl_prefs.hpp"
+#include "sdl_stall.hpp"
 #if defined(_WIN32)
 #include "sdl_win32_console.hpp"
 #endif
@@ -164,6 +165,59 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 	std::ignore = sdl_push_quit();
 }
 
+/* One line for an event whose handling blocked the window thread for over a second: Windows calls
+ * the client "not responding" after 5 s. The event's type and the step only, never its content. */
+class EventWatch
+{
+  public:
+	EventWatch(SdlContext* sdl, Uint32 type) : _sdl(sdl), _type(type)
+	{
+	}
+	~EventWatch()
+	{
+		switch (_type)
+		{
+			/* these wait for the user, in an event loop of their own */
+			case SDL_EVENT_USER_CERT_DIALOG:
+			case SDL_EVENT_USER_SHOW_DIALOG:
+			case SDL_EVENT_USER_SCARD_DIALOG:
+			case SDL_EVENT_USER_AUTH_DIALOG:
+				return;
+			default:
+				break;
+		}
+		const auto blocked = _watch.blocked();
+		if (!blocked.empty())
+			WLog_Print(_sdl->getWLog(), WLOG_WARN, "the window thread was blocked by %s for %s",
+			           sdl::utils::toString(_type).c_str(), blocked.c_str());
+	}
+	EventWatch(const EventWatch&) = delete;
+	EventWatch(EventWatch&&) = delete;
+	EventWatch& operator=(const EventWatch&) = delete;
+	EventWatch& operator=(EventWatch&&) = delete;
+
+  private:
+	SdlContext* _sdl;
+	Uint32 _type;
+	sdl::stall::Watch _watch;
+};
+
+/* The next event is there, and the session goes on. The wait takes up to a second by itself.
+ * Longer: the system's own messages, which SDL handles in there (a window moved by its title bar
+ * too), or the computer slept. */
+[[nodiscard]] static bool waitForEvent(SdlContext* sdl)
+{
+	constexpr std::chrono::milliseconds timeout{ 1000 };
+	const sdl::stall::Watch watch;
+	const bool got =
+	    !sdl->shallAbort() && SDL_WaitEventTimeout(nullptr, static_cast<Sint32>(timeout.count()));
+	const auto blocked = watch.blocked(timeout + sdl::stall::LIMIT);
+	if (!blocked.empty())
+		WLog_Print(sdl->getWLog(), WLOG_WARN,
+		           "the window thread was blocked in the wait for events for %s", blocked.c_str());
+	return got;
+}
+
 [[nodiscard]] static int sdl_run(SdlContext* sdl)
 {
 	int rc = -1;
@@ -174,7 +228,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 		while (!sdl->shallAbort())
 		{
 			SDL_Event windowEvent = {};
-			while (!sdl->shallAbort() && SDL_WaitEventTimeout(nullptr, 1000))
+			while (waitForEvent(sdl))
 			{
 				/* Only poll standard SDL events and SDL_EVENT_USERS meant to create
 				 * dialogs. do not process the dialog return value events here.
@@ -191,6 +245,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 				           sdl::utils::toString(windowEvent.type).c_str(), windowEvent.type);
 				/* The connection dialog paints on window events, so let it see them even
 				 * after the session is gone: it may still show an error message. */
+				const EventWatch watch(sdl, windowEvent.type);
 				if (sdl->getDialog().handleEvent(windowEvent))
 					continue;
 

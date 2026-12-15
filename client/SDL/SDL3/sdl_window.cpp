@@ -26,6 +26,7 @@
 #include "sdl_overlay.hpp"
 #include "sdl_topbar.hpp"
 #include "sdl_probe_events.hpp"
+#include "sdl_stall.hpp"
 #include "sdl_win32_ime.hpp"
 
 #include <freerdp/utils/string.h>
@@ -46,6 +47,18 @@ sdl::hidpi::Setting SdlWindow::hiDpiSetting(SDL_DisplayID id)
 /* every pixel of a high density display unless in points mode: without it SDL gives the window one
  * pixel per point and reports its size, scale and mouse in points, which the system scales;
  * scale:N draws its session scaled into every pixel */
+[[nodiscard]] static bool syncWindow(SDL_Window* window)
+{
+	const sdl::stall::Step step("settling the window");
+	return SDL_SyncWindow(window);
+}
+
+[[nodiscard]] static SDL_Renderer* createRenderer(SDL_Window* window)
+{
+	const sdl::stall::Step step("creating the renderer");
+	return SDL_CreateRenderer(window, nullptr);
+}
+
 static bool highPixelDensity(SDL_DisplayID id)
 {
 	return hiDpi.forDisplay(id).mode != sdl::hidpi::Mode::Points;
@@ -137,9 +150,9 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
 			SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "the local input method stays on");
 	}
 	SDL_SetHint(SDL_HINT_APP_NAME, "");
-	std::ignore = SDL_SyncWindow(_window);
+	std::ignore = syncWindow(_window);
 
-	_renderer = SDL_CreateRenderer(_window, nullptr);
+	_renderer = createRenderer(_window);
 
 	std::ignore = resizeToScale();
 
@@ -301,13 +314,13 @@ void SdlWindow::setBordered(bool bordered)
 void SdlWindow::raise()
 {
 	SDL_RaiseWindow(_window);
-	std::ignore = SDL_SyncWindow(_window);
+	std::ignore = syncWindow(_window);
 }
 
 void SdlWindow::resizeable(bool use)
 {
 	SDL_SetWindowResizable(_window, use);
-	std::ignore = SDL_SyncWindow(_window);
+	std::ignore = syncWindow(_window);
 }
 
 void SdlWindow::fullscreen(bool enter, bool forceOriginalDisplay)
@@ -331,14 +344,17 @@ void SdlWindow::fullscreen(bool enter, bool forceOriginalDisplay)
 				std::ignore = SDL_SetWindowFullscreenMode(_window, mode);
 		}
 	}
-	std::ignore = SDL_SetWindowFullscreen(_window, enter);
-	std::ignore = SDL_SyncWindow(_window);
+	{
+		const sdl::stall::Step step("changing full screen");
+		std::ignore = SDL_SetWindowFullscreen(_window, enter);
+	}
+	std::ignore = syncWindow(_window);
 }
 
 void SdlWindow::minimize()
 {
 	SDL_MinimizeWindow(_window);
-	std::ignore = SDL_SyncWindow(_window);
+	std::ignore = syncWindow(_window);
 }
 
 bool SdlWindow::resizeToScale()
@@ -903,6 +919,7 @@ bool SdlWindow::upload(SDL_Surface* surface, const SDL_Rect& srcRect)
 	const int bpp = details ? details->bytes_per_pixel : 4;
 	const auto* pixels = static_cast<const uint8_t*>(surface->pixels) +
 	                     (1ll * srcRect.y * surface->pitch) + (1ll * srcRect.x * bpp);
+	const sdl::stall::Step step("uploading the picture");
 	if (!SDL_UpdateTexture(_gdiTexture, &srcRect, pixels, surface->pitch))
 	{
 		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture: %s", SDL_GetError());
@@ -951,6 +968,7 @@ void SdlWindow::updateSurface(const SdlOverlay* overlay)
 	/* the bar over the overlay: it is what the user reaches for */
 	if (_topBar)
 		drawTopBar();
+	const sdl::stall::Step step("presenting");
 	if (!SDL_RenderPresent(_renderer))
 		return;
 }
@@ -1159,6 +1177,7 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
 		return false;
 	std::ignore = SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr);
 	drawVideoOverlays();
+	const sdl::stall::Step step("presenting");
 	std::ignore = SDL_RenderPresent(_renderer);
 	return true;
 }
@@ -1226,8 +1245,8 @@ SdlWindow::SdlWindow(SDL_Window* parent, const SDL_Rect& rect, bool transparent,
 	{
 		if (!sdl_win32_disable_ime(_window))
 			SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "the local input method stays on");
-		std::ignore = SDL_SyncWindow(_window);
-		_renderer = SDL_CreateRenderer(_window, nullptr);
+		std::ignore = syncWindow(_window);
+		_renderer = createRenderer(_window);
 		_displayID = SDL_GetDisplayForWindow(_window);
 	}
 }

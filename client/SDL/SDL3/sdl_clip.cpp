@@ -33,6 +33,7 @@
 #include <string_view>
 #include "sdl_clip.hpp"
 #include "sdl_context.hpp"
+#include "sdl_stall.hpp"
 
 #if defined(__EMSCRIPTEN__)
 #include <mutex>
@@ -989,7 +990,10 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 			sdldata =
 			    std::shared_ptr<void>(cliprdr_file_context_get_local_uri_list(_file, &size), free);
 		if (!sdldata)
+		{
+			const sdl::stall::Step step("reading the clipboard");
 			sdldata = std::shared_ptr<void>(SDL_GetClipboardData(candidate.mime, &size), SDL_free);
+		}
 		if (!sdldata || (size > UINT32_MAX))
 			continue;
 

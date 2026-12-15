@@ -62,6 +62,7 @@ set(SRCS
     sdl_hidpi.hpp
     sdl_monitor_refresh.hpp
     sdl_server_layout.hpp
+    sdl_stall.hpp
     sdl_hidpi.cpp
     sdl_clip.hpp
     sdl_clip.cpp
@@ -306,6 +307,13 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
     add_test(NAME TestSDLControl COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLControl)
     set_property(TARGET TestSDLControl PROPERTY FOLDER "FreeRDP/Client/Test")
   endif()
+
+  # how long the window thread was blocked, and by what
+  add_executable(TestSDLStall test/TestSDLStall.cpp)
+  target_link_libraries(TestSDLStall PRIVATE Threads::Threads)
+  set_target_properties(TestSDLStall PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLStall COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLStall)
+  set_property(TARGET TestSDLStall PROPERTY FOLDER "FreeRDP/Client/Test")
 
   add_executable(TestSDLServerLayout test/TestSDLServerLayout.cpp)
   target_link_libraries(TestSDLServerLayout PRIVATE freerdp)
