@@ -2880,6 +2880,10 @@ void SdlContext::topBarState()
 	state.touch = sdl::hidpi::onMobile;
 	state.lang = _barLang;
 	state.pointer = _finger == sdl::view::Finger::Pointer;
+#if defined(SDL_PLATFORM_IOS)
+	state.files = sdl::ios::filesState() != sdl::ios::FilesState::Hidden;
+	state.copying = sdl::ios::filesBusy();
+#endif
 	if (auto* host = topBarHost())
 	{
 		state.keyboard = SDL_TextInputActive(host->window());
@@ -3164,6 +3168,12 @@ bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
 			topBarNote(sdl::topbar::fingerNote(pointer, _barLang));
 			return true;
 		}
+#if defined(SDL_PLATFORM_IOS)
+		case Action::Files:
+			WLog_Print(_log, WLOG_INFO, "top bar: files");
+			sdl::ios::filesMenu();
+			return true;
+#endif
 		case Action::Screen:
 		{
 			if (ownView())
