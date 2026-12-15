@@ -3056,6 +3056,45 @@ static BOOL parse_gfx_codec_mode(const char* val, const char* codec, BOOL* i444,
 
 #endif
 
+/* the codec a /gfx value names when this build has no decoder for it, nullptr otherwise */
+static const char* gfx_codec_not_built(const char* val)
+{
+	static const struct
+	{
+		const char* option;
+		const char* name;
+		BOOL built;
+	} codecs[] = {
+#if defined(WITH_GFX_H264)
+		{ "AVC444", "H.264", TRUE }, { "AVC420", "H.264", TRUE },
+#else
+		{ "AVC444", "H.264", FALSE }, { "AVC420", "H.264", FALSE },
+#endif
+#if defined(WITH_GFX_AV1)
+		{ "AV1", "AV1", TRUE },
+#else
+		{ "AV1", "AV1", FALSE },
+#endif
+#if defined(WITH_GFX_AV2)
+		{ "AV2", "AV2", TRUE },
+#else
+		{ "AV2", "AV2", FALSE },
+#endif
+#if defined(WITH_GFX_AZURE)
+		{ "HEVC", "HEVC", TRUE },
+#else
+		{ "HEVC", "HEVC", FALSE },
+#endif
+	};
+
+	for (size_t x = 0; x < ARRAYSIZE(codecs); x++)
+	{
+		if (!codecs[x].built && option_starts_with(codecs[x].option, val))
+			return codecs[x].name;
+	}
+	return nullptr;
+}
+
 int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg, BOOL* codecNamed)
 {
 	WINPR_ASSERT(settings);
@@ -3346,7 +3385,12 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg,
 				}
 #endif
 				else
+				{
+					const char* missing = gfx_codec_not_built(val);
+					if (missing)
+						WLog_ERR(TAG, "/gfx:%s: this client was built without %s", val, missing);
 					rc = COMMAND_LINE_ERROR;
+				}
 			}
 
 			if ((rc == CHANNEL_RC_OK) && codecSelected)

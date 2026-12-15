@@ -10,6 +10,7 @@
 #include <freerdp/codec/av1.h>
 #endif
 #include <winpr/cmdline.h>
+#include <winpr/wlog.h>
 #include <winpr/spec.h>
 #include <winpr/strlst.h>
 #include <winpr/collections.h>
@@ -488,6 +489,13 @@ static BOOL check_strict_none(rdpSettings* settings)
 	return check_strict(settings, FALSE, 0);
 }
 
+#if defined(WITH_GFX_H264)
+static BOOL check_strict_avc420(rdpSettings* settings)
+{
+	return check_strict(settings, TRUE, 0);
+}
+#endif
+
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
 #if defined(WITH_GFX_AZURE)
 static BOOL check_strict_hevc_i444(rdpSettings* settings)
@@ -507,13 +515,6 @@ static BOOL check_strict_hevc_bare(rdpSettings* settings)
 static BOOL check_strict_av1_i420(rdpSettings* settings)
 {
 	return check_strict(settings, TRUE, 1u << RDPGFX_CODEC_ORDER_AV1);
-}
-#endif
-
-#if defined(WITH_GFX_H264)
-static BOOL check_strict_avc420(rdpSettings* settings)
-{
-	return check_strict(settings, TRUE, 0);
 }
 #endif
 
@@ -2138,6 +2139,91 @@ static void check_modified_arguments(const test* test, char** command_line, int*
 	}
 }
 
+static char logged[4096];
+
+static BOOL keep_log(const wLogMessage* msg)
+{
+	if (msg && msg->TextString)
+	{
+		const size_t used = strnlen(logged, sizeof(logged));
+		(void)_snprintf(&logged[used], sizeof(logged) - used, "%s\n", msg->TextString);
+	}
+	return TRUE;
+}
+
+/* /gfx naming a codec this build lacks: refused, and the log says which and why in plain words */
+static BOOL check_gfx_codec_not_built(void)
+{
+	static const struct
+	{
+		const char* arg;
+		const char* reason;
+		BOOL built;
+	} cases[] = {
+#if defined(WITH_GFX_AZURE)
+		{ "/gfx:HEVC", "this client was built without HEVC", TRUE },
+		{ "/gfx:HEVC:i444:10", "this client was built without HEVC", TRUE },
+#else
+		{ "/gfx:HEVC", "this client was built without HEVC", FALSE },
+		{ "/gfx:HEVC:i444:10", "this client was built without HEVC", FALSE },
+#endif
+#if defined(WITH_GFX_AV1)
+		{ "/gfx:AV1", "this client was built without AV1", TRUE },
+#else
+		{ "/gfx:AV1", "this client was built without AV1", FALSE },
+#endif
+#if defined(WITH_GFX_AV2)
+		{ "/gfx:AV2:i420", "this client was built without AV2", TRUE },
+#else
+		{ "/gfx:AV2:i420", "this client was built without AV2", FALSE },
+#endif
+#if defined(WITH_GFX_H264)
+		{ "/gfx:AVC444", "this client was built without H.264", TRUE },
+#else
+		{ "/gfx:AVC444", "this client was built without H.264", FALSE },
+#endif
+		/* no codec at all: refused as before, with no word about the build */
+		{ "/gfx:NOSUCHCODEC", "this client was built without", TRUE }
+	};
+	static wLogCallbacks callbacks = { .message = keep_log };
+	wLog* root = WLog_GetRoot();
+	BOOL rc = TRUE;
+
+	if (!WLog_SetLogAppenderType(root, WLOG_APPENDER_CALLBACK) ||
+	    !WLog_ConfigureAppender(WLog_GetLogAppender(root), "callbacks", (void*)&callbacks))
+	{
+		TEST_FAILURE("no log to read\n");
+		return FALSE;
+	}
+
+	for (size_t x = 0; x < ARRAYSIZE(cases); x++)
+	{
+		char name[] = "testfreerdp";
+		char server[] = "/v:test.freerdp.com";
+		char gfx[64] = WINPR_C_ARRAY_INIT;
+		char* args[] = { name, gfx, server, nullptr };
+		(void)_snprintf(gfx, sizeof(gfx), "%s", cases[x].arg);
+		logged[0] = '\0';
+
+		rdpSettings* settings = freerdp_settings_new(0);
+		if (!settings)
+			return FALSE;
+		const int status = freerdp_client_settings_parse_command_line(settings, 3, args, FALSE);
+		freerdp_settings_free(settings);
+
+		const BOOL said = strstr(logged, cases[x].reason) != nullptr;
+		if ((said == cases[x].built) || (!cases[x].built && (status == 0)))
+		{
+			TEST_FAILURE("%s: status %d, built %d, the log says: %s\n", cases[x].arg, status,
+			             cases[x].built, logged);
+			rc = FALSE;
+		}
+	}
+
+	(void)WLog_SetLogAppenderType(root, WLOG_APPENDER_CONSOLE);
+	return rc;
+}
+
 int TestClientCmdLine(int argc, char* argv[])
 {
 	int rc = 0;
@@ -2169,6 +2255,9 @@ int TestClientCmdLine(int argc, char* argv[])
 
 		string_list_free(command_line);
 	}
+
+	if (!check_gfx_codec_not_built())
+		rc = -1;
 
 	return rc;
 }
