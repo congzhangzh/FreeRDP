@@ -98,18 +98,21 @@ static void test_offsets(void)
 	check("unacked lowers the target", shadow_quality_target(&q, t, 6000) == 5875);
 	check("a quarter at least", shadow_quality_target(&q, t, 20000) == 11875 / 4);
 
-	/* learned: a full-screen change at offset 16 took 50 KB = 50 B a block at 0 */
-	shadow_quality_learn(&q, 50000, TOTAL, TOTAL, 16);
-	check("learned large", q.learned[1] && (q.blockBytes[1] == 50));
-	/* 100 KB at 0, target 11875: 16 log2(8.4) = 49 > 29 */
+	/* learned: a full-screen change at offset 16 took 200 KB = 200 B a block at 0 */
+	shadow_quality_learn(&q, 200000, TOTAL, TOTAL, 16);
+	check("learned large", q.learned[1] && (q.blockBytes[1] == 200));
+	/* 400 KB at 0, target 11875: 16 log2(33.7) = 81 > 29 */
 	check("learned: still coarsest",
 	      shadow_quality_offset(&q, t, 0, TOTAL, TOTAL) == SHADOW_QUALITY_MAX_OFFSET);
-	/* half the screen: 50 KB, 16 log2(4.2) = 33.2 -> 29 */
-	/* a quarter: 25 KB, 16 log2(2.1) = 17.2 -> 18 */
-	const INT8 quarter = shadow_quality_offset(&q, t, 0, TOTAL / 4, TOTAL);
-	check("learned: a quarter of the screen 17-18", (quarter >= 17) && (quarter <= 18));
+	/* an eighth: 50 KB, 16 log2(4.2) = 33.2 -> 29; with 47500 B/s, 23750: 17.2 -> 18 */
+	shadow_quality_start_rate(&q, 47500);
+	const INT8 eighth = shadow_quality_offset(&q, t, 0, TOTAL / 8, TOTAL);
+	check("learned: an eighth of the screen 17-18", (eighth >= 17) && (eighth <= 18));
 	check("the frame fits the target",
-	      shadow_quality_scale(50ull * (TOTAL / 4), quarter) <= shadow_quality_target(&q, t, 0));
+	      shadow_quality_scale(200ull * (TOTAL / 8), eighth) <= shadow_quality_target(&q, t, 0));
+	shadow_quality_init(&q, 500);
+	shadow_quality_start_rate(&q, 23750);
+	shadow_quality_learn(&q, 50000, TOTAL, TOTAL, 16); /* 50 */
 	/* up at once, down slowly */
 	shadow_quality_learn(&q, 80000, TOTAL, TOTAL, 0); /* 40 */
 	check("down slowly (47)", q.blockBytes[1] == (3 * 50 + 40) / 4);
@@ -123,6 +126,20 @@ static void test_offsets(void)
 	shadow_quality_learn(&q, 1000, 100, TOTAL, 0); /* typing-like: 10 B a block */
 	check("small: learned apart", q.learned[0] && (q.blockBytes[0] == 10) &&
 	                                  (shadow_quality_offset(&q, t, 0, 100, TOTAL) == 0));
+
+	/* a black screen first (2 B a block), then text all over it: as coarse as with nothing seen,
+	 * at 190 kbit/s and at 2 Mbit/s */
+	const UINT32 rates[] = { 23750, 250000 };
+	for (size_t x = 0; x < ARRAYSIZE(rates); x++)
+	{
+		shadow_quality_init(&q, 500);
+		shadow_quality_start_rate(&q, rates[x]);
+		const INT8 unseen = shadow_quality_offset(&q, t, 0, TOTAL, TOTAL);
+		shadow_quality_learn(&q, 4000, TOTAL, TOTAL, 0);
+		check("flat first: learned", q.learned[1] && (q.blockBytes[1] == 2));
+		check("flat first: text all over not sharp",
+		      (unseen > 0) && (shadow_quality_offset(&q, t, 0, TOTAL, TOTAL) == unseen));
+	}
 
 	/* a fast link: one large frame acknowledged in 40 ms of which 10 the round trip */
 	shadow_quality_init(&q, 500);

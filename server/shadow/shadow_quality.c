@@ -190,7 +190,15 @@ INT8 shadow_quality_offset(const SHADOW_QUALITY* q, UINT64 tickNs, UINT64 unacke
 	const UINT64 target = shadow_quality_target(q, tickNs, unacked);
 	if (target == 0)
 		return 0;
-	const UINT64 bytes = quality_block_bytes(q, quality_class(blocks, totalBlocks)) * blocks;
+	const size_t c = quality_class(blocks, totalBlocks);
+	UINT64 blockBytes = quality_block_bytes(q, c);
+	/* a big change never under the prior: a flat screen (black at the connection, a login's) takes
+	 * 2 bytes a block and says nothing of the text that comes next. 1.7 MB of it went out at offset
+	 * 0 after such a screen, 73 s at 190 kbit/s. One too coarse is refined; a refine itself keeps
+	 * to what was learned, this would make it three times as long. */
+	if (c == 1)
+		blockBytes = MAX(blockBytes, SHADOW_QUALITY_PRIOR_BLOCK_BYTES);
+	const UINT64 bytes = blockBytes * blocks;
 	INT32 offset = 0;
 	while ((offset < SHADOW_QUALITY_MAX_OFFSET) && (shadow_quality_scale(bytes, offset) > target))
 		offset++;
