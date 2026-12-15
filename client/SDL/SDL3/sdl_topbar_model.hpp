@@ -108,6 +108,10 @@ namespace sdl::topbar
 		 * starts with the keyboard and leaves out full screen and the state-only items */
 		bool touch = false;
 		bool keyboard = false; /**< the on-screen keyboard is shown */
+		/** The Screens list picks what this device shows (sdl_view_screen), not what the server
+		 * sends: one is ticked, a screen outside the server's picture can't be picked */
+		bool ownView = false;
+		uint32_t ownScreen = 0; /**< the screen shown, 0 = all */
 	};
 
 	/** The width of a text in the window's pixels */
@@ -217,8 +221,8 @@ namespace sdl::topbar
 		std::vector<Item> _menuItems;
 	};
 
-	/** The text of the screens item: "Screens 1 of 2" (shown of all), or that the server
-	 * doesn't tell them */
+	/** The text of the screens item: "Screens 1 of 2" (shown of all; this device's own view:
+	 * "Screens: all", "Screen 2 of 2"), or that the server doesn't tell them */
 	[[nodiscard]] std::string screensText(const State& state);
 	/** A screen in the menu: "2: 1280 × 800 at 1280,0 · primary" */
 	[[nodiscard]] std::string screenText(const overlay::ServerScreen& screen);

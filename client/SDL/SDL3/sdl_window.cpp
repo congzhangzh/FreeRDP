@@ -593,6 +593,17 @@ bool SdlWindow::drawServerSource(SDL_Surface* surface, const std::vector<SDL_Rec
 	return rc;
 }
 
+bool SdlWindow::setClip(const std::optional<SDL_Rect>& clip)
+{
+	if (!_renderer)
+		return true;
+	ensureRenderTarget();
+	/* a clip belongs to its render target: the window's own, where updateSurface() draws, has
+	 * none */
+	return SDL_SetRenderTarget(_renderer, _renderTarget) &&
+	       SDL_SetRenderClipRect(_renderer, clip ? &*clip : nullptr);
+}
+
 void SdlWindow::park(bool parked)
 {
 	if (parked == _parked)

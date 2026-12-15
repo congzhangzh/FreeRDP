@@ -225,7 +225,8 @@ static int checkItems()
 
 	CHECK(find(bar, Action::Screens)->text == "Screens 1 of 2");
 	CHECK(find(bar, Action::View)->text == "View: fit");
-	CHECK(find(bar, Action::Info)->text == "AV1 4:2:0 8-bit \xC2\xB7 libaom (sw) \xC2\xBB dav1d (sw)");
+	CHECK(find(bar, Action::Info)->text ==
+	      "AV1 4:2:0 8-bit \xC2\xB7 libaom (sw) \xC2\xBB dav1d (sw)");
 	CHECK(find(bar, Action::Fullscreen)->text == "Full screen");
 	CHECK(find(bar, Action::Usb)->text == "USB: off");
 
@@ -277,9 +278,9 @@ static int checkTouch()
 	std::vector<Action> order;
 	for (const auto& item : bar.items())
 		order.push_back(item.action);
-	CHECK(order == std::vector<Action>({ Action::Keyboard, Action::Screens, Action::View,
-	                                     Action::Info, Action::CtrlAltDel, Action::Disconnect,
-	                                     Action::Pin }));
+	CHECK(order ==
+	      std::vector<Action>({ Action::Keyboard, Action::Screens, Action::View, Action::Info,
+	                            Action::CtrlAltDel, Action::Disconnect, Action::Pin }));
 	const auto box = bar.bar();
 	CHECK((box.x > 0.0F) && (box.x + box.w <= 2622.0F));
 
@@ -435,6 +436,42 @@ static int checkScreens()
 	return 0;
 }
 
+/* This device's own view of the screens: what it shows is ticked, not what the server sends, and
+ * a screen outside the server's picture is gray with the reason */
+static int checkOwnScreens()
+{
+	State state;
+	state.screensTold = true;
+	state.screens = sdl::overlay::parseScreens("1: 1280x720 at 0,0 (primary, shared); 2: 1280x720 "
+	                                           "at 1280,0 (shared); 3: 800x600 at 2560,0");
+	state.ownView = true;
+	auto bar = laidOut(true, state);
+	CHECK(find(bar, Action::Screens)->text == "Screens: all");
+	CHECK(find(bar, Action::View)->enabled);
+
+	state.ownScreen = 2;
+	bar.setState(state);
+	bar.layout(measure);
+	CHECK(find(bar, Action::Screens)->text == "Screen 2 of 3");
+	/* one screen is always fitted */
+	CHECK(!find(bar, Action::View)->enabled);
+	const auto r = find(bar, Action::Screens)->rect;
+	std::ignore = bar.press(midX(r), midY(r), 0);
+	bar.layout(measure);
+	const auto menu = bar.menuItems();
+	CHECK(menu.size() == 4);
+	CHECK(!menu.at(0).on && !menu.at(1).on && menu.at(2).on && !menu.at(3).on);
+	CHECK(menu.at(0).enabled && menu.at(1).enabled && menu.at(2).enabled && !menu.at(3).enabled);
+	CHECK(menu.at(3).text == "3: 800 \xC3\x97 600 at 2560,0 \xC2\xB7 not shared by the server");
+
+	/* the gray one does nothing, and the list stays open */
+	auto click = bar.press(midX(menu.at(3).rect), midY(menu.at(3).rect), 10);
+	CHECK(click.taken && (click.action == Action::None) && bar.menuOpen());
+	click = bar.press(midX(menu.at(1).rect), midY(menu.at(1).rect), 20);
+	CHECK((click.action == Action::Screen) && (click.screen == 1) && !bar.menuOpen());
+	return 0;
+}
+
 /* The live pair, short */
 static int checkShortPair()
 {
@@ -446,8 +483,7 @@ static int checkShortPair()
 	      "HEVC 4:4:4 8-bit \xC2\xB7 Kvazaar (sw) \xC2\xBB VideoToolbox (hw)");
 	/* his RTX 5070, AV1 4:4:4 (2026-12-05): the bar said "libaom » dav1d", neither software nor
 	 * hardware */
-	CHECK(sdl::topbar::shortPair(
-	          "AV1 4:4:4 8-bit: libaom (software) \xC2\xBB dav1d (software)") ==
+	CHECK(sdl::topbar::shortPair("AV1 4:4:4 8-bit: libaom (software) \xC2\xBB dav1d (software)") ==
 	      "AV1 4:4:4 8-bit \xC2\xB7 libaom (sw) \xC2\xBB dav1d (sw)");
 	CHECK(sdl::topbar::shortPair("HEVC 4:4:4 8-bit: Kvazaar \xC2\xBB no picture yet") ==
 	      "HEVC 4:4:4 8-bit \xC2\xB7 Kvazaar \xC2\xBB no picture yet");
@@ -546,8 +582,8 @@ int TestSDLTopBar(int argc, char* argv[])
 	(void)argc;
 	(void)argv;
 	for (auto* check : { checkHidden, checkShown, checkNote, checkFullscreenReveal, checkHide,
-	                     checkItems, checkDisconnect, checkScreens, checkShortPair, checkNarrow,
-	                     checkEachWindow, checkPlaces, checkTouch, checkSafeArea })
+	                     checkItems, checkDisconnect, checkScreens, checkOwnScreens, checkShortPair,
+	                     checkNarrow, checkEachWindow, checkPlaces, checkTouch, checkSafeArea })
 	{
 		const int rc = check();
 		if (rc != 0)

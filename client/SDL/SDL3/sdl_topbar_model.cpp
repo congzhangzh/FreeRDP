@@ -47,6 +47,11 @@ namespace sdl::topbar
 	{
 		if (!state.screensTold || state.screens.empty())
 			return "Screens: not told";
+		if (state.ownView && (state.ownScreen == 0))
+			return "Screens: all";
+		if (state.ownView)
+			return "Screen " + std::to_string(state.ownScreen) + " of " +
+			       std::to_string(state.screens.size());
 		const auto shown = std::count_if(state.screens.begin(), state.screens.end(),
 		                                 [](const auto& screen) { return screen.shared; });
 		return "Screens " + std::to_string(shown) + " of " + std::to_string(state.screens.size());
@@ -69,8 +74,9 @@ namespace sdl::topbar
 			pair.replace(colon, 2, " \xC2\xB7 ");
 		/* where the decoder runs is always said (the owner's decision, decode order v32,
 		 * decisions v5 #1: "dav1d (software)", never a bare name) */
-		for (const auto& [from, to] : { std::pair<std::string, std::string>{ " (software)", " (sw)" },
-		                                { " (hardware)", " (hw)" } })
+		for (const auto& [from, to] :
+		     { std::pair<std::string, std::string>{ " (software)", " (sw)" },
+		       { " (hardware)", " (hw)" } })
 		{
 			for (auto at = pair.find(from); at != std::string::npos; at = pair.find(from, at))
 				pair.replace(at, from.size(), to);
@@ -188,7 +194,12 @@ namespace sdl::topbar
 		const auto told = _state.screensTold && !_state.screens.empty();
 		std::vector<Item> list = {
 			{ Action::Screens, screensText(_state), {}, _menu, told },
-			{ Action::View, _state.fit ? "View: fit" : "View: 1:1", {}, false, true },
+			/* one screen of the picture is always fitted (and enlarged by the fingers) */
+			{ Action::View,
+			  _state.fit ? "View: fit" : "View: 1:1",
+			  {},
+			  false,
+			  !_state.ownView || (_state.ownScreen == 0) },
 			{ Action::Info, _state.live.empty() ? "Info" : _state.live, {}, _state.info, true },
 			{ Action::Fullscreen, _state.fullscreen ? "Window" : "Full screen", {}, false, true },
 			{ Action::Usb, _state.usb ? "USB: on" : "USB: off", {}, _state.usb, false },
@@ -285,12 +296,23 @@ namespace sdl::topbar
 			return;
 		}
 		std::vector<Item> menu;
-		const auto all = std::all_of(_state.screens.begin(), _state.screens.end(),
-		                             [](const auto& screen) { return screen.shared; });
+		const auto all = _state.ownView
+		                     ? (_state.ownScreen == 0)
+		                     : std::all_of(_state.screens.begin(), _state.screens.end(),
+		                                   [](const auto& screen) { return screen.shared; });
 		menu.push_back({ Action::Screen, "All screens", {}, all, true, 0 });
 		for (const auto& screen : _state.screens)
-			menu.push_back(
-			    { Action::Screen, screenText(screen), {}, screen.shared, true, screen.number });
+		{
+			Item item{ Action::Screen, screenText(screen), {}, screen.shared, true, screen.number };
+			if (_state.ownView)
+			{
+				item.on = screen.number == _state.ownScreen;
+				item.enabled = screen.shared;
+				if (!screen.shared)
+					item.text += " \xC2\xB7 not shared by the server";
+			}
+			menu.push_back(std::move(item));
+		}
 		float widest = 0.0F;
 		for (auto& item : menu)
 			widest = std::max(widest, std::ceil(measure(item.text)) + 2.0F * pad);
@@ -362,7 +384,7 @@ namespace sdl::topbar
 		{
 			click.taken = true;
 			const auto index = hit(_menuItems, x, y);
-			if (!index)
+			if (!index || !_menuItems.at(*index).enabled)
 				return click;
 			_menu = false;
 			_askedAt.reset();

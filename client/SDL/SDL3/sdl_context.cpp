@@ -73,6 +73,7 @@ static constexpr auto sdl_view = "sdl-view";
 static constexpr auto sdl_astats = "sdl-astats";
 static constexpr auto sdl_topbar = "sdl-topbar";
 static constexpr auto server_screens = "server-screens";
+static constexpr auto sdl_screen = "sdl-screen";
 #if !defined(__EMSCRIPTEN__)
 static constexpr auto sdl_stats_ipc = "sdl-stats-ipc";
 static constexpr auto sdl_control = "control";
@@ -164,6 +165,9 @@ SdlContext::SdlContext(rdpContext* context)
 	                { topBarNote(msg); });
 #endif
 	WINPR_ASSERT(context);
+	/* a phone or a tablet: the bar's Screens is its own view, also without /sdl-screen */
+	if (sdl::hidpi::onMobile)
+		_screenPick.enable(0);
 	setMetadata();
 
 	auto instance = _context->instance;
@@ -246,6 +250,14 @@ SdlContext::SdlContext(rdpContext* context)
 	      "moves with the pointer (the pointer at an edge shows that edge of the session). "
 	      "The hotkey SDL_View (default <modifier>+V) switches between the two. /smart-sizing "
 	      "stretches the session instead; /multimon and RemoteApp are not changed." });
+
+	_args.push_back(
+	    { sdl_screen, COMMAND_LINE_VALUE_REQUIRED, "all|<n>", nullptr, nullptr, -1, nullptr,
+	      "Show all of the server's screens, or only screen <n> (numbered from 1 as the overlay's "
+	      "\"Server screens\" lists them), fitted to the window. Only here: the server is asked "
+	      "for nothing and other clients keep their picture, unlike /server-screens. With it the "
+	      "top bar's Screens picks the same way. A FreeRDP server only (the statistics channel, "
+	      "/sdl-astats)." });
 
 	_args.push_back(
 	    { sdl_astats, COMMAND_LINE_VALUE_BOOL, nullptr, "on", nullptr, -1, nullptr,
@@ -1292,8 +1304,52 @@ void SdlContext::nameScreenWindows()
 	}
 }
 
+bool SdlContext::pickScreen(uint32_t number)
+{
+	/* freerdp-tk reads this line to remember the pick: keep it stable */
+	WLog_Print(_log, WLOG_INFO, "screen view: picked %s", sdl::view::screenWord(number).c_str());
+	_screenPick.pick(number);
+	const bool changed = updateScreenView();
+	if (const auto line = _screenPick.news(); !line.empty())
+		WLog_Print(_log, WLOG_INFO, "%s", line.c_str());
+	return !changed || redrawView();
+}
+
+bool SdlContext::updateScreenView()
+{
+	/* a window for each screen, RemoteApp and /multimon have their own places for them */
+	const auto gdi = context()->gdi;
+	if (!_screenPick.enabled() || !gdi || _screenWindows || _rail.enabled() ||
+	    freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
+		return false;
+	const bool changed =
+	    _screenPick.update(_overlay.barInfo().screens,
+	                       { static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height) });
+	if (changed)
+	{
+		/* another part: shown whole first, the bars of the last one cleared */
+		_zoom.reset();
+		_viewChanged = true;
+		_partShown = _screenPick.shown().part.has_value();
+	}
+	return changed;
+}
+
+sdl::view::Part SdlContext::viewPart(int32_t sessionWidth, int32_t sessionHeight) const
+{
+	const sdl::view::Size session{ sessionWidth, sessionHeight };
+	const auto& shown = _screenPick.shown();
+	if (_partShown && shown.part && (_screenPick.session() == session))
+		return *shown.part;
+	return { 0, 0, session };
+}
+
 void SdlContext::screenListChanged()
 {
+	if (updateScreenView() && !redrawView())
+		WLog_Print(_log, WLOG_WARN, "the picked screen could not be drawn");
+	if (const auto line = _screenPick.news(); !line.empty())
+		WLog_Print(_log, WLOG_INFO, "%s", line.c_str());
 	if (_screenWindows && _followsServer && !_closedScreens.empty())
 		applyScreenWindows();
 	else
@@ -2063,6 +2119,14 @@ void SdlContext::applyMonitorOffset(SDL_WindowID window, float& x, float& y) con
 		return;
 	if (!freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
 	{
+		/* one screen of the session: nothing beside it is reached */
+		if (_partShown)
+		{
+			const auto in = sdl::view::inPart(*_screenPick.shown().part, { x, y });
+			x = in.x;
+			y = in.y;
+			return;
+		}
 		/* /sdl-view:actual: the window shows the session from its pan on */
 		const auto p = panOf(*w);
 		x += static_cast<float>(p.x);
@@ -2133,6 +2197,13 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 		return true;
 	}
 
+	/* the session has another size: the picked screen's place in it, or all of it until the
+	 * server's new list tells the place */
+	const sdl::view::Size session{ static_cast<int32_t>(gdi->width),
+		                           static_cast<int32_t>(gdi->height) };
+	if (!(_screenPick.session() == session))
+		std::ignore = updateScreenView();
+
 	if (useLocalScale())
 	{
 		/* a /multimon window keeps its place in the session for the way back */
@@ -2150,8 +2221,8 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 			}
 		}
 
-		const auto f =
-		    localFit(window, static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height));
+		const auto part = viewPart(session.width, session.height);
+		const auto f = localFit(window, session.width, session.height);
 		/* a new fit (the session or the window changed size): clear the bars, which may hold
 		 * the last fit's picture, and draw the whole session at its new place */
 		const bool moved = _viewChanged || (f.scaleX != _localScale.x) ||
@@ -2162,11 +2233,16 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 		_viewChanged = false;
 		_localScale = { f.scaleX, f.scaleY };
 		_localOffset = { f.offsetX, f.offsetY };
-		const bool zoomed = viewOnly || _zoom.enlarged(wholeFit(window, gdi->width, gdi->height),
-		                                               { static_cast<int32_t>(gdi->width),
-		                                                 static_cast<int32_t>(gdi->height) });
+		const bool zoomed = viewOnly || _zoom.enlarged(wholeFit(window, part.size), part.size);
 		if (moved && !window.fill())
 			return false;
+		/* the rest of the session lies beside the picked screen: it never shows in the bars */
+		if (_partShown)
+		{
+			const auto at = sdl::view::shownAt(f, part, fitSize(window));
+			if (!window.setClip(SDL_Rect{ at.x, at.y, at.size.width, at.size.height }))
+				return false;
+		}
 		const std::vector<SDL_Rect> all; /* empty: the whole session */
 		const auto& todo = moved ? all : rects;
 		if (zoomed)
@@ -2190,6 +2266,8 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 			if (!window.drawScaledRects(surface, _localScale, _localOffset, todo))
 				return false;
 		}
+		if (!window.setClip(std::nullopt))
+			return false;
 	}
 	else
 	{
@@ -2242,10 +2320,10 @@ void SdlContext::zoomView(SDL_WindowID id, const SDL_FPoint& from, const SDL_FPo
 	const auto gdi = context()->gdi;
 	if (!window || !gdi || !useLocalScale())
 		return;
-	const sdl::view::Size session{ static_cast<int32_t>(gdi->width),
-		                           static_cast<int32_t>(gdi->height) };
-	const auto whole = wholeFit(*window, session.width, session.height);
-	if (_zoom.move(whole, session, fitSize(*window), { from.x, from.y }, { to.x, to.y }, factor))
+	const auto size =
+	    viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height)).size;
+	const auto whole = wholeFit(*window, size);
+	if (_zoom.move(whole, size, fitSize(*window), { from.x, from.y }, { to.x, to.y }, factor))
 	{
 		_zoomDirty = id;
 		_zoomLog = true;
@@ -2384,7 +2462,9 @@ void SdlContext::topBarState()
 	const auto* settings = context()->settings;
 	const auto info = _overlay.barInfo();
 	sdl::topbar::State state;
-	state.fit = (_view == sdl::hidpi::View::Fit);
+	state.fit = _partShown || (_view == sdl::hidpi::View::Fit);
+	state.ownView = _screenPick.enabled();
+	state.ownScreen = _screenPick.shown().number;
 	state.fullscreen = fullscreen();
 	state.info = _overlay.visible();
 	state.usb = freerdp_dynamic_channel_collection_find(settings, URBDRC_CHANNEL_NAME) != nullptr;
@@ -2609,6 +2689,8 @@ bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
 			return toggleScreenKeyboard(_topBarWindow);
 		case Action::Screen:
 		{
+			if (_screenPick.enabled())
+				return pickScreen(click.screen);
 			std::vector<uint32_t> numbers;
 			if ((click.screen != 0) && _screenWindows && _followsServer)
 				/* a window per screen: a closed or unshown screen comes back in its own
@@ -2948,6 +3030,13 @@ bool SdlContext::moveMouseTo(const SDL_FPoint& pos)
 	auto window = SDL_GetMouseFocus();
 	if (!window)
 		return true;
+	/* the server's pointer is on a screen this window doesn't show */
+	if (_partShown)
+	{
+		const auto in = sdl::view::inPart(*_screenPick.shown().part, { pos.x, pos.y });
+		if ((in.x != pos.x) || (in.y != pos.y))
+			return true;
+	}
 
 	const auto id = SDL_GetWindowID(window);
 	const auto spos = pixelToScreen(id, pos);
@@ -3307,10 +3396,10 @@ bool SdlContext::handleFinger(const SDL_TouchFingerEvent& ev)
 	const auto gdi = context()->gdi;
 	if (sdl::hidpi::onMobile && gdi && useLocalScale())
 	{
-		const sdl::view::Size session{ static_cast<int32_t>(gdi->width),
-			                           static_cast<int32_t>(gdi->height) };
+		const auto size =
+		    viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height)).size;
 		config.zoom = true;
-		config.enlarged = _zoom.enlarged(wholeFit(*window, session.width, session.height), session);
+		config.enlarged = _zoom.enlarged(wholeFit(*window, size), size);
 	}
 	_touchGestures.setConfig(config);
 	return SdlTouch::handleEvent(this, copy.tfinger);
@@ -3551,6 +3640,11 @@ SDL_FPoint SdlContext::screenToPixel(SDL_WindowID id, const SDL_FPoint& pos)
 	if (useLocalScale())
 	{
 		removeLocalScaling(rpos.x, rpos.y);
+		if (_partShown)
+		{
+			const auto in = sdl::view::inPart(*_screenPick.shown().part, { rpos.x, rpos.y });
+			return SDL_FPoint{ in.x, in.y };
+		}
 		return rpos;
 	}
 	/* following the server: the session pixel itself (its one caller adds no offset) */
@@ -3785,6 +3879,18 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 			sdl->_overlay.setServerScreens(choice->numbers);
 			sdl->_screenWindows = choice->windows;
 		}
+		else if (strcmp(arg->Name, sdl_screen) == 0)
+		{
+			const auto screen = sdl::view::parseScreen(arg->Value ? arg->Value : "");
+			if (!screen)
+			{
+				WLog_Print(sdl->getWLog(), WLOG_ERROR,
+				           "/%s:%s: all, or a screen's number from 1 to 16", sdl_screen,
+				           arg->Value ? arg->Value : "");
+				return -2;
+			}
+			sdl->_screenPick.enable(*screen);
+		}
 		else if (strcmp(arg->Name, sdl_view) == 0)
 		{
 			const auto view = sdl::hidpi::parseView(arg->Value ? arg->Value : "");
@@ -3961,22 +4067,23 @@ sdl::view::Size SdlContext::fitSize(SdlWindow& window)
 	return { fitW, fitH };
 }
 
-sdl::hidpi::Fit SdlContext::wholeFit(SdlWindow& window, int32_t sessionWidth,
-                                     int32_t sessionHeight) const
+sdl::hidpi::Fit SdlContext::wholeFit(SdlWindow& window, sdl::view::Size shown) const
 {
-	/* the whole session in the window, the aspect kept and centred (/sdl-view:fit; in the
-	 * browser the canvas following the page, setResizeable), or stretched (/smart-sizing) */
+	/* the whole session (or the picked screen) in the window, the aspect kept and centred
+	 * (/sdl-view:fit; in the browser the canvas following the page, setResizeable), or stretched
+	 * (/smart-sizing) */
 	const auto size = fitSize(window);
-	return sdl::hidpi::fit(sessionWidth, sessionHeight, size.width, size.height,
+	return sdl::hidpi::fit(shown.width, shown.height, size.width, size.height,
 	                       drawMode() == sdl::hidpi::Draw::Fit);
 }
 
 sdl::hidpi::Fit SdlContext::localFit(SdlWindow& window, int32_t sessionWidth,
                                      int32_t sessionHeight) const
 {
-	/* with the phone's zoom: the drawing and the taps both go by it */
-	return _zoom.apply(wholeFit(window, sessionWidth, sessionHeight),
-	                   { sessionWidth, sessionHeight }, fitSize(window));
+	/* with the phone's zoom and the picked screen: the drawing and the taps both go by it */
+	const auto part = viewPart(sessionWidth, sessionHeight);
+	return sdl::view::ofPart(_zoom.apply(wholeFit(window, part.size), part.size, fitSize(window)),
+	                         part);
 }
 
 /* Mainloop timer, so it runs on the RDP thread: the main thread must not send a PDU itself (a
@@ -4012,6 +4119,9 @@ sdl::hidpi::Draw SdlContext::drawMode() const
 {
 	/* /multimon out of full screen: all the screens in one window, scaled, the aspect kept */
 	if (_multimonWindowed)
+		return sdl::hidpi::Draw::Fit;
+	/* one of the server's screens: never as large as the session the window asked for */
+	if (_partShown)
 		return sdl::hidpi::Draw::Fit;
 	const auto settings = context()->settings;
 	sdl::hidpi::DrawInput in;
@@ -4703,7 +4813,7 @@ bool SdlContext::toggleView()
 
 SDL_Point SdlContext::panOf(const SdlWindow& window) const
 {
-	if ((_view != sdl::hidpi::View::Actual) ||
+	if (_partShown || (_view != sdl::hidpi::View::Actual) ||
 	    (window.hiDpiSetting().mode == sdl::hidpi::Mode::Scale))
 		return {};
 	auto gdi = context()->gdi;
