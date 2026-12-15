@@ -1,4 +1,4 @@
-/* The iPhone app's words: written by make-strings.v4.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v5.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "未保存の変更が 1 件";
 "About" = "このアプリについて";
@@ -36,6 +36,7 @@
 "Not a SHA-256: it takes 64 hex digits" = "SHA-256ではありません。16進数64桁が必要です";
 "Not saved yet" = "まだ保存されていません";
 "OK" = "OK";
+"Only the first ticked HEVC form is offered to the server." = "サーバーに示すのは、最初にチェックした HEVC 形式だけです。";
 "Password" = "パスワード";
 "Password for {user} on {name}" = "{name} の {user} のパスワード";
 "Play remote sound here" = "リモートの音をここで鳴らす";

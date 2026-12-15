@@ -679,6 +679,10 @@ struct EditorView: View {
 				Text(T("No codec is ticked: tick at least one, or choose Default order."))
 					.font(.footnote).foregroundStyle(.red)
 			}
+			if rows.filter({ $0["on"] == "true" && ($0["form"] ?? "").hasPrefix("hevc:") }).count > 1 {
+				Text(T("Only the first ticked HEVC form is offered to the server."))
+					.font(.footnote).foregroundStyle(.secondary)
+			}
 			Toggle(T("Show live stats"), isOn: flag("stats"))
 		} header: {
 			Text(T("Graphics codec"))

@@ -49,6 +49,7 @@ struct ShellState
 	bool done = false;
 	std::vector<std::string> args;
 	std::string title;
+	std::vector<sdl::shell::CodecRow> codecs; /* the running session's */
 };
 
 ShellState &state()
@@ -392,6 +393,7 @@ FRDPFields *rowFields(const sdl::shell::CodecRow &row)
 		return ns(refused);
 	state().args = sdl::shell::args(b, str(password));
 	state().title = sdl::shell::title(b);
+	state().codecs = rows;
 	state().done = true;
 	return nil;
 }
@@ -560,5 +562,5 @@ std::string sdl::ios::language()
 
 std::string sdl::ios::endedNote(const std::string &title, const std::string &why)
 {
-	return sdl::shell::didNotConnect(title, why, sdl::shell::langOf(language()));
+	return sdl::shell::endedNote(title, why, state().codecs, sdl::shell::langOf(language()));
 }

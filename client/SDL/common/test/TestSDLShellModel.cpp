@@ -98,6 +98,53 @@ static int checkRefusal()
 	CHECK(didNotConnect("home", "ERRCONNECT_CONNECT_FAILED", Lang::En) ==
 	      "home: it did not connect: ERRCONNECT_CONNECT_FAILED");
 	CHECK(didNotConnect("home", "x", Lang::Zh) == "home：没有连接：x");
+	/* a codec's end, in the words the product owner read; the engine's sentence decides which */
+	const std::string code = "  (ERRCONNECT_GFX_CODEC_STRICT, exit code 162)";
+	const std::string cannot =
+	    "This server can't send HEVC 4:2:0 10-bit (it offers RemoteFX, progressive), so the "
+	    "session did not start: a codec you name is never swapped for another." +
+	    code;
+	const std::string stopped =
+	    "The server switched from HEVC 4:2:0 to AVC420 (for example after a resize), so the "
+	    "session ended: you named HEVC 4:2:0 10-bit with /gfx." +
+	    code;
+	const std::vector<CodecRow> picked = { { { Codec::Hevc, false, Bits::Ten }, true },
+		                                   { { Codec::H264, false, Bits::Auto }, true },
+		                                   { { Codec::Hevc, true, Bits::Ten }, true } };
+	const std::vector<CodecRow> one = { { { Codec::H264, false, Bits::Auto }, false },
+		                                { { Codec::Hevc, false, Bits::Ten }, true } };
+	CHECK(endedNote("home", cannot, one, Lang::En) ==
+	      "home: This server can't send HEVC 4:2:0 10-bit. In Edit, tick another codec or choose "
+	      "Default order.");
+	/* the second HEVC form was never offered: it is not named */
+	CHECK(endedNote("home", cannot, picked, Lang::En).find("HEVC 4:2:0 10-bit or H.264 4:2:0.") !=
+	      std::string::npos);
+	CHECK(endedNote("家", cannot, picked, Lang::Zh).rfind("家：这台服务器无法发送 HEVC 4:2:0", 0) ==
+	      0);
+	CHECK(endedNote("home", "This server doesn't send AVC420 (it sends RemoteFX)" + code, one,
+	                Lang::Fr)
+	          .rfind("home : Ce serveur ne peut pas envoyer HEVC 4:2:0 ", 0) == 0);
+	if (!defaultCodecs(thisBuild()).empty())
+		CHECK(endedNote("home", cannot, defaultCodecs(thisBuild()), Lang::En) ==
+		      "home: This server can't send any codec in the Default order.");
+	CHECK(endedNote("home", stopped, picked, Lang::En) ==
+	      "home: The server stopped sending HEVC 4:2:0 10-bit, so the app disconnected. Connect "
+	      "again, or tick another codec in Edit.");
+	/* QUIC's own word first: still the codec's end */
+	CHECK(
+	    endedNote("home", "QUIC: closed: " + stopped, picked, Lang::Ja).find("送信をやめたため") !=
+	    std::string::npos);
+	/* nothing came in any of the named ones */
+	CHECK(endedNote("home",
+	                "The server switched from HEVC or AVC420 to uncompressed or lossless pictures" +
+	                    code,
+	                picked, Lang::En)
+	          .find("This server can't send ") != std::string::npos);
+	/* a real network loss, and a codec this phone can't decode, are not the server's doing */
+	CHECK(endedNote("home", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", picked, Lang::En) ==
+	      "home: it did not connect: ERRCONNECT_CONNECT_TRANSPORT_FAILED");
+	const std::string here = "This computer can't decode HEVC 4:4:4 10-bit" + code;
+	CHECK(endedNote("home", here, picked, Lang::En) == "home: it did not connect: " + here);
 	const auto notPinned = certNotPinned(kPin, Lang::En);
 	CHECK(notPinned.find(kPin) != std::string::npos);
 	/* the words the product owner read: over TCP the user name is in RDP's first packet, so

@@ -271,6 +271,7 @@ GFX_STRICT_VERDICT gfx_strict_caps(GFX_STRICT* strict, UINT32 version, UINT32 fl
 	strict->version = version;
 	strict->flags = flags;
 	strict->namedSeen = FALSE;
+	strict->inUse = nullptr;
 	gfx_strict_reset(strict, now);
 	for (UINT32 codec = 1; codec < 16; codec++)
 	{
@@ -380,6 +381,7 @@ GFX_STRICT_VERDICT gfx_strict_frame(GFX_STRICT* strict, UINT32 codecId, UINT64 a
 	if (ok)
 	{
 		strict->namedSeen = TRUE;
+		strict->inUse = name;
 		return GFX_STRICT_OK;
 	}
 	if (size > 0)
