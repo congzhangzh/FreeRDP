@@ -144,7 +144,8 @@ namespace sdl::shell
 	[[nodiscard]] std::vector<CodecRow> codecsOf(const Bookmark& bookmark, const Build& build);
 	/** A row's name: "HEVC 4:2:0 10-bit", "H.264 4:2:0" (the depth in the language) */
 	[[nodiscard]] std::string rowName(const Graphics& graphics, Lang lang);
-	/** What follows /gfx: the ticked rows in order, as the desktop's gfx_value() joins them;
+	/** What follows /gfx: the ticked rows in order, as the desktop's gfx_value() joins them, each
+	 * codec once (its first row: the client keeps one form per codec, and refuses two);
 	 * "" when none is ticked (Connect refuses) */
 	[[nodiscard]] std::string gfxList(const std::vector<CodecRow>& rows);
 	/** The list as the desktop's gfx_order keeps it: <id>:<on|off>:<i444|i420>:<auto|10|8>,... */

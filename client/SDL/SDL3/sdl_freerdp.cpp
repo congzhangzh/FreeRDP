@@ -746,6 +746,8 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
 	}
 	else if (status)
 	{
+		if (status < 0)
+			error = "the arguments were refused (" + std::to_string(status) + ")";
 		rc = freerdp_client_settings_command_line_status_print_ex(settings, status, argc,
 		                                                          args.data(), sdl->args());
 		if (freerdp_settings_get_bool(settings, FreeRDP_ListMonitors))
@@ -944,6 +946,8 @@ int main(int argc, char* argv[])
 			for (auto& arg : picked)
 				std::fill(arg.begin(), arg.end(), '\0');
 			note = ((rc != 0) && !error.empty()) ? sdl::ios::endedNote(title, error) : "";
+			if (!note.empty())
+				WLog_INFO(CLIENT_TAG("SDL"), "back to the list: %s", note.c_str());
 		}
 	}
 #endif

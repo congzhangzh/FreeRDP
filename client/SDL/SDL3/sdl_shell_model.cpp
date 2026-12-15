@@ -25,6 +25,8 @@
 #include <array>
 #include <cctype>
 #include <map>
+#include <set>
+#include <sstream>
 
 namespace sdl::shell
 {
@@ -568,13 +570,22 @@ namespace sdl::shell
 	std::string gfxList(const std::vector<CodecRow>& rows)
 	{
 		std::string out;
+		std::set<std::string> named;
 		for (const auto& row : rows)
 		{
 			if (!row.on)
 				continue;
-			if (!out.empty())
-				out += ",";
-			out += gfxValue(row.form);
+			std::istringstream values(gfxValue(row.form));
+			for (std::string value; std::getline(values, value, ',');)
+			{
+				/* the client keeps one form per codec, and refuses a codec named twice: the
+				 * first one the user put */
+				if (!named.insert(value.substr(0, value.find(':'))).second)
+					continue;
+				if (!out.empty())
+					out += ",";
+				out += value;
+			}
 		}
 		return out;
 	}
