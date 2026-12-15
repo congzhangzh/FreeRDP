@@ -428,6 +428,7 @@ class SdlContext
 	wLog* _log = nullptr;
 
 	std::atomic<bool> _connected = false;
+	std::atomic<bool> _everConnected = false;
 	bool _cursor_visible = true;
 	std::unique_ptr<rdpPointer, void (*)(rdpPointer*)> _cursor;
 	CursorType _cursorType = CURSOR_NULL;
