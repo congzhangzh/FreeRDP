@@ -2339,8 +2339,9 @@ static BOOL quic_is_address(const char* hostname)
 	       (inet_pton(AF_INET6, hostname, &a6.sin6_addr) == 1);
 }
 
+/* cancel (may be nullptr): an event that ends the wait */
 static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostname, DWORD timeout,
-                                    const quicCc* cc, BOOL* refused)
+                                    HANDLE cancel, const quicCc* cc, BOOL* refused)
 {
 	quicEngine* e = quic_engine_new(FALSE);
 	rdpQuicConn* c = nullptr;
@@ -2406,7 +2407,8 @@ static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostn
 		goto fail;
 	}
 
-	const DWORD status = WaitForSingleObject(c->doneEvent, timeout);
+	const HANDLE events[] = { c->doneEvent, cancel };
+	const DWORD status = WaitForMultipleObjects(cancel ? 2 : 1, events, FALSE, timeout);
 	EnterCriticalSection(&c->lock);
 	const BOOL ok = (status == WAIT_OBJECT_0) && c->handshakeDone && !c->closed && (c->sid >= 0);
 	LeaveCriticalSection(&c->lock);
@@ -2448,15 +2450,16 @@ fail:
 	return nullptr;
 }
 
-rdpQuicConn* quic_client_connect(rdpContext* context, const char* hostname, UINT16 port,
-                                 DWORD timeout, BOOL* refused)
+static rdpQuicConn* quic_client_connect_int(const rdpSettings* settings, const char* hostname,
+                                            UINT16 port, DWORD timeout, HANDLE cancel,
+                                            BOOL* refused)
 {
 	WINPR_ASSERT(hostname);
 	WINPR_ASSERT(refused);
 	*refused = FALSE;
 
 	quicCc cc = WINPR_C_ARRAY_INIT;
-	if (!quic_cc_choose(context ? context->settings : nullptr, &cc))
+	if (!quic_cc_choose(settings, &cc))
 	{
 		*refused = TRUE;
 		return nullptr;
@@ -2480,9 +2483,9 @@ rdpQuicConn* quic_client_connect(rdpContext* context, const char* hostname, UINT
 	for (const struct addrinfo* ai = result; ai && !c && !*refused; ai = ai->ai_next)
 	{
 		const UINT64 now = GetTickCount64();
-		if (now >= end)
+		if ((now >= end) || (cancel && (WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0)))
 			break;
-		c = quic_client_try(ai, hostname, (DWORD)(end - now), &cc, refused);
+		c = quic_client_try(ai, hostname, (DWORD)(end - now), cancel, &cc, refused);
 	}
 	freeaddrinfo(result);
 
@@ -2505,6 +2508,25 @@ rdpQuicConn* quic_client_connect(rdpContext* context, const char* hostname, UINT
 	else if (!*refused)
 		WLog_INFO(TAG, "QUIC: no answer from %s:%" PRIu16, hostname, port);
 	return c;
+}
+
+rdpQuicConn* quic_client_connect(rdpContext* context, const char* hostname, UINT16 port,
+                                 DWORD timeout, BOOL* refused)
+{
+	return quic_client_connect_int(context ? context->settings : nullptr, hostname, port, timeout,
+	                               nullptr, refused);
+}
+
+BOOL quic_client_answers(const char* hostname, UINT16 port, DWORD timeout, HANDLE cancel)
+{
+	/* no settings: any congestion control will do, nothing but the handshake is sent */
+	BOOL refused = FALSE;
+	rdpQuicConn* c = quic_client_connect_int(nullptr, hostname, port, timeout, cancel, &refused);
+	if (!c)
+		return FALSE;
+	quic_conn_app_close(c); /* a CONNECTION_CLOSE, then the engine stops and is freed */
+	quic_conn_unref(c);
+	return TRUE;
 }
 
 /* ------------------------------------------------------------------------------------------ */

@@ -49,6 +49,16 @@ int TestSDLQuicNotice(int argc, char* argv[])
 	const std::string autoNoAnswer =
 	    sdl_quic_fallback_notice(true, "TCP (auto: QUIC got no answer at 192.0.2.5:3389 in 5.0 s)");
 	CHECK(autoNoAnswer.find("UDP may be blocked") != std::string::npos);
+	const std::string remembered = sdl_quic_fallback_notice(
+	    true, "TCP (auto: QUIC got no answer at 192.0.2.5:3389 in 5.0 s, remembered)");
+	CHECK(remembered.find("will not wait for it") != std::string::npos);
+	CHECK(remembered.find("The next connection tries QUIC again") == std::string::npos);
+	for (const char* name :
+	     { "TCP (auto: QUIC skipped, no answer last time at 192.0.2.5:3389)",
+	       "TCP + RDP-UDP (UDP 192.0.2.5:3389) (auto: QUIC skipped, no answer last time at "
+	       "192.0.2.5:3389)" })
+		CHECK(sdl_quic_fallback_notice(true, name).find("did not wait for it") !=
+		      std::string::npos);
 	CHECK(sdl_quic_fallback_notice(true, "TCP (auto: this FreeRDP was built without QUIC)") ==
 	      "Connected over TCP, not QUIC: this client was built without QUIC.");
 	/* a reason not in the list: the library's words, not a guess */

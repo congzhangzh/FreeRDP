@@ -20,10 +20,13 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include <winpr/crt.h>
 #include <winpr/environment.h>
+#include <winpr/file.h>
 #include <winpr/interlocked.h>
+#include <winpr/path.h>
 #include <winpr/sysinfo.h>
 #include <winpr/thread.h>
 #include <winpr/winsock.h>
@@ -41,6 +44,7 @@
 #include <freerdp/settings.h>
 
 #include "../quic.h"
+#include "../quicmemory.h"
 #include "../nego.h"
 #include "../transport.h"
 #include "../../crypto/tls.h"
@@ -903,6 +907,8 @@ static BOOL tcp_took(SOCKET listener, UINT32 ms)
 	return TRUE;
 }
 
+static char* s_config = nullptr; /* never the user's own: /transport:auto keeps a file there */
+
 static rdpContext* mode_context(UINT32 mode, BOOL quicTransport)
 {
 	RDP_CLIENT_ENTRY_POINTS ep = WINPR_C_ARRAY_INIT;
@@ -918,6 +924,7 @@ static rdpContext* mode_context(UINT32 mode, BOOL quicTransport)
 	    !freerdp_settings_set_bool(settings, FreeRDP_QuicTransport, quicTransport) ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_ProxyType, PROXY_TYPE_IGNORE) ||
 	    !freerdp_settings_set_string(settings, FreeRDP_ServerHostname, "127.0.0.1") ||
+	    !freerdp_settings_set_string(settings, FreeRDP_ConfigPath, s_config) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_IgnoreCertificate, TRUE))
 	{
 		freerdp_client_context_free(context);
@@ -938,6 +945,26 @@ static BOOL ends(const char* s, const char* suffix)
 	return (a >= b) && (strcmp(&s[a - b], suffix) == 0);
 }
 
+/* a port where UDP is swallowed and TCP answers; 0: none found */
+static UINT16 silent_port(SOCKET* udp, SOCKET* tcp)
+{
+	for (int attempt = 0; attempt < 20; attempt++)
+	{
+		UINT32 r = 0;
+		(void)winpr_RAND(&r, sizeof(r));
+		const UINT16 port = (UINT16)(20000u + (r % 15000u));
+		*udp = udp_silent(port);
+		if (*udp == INVALID_SOCKET)
+			continue;
+		*tcp = tcp_listen(port);
+		if (*tcp != INVALID_SOCKET)
+			return port;
+		closesocket(*udp);
+		*udp = INVALID_SOCKET;
+	}
+	return 0;
+}
+
 /* one transport_connect() with a mode: the result, the name (or the refusal) and whether the
  * TCP listener was reached */
 typedef struct
@@ -948,6 +975,7 @@ typedef struct
 	UINT16 port;
 	BOOL wantConnected;
 	BOOL wantTcp;           /* the TCP listener got the connection */
+	BOOL wantMemory;        /* the host is remembered as silent afterwards */
 	const char* namePrefix; /* rdpMetrics::Transport (connected) */
 	const char* nameSuffix;
 	const char* refusalPrefix; /* rdpMetrics::TransportRefusal (refused) */
@@ -987,11 +1015,225 @@ static int run_mode_case(const modeCase* c, SOCKET tcp)
 	          (freerdp_get_last_error(context) != FREERDP_ERROR_CONNECT_TRANSPORT_FAILED)))
 		(void)fprintf(stderr, "mode %s: want the refusal \"%s...%s\" (error 0x%08" PRIx32 ")\n",
 		              c->what, c->refusalPrefix, c->refusalSuffix, freerdp_get_last_error(context));
+	else if (quic_memory_has(s_config, "127.0.0.1", c->port, (UINT64)time(nullptr)) !=
+	         c->wantMemory)
+		(void)fprintf(stderr, "mode %s: the host is %s\n", c->what,
+		              c->wantMemory ? "not remembered" : "remembered");
 	else
 		rc = 0;
 
 	(void)transport_disconnect(transport);
 	freerdp_client_context_free(context);
+	return rc;
+}
+
+/* the memory's file: what it keeps, for how long, and what it never writes */
+static int run_memory_file(void)
+{
+	const UINT64 now = 1800000000ull;
+	const UINT64 life = QUIC_MEMORY_DAYS * 24ull * 3600ull;
+	const char* dir = s_config;
+	char* path = GetCombinedPath(dir, QUIC_MEMORY_FILE);
+	int rc = -1;
+	if (!path)
+		return -1;
+#define WANT(cond)                                                 \
+	do                                                             \
+	{                                                              \
+		if (!(cond))                                               \
+		{                                                          \
+			(void)fprintf(stderr, "memory file: not %s\n", #cond); \
+			goto out;                                              \
+		}                                                          \
+	} while (0)
+
+	/* nothing there: nothing known, and forgetting writes no file */
+	WANT(!quic_memory_has(dir, "a.test", 3389, now));
+	quic_memory_remove(dir, "a.test", 3389, now);
+	WANT(!winpr_PathFileExists(path));
+
+	/* one host on one port, any case, for QUIC_MEMORY_DAYS */
+	WANT(quic_memory_add(dir, "a.test", 3389, now));
+	WANT(quic_memory_has(dir, "A.Test", 3389, now));
+	WANT(!quic_memory_has(dir, "a.test", 3390, now));
+	WANT(!quic_memory_has(dir, "b.test", 3389, now));
+	WANT(quic_memory_has(dir, "a.test", 3389, now + life));
+	WANT(!quic_memory_has(dir, "a.test", 3389, now + life + 1));
+	WANT(!quic_memory_has(dir, "a.test", 3389, now - life - 1)); /* the clock was far ahead */
+
+	/* silent again: one line still, the new time */
+	WANT(quic_memory_add(dir, "a.test", 3389, now + 5));
+	WANT(quic_memory_add(dir, "2001:db8::5", 3389, now + 6));
+	{
+		char text[128] = WINPR_C_ARRAY_INIT;
+		FILE* fp = winpr_fopen(path, "r");
+		WANT(fp);
+		const size_t n = fread(text, 1, sizeof(text) - 1, fp);
+		(void)fclose(fp);
+		WANT(n > 0);
+		WANT(strcmp(text, "a.test 3389 1800000005\n2001:db8::5 3389 1800000006\n") == 0);
+	}
+	quic_memory_remove(dir, "a.test", 3389, now);
+	WANT(!quic_memory_has(dir, "a.test", 3389, now));
+	WANT(quic_memory_has(dir, "2001:db8::5", 3389, now));
+
+	/* a name that would break the line, no name, no folder */
+	WANT(!quic_memory_add(dir, "a b", 3389, now));
+	WANT(!quic_memory_add(dir, "a\nb", 3389, now));
+	WANT(!quic_memory_add(dir, "", 3389, now));
+	WANT(!quic_memory_add(nullptr, "a.test", 3389, now));
+	WANT(!quic_memory_has(nullptr, "a.test", 3389, now));
+
+	/* full: the oldest goes */
+	for (size_t x = 0; x < QUIC_MEMORY_HOSTS; x++)
+	{
+		char host[32] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(host, sizeof(host), "h%" PRIuz ".test", x);
+		WANT(quic_memory_add(dir, host, 3389, now + 10 + x));
+	}
+	WANT(!quic_memory_has(dir, "2001:db8::5", 3389, now));
+	WANT(quic_memory_has(dir, "h0.test", 3389, now));
+	WANT(quic_memory_add(dir, "last.test", 3389, now + 100));
+	WANT(!quic_memory_has(dir, "h0.test", 3389, now));
+	WANT(quic_memory_has(dir, "h1.test", 3389, now));
+
+	/* a damaged file: its good lines count */
+	{
+		FILE* fp = winpr_fopen(path, "w");
+		WANT(fp);
+		(void)fprintf(fp, "junk\n\nc.test 99999 1800000000\nc.test 3389\nd.test 3389 %" PRIu64 "\n",
+		              now);
+		(void)fclose(fp);
+		WANT(!quic_memory_has(dir, "c.test", 3389, now));
+		WANT(quic_memory_has(dir, "d.test", 3389, now));
+	}
+	rc = 0;
+#undef WANT
+out:
+	(void)winpr_DeleteFile(path);
+	free(path);
+	return rc;
+}
+
+static BOOL memory_becomes(UINT16 port, BOOL want)
+{
+	for (int x = 0; x < 100; x++)
+	{
+		if (quic_memory_has(s_config, "127.0.0.1", port, (UINT64)time(nullptr)) == want)
+			return TRUE;
+		Sleep(50);
+	}
+	return FALSE;
+}
+
+/* A remembered host gets TCP at once, whatever QUIC would say now, and is asked again beside the
+ * session: QUIC's answer forgets it, so the connection after that is QUIC; silence keeps it; a
+ * disconnect does not wait for the question. */
+static int run_memory_check(rdpQuicListener* listener, UINT16 port)
+{
+	int rc = -1;
+	rdpQuicConn* asked = nullptr;
+	rdpContext* context = nullptr;
+	SOCKET tcp = tcp_listen(port);
+	if ((tcp == INVALID_SOCKET) ||
+	    !quic_memory_add(s_config, "127.0.0.1", port, (UINT64)time(nullptr)))
+		goto out;
+
+	context = mode_context(FREERDP_TRANSPORT_MODE_AUTO, FALSE);
+	if (!context)
+		goto out;
+	{
+		char want[96] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(want, sizeof(want),
+		                "TCP (auto: QUIC skipped, no answer last time at 127.0.0.1:%" PRIu16 ")",
+		                port);
+		const UINT64 t0 = GetTickCount64();
+		const BOOL ok = transport_connect(freerdp_get_transport(context), "127.0.0.1", port, 5000);
+		const UINT64 dt = GetTickCount64() - t0;
+		const BOOL forgotten = ok && memory_becomes(port, FALSE);
+		printf("remembered: %s after %" PRIu64 " ms, \"%s\", then %s\n",
+		       ok ? "connected" : "failed", dt, context->metrics->Transport,
+		       forgotten ? "forgotten" : "still remembered");
+		if (!ok || (dt > 500) || !tcp_took(tcp, 300) || !forgotten ||
+		    (strcmp(context->metrics->Transport, want) != 0))
+		{
+			(void)fprintf(stderr, "remembered: want \"%s\" at once, then forgotten\n", want);
+			goto out;
+		}
+	}
+	/* the question's own connection, so the next one the listener gives out is ours */
+	if (WaitForSingleObject(quic_listener_get_event(listener), 2000) == WAIT_OBJECT_0)
+		asked = quic_listener_accept(listener);
+	(void)transport_disconnect(freerdp_get_transport(context));
+	freerdp_client_context_free(context);
+	context = mode_context(FREERDP_TRANSPORT_MODE_AUTO, FALSE);
+	if (!context || !transport_connect(freerdp_get_transport(context), "127.0.0.1", port, 5000) ||
+	    !starts(context->metrics->Transport, "QUIC (UDP "))
+	{
+		(void)fprintf(stderr, "forgotten: want QUIC, got \"%s\"\n",
+		              context ? context->metrics->Transport : "");
+		goto out;
+	}
+	(void)transport_disconnect(freerdp_get_transport(context));
+	freerdp_client_context_free(context);
+	context = nullptr;
+
+	/* silent still, and the user leaves at once: no wait for the question, the host stays known */
+	{
+		SOCKET silentUdp = INVALID_SOCKET;
+		SOCKET silentTcp = INVALID_SOCKET;
+		const UINT16 silent = silent_port(&silentUdp, &silentTcp);
+		BOOL ok =
+		    (silent != 0) && quic_memory_add(s_config, "127.0.0.1", silent, (UINT64)time(nullptr));
+		context = ok ? mode_context(FREERDP_TRANSPORT_MODE_AUTO, FALSE) : nullptr;
+		ok =
+		    context && transport_connect(freerdp_get_transport(context), "127.0.0.1", silent, 5000);
+		const UINT64 t0 = GetTickCount64();
+		if (context)
+			(void)transport_disconnect(freerdp_get_transport(context));
+		freerdp_client_context_free(context);
+		context = nullptr;
+		const UINT64 dt = GetTickCount64() - t0;
+		ok = ok && (dt < 1500) && memory_becomes(silent, TRUE);
+		printf("left while asking: %s, gone after %" PRIu64 " ms\n", ok ? "good" : "bad", dt);
+
+		/* nobody leaves: the silence is heard out and the time renewed */
+		const UINT64 old = (UINT64)time(nullptr) - 1000;
+		ok = ok && quic_memory_add(s_config, "127.0.0.1", silent, old);
+		rdpQuicCheck* check = ok ? quic_check_new(s_config, "127.0.0.1", silent, 1000) : nullptr;
+		ok = check != nullptr;
+		Sleep(2500);
+		quic_check_free(check);
+		ok = ok && quic_memory_has(s_config, "127.0.0.1", silent,
+		                           old + 500 + (QUIC_MEMORY_DAYS * 24ull * 3600ull));
+		printf("silent still: the time is %s\n", ok ? "renewed" : "not renewed");
+		if (silentTcp != INVALID_SOCKET)
+			closesocket(silentTcp);
+
+		/* TCP does not connect either (the network is down, the host is off): the silence says
+		 * nothing about UDP, so nothing is remembered */
+		quic_memory_remove(s_config, "127.0.0.1", silent, (UINT64)time(nullptr));
+		context = ok ? mode_context(FREERDP_TRANSPORT_MODE_AUTO, FALSE) : nullptr;
+		const BOOL up =
+		    context && transport_connect(freerdp_get_transport(context), "127.0.0.1", silent, 1000);
+		ok = context && !up &&
+		     !quic_memory_has(s_config, "127.0.0.1", silent, (UINT64)time(nullptr));
+		printf("no TCP either: %s\n", ok ? "not remembered" : "connected or remembered");
+		if (silentUdp != INVALID_SOCKET)
+			closesocket(silentUdp);
+		if (!ok)
+			goto out;
+	}
+	rc = 0;
+out:
+	if (context)
+	{
+		(void)transport_disconnect(freerdp_get_transport(context));
+		freerdp_client_context_free(context);
+	}
+	quic_conn_unref(asked);
+	if (tcp != INVALID_SOCKET)
+		closesocket(tcp);
 	return rc;
 }
 
@@ -1001,27 +1243,13 @@ static int run_modes(UINT16 port)
 	char quicName[64] = WINPR_C_ARRAY_INIT;
 	char noAnswer[96] = WINPR_C_ARRAY_INIT;
 	char autoNoAnswer[96] = WINPR_C_ARRAY_INIT;
+	char autoSkipped[96] = WINPR_C_ARRAY_INIT;
 	char legacyNoAnswer[96] = WINPR_C_ARRAY_INIT;
 	char openForwarded[64] = WINPR_C_ARRAY_INIT;
 	SOCKET tcp = tcp_listen(port);
 	SOCKET silentUdp = INVALID_SOCKET;
 	SOCKET silentTcp = INVALID_SOCKET;
-	UINT16 silent = 0;
-	for (int attempt = 0; (attempt < 20) && (silentTcp == INVALID_SOCKET); attempt++)
-	{
-		UINT32 r = 0;
-		(void)winpr_RAND(&r, sizeof(r));
-		silent = (UINT16)(20000u + (r % 15000u));
-		silentUdp = udp_silent(silent);
-		if (silentUdp == INVALID_SOCKET)
-			continue;
-		silentTcp = tcp_listen(silent);
-		if (silentTcp == INVALID_SOCKET)
-		{
-			closesocket(silentUdp);
-			silentUdp = INVALID_SOCKET;
-		}
-	}
+	const UINT16 silent = silent_port(&silentUdp, &silentTcp);
 	if ((tcp == INVALID_SOCKET) || (silentTcp == INVALID_SOCKET))
 	{
 		(void)fprintf(stderr, "modes: no TCP listener\n");
@@ -1034,32 +1262,41 @@ static int run_modes(UINT16 port)
 	                silent);
 	(void)_snprintf(autoNoAnswer, sizeof(autoNoAnswer),
 	                "TCP (auto: QUIC got no answer at 127.0.0.1:%" PRIu16 " in 1.", silent);
+	(void)_snprintf(autoSkipped, sizeof(autoSkipped),
+	                "TCP (auto: QUIC skipped, no answer last time at 127.0.0.1:%" PRIu16 ")",
+	                silent);
 	(void)_snprintf(legacyNoAnswer, sizeof(legacyNoAnswer),
 	                "TCP (QUIC got no answer at 127.0.0.1:%" PRIu16 " in 1.", silent);
 
 	{
 		const modeCase cases[] = {
 			/* QUIC answers */
-			{ "quic", FREERDP_TRANSPORT_MODE_QUIC, FALSE, port, TRUE, FALSE, quicName, ") (forced)",
-			  nullptr, nullptr },
-			{ "auto", FREERDP_TRANSPORT_MODE_AUTO, FALSE, port, TRUE, FALSE, quicName, ") (auto)",
-			  nullptr, nullptr },
+			{ "quic", FREERDP_TRANSPORT_MODE_QUIC, FALSE, port, TRUE, FALSE, FALSE, quicName,
+			  ") (forced)", nullptr, nullptr },
+			{ "auto", FREERDP_TRANSPORT_MODE_AUTO, FALSE, port, TRUE, FALSE, FALSE, quicName,
+			  ") (auto)", nullptr, nullptr },
 			/* QUIC answers, and is never tried (QuicTransport set too: the mode wins) */
-			{ "tcp", FREERDP_TRANSPORT_MODE_TCP, TRUE, port, TRUE, TRUE, "TCP (forced)",
+			{ "tcp", FREERDP_TRANSPORT_MODE_TCP, TRUE, port, TRUE, TRUE, FALSE, "TCP (forced)",
 			  "TCP (forced)", nullptr, nullptr },
-			{ "tcp+udp", FREERDP_TRANSPORT_MODE_TCP_UDP, TRUE, port, TRUE, TRUE,
+			{ "tcp+udp", FREERDP_TRANSPORT_MODE_TCP_UDP, TRUE, port, TRUE, TRUE, FALSE,
 			  "TCP (forced; RDP-UDP not up yet)", "TCP (forced; RDP-UDP not up yet)", nullptr,
 			  nullptr },
 			/* UDP dropped: QUIC gets no answer */
-			{ "quic, UDP dropped", FREERDP_TRANSPORT_MODE_QUIC, FALSE, silent, FALSE, FALSE,
+			{ "quic, UDP dropped", FREERDP_TRANSPORT_MODE_QUIC, FALSE, silent, FALSE, FALSE, FALSE,
 			  nullptr, nullptr, noAnswer, openForwarded },
-			{ "auto, UDP dropped", FREERDP_TRANSPORT_MODE_AUTO, FALSE, silent, TRUE, TRUE,
-			  autoNoAnswer, " s)", nullptr, nullptr },
-			/* no mode, /quic set by hand: the name as before */
+			/* no mode, /quic set by hand: the name as before, and no memory of it */
 			{ "unset+QuicTransport, UDP dropped", FREERDP_TRANSPORT_MODE_UNSET, TRUE, silent, TRUE,
-			  TRUE, legacyNoAnswer, " s)", nullptr, nullptr },
-			{ "unset", FREERDP_TRANSPORT_MODE_UNSET, FALSE, port, TRUE, TRUE, "TCP", "TCP", nullptr,
-			  nullptr },
+			  TRUE, FALSE, legacyNoAnswer, " s)", nullptr, nullptr },
+			/* auto waits once, then goes straight to TCP */
+			{ "auto, UDP dropped", FREERDP_TRANSPORT_MODE_AUTO, FALSE, silent, TRUE, TRUE, TRUE,
+			  autoNoAnswer, " s, remembered)", nullptr, nullptr },
+			{ "auto again, UDP dropped", FREERDP_TRANSPORT_MODE_AUTO, FALSE, silent, TRUE, TRUE,
+			  TRUE, autoSkipped, autoSkipped, nullptr, nullptr },
+			/* remembered, but the user names QUIC: tried, and refused with its reason */
+			{ "quic, remembered", FREERDP_TRANSPORT_MODE_QUIC, FALSE, silent, FALSE, FALSE, TRUE,
+			  nullptr, nullptr, noAnswer, openForwarded },
+			{ "unset", FREERDP_TRANSPORT_MODE_UNSET, FALSE, port, TRUE, TRUE, FALSE, "TCP", "TCP",
+			  nullptr, nullptr },
 		};
 		for (size_t x = 0; x < ARRAYSIZE(cases); x++)
 		{
@@ -1265,6 +1502,15 @@ int TestQuic(int argc, char* argv[])
 		goto out;
 	if (!settings || !make_cert(&certPem, &keyPem))
 		goto out;
+	{
+		UINT32 r = 0;
+		char name[48] = WINPR_C_ARRAY_INIT;
+		(void)winpr_RAND(&r, sizeof(r));
+		(void)_snprintf(name, sizeof(name), "TestQuic-%08" PRIx32, r);
+		s_config = GetKnownSubPath(KNOWN_PATH_TEMP, name);
+		if (!s_config || !winpr_PathMakePath(s_config, nullptr))
+			goto out;
+	}
 
 	{
 		rdpPrivateKey* key = freerdp_key_new_from_pem(keyPem);
@@ -1324,7 +1570,11 @@ int TestQuic(int argc, char* argv[])
 		goto out;
 	if (run_cc_levels(listener, port, settings) != 0)
 		goto out;
+	if (run_memory_file() != 0)
+		goto out;
 	if (run_modes(port) != 0)
+		goto out;
+	if (run_memory_check(listener, port) != 0)
 		goto out;
 	if (run_mode_proxy() != 0)
 		goto out;
@@ -1338,6 +1588,9 @@ out:
 	free(certPem);
 	free(keyPem);
 	freerdp_settings_free(settings);
+	if (s_config)
+		(void)winpr_RemoveDirectory_RecursiveA(s_config);
+	free(s_config);
 	WSACleanup();
 	return rc;
 }

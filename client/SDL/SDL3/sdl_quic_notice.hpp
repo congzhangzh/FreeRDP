@@ -48,6 +48,15 @@ static inline std::string sdl_quic_fallback_notice(bool quicAsked, const std::st
 	if (why.find("sent nothing back") != std::string::npos)
 		return "Connected over TCP, not QUIC: QUIC connected, but nothing came back over it "
 		       "(something on the way may block UDP after the first packets).";
+	/* /transport:auto remembers a host whose silence it waited for (quicmemory.h) */
+	if (why.find("QUIC skipped") != std::string::npos)
+		return "Connected over TCP, not QUIC: QUIC got no answer from this server last time, so "
+		       "this connection did not wait for it. QUIC is tried again in the background; once "
+		       "it answers, the next connection uses it.";
+	if (why.find(", remembered") != std::string::npos)
+		return "Connected over TCP, not QUIC: QUIC got no answer (UDP may be blocked on the way, "
+		       "or the server has no QUIC). The next connections to this server will not wait for "
+		       "it; QUIC is tried again in the background.";
 	if (why.find("got no answer") != std::string::npos)
 		/* no answer cannot tell the two apart: say both, never one as fact */
 		return "Connected over TCP, not QUIC: QUIC got no answer (UDP may be blocked on the way, "

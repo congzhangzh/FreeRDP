@@ -116,6 +116,12 @@ extern "C"
 	FREERDP_LOCAL rdpQuicConn* quic_client_connect(rdpContext* context, const char* hostname,
 	                                               UINT16 port, DWORD timeout, BOOL* refused);
 
+	/** @brief client: does QUIC answer at hostname:port? A handshake as above, closed at once.
+	 * Blocks up to timeout ms, or until the event cancel is set (FALSE then). */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_client_answers(const char* hostname, UINT16 port, DWORD timeout,
+	                                       HANDLE cancel);
+
 	FREERDP_LOCAL void quic_listener_free(rdpQuicListener* listener);
 
 	/** @brief server: listen on UDP bind_address:port with the server certificate and key of

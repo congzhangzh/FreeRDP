@@ -99,7 +99,8 @@ extern "C"
 		 *  "TCP through a proxy", "RD Gateway". With a transport mode (/transport,
 		 *  FreeRDP_TransportMode) the mode comes last, in its own brackets: "QUIC (UDP
 		 *  192.0.2.5:3389, BBRv3) (forced)", "TCP + RDP-UDP (UDP 192.0.2.5:3389) (forced)",
-		 *  "TCP (auto: QUIC got no answer at 192.0.2.5:3389 in 5.0 s)". Written while
+		 *  "TCP (auto: QUIC got no answer at 192.0.2.5:3389 in 5.0 s, remembered)", and then
+		 *  "TCP (auto: QUIC skipped, no answer last time at 192.0.2.5:3389)". Written while
 		 *  connecting, before the channels run. @since version 3.34.0 */
 		char Transport[128];
 		/** the server's last notice for the user (ASTATS_PDU_NOTICE): its area

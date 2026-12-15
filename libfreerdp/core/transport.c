@@ -66,6 +66,7 @@
 #include "gateway/arm.h"
 #if defined(WITH_QUIC)
 #include "quic.h"
+#include "quicmemory.h"
 #include "../crypto/certificate.h"
 #endif
 
@@ -80,6 +81,10 @@ struct rdp_transport
 	rdpQuicConn* quicConn; /* our own reference, for transport_get_quic_tx() */
 	BOOL quicUseTcp;       /* client: the server's QUIC is another user's desktop */
 	BOOL quicNoAnswer;     /* client: ... or it sent nothing back after the handshake */
+	/* client, auto (quicmemory.h): the UDP port, while connecting */
+	UINT16 quicSilent;       /* QUIC waited there in silence: remember it once TCP connected */
+	UINT16 quicSkipped;      /* remembered, not tried: ask again beside the session */
+	rdpQuicCheck* quicCheck; /* that question, while it runs */
 #endif
 	BIO* frontBio;
 	rdpRdg* rdg;
@@ -746,6 +751,37 @@ static BOOL transport_can_retry(const rdpContext* context, BOOL status)
 }
 
 #if defined(WITH_QUIC)
+static DWORD quic_wait(DWORD timeout)
+{
+	return (timeout > 0) ? MIN(timeout, 5000) : 5000;
+}
+
+/* auto took TCP and TCP connected, so the host is there: what QUIC's silence means is known now */
+static void transport_quic_settle_memory(rdpTransport* transport, const char* hostname,
+                                         DWORD timeout)
+{
+	const rdpContext* context = transport_get_context(transport);
+	WINPR_ASSERT(context);
+	const char* dir = freerdp_settings_get_string(context->settings, FreeRDP_ConfigPath);
+	if (!dir)
+		return;
+	if (transport->quicSilent != 0)
+	{
+		if (quic_memory_add(dir, hostname, transport->quicSilent, (UINT64)time(nullptr)))
+		{
+			const size_t len = strnlen(transport->autoWhy, sizeof(transport->autoWhy));
+			(void)_snprintf(&transport->autoWhy[len], sizeof(transport->autoWhy) - len,
+			                ", remembered");
+			transport_set_name(transport, "TCP");
+		}
+	}
+	else if (transport->quicSkipped != 0)
+		transport->quicCheck =
+		    quic_check_new(dir, hostname, transport->quicSkipped, quic_wait(timeout));
+	transport->quicSilent = 0;
+	transport->quicSkipped = 0;
+}
+
 /* QUIC first (UDP FreeRDP_QuicPort, 0: the connection's own port, which the server shares
  * between TCP, RDP-UDP and QUIC), TCP when nothing answers there. The certificate is verified
  * here, as a TLS handshake would, before X.224 or anything else of RDP is sent. */
@@ -793,8 +829,23 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 		return nullptr;
 	}
 
+	/* auto waits for a silent host once; a mode that names QUIC always tries */
+	const char* dir = freerdp_settings_get_string(settings, FreeRDP_ConfigPath);
+	if (autoMode && quic_memory_has(dir, hostname, (UINT16)qport, (UINT64)time(nullptr)))
+	{
+		WLog_Print(transport->log, WLOG_INFO,
+		           "over TCP: QUIC at %s:%" PRIu32 " got no answer last time, so it is not waited "
+		           "for; it is asked again in the background",
+		           hostname, qport);
+		(void)_snprintf(transport->autoWhy, sizeof(transport->autoWhy),
+		                "QUIC skipped, no answer last time at %s:%" PRIu32, hostname, qport);
+		transport_set_name(transport, "TCP");
+		transport->quicSkipped = (UINT16)qport;
+		return nullptr;
+	}
+
 	/* a closed UDP port answers at once (ICMP); a dropped one costs this long before TCP */
-	const DWORD qtimeout = (timeout > 0) ? MIN(timeout, 5000) : 5000;
+	const DWORD qtimeout = quic_wait(timeout);
 	BOOL refused = FALSE;
 	const UINT64 began = GetTickCount64();
 	rdpQuicConn* conn = quic_client_connect(context, hostname, (UINT16)qport, qtimeout, &refused);
@@ -810,7 +861,8 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 		/* the user asked for QUIC: never a silent fallback. A server under a session manager
 		 * listens for QUIC once a first (TCP) connection started it; a server that doesn't offer
 		 * QUIC (another RDP server, a firewall, QUIC not turned on) never will. */
-		const double took = (double)(GetTickCount64() - began) / 1000.0;
+		const UINT64 waited = GetTickCount64() - began;
+		const double took = (double)waited / 1000.0;
 		if (only)
 		{
 			transport_refuse(transport,
@@ -820,18 +872,22 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 			*fatal = TRUE;
 			return nullptr;
 		}
+		const BOOL silent = autoMode && (waited >= QUIC_MEMORY_SILENCE_MS);
 		WLog_Print(transport->log, WLOG_INFO,
-		           "over TCP: QUIC got no answer at %s:%" PRIu32
-		           " in %.1f s (if this was the first "
-		           "connection since the server started, the next one can use QUIC; otherwise the "
-		           "server doesn't offer it here)",
-		           hostname, qport, took);
+		           "over TCP: QUIC got no answer at %s:%" PRIu32 " in %.1f s (%s)", hostname, qport,
+		           took,
+		           silent ? "UDP may be dropped on the way: the next connection does not wait for "
+		                    "QUIC, it asks again in the background"
+		                  : "if this was the first connection since the server started, the next "
+		                    "one can use QUIC; otherwise the server doesn't offer it here");
 		if (autoMode)
 		{
 			(void)_snprintf(transport->autoWhy, sizeof(transport->autoWhy),
 			                "QUIC got no answer at %s:%" PRIu32 " in %.1f s", hostname, qport,
 			                took);
 			transport_set_name(transport, "TCP");
+			if (silent)
+				transport->quicSilent = (UINT16)qport;
 		}
 		else
 			transport_set_name(transport, "TCP (QUIC got no answer at %s:%" PRIu32 " in %.1f s)",
@@ -929,6 +985,7 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	quic_conn_hold(conn);
 	quic_conn_unref(transport->quicConn);
 	transport->quicConn = conn;
+	quic_memory_remove(dir, hostname, (UINT16)qport, (UINT64)time(nullptr));
 
 	/* the congestion control that shapes the picture is the server's (it sends it) */
 	const char* here = nullptr;
@@ -1166,6 +1223,10 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 		transport->quic = FALSE;
 		freerdp_tls_free(transport->quicTls);
 		transport->quicTls = nullptr;
+		quic_check_free(transport->quicCheck); /* an earlier connection's */
+		transport->quicCheck = nullptr;
+		transport->quicSilent = 0;
+		transport->quicSkipped = 0;
 		/* a mode decides; without one, /quic (QuicTransport) as before */
 		const BOOL wantQuic = (mode == FREERDP_TRANSPORT_MODE_AUTO) ||
 		                      (mode == FREERDP_TRANSPORT_MODE_QUIC) ||
@@ -1205,6 +1266,9 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 			return FALSE;
 		}
 
+#if defined(WITH_QUIC)
+		transport_quic_settle_memory(transport, hostname, timeout);
+#endif
 		if (isProxyConnection)
 			transport_set_name(transport, "TCP through a proxy");
 		else if (!transport_has_name(transport)) /* QUIC, or TCP after QUIC got no answer */
@@ -2565,6 +2629,7 @@ void transport_free(rdpTransport* transport)
 #if defined(WITH_QUIC)
 	quic_conn_unref(transport->quicConn);
 	transport->quicConn = nullptr;
+	quic_check_free(transport->quicCheck);
 #endif
 	StreamPool_Free(transport->ReceivePool);
 	(void)CloseHandle(transport->connectedEvent);
