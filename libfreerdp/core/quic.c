@@ -412,6 +412,15 @@ static void quic_wake(quicEngine* engine)
 		(void)SetEvent(engine->wakeEvent);
 }
 
+/* c's engine, from the application's threads: a listener that closes frees its engine while they
+ * may still be at work, and takes it away under c->lock (quic_engine_free) */
+static void quic_conn_wake(rdpQuicConn* c)
+{
+	EnterCriticalSection(&c->lock);
+	quic_wake(c->engine);
+	LeaveCriticalSection(&c->lock);
+}
+
 /* ------------------------------------------------------------------------------------------ */
 /* connections                                                                                 */
 /* ------------------------------------------------------------------------------------------ */
@@ -671,7 +680,7 @@ static int quic_layer_read(void* userContext, void* data, int bytes)
 	if (why[0] != '\0')
 		transport_set_end_reason(layer->transport, why);
 	if (wake)
-		quic_wake(c->engine);
+		quic_conn_wake(c);
 	return rc;
 }
 
@@ -736,7 +745,7 @@ static int quic_layer_write(void* userContext, const void* data, int bytes)
 	LeaveCriticalSection(&c->lock);
 
 	if (rc > 0)
-		quic_wake(c->engine);
+		quic_conn_wake(c);
 	return rc;
 }
 
@@ -778,10 +787,14 @@ static void quic_conn_app_close(rdpQuicConn* c)
 {
 	EnterCriticalSection(&c->lock);
 	c->appClosed = TRUE;
+	/* a server's engine may be freed as soon as the lock is gone: woken here */
 	quicEngine* engine = c->engine;
+	const BOOL client = engine && !engine->server;
+	if (!client)
+		quic_wake(engine);
 	LeaveCriticalSection(&c->lock);
 
-	if (engine && !engine->server)
+	if (client)
 	{
 		/* a client engine serves this one connection: let it flush and close, then stop it */
 		quic_wake(engine);
@@ -793,8 +806,6 @@ static void quic_conn_app_close(rdpQuicConn* c)
 		}
 		quic_engine_free(engine);
 	}
-	else
-		quic_wake(engine);
 }
 
 rdpTransportLayer* quic_conn_new_layer(rdpQuicConn* conn, rdpTransport* transport)

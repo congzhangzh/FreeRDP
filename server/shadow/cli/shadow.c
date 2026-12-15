@@ -31,6 +31,16 @@
 
 #include <freerdp/log.h>
 
+#if !defined(_WIN32)
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+
+#include <winpr/synch.h>
+#include <winpr/thread.h>
+#endif
+
 #if defined(WITH_SHADOW_CAMERA_MAC)
 #include <string.h>
 
@@ -57,6 +67,116 @@ static void dump_security_settings(const rdpSettings* settings)
 	WLog_INFO(TAG, "security: RDP:%s, TLS:%s, NLA:%s, EXT:%s, AAD:%s, RDSTLS:%s", boolstr(rdp),
 	          boolstr(tls), boolstr(nla), boolstr(ext), boolstr(aad), boolstr(rdstls));
 }
+
+#if !defined(_WIN32)
+/* SIGTERM (a service manager's stop) and SIGINT end the server as its own end does: the clients
+ * are told, so they know at once instead of at their idle timeout (QUIC: 30 s), held keys are
+ * released, an unlocked screen is locked again. The whole stop has this long, whatever hangs: a
+ * stuck client never holds up a service's restart. */
+#define STOP_LIMIT_MS 3000
+
+static const int stopSignals[] = { SIGTERM, SIGINT };
+static int stopPipe[2] = { -1, -1 };
+
+/* a signal handler: write() and nothing else */
+static void stop_signal(int signum)
+{
+	const int saved = errno;
+	const unsigned char number = (unsigned char)signum;
+	const ssize_t rc = write(stopPipe[1], &number, sizeof(number));
+	WINPR_UNUSED(rc);
+	errno = saved;
+}
+
+/* TRUE: stopPipe[0] is readable once SIGTERM or SIGINT came. The first one stops the server
+ * cleanly, a second one ends the process at once (SA_RESETHAND). One that is ignored (SIGINT of a
+ * shell's background job) stays ignored. */
+WINPR_ATTR_NODISCARD
+static BOOL stop_signals_install(void)
+{
+	if (pipe(stopPipe) != 0)
+		return FALSE;
+	for (size_t x = 0; x < ARRAYSIZE(stopPipe); x++)
+	{
+		if ((fcntl(stopPipe[x], F_SETFD, FD_CLOEXEC) != 0) ||
+		    (fcntl(stopPipe[x], F_SETFL, O_NONBLOCK) != 0))
+			return FALSE;
+	}
+
+	for (size_t x = 0; x < ARRAYSIZE(stopSignals); x++)
+	{
+		struct sigaction old = WINPR_C_ARRAY_INIT;
+		if ((sigaction(stopSignals[x], nullptr, &old) == 0) && (old.sa_handler == SIG_IGN))
+			continue;
+		struct sigaction action = WINPR_C_ARRAY_INIT;
+		action.sa_handler = stop_signal;
+		action.sa_flags = (int)(SA_RESTART | SA_RESETHAND);
+		(void)sigemptyset(&action.sa_mask);
+		if (sigaction(stopSignals[x], &action, nullptr) != 0)
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/* from here a signal ends the process at once, as without all this */
+static void stop_signals_remove(void)
+{
+	for (size_t x = 0; x < ARRAYSIZE(stopSignals); x++)
+	{
+		struct sigaction old = WINPR_C_ARRAY_INIT;
+		if ((sigaction(stopSignals[x], nullptr, &old) == 0) && (old.sa_handler == stop_signal))
+			(void)signal(stopSignals[x], SIG_DFL);
+	}
+}
+
+/* the hard limit: no log (its lock may be what hangs), no atexit handlers */
+WINPR_ATTR_NODISCARD
+static DWORD WINAPI stop_limit_thread(WINPR_ATTR_UNUSED LPVOID arg)
+{
+	static const char text[] =
+	    "freerdp-shadow-cli: the clean stop took too long, the process ends now\n";
+	Sleep(STOP_LIMIT_MS);
+	const ssize_t rc = write(STDERR_FILENO, text, sizeof(text) - 1);
+	WINPR_UNUSED(rc);
+	_exit(0);
+	return 0;
+}
+
+/* until the server ended by itself (FALSE) or a signal asks for its end (TRUE) */
+WINPR_ATTR_NODISCARD
+static BOOL wait_for_stop(rdpShadowServer* server)
+{
+	HANDLE stopEvent = nullptr;
+	if (!stop_signals_install() ||
+	    !(stopEvent = CreateFileDescriptorEvent(nullptr, FALSE, FALSE, stopPipe[0], WINPR_FD_READ)))
+	{
+		WLog_WARN(TAG, "no clean stop on SIGTERM");
+		stop_signals_remove();
+		(void)WaitForSingleObject(server->thread, INFINITE);
+		return FALSE;
+	}
+
+	HANDLE handles[] = { server->thread, stopEvent };
+	const DWORD status = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, INFINITE);
+	(void)CloseHandle(stopEvent);
+	if (status != WAIT_OBJECT_0 + 1)
+	{
+		stop_signals_remove();
+		return FALSE;
+	}
+
+	HANDLE limit = CreateThread(nullptr, 0, stop_limit_thread, nullptr, 0, nullptr);
+	if (!limit)
+		_exit(0); /* never a stop without its limit */
+	(void)CloseHandle(limit);
+
+	unsigned char number = 0;
+	const ssize_t rc = read(stopPipe[0], &number, sizeof(number));
+	WINPR_UNUSED(rc);
+	WLog_INFO(TAG, "%s: the server stops", (number == SIGINT) ? "SIGINT" : "SIGTERM");
+	return TRUE;
+}
+#endif
 
 int main(int argc, char** argv)
 {
@@ -333,9 +453,14 @@ int main(int argc, char** argv)
 			DispatchMessage(&msg);
 		}
 	}
-#endif
-
 	(void)WaitForSingleObject(server->thread, INFINITE);
+#else
+	if (wait_for_stop(server))
+	{
+		status = 0;
+		goto fail; /* shadow_server_uninit() stops it */
+	}
+#endif
 
 	if (!GetExitCodeThread(server->thread, &dwExitCode))
 		status = -1;

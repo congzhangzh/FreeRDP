@@ -473,6 +473,9 @@ extern "C"
 #else
 	    UINT32 reservedAV1BitDepth;
 #endif
+		/** the client threads that run: the server goes only after the last one
+		 *  @since version 3.35.0 */
+		LONG clientThreads;
 #if defined(WITH_GFX_AV2)
 		/** av2:bit-depth, as AV1BitDepth: 0 (the default) 8-bit unless a client names 10
 		 *  (AV2:<chroma>:10); 10 to every client that decodes it; 8 for everyone, a client that

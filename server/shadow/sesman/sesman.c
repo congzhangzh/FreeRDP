@@ -1107,8 +1107,9 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	argv[argc] = NULL;
 
 	logmsg("starting the shadow server for %s", pw->pw_name);
-	if (!run(argv))
-		logmsg("systemd-run failed (the unit may be starting already): waiting for it");
+	bool started = run(argv);
+	if (!started)
+		logmsg("systemd-run failed (the unit may be starting or stopping): waiting for it");
 
 	for (int x = 0; x < SHADOW_TIMEOUT_S * 4; x++)
 	{
@@ -1116,6 +1117,10 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 		if (fd >= 0)
 			return fd;
 		usleep(250 * 1000);
+		/* a client told that the server stops is back before its old unit is gone, and nothing
+		 * else starts the new one: asked again each second */
+		if (!started && (x % 4 == 3))
+			started = run(argv);
 	}
 	logmsg("the shadow server of %s did not listen on %s", pw->pw_name, path);
 	return -1;

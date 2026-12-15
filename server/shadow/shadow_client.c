@@ -5986,6 +5986,8 @@ out:
 	freerdp_peer_context_free(peer);
 	freerdp_peer_free(peer);
 	shadow_client_return_memory();
+	/* last: a server that stops waits for this, then frees what the lines above used */
+	(void)InterlockedDecrement(&server->clientThreads);
 	ExitThread(0);
 	return 0;
 }
@@ -6067,10 +6069,12 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	/* The client thread runs the GFX encoders, and some of them (libavm's AV2 bitstream packer, for
 	 * one) need more stack than the 512 KiB a secondary thread gets by default on macOS. Ask for
 	 * the 8 MiB a Linux thread usually gets; on Windows it is only reserved, not committed. */
+	(void)InterlockedIncrement(&server->clientThreads);
 	if (!(client->thread =
 	          CreateThread(nullptr, SHADOW_CLIENT_THREAD_STACK_SIZE, shadow_client_thread, client,
 	                       STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)))
 	{
+		(void)InterlockedDecrement(&server->clientThreads);
 		freerdp_peer_context_free(peer);
 		return FALSE;
 	}

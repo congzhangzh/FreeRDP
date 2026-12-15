@@ -27,6 +27,7 @@
 #include <winpr/assert.h>
 #include <winpr/crt.h>
 #include <winpr/ssl.h>
+#include <winpr/interlocked.h>
 #include <winpr/path.h>
 #include <winpr/cmdline.h>
 #include <winpr/winsock.h>
@@ -62,6 +63,9 @@
 #define TAG SERVER_TAG("shadow")
 
 static const char bind_address[] = "bind-address,";
+
+/* how long a server that stops waits for its clients before its subsystem ends */
+#define SHADOW_STOP_CLIENTS_MS 1500
 
 #define fail_at(arg, rc) fail_at_((arg), (rc), __FILE__, __func__, __LINE__)
 static int fail_at_(const COMMAND_LINE_ARGUMENT_A* arg, int rc, const char* file, const char* fkt,
@@ -1554,6 +1558,19 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 	return status;
 }
 
+/* the client threads end: FALSE when one still runs after ms (INFINITE: never) */
+static BOOL shadow_server_wait_clients(rdpShadowServer* server, DWORD ms)
+{
+	const UINT64 start = GetTickCount64();
+	while (InterlockedCompareExchange(&server->clientThreads, 0, 0) > 0)
+	{
+		if ((ms != INFINITE) && (GetTickCount64() - start >= ms))
+			return FALSE;
+		Sleep(10);
+	}
+	return TRUE;
+}
+
 WINPR_ATTR_NODISCARD
 static DWORD WINAPI shadow_server_thread(LPVOID arg)
 {
@@ -1604,18 +1621,23 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 		}
 	}
 
+	/* no new client, and a QUIC client is told at once (CONNECTION_CLOSE) */
 	listener->Close(listener);
-	shadow_subsystem_stop(server->subsystem);
 
-	/* Signal to the clients that server is being stopped and wait for them
-	 * to disconnect. */
-	if (shadow_client_boardcast_quit(server, 0))
-	{
-		while (ArrayList_Count(server->clients) > 0)
-		{
-			Sleep(100);
-		}
-	}
+	/* Signal to the clients that server is being stopped and wait for them to disconnect, with
+	 * the subsystem they use still there. One that hangs (a connection that takes nothing more)
+	 * does not keep the subsystem from ending: it locks an unlocked screen again and gives the
+	 * desktop its monitors back. */
+	const int clients = shadow_client_boardcast_quit(server, 0);
+	if (clients > 0)
+		WLog_INFO(TAG, "the server stops: %d client(s) told to go", clients);
+	const BOOL gone = shadow_server_wait_clients(server, SHADOW_STOP_CLIENTS_MS);
+	if (!gone)
+		WLog_WARN(TAG, "%" PRId32 " client(s) still there after %d ms, the sharing ends first",
+		          server->clientThreads, SHADOW_STOP_CLIENTS_MS);
+	shadow_subsystem_stop(server->subsystem);
+	if (!gone)
+		shadow_server_wait_clients(server, INFINITE);
 
 	ExitThread(0);
 	return 0;
