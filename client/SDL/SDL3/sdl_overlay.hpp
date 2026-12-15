@@ -208,6 +208,7 @@ class SdlOverlay
 	sdl::overlay::History _history;
 	std::vector<sdl::overlay::Row> _client;
 	std::string _hidpi; /* the HiDPI line the client rows were made with */
+	bool _clientChecked = false; /* and whether the decoders were known then */
 	std::vector<sdl::overlay::Row> _left;
 	std::vector<sdl::overlay::Row> _server;
 	std::vector<sdl::overlay::Row> _right;

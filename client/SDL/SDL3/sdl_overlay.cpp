@@ -19,13 +19,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <cstring>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <system_error>
 #include <string>
+#include <tuple>
 #include <utility>
 
 #include <freerdp/client.h>
@@ -193,10 +196,17 @@ static std::vector<sdl::overlay::Ability> probeClientForms()
 	return can;
 }
 
+/* freerdp_codec_supported() has its answers, asking it opens nothing more */
+static std::atomic<bool> codecFlagsKnown = false;
+
 /* What this client can decode: every form's two rounds once their probe ended, before that the
  * flags of clientCodecFlags. The probe opens the real decoders (a GPU's too), so it runs once a
- * process, in its own thread, started at the first ask: no frame and no connection waits on it. */
-static std::vector<sdl::overlay::Ability> clientAbilities(rdpContext* context)
+ * process, in its own thread, started at the first ask: no frame and no connection waits on it.
+ * The flags open decoders too, for the first who asks, and who asks meanwhile waits (over 2 s on
+ * a GPU): the window's thread never does, it gets no answer (mayWait false) until they are there.
+ */
+static std::optional<std::vector<sdl::overlay::Ability>> clientAbilities(rdpContext* context,
+                                                                         bool mayWait)
 {
 	static std::once_flag once;
 	static std::shared_future<std::vector<sdl::overlay::Ability>> probe;
@@ -205,15 +215,26 @@ static std::vector<sdl::overlay::Ability> clientAbilities(rdpContext* context)
 	               {
 		               try
 		               {
-			               probe = std::async(std::launch::async, probeClientForms).share();
+			               probe = std::async(std::launch::async,
+			                                  []
+			                                  {
+				                                  std::ignore = freerdp_codec_supported(
+				                                      nullptr, FREERDP_CODEC_PLANAR, FALSE);
+				                                  codecFlagsKnown = true;
+				                                  return probeClientForms();
+			                                  })
+			                           .share();
 		               }
 		               catch (const std::system_error&)
 		               {
-			               /* no thread for it: the flags alone */
+			               /* no thread for it: the flags alone, asked where they are needed */
+			               codecFlagsKnown = true;
 		               }
 	               });
 	if (probe.valid() && (probe.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
 		return probe.get();
+	if (!mayWait && !codecFlagsKnown)
+		return std::nullopt;
 	return clientCodecFlags(context);
 }
 
@@ -414,7 +435,7 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 
 	const auto seconds = sessionSeconds();
 	for (const auto& line :
-	     _abilityLog.lines(*_logNames, reading, clientAbilities(context), seconds))
+	     _abilityLog.lines(*_logNames, reading, *clientAbilities(context, true), seconds))
 		WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s", line.c_str());
 	pickScreens(context, reading);
 
@@ -671,7 +692,10 @@ void SdlOverlay::clientRows(const char* rendererName, const std::string& hidpi)
 	_client.emplace_back(sdl::overlay::Row{ "SDL", version(SDL_GetVersion()) + ", SDL_ttf " +
 	                                                   version(TTF_Version()) + ", renderer " +
 	                                                   (rendererName ? rendererName : "unknown") });
-	_client.emplace_back(sdl::overlay::Row{ "Other decoders", otherDecoders(_sdl->context()) });
+	_clientChecked = codecFlagsKnown;
+	_client.emplace_back(sdl::overlay::Row{ "Other decoders", _clientChecked
+	                                                              ? otherDecoders(_sdl->context())
+	                                                              : sdl::overlay::beingChecked });
 	if (!hidpi.empty())
 		_client.emplace_back(sdl::overlay::Row{ "HiDPI", hidpi });
 }
@@ -700,8 +724,9 @@ bool SdlOverlay::update(int windowWidth, int windowHeight, const char* rendererN
 		_names.emplace(_statNames);
 	}
 	const auto& names = *_names;
+	const auto can = clientAbilities(_sdl->context(), false);
 	/* without a window there is no renderer to name yet */
-	if (_client.empty() || !rendererName || (_hidpi != hidpi))
+	if (_client.empty() || !rendererName || (_hidpi != hidpi) || !_clientChecked)
 		clientRows(rendererName, hidpi);
 
 	sdl::overlay::View view;
@@ -712,7 +737,6 @@ bool SdlOverlay::update(int windowWidth, int windowHeight, const char* rendererN
 	        .count());
 
 	/* This client and Server: what each end is and can */
-	const auto can = clientAbilities(_sdl->context());
 	_left = _client;
 	const auto decoders = sdl::overlay::clientAbilityRows(names, *reading, can);
 	_left.insert(_left.end(), decoders.begin(), decoders.end());

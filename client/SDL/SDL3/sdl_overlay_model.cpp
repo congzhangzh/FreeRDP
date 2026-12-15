@@ -864,10 +864,12 @@ namespace sdl::overlay
 	}
 
 	std::vector<Row> clientAbilityRows(const Names& names, const Reading& now,
-	                                   const std::vector<Ability>& client)
+	                                   const std::optional<std::vector<Ability>>& client)
 	{
 		std::vector<Row> rows;
-		for (const auto& a : client)
+		if (!client)
+			return std::vector<Row>{ Row{ "This client can", beingChecked } };
+		for (const auto& a : *client)
 		{
 			/* the whole answer: which decoder decodes now is the Live part's */
 			if (hasRounds(a))
@@ -963,7 +965,8 @@ namespace sdl::overlay
 	}
 
 	std::vector<Row> abilityRows(const Names& names, const Reading& now,
-	                             const std::vector<Ability>& client, uint64_t sessionSeconds)
+	                             const std::optional<std::vector<Ability>>& client,
+	                             uint64_t sessionSeconds)
 	{
 		std::vector<Row> rows;
 		if (!abilitiesTold(names, now))
@@ -980,7 +983,7 @@ namespace sdl::overlay
 		{
 			std::string v = abilityText(a);
 			/* a form the server cannot encode is no question for this client */
-			if (canDo(a) && !canDecode(client, a))
+			if (client && canDo(a) && !canDecode(*client, a))
 				v += " · not this client";
 			rows.push_back({ first ? "This server can" : "", v });
 			first = false;

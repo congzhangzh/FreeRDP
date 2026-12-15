@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <array>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -354,8 +356,13 @@ static int checkClient()
 	CHECK(rows.at(1).value == "AV1 4:2:0 8-bit: unknown");
 
 	/* a build without video decoders */
-	rows = sdl::overlay::clientAbilityRows(n, now, {});
+	rows = sdl::overlay::clientAbilityRows(n, now, std::vector<Ability>{});
 	EXPECT(find(rows, "This client can"), "no video codec");
+
+	/* not known yet is not "can't" */
+	rows = sdl::overlay::clientAbilityRows(n, now, std::nullopt);
+	CHECK(rows.size() == 1);
+	EXPECT(find(rows, "This client can"), "being checked");
 
 	const char* config = "Build configuration: WITH_A=ON WITH_B=OFF\n"
 	                     "Build type:          Release\n"
@@ -832,6 +839,11 @@ static int checkAbilities()
 	CHECK(rows.at(1).label.empty() &&
 	      (rows.at(1).value == "AV1 4:2:0 8-bit: libaom (software, off) · not this client"));
 	CHECK(rows.at(2).value == "H.264 4:2:0 8-bit: OpenH264 (software)");
+	/* this client's decoders not known yet: nothing is marked */
+	rows = sdl::overlay::abilityRows(n, r, std::nullopt, 30);
+	CHECK(rows.size() == 3);
+	CHECK(std::none_of(rows.begin(), rows.end(), [](const auto& row)
+	                   { return row.value.find("not this client") != std::string::npos; }));
 	CHECK(sdl::overlay::liveRows(n, r).size() == 1);
 
 	/* the three parts' titles, the same words as the web page's */

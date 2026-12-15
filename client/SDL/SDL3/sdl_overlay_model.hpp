@@ -171,9 +171,14 @@ namespace sdl::overlay
 	 * the client's /codec-list, freerdp_codec_form_rounds): the form's whole answer, as
 	 * abilityText. Without them (the probe has not ended): the decoders it can open
 	 * (freerdp_codec_supported), with the backend of the ones that worked and whether it runs in
-	 * hardware (the decoder's own _HARDWARE counter: 0 unknown, 1 no, 2 yes). */
-	[[nodiscard]] std::vector<Row> clientAbilityRows(const Names& names, const Reading& now,
-	                                                 const std::vector<Ability>& client);
+	 * hardware (the decoder's own _HARDWARE counter: 0 unknown, 1 no, 2 yes). Without a list
+	 * (nullopt, not yet known): that it is being checked, never that it can't. */
+	[[nodiscard]] std::vector<Row>
+	clientAbilityRows(const Names& names, const Reading& now,
+	                  const std::optional<std::vector<Ability>>& client);
+
+	/** what a row says of this client's decoders before the answer is there */
+	static constexpr const char* beingChecked = "being checked";
 
 	/** The pair in use: "HEVC 4:4:4 8-bit: Kvazaar (software) → VideoToolbox (hardware)", the
 	 * right side "no picture yet" before the client decoded one. "" while the server did not
@@ -199,12 +204,12 @@ namespace sdl::overlay
 	[[nodiscard]] std::vector<Row> liveRows(const Names& names, const Reading& now);
 
 	/** The server part's ability rows: "This server can", one row per
-	 * entry, those this client cannot decode marked. A server that told nothing: "this server
-	 * doesn't tell its abilities", once that is clear (its first statistics report came, or
-	 * abilitiesWaitSeconds passed without its statistics channel); before that, no row. The
-	 * live pair is drawn with "»" (see livePair). */
+	 * entry, those this client cannot decode marked (none while that is not known). A server that
+	 * told nothing: "this server doesn't tell its abilities", once that is clear (its first
+	 * statistics report came, or abilitiesWaitSeconds passed without its statistics channel);
+	 * before that, no row. The live pair is drawn with "»" (see livePair). */
 	[[nodiscard]] std::vector<Row> abilityRows(const Names& names, const Reading& now,
-	                                           const std::vector<Ability>& client,
+	                                           const std::optional<std::vector<Ability>>& client,
 	                                           uint64_t sessionSeconds);
 
 	/** The client log's ability lines, each once: what this client can, then on change the
