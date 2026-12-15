@@ -23,6 +23,7 @@
 
 #include <winpr/assert.h>
 #include <winpr/crypto.h>
+#include <winpr/interlocked.h>
 #include <winpr/sysinfo.h>
 
 #include "shadow_abilities.h"
@@ -1194,6 +1195,26 @@ static void shadow_screens_picked(rdpShadowClient* client, UINT32 list, BYTE res
 	         sent ? "" : " (not sent: the channel is gone)");
 }
 
+/* what the server did with its screens for this client, when there is something to say; FALSE: not
+ * sent, again at the next pass */
+static BOOL shadow_screens_did_check(rdpShadowClient* client)
+{
+	const LONG packed = InterlockedExchange(&client->screensDid, 0);
+	if (packed == 0)
+		return TRUE;
+	const ASTATS_SCREENS_DID did = shadow_screens_did_unpack(packed);
+	EnterCriticalSection(&client->vcmLock);
+	const BOOL sent = astats_server_context_screens_did(client->encoder->astats, &did);
+	LeaveCriticalSection(&client->vcmLock);
+	/* a newer answer may have come meanwhile: that one stays */
+	if (!sent)
+	{
+		const LONG newer = InterlockedCompareExchange(&client->screensDid, packed, 0);
+		WINPR_UNUSED(newer);
+	}
+	return sent;
+}
+
 /* a pick waiting for the subsystem answered once applied; a new pick read and decided */
 static void shadow_screens_pick_check(rdpShadowClient* client, SHADOW_SCREENS_TOLD* told)
 {
@@ -1267,6 +1288,10 @@ void shadow_screens_check(rdpShadowClient* client)
 	    subsystem->monitors, MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors)),
 	    shadow_screen_shared_mask(server), now, ARRAYSIZE(now));
 	SHADOW_SCREENS_TOLD* told = &encoder->screensTold;
+	/* before the first list: a client with a wish that gets a list first takes the server for one
+	 * that does not know it */
+	if (!shadow_screens_did_check(client))
+		return;
 	shadow_screens_pick_check(client, told);
 	if (told->told && shadow_screens_same(told->screens, told->count, now, count))
 		return;

@@ -250,6 +250,16 @@ extern "C"
 		 *  ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED and closes
 		 *  @since version 3.35.0 */
 		char refusedReason[256];
+		/** what the server did with its screens for this client, packed, waiting for the
+		 *  statistics channel (shadow_screens.c); 0: nothing to say
+		 *  @since version 3.35.0 */
+		volatile LONG screensDid;
+		/** the client was told that its later changes are not followed: said once
+		 *  @since version 3.35.0 */
+		BOOL screensRefusalSaid;
+		/** how many monitors this client asked for last: another number later is its own
+		 *  screens changing. The subsystem's @since version 3.35.0 */
+		UINT32 screensAsked;
 	};
 
 	/** Whether a subsystem can share all monitors (rdpShadowSubsystem::allMonitors): its capture
@@ -775,6 +785,35 @@ extern "C"
 	 *  clients read the surface (data, invalid region): the subsystem may only read it, and
 	 *  captures into a buffer of its own. @since version 3.34.0 */
 	FREERDP_API void shadow_subsystem_frame_publish(rdpShadowSubsystem* subsystem);
+
+	/** what a subsystem that makes screens does for a client (shadow_subsystem_ask_screens()) */
+	typedef enum
+	{
+		SHADOW_SCREENS_ACT_KEEP = 0, /**< nothing: the session's screens stay */
+		SHADOW_SCREENS_ACT_FOLLOW,   /**< the client's screens, by the subsystem's own rules */
+		SHADOW_SCREENS_ACT_MAKE      /**< the client's screens, the session's others go */
+	} SHADOW_SCREENS_ACT;
+
+	/**
+	 * A client connects (connecting) or changes its own screens later: may it change the
+	 * session's? The screens belong to the client that made them until it leaves or stays
+	 * silent for SHADOW_SCREENS_SILENT_MS; nobody else changes them. An answer that lets the
+	 * client make screens makes it the owner. The client gets to know the result
+	 * (ASTATS_PDU_SCREENS_DID) when it named a wish ("Screens on the server"), or when another
+	 * device's screens were kept.
+	 *
+	 * @param monitors the client's monitors; nullptr with count 0: this subsystem makes no
+	 * screens
+	 * @param hadClient a client's screens were in the session before
+	 * @param keeps without a wish the subsystem's own rule keeps the screens anyway
+	 * @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API SHADOW_SCREENS_ACT shadow_subsystem_ask_screens(rdpShadowSubsystem* subsystem,
+	                                                            rdpShadowClient* client,
+	                                                            const rdpMonitor* monitors,
+	                                                            UINT32 count, BOOL hadClient,
+	                                                            BOOL keeps, BOOL connecting);
 
 	/** Tells the user of a client (nullptr: of every client) something about the server the
 	 *  session does not show, a whole sentence (ASTATS_NOTICE_SERVER); a client without the

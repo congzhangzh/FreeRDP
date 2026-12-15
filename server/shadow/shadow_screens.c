@@ -23,9 +23,12 @@
 
 #include <winpr/assert.h>
 #include <winpr/crt.h>
+#include <winpr/interlocked.h>
 #include <winpr/synch.h>
+#include <winpr/sysinfo.h>
 
 #include <freerdp/log.h>
+#include <freerdp/channels/wtsvc.h>
 
 #include "shadow_screens.h"
 
@@ -44,6 +47,10 @@ struct rdp_shadow_screen_pick
 	BOOL appliedOk;
 	BOOL picked;  /* a client's pick changed what is shared */
 	BOOL restore; /* the last client left: back to the admin's choice */
+	/* "Screens on the server": the client that made the screens, only ever compared, and when it
+	 * was heard last */
+	const void* owner;
+	UINT64 ownerHeard;
 };
 
 size_t shadow_screens_list(const MONITOR_DEF* monitors, UINT32 count, UINT32 shared,
@@ -386,4 +393,202 @@ void shadow_subsystem_apply_pick(rdpShadowSubsystem* subsystem)
 	if (ok)
 		pick->picked = TRUE;
 	LeaveCriticalSection(&pick->lock);
+}
+
+/* ---- who may change the session's screens ---- */
+
+SHADOW_SCREENS_ACT shadow_screens_decide(const SHADOW_SCREENS_ASK* ask, BYTE* result)
+{
+	WINPR_ASSERT(ask);
+	WINPR_ASSERT(result);
+
+	const BOOL make = (ask->wish == ASTATS_SCREENS_MAKE);
+	*result = ASTATS_DID_KEPT;
+	if (ask->wish == ASTATS_SCREENS_KEEP)
+		return SHADOW_SCREENS_ACT_KEEP;
+	if (!ask->makes)
+	{
+		if (make)
+			*result = ASTATS_DID_REAL;
+		return SHADOW_SCREENS_ACT_KEEP;
+	}
+	if (!ask->mayInteract)
+	{
+		if (make && !ask->same)
+			*result = ASTATS_DID_VIEW_ONLY;
+		return SHADOW_SCREENS_ACT_KEEP;
+	}
+	/* auto: a session that had a client keeps its screens, unless this client made them */
+	if ((ask->wish == ASTATS_SCREENS_AUTO) && ask->hadClient && !ask->mine)
+		return SHADOW_SCREENS_ACT_KEEP;
+	if (ask->others)
+	{
+		if (!ask->same && (make || !ask->keeps))
+			*result = ASTATS_DID_OTHER_DEVICE;
+		return SHADOW_SCREENS_ACT_KEEP;
+	}
+	if ((ask->wish == ASTATS_SCREENS_UNSET) && ask->keeps)
+		return SHADOW_SCREENS_ACT_KEEP;
+	*result = ASTATS_DID_MADE;
+	return make ? SHADOW_SCREENS_ACT_MAKE : SHADOW_SCREENS_ACT_FOLLOW;
+}
+
+BOOL shadow_screens_same_places(const MONITOR_DEF* session, UINT32 sessionCount,
+                                const rdpMonitor* monitors, UINT32 count)
+{
+	if (!session || !monitors || (count == 0) || (count != sessionCount) ||
+	    (count > ASTATS_MAX_SCREENS))
+		return FALSE;
+
+	INT32 left = session[0].left;
+	INT32 top = session[0].top;
+	INT32 x0 = monitors[0].x;
+	INT32 y0 = monitors[0].y;
+	for (UINT32 i = 1; i < count; i++)
+	{
+		left = MIN(left, session[i].left);
+		top = MIN(top, session[i].top);
+		x0 = MIN(x0, monitors[i].x);
+		y0 = MIN(y0, monitors[i].y);
+	}
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const rdpMonitor* m = &monitors[i];
+		BOOL found = FALSE;
+		for (UINT32 k = 0; !found && (k < count); k++)
+		{
+			const MONITOR_DEF* s = &session[k];
+			/* the server's screens have even sizes */
+			found = ((INT64)s->left - left == (INT64)m->x - x0) &&
+			        ((INT64)s->top - top == (INT64)m->y - y0) &&
+			        ((INT64)s->right - s->left + 1 == (m->width & ~1)) &&
+			        ((INT64)s->bottom - s->top + 1 == (m->height & ~1));
+		}
+		if (!found)
+			return FALSE;
+	}
+	return TRUE;
+}
+
+BOOL shadow_screens_silent(UINT64 nowMs, UINT64 heardMs)
+{
+	return (nowMs > heardMs) && (nowMs - heardMs >= SHADOW_SCREENS_SILENT_MS);
+}
+
+void shadow_screens_heard(rdpShadowClient* client, UINT64 heardMs)
+{
+	WINPR_ASSERT(client);
+	struct rdp_shadow_screen_pick* pick = client->server ? client->server->screenPick : nullptr;
+	if (!pick)
+		return;
+	EnterCriticalSection(&pick->lock);
+	if (pick->owner == client)
+		pick->ownerHeard = MAX(pick->ownerHeard, heardMs);
+	LeaveCriticalSection(&pick->lock);
+}
+
+void shadow_screens_owner_gone(rdpShadowServer* server, const rdpShadowClient* client)
+{
+	struct rdp_shadow_screen_pick* pick = server ? server->screenPick : nullptr;
+	if (!pick)
+		return;
+	EnterCriticalSection(&pick->lock);
+	if (pick->owner == client)
+		pick->owner = nullptr;
+	LeaveCriticalSection(&pick->lock);
+}
+
+/* the wish in the client's connect request: the name of a static channel that carries nothing */
+static BYTE shadow_screens_wish(const rdpShadowClient* client)
+{
+	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, ASTATS_SCREENS_CHANNEL_KEEP))
+		return ASTATS_SCREENS_KEEP;
+	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, ASTATS_SCREENS_CHANNEL_MAKE))
+		return ASTATS_SCREENS_MAKE;
+	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, ASTATS_SCREENS_CHANNEL_AUTO))
+		return ASTATS_SCREENS_AUTO;
+	return ASTATS_SCREENS_UNSET;
+}
+
+/* rdpShadowClient::screensDid: an answer in one value, so that the client's loop takes it whole */
+#define SCREENS_DID_PENDING 0x40000000
+
+static LONG shadow_screens_did_pack(const ASTATS_SCREENS_DID* did)
+{
+	return SCREENS_DID_PENDING | (LONG)(did->wish & 0x0Fu) | ((LONG)(did->result & 0x0Fu) << 4) |
+	       ((LONG)did->before << 8) | ((LONG)did->now << 16);
+}
+
+ASTATS_SCREENS_DID shadow_screens_did_unpack(LONG packed)
+{
+	const ASTATS_SCREENS_DID did = { .wish = (BYTE)(packed & 0x0F),
+		                             .result = (BYTE)((packed >> 4) & 0x0F),
+		                             .before = (BYTE)((packed >> 8) & 0xFF),
+		                             .now = (BYTE)((packed >> 16) & 0xFF) };
+	return did;
+}
+
+SHADOW_SCREENS_ACT shadow_subsystem_ask_screens(rdpShadowSubsystem* subsystem,
+                                                rdpShadowClient* client, const rdpMonitor* monitors,
+                                                UINT32 count, BOOL hadClient, BOOL keeps,
+                                                BOOL connecting)
+{
+	WINPR_ASSERT(subsystem);
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->server);
+
+	const UINT32 before = MIN(subsystem->numMonitors, ARRAYSIZE(subsystem->monitors));
+	SHADOW_SCREENS_ASK ask = { .wish = shadow_screens_wish(client),
+		                       .makes = monitors && (count > 0),
+		                       .mayInteract = client->mayInteract,
+		                       .hadClient = hadClient,
+		                       .keeps = keeps };
+	ask.same = shadow_screens_same_places(subsystem->monitors, before, monitors, count);
+
+	/* decided and taken in one step: of two clients that ask at once, one is the owner */
+	struct rdp_shadow_screen_pick* pick = client->server->screenPick;
+	const UINT64 now = GetTickCount64();
+	BOOL silent = FALSE;
+	if (pick)
+	{
+		EnterCriticalSection(&pick->lock);
+		ask.mine = (pick->owner == client);
+		silent = pick->owner && !ask.mine && shadow_screens_silent(now, pick->ownerHeard);
+		ask.others = pick->owner && !ask.mine && !silent;
+	}
+	ASTATS_SCREENS_DID did = { .wish = ask.wish };
+	const SHADOW_SCREENS_ACT act = shadow_screens_decide(&ask, &did.result);
+	if (pick)
+	{
+		if (act != SHADOW_SCREENS_ACT_KEEP)
+		{
+			pick->owner = client;
+			pick->ownerHeard = now;
+		}
+		LeaveCriticalSection(&pick->lock);
+	}
+
+	const BOOL refused = (did.result == ASTATS_DID_OTHER_DEVICE);
+	did.before = (BYTE)before;
+	did.now = (BYTE)((act == SHADOW_SCREENS_ACT_KEEP) ? before : MIN(count, ASTATS_MAX_SCREENS));
+	const BOOL tell = connecting ? ((ask.wish != ASTATS_SCREENS_UNSET) || refused)
+	                             : (refused && !client->screensRefusalSaid);
+	if (refused)
+		client->screensRefusalSaid = TRUE;
+	if (tell)
+	{
+		const LONG last = InterlockedExchange(&client->screensDid, shadow_screens_did_pack(&did));
+		WINPR_UNUSED(last);
+	}
+	if (tell || (connecting && ask.makes))
+		WLog_INFO(TAG,
+		          "screens for a client with %" PRIu32 " (wish %" PRIu8
+		          ": 0 none, 1 auto, 2 make, 3 keep): result %" PRIu8
+		          " (0 made, 1 kept, 2 another device's, 3 real ones, 4 view only), the session "
+		          "had %" PRIu32 "%s",
+		          count, did.wish, did.result, before,
+		          (silent && (act != SHADOW_SCREENS_ACT_KEEP))
+		              ? "; the device that made them was silent"
+		              : "");
+	return act;
 }

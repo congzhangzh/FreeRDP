@@ -52,10 +52,54 @@ typedef struct
 	size_t clients;   /* connected now, the picking one too */
 } SHADOW_PICK_LIMITS;
 
+/* The client that made the session's screens owns them. One that was not heard for this long
+ * (a phone put away, a closed laptop) counts no more: a live one answers the RTT Measure Requests
+ * every 2 s, on an unchanged screen too. */
+#define SHADOW_SCREENS_SILENT_MS 10000u
+
+/* what decides who may change the screens (shadow_screens_decide) */
+typedef struct
+{
+	BYTE wish;        /* ASTATS_SCREENS_* */
+	BOOL makes;       /* the subsystem makes screens (not a real desktop's) */
+	BOOL mayInteract; /* not view only */
+	BOOL hadClient;   /* a client's screens were in the session before */
+	BOOL keeps;       /* without a wish: the subsystem's own rule keeps them anyway */
+	BOOL mine;        /* this client owns the screens */
+	BOOL others;      /* another client owns them, and is heard */
+	BOOL same;        /* the client's screens are the session's already */
+} SHADOW_SCREENS_ASK;
+
 #ifdef __cplusplus
 extern "C"
 {
 #endif
+
+	/** May this client change the screens, and what it is told (ASTATS_DID_*). Pure. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL SHADOW_SCREENS_ACT shadow_screens_decide(const SHADOW_SCREENS_ASK* ask,
+	                                                       BYTE* result);
+
+	/** TRUE when the client's monitors are the session's: the same places from the top left of
+	 *  each and the same (even) sizes, in any order. Pure. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL shadow_screens_same_places(const MONITOR_DEF* session, UINT32 sessionCount,
+	                                              const rdpMonitor* monitors, UINT32 count);
+
+	/** TRUE when an owner last heard at heardMs counts no more. Pure. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL shadow_screens_silent(UINT64 nowMs, UINT64 heardMs);
+
+	/** the answer in rdpShadowClient::screensDid */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL ASTATS_SCREENS_DID shadow_screens_did_unpack(LONG packed);
+
+	/** the client was heard at heardMs (any client, at each pass of its loop) */
+	FREERDP_LOCAL void shadow_screens_heard(rdpShadowClient* client, UINT64 heardMs);
+
+	/** the client is gone: its screens are nobody's, and stay */
+	FREERDP_LOCAL void shadow_screens_owner_gone(rdpShadowServer* server,
+	                                             const rdpShadowClient* client);
 
 	/** The server's screens as the subsystem lists them (monitors[], count of them; right and
 	 *  bottom inclusive), shared those of the mask (bit N monitors[N]). Pure: tested alone.

@@ -449,6 +449,7 @@ static void shadow_client_context_free(freerdp_peer* peer, rdpContext* context)
 		return;
 
 	server = client->server;
+	shadow_screens_owner_gone(server, client);
 	if (server && server->clients)
 	{
 		ArrayList_Remove(server->clients, (void*)client);
@@ -1060,6 +1061,16 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 	    !peer->context->update->SaveSessionInfo(peer->context, INFO_TYPE_LOGON_PLAIN_NOTIFY,
 	                                            nullptr))
 		WLog_WARN(TAG, "could not tell the client it is logged on");
+
+	/* a subsystem that makes no screens: a client with a wish gets its answer here. The others ask
+	 * themselves, with the client's monitors */
+	if (!subsystem->ClientResize)
+	{
+		const SHADOW_SCREENS_ACT act =
+		    shadow_subsystem_ask_screens(subsystem, client, nullptr, 0, TRUE, TRUE, TRUE);
+		WINPR_ASSERT(act == SHADOW_SCREENS_ACT_KEEP);
+		WINPR_UNUSED(act);
+	}
 
 	if (subsystem->ClientConnect)
 	{
@@ -5333,6 +5344,7 @@ static BOOL shadow_client_gone(rdpShadowClient* client)
 	}
 	const BOOL ackLast = encoder->lastAckTick > encoder->heardTick;
 	const UINT64 heard = ackLast ? encoder->lastAckTick : encoder->heardTick;
+	shadow_screens_heard(client, heard);
 	const UINT32 inFlight = shadow_encoder_inflight_frames(encoder);
 	if (!shadow_pacing_client_gone(now, heard, inFlight, client->suppressOutput,
 	                               SHADOW_PACING_GONE_MS))

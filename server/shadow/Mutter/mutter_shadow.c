@@ -4787,6 +4787,7 @@ static int mutter_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	MUTTER_LAYOUT last = WINPR_C_ARRAY_INIT;
 	mutter_note_shell(mutter);
 	const BOOL haveLast = mutter->virtualMonitor && mutter_layout_load(mutter->shell, &last);
+	(void)InterlockedExchange(&mutter->hadClient, haveLast ? 1 : 0);
 	for (UINT32 i = 0; haveLast && (i < last.count); i++)
 	{
 		const rdpMonitor* m = &last.monitors[i];
@@ -5065,6 +5066,30 @@ static BOOL mutter_virtual_request(mutterShadowSubsystem* mutter, UINT32 width, 
 	                         (void*)(size_t)width, (void*)(size_t)height);
 }
 
+/* May this client change the session's monitors (shadow_subsystem_ask_screens: they belong to the
+ * client that made them)? With "Make new screens" the layout takes the extra ones away, too. */
+WINPR_ATTR_NODISCARD
+static BOOL mutter_may_make_screens(mutterShadowSubsystem* mutter, rdpShadowClient* client,
+                                    MUTTER_LAYOUT* layout, BOOL connecting)
+{
+	WINPR_ASSERT(mutter);
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(layout);
+
+	const LONG inUse = InterlockedCompareExchange(&mutter->outputsInUse, 0, 0);
+	const BOOL keeps =
+	    mutter->keepMonitors && (inUse > 1) && (layout->count < (UINT32)inUse) && !layout->follow;
+	const BOOL had = InterlockedCompareExchange(&mutter->hadClient, 0, 0) != 0;
+	const SHADOW_SCREENS_ACT act = shadow_subsystem_ask_screens(
+	    &mutter->common, client, layout->monitors, layout->count, had, keeps, connecting);
+	if (act == SHADOW_SCREENS_ACT_KEEP)
+		return FALSE;
+	if (act == SHADOW_SCREENS_ACT_MAKE)
+		layout->follow = TRUE;
+	(void)InterlockedExchange(&mutter->hadClient, 1);
+	return TRUE;
+}
+
 static void mutter_virtual_follow_client(mutterShadowSubsystem* mutter, rdpShadowClient* client)
 {
 	WINPR_ASSERT(mutter);
@@ -5121,16 +5146,15 @@ static void mutter_virtual_follow_client(mutterShadowSubsystem* mutter, rdpShado
 			                                .is_primary = 1,
 			                                .attributes = { .desktopScaleFactor = scaleFactor } };
 	}
-	const LONG clientWas = InterlockedExchange(&mutter->clientMonitors, (LONG)layout->count);
-	WINPR_UNUSED(clientWas);
-	/* a client with fewer monitors leaves the session's as they are (mutter_apply_layout):
-	 * nothing to wait for */
+	client->screensAsked = layout->count;
+	/* a client with fewer monitors leaves the session's as they are (mutter_apply_layout), and
+	 * so does one that may not change them: nothing to wait for */
 	const LONG inUse = InterlockedCompareExchange(&mutter->outputsInUse, 0, 0);
-	if (mutter->keepMonitors && (inUse > 1) && (layout->count < (UINT32)inUse))
+	if (!mutter_may_make_screens(mutter, client, layout, TRUE))
 	{
 		WLog_INFO(TAG,
 		          "a client with %" PRIu32 " monitor(s) sees the session's %" PRId32
-		          " scaled: %" PRIu32 "x%" PRIu32,
+		          " as they are: %" PRIu32 "x%" PRIu32,
 		          layout->count, inUse, mutter->width, mutter->height);
 		free(layout);
 		return;
@@ -5169,8 +5193,8 @@ static void mutter_virtual_follow_client(mutterShadowSubsystem* mutter, rdpShado
 	          width, height, mutter->width, mutter->height, mutter->common.numMonitors);
 }
 
-/* The newest connection decides (see mutter_shadow_client_resize); the client's monitors go to
- * the subsystem thread, mutter_apply_layout */
+/* The client's own screens changed: its monitors go to the subsystem thread (mutter_apply_layout)
+ * when the session's are its own, or nobody's */
 WINPR_ATTR_NODISCARD
 static BOOL mutter_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
                                         const rdpMonitor* monitors, UINT32 count)
@@ -5179,8 +5203,7 @@ static BOOL mutter_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShadow
 	WINPR_ASSERT(mutter);
 	WINPR_ASSERT(monitors || (count == 0));
 
-	const void* newest = InterlockedCompareExchangePointer(&mutter->sizeClient, nullptr, nullptr);
-	if ((newest && (newest != client)) || (count == 0))
+	if (count == 0)
 		return TRUE;
 
 	MUTTER_LAYOUT* layout = calloc(1, sizeof(MUTTER_LAYOUT));
@@ -5188,18 +5211,22 @@ static BOOL mutter_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShadow
 		return FALSE;
 	layout->count = MIN(count, MUTTER_SHADOW_MAX_MONITORS);
 	memcpy(layout->monitors, monitors, layout->count * sizeof(rdpMonitor));
-	const LONG before = InterlockedExchange(&mutter->clientMonitors, (LONG)layout->count);
-	layout->follow = (before > 0) && (before != (LONG)layout->count);
-	WLog_INFO(TAG, "the client asks for %" PRIu32 " monitor(s)%s", layout->count,
-	          layout->follow ? ", its own screens changed" : "");
-	if (mutter_layout_request(mutter, layout))
-		return TRUE;
+	/* another number from the same client is its own screens changing (one unplugged or plugged
+	 * in while connected), and the session follows it */
+	const UINT32 before = client->screensAsked;
+	client->screensAsked = layout->count;
+	layout->follow = (before > 0) && (before != layout->count);
+	const BOOL changed = layout->follow;
+	const BOOL may = mutter_may_make_screens(mutter, client, layout, FALSE);
+	WLog_INFO(TAG, "the client asks for %" PRIu32 " monitor(s)%s%s", layout->count,
+	          changed ? ", its own screens changed" : "", may ? "" : ": the session's stay");
+	if (may && mutter_layout_request(mutter, layout))
+		return TRUE; /* the subsystem thread has the layout */
 	free(layout);
-	return FALSE;
+	return !may;
 }
 
-/* The newest connection decides: an older one may be a laptop that was closed, and
- * nothing tells the server for a while yet */
+/* one size only: as a layout of one monitor */
 WINPR_ATTR_NODISCARD
 static BOOL mutter_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
                                         UINT32 width, UINT32 height)
@@ -5207,8 +5234,11 @@ static BOOL mutter_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShadow
 	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
 	WINPR_ASSERT(mutter);
 
-	const void* newest = InterlockedCompareExchangePointer(&mutter->sizeClient, nullptr, nullptr);
-	if (newest && (newest != client))
+	MUTTER_LAYOUT one = { .count = 1 };
+	one.monitors[0].width = (INT32)MIN(width, 8192u);
+	one.monitors[0].height = (INT32)MIN(height, 8192u);
+	one.monitors[0].is_primary = 1;
+	if (!mutter_may_make_screens(mutter, client, &one, FALSE))
 		return TRUE;
 
 	WLog_INFO(TAG, "the client asks for %" PRIu32 "x%" PRIu32, width, height);
@@ -5248,11 +5278,6 @@ static BOOL mutter_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShado
 	if (InterlockedCompareExchange(&mutter->inputTold, 0, 0) != 0)
 		shadow_subsystem_notice(subsystem, client, MUTTER_INPUT_LOST_TEXT);
 	shadow_pipewire_audio_clients(mutter->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
-	void* older = nullptr;
-	do
-	{
-		older = mutter->sizeClient;
-	} while (InterlockedCompareExchangePointer(&mutter->sizeClient, client, older) != older);
 	if (mutter->virtualMonitor)
 		mutter_virtual_follow_client(mutter, client);
 	/* PAM took this client's login as the session's own user, with that account's password: it
@@ -5288,11 +5313,9 @@ static void mutter_shadow_client_disconnect(rdpShadowSubsystem* subsystem, rdpSh
 	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
 	WINPR_ASSERT(mutter);
 
-	/* each pointer is cleared only when it names this client: what it named is not needed (a
+	/* the pointer is cleared only when it names this client: what it named is not needed (a
 	 * (void) cast does not quiet gcc's warn_unused_result) */
-	const void* sizeWas = InterlockedCompareExchangePointer(&mutter->sizeClient, nullptr, client);
 	const void* pamWas = InterlockedCompareExchangePointer(&mutter->pamClient, nullptr, client);
-	WINPR_UNUSED(sizeWas);
 	WINPR_UNUSED(pamWas);
 	const LONG clients = InterlockedDecrement(&mutter->clients);
 	shadow_pipewire_audio_clients(mutter->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
