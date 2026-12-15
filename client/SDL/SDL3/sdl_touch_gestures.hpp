@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -27,10 +28,10 @@
 /** Fingers to mouse actions, where the finger touches (direct touch), when the server has no
  * touch channel ([MS-RDPEI]): a tap clicks, a long press is a right click, a drag holds the left
  * button, two fingers scroll, a two-finger tap is a right click, a three-finger tap asks for the
- * keyboard. On a phone (Config::zoom) two fingers are also the view's: a pinch enlarges the picture,
- * and while it is enlarged they move it instead of scrolling. Plain numbers in and out, no SDL:
- * positions in the window's pixels (the session's move under the fingers with the zoom; the caller
- * maps each action when it is sent), times in ms. */
+ * keyboard. On a phone (Config::zoom) two fingers are also the view's: a pinch enlarges the
+ * picture, and while it is enlarged they move it instead of scrolling. Plain numbers in and out, no
+ * SDL: positions in the window's pixels (the session's move under the fingers with the zoom; the
+ * caller maps each action when it is sent), times in ms. */
 namespace sdl::touch
 {
 	struct Config
@@ -38,12 +39,12 @@ namespace sdl::touch
 		/** The window's pixels per point of the screen: the distances below are in points,
 		 * the size of a finger, whatever the screen's density */
 		float pixelsPerPoint = 1.0F;
-		float slopPoints = 10.0F;      /**< a tap or a press moves less than that */
-		uint64_t longPressMs = 500;    /**< held that long without moving: a right click */
-		uint64_t multiTapMs = 400;     /**< two or three fingers down and up within that: a tap */
-		float wheelPerPoint = 4.0F;    /**< wheel units (120 a notch) per point two fingers move */
-		bool zoom = false;             /**< two fingers also zoom and move the picture (View) */
-		bool enlarged = false;         /**< the picture is enlarged now: two fingers move it */
+		float slopPoints = 10.0F;   /**< a tap or a press moves less than that */
+		uint64_t longPressMs = 500; /**< held that long without moving: a right click */
+		uint64_t multiTapMs = 400;  /**< two or three fingers down and up within that: a tap */
+		float wheelPerPoint = 4.0F; /**< wheel units (120 a notch) per point two fingers move */
+		bool zoom = false;          /**< two fingers also zoom and move the picture (View) */
+		bool enlarged = false;      /**< the picture is enlarged now: two fingers move it */
 		/** with zoom: a drag waits that long for a second finger, so that a pinch whose fingers
 		 * land one after the other does not press the button first */
 		uint64_t dragDelayMs = 80;
@@ -54,14 +55,14 @@ namespace sdl::touch
 	{
 		enum class Kind
 		{
-			Move,      /**< the pointer to x,y */
-			LeftDown,  /**< at x,y */
-			LeftUp,    /**< at x,y */
-			RightClick,/**< down and up at x,y */
-			Wheel,     /**< delta: positive scrolls up (the picture follows the fingers down) */
-			HWheel,    /**< delta: positive scrolls right (the fingers move left) */
-			Keyboard,  /**< show or hide the on-screen keyboard */
-			View       /**< the picture under fromX,fromY goes to x,y, factor times as large */
+			Move,       /**< the pointer to x,y */
+			LeftDown,   /**< at x,y */
+			LeftUp,     /**< at x,y */
+			RightClick, /**< down and up at x,y */
+			Wheel,      /**< delta: positive scrolls up (the picture follows the fingers down) */
+			HWheel,     /**< delta: positive scrolls right (the fingers move left) */
+			Keyboard,   /**< show or hide the on-screen keyboard */
+			View        /**< the picture under fromX,fromY goes to x,y, factor times as large */
 		};
 		Kind kind = Kind::Move;
 		float x = 0.0F;
@@ -93,10 +94,10 @@ namespace sdl::touch
 		enum class State
 		{
 			Idle,
-			Press,    /**< one finger, not moved yet: a tap, a long press or a drag to come */
-			Drag,     /**< one finger moved: the left button held */
-			Multi,    /**< two or more fingers: a scroll, a zoom or a tap */
-			Done      /**< the gesture is over, the remaining fingers wait to be lifted */
+			Press, /**< one finger, not moved yet: a tap, a long press or a drag to come */
+			Drag,  /**< one finger moved: the left button held */
+			Multi, /**< two or more fingers: a scroll, a zoom or a tap */
+			Done   /**< the gesture is over, the remaining fingers wait to be lifted */
 		};
 
 		struct Point
@@ -132,10 +133,10 @@ namespace sdl::touch
 		size_t _most = 0;
 		bool _scrolled = false;
 		Pair _pair = Pair::None;
-		bool _pinching = false;       /**< the fingers' distance changed: it zooms, not only moves */
-		float _spread = 0.0F;         /**< the fingers' distance the next factor counts from */
+		bool _pinching = false; /**< the fingers' distance changed: it zooms, not only moves */
+		float _spread = 0.0F;   /**< the fingers' distance the next factor counts from */
 		float _spreadStart = 0.0F;
-		std::set<int64_t> _moved;     /**< moved since the pair was last looked at */
+		std::set<int64_t> _moved; /**< moved since the pair was last looked at */
 		Point _scrollFrom;
 		float _wheelRest = 0.0F;
 		float _hwheelRest = 0.0F;
