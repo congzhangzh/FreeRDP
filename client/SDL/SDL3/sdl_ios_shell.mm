@@ -471,6 +471,20 @@ bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, st
 	return true;
 }
 
+void sdl::ios::rememberScreen(uint32_t screen)
+{
+	@autoreleasepool
+	{
+		auto list = load();
+		const auto it = std::find_if(list.begin(), list.end(), [](const Bookmark &have)
+		                             { return sdl::shell::title(have) == state().title; });
+		if ((it == list.end()) || (it->screen == screen))
+			return;
+		it->screen = screen;
+		store(list);
+	}
+}
+
 namespace
 {
 UIWindow *certificateWindow = nil;

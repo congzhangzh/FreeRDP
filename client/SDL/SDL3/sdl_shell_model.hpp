@@ -104,6 +104,8 @@ namespace sdl::shell
 		/** "(default)", or a FreeRDP log level: OFF FATAL ERROR WARN INFO DEBUG TRACE */
 		std::string logLevel = "(default)";
 		bool rememberPassword = true;
+		/** the last pick of the session's Screens menu: 0 for all, or a screen's number */
+		uint32_t screen = 0;
 	};
 
 	/** What this client was built with */
@@ -204,8 +206,8 @@ namespace sdl::shell
 
 	/** A bookmark as text fields with the desktop's names (name, host, port, user, domain, pin,
 	 * transport, gfx, gfx_order, stats, clipboard, sound, microphone, log_level,
-	 * remember_password; "true"/"false" for the switches), for the platform's own store: no JSON
-	 * library needed. The password is never one. */
+	 * remember_password, screen; "true"/"false" for the switches), for the platform's own store: no
+	 * JSON library needed. The password is never one. */
 	using Fields = std::map<std::string, std::string>;
 	[[nodiscard]] Fields fieldsOf(const Bookmark& bookmark);
 	/** false if there is no host; a damaged port, pin, mode or codec list falls back to its

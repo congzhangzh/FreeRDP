@@ -1309,6 +1309,9 @@ bool SdlContext::pickScreen(uint32_t number)
 	/* freerdp-tk reads this line to remember the pick: keep it stable */
 	WLog_Print(_log, WLOG_INFO, "screen view: picked %s", sdl::view::screenWord(number).c_str());
 	_screenPick.pick(number);
+#if defined(SDL_PLATFORM_IOS)
+	sdl::ios::rememberScreen(number);
+#endif
 	const bool changed = updateScreenView();
 	if (const auto line = _screenPick.news(); !line.empty())
 		WLog_Print(_log, WLOG_INFO, "%s", line.c_str());
