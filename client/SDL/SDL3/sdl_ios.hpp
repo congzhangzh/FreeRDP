@@ -60,6 +60,16 @@ namespace sdl::ios
 	[[nodiscard]] bool shell(const std::string& note, std::vector<std::string>& args,
 	                         std::string& title);
 
+	/** How this device gives the app a mouse */
+	enum class Mouse
+	{
+		Pointer, /**< an iPad: iOS draws the pointer and tells its place */
+		Moves,   /**< an iPhone: only how far it moved, the client draws the pointer */
+		Fingers  /**< an iPhone with AssistiveTouch on: iOS makes touches of it */
+	};
+	/** Main thread */
+	[[nodiscard]] Mouse mouse();
+
 	/** The user picked another of the server's screens (0: all): kept in the running session's
 	 * saved connection, for its next start. Nothing is kept for a connection not in the list.
 	 * Main thread. */

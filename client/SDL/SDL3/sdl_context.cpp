@@ -2439,7 +2439,7 @@ void SdlContext::placePointer(SdlWindow& window)
 	}
 	/* hidden by the server's word only: one that told nothing yet has a pointer all the same */
 	const bool hidden = _cursorTold && (_cursorType == CURSOR_NULL);
-	if ((_finger != sdl::view::Finger::Pointer) || hidden || !gdi ||
+	if (((_finger != sdl::view::Finger::Pointer) && !_mouseSlides) || hidden || !gdi ||
 	    (window.id() != _pointerWindow))
 	{
 		window.setPointer(nullptr, pixelFormat(), {});
@@ -2536,7 +2536,12 @@ SDL_Point SdlContext::fingerPlace(SDL_WindowID id, const SDL_FPoint& pos)
 		_pointer.place({ static_cast<float>(p.x), static_cast<float>(p.y) });
 		return p;
 	}
-	/* a tap before the first slide is where the pointer shows */
+	return pointerPlace(id);
+}
+
+SDL_Point SdlContext::pointerPlace(SDL_WindowID id)
+{
+	/* a press before the first slide is where the pointer shows */
 	if (auto* window = getWindowForId(id); window && !_pointer.placed())
 		_pointer.place(_pointer.atOr(shownFit(*window), fitSize(*window)));
 	const auto at = _pointer.at();
@@ -2604,6 +2609,58 @@ bool SdlContext::keyRowTouch(size_t index, bool down)
 bool SdlContext::keyRowUsed()
 {
 	return (_keyRow.lit() == 0) || sendRow(_keyRow.used());
+}
+
+void SdlContext::mouseChanged()
+{
+#if defined(SDL_PLATFORM_IOS)
+	auto* window = overlayWindow();
+	if (!window)
+		return;
+	const auto kind = sdl::ios::mouse();
+	const bool slides = SDL_HasMouse() && (kind == sdl::ios::Mouse::Moves);
+	_mouseFingers = kind == sdl::ios::Mouse::Fingers;
+	if (slides == _mouseSlides)
+		return;
+	/* SDL tells an iPhone's mouse only in its relative mode */
+	if (!SDL_SetWindowRelativeMouseMode(window->window(), slides))
+		WLog_Print(_log, WLOG_WARN, "mouse: relative mode: %s", SDL_GetError());
+	_mouseSlides = slides;
+	_mouseMoved = false;
+	_mousePressed = false;
+	WLog_Print(_log, WLOG_INFO, "mouse: %s",
+	           slides ? "here, it slides the drawn pointer"
+	                  : (_mouseFingers ? "AssistiveTouch makes touches of it" : "gone"));
+	if (isConnected())
+		drawPointer();
+#endif
+}
+
+bool SdlContext::slidesMouse(const SDL_MouseMotionEvent& ev, bool& rc)
+{
+	if (!_mouseSlides)
+		return false;
+	rc = true;
+	auto* window = getWindowForId(ev.windowID);
+	if (!window)
+		window = overlayWindow();
+	if (!window)
+		return true;
+	if (!_mouseMoved)
+		WLog_Print(_log, WLOG_INFO, "mouse: the first move");
+	_mouseMoved = true;
+	/* the moves are in points, the picture's place in pixels */
+	const float density = SDL_GetWindowPixelDensity(window->window());
+	const float d = (density > 0.0F) ? density : 1.0F;
+	std::ignore = pointerPlace(window->id());
+	slidePointer(window->id(), { ev.xrel * d, ev.yrel * d });
+	const auto p = pointerPlace(window->id());
+	rc = sdl::utils::inputSent(
+	         context(), _log,
+	         freerdp_client_send_button_event(common(), FALSE, PTR_FLAGS_MOVE, p.x, p.y),
+	         "mouse move") &&
+	     flushZoom();
+	return true;
 }
 
 bool SdlContext::keyboardAdded()
@@ -3508,6 +3565,8 @@ static bool onWindowEdge(SDL_WindowID id, float x, float y)
 
 bool SdlContext::handleEvent(const SDL_MouseMotionEvent& ev)
 {
+	if (bool rc = true; slidesMouse(ev, rc))
+		return rc;
 	SDL_Event copy{};
 	copy.motion = ev;
 	/* SDL follows a release outside the window with a motion clamped to its edge: drop it. */
@@ -3573,6 +3632,9 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 {
 	if (!getDisplayChannelContext().handleEvent(ev))
 		return false;
+	/* a new window, or the app is back: AssistiveTouch may have been switched meanwhile */
+	if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+		mouseChanged();
 
 	auto window = getWindowForId(ev.windowID);
 	if (!window)
@@ -3766,6 +3828,25 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
 {
 	SDL_Event copy = {};
 	copy.button = ev;
+	if (_mouseSlides || _mouseFingers)
+	{
+		if (!_mousePressed)
+			WLog_Print(_log, WLOG_INFO, "mouse: the first button%s",
+			           _mouseFingers ? ", a touch too: not sent" : "");
+		_mousePressed = true;
+		/* iOS makes a touch of this press as well: that one is sent */
+		if (_mouseFingers)
+			return true;
+		const auto p = pointerPlace((_pointerWindow != 0) ? _pointerWindow : ev.windowID);
+		copy.button.x = static_cast<float>(p.x);
+		copy.button.y = static_cast<float>(p.y);
+		/* a press first says where the pointer is (SdlTouch::run has why) */
+		return sdl::utils::inputSent(
+		           context(), _log,
+		           freerdp_client_send_button_event(common(), FALSE, PTR_FLAGS_MOVE, p.x, p.y),
+		           "mouse move") &&
+		       SdlTouch::handleEvent(this, copy.button);
+	}
 	if (_rail.enabled())
 	{
 		/* Suppress X11 raw button during WM op. */
@@ -4198,6 +4279,10 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
 	}
 	switch (ev.type)
 	{
+		case SDL_EVENT_MOUSE_ADDED:
+		case SDL_EVENT_MOUSE_REMOVED:
+			mouseChanged();
+			break;
 		case SDL_EVENT_RENDER_TARGETS_RESET:
 		case SDL_EVENT_RENDER_DEVICE_RESET:
 		case SDL_EVENT_WILL_ENTER_FOREGROUND:

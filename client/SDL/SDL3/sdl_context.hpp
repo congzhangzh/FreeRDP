@@ -542,6 +542,13 @@ class SdlContext
 	bool _zoomLog = false;       /* the zoom changed since it was last logged */
 	/* a finger as a touchpad, main thread only */
 	[[nodiscard]] bool sendRow(const std::vector<sdl::keys::Event>& events);
+	/** A mouse came or went, or the app came back: who draws its pointer */
+	void mouseChanged();
+	/** A mouse that tells only how far it moved: it slides the pointer the client draws.
+	 * @return the event was this mouse's */
+	[[nodiscard]] bool slidesMouse(const SDL_MouseMotionEvent& ev, bool& rc);
+	/** The pointer's place in the session, where a press goes */
+	[[nodiscard]] SDL_Point pointerPlace(SDL_WindowID id);
 	/** A hardware keyboard was connected: the on-screen one goes away */
 	[[nodiscard]] bool keyboardAdded();
 	/** The app is left: no key or button stays down */
@@ -557,6 +564,10 @@ class SdlContext
 	SDL_WindowID _pointerWindow = 0; /* where it is drawn */
 	SDL_WindowID _pointerDirty = 0;  /* the window that waits to be drawn for it */
 	sdl::keys::Row _keyRow;
+	bool _mouseSlides = false;  /**< an iPhone's mouse moves the drawn pointer */
+	bool _mouseFingers = false; /**< iOS makes touches of the mouse: its buttons are those */
+	bool _mouseMoved = false;   /**< said once each, to know what a device tells */
+	bool _mousePressed = false;
 	uint64_t _fingerDue = 0;                /* the gestures' timer, 0 for none */
 	std::set<SDL_FingerID> _channelFingers; /* down in the touch channel */
 	sdlClip _clip;

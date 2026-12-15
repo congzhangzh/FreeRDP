@@ -165,6 +165,13 @@ void sdl::ios::keyRowLit(uint32_t lit)
 	[keyRow showLit:lit];
 }
 
+sdl::ios::Mouse sdl::ios::mouse()
+{
+	if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone)
+		return Mouse::Pointer;
+	return UIAccessibilityIsAssistiveTouchRunning() ? Mouse::Fingers : Mouse::Moves;
+}
+
 std::string sdl::ios::rawKeyboard(SDL_Window *window)
 {
 	if (!window)
