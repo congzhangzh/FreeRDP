@@ -117,6 +117,10 @@ struct s_shadow_pipewire_audio
 	UINT64 logged;
 
 	volatile LONG clients;
+	/* loop thread only, see follow() */
+	BOOL following;
+	BOOL followAgain;
+	BOOL micWanted;
 
 	/* the session's sinks (Audio/Sink nodes but ours), from the registry; the server's own
 	 * when there are none, after the registry's first listing */
@@ -406,27 +410,27 @@ static void mic_destroy(ShadowPipewireAudio* audio)
 	WLog_INFO(TAG, "microphone: the source is gone");
 }
 
-/* loop thread */
-static int follow_clients(WINPR_ATTR_UNUSED struct spa_loop* loop, WINPR_ATTR_UNUSED bool async,
-                          WINPR_ATTR_UNUSED uint32_t seq, WINPR_ATTR_UNUSED const void* data,
-                          WINPR_ATTR_UNUSED size_t size, void* userData)
+/* loop thread: the streams as the clients there now need them */
+static void follow_step(ShadowPipewireAudio* audio)
 {
-	ShadowPipewireAudio* audio = userData;
 	WINPR_ASSERT(audio);
 
 	const BOOL active = InterlockedCompareExchange(&audio->clients, 0, 0) > 0;
 	if (!active)
 		mic_destroy(audio);
+	else if (audio->micWanted)
+		mic_create(audio);
+	audio->micWanted = FALSE;
 
 	if (active == (audio->capture != nullptr))
-		return 0;
+		return;
 
 	if (active)
 	{
 		if (!sound_create_capture(audio))
 		{
 			WLog_WARN(TAG, "sound: cannot start the capture");
-			return 0;
+			return;
 		}
 	}
 	else
@@ -436,6 +440,34 @@ static int follow_clients(WINPR_ATTR_UNUSED struct spa_loop* loop, WINPR_ATTR_UN
 		Stream_ResetPosition(audio->pending);
 	}
 	WLog_DBG(TAG, "sound: capture %s", active ? "started" : "stopped");
+}
+
+/* loop thread. PipeWire runs what waits for this loop from inside its own calls too: with two
+ * clients leaving at once, the second one's follow_clients() ran within the pw_stream_destroy() of
+ * the first one's and destroyed the same stream again. So never one step within another: the
+ * outer one goes round again. */
+static void follow(ShadowPipewireAudio* audio)
+{
+	WINPR_ASSERT(audio);
+
+	audio->followAgain = TRUE;
+	if (audio->following)
+		return;
+	audio->following = TRUE;
+	while (audio->followAgain)
+	{
+		audio->followAgain = FALSE;
+		follow_step(audio);
+	}
+	audio->following = FALSE;
+}
+
+/* loop thread */
+static int follow_clients(WINPR_ATTR_UNUSED struct spa_loop* loop, WINPR_ATTR_UNUSED bool async,
+                          WINPR_ATTR_UNUSED uint32_t seq, WINPR_ATTR_UNUSED const void* data,
+                          WINPR_ATTR_UNUSED size_t size, void* userData)
+{
+	follow(userData);
 	return 0;
 }
 
@@ -447,8 +479,8 @@ static int follow_microphone(WINPR_ATTR_UNUSED struct spa_loop* loop, WINPR_ATTR
 	ShadowPipewireAudio* audio = userData;
 	WINPR_ASSERT(audio);
 
-	if (InterlockedCompareExchange(&audio->clients, 0, 0) > 0)
-		mic_create(audio);
+	audio->micWanted = TRUE;
+	follow(audio);
 	return 0;
 }
 
