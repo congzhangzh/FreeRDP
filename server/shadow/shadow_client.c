@@ -49,6 +49,10 @@
 #include <errno.h>
 #include <poll.h>
 #endif
+/* __GLIBC__ is known with any of its headers in */
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "shadow.h"
 #include "shadow_layout.h"
@@ -5343,6 +5347,19 @@ static BOOL shadow_client_gone(rdpShadowClient* client)
 	return TRUE;
 }
 
+/* A session's encoders free hundreds of MB in small pieces (AV2 at 5120x1600), and glibc keeps
+ * most of that in the arenas of the threads that are gone: the server stayed as large as its
+ * largest sessions together. Other C libraries give it back by themselves. */
+static void shadow_client_return_memory(void)
+{
+#if defined(__GLIBC__)
+	const UINT64 start = winpr_GetTickCount64NS();
+	const int given = malloc_trim(0);
+	WLog_DBG(TAG, "freed memory given back to the system: %s, %" PRIu64 " us",
+	         given ? "some" : "none", (winpr_GetTickCount64NS() - start) / 1000);
+#endif
+}
+
 WINPR_ATTR_NODISCARD
 static DWORD WINAPI shadow_client_thread(LPVOID arg)
 {
@@ -5968,6 +5985,7 @@ out:
 	peer->Disconnect(peer);
 	freerdp_peer_context_free(peer);
 	freerdp_peer_free(peer);
+	shadow_client_return_memory();
 	ExitThread(0);
 	return 0;
 }
