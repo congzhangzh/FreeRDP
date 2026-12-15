@@ -81,6 +81,23 @@ namespace sdl::ios
 	 * "zh-Hans-CN"): the first of the user's preferred languages */
 	[[nodiscard]] std::string language();
 
+	/** Files between the device and the remote desktop, sdl_ios_files.mm. All on the main thread.
+	 */
+	enum class FilesState
+	{
+		Hidden,  /* no session, or its "Clipboard" switch is off */
+		Refused, /* the server takes no files: filesMenu() says so */
+		Ready
+	};
+	[[nodiscard]] FilesState filesState();
+	/** The "Files" button: choose files or photos to send, or save what was copied remotely */
+	void filesMenu();
+	/** A session's clipboard starts or ends (sdlClip): the bar, and the app's own copies go */
+	void filesSession(bool started);
+	/** The copy a session's end stopped ("" when none), for the connection list; said once */
+	void filesLost(const std::string& line);
+	[[nodiscard]] std::string filesLost();
+
 	enum class Answer
 	{
 		None, /* not yet */

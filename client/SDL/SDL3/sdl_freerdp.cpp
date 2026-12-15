@@ -1013,6 +1013,10 @@ int main(int argc, char* argv[])
 			if ((rc < 0) && error.empty())
 				error = "the session could not start (" + std::to_string(rc) + ")";
 			note = error.empty() ? "" : sdl::ios::endedNote(title, error);
+			const auto files = sdl::ios::filesLost();
+			if (!note.empty() && !files.empty())
+				note += "\n";
+			note += files;
 			if (!note.empty())
 				WLog_INFO(CLIENT_TAG("SDL"), "back to the list: %s", note.c_str());
 		}

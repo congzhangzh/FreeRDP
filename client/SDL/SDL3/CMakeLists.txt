@@ -104,9 +104,13 @@ if(IOS)
   # Objective-C++ mode: enable_language(OBJCXX) in this directory leaves the generator without
   # the language's rules elsewhere ("CMAKE_OBJCXX_COMPILE_OBJECT" missing).
   # the connection list before a session (UIKit too) and its model (plain C++, tested anywhere)
-  list(APPEND SRCS sdl_ios.hpp sdl_ios.mm sdl_ios_shell.mm sdl_shell_model.hpp sdl_shell_model.cpp)
+  list(APPEND SRCS sdl_ios.hpp sdl_ios.mm sdl_ios_shell.mm sdl_shell_model.hpp sdl_shell_model.cpp
+       sdl_clip_files.hpp sdl_clip_files.cpp sdl_ios_files.mm
+  )
+  # no file clipboard there that SDL or the pasteboard could give us: the app copies files itself
+  add_compile_definitions(WITH_SDL_CLIP_FILES)
   set_source_files_properties(
-    sdl_ios.mm sdl_ios_shell.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc"
+    sdl_ios.mm sdl_ios_shell.mm sdl_ios_files.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc"
   )
   # the screens before a session in SwiftUI (a library, ios/); they see the client through
   # ios/FRDPBridge.h
@@ -214,6 +218,8 @@ addtargetwithresourcefile(${MODULE_NAME} "${WIN32_GUI_FLAG}" "${PROJECT_VERSION}
 if(IOS)
   # whole: the app finds the SwiftUI screens by name only, so nothing would pull them in
   target_link_libraries(${MODULE_NAME} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,sdl-ios-ui>")
+  # the pickers of sdl_ios_files.mm
+  target_link_libraries(${MODULE_NAME} PRIVATE "-framework PhotosUI" "-framework UniformTypeIdentifiers")
 endif()
 
 if(SDL_WAYLAND_NATIVE)
