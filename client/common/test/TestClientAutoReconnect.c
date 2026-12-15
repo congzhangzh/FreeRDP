@@ -31,7 +31,7 @@ static SSIZE_T test_retry_dialog(WINPR_ATTR_UNUSED freerdp* instance,
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL test_reconnect(UINT32 connectError, size_t expectedAttempts)
+static BOOL test_reconnect(UINT32 sessionError, UINT32 connectError, size_t expectedAttempts)
 {
 	BOOL rc = FALSE;
 	RDP_CLIENT_ENTRY_POINTS clientEntryPoints = WINPR_C_ARRAY_INIT;
@@ -61,6 +61,8 @@ static BOOL test_reconnect(UINT32 connectError, size_t expectedAttempts)
 	if (!freerdp_set_io_callbacks(context, &io))
 		goto fail;
 
+	/* what ended the session */
+	freerdp_set_last_error_log(context, sessionError);
 	if (client_auto_reconnect_ex(context->instance, nullptr))
 	{
 		(void)fprintf(stderr, "[%s] reconnect succeeded\n",
@@ -158,7 +160,7 @@ int TestClientAutoReconnect(int argc, char* argv[])
 		return -1;
 
 	/* A network error keeps retrying until the limit, the short delays' tries on top. */
-	if (!test_reconnect(FREERDP_ERROR_CONNECT_FAILED, MAX_RETRIES + 4))
+	if (!test_reconnect(FREERDP_ERROR_SUCCESS, FREERDP_ERROR_CONNECT_FAILED, MAX_RETRIES + 4))
 		return -1;
 
 	/* Rejected credentials stop after the attempt that got them. */
@@ -167,9 +169,20 @@ int TestClientAutoReconnect(int argc, char* argv[])
 		                        FREERDP_ERROR_CONNECT_ACCOUNT_LOCKED_OUT };
 	for (size_t x = 0; x < ARRAYSIZE(rejected); x++)
 	{
-		if (!test_reconnect(rejected[x], 1))
+		if (!test_reconnect(FREERDP_ERROR_SUCCESS, rejected[x], 1))
 			return -1;
 	}
+
+	/* A lost network retries; a server that can't send the codec named with /gfx is not asked
+	 * again, whether it ended the session or a retry after a lost network. */
+	const UINT32 strict = FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT;
+	if (!test_reconnect(FREERDP_ERROR_CONNECT_TRANSPORT_FAILED, FREERDP_ERROR_CONNECT_FAILED,
+	                    MAX_RETRIES + 4))
+		return -1;
+	if (!test_reconnect(strict, strict, 0))
+		return -1;
+	if (!test_reconnect(FREERDP_ERROR_CONNECT_TRANSPORT_FAILED, strict, 1))
+		return -1;
 
 	return 0;
 }

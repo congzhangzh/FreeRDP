@@ -52,6 +52,7 @@ typedef struct
 	UINT32 losslessRun; /**< large lossless frames in a row */
 	UINT64 graceUntil;  /**< ms: no lossless verdict before (1 s after a confirm or a reset) */
 	BOOL namedSeen;     /**< a frame of a named codec came since the confirm (this session) */
+	const char* inUse;  /**< the named codec of the last such frame ("HEVC 4:2:0"), nullptr: none */
 	char asked[160];    /**< "HEVC 4:4:4 10-bit", several joined with " or " */
 } GFX_STRICT;
 

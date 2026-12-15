@@ -176,6 +176,15 @@ namespace sdl::shell
 	[[nodiscard]] std::string didNotConnect(const std::string& name, const std::string& why,
 	                                        Lang lang);
 
+	/** The note of a session that failed: "{name}: " and, when the server can't send the ticked
+	 * codecs (or stopped sending one), that with what to do; for any other reason
+	 * didNotConnect().
+	 * @param why the session's end (sdl::session_end::dialogText(): a codec's carries its error
+	 *            name)
+	 * @param rows the codec list the session started with */
+	[[nodiscard]] std::string endedNote(const std::string& name, const std::string& why,
+	                                    const std::vector<CodecRow>& rows, Lang lang);
+
 	/** Why a pinned server was refused: it showed another certificate (its SHA-256) */
 	[[nodiscard]] std::string certNotPinned(const std::string& sha256, Lang lang);
 	/** Why a server trusted on first use was refused: its certificate changed */

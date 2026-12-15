@@ -259,10 +259,14 @@ static void test_bare_hevc(void)
 	                       sizeof(came)) == GFX_STRICT_OK);
 	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_HEVC444, SURFACE, SURFACE, 3100, came,
 	                       sizeof(came)) == GFX_STRICT_OK);
+	/* the codec it stops sending is named as it was sent, the next session starts without one */
+	CHECK(strict.inUse && (strcmp(strict.inUse, "HEVC 4:4:4") == 0));
 	CHECK(gfx_strict_frame(&strict, RDPGFX_CODECID_AVC420, SURFACE, SURFACE, 3200, came,
 	                       sizeof(came)) == GFX_STRICT_MISMATCH);
+	CHECK(strict.inUse && (strcmp(strict.inUse, "HEVC 4:4:4") == 0));
 	CHECK(gfx_strict_caps(&strict, RDPGFX_CAPVERSION_107, 0, 0, came, sizeof(came)) ==
 	      GFX_STRICT_MISMATCH);
+	CHECK(strict.inUse == nullptr);
 }
 
 #endif

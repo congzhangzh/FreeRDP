@@ -1576,6 +1576,12 @@ static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 maxRe
 			WLog_WARN(TAG, "Autoreconnect aborted by user");
 			return FALSE;
 		}
+		if (err == FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT)
+		{
+			WLog_WARN(TAG, "Autoreconnect aborted: the server doesn't send a codec named with "
+			               "/gfx");
+			return FALSE;
+		}
 
 		for (SSIZE_T x = 0; x < delay / 10; x++)
 			Sleep(10);
@@ -1654,6 +1660,13 @@ BOOL client_auto_reconnect_ex(freerdp* instance, window_events_fkt_t window_even
 	if (err == FREERDP_ERROR_CONNECT_CANCELLED)
 	{
 		WLog_WARN(TAG, "Connection aborted by user");
+		return FALSE;
+	}
+	if (err == FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT)
+	{
+		/* the client ended it: the same server would be refused again */
+		WLog_WARN(TAG, "Connection ended, not reconnecting: the server doesn't send a codec "
+		               "named with /gfx");
 		return FALSE;
 	}
 	const rdpMetrics* metrics = instance->context->metrics;

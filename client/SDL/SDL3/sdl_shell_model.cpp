@@ -26,6 +26,7 @@
 #include <array>
 #include <cctype>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 
@@ -568,6 +569,20 @@ namespace sdl::shell
 		return name;
 	}
 
+	/* The ticked rows the server is told of: each codec once, its first form (gfxList()) */
+	static std::vector<Graphics> asked(const std::vector<CodecRow>& rows)
+	{
+		std::vector<Graphics> out;
+		for (const auto& row : rows)
+		{
+			const bool have = std::any_of(out.begin(), out.end(), [&](const Graphics& form)
+			                              { return form.codec == row.form.codec; });
+			if (row.on && !have)
+				out.push_back(row.form);
+		}
+		return out;
+	}
+
 	std::string gfxList(const std::vector<CodecRow>& rows)
 	{
 		std::string out;
@@ -683,6 +698,102 @@ namespace sdl::shell
 		         { "{name}：没有连接：{why}", "{name}: 接続しませんでした: {why}",
 		           "{name} : pas de connexion : {why}" });
 		return replaced(replaced(form, "{name}", name), "{why}", why);
+	}
+
+	/* "HEVC 4:2:0 10-bit or H.264 4:2:0", the names as the list shows them */
+	static std::string namesOf(const std::vector<Graphics>& forms, Lang lang)
+	{
+		const std::string comma = pick(lang, ", ", { "、", "、", ", " });
+		const std::string last = pick(lang, " or ", { " 或 ", "、", " ni " });
+		std::string out;
+		for (size_t i = 0; i < forms.size(); i++)
+		{
+			if (i > 0)
+				out += (i + 1 == forms.size()) ? last : comma;
+			out += rowName(forms.at(i), lang);
+		}
+		return out;
+	}
+
+	/* The codec of the engine's words ("HEVC 4:2:0", "AVC420", "AV1", "progressive") */
+	static std::optional<Codec> codecIn(const std::string& words)
+	{
+		const std::array<std::pair<const char*, Codec>, 6> names = { { { "HEVC", Codec::Hevc },
+			                                                           { "AV1", Codec::Av1 },
+			                                                           { "AV2", Codec::Av2 },
+			                                                           { "AVC4", Codec::H264 },
+			                                                           { "RemoteFX", Codec::Rfx },
+			                                                           { "progressive",
+			                                                             Codec::Progressive } } };
+		for (const auto& [name, codec] : names)
+		{
+			if (words.rfind(name, 0) == 0)
+				return codec;
+		}
+		return std::nullopt;
+	}
+
+	/* Why a codec ended the session, with what to do; "" for any other end. The sentences are
+	 * the ones of libfreerdp/gdi/gfx.c (gdi_strict_end()) */
+	static std::string codecEnd(const std::string& why, const std::vector<CodecRow>& rows,
+	                            Lang lang)
+	{
+		const auto forms = asked(rows);
+		if ((why.find("ERRCONNECT_GFX_CODEC_STRICT") == std::string::npos) || forms.empty())
+			return {};
+
+		const std::string switched = "The server switched from ";
+		const auto from = why.find(switched);
+		if (from != std::string::npos)
+		{
+			const auto start = from + switched.size();
+			const std::string was = why.substr(start, why.find(" to ", start) - start);
+			const auto codec = codecIn(was);
+			const auto it = std::find_if(forms.begin(), forms.end(), [&](const Graphics& form)
+			                             { return codec && (form.codec == *codec); });
+			/* several joined: no picture came in any of them, as below */
+			if ((it != forms.end()) && (was.find(" or ") == std::string::npos))
+				return replaced(
+				    pick(lang,
+				         "The server stopped sending {codec}, so the app disconnected. Connect "
+				         "again, or tick another codec in Edit.",
+				         { "服务器不再发送 {codec}，应用已断开连接。请重新连接，或在“编辑”中勾选其"
+				           "他编解码器。",
+				           "サーバーが {codec} の送信をやめたため、アプリは接続を切断しました。"
+				           "もう一度接続するか、「編集」で別のコーデックをチェックしてください。",
+				           "Le serveur a cessé d'envoyer {codec} : l'app s'est déconnectée. "
+				           "Reconnectez-vous, ou cochez un autre codec dans Modifier." }),
+				    "{codec}", rowName(*it, lang));
+		}
+		else if ((why.find("This server can't send ") == std::string::npos) &&
+		         (why.find("This server doesn't send ") == std::string::npos))
+			return {}; /* this phone can't decode it: not the server's doing */
+
+		if (orderWord(rows) == orderWord(defaultCodecs(thisBuild())))
+			return pick(lang, "This server can't send any codec in the Default order.",
+			            { "这台服务器无法发送“默认顺序”中的任何编解码器。",
+			              "このサーバーは「既定の順序」のコーデックをどれも送信できません。",
+			              "Ce serveur ne peut envoyer aucun des codecs de l'Ordre par défaut." });
+		return replaced(
+		    pick(lang,
+		         "This server can't send {codecs}. In Edit, tick another codec or choose Default "
+		         "order.",
+		         { "这台服务器无法发送 "
+		           "{codecs}。请在“编辑”中勾选其他编解码器，或选择“默认顺序”。",
+		           "このサーバーは {codecs} を送信できません。"
+		           "「編集」で別のコーデックをチェックするか、「既定の順序」を選んでください。",
+		           "Ce serveur ne peut pas envoyer {codecs}. Dans Modifier, cochez un autre codec "
+		           "ou choisissez Ordre par défaut." }),
+		    "{codecs}", namesOf(forms, lang));
+	}
+
+	std::string endedNote(const std::string& name, const std::string& why,
+	                      const std::vector<CodecRow>& rows, Lang lang)
+	{
+		const auto codec = codecEnd(why, rows, lang);
+		if (codec.empty())
+			return didNotConnect(name, why, lang);
+		return name + pick(lang, ": ", { "：", ": ", " : " }) + codec;
 	}
 
 	std::string certNotPinned(const std::string& sha256, Lang lang)

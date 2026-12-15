@@ -42,7 +42,9 @@
 
 /* /gfx-codec-strict ends the session: its own error code, so a script tells it from a network
  * error (the SDL client's exit code 162), and its reason in the log and in
- * FreeRDP_GfxCodecStrictReason, for the client's error dialog (the first reason wins) */
+ * FreeRDP_GfxCodecStrictReason, for the client's error dialog (the first reason wins). A phone says
+ * it in its user's language, by how it starts (client/SDL/SDL3/sdl_shell_model.cpp, codecEnd()):
+ * "This server can't send", "This server doesn't send", "The server switched from" */
 WINPR_ATTR_FORMAT_ARG(2, 3)
 static void gdi_strict_end(rdpGdi* gdi, WINPR_FORMAT_ARG const char* fmt, ...)
 {
@@ -135,7 +137,7 @@ static BOOL gdi_strict_frame(rdpGdi* gdi, const RDPGFX_SURFACE_COMMAND* cmd,
 			    "The server switched from %s to %s (for example after a resize), so the "
 			    "session ended: you named %s with /gfx. Reconnect, or leave the codec out to "
 			    "let the server choose.",
-			    strict->asked, came, strict->asked);
+			    strict->inUse ? strict->inUse : strict->asked, came, strict->asked);
 			return FALSE;
 		case GFX_STRICT_NOT_SENT:
 		{
