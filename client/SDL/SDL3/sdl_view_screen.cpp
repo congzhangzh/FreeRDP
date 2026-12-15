@@ -51,6 +51,7 @@ namespace sdl::view
 		{
 			out.missing = screens.empty() ? "the server doesn't tell its screens"
 			                              : "the server has no such screen";
+			out.waiting = screens.empty();
 			return out;
 		}
 		if (!found->shared)
@@ -77,6 +78,7 @@ namespace sdl::view
 		    (found->width == 0) || (found->height == 0))
 		{
 			out.missing = "the server's screens are changing";
+			out.waiting = true;
 			return out;
 		}
 		/* inside the picture, whose size fits an int32_t */
@@ -87,6 +89,18 @@ namespace sdl::view
 		out.number = number;
 		out.part = part;
 		return out;
+	}
+
+	std::string shownText(const Shown& shown, uint32_t picked)
+	{
+		std::string text = screenWord(shown.number);
+		if (shown.part)
+			text += " (" + std::to_string(shown.part->size.width) + "x" +
+			        std::to_string(shown.part->size.height) + " at " +
+			        std::to_string(shown.part->x) + "," + std::to_string(shown.part->y) + ")";
+		else if (!shown.missing.empty())
+			text += " (screen " + std::to_string(picked) + ": " + shown.missing + ")";
+		return text;
 	}
 
 	void ScreenPick::enable(uint32_t number)
@@ -103,6 +117,7 @@ namespace sdl::view
 	void ScreenPick::pick(uint32_t number)
 	{
 		_picked = number;
+		_seen = false;
 	}
 
 	uint32_t ScreenPick::picked() const
@@ -110,12 +125,24 @@ namespace sdl::view
 		return _picked;
 	}
 
-	bool ScreenPick::update(const std::vector<overlay::ServerScreen>& screens, Size session)
+	bool ScreenPick::update(const std::vector<overlay::ServerScreen>& screens, Size session,
+	                        bool silent)
 	{
 		const auto before = _shown.part;
 		_session = session;
+		_silent = silent;
 		_shown = shownScreen(screens, _enabled ? _picked : 0, session);
+		_seen = _seen || _shown.part.has_value();
 		return !(before == _shown.part);
+	}
+
+	bool ScreenPick::holdsSize() const
+	{
+		if (!_enabled || (_picked == 0))
+			return false;
+		/* nothing was worked out before the first picture: the list is still to come */
+		const bool waiting = (_session == Size{}) || _shown.waiting;
+		return _seen || (waiting && !_silent);
 	}
 
 	const Shown& ScreenPick::shown() const
@@ -132,13 +159,7 @@ namespace sdl::view
 	{
 		if (!_enabled)
 			return {};
-		std::string line = "screen view: shows " + screenWord(_shown.number);
-		if (_shown.part)
-			line += " (" + std::to_string(_shown.part->size.width) + "x" +
-			        std::to_string(_shown.part->size.height) + " at " +
-			        std::to_string(_shown.part->x) + "," + std::to_string(_shown.part->y) + ")";
-		else if (!_shown.missing.empty())
-			line += " (screen " + std::to_string(_picked) + ": " + _shown.missing + ")";
+		std::string line = "screen view: shows " + shownText(_shown, _picked);
 		if (line == _said)
 			return {};
 		_said = line;

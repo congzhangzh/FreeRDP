@@ -46,6 +46,7 @@ namespace sdl::view
 		uint32_t number = 0;      /**< the screen shown, 0: the whole picture */
 		std::optional<Part> part; /**< its part of the session, none: the whole picture */
 		std::string missing;      /**< why a picked screen is not shown, empty when it is */
+		bool waiting = false;     /**< missing only until the server's (new) list comes */
 	};
 
 	/** @param number the screen picked, 0 for all
@@ -55,6 +56,10 @@ namespace sdl::view
 	 * server changes its screens: the list comes after the new picture) */
 	[[nodiscard]] Shown shownScreen(const std::vector<overlay::ServerScreen>& screens,
 	                                uint32_t number, Size session);
+
+	/** @return "2 (1280x800 at 1280,0)", "all", or "all (screen 2: <why>)" for a screen picked
+	 * and missing */
+	[[nodiscard]] std::string shownText(const Shown& shown, uint32_t picked);
 
 	/** The pick of one session, and what it shows as the server's list and picture change */
 	class ScreenPick
@@ -69,8 +74,15 @@ namespace sdl::view
 		[[nodiscard]] uint32_t picked() const;
 
 		/** The server's list or the picture's size changed, or the pick
+		 * @param silent the server will tell no list (an old one)
 		 * @return true when another part is shown now */
-		bool update(const std::vector<overlay::ServerScreen>& screens, Size session);
+		bool update(const std::vector<overlay::ServerScreen>& screens, Size session,
+		            bool silent = false);
+		/** The window's size is not the session's to follow: one screen is shown, or will be
+		 * once the server told its list. A server asked for the window's size could drop the
+		 * very screen that is looked at, and changes every other device's picture. A screen
+		 * that was shown and went away still holds: its pick stays until the user's next. */
+		[[nodiscard]] bool holdsSize() const;
 		[[nodiscard]] const Shown& shown() const;
 		/** the picture's size update() last went by */
 		[[nodiscard]] Size session() const;
@@ -82,6 +94,8 @@ namespace sdl::view
 
 	  private:
 		bool _enabled = false;
+		bool _silent = false;
+		bool _seen = false; /**< the picked screen was shown */
 		uint32_t _picked = 0;
 		Shown _shown;
 		Size _session;
