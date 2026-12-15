@@ -3813,11 +3813,14 @@ SDL_FPoint SdlContext::pixelToScreen(SDL_WindowID id, const SDL_FPoint& pos)
 
 SDL_FRect SdlContext::pixelToScreen(SDL_WindowID id, const SDL_FRect& pos, bool round)
 {
-	const auto fpos = pixelToScreen(id, SDL_FPoint{ pos.x, pos.y });
-	/* a size: the far corner less the near one, so an offset (local scale) drops out */
-	const auto origin = pixelToScreen(id, SDL_FPoint{ 0.0f, 0.0f });
-	const auto corner = pixelToScreen(id, SDL_FPoint{ pos.w, pos.h });
-	SDL_FRect r{ fpos.x, fpos.y, corner.x - origin.x, corner.y - origin.y };
+	const auto cursor = sdl::view::cursorIn(
+	    [&](sdl::view::Point p)
+	    {
+		    const auto w = pixelToScreen(id, SDL_FPoint{ p.x, p.y });
+		    return sdl::view::Point{ w.x, w.y };
+	    },
+	    { pos.x, pos.y }, { pos.w, pos.h });
+	SDL_FRect r{ cursor.spot.x, cursor.spot.y, cursor.size.x, cursor.size.y };
 	if (round)
 	{
 		r.w = std::ceil(r.w);

@@ -96,6 +96,14 @@ namespace sdl::view
 		return std::clamp(start, window - picture, 0.0);
 	}
 
+	Cursor cursorIn(const std::function<Point(Point)>& toWindow, Point spot, Point size)
+	{
+		const auto origin = toWindow({});
+		const auto s = toWindow(spot);
+		const auto corner = toWindow(size);
+		return { { s.x - origin.x, s.y - origin.y }, { corner.x - origin.x, corner.y - origin.y } };
+	}
+
 	void Zoom::reset()
 	{
 		_on = false;
