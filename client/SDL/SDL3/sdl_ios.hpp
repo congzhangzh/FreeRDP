@@ -37,6 +37,10 @@ namespace sdl::ios
 	 * @return the keyboard's language (e.g. "en-US"), empty if SDL's text field was not found */
 	[[nodiscard]] std::string rawKeyboard(SDL_Window* window);
 
+	/** The held keys of the row above the keyboard (sdl::keys::Row::lit) are shown lit. The row is
+	 * the keyboard's: rawKeyboard puts it there, its keys come as SDL_EVENT_USER_KEYROW. */
+	void keyRowLit(uint32_t lit);
+
 	/** A line of text in the system's font, which has every language's letters: white on clear.
 	 * @param pixels the font's size
 	 * @return nullptr when there is nothing to draw */

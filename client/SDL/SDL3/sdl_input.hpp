@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <map>
 #include <list>
@@ -31,6 +32,7 @@
 
 #include "sdl_types.hpp"
 #include "sdl_grab_model.hpp"
+#include "sdl_key_row.hpp"
 
 class sdlInput
 {
@@ -65,6 +67,12 @@ class sdlInput
 	[[nodiscard]] bool regrab(Uint32 windowID);
 	/** A button sent to the server (PTR_FLAGS_* or, extended, PTR_XFLAGS_*), at x,y */
 	void buttonSent(uint16_t flag, bool extended, bool down, int32_t x, int32_t y, bool relative);
+
+	/** Every key and button the server holds down goes up (the app is left) */
+	[[nodiscard]] bool letGo();
+	/** A phone's hardware keyboard held down: when its next repeat is due, and sending it */
+	[[nodiscard]] std::optional<uint64_t> repeatDue() const;
+	[[nodiscard]] bool repeatTick(uint64_t now);
 
 	[[nodiscard]] static BOOL keyboard_set_indicators(rdpContext* context, UINT16 led_flags);
 	[[nodiscard]] static BOOL keyboard_set_ime_status(rdpContext* context, UINT16 imeId,
@@ -107,6 +115,8 @@ class sdlInput
 	Uint32 _grabWindow = 0;
 	sdl::grab::CtrlAltTap _tap;
 	sdl::grab::Held _held;
+	sdl::keys::Repeat _repeat; /**< mobile only: iOS tells no repeats */
+	sdl::keys::Twice _twice;
 	int32_t _buttonX = 0; /**< where the last button was sent, for its release */
 	int32_t _buttonY = 0;
 	bool _buttonRelative = false;

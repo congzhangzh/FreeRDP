@@ -38,6 +38,8 @@ set(SRCS
     sdl_view_zoom.hpp
     sdl_drawn_pointer.cpp
     sdl_drawn_pointer.hpp
+    sdl_key_row.cpp
+    sdl_key_row.hpp
     sdl_touch.hpp
     sdl_pointer.cpp
     sdl_pointer.hpp

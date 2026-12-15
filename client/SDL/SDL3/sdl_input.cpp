@@ -767,11 +767,30 @@ bool sdlInput::handleKey(const SDL_KeyboardEvent& ev)
 #endif
 
 	auto scancode = freerdp_keyboard_remap_key(_remapTable, rdp_scancode);
+	const bool down = ev.type == SDL_EVENT_KEY_DOWN;
+	if (sdl::hidpi::onMobile)
+	{
+		/* a hardware keyboard has an id, the on-screen keyboard's text field has none */
+		const uint64_t now = SDL_GetTicks();
+		if (ev.which != 0)
+		{
+			_twice.hardware(scancode, now);
+			if (down)
+				_repeat.down(scancode, now);
+		}
+		else if (_twice.text(scancode, down, now))
+			return true;
+		/* also without an id: SDL lets go of the keys itself when the app is left */
+		if (!down)
+			_repeat.up(scancode);
+		_sdl->fingerSchedule();
+	}
 	if (!sendKey(ev, scancode, mods))
 		return false;
 	/* what the server holds down, let go of when the grab is released */
-	_held.key(scancode, ev.type == SDL_EVENT_KEY_DOWN);
-	return true;
+	_held.key(scancode, down);
+	/* Ctrl of the key row was for this key */
+	return down || sdl::keys::isModifier(scancode) || _sdl->keyRowUsed();
 }
 
 bool sdlInput::sendKey(const SDL_KeyboardEvent& ev, UINT32 scancode, SDL_Keymod mods)
@@ -923,6 +942,28 @@ void sdlInput::buttonSent(uint16_t flag, bool extended, bool down, int32_t x, in
 	_buttonRelative = relative;
 }
 
+bool sdlInput::letGo()
+{
+	_repeat.reset();
+	return releaseHeld();
+}
+
+std::optional<uint64_t> sdlInput::repeatDue() const
+{
+	return _repeat.deadline();
+}
+
+bool sdlInput::repeatTick(uint64_t now)
+{
+	const auto key = _repeat.tick(now);
+	if (!key)
+		return true;
+	return sdl::utils::inputSent(
+	    _sdl->context(), _sdl->getWLog(),
+	    freerdp_input_send_keyboard_event_ex(_sdl->context()->input, TRUE, TRUE, *key),
+	    "key repeat");
+}
+
 bool sdlInput::releaseHeld()
 {
 	if (_held.empty())
@@ -952,7 +993,7 @@ bool sdlInput::releaseHeld()
 			    "button release");
 	}
 	WLog_Print(_sdl->getWLog(), WLOG_INFO,
-	           "grab: let go of %" PRIuz " key(s) and %" PRIuz " button(s) the server held down",
+	           "input: let go of %" PRIuz " key(s) and %" PRIuz " button(s) the server held down",
 	           keys.size(), buttons.size());
 	return rc;
 }

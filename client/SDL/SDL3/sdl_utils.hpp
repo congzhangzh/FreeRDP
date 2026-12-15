@@ -66,6 +66,9 @@ enum
 	SDL_EVENT_USER_SLOW_LINK,
 	/* the fingers' timer: a tap in Pointer mode lets its button go */
 	SDL_EVENT_USER_FINGERS,
+	/* a finger on the key row above the on-screen keyboard (code: the key's index * 2, + 1 for
+	 * down) */
+	SDL_EVENT_USER_KEYROW,
 	/* the server told a new screen list: the windows of /server-screens:...,windows take
 	 * their names from it */
 	SDL_EVENT_USER_SCREENS,

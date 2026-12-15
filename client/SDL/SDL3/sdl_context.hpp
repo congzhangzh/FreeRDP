@@ -49,6 +49,7 @@
 #include "sdl_touch_gestures.hpp"
 #include "sdl_view_screen.hpp"
 #include "sdl_drawn_pointer.hpp"
+#include "sdl_key_row.hpp"
 #include "sdl_view_zoom.hpp"
 #include "sdl_wheel.hpp"
 #include "sdl_server_layout.hpp"
@@ -297,6 +298,12 @@ class SdlContext
 	void slidePointer(SDL_WindowID id, const SDL_FPoint& by);
 	/** SDL's thread, on SDL_EVENT_USER_FINGERS: what the fingers do after a time */
 	[[nodiscard]] bool fingerTick();
+	/** Starts the timer for what is due next: the fingers' or a held key's repeat */
+	void fingerSchedule();
+	/** SDL's thread, on SDL_EVENT_USER_KEYROW: a finger on a key of the key row, or off it */
+	[[nodiscard]] bool keyRowTouch(size_t index, bool down);
+	/** A key of the keyboard or a click was sent: Ctrl, Alt, Shift, Win of the row go up */
+	[[nodiscard]] bool keyRowUsed();
 	/** The client shows the server's pointer itself, the system has none to give it to */
 	[[nodiscard]] bool drawsPointer() const;
 	/** two fingers on a phone: the picture under @p from goes to @p to, @p factor times as large
@@ -534,7 +541,11 @@ class SdlContext
 	SDL_WindowID _zoomDirty = 0; /* the window whose zoomed picture waits to be drawn */
 	bool _zoomLog = false;       /* the zoom changed since it was last logged */
 	/* a finger as a touchpad, main thread only */
-	void fingerSchedule();
+	[[nodiscard]] bool sendRow(const std::vector<sdl::keys::Event>& events);
+	/** A hardware keyboard was connected: the on-screen one goes away */
+	[[nodiscard]] bool keyboardAdded();
+	/** The app is left: no key or button stays down */
+	[[nodiscard]] bool letGo();
 	[[nodiscard]] sdl::hidpi::Fit shownFit(SdlWindow& window);
 	void placePointer(SdlWindow& window);
 	void pointerImage();
@@ -543,8 +554,9 @@ class SdlContext
 	sdl::view::Finger _finger = sdl::view::Finger::Touch;
 	sdl::view::DrawnPointer _pointer;
 	sdl::view::PointerImage _pointerImage;
-	SDL_WindowID _pointerWindow = 0;        /* where it is drawn */
-	SDL_WindowID _pointerDirty = 0;         /* the window that waits to be drawn for it */
+	SDL_WindowID _pointerWindow = 0; /* where it is drawn */
+	SDL_WindowID _pointerDirty = 0;  /* the window that waits to be drawn for it */
+	sdl::keys::Row _keyRow;
 	uint64_t _fingerDue = 0;                /* the gestures' timer, 0 for none */
 	std::set<SDL_FingerID> _channelFingers; /* down in the touch channel */
 	sdlClip _clip;

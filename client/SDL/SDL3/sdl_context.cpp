@@ -2554,7 +2554,8 @@ bool SdlContext::fingerTick()
 {
 	_fingerDue = 0;
 	const auto actions = _touchGestures.tick(SDL_GetTicks());
-	if (isConnected() && !SdlTouch::run(this, _pointerWindow, actions))
+	if (isConnected() &&
+	    (!SdlTouch::run(this, _pointerWindow, actions) || !_input.repeatTick(SDL_GetTicks())))
 		return false;
 	fingerSchedule();
 	return true;
@@ -2562,7 +2563,10 @@ bool SdlContext::fingerTick()
 
 void SdlContext::fingerSchedule()
 {
-	const auto due = _touchGestures.deadline();
+	auto due = _touchGestures.deadline();
+	const auto repeat = _input.repeatDue();
+	if (repeat && (!due || (*repeat < *due)))
+		due = repeat;
 	if (!due || ((_fingerDue != 0) && (_fingerDue <= *due)))
 		return;
 	const uint64_t now = SDL_GetTicks();
@@ -2571,6 +2575,52 @@ void SdlContext::fingerSchedule()
 		_fingerDue = *due;
 	else
 		WLog_Print(_log, WLOG_WARN, "finger: no timer: %s", SDL_GetError());
+}
+
+bool SdlContext::sendRow(const std::vector<sdl::keys::Event>& events)
+{
+	bool rc = true;
+	for (const auto& e : events)
+	{
+		if (isConnected())
+			rc &= sdl::utils::inputSent(
+			    context(), _log,
+			    freerdp_input_send_keyboard_event_ex(context()->input, e.down, FALSE, e.code),
+			    "key row");
+	}
+#if defined(SDL_PLATFORM_IOS)
+	sdl::ios::keyRowLit(_keyRow.lit());
+#endif
+	return rc;
+}
+
+bool SdlContext::keyRowTouch(size_t index, bool down)
+{
+	if (!isConnected())
+		return true;
+	return sendRow(_keyRow.touch(index, down));
+}
+
+bool SdlContext::keyRowUsed()
+{
+	return (_keyRow.lit() == 0) || sendRow(_keyRow.used());
+}
+
+bool SdlContext::keyboardAdded()
+{
+	auto* window = overlayWindow();
+	if (!sdl::hidpi::onMobile || !window || !SDL_TextInputActive(window->window()))
+		return true;
+	WLog_Print(_log, WLOG_INFO, "keyboard: a hardware keyboard is here");
+	return toggleScreenKeyboard(window->id());
+}
+
+bool SdlContext::letGo()
+{
+	const auto rest = _touchGestures.cancel();
+	const bool fingers = !isConnected() || SdlTouch::run(this, _pointerWindow, rest);
+	const bool row = sendRow(_keyRow.release());
+	return _input.letGo() && row && fingers;
 }
 
 sdl::touch::Gestures& SdlContext::touchGestures()
@@ -2650,7 +2700,7 @@ bool SdlContext::toggleScreenKeyboard(SDL_WindowID id)
 	if (SDL_TextInputActive(w))
 	{
 		WLog_Print(_log, WLOG_INFO, "keyboard: hidden");
-		return SDL_StopTextInput(w);
+		return sendRow(_keyRow.release()) && SDL_StopTextInput(w);
 	}
 	/* typed as on a desktop keyboard: no capital letter or correction the user did not type,
 	 * Return is a key (it does not close the keyboard) */
@@ -4205,6 +4255,14 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
 			const auto& cev = ev.key;
 			return getInputChannelContext().handleEvent(cev);
 		}
+		case SDL_EVENT_WILL_ENTER_BACKGROUND:
+			return letGo();
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+		case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN:
+			return sendRow(_keyRow.release());
+#endif
+		case SDL_EVENT_KEYBOARD_ADDED:
+			return keyboardAdded();
 		case SDL_EVENT_TEXT_INPUT:
 		{
 			/* a session window's own text input: the on-screen keyboard (not a dialog's) */

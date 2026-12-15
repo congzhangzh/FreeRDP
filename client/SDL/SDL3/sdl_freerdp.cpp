@@ -359,6 +359,11 @@ class EventWatch
 						if (!sdl->fingerTick())
 							throw ErrorMsg{ -1, windowEvent.type, "sdl->fingerTick" };
 						break;
+					case SDL_EVENT_USER_KEYROW:
+						if (!sdl->keyRowTouch(static_cast<size_t>(windowEvent.user.code / 2),
+						                      (windowEvent.user.code % 2) != 0))
+							throw ErrorMsg{ -1, windowEvent.type, "sdl->keyRowTouch" };
+						break;
 					case SDL_EVENT_USER_SCREENS:
 						sdl->screenListChanged();
 						break;

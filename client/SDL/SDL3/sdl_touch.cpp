@@ -215,7 +215,7 @@ bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_MouseButtonEvent& ev)
 		/* what the server holds down, let go of when the grab is released */
 		sdl->getInputChannelContext().buttonSent(static_cast<uint16_t>(flags & ~PTR_FLAGS_DOWN),
 		                                         false, down, x, y, relative);
-		return true;
+		return down || sdl->keyRowUsed();
 	}
 	if ((xflags & (~PTR_XFLAGS_DOWN)) != 0)
 	{
@@ -327,6 +327,9 @@ bool SdlTouch::run(SdlContext* sdl, SDL_WindowID id, const std::vector<sdl::touc
 		}
 		if (!rc)
 			return false;
+		/* Ctrl of the key row was for this click */
+		if (((a.kind == Kind::LeftUp) || (a.kind == Kind::RightClick)) && !sdl->keyRowUsed())
+			return false;
 	}
 	return true;
 }
@@ -338,7 +341,7 @@ bool SdlTouch::channel(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 		case SDL_EVENT_FINGER_CANCELED:
 			return SdlTouch::touchCancel(sdl, ev);
 		case SDL_EVENT_FINGER_UP:
-			return SdlTouch::touchUp(sdl, ev);
+			return SdlTouch::touchUp(sdl, ev) && sdl->keyRowUsed();
 		case SDL_EVENT_FINGER_DOWN:
 			return SdlTouch::touchDown(sdl, ev);
 		case SDL_EVENT_FINGER_MOTION:
