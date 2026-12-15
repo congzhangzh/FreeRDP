@@ -654,6 +654,31 @@ bool SdlWindow::drawScaledRects(SDL_Surface* surface, const SDL_FPoint& scale,
 	return true;
 }
 
+bool SdlWindow::drawWhole(SDL_Surface* surface, const SDL_FPoint& scale, const SDL_FPoint& offset,
+                          const std::vector<SDL_Rect>& rects, bool viewOnly)
+{
+	WINPR_ASSERT(surface);
+	const SDL_Rect all{ 0, 0, surface->w, surface->h };
+	/* a new texture is empty: all of it, whatever changed */
+	const bool fresh = !_gdiTexture || (_gdiTextureW != surface->w) || (_gdiTextureH != surface->h);
+	if (fresh || (rects.empty() && !viewOnly))
+	{
+		if (!upload(surface, all))
+			return false;
+	}
+	else
+	{
+		for (const auto& rect : rects)
+		{
+			if (!upload(surface, rect))
+				return false;
+		}
+	}
+	const SDL_FRect src{ 0.0f, 0.0f, static_cast<float>(surface->w),
+		                 static_cast<float>(surface->h) };
+	return render(src, SDL_FRect{ offset.x, offset.y, src.w * scale.x, src.h * scale.y });
+}
+
 bool SdlWindow::fill(Uint8 r, Uint8 g, Uint8 b, Uint8 a)
 {
 	if (_renderer)
@@ -930,6 +955,15 @@ bool SdlWindow::upload(SDL_Surface* surface, const SDL_Rect& srcRect)
 
 bool SdlWindow::render(const SDL_Rect& srcRect, const SDL_Rect& dstRect)
 {
+	const SDL_FRect fsrc = { static_cast<float>(srcRect.x), static_cast<float>(srcRect.y),
+		                     static_cast<float>(srcRect.w), static_cast<float>(srcRect.h) };
+	const SDL_FRect fdst = { static_cast<float>(dstRect.x), static_cast<float>(dstRect.y),
+		                     static_cast<float>(dstRect.w), static_cast<float>(dstRect.h) };
+	return render(fsrc, fdst);
+}
+
+bool SdlWindow::render(const SDL_FRect& fsrc, const SDL_FRect& fdst)
+{
 	if (!_renderer || !_gdiTexture)
 		return false;
 
@@ -937,10 +971,6 @@ bool SdlWindow::render(const SDL_Rect& srcRect, const SDL_Rect& dstRect)
 	if (!SDL_SetRenderTarget(_renderer, _renderTarget))
 		return false;
 
-	SDL_FRect fsrc = { static_cast<float>(srcRect.x), static_cast<float>(srcRect.y),
-		               static_cast<float>(srcRect.w), static_cast<float>(srcRect.h) };
-	SDL_FRect fdst = { static_cast<float>(dstRect.x), static_cast<float>(dstRect.y),
-		               static_cast<float>(dstRect.w), static_cast<float>(dstRect.h) };
 	if (!SDL_RenderTexture(_renderer, _gdiTexture, &fsrc, &fdst))
 	{
 		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_RenderTexture: %s", SDL_GetError());

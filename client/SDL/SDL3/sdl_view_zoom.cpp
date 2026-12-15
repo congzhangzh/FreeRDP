@@ -1,0 +1,139 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * SDL Client: the enlarged picture of a small screen (two-finger zoom)
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "sdl_view_zoom.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace sdl::view
+{
+	/* less than that over the whole picture is the whole picture */
+	static constexpr double wholeSlack = 1.001;
+
+	bool Size::operator==(const Size& other) const
+	{
+		return (width == other.width) && (height == other.height);
+	}
+
+	Point toSession(const sdl::hidpi::Fit& fit, Point p)
+	{
+		return Point{ (p.x - fit.offsetX) / fit.scaleX, (p.y - fit.offsetY) / fit.scaleY };
+	}
+
+	Point toWindow(const sdl::hidpi::Fit& fit, Point p)
+	{
+		return Point{ (p.x * fit.scaleX) + fit.offsetX, (p.y * fit.scaleY) + fit.offsetY };
+	}
+
+	static bool usable(const sdl::hidpi::Fit& whole, Size session, Size window)
+	{
+		return (whole.scaleX > 0.0F) && (whole.scaleY > 0.0F) && (session.width > 0) &&
+		       (session.height > 0) && (window.width > 0) && (window.height > 0);
+	}
+
+	/* the picture's start on one axis: centred when it is smaller than the window, else it covers
+	 * the window from edge to edge */
+	static double inside(double start, double picture, double window)
+	{
+		if (picture <= window)
+			return (window - picture) / 2.0;
+		return std::clamp(start, window - picture, 0.0);
+	}
+
+	void Zoom::reset()
+	{
+		_on = false;
+	}
+
+	bool Zoom::enlarged(const sdl::hidpi::Fit& whole, Size session) const
+	{
+		return _on && (session == _session) &&
+		       (_scale > static_cast<double>(whole.scaleX) * wholeSlack);
+	}
+
+	Zoom::Place Zoom::place(const sdl::hidpi::Fit& whole, Size session, Size window) const
+	{
+		Place p;
+		p.scaleX = whole.scaleX;
+		p.scaleY = whole.scaleY;
+		p.x = whole.offsetX;
+		p.y = whole.offsetY;
+		if (!usable(whole, session, window) || !enlarged(whole, session))
+			return p;
+		const double zoom = _scale / p.scaleX;
+		p.scaleX *= zoom;
+		p.scaleY *= zoom;
+		p.x = inside((window.width / 2.0) - (_centerX * p.scaleX), session.width * p.scaleX,
+		             window.width);
+		p.y = inside((window.height / 2.0) - (_centerY * p.scaleY), session.height * p.scaleY,
+		             window.height);
+		return p;
+	}
+
+	sdl::hidpi::Fit Zoom::apply(const sdl::hidpi::Fit& whole, Size session, Size window) const
+	{
+		if (!enlarged(whole, session))
+			return whole;
+		const auto p = place(whole, session, window);
+		sdl::hidpi::Fit f;
+		f.scaleX = static_cast<float>(p.scaleX);
+		f.scaleY = static_cast<float>(p.scaleY);
+		f.offsetX = static_cast<float>(std::round(p.x));
+		f.offsetY = static_cast<float>(std::round(p.y));
+		return f;
+	}
+
+	bool Zoom::move(const sdl::hidpi::Fit& whole, Size session, Size window, Point from, Point to,
+	                float factor)
+	{
+		if (!usable(whole, session, window) || !std::isfinite(factor) || !(factor > 0.0F))
+			return false;
+		const auto old = place(whole, session, window);
+		const double least = whole.scaleX;
+		const double most = std::max(least * maxZoom, maxPixels);
+		const double scale = std::clamp(old.scaleX * static_cast<double>(factor), least, most);
+		const double scaleY = scale * static_cast<double>(whole.scaleY) / least;
+
+		/* the session's pixel under the fingers goes where they went */
+		const double sx = (static_cast<double>(from.x) - old.x) / old.scaleX;
+		const double sy = (static_cast<double>(from.y) - old.y) / old.scaleY;
+		const double x =
+		    inside(static_cast<double>(to.x) - (sx * scale), session.width * scale, window.width);
+		const double y = inside(static_cast<double>(to.y) - (sy * scaleY), session.height * scaleY,
+		                        window.height);
+
+		const bool was = enlarged(whole, session);
+		_on = true;
+		_session = session;
+		_scale = scale;
+		_centerX = ((window.width / 2.0) - x) / scale;
+		_centerY = ((window.height / 2.0) - y) / scaleY;
+		if (!enlarged(whole, session))
+		{
+			_on = false;
+			return was;
+		}
+		/* the place is kept by its middle: working it out again leaves a rest far under a pixel */
+		const auto differs = [](double a, double b, double least)
+		{ return std::fabs(a - b) > least; };
+		return !was || differs(scale, old.scaleX, scale * 1e-6) || differs(x, old.x, 1e-3) ||
+		       differs(y, old.y, 1e-3);
+	}
+} // namespace sdl::view

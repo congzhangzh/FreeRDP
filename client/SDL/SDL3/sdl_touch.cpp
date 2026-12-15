@@ -269,9 +269,11 @@ bool SdlTouch::gesture(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 	auto* common = sdl->common();
 	const auto button = [&](UINT16 flags, const sdl::touch::Action& a, const char* what)
 	{
+		/* the gesture is in the window's pixels: the session's under it, as it is shown now */
+		const auto p = sdl->touchToSession(ev.windowID, SDL_FPoint{ a.x, a.y });
 		return sdl::utils::inputSent(
 		    sdl->context(), sdl->getWLog(),
-		    freerdp_client_send_button_event(common, FALSE, flags, a.x, a.y), what);
+		    freerdp_client_send_button_event(common, FALSE, flags, p.x, p.y), what);
 	};
 	using Kind = sdl::touch::Action::Kind;
 	for (const auto& a : actions)
@@ -301,6 +303,10 @@ bool SdlTouch::gesture(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 			case Kind::Keyboard:
 				rc = sdl->toggleScreenKeyboard(ev.windowID);
 				break;
+			case Kind::View:
+				sdl->zoomView(ev.windowID, SDL_FPoint{ a.fromX, a.fromY }, SDL_FPoint{ a.x, a.y },
+				              a.factor);
+				break;
 		}
 		if (!rc)
 			return false;
@@ -310,6 +316,7 @@ bool SdlTouch::gesture(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 
 bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 {
+	/* ev is in the window's pixels for the gestures, in the session's for the channel */
 	if (!touchChannel(sdl))
 		return gesture(sdl, ev);
 	switch (ev.type)

@@ -21,23 +21,33 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <vector>
 
 /** Fingers to mouse actions, where the finger touches (direct touch), when the server has no
  * touch channel ([MS-RDPEI]): a tap clicks, a long press is a right click, a drag holds the left
  * button, two fingers scroll, a two-finger tap is a right click, a three-finger tap asks for the
- * keyboard. Plain numbers in and out, no SDL: positions in the session's pixels, times in ms. */
+ * keyboard. On a phone (Config::zoom) two fingers are also the view's: a pinch enlarges the picture,
+ * and while it is enlarged they move it instead of scrolling. Plain numbers in and out, no SDL:
+ * positions in the window's pixels (the session's move under the fingers with the zoom; the caller
+ * maps each action when it is sent), times in ms. */
 namespace sdl::touch
 {
 	struct Config
 	{
-		/** The session's pixels per point of the screen: the distances below are in points,
-		 * the size of a finger, whatever the session's scale */
+		/** The window's pixels per point of the screen: the distances below are in points,
+		 * the size of a finger, whatever the screen's density */
 		float pixelsPerPoint = 1.0F;
 		float slopPoints = 10.0F;      /**< a tap or a press moves less than that */
 		uint64_t longPressMs = 500;    /**< held that long without moving: a right click */
 		uint64_t multiTapMs = 400;     /**< two or three fingers down and up within that: a tap */
 		float wheelPerPoint = 4.0F;    /**< wheel units (120 a notch) per point two fingers move */
+		bool zoom = false;             /**< two fingers also zoom and move the picture (View) */
+		bool enlarged = false;         /**< the picture is enlarged now: two fingers move it */
+		/** with zoom: a drag waits that long for a second finger, so that a pinch whose fingers
+		 * land one after the other does not press the button first */
+		uint64_t dragDelayMs = 80;
+		float leastSpreadPoints = 20.0F; /**< fingers nearer than that count as that far apart */
 	};
 
 	struct Action
@@ -50,12 +60,16 @@ namespace sdl::touch
 			RightClick,/**< down and up at x,y */
 			Wheel,     /**< delta: positive scrolls up (the picture follows the fingers down) */
 			HWheel,    /**< delta: positive scrolls right (the fingers move left) */
-			Keyboard   /**< show or hide the on-screen keyboard */
+			Keyboard,  /**< show or hide the on-screen keyboard */
+			View       /**< the picture under fromX,fromY goes to x,y, factor times as large */
 		};
 		Kind kind = Kind::Move;
-		int32_t x = 0;
-		int32_t y = 0;
+		float x = 0.0F;
+		float y = 0.0F;
 		int32_t delta = 0;
+		float fromX = 0.0F;
+		float fromY = 0.0F;
+		float factor = 1.0F;
 
 		bool operator==(const Action& other) const;
 	};
@@ -81,7 +95,7 @@ namespace sdl::touch
 			Idle,
 			Press,    /**< one finger, not moved yet: a tap, a long press or a drag to come */
 			Drag,     /**< one finger moved: the left button held */
-			Multi,    /**< two or more fingers: a scroll or a tap */
+			Multi,    /**< two or more fingers: a scroll, a zoom or a tap */
 			Done      /**< the gesture is over, the remaining fingers wait to be lifted */
 		};
 
@@ -91,8 +105,21 @@ namespace sdl::touch
 			float y = 0.0F;
 		};
 
+		/** What two fingers do, once they moved */
+		enum class Pair
+		{
+			None,
+			Scroll,
+			View
+		};
+
 		[[nodiscard]] float slop() const;
 		[[nodiscard]] Point centroid() const;
+		[[nodiscard]] float spread() const;
+		void startPair();
+		void pair(std::vector<Action>& out);
+		void view(std::vector<Action>& out);
+		void startDrag(std::vector<Action>& out, Point to);
 		[[nodiscard]] static Action at(Action::Kind kind, Point p);
 		void scroll(std::vector<Action>& out);
 
@@ -104,6 +131,11 @@ namespace sdl::touch
 		uint64_t _startMs = 0;
 		size_t _most = 0;
 		bool _scrolled = false;
+		Pair _pair = Pair::None;
+		bool _pinching = false;       /**< the fingers' distance changed: it zooms, not only moves */
+		float _spread = 0.0F;         /**< the fingers' distance the next factor counts from */
+		float _spreadStart = 0.0F;
+		std::set<int64_t> _moved;     /**< moved since the pair was last looked at */
 		Point _scrollFrom;
 		float _wheelRest = 0.0F;
 		float _hwheelRest = 0.0F;

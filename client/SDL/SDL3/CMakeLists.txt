@@ -32,6 +32,8 @@ set(SRCS
     sdl_touch.cpp
     sdl_touch_gestures.cpp
     sdl_touch_gestures.hpp
+    sdl_view_zoom.cpp
+    sdl_view_zoom.hpp
     sdl_touch.hpp
     sdl_pointer.cpp
     sdl_pointer.hpp
