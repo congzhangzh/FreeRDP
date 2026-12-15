@@ -917,6 +917,12 @@ bool SdlContext::createWindows()
 
 		if (freerdp_settings_get_bool(settings, FreeRDP_UseMultimon))
 		{
+			/* the windows are one desktop: SDL drops the click that moves the focus to another
+			 * window, so the first one on each monitor, the bar's too, would do nothing */
+			if (!SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1"))
+				WLog_Print(getWLog(), WLOG_WARN,
+				           "SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH) failed: %s",
+				           SDL_GetError());
 			window.setOffsetX(originX - monitor->x);
 			window.setOffsetY(originY - monitor->y);
 			/* the part of the session the window shows: what scale:N draws it from, not the
@@ -3641,7 +3647,8 @@ SDL_FPoint SdlContext::screenToPixel(SDL_WindowID id, const SDL_FPoint& pos)
 		}
 		return rpos;
 	}
-	/* following the server: the session pixel itself (its one caller adds no offset) */
+	/* the session pixel itself: its one caller, the pointer's place when a window gets the
+	 * keyboard, adds no offset */
 	if (w->serverSource())
 	{
 		const auto [target, scale] = w->serverTarget();
@@ -3649,13 +3656,14 @@ SDL_FPoint SdlContext::screenToPixel(SDL_WindowID id, const SDL_FPoint& pos)
 		    sdl_server_layout::toSession(rpos.x, rpos.y, *w->serverSource(), target, scale);
 		return SDL_FPoint{ x, y };
 	}
-	/* scale:N; the monitor offset follows in applyMonitorOffset(), the pan here */
+	/* scale:N, then the window's part of the layout, or the pan */
 	auto m = mapping(*w);
 	m.offsetX = 0;
 	m.offsetY = 0;
 	const auto [x, y] = sdl::hidpi::toSession(rpos.x, rpos.y, m);
-	const auto p = freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon) ? SDL_Point{}
-	                                                                                   : panOf(*w);
+	const auto p = freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon)
+	                   ? SDL_Point{ -w->offsetX(), -w->offsetY() }
+	                   : panOf(*w);
 	return SDL_FPoint{ x + static_cast<float>(p.x), y + static_cast<float>(p.y) };
 }
 
