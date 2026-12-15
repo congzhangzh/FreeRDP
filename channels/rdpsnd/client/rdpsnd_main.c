@@ -100,6 +100,7 @@ struct rdpsnd_plugin
 
 	/* Device plugin */
 	rdpsndDevicePlugin* device;
+	BOOL noSound; /* only the silent "fake" was left to load */
 	rdpContext* rdpcontext;
 
 	FREERDP_DSP_CONTEXT* dsp_context;
@@ -184,6 +185,11 @@ static void rdpsnd_select_supported_audio_formats(rdpsndPlugin* rdpsnd)
 	rdpsnd->ClientFormats = audio_formats_new(rdpsnd->NumberOfServerFormats);
 
 	if (!rdpsnd->ClientFormats || !rdpsnd->device)
+		return;
+
+	/* nothing here can play: with no format to send, the server sends no waves, and none is
+	 * confirmed as played */
+	if (rdpsnd->noSound)
 		return;
 
 	size_t compatible = 0;
@@ -1231,6 +1237,7 @@ static UINT rdpsnd_process_connect(rdpsndPlugin* rdpsnd)
 	}
 	else
 	{
+		rdpsnd->noSound = FALSE;
 		for (size_t x = 0; x < ARRAYSIZE(backends); x++)
 		{
 			const char* subsystem_name = backends[x].subsystem;
@@ -1248,6 +1255,15 @@ static UINT rdpsnd_process_connect(rdpsndPlugin* rdpsnd)
 			if (!rdpsnd_set_subsystem(rdpsnd, subsystem_name) ||
 			    !rdpsnd_set_device_name(rdpsnd, device_name))
 				return CHANNEL_RC_NO_MEMORY;
+
+			/* the last resort, not the user's /sound:sys:fake */
+			if (strcmp(subsystem_name, "fake") == 0)
+			{
+				rdpsnd->noSound = TRUE;
+				WLog_Print(rdpsnd->log, WLOG_WARN,
+				           "%s no sound: this client has no sound backend that works here",
+				           rdpsnd_is_dyn_str(rdpsnd->dynamic));
+			}
 
 			break;
 		}
