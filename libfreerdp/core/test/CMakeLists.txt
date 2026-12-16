@@ -28,6 +28,7 @@ if(BUILD_TESTING_INTERNAL)
     TestInputWriteFail.c
     TestTransportLayerClose.c
     TestRemoteSettings.c
+    TestTcp.c
     TestTcpKeepsCancel.c
     TestClientChannelQueue.c
   )
