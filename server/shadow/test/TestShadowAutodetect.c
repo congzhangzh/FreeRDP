@@ -1,0 +1,266 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * Round trips: the regular measurements and the marks behind bursts of data
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+
+#include <winpr/sysinfo.h>
+#include <freerdp/freerdp.h>
+
+/* the real file, under other names (the library has it too), with this test's clock */
+static UINT64 test_now = 0;
+static UINT64 test_ms(void)
+{
+	return test_now;
+}
+static UINT64 test_ns(void)
+{
+	return 1000000ull * test_now;
+}
+#define GetTickCount64 test_ms
+#define winpr_GetTickCount64NS test_ns
+#define freerdp_get_state(context) CONNECTION_STATE_ACTIVE
+#define shadow_client_autodetect_init test_autodetect_init
+#define shadow_client_autodetect_uninit test_autodetect_uninit
+#define shadow_client_autodetect_rtt_ms test_autodetect_rtt_ms
+#define shadow_client_autodetect_mark_state test_autodetect_mark_state
+#define shadow_client_autodetect_mark test_autodetect_mark
+#define shadow_client_autodetect_timeout test_autodetect_timeout
+#define shadow_client_autodetect_poll test_autodetect_poll
+#include "../shadow_autodetect.c"
+
+#define CHECK(x)                                                  \
+	do                                                            \
+	{                                                             \
+		if (!(x))                                                 \
+		{                                                         \
+			(void)fprintf(stderr, "line %d: %s\n", __LINE__, #x); \
+			goto fail;                                            \
+		}                                                         \
+	} while (0)
+
+static UINT16 g_sequence;
+static size_t g_requests;
+static size_t g_results;
+static UINT32 g_base;
+static UINT32 g_average;
+
+static BOOL test_request(WINPR_ATTR_UNUSED rdpAutoDetect* autodetect,
+                         WINPR_ATTR_UNUSED RDP_TRANSPORT_TYPE transport, UINT16 sequenceNumber)
+{
+	g_sequence = sequenceNumber;
+	g_requests++;
+	return TRUE;
+}
+
+static BOOL test_start(WINPR_ATTR_UNUSED rdpAutoDetect* autodetect,
+                       WINPR_ATTR_UNUSED RDP_TRANSPORT_TYPE transport,
+                       WINPR_ATTR_UNUSED UINT16 sequenceNumber)
+{
+	return TRUE;
+}
+
+static BOOL test_payload(WINPR_ATTR_UNUSED rdpAutoDetect* autodetect,
+                         WINPR_ATTR_UNUSED RDP_TRANSPORT_TYPE transport,
+                         WINPR_ATTR_UNUSED UINT16 sequenceNumber,
+                         WINPR_ATTR_UNUSED UINT16 payloadLength)
+{
+	return TRUE;
+}
+
+static BOOL test_result(WINPR_ATTR_UNUSED rdpAutoDetect* autodetect,
+                        WINPR_ATTR_UNUSED RDP_TRANSPORT_TYPE transport,
+                        WINPR_ATTR_UNUSED UINT16 sequenceNumber,
+                        const rdpNetworkCharacteristicsResult* result)
+{
+	g_results++;
+	g_base = result->baseRTT;
+	g_average = result->averageRTT;
+	return TRUE;
+}
+
+static void test_free(rdpShadowClient* client)
+{
+	if (!client)
+		return;
+	if (client->context.autodetect)
+		test_autodetect_uninit(client);
+	free(client->context.autodetect);
+	freerdp_settings_free(client->context.settings);
+	free(client);
+}
+
+/* a connected client, 50 ms away */
+static rdpShadowClient* test_new(void)
+{
+	rdpShadowClient* client = calloc(1, sizeof(rdpShadowClient));
+	if (!client)
+		return nullptr;
+	rdpAutoDetect* autodetect = calloc(1, sizeof(rdpAutoDetect));
+	client->context.autodetect = autodetect;
+	client->context.settings = freerdp_settings_new(0);
+	CHECK(autodetect && client->context.settings);
+	CHECK(freerdp_settings_set_bool(client->context.settings, FreeRDP_NetworkAutoDetect, TRUE));
+	autodetect->RTTMeasureRequest = test_request;
+	autodetect->BandwidthMeasureStart = test_start;
+	autodetect->BandwidthMeasurePayload = test_payload;
+	autodetect->BandwidthMeasureStop = test_payload;
+	autodetect->NetworkCharacteristicsResult = test_result;
+	CHECK(test_autodetect_init(client));
+
+	test_now = 1000;
+	CHECK(autodetect->OnConnectTimeAutoDetectBegin(autodetect) == FREERDP_AUTODETECT_STATE_REQUEST);
+	test_now += 50;
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, g_sequence));
+	CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+	      FREERDP_AUTODETECT_STATE_REQUEST);
+	CHECK(autodetect->BandwidthMeasureResults(
+	    autodetect, RDP_TRANSPORT_TCP, 0, RDP_BW_RESULTS_RESPONSE_TYPE_CONNECTTIME, 100, 32768));
+	CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+	      FREERDP_AUTODETECT_STATE_COMPLETE);
+	g_requests = g_results = 0;
+	return client;
+fail:
+	test_free(client);
+	return nullptr;
+}
+
+/* 60 s of a session: the regular requests are answered after 50 ms, the marks after 250 ms */
+static BOOL test_session(BOOL marks, size_t* results)
+{
+	BOOL rc = FALSE;
+	SHADOW_MARK_ANSWER answer = WINPR_C_ARRAY_INIT;
+	size_t sent = 0;
+	size_t answers = 0;
+	struct
+	{
+		UINT64 at;
+		UINT16 sequence;
+	} way[4] = WINPR_C_ARRAY_INIT;
+	size_t count = 0;
+	rdpShadowClient* client = test_new();
+	CHECK(client);
+	rdpAutoDetect* autodetect = client->context.autodetect;
+	const UINT64 end = test_now + 60000;
+
+	for (; test_now < end; test_now += 10)
+	{
+		while ((count > 0) && (test_now >= way[0].at))
+		{
+			CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, way[0].sequence));
+			memmove(way, &way[1], --count * sizeof(way[0]));
+		}
+		const size_t before = g_requests;
+		CHECK(test_autodetect_poll(client));
+		if (g_requests > before)
+		{
+			/* never behind a burst: it would measure that */
+			CHECK(count == 0);
+			way[count].at = test_now + 50;
+			way[count++].sequence = g_sequence;
+		}
+		while (marks && (test_autodetect_mark_state(client, &answer) == SHADOW_MARK_READY))
+		{
+			CHECK(count < SHADOW_AUTODETECT_MARKS);
+			CHECK(answer.baseMs == 50);
+			if (answer.bytes > 0)
+			{
+				/* the second one left behind the first */
+				CHECK((answer.tookMs == 250) && ((answer.bytes == 1000) || (answer.bytes == 2000)));
+				answers++;
+			}
+			CHECK(test_autodetect_mark(client, 1000));
+			way[count].at = test_now + 250;
+			way[count++].sequence = g_sequence;
+			sent++;
+		}
+	}
+	printf("%s: %" PRIuz " results, base %" PRIu32 " ms, average %" PRIu32 " ms, %" PRIuz
+	       " marks, %" PRIuz " answers\n",
+	       marks ? "with marks" : "without", g_results, g_base, g_average, sent, answers);
+	CHECK((g_base == 50) && (g_average == 50));
+	CHECK(!marks || ((sent > 300) && (answers > 150)));
+	*results = g_results;
+	rc = TRUE;
+fail:
+	test_free(client);
+	return rc;
+}
+
+/* no answer: not for ever, the fixed pace instead, and marks again once the client answers */
+static BOOL test_no_answer(void)
+{
+	BOOL rc = FALSE;
+	SHADOW_MARK_ANSWER answer = WINPR_C_ARRAY_INIT;
+	rdpShadowClient* client = test_new();
+	CHECK(client);
+	rdpAutoDetect* autodetect = client->context.autodetect;
+
+	CHECK(test_autodetect_mark_state(client, &answer) == SHADOW_MARK_READY);
+	CHECK(test_autodetect_mark(client, 1000));
+	const UINT16 lost = g_sequence;
+	CHECK(test_autodetect_mark_state(client, &answer) == SHADOW_MARK_READY);
+	CHECK(test_autodetect_mark(client, 1000));
+	test_now += SHADOW_AUTODETECT_RTT_GIVEUP_MS - 1;
+	CHECK(test_autodetect_poll(client));
+	CHECK(test_autodetect_mark_state(client, &answer) == SHADOW_MARK_WAIT);
+	CHECK(test_autodetect_timeout(client) == 1); /* the thread wakes up for it */
+	test_now += 1;
+	CHECK(test_autodetect_mark_state(client, &answer) == SHADOW_MARK_NONE);
+
+	/* the regular requests go on, unanswered: still the fixed pace, never a wait */
+	for (size_t x = 0; x < 3000; x++, test_now += 10)
+	{
+		CHECK(test_autodetect_poll(client));
+		CHECK(test_autodetect_mark_state(client, &answer) == SHADOW_MARK_NONE);
+	}
+	CHECK(g_requests >= 3);
+	/* the lost one's answer, very late, is nobody's */
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, lost));
+	CHECK(test_autodetect_mark_state(client, &answer) == SHADOW_MARK_NONE);
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, g_sequence));
+	CHECK(test_autodetect_poll(client));
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, g_sequence));
+	CHECK(test_autodetect_mark_state(client, &answer) == SHADOW_MARK_READY);
+
+	/* a client that does not measure at all */
+	CHECK(freerdp_settings_set_bool(client->context.settings, FreeRDP_NetworkAutoDetect, FALSE));
+	CHECK(test_autodetect_mark_state(client, &answer) == SHADOW_MARK_NONE);
+	rc = TRUE;
+fail:
+	test_free(client);
+	return rc;
+}
+
+int TestShadowAutodetect(int argc, char* argv[])
+{
+	(void)argc;
+	(void)argv;
+
+	size_t without = 0;
+	size_t with = 0;
+	if (!test_session(FALSE, &without) || !test_session(TRUE, &with))
+		return -1;
+	/* a regular request waits for a mark's answer, 250 ms of 2 s at most */
+	if (with < without * 8 / 10)
+		return -2;
+	if (!test_no_answer())
+		return -3;
+	return 0;
+}

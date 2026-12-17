@@ -40,6 +40,29 @@ extern "C"
 	/** sends a continuous RTT Measure Request when one is due; client thread only */
 	WINPR_ATTR_NODISCARD BOOL shadow_client_autodetect_poll(rdpShadowClient* client);
 
+	typedef enum
+	{
+		SHADOW_MARK_NONE, /* the client answers no RTT Measure Request (now) */
+		SHADOW_MARK_WAIT, /* enough RTT Measure Requests are on their way, or one is due */
+		SHADOW_MARK_READY /* the next may go */
+	} SHADOW_MARK_STATE;
+
+	typedef struct
+	{
+		UINT32 bytes;  /* what was on the way when the mark went, 0: no new answer */
+		UINT64 tookMs; /* until the client had it all and said so */
+		UINT64 baseMs; /* the link's lowest round trip */
+	} SHADOW_MARK_ANSWER;
+
+	/** a mark is an RTT Measure Request right behind data on the main connection: its answer says
+	 *  the data arrived. answer: the last one, given once, with SHADOW_MARK_READY; client thread
+	 *  only */
+	WINPR_ATTR_NODISCARD SHADOW_MARK_STATE
+	shadow_client_autodetect_mark_state(rdpShadowClient* client, SHADOW_MARK_ANSWER* answer);
+
+	/** sends a mark behind bytes of data; only when the state is SHADOW_MARK_READY */
+	WINPR_ATTR_NODISCARD BOOL shadow_client_autodetect_mark(rdpShadowClient* client, UINT32 bytes);
+
 #if defined(WITH_SHADOW_CAMERA)
 	/** the smoothed RTT in ms, 0 before the first measurement; any thread
 	 *  (server/shadow/camera paces its sample requests with it) */

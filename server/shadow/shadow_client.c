@@ -59,6 +59,7 @@
 #include "shadow_rfx_dirty.h"
 #include "shadow_autodetect.h"
 #include "shadow_pacing.h"
+#include "shadow_large.h"
 #include "shadow_stats_ipc.h"
 #include "shadow_caps_order.h"
 #if defined(WITH_GFX_AV1)
@@ -583,6 +584,8 @@ static BOOL shadow_client_context_new(freerdp_peer* peer, rdpContext* context)
 	client->vcm = WTSOpenServerA((LPSTR)peer->context);
 
 	if (!client->vcm || client->vcm == INVALID_HANDLE_VALUE)
+		goto fail;
+	if (!WTSVirtualChannelManagerSetLargeItems(client->vcm, SHADOW_LARGE_ITEM))
 		goto fail;
 
 	if (!(client->MsgQueue = MessageQueue_New(&cb)))
@@ -5359,6 +5362,74 @@ static BOOL shadow_client_gone(rdpShadowClient* client)
 	return TRUE;
 }
 
+/* Large static channel data (a clipboard picture) goes out here in bursts, one per turn of the
+ * client's loop: sent whole, 17 MB on a slow link kept this thread from the client's input, the
+ * pictures and the rounds for minutes. Not under vcmLock: only this thread sends it. */
+typedef struct
+{
+	UINT32 window; /* the bytes that may be on the way, 0: none of this data yet */
+	UINT64 nextMs; /* without marks: when the next one goes */
+	UINT64 startMs;
+	size_t sent; /* since startMs */
+} SHADOW_LARGE_SEND;
+
+static void shadow_client_large_ended(SHADOW_LARGE_SEND* large, const char* how)
+{
+	WINPR_ASSERT(large);
+	if (large->sent > 0)
+		WLog_INFO(TAG, "large channel data: %" PRIuz " bytes in %" PRIu64 " ms, %s", large->sent,
+		          GetTickCount64() - large->startMs, how);
+	large->sent = 0;
+	large->window = 0;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_send_large(rdpShadowClient* client, SHADOW_LARGE_SEND* large)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(large);
+
+	if (!WTSVirtualChannelManagerLargeWaiting(client->vcm))
+	{
+		shadow_client_large_ended(large, "all sent");
+		return TRUE;
+	}
+	if (!client->activated || client->resizeRequested ||
+	    (freerdp_get_state(&client->context) != CONNECTION_STATE_ACTIVE))
+		return TRUE;
+
+	SHADOW_MARK_ANSWER answer = WINPR_C_ARRAY_INIT;
+	UINT32 burst = SHADOW_LARGE_FIRST;
+	const UINT64 now = GetTickCount64();
+	const SHADOW_MARK_STATE state = shadow_client_autodetect_mark_state(client, &answer);
+	switch (state)
+	{
+		case SHADOW_MARK_WAIT:
+			return TRUE;
+		case SHADOW_MARK_READY:
+			if (large->window == 0)
+				large->window = shadow_large_next(0, 0, 0);
+			else if (answer.bytes > 0)
+				large->window = shadow_large_next(answer.bytes, answer.tookMs, answer.baseMs);
+			burst = large->window / 2;
+			break;
+		default:
+			if (now < large->nextMs)
+				return TRUE;
+			large->nextMs = now + SHADOW_LARGE_BLIND_MS;
+			break;
+	}
+
+	size_t sent = 0;
+	if (large->sent == 0)
+		large->startMs = now;
+	const BOOL ok = WTSVirtualChannelManagerSendLarge(client->vcm, burst, &sent);
+	large->sent += sent;
+	if (!ok)
+		return FALSE;
+	return (state != SHADOW_MARK_READY) || shadow_client_autodetect_mark(client, (UINT32)sent);
+}
+
 /* A session's encoders free hundreds of MB in small pieces (AV2 at 5120x1600), and glibc keeps
  * most of that in the arenas of the threads that are gone: the server stayed as large as its
  * largest sessions together. Other C libraries give it back by themselves. */
@@ -5395,6 +5466,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	SHADOW_GFX_STATUS gfxstatus = WINPR_C_ARRAY_INIT;
 	SHADOW_INPUT_THREAD inputThread = WINPR_C_ARRAY_INIT;
 	SHADOW_FRAME_COPY frameCopy = WINPR_C_ARRAY_INIT;
+	SHADOW_LARGE_SEND large = WINPR_C_ARRAY_INIT;
 	BOOL dispTried = FALSE;
 #if defined(WITH_SHADOW_CAMERA)
 	BOOL cameraTried = FALSE;
@@ -5539,6 +5611,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		if (client->activated && (client->encoder->quality.frameMs > 0) &&
 		    shadow_client_quality_coarse(client))
 			timeout = MIN(timeout, SHADOW_QUALITY_REFINE_QUIET_MS);
+		/* nothing wakes the loop for the next burst to a client that answers no mark */
+		if (client->activated && WTSVirtualChannelManagerLargeWaiting(client->vcm))
+			timeout = MIN(timeout, SHADOW_LARGE_TURN_MS);
 		if (inputThread.updatePending)
 			timeout = 0;
 		status = WaitForMultipleObjects(nCount, events, FALSE, timeout);
@@ -5856,6 +5931,12 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			WLog_ERR(TAG, "Failed to send a refine frame");
 			goto fail;
 		}
+		/* after the pictures of this turn */
+		if (!shadow_client_send_large(client, &large))
+		{
+			WLog_ERR(TAG, "Failed to send large channel data");
+			goto fail;
+		}
 		if (client->activated)
 		{
 			shadow_client_follow_link(client);
@@ -5939,6 +6020,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	}
 
 fail:
+	shadow_client_large_ended(&large, "the connection ended");
 
 	/* idle here: it reads the connection only while this thread encodes */
 	shadow_client_input_thread_stop(&inputThread);

@@ -48,6 +48,17 @@ typedef enum
 	SHADOW_AUTODETECT_PHASE_CONTINUOUS
 } SHADOW_AUTODETECT_PHASE;
 
+/* this many on the way: with one, the link has nothing to do until the answer is back */
+#define SHADOW_AUTODETECT_MARKS 2
+
+typedef struct
+{
+	UINT16 sequenceNumber;
+	UINT64 sentMs;
+	UINT32 bytes; /* the burst before it */
+	UINT32 onWay; /* with what was not answered before that */
+} ShadowMark;
+
 typedef struct
 {
 	rdpShadowClient* client;
@@ -59,6 +70,13 @@ typedef struct
 	UINT64 rttSentNs;
 	UINT64 rttSentMs;
 	UINT64 nextRttMs;
+
+	/* the marks behind bursts of data (shadow_large.h): never a sample for the values above, and
+	 * never on the way together with one of the requests above */
+	ShadowMark marks[SHADOW_AUTODETECT_MARKS]; /* in the order sent, the answers come in it too */
+	size_t markCount;
+	SHADOW_MARK_ANSWER answer; /* the last one's */
+	BOOL noAnswers; /* one got none in SHADOW_AUTODETECT_RTT_GIVEUP_MS, and none came since */
 
 	UINT64 rttSamples;
 	UINT64 baseRttUs;
@@ -158,10 +176,25 @@ static BOOL shadow_autodetect_rtt_response(rdpAutoDetect* autodetect,
                                            UINT16 sequenceNumber)
 {
 	ShadowAutoDetect* ad = shadow_autodetect_get(autodetect);
-	if (!ad || !ad->rttPending || (sequenceNumber != ad->rttSequenceNumber))
+	if (!ad)
+		return TRUE;
+	for (size_t x = 0; x < ad->markCount; x++)
+	{
+		if (sequenceNumber != ad->marks[x].sequenceNumber)
+			continue;
+		ad->noAnswers = FALSE;
+		ad->answer.bytes = ad->marks[x].onWay;
+		ad->answer.tookMs = GetTickCount64() - ad->marks[x].sentMs;
+		/* what was sent before it arrived too */
+		ad->markCount -= x + 1;
+		memmove(ad->marks, &ad->marks[x + 1], ad->markCount * sizeof(ad->marks[0]));
+		return TRUE;
+	}
+	if (!ad->rttPending || (sequenceNumber != ad->rttSequenceNumber))
 		return TRUE;
 
 	ad->rttPending = FALSE;
+	ad->noAnswers = FALSE;
 	const UINT64 now = winpr_GetTickCount64NS();
 	const UINT64 sample = (now > ad->rttSentNs) ? (now - ad->rttSentNs) / 1000 : 0;
 
@@ -342,6 +375,63 @@ UINT32 shadow_client_autodetect_rtt_ms(rdpShadowClient* client)
 }
 
 #endif
+
+/* a mark without an answer for SHADOW_AUTODETECT_RTT_GIVEUP_MS: no more of them until the client
+ * answers one of shadow_client_autodetect_poll()'s requests */
+static void shadow_autodetect_check_mark(ShadowAutoDetect* ad, UINT64 now)
+{
+	WINPR_ASSERT(ad);
+	if ((ad->markCount == 0) || (now - ad->marks[0].sentMs < SHADOW_AUTODETECT_RTT_GIVEUP_MS))
+		return;
+	WLog_INFO(TAG, "no answer to an RTT Measure Request: large data goes at a fixed pace");
+	ad->markCount = 0;
+	ad->noAnswers = TRUE;
+}
+
+SHADOW_MARK_STATE shadow_client_autodetect_mark_state(rdpShadowClient* client,
+                                                      SHADOW_MARK_ANSWER* answer)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(answer);
+
+	ShadowAutoDetect* ad =
+	    client->context.autodetect ? shadow_autodetect_get(client->context.autodetect) : nullptr;
+	if (!ad || (ad->phase != SHADOW_AUTODETECT_PHASE_CONTINUOUS) || !shadow_autodetect_enabled(ad))
+		return SHADOW_MARK_NONE;
+
+	const UINT64 now = GetTickCount64();
+	shadow_autodetect_check_mark(ad, now);
+	if (ad->noAnswers)
+		return SHADOW_MARK_NONE;
+	/* shadow_client_autodetect_poll()'s request goes first when it is due, so that it measures the
+	 * link and not a burst */
+	if ((ad->markCount >= ARRAYSIZE(ad->marks)) || ad->rttPending || (now >= ad->nextRttMs))
+		return SHADOW_MARK_WAIT;
+	*answer = ad->answer;
+	answer->baseMs = ad->baseRttUs / 1000;
+	ad->answer.bytes = 0;
+	return SHADOW_MARK_READY;
+}
+
+BOOL shadow_client_autodetect_mark(rdpShadowClient* client, UINT32 bytes)
+{
+	WINPR_ASSERT(client);
+	rdpAutoDetect* autodetect = client->context.autodetect;
+	WINPR_ASSERT(autodetect);
+	ShadowAutoDetect* ad = shadow_autodetect_get(autodetect);
+	WINPR_ASSERT(ad);
+
+	if (!autodetect->RTTMeasureRequest || (ad->markCount >= ARRAYSIZE(ad->marks)))
+		return FALSE;
+	ShadowMark* mark = &ad->marks[ad->markCount++];
+	mark->sequenceNumber = ad->sequenceNumber++;
+	mark->sentMs = GetTickCount64();
+	mark->bytes = mark->onWay = bytes;
+	for (size_t x = 0; x + 1 < ad->markCount; x++)
+		mark->onWay += ad->marks[x].bytes;
+	return autodetect->RTTMeasureRequest(autodetect, RDP_TRANSPORT_TCP, mark->sequenceNumber);
+}
+
 DWORD shadow_client_autodetect_timeout(rdpShadowClient* client)
 {
 	WINPR_ASSERT(client);
@@ -355,6 +445,12 @@ DWORD shadow_client_autodetect_timeout(rdpShadowClient* client)
 		return INFINITE;
 
 	const UINT64 now = GetTickCount64();
+	if (ad->markCount > 0)
+	{
+		/* its answer wakes the thread; shadow_client_autodetect_poll() waits for it too */
+		const UINT64 end = ad->marks[0].sentMs + SHADOW_AUTODETECT_RTT_GIVEUP_MS;
+		return (now >= end) ? 0 : (DWORD)(end - now);
+	}
 	if (now >= ad->nextRttMs)
 		return 0;
 	return (DWORD)MIN(ad->nextRttMs - now, SHADOW_AUTODETECT_RTT_GIVEUP_MS);
@@ -373,7 +469,8 @@ BOOL shadow_client_autodetect_poll(rdpShadowClient* client)
 		return TRUE;
 
 	const UINT64 now = GetTickCount64();
-	if (now < ad->nextRttMs)
+	shadow_autodetect_check_mark(ad, now);
+	if ((ad->markCount > 0) || (now < ad->nextRttMs))
 		return TRUE;
 
 	/* not while a resize reactivates the session: try again an interval later, so that the
@@ -389,6 +486,8 @@ BOOL shadow_client_autodetect_poll(rdpShadowClient* client)
 		ad->nextRttMs = ad->rttSentMs + SHADOW_AUTODETECT_RTT_GIVEUP_MS;
 		return TRUE;
 	}
+	if (ad->rttPending)
+		ad->noAnswers = TRUE;
 
 	ad->nextRttMs = now + SHADOW_AUTODETECT_RTT_INTERVAL_MS;
 	return shadow_autodetect_send_rtt(ad, autodetect);

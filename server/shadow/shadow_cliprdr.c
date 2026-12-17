@@ -436,6 +436,8 @@ static void shadow_clipboard_respond(CliprdrServerContext* cliprdr, const BYTE* 
 	response.common.dataLen = data ? size : 0;
 	response.requestedFormatData = data;
 
+	/* sizes only, never what is in it: a large one takes a slow link minutes */
+	WLog_INFO(TAG, "clipboard: the client asked, it gets %" PRIu32 " bytes", data ? size : 0);
 	const UINT rc = cliprdr->ServerFormatDataResponse(cliprdr, &response);
 	if (rc != CHANNEL_RC_OK)
 		WLog_WARN(TAG, "ServerFormatDataResponse failed with %" PRIu32, rc);
