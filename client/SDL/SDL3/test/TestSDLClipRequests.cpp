@@ -97,6 +97,15 @@ int main()
 		CHECK(queue.empty());
 	}
 
+	/* a newer offer while somebody waits: the old picture is not the new offer's */
+	std::ignore = queue.push("picture");
+	queue.newOffer();
+	std::ignore = queue.push("picture");
+	CHECK(queue.answered(1000) == Answer::Stale);
+	CHECK(queue.answered(1000) == Answer::Awaited);
+	queue.pop();
+	CHECK(queue.empty());
+
 	/* the one given up is not the first: the first still gets its answer */
 	std::ignore = queue.push("files");
 	const auto second = queue.push("picture");

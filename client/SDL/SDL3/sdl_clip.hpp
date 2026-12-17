@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <memory>
 #include <utility>
 #include <vector>
 #include <atomic>
@@ -36,6 +37,9 @@
 #include "sdl_utils.hpp"
 #include "sdl_web_clip_offers.hpp"
 #include "sdl_clip_requests.hpp"
+#if defined(_WIN32)
+#include "sdl_win32_clip.hpp"
+#endif
 #if defined(WITH_SDL_CLIP_FILES)
 #include <thread>
 
@@ -165,6 +169,22 @@ class sdlClip
 	                                                    size_t* size);
 	static void SDLCALL ClipCleanCb(void* userdata);
 
+	enum class How
+	{
+		Here, /* only what has arrived */
+		Ask,  /* asks the server, does not wait: the answer is kept, see answerArrived() */
+		Wait  /* asks the server and waits for the answer */
+	};
+	enum class Fetched
+	{
+		Data,
+		None,
+		Later /* not yet, the answer may still come */
+	};
+	[[nodiscard]] Fetched fetch(const char* mime_type, How how, std::shared_ptr<void>& data,
+	                            size_t& size);
+	void answerArrived(const std::string& mime);
+
 	[[nodiscard]] static bool mime_is_file(const std::string& mime);
 	[[nodiscard]] static bool mime_is_text(const std::string& mime);
 	[[nodiscard]] static bool mime_is_utf8(const std::string& mime);
@@ -179,6 +199,12 @@ class sdlClip
 	wClipboard* _system = nullptr;
 	std::atomic<bool> _sync = false;
 	HANDLE _event = nullptr;
+	/* ends a wait for data nobody can give any more: a newer copy, the connection is gone */
+	HANDLE _wake = nullptr;
+	bool _closing = false; /* guarded by _lock */
+#if defined(_WIN32)
+	std::unique_ptr<SdlWin32Clip> _win32;
+#endif
 	Uint64 _last_timestamp = 0;
 
 	std::vector<CliprdrFormat> _serverFormats;

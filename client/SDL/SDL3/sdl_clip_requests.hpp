@@ -94,7 +94,8 @@ template <typename Request> class ClipRequestQueue
 		return 0;
 	}
 
-	/** the server offers something else now: what was asked before is not it */
+	/** the server offers something else now: what was asked before is not it, whoever waits for it
+	 * must be told */
 	void newOffer()
 	{
 		_offer++;
@@ -104,7 +105,7 @@ template <typename Request> class ClipRequestQueue
 	{
 		Awaited, /* front()'s, somebody waits for it (or the queue is empty) */
 		Late, /* front()'s, given up, but the server still offers this: keep it for the next time */
-		Stale /* a given up request's of an older offer, which is taken out: drop it */
+		Stale /* a request's of an older offer, which is taken out: drop it */
 	};
 
 	/** an answer came: whose is it? */
@@ -113,10 +114,10 @@ template <typename Request> class ClipRequestQueue
 		while (!_entries.empty() && _entries.front().givenUp &&
 		       (now - _entries.front().since > ForgetMs))
 			_entries.pop_front();
-		if (_entries.empty() || !_entries.front().givenUp)
+		if (_entries.empty())
 			return Answer::Awaited;
 		if (_entries.front().offer == _offer)
-			return Answer::Late;
+			return _entries.front().givenUp ? Answer::Late : Answer::Awaited;
 		_entries.pop_front();
 		return Answer::Stale;
 	}

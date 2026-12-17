@@ -181,7 +181,7 @@ endif()
 # /sdl-stats-ipc: a named pipe on Windows, a local socket elsewhere; the web client has none
 # /control: the same door, two-way, or stdin and stdout
 if(WIN32)
-  list(APPEND SRCS sdl_stats_ipc.hpp sdl_stats_ipc_win32.cpp)
+  list(APPEND SRCS sdl_stats_ipc.hpp sdl_stats_ipc_win32.cpp sdl_win32_clip.hpp sdl_win32_clip.cpp)
 elseif(NOT EMSCRIPTEN)
   list(APPEND SRCS sdl_stats_ipc.hpp sdl_stats_ipc.cpp)
 endif()
@@ -393,6 +393,13 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
     set_target_properties(TestSDLWin32Ime PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
     add_test(NAME TestSDLWin32Ime COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLWin32Ime)
     set_property(TARGET TestSDLWin32Ime PROPERTY FOLDER "FreeRDP/Client/Test")
+
+    # the server's clipboard: a picture is fetched at a paste, by a thread of its own
+    add_executable(TestSDLWin32Clip test/TestSDLWin32Clip.cpp sdl_win32_clip.cpp)
+    target_link_libraries(TestSDLWin32Clip PRIVATE winpr Threads::Threads)
+    set_target_properties(TestSDLWin32Clip PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+    add_test(NAME TestSDLWin32Clip COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLWin32Clip)
+    set_property(TARGET TestSDLWin32Clip PROPERTY FOLDER "FreeRDP/Client/Test")
   endif()
 endif()
 
