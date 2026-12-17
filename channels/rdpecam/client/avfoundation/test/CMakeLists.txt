@@ -30,7 +30,7 @@ endforeach()
 set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "FreeRDP/Channels/rdpecam/Test")
 
 # Keep this hardware-free Objective-C test independent of the client plugin's classes.
-add_executable(TestCameraAVFoundationModes TestCameraAVFoundationModes.m ../modes.m)
+add_executable(TestCameraAVFoundationModes TestCameraAVFoundationModes.m ../modes.m ../../camera_mode.c)
 target_link_libraries(TestCameraAVFoundationModes PRIVATE winpr ${AVFOUNDATION_FRAMEWORK} ${COREMEDIA_FRAMEWORK})
 target_compile_options(TestCameraAVFoundationModes PRIVATE -fno-objc-arc)
 set_target_properties(TestCameraAVFoundationModes PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
