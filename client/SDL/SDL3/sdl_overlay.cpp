@@ -406,6 +406,7 @@ bool SdlOverlay::connected()
 	 * again */
 	_abilityLog = {};
 	_screensTeller.start(_sdl->context()->metrics);
+	_ticks.start(_sdl->context()->metrics);
 	_pictureAt = 0;
 	_picker = sdl::overlay::ScreenPicker(_serverScreens);
 	if (!_abilityTimer)
@@ -483,6 +484,7 @@ void SdlOverlay::pickScreens(rdpContext* context, const sdl::overlay::Reading& r
 		{
 			_serverScreens = *_requested;
 			_picker = sdl::overlay::ScreenPicker(_serverScreens);
+			_ticks.picked(_serverScreens);
 			_requested.reset();
 			_closedDropped = std::move(_requestedDropped);
 			_requestedDropped.clear();
@@ -526,9 +528,14 @@ void SdlOverlay::pickScreens(rdpContext* context, const sdl::overlay::Reading& r
 	}
 	const auto seconds = sessionSeconds();
 	const auto answers = value("SERVER_PICK_ANSWERS");
-	const auto step = _picker.onList(list, sdl::overlay::parseScreens(screens));
+	const auto told = sdl::overlay::parseScreens(screens);
+	const auto step = _picker.onList(list, told);
 	for (const auto& line : step.lines)
 		WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s", line.c_str());
+	/* RDP Kit Client reads this line (sdl_screens_answer.hpp) */
+	if (const char* ticks = _ticks.tell(value("SERVER_SCREENS_UPDATES"), told, answers,
+	                                    value("SERVER_PICK_RESULT")))
+		WLog_Print(_sdl->getWLog(), WLOG_INFO, "screens to show: %s", ticks);
 	if (!step.ids.empty())
 	{
 		if (sendPick(context, list, step.ids))
@@ -599,6 +606,9 @@ uint64_t SdlOverlay::sessionSeconds()
 void SdlOverlay::setServerScreens(std::vector<uint32_t> numbers)
 {
 	_serverScreens = std::move(numbers);
+#if !defined(__EMSCRIPTEN__)
+	_ticks.ask(_serverScreens);
+#endif
 }
 
 bool SdlOverlay::wantsServerScreens() const

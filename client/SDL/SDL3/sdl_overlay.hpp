@@ -182,6 +182,7 @@ class SdlOverlay
 	sdl::overlay::AbilityLog _abilityLog;
 	sdl::overlay::ScreenPicker _picker;
 	sdl::screens::Teller _screensTeller;
+	sdl::screens::Ticks _ticks;
 	/* this connection's first picture on the steady clock; 0: none yet */
 	std::atomic<std::chrono::steady_clock::rep> _pictureAt = 0;
 	void pickScreens(rdpContext* context, const sdl::overlay::Reading& reading);

@@ -1,6 +1,6 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * SDL Client: the line on what the server did with its screens
+ * SDL Client: the lines on what the server did with its screens and with the ones asked for
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -20,13 +20,16 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <vector>
 
 #include <freerdp/channels/astats.h>
 #include <freerdp/settings.h>
 
 #include "../../SDL3/sdl_screens_answer.hpp"
 
+using sdl::overlay::ServerScreen;
 using sdl::screens::Teller;
+using sdl::screens::Ticks;
 using sdl::screens::word;
 
 #define CHECK(cond)                                                          \
@@ -163,12 +166,146 @@ static int checkTeller(rdpSettings* settings)
 	return 0;
 }
 
+/** the server's screens 1 to n, shared: those of the list, all without one */
+static std::vector<ServerScreen> screens(uint32_t n, const std::vector<uint32_t>& shared = {})
+{
+	std::vector<ServerScreen> list;
+	for (uint32_t i = 1; i <= n; i++)
+	{
+		ServerScreen s;
+		s.number = i;
+		s.width = 1024;
+		s.height = 768;
+		s.shared = shared.empty();
+		for (const auto number : shared)
+			s.shared = s.shared || (number == i);
+		list.push_back(s);
+	}
+	return list;
+}
+
+/* RDP Kit Client reads these words too: refused, missing, shown */
+static int checkTicks()
+{
+	rdpMetrics metrics = {};
+
+	/* no ticks, or only "windows": nothing, whatever the server says */
+	{
+		Ticks ticks;
+		ticks.start(&metrics);
+		CHECK(is(ticks.tell(1, screens(2), 1, ASTATS_PICK_NOT_LIVE), nullptr));
+		ticks.ask({});
+		ticks.start(nullptr);
+		CHECK(is(ticks.tell(1, screens(2), 1, ASTATS_PICK_NOT_LIVE), nullptr));
+	}
+
+	/* honoured: nothing */
+	{
+		Ticks ticks;
+		ticks.ask({ 2 });
+		ticks.start(&metrics);
+		CHECK(is(ticks.tell(0, {}, 0, 0), nullptr));
+		CHECK(is(ticks.tell(1, screens(2), 0, 0), nullptr));
+		CHECK(is(ticks.tell(1, screens(2), 1, ASTATS_PICK_DONE), nullptr));
+		CHECK(is(ticks.tell(2, screens(2, { 2 }), 1, ASTATS_PICK_DONE), nullptr));
+		/* a screen that is not there any more, beside one that is: no word */
+		Ticks some;
+		some.ask({ 1, 5 });
+		some.start(&metrics);
+		CHECK(is(some.tell(1, screens(2), 0, 0), nullptr));
+		CHECK(is(some.tell(2, screens(2, { 1 }), 1, ASTATS_PICK_DONE), nullptr));
+	}
+
+	/* refused: once, not again at every new list or answer */
+	for (const uint64_t result : { ASTATS_PICK_UNKNOWN_ID, ASTATS_PICK_OVER_LIMIT,
+	                               ASTATS_PICK_NOT_LIVE, ASTATS_PICK_OTHER_CLIENT })
+	{
+		Ticks ticks;
+		ticks.ask({ 1 });
+		ticks.start(&metrics);
+		CHECK(is(ticks.tell(1, screens(2), 0, 0), nullptr));
+		CHECK(is(ticks.tell(1, screens(2), 1, result), "refused"));
+		CHECK(is(ticks.tell(1, screens(2), 1, result), nullptr));
+		CHECK(is(ticks.tell(2, screens(3), 2, result), nullptr));
+		CHECK(is(ticks.tell(3, screens(0), 2, result), nullptr));
+	}
+
+	/* the list changed under the pick: asked again, so not yet a refusal */
+	{
+		Ticks ticks;
+		ticks.ask({ 1 });
+		ticks.start(&metrics);
+		CHECK(is(ticks.tell(1, screens(2), 1, ASTATS_PICK_STALE), nullptr));
+		CHECK(is(ticks.tell(2, screens(2), 2, ASTATS_PICK_OTHER_CLIENT), "refused"));
+		/* the other device left, the next ask was honoured: said, once */
+		CHECK(is(ticks.tell(3, screens(2), 3, ASTATS_PICK_DONE), nullptr));
+		CHECK(is(ticks.tell(4, screens(2, { 1 }), 3, ASTATS_PICK_DONE), "shown"));
+		CHECK(is(ticks.tell(4, screens(2, { 1 }), 3, ASTATS_PICK_DONE), nullptr));
+		/* once per connection, also after that */
+		CHECK(is(ticks.tell(5, screens(2), 4, ASTATS_PICK_OTHER_CLIENT), nullptr));
+	}
+
+	/* none of them there: once, and no second word when a later list has one and it is refused */
+	{
+		Ticks ticks;
+		ticks.ask({ 2, 3 });
+		ticks.start(&metrics);
+		CHECK(is(ticks.tell(0, {}, 0, 0), nullptr)); /* no list yet, or a server without one */
+		CHECK(is(ticks.tell(1, screens(1), 0, 0), "missing"));
+		CHECK(is(ticks.tell(1, screens(1), 0, 0), nullptr));
+		CHECK(is(ticks.tell(2, screens(1), 0, 0), nullptr));
+		CHECK(is(ticks.tell(3, screens(2), 1, ASTATS_PICK_NOT_LIVE), nullptr));
+	}
+
+	/* a pick in the session: its refusal is not about the ticks, its success ends the word */
+	{
+		Ticks ticks;
+		ticks.ask({ 1 });
+		ticks.start(&metrics);
+		ticks.picked({ 2 });
+		CHECK(is(ticks.tell(1, screens(2), 1, ASTATS_PICK_NOT_LIVE), nullptr));
+		ticks.start(&metrics);
+		CHECK(is(ticks.tell(1, screens(1), 1, ASTATS_PICK_NOT_LIVE), nullptr));
+
+		Ticks after;
+		after.ask({ 1 });
+		after.start(&metrics);
+		CHECK(is(after.tell(1, screens(2), 1, ASTATS_PICK_OTHER_CLIENT), "refused"));
+		after.picked({ 2 });
+		CHECK(is(after.tell(1, screens(2), 2, ASTATS_PICK_DONE), nullptr));
+		CHECK(is(after.tell(2, screens(2, { 2 }), 2, ASTATS_PICK_DONE), "shown"));
+	}
+
+	/* a reconnect: nothing from the last connection's answer and list, which stay in the metrics */
+	{
+		Ticks ticks;
+		ticks.ask({ 2 });
+		ticks.start(&metrics);
+		CHECK(is(ticks.tell(1, screens(2), 1, ASTATS_PICK_OTHER_CLIENT), "refused"));
+		metrics.ServerScreensUpdates = 1;
+		metrics.ServerPickAnswers = 1;
+		ticks.start(&metrics);
+		CHECK(is(ticks.tell(1, screens(2), 1, ASTATS_PICK_OTHER_CLIENT), nullptr));
+		/* refused again: said again for the new connection, once */
+		CHECK(is(ticks.tell(2, screens(2), 2, ASTATS_PICK_OTHER_CLIENT), "refused"));
+		CHECK(is(ticks.tell(3, screens(2), 2, ASTATS_PICK_OTHER_CLIENT), nullptr));
+		/* and a third that is honoured ends it, with nothing refused on it */
+		metrics.ServerScreensUpdates = 3;
+		metrics.ServerPickAnswers = 2;
+		ticks.start(&metrics);
+		CHECK(is(ticks.tell(3, screens(2, { 2 }), 2, ASTATS_PICK_OTHER_CLIENT), nullptr));
+		CHECK(is(ticks.tell(4, screens(2, { 2 }), 3, ASTATS_PICK_DONE), "shown"));
+		CHECK(is(ticks.tell(5, screens(2, { 2 }), 3, ASTATS_PICK_DONE), nullptr));
+	}
+	return 0;
+}
+
 int TestSDLScreensAnswer(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
 
-	if (checkWords() < 0)
+	if ((checkWords() < 0) || (checkTicks() < 0))
 		return -1;
 	rdpSettings* settings = freerdp_settings_new(0);
 	if (!settings)
