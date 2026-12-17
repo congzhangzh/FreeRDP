@@ -79,6 +79,7 @@ set(SRCS
     sdl_stall.hpp
     sdl_hidpi.cpp
     sdl_clip.hpp
+    sdl_clip_requests.hpp
     sdl_clip.cpp
     sdl_web_clip_offers.hpp
     sdl_context.hpp
@@ -368,6 +369,12 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   set_target_properties(TestSDLStall PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLStall COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLStall)
   set_property(TARGET TestSDLStall PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  # a late clipboard answer is not the next request's
+  add_executable(TestSDLClipRequests test/TestSDLClipRequests.cpp)
+  set_target_properties(TestSDLClipRequests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLClipRequests COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLClipRequests)
+  set_property(TARGET TestSDLClipRequests PROPERTY FOLDER "FreeRDP/Client/Test")
 
   add_executable(TestSDLServerLayout test/TestSDLServerLayout.cpp)
   target_link_libraries(TestSDLServerLayout PRIVATE freerdp)

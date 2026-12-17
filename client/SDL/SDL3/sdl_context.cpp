@@ -4682,7 +4682,10 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
 		case SDL_EVENT_CLIPBOARD_UPDATE:
 		{
 			const auto& cev = ev.clipboard;
-			return getClipboardChannelContext().handleEvent(cev);
+			/* a clipboard that fails never ends the session; a dead connection says so itself */
+			if (!getClipboardChannelContext().handleEvent(cev))
+				WLog_Print(getWLog(), WLOG_WARN, "the clipboard change was not handled");
+			return true;
 		}
 		case SDL_EVENT_KEY_DOWN:
 		case SDL_EVENT_KEY_UP:

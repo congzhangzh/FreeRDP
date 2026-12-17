@@ -35,6 +35,7 @@
 #include "sdl_types.hpp"
 #include "sdl_utils.hpp"
 #include "sdl_web_clip_offers.hpp"
+#include "sdl_clip_requests.hpp"
 #if defined(WITH_SDL_CLIP_FILES)
 #include <thread>
 
@@ -133,7 +134,8 @@ class sdlClip
 	void clearServerFormats();
 	[[nodiscard]] UINT SendFormatListResponse(BOOL status);
 	[[nodiscard]] UINT SendDataResponse(const BYTE* data, size_t size);
-	[[nodiscard]] UINT SendDataRequest(uint32_t formatID, const std::string& mime);
+	[[nodiscard]] UINT SendDataRequest(uint32_t formatID, const std::string& mime,
+	                                   ClipRequestQueue<ClipRequest>::Id* id = nullptr);
 
 	[[nodiscard]] std::string getServerFormat(uint32_t id);
 	[[nodiscard]] uint32_t serverIdForMime(const std::string& mime);
@@ -182,7 +184,7 @@ class sdlClip
 	std::vector<CliprdrFormat> _serverFormats;
 	CriticalSection _lock;
 
-	std::queue<ClipRequest> _request_queue;
+	ClipRequestQueue<ClipRequest> _request_queue;
 
 	struct cache_entry
 	{

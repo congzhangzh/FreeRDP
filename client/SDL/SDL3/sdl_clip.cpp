@@ -347,6 +347,9 @@ bool sdlClip::uninit(CliprdrClientContext* clip)
 	_ctx = nullptr;
 	clip->custom = nullptr;
 	_server_requests.clear();
+	/* their answers will not come on the next connection */
+	_request_queue.clear();
+	std::ignore = ResetEvent(_event);
 	return true;
 }
 
@@ -421,7 +424,12 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		/* after SDL, which may have read text with ClipDataCb() just now */
 		requestFileList();
 #endif
-		return set;
+		/* Without this offer a paste here gets nothing, the session goes on. On Windows SDL reads
+		 * a picture right away: one that came too late made this fail, and the client ended. */
+		if (!set)
+			WLog_Print(_log, WLOG_WARN, "cannot offer the server's clipboard here: %s",
+			           SDL_GetError());
+		return true;
 	}
 
 	if (ev.timestamp == _last_timestamp)
@@ -633,6 +641,7 @@ void sdlClip::clearServerFormats()
 		std::scoped_lock lock(_lock);
 		_serverFormats.clear();
 		_cache_data.clear();
+		_request_queue.newOffer();
 		/* The WinPR clipboard may still hold local data converted for an earlier server request.
 		 * ClipDataCb() would hand that out instead of requesting the new server data. */
 		ClipboardEmpty(_system);
@@ -667,11 +676,14 @@ UINT sdlClip::SendDataResponse(const BYTE* data, size_t size)
 	return _ctx->ClientFormatDataResponse(_ctx, &response);
 }
 
-UINT sdlClip::SendDataRequest(uint32_t formatID, const std::string& mime)
+UINT sdlClip::SendDataRequest(uint32_t formatID, const std::string& mime,
+                              ClipRequestQueue<ClipRequest>::Id* id)
 {
 	const CLIPRDR_FORMAT_DATA_REQUEST request = { { CB_TYPE_NONE, 0, 0 }, formatID };
 
-	_request_queue.emplace(formatID, mime);
+	const auto sent = _request_queue.push({ formatID, mime });
+	if (id)
+		*id = sent;
 
 	WINPR_ASSERT(_ctx);
 	WINPR_ASSERT(_ctx->ClientFormatDataRequest);
@@ -679,7 +691,7 @@ UINT sdlClip::SendDataRequest(uint32_t formatID, const std::string& mime)
 	if (ret != CHANNEL_RC_OK)
 	{
 		WLog_Print(_log, WLOG_ERROR, "error sending ClientFormatDataRequest, cancelling request");
-		_request_queue.pop();
+		_request_queue.cancel(sent);
 	}
 
 	return ret;
@@ -1224,18 +1236,24 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
 #endif
 	ClipboardLockGuard systemlock(clipboard->_system);
 	std::scoped_lock lock(clipboard->_lock);
+	const auto answer = clipboard->_request_queue.answered(SDL_GetTicks());
+	if (answer == ClipRequestQueue<ClipRequest>::Answer::Stale)
+	{
+		WLog_Print(clipboard->_log, WLOG_WARN,
+		           "late clipboard answer (%" PRIu32 " bytes) of an older offer, ignoring", size);
+		return CHANNEL_RC_OK;
+	}
 #if defined(WITH_SDL_CLIP_FILES)
 	if (clipboard->takeFileList(formatDataResponse))
 		return CHANNEL_RC_OK;
 #endif
 	if (clipboard->_request_queue.empty())
 	{
-		/* The matching request already timed out (see the wait below) and was
-		 * popped, so this is a late reply on a slow/high-latency link. Dropping it
-		 * is harmless; returning an error here would kill the cliprdr channel thread
-		 * and tear down the whole session. Warn and continue instead. */
+		/* An answer nobody asked for. Dropping it is harmless; returning an error here would
+		 * kill the cliprdr channel thread and tear down the whole session. Warn and continue
+		 * instead. */
 		WLog_Print(clipboard->_log, WLOG_WARN,
-		           "format data response with no pending request (late reply?), ignoring");
+		           "format data response with no pending request, ignoring");
 		return CHANNEL_RC_OK;
 	}
 
@@ -1313,6 +1331,16 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
 		           ClipboardGetFormatName(clipboard->_system, srcFormatId), srcFormatId);
 	} while (false);
 
+	if (answer == ClipRequestQueue<ClipRequest>::Answer::Late)
+	{
+		/* nobody waits for it now; the next paste finds it in the clipboard */
+		if (clipboard->_request_queue.front().success())
+			WLog_Print(clipboard->_log, WLOG_INFO,
+			           "late clipboard answer (%" PRIu32 " bytes), kept for the next paste", size);
+		clipboard->_request_queue.pop();
+		return CHANNEL_RC_OK;
+	}
+
 	if (!SetEvent(clipboard->_event))
 	{
 		WLog_Print(clipboard->_log, WLOG_ERROR, "error when setting clipboard event");
@@ -1331,6 +1359,7 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 
 	*size = 0;
 	uint32_t len = 0;
+	ClipRequestQueue<ClipRequest>::Id id = 0;
 
 	if (mime_is_text(mime_type))
 	{
@@ -1391,7 +1420,13 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 			std::ignore = clip->SendDataResponse(nullptr, 0);
 		}
 
-		if (clip->SendDataRequest(formatID, mime_type))
+		const std::string mime = mime_type;
+		id = clip->_request_queue.revive(
+		    [formatID, &mime](const ClipRequest& request)
+		    { return (request.format() == formatID) && (request.mime() == mime); });
+		if (id != 0)
+			WLog_Print(clip->_log, WLOG_DEBUG, "its answer is on the way already");
+		else if (clip->SendDataRequest(formatID, mime, &id))
 		{
 			clip->_reading_server = false;
 			return nullptr;
@@ -1407,15 +1442,18 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 		if (status != WAIT_OBJECT_0 + 1)
 		{
 			std::scoped_lock lock(clip->_lock);
-			clip->_reading_server = false;
-			if (!clip->_request_queue.empty())
-				clip->_request_queue.pop();
+			/* not when the answer came just now, before the lock: it is used below */
+			if ((status != WAIT_TIMEOUT) || (WaitForSingleObject(clip->_event, 0) != WAIT_OBJECT_0))
+			{
+				clip->_reading_server = false;
+				clip->_request_queue.giveUp(id, SDL_GetTicks());
 
-			if (status == WAIT_TIMEOUT)
-				WLog_Print(clip->_log, WLOG_ERROR,
-				           "no reply in 10 seconds, returning empty content");
+				if (status == WAIT_TIMEOUT)
+					WLog_Print(clip->_log, WLOG_ERROR,
+					           "no reply in %" PRIu32 " ms, returning empty content", timeout);
 
-			return nullptr;
+				return nullptr;
+			}
 		}
 	}
 
@@ -1424,13 +1462,16 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 		std::scoped_lock lock(clip->_lock);
 		clip->_reading_server = false;
 		if (clip->_request_queue.empty())
+		{
+			std::ignore = ResetEvent(clip->_event);
 			return nullptr;
+		}
 		/* take the request out of the queue: pop() destroys the queued one */
 		auto request = std::move(clip->_request_queue.front());
 		clip->_request_queue.pop();
 
-		if (clip->_request_queue.empty())
-			std::ignore = ResetEvent(clip->_event);
+		/* the answer is taken; the next one sets it again */
+		std::ignore = ResetEvent(clip->_event);
 
 		if (request.success())
 		{

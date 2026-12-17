@@ -1,0 +1,130 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * SDL Client: the clipboard requests the server has not answered yet
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#include <cstdio>
+#include <string>
+#include <tuple>
+
+#include "../sdl_clip_requests.hpp"
+
+#define CHECK(x)                                                  \
+	do                                                            \
+	{                                                             \
+		if (!(x))                                                 \
+		{                                                         \
+			(void)fprintf(stderr, "line %d: %s\n", __LINE__, #x); \
+			return 1;                                             \
+		}                                                         \
+	} while (0)
+
+/* as the client's ClipRequest: can be copied, not assigned */
+struct TestRequest
+{
+	TestRequest(const char* kind) : mime(kind)
+	{
+	}
+	TestRequest(const TestRequest&) = default;
+	TestRequest& operator=(const TestRequest&) = delete;
+
+	bool operator==(const char* kind) const
+	{
+		return mime == kind;
+	}
+
+	std::string mime;
+};
+
+int main()
+{
+	using Answer = ClipRequestQueue<TestRequest>::Answer;
+	ClipRequestQueue<TestRequest> queue;
+
+	/* nothing asked: an answer belongs to nobody */
+	CHECK(queue.empty());
+	CHECK(queue.answered(1000) == Answer::Awaited);
+
+	/* the usual way */
+	std::ignore = queue.push("text");
+	CHECK(queue.answered(1000) == Answer::Awaited);
+	CHECK(queue.front() == "text");
+	queue.pop();
+	CHECK(queue.empty());
+
+	/* the picture's wait ends, text is asked: the picture's answer is not the text's */
+	const auto picture = queue.push("picture");
+	queue.giveUp(picture, 900);
+	std::ignore = queue.push("text");
+	CHECK(queue.answered(1000) == Answer::Late);
+	CHECK(queue.front() == "picture"); /* kept for the next paste */
+	queue.pop();
+	CHECK(queue.answered(1000) == Answer::Awaited);
+	CHECK(queue.front() == "text");
+	queue.pop();
+	CHECK(queue.empty());
+
+	/* pasted again while the picture is on its way: the same request, its answer is used */
+	{
+		const auto isPicture = [](const TestRequest& r) { return r == "picture"; };
+		CHECK(queue.revive(isPicture) == 0);
+		const auto first = queue.push("picture");
+		CHECK(queue.revive(isPicture) == 0); /* somebody waits for it */
+		queue.giveUp(first, 900);
+		CHECK(queue.revive([](const TestRequest& r) { return r == "text"; }) == 0);
+		CHECK(queue.revive(isPicture) == first);
+		CHECK(queue.answered(1000) == Answer::Awaited);
+		CHECK(queue.front() == "picture");
+
+		/* not the picture of an older offer */
+		queue.giveUp(first, 900);
+		queue.newOffer();
+		CHECK(queue.revive(isPicture) == 0);
+		CHECK(queue.answered(1000) == Answer::Stale);
+		CHECK(queue.empty());
+	}
+
+	/* the one given up is not the first: the first still gets its answer */
+	std::ignore = queue.push("files");
+	const auto second = queue.push("picture");
+	queue.giveUp(second, 900);
+	CHECK(queue.answered(1000) == Answer::Awaited);
+	CHECK(queue.front() == "files");
+	queue.pop();
+	CHECK(queue.answered(1000) == Answer::Late);
+	queue.pop();
+	CHECK(queue.empty());
+
+	/* a request that could not be sent takes itself out, not the first one */
+	std::ignore = queue.push("files");
+	queue.cancel(queue.push("text"));
+	CHECK(queue.front() == "files");
+
+	/* a new connection: no answer comes to the old one's requests */
+	queue.giveUp(queue.push("picture"), 900);
+	queue.clear();
+	CHECK(queue.empty());
+	std::ignore = queue.push("text");
+	CHECK(queue.answered(1000) == Answer::Awaited);
+	queue.pop();
+
+	/* a server that never answers the picture: the next answers are right again after a while */
+	queue.giveUp(queue.push("picture"), 1000);
+	std::ignore = queue.push("text");
+	CHECK(queue.answered(1001 + ClipRequestQueue<TestRequest>::ForgetMs) == Answer::Awaited);
+	CHECK(queue.front() == "text");
+	return 0;
+}
