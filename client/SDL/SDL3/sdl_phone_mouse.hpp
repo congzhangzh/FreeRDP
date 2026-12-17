@@ -182,7 +182,7 @@ namespace sdl::mouse
 
 		void go(Way way);
 		void placed(sdl::view::Point p, std::vector<Action>& actions, bool moves = false);
-		[[nodiscard]] bool near(sdl::view::Point p) const;
+		[[nodiscard]] bool isNear(sdl::view::Point p) const;
 		[[nodiscard]] uint64_t hold() const;
 
 		bool _here = false;

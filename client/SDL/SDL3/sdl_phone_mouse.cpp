@@ -140,7 +140,7 @@ namespace sdl::mouse
 		return (_system == System::Unknown) ? twinMs : holdMs;
 	}
 
-	bool Phone::near(sdl::view::Point p) const
+	bool Phone::isNear(sdl::view::Point p) const
 	{
 		return _at && (length({ p.x - _at->x, p.y - _at->y }) <= twinPoints);
 	}
@@ -317,14 +317,14 @@ namespace sdl::mouse
 				_pair = Pair{ true, true, now - _waiting.front().since };
 				placed(p, actions);
 			}
-			else if (_unpaired && (now <= *_unpaired + twinMs) && (ownPointer() || near(p)))
+			else if (_unpaired && (now <= *_unpaired + twinMs) && (ownPointer() || isNear(p)))
 			{
 				f.state = Held::State::Ours;
 				_pair = Pair{ true, true, now - *_unpaired };
 				_unpaired.reset();
 				placed(p, actions);
 			}
-			else if (!_noTwins && (!_inside || near(p)))
+			else if (!_noTwins && (!_inside || isNear(p)))
 				f.state = Held::State::Waits;
 			_fingers[id] = f;
 			if (f.state == Held::State::Passed)
