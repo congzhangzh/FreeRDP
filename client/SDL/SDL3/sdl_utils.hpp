@@ -69,6 +69,8 @@ enum
 	/* a finger on the key row above the on-screen keyboard (code: the key's index * 2, + 1 for
 	 * down) */
 	SDL_EVENT_USER_KEYROW,
+	/* the on-screen keyboard covers the window's bottom (code: its points, 0 for none) */
+	SDL_EVENT_USER_KEYBOARD,
 	/* an iPhone's mouse, what SDL does not tell (code: sdl::mouse::Told; data1, data2: two
 	 * numbers, 1/64 of a point) */
 	SDL_EVENT_USER_MOUSE,

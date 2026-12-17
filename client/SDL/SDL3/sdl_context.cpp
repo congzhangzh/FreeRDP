@@ -2900,6 +2900,57 @@ bool SdlContext::mouseTold(const SDL_UserEvent& ev)
 	return runMouse({});
 }
 
+void SdlContext::pressed(const SDL_Point& at)
+{
+	_pressed = at;
+}
+
+void SdlContext::coverView(SdlWindow& window)
+{
+	const auto gdi = context()->gdi;
+	if (!gdi || !useLocalScale())
+		return;
+	const auto part = viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height));
+	const float density = SDL_GetWindowPixelDensity(window.window());
+	const float d = (density > 0.0F) ? density : 1.0F;
+	std::optional<sdl::view::Point> place;
+	if (_pressed)
+	{
+		/* pressed on another of the server's screens: nothing to show of it here */
+		const sdl::view::Point at{ static_cast<float>(_pressed->x),
+			                       static_cast<float>(_pressed->y) };
+		const auto in = sdl::view::inPart(part, at);
+		if ((in.x == at.x) && (in.y == at.y))
+			place = { at.x - static_cast<float>(part.x), at.y - static_cast<float>(part.y) };
+	}
+	constexpr float thumb = 60.0F;
+	if (_zoom.cover(wholeFit(window, part.size), part.size, fitSize(window),
+	                static_cast<float>(_keyboardPoints) * d, place, thumb * d))
+		_zoomDirty = window.id();
+	/* the pointer may be where the keyboard was: it stays in view */
+	if ((_keyboardPoints == 0) && (_finger == sdl::view::Finger::Pointer) && _pointer.placed())
+		followPointer(window);
+}
+
+bool SdlContext::keyboardCovers(int points)
+{
+	auto* window = overlayWindow();
+	if (points == _keyboardPoints)
+		return true;
+	_keyboardPoints = points;
+	if (!window)
+		return true;
+	coverView(*window);
+	if (!flushZoom())
+		return false;
+	WLog_Print(
+	    _log, WLOG_INFO,
+	    "keyboard: covers %d points, the picture at %.0f,%.0f, %.2f pixels per session pixel",
+	    points, static_cast<double>(_localOffset.x), static_cast<double>(_localOffset.y),
+	    static_cast<double>(_localScale.x));
+	return true;
+}
+
 bool SdlContext::keyboardAdded()
 {
 	auto* window = overlayWindow();
@@ -3004,6 +3055,9 @@ bool SdlContext::toggleScreenKeyboard(SDL_WindowID id)
 	SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
 	SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
 	SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, true);
+#if defined(SDL_PLATFORM_IOS)
+	sdl::ios::watchKeyboard(w);
+#endif
 	const bool rc = SDL_StartTextInputWithProperties(w, props);
 	SDL_DestroyProperties(props);
 	if (!rc)
@@ -4021,6 +4075,8 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 				return false;
 			if (!window->fill())
 				return false;
+			if (_keyboardPoints > 0)
+				coverView(*window);
 			if (!drawToWindow(*window))
 				return false;
 			if (!restoreCursor())
@@ -4232,7 +4288,9 @@ bool SdlContext::fingerMoved(const SDL_TouchFingerEvent& ev)
 		const auto size =
 		    viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height)).size;
 		config.zoom = true;
-		config.enlarged = _zoom.enlarged(wholeFit(*window, size), size);
+		const auto whole = wholeFit(*window, size);
+		config.enlarged =
+		    _zoom.enlarged(whole, size) || _zoom.covered(whole, size, fitSize(*window));
 	}
 	_touchGestures.setConfig(config);
 	const bool rc = SdlTouch::gesture(this, copy.tfinger);
@@ -4959,7 +5017,7 @@ sdl::hidpi::Fit SdlContext::localFit(SdlWindow& window, int32_t sessionWidth,
 	const auto size = fitSize(window);
 	return sdl::view::ofPart(
 	    sdl::view::lifted(_zoom.apply(wholeFit(window, part.size), part.size, size), part.size,
-	                      size, _barStrip),
+	                      size, _zoom.keyboard() ? 0.0F : _barStrip),
 	    part);
 }
 

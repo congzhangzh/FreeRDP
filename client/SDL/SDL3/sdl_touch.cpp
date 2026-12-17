@@ -98,6 +98,7 @@ bool SdlTouch::touchDown(SdlContext* sdl, const SDL_TouchFingerEvent& ev)
 {
 	WINPR_ASSERT(sdl);
 
+	sdl->pressed({ static_cast<int>(ev.x), static_cast<int>(ev.y) });
 	return sdl::utils::inputSent(
 	    sdl->context(), sdl->getWLog(),
 	    freerdp_client_handle_touch(sdl->common(), FREERDP_TOUCH_DOWN | FREERDP_TOUCH_HAS_PRESSURE,
@@ -205,6 +206,8 @@ bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_MouseButtonEvent& ev)
 	auto y = static_cast<INT32>(relative ? 0 : ev.y);
 
 	const bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+	if (!relative)
+		sdl->pressed({ x, y });
 	if ((flags & (~PTR_FLAGS_DOWN)) != 0)
 	{
 		if (!sdl::utils::inputSent(
@@ -277,6 +280,8 @@ bool SdlTouch::run(SdlContext* sdl, SDL_WindowID id, const std::vector<sdl::touc
 		/* the gesture is in the window's pixels: the session's under it, as it is shown now; in
 		 * Pointer mode it says nothing of a place, the pointer does */
 		const auto p = sdl->fingerPlace(id, SDL_FPoint{ a.x, a.y });
+		if (flags != PTR_FLAGS_MOVE)
+			sdl->pressed(p);
 		return sdl::utils::inputSent(
 		    sdl->context(), sdl->getWLog(),
 		    freerdp_client_send_button_event(common, FALSE, flags, p.x, p.y), what);

@@ -303,6 +303,12 @@ class SdlContext
 	void fingerSchedule();
 	/** SDL's thread, on SDL_EVENT_USER_KEYROW: a finger on a key of the key row, or off it */
 	[[nodiscard]] bool keyRowTouch(size_t index, bool down);
+	/** SDL's thread, on SDL_EVENT_USER_KEYBOARD: the on-screen keyboard covers that many points at
+	 * the window's bottom. The picture comes above it by itself, and back when it goes away: only
+	 * the view, the server is not told. */
+	[[nodiscard]] bool keyboardCovers(int points);
+	/** The session's pixel pressed last, by a finger or a button: what the keyboard is for */
+	void pressed(const SDL_Point& at);
 	/** SDL's thread, on SDL_EVENT_USER_MOUSE: what iOS told of an iPhone's mouse */
 	[[nodiscard]] bool mouseTold(const SDL_UserEvent& ev);
 	/** A key of the keyboard or a click was sent: Ctrl, Alt, Shift, Win of the row go up */
@@ -568,12 +574,16 @@ class SdlContext
 	void pointerImage();
 	void drawPointer();
 	void followPointer(SdlWindow& window);
+	/** The picture's place above the keyboard worked out again */
+	void coverView(SdlWindow& window);
 	sdl::view::Finger _finger = sdl::view::Finger::Touch;
 	sdl::view::DrawnPointer _pointer;
 	sdl::view::PointerImage _pointerImage;
 	SDL_WindowID _pointerWindow = 0; /* where it is drawn */
 	SDL_WindowID _pointerDirty = 0;  /* the window that waits to be drawn for it */
 	sdl::keys::Row _keyRow;
+	int _keyboardPoints = 0;           /* the window's bottom under the on-screen keyboard */
+	std::optional<SDL_Point> _pressed; /* in the session, main thread only */
 	sdl::mouse::Phone _mouse;
 	std::vector<SDL_TouchFingerEvent> _mouseFingers; /* may be the mouse's: they wait */
 	bool _mousePhone = false;                        /* this device's mouse goes by _mouse */
@@ -585,8 +595,8 @@ class SdlContext
 	std::optional<bool> _mousePair; /* how a press came, last logged: with a finger */
 	sdl::mouse::Way _mouseSaid = sdl::mouse::Way::Unknown; /* the way last logged */
 	std::optional<sdl::view::Point> _mouseAt;              /* iOS's pointer, window pixels */
-	float _barStrip = 0.0F; /* iOS took the pointer at its home bar: the picture is above it */
-	uint64_t _fingerDue = 0;                /* the gestures' timer, 0 for none */
+	float _barStrip = 0.0F;  /* iOS took the pointer at its home bar: the picture is above it */
+	uint64_t _fingerDue = 0; /* the gestures' timer, 0 for none */
 	std::set<SDL_FingerID> _channelFingers; /* down in the touch channel */
 	sdlClip _clip;
 	SdlRail _rail;

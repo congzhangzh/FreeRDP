@@ -22,6 +22,7 @@
 #include "sdl_key_row.hpp"
 #include "sdl_phone_mouse.hpp"
 #include "sdl_utils.hpp"
+#include "sdl_view_zoom.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -349,6 +350,80 @@ void sdl::ios::pointerStyleChanged(SDL_Window *window)
 		if ([one isKindOfClass:[UIPointerInteraction class]])
 			[static_cast<UIPointerInteraction *>(one) invalidate];
 	}
+}
+
+/* Where the on-screen keyboard is. SDL keeps that to itself. */
+@interface FRDPKeyboardWatch : NSObject
+@property(nonatomic, weak) UIView *view;
+@end
+
+@implementation FRDPKeyboardWatch
+{
+	int _now;
+	int _told;
+	BOOL _waits;
+}
+
+/* iOS tells a keyboard that comes several times, as gone in between when it gets our row: the last
+ * word within a moment counts, the picture moves once */
+- (void)tell:(int)points
+{
+	_now = points;
+	if (_waits)
+		return;
+	_waits = YES;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(),
+	               ^{
+		               self->_waits = NO;
+		               if (self->_now == self->_told)
+			               return;
+		               self->_told = self->_now;
+		               std::ignore = sdl_push_user_event(SDL_EVENT_USER_KEYBOARD, self->_told);
+	               });
+}
+
+- (void)changed:(NSNotification *)note
+{
+	UIView *view = self.view;
+	NSValue *value = note.userInfo[UIKeyboardFrameEndUserInfoKey];
+	UIScreen *screen = view.window.screen;
+	if (!value || !screen)
+		return;
+	const CGRect frame = [view convertRect:value.CGRectValue
+	                   fromCoordinateSpace:screen.coordinateSpace];
+	const CGSize size = view.bounds.size;
+	const sdl::view::Keyboard keyboard{ static_cast<float>(CGRectGetMinX(frame)),
+		                                static_cast<float>(CGRectGetMinY(frame)),
+		                                static_cast<float>(CGRectGetMaxX(frame)),
+		                                static_cast<float>(CGRectGetMaxY(frame)) };
+	[self tell:static_cast<int>(std::lround(sdl::view::coveredBy(
+	               keyboard, static_cast<float>(size.width), static_cast<float>(size.height),
+	               static_cast<float>(rowHeight))))];
+}
+
+- (void)gone:(NSNotification *)note
+{
+	[self tell:0];
+}
+@end
+
+void sdl::ios::watchKeyboard(SDL_Window *window)
+{
+	static FRDPKeyboardWatch *watch = nil;
+	if (!watch)
+	{
+		watch = [[FRDPKeyboardWatch alloc] init];
+		NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+		/* "did" as well: while the phone turns, "will" comes before the view has its new size */
+		for (NSNotificationName name in
+		     @[ UIKeyboardWillChangeFrameNotification, UIKeyboardDidChangeFrameNotification ])
+			[center addObserver:watch selector:@selector(changed:) name:name object:nil];
+		[center addObserver:watch
+		           selector:@selector(gone:)
+		               name:UIKeyboardWillHideNotification
+		             object:nil];
+	}
+	watch.view = uiWindow(window).rootViewController.view;
 }
 
 std::string sdl::ios::rawKeyboard(SDL_Window *window)

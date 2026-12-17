@@ -37,6 +37,10 @@ namespace sdl::ios
 	 * @return the keyboard's language (e.g. "en-US"), empty if SDL's text field was not found */
 	[[nodiscard]] std::string rawKeyboard(SDL_Window* window);
 
+	/** From now on the on-screen keyboard's place comes as SDL_EVENT_USER_KEYBOARD, with our row of
+	 * keys as a part of it. Before SDL_StartTextInputWithProperties, which shows it. */
+	void watchKeyboard(SDL_Window* window);
+
 	/** The held keys of the row above the keyboard (sdl::keys::Row::lit) are shown lit. The row is
 	 * the keyboard's: rawKeyboard puts it there, its keys come as SDL_EVENT_USER_KEYROW. */
 	void keyRowLit(uint32_t lit);
