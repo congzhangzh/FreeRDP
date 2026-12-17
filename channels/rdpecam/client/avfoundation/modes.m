@@ -18,6 +18,7 @@
 #include "modes.h"
 #include "capture_policy.h"
 #include "frame_rate.h"
+#include "../camera_mode.h"
 
 @interface FreeRDPCameraAVFoundationMode : NSObject
 @property(nonatomic) CAM_MEDIA_TYPE_DESCRIPTION mediaType;
@@ -130,6 +131,18 @@ static NSString *cam_avfoundation_mode_key(const CAM_MEDIA_TYPE_DESCRIPTION *typ
 {
 	WINPR_ASSERT(frameDuration);
 	FreeRDPCameraAVFoundationMode *entry = _lookup[cam_avfoundation_mode_key(mediaType)];
+	*frameDuration = entry ? entry.frameDuration : kCMTimeInvalid;
+	return entry.format;
+}
+
+- (AVCaptureDeviceFormat *)nearestFormatForMediaType:(const CAM_MEDIA_TYPE_DESCRIPTION *)mediaType
+                                       frameDuration:(CMTime *)frameDuration
+{
+	WINPR_ASSERT(frameDuration);
+	CAM_MEDIA_TYPE_DESCRIPTION types[ECAM_MAX_MEDIA_TYPE_DESCRIPTORS] = WINPR_C_ARRAY_INIT;
+	const size_t count = [self copyMediaTypes:types capacity:ARRAYSIZE(types)];
+	const size_t nearest = cam_mode_nearest(types, count, mediaType);
+	FreeRDPCameraAVFoundationMode *entry = (nearest < count) ? _entries[nearest] : nil;
 	*frameDuration = entry ? entry.frameDuration : kCMTimeInvalid;
 	return entry.format;
 }

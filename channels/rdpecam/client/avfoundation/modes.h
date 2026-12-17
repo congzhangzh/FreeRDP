@@ -29,6 +29,9 @@ FREERDP_LOCAL
 - (size_t)copyMediaTypes:(CAM_MEDIA_TYPE_DESCRIPTION *)mediaTypes capacity:(size_t)capacity;
 - (AVCaptureDeviceFormat *)formatForMediaType:(const CAM_MEDIA_TYPE_DESCRIPTION *)mediaType
                                 frameDuration:(CMTime *)frameDuration;
+/* for a stream that another camera was started for: the closest mode (cam_mode_nearest) */
+- (AVCaptureDeviceFormat *)nearestFormatForMediaType:(const CAM_MEDIA_TYPE_DESCRIPTION *)mediaType
+                                       frameDuration:(CMTime *)frameDuration;
 @end
 
 #endif

@@ -66,8 +66,8 @@ endif()
 
 set(${MODULE_PREFIX}_LIBS freerdp winpr)
 
-set(${MODULE_PREFIX}_SRCS camera_device_enum_main.c camera_device_filter.c camera_device_main.c camera_rate.c
-                           encoding.c
+set(${MODULE_PREFIX}_SRCS camera_device_enum_main.c camera_device_filter.c camera_device_main.c camera_mode.c
+                           camera_rate.c encoding.c
 )
 
 # TRUE = build as static addin (linked into libfreerdp-client), not dynamic plugin (.so)

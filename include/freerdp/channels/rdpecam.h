@@ -60,6 +60,25 @@
  *  @since version 3.34.0 */
 #define RDPECAM_REFUSED_NOTIFICATION "org.freerdp.rdpecam.refused"
 
+/** @brief iOS: the channel argument that says which of the device's cameras is behind the one
+ *  camera the server sees, as /dvc:rdpecam,lens:<AVCaptureDevice uniqueID>. Without it: the back
+ *  camera.
+ *  @since version 3.34.0 */
+#define RDPECAM_LENS_ARG "lens:"
+
+/** @brief iOS: the NSNotification the application posts to put another of the device's cameras
+ *  behind the one the server sees, its object the AVCaptureDevice's uniqueID (NSString). A
+ *  running stream goes on with the new camera's picture.
+ *  @since version 3.34.0 */
+#define RDPECAM_LENS_NOTIFICATION "org.freerdp.rdpecam.lens"
+
+/** @brief iOS: the NSNotification the camera channel posts (from any thread) when a camera could
+ *  not be used, its object that camera's uniqueID. userInfo[RDPECAM_LENS_KEPT] is the uniqueID of
+ *  the camera that goes on instead; without it no picture is sent.
+ *  @since version 3.34.0 */
+#define RDPECAM_LENS_FAILED_NOTIFICATION "org.freerdp.rdpecam.lens.failed"
+#define RDPECAM_LENS_KEPT "kept"
+
 #ifdef __cplusplus
 extern "C"
 {

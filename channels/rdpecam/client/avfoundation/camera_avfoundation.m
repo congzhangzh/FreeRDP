@@ -18,6 +18,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <stdatomic.h>
+#include <sys/utsname.h>
 #include <winpr/assert.h>
 #include "../camera.h"
 #include "modes.h"
@@ -196,16 +197,21 @@ API_AVAILABLE(ios(17.0))
 	BOOL _captureLogged;
 	BOOL _sampleLogged;
 	BOOL _stopped;
+	BOOL _ended; /* as _stopped, for the control queue */
+	CAM_MEDIA_TYPE_DESCRIPTION _mediaType;
 	atomic_bool _drained;
 }
 @property(nonatomic, retain) AVCaptureSession *session;
 @property(nonatomic, retain) AVCaptureVideoDataOutput *output;
+/* the camera that is captured; once the stream runs only the control queue changes it */
+@property(nonatomic, retain) AVCaptureDevice *camera;
 /* a FreeRDPCameraRotation where the system has it */
 @property(nonatomic, retain) id rotation;
 - (void)stop;
 - (void)captureLost:(CAM_ERROR_CODE)code;
 #if !TARGET_OS_OSX
 - (void)observeSession;
+- (BOOL)switchTo:(AVCaptureDevice *)camera;
 #endif
 @end
 
@@ -229,6 +235,56 @@ static void cam_avfoundation_deliver(FreeRDPCameraAVFoundationStream *stream, co
 	}
 }
 
+/** Upright and not mirrored, for the connection the camera's input just got. */
+WINPR_ATTR_NODISCARD
+static CAM_ERROR_CODE cam_avfoundation_orient(FreeRDPCameraAVFoundationStream *stream,
+                                              AVCaptureDevice *camera)
+{
+	WINPR_ASSERT(stream);
+	WINPR_ASSERT(camera);
+#if (TARGET_OS_OSX && (__MAC_OS_X_VERSION_MAX_ALLOWED >= 140000)) || \
+    (!TARGET_OS_OSX && (__IPHONE_OS_VERSION_MAX_ALLOWED >= 170000))
+	if (@available(macOS 14.0, iOS 17.0, *))
+	{
+		AVCaptureConnection *connection = [stream.output connectionWithMediaType:AVMediaTypeVideo];
+		if (!connection)
+			return CAM_ERROR_CODE_OperationNotSupported;
+		AVCaptureDeviceRotationCoordinator *coordinator =
+		    [[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:camera previewLayer:nil];
+		if (!coordinator)
+			return CAM_ERROR_CODE_OutOfMemory;
+		const CGFloat angle = coordinator.videoRotationAngleForHorizonLevelCapture;
+		[coordinator release];
+		/* Fix rotation for this capture session before starting the render pipeline.
+		 * Use the absolute capture angle, including on cameras defaulting to 180 degrees. */
+		if ([connection isVideoRotationAngleSupported:angle])
+		{
+			connection.videoRotationAngle = angle;
+			WLog_INFO(TAG, "Camera capture rotation: %.0f degrees", angle);
+		}
+		else
+			WLog_WARN(TAG, "Camera does not support rotation by %.0f degrees", angle);
+#if defined(CAM_AVFOUNDATION_FOLLOWS_ROTATION)
+		FreeRDPCameraRotation *rotation = [[[FreeRDPCameraRotation alloc] init] autorelease];
+		rotation.camera = camera;
+		rotation.connection = connection;
+		stream.rotation = rotation;
+		[rotation begin];
+#endif
+	}
+#endif
+#if !TARGET_OS_OSX
+	/* the other side sees the user as a person in front of them does, text readable */
+	AVCaptureConnection *video = [stream.output connectionWithMediaType:AVMediaTypeVideo];
+	if (video.supportsVideoMirroring)
+	{
+		video.automaticallyAdjustsVideoMirroring = NO;
+		video.videoMirrored = NO;
+	}
+#endif
+	return CAM_ERROR_CODE_None;
+}
+
 WINPR_ATTR_NODISCARD
 static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStream *stream,
                                                     AVCaptureDevice *camera,
@@ -243,6 +299,7 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 	/* Suppress startup samples until the cached native mode is applied. The protocol
 	 * stream remains active during an idle capture restart. */
 	atomic_init(&stream->_drained, true);
+	stream->_mediaType = *mediaType;
 	stream->_width = mediaType->Width;
 	stream->_height = mediaType->Height;
 	WLog_INFO(TAG,
@@ -298,46 +355,10 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 #endif
 	[stream.session commitConfiguration];
 
-#if (TARGET_OS_OSX && (__MAC_OS_X_VERSION_MAX_ALLOWED >= 140000)) || \
-    (!TARGET_OS_OSX && (__IPHONE_OS_VERSION_MAX_ALLOWED >= 170000))
-	if (@available(macOS 14.0, iOS 17.0, *))
-	{
-		AVCaptureConnection *connection = [stream.output connectionWithMediaType:AVMediaTypeVideo];
-		if (!connection)
-			return CAM_ERROR_CODE_OperationNotSupported;
-		AVCaptureDeviceRotationCoordinator *coordinator =
-		    [[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:camera previewLayer:nil];
-		if (!coordinator)
-			return CAM_ERROR_CODE_OutOfMemory;
-		const CGFloat angle = coordinator.videoRotationAngleForHorizonLevelCapture;
-		[coordinator release];
-		/* Fix rotation for this capture session before starting the render pipeline.
-		 * Use the absolute capture angle, including on cameras defaulting to 180 degrees. */
-		if ([connection isVideoRotationAngleSupported:angle])
-		{
-			connection.videoRotationAngle = angle;
-			WLog_INFO(TAG, "Camera capture rotation: %.0f degrees", angle);
-		}
-		else
-			WLog_WARN(TAG, "Camera does not support rotation by %.0f degrees", angle);
-#if defined(CAM_AVFOUNDATION_FOLLOWS_ROTATION)
-		FreeRDPCameraRotation *rotation = [[[FreeRDPCameraRotation alloc] init] autorelease];
-		rotation.camera = camera;
-		rotation.connection = connection;
-		stream.rotation = rotation;
-		[rotation begin];
-#endif
-	}
-#endif
-#if !TARGET_OS_OSX
-	/* the other side sees the user as a person in front of them does, text readable */
-	AVCaptureConnection *video = [stream.output connectionWithMediaType:AVMediaTypeVideo];
-	if (video.supportsVideoMirroring)
-	{
-		video.automaticallyAdjustsVideoMirroring = NO;
-		video.videoMirrored = NO;
-	}
-#endif
+	const CAM_ERROR_CODE oriented = cam_avfoundation_orient(stream, camera);
+	if (oriented != CAM_ERROR_CODE_None)
+		return oriented;
+	stream.camera = camera;
 
 	stream->_rawSample = Stream_New(NULL, (size_t)stream->_width * stream->_height * 3 / 2);
 	if (!stream->_rawSample)
@@ -476,6 +497,73 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 	             object:self.session];
 }
 
+/** In the session's configuration, which has no camera now. */
+- (BOOL)addCamera:(AVCaptureDevice *)camera
+{
+	FreeRDPCameraAVFoundationModes *modes =
+	    [[[FreeRDPCameraAVFoundationModes alloc] initWithFormats:camera.formats] autorelease];
+	CMTime duration = kCMTimeInvalid;
+	AVCaptureDeviceFormat *format = [modes nearestFormatForMediaType:&_mediaType
+	                                                   frameDuration:&duration];
+	if (!format)
+	{
+		WLog_ERR(TAG, "Camera %s has no mode for the stream", camera.localizedName.UTF8String);
+		return NO;
+	}
+	NSError *error = nil;
+	AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:camera error:&error];
+	if (!input || ![self.session canAddInput:input])
+	{
+		WLog_ERR(TAG, "Unable to open camera %s: %s", camera.localizedName.UTF8String,
+		         input ? "the session does not take it" : error.localizedDescription.UTF8String);
+		return NO;
+	}
+	[self.session addInput:input];
+	if (!cam_avfoundation_configure_camera(camera, format, duration) ||
+	    (cam_avfoundation_orient(self, camera) != CAM_ERROR_CODE_None))
+	{
+		[self.session removeInput:input];
+		return NO;
+	}
+	const CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
+	WLog_INFO(TAG,
+	          "Camera %s: captures %" PRId32 "x%" PRId32 " for the stream's %" PRIu32 "x%" PRIu32,
+	          camera.localizedName.UTF8String, size.width, size.height, _width, _height);
+	self.camera = camera;
+	return YES;
+}
+
+/** Puts another camera behind the running stream, which keeps its size and its place on the
+ *  server. On the control queue.
+ *  @return NO when that camera can't be used: the one before goes on (self.camera), or, when that
+ *  one doesn't either, none and the capture has ended */
+- (BOOL)switchTo:(AVCaptureDevice *)camera
+{
+	if (_ended || [camera.uniqueID isEqualToString:self.camera.uniqueID])
+		return YES;
+	if (!camera || !camera.connected)
+		return NO;
+	AVCaptureDevice *before = [[self.camera retain] autorelease];
+	id rotation = [[self.rotation retain] autorelease];
+	self.rotation = nil;
+	self.camera = nil;
+	[self.session beginConfiguration];
+	for (AVCaptureInput *input in self.session.inputs)
+		[self.session removeInput:input];
+	const BOOL switched = [self addCamera:camera];
+	const BOOL runs = switched || [self addCamera:before];
+	[self.session commitConfiguration];
+#if defined(CAM_AVFOUNDATION_FOLLOWS_ROTATION)
+	if (@available(iOS 17.0, *))
+		[(FreeRDPCameraRotation *)rotation end];
+#endif
+	if (!runs)
+		dispatch_async(_sampleQueue, ^{
+			[self captureLost:CAM_ERROR_CODE_UnexpectedError];
+		});
+	return switched;
+}
+
 - (void)sessionInterrupted:(NSNotification *)note
 {
 	NSNumber *reason = note.userInfo[AVCaptureSessionInterruptionReasonKey];
@@ -504,17 +592,17 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 		return;
 	_stopped = YES;
 	[[NSNotificationCenter defaultCenter] removeObserver:self];
-#if defined(CAM_AVFOUNDATION_FOLLOWS_ROTATION)
-	if (@available(iOS 17.0, *))
-		[(FreeRDPCameraRotation *)self.rotation end];
-#endif
 	[self.output setSampleBufferDelegate:nil queue:NULL];
-	AVCaptureSession *session = self.session;
 	if (_controlQueue)
 		dispatch_sync(_controlQueue, ^{
 			@autoreleasepool
 			{
-				[session stopRunning];
+				_ended = YES; /* no other camera from here on */
+#if defined(CAM_AVFOUNDATION_FOLLOWS_ROTATION)
+				if (@available(iOS 17.0, *))
+					[(FreeRDPCameraRotation *)self.rotation end];
+#endif
+				[self.session stopRunning];
 			}
 		});
 	/* Drain the delegate before freeing buffers; do not capture self during deallocation. */
@@ -543,6 +631,7 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
 	[self stop];
 	[_session release];
 	[_output release];
+	[_camera release];
 	[_rotation release];
 	if (_sampleQueue)
 		dispatch_release(_sampleQueue);
@@ -558,10 +647,127 @@ static CAM_ERROR_CODE cam_avfoundation_stream_start(FreeRDPCameraAVFoundationStr
     NSMutableDictionary<NSString *, FreeRDPCameraAVFoundationStream *> *streams;
 @property(nonatomic, retain)
     NSMutableDictionary<NSString *, FreeRDPCameraAVFoundationModes *> *modes;
+#if !TARGET_OS_OSX
+/* the uniqueID of the camera behind the one the server sees */
+@property(nonatomic, copy) NSString *lens;
+- (void)lensAsked:(NSNotification *)note;
+- (void)putLens;
+- (void)lens:(NSString *)lens failedFor:(NSString *)kept;
+#endif
 @end
+
+#if !TARGET_OS_OSX
+#define CAM_AVFOUNDATION_DEVICE_ID "avf-camera"
+
+/** The camera whose modes the server is told, and the one behind it until the user picks another */
+WINPR_ATTR_NODISCARD
+static AVCaptureDevice *cam_avfoundation_default_camera(void)
+{
+	AVCaptureDevice *camera =
+	    [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+	                                       mediaType:AVMediaTypeVideo
+	                                        position:AVCaptureDevicePositionBack];
+	return camera ? camera : [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+}
+
+/** What the server calls the device's one camera. The cameras' own names change with the pick. */
+WINPR_ATTR_NODISCARD
+static const char *cam_avfoundation_device_name(void)
+{
+	struct utsname system = WINPR_C_ARRAY_INIT;
+	if ((uname(&system) == 0) && (strncmp(system.machine, "iPad", 4) == 0))
+		return "iPad Camera";
+	return "iPhone Camera";
+}
+#endif
+
 @implementation FreeRDPCameraAVFoundation
+{
+	dispatch_queue_t _lensQueue;
+}
+
+- (instancetype)init
+{
+	self = [super init];
+	if (!self)
+		return nil;
+	_lensQueue = dispatch_queue_create("org.freerdp.camera.lens", DISPATCH_QUEUE_SERIAL);
+	if (!_lensQueue)
+	{
+		[self release];
+		return nil;
+	}
+	return self;
+}
+
+#if !TARGET_OS_OSX
+/** On the application's thread: a switch takes some 100 ms, so it is done on a queue. */
+- (void)lensAsked:(NSNotification *)note
+{
+	if (![note.object isKindOfClass:[NSString class]])
+		return;
+	@synchronized(self)
+	{
+		self.lens = note.object;
+	}
+	[self putLens];
+}
+
+/** Makes the running stream, if there is one, capture the picked camera. */
+- (void)putLens
+{
+	dispatch_async(_lensQueue, ^{
+		@autoreleasepool
+		{
+			NSString *lens = nil;
+			FreeRDPCameraAVFoundationStream *stream = nil;
+			@synchronized(self)
+			{
+				lens = [[self.lens retain] autorelease];
+				stream = [[self.streams[@CAM_AVFOUNDATION_DEVICE_ID] retain] autorelease];
+			}
+			/* without a stream the next one starts with it */
+			if (!stream)
+				return;
+			AVCaptureDevice *camera = [AVCaptureDevice deviceWithUniqueID:lens];
+			__block BOOL switched = NO;
+			__block NSString *kept = nil;
+			dispatch_sync(stream->_controlQueue, ^{
+				switched = [stream switchTo:camera];
+				kept = [stream.camera.uniqueID copy];
+			});
+			if (!switched)
+				[self lens:lens failedFor:kept];
+			[kept release];
+		}
+	});
+}
+
+/** The application tells the user; a camera that goes on is the picked one again, unless the user
+ *  picked another meanwhile. */
+- (void)lens:(NSString *)lens failedFor:(NSString *)kept
+{
+	WLog_WARN(TAG, "Camera %s can't be used, %s", lens.UTF8String,
+	          kept ? "the one before goes on" : "no picture is sent");
+	@synchronized(self)
+	{
+		if (kept && [self.lens isEqualToString:lens])
+			self.lens = kept;
+	}
+	[[NSNotificationCenter defaultCenter]
+	    postNotificationName:@RDPECAM_LENS_FAILED_NOTIFICATION
+	                  object:lens
+	                userInfo:kept ? @{ @RDPECAM_LENS_KEPT: kept } : nil];
+}
+#endif
+
 - (void)dealloc
 {
+	if (_lensQueue)
+		dispatch_release(_lensQueue);
+#if !TARGET_OS_OSX
+	[_lens release];
+#endif
 	[_cameras release];
 	[_streams release];
 	[_modes release];
@@ -582,6 +788,7 @@ static FreeRDPCameraAVFoundation *cam_avfoundation_context(ICamHal *hal)
 	return (FreeRDPCameraAVFoundation *)((CamAVFoundationHal *)hal)->context;
 }
 
+#if TARGET_OS_OSX
 /** @return the channel id of a camera: "avf-" and the FNV-1a hash of its uniqueID (Apple's
  *  id, the same across sessions and restarts), "-<n>" added for n > 0 */
 WINPR_ATTR_NODISCARD
@@ -597,6 +804,7 @@ static NSString *cam_avfoundation_device_id(NSString *uniqueID, unsigned long n)
 		return [NSString stringWithFormat:@"avf-%08X", (unsigned)hash];
 	return [NSString stringWithFormat:@"avf-%08X-%lu", (unsigned)hash, n];
 }
+#endif
 
 WINPR_ATTR_NODISCARD
 static UINT cam_avfoundation_enumerate(ICamHal *hal, ICamHalEnumCallback callback,
@@ -609,16 +817,32 @@ static UINT cam_avfoundation_enumerate(ICamHal *hal, ICamHalEnumCallback callbac
 	 * no camera access, so it asks for none (nothing captures) */
 	@autoreleasepool
 	{
-#if TARGET_OS_OSX
+#if !TARGET_OS_OSX
+		/* One camera, whichever of the device's cameras is behind it: a program on the server keeps
+		 * its picture when the user picks another. Servers enumerate at connect, and naming the
+		 * camera needs no permission. So the question comes with the first stream, when the user
+		 * opened a program that uses one. */
+		AVCaptureDevice *camera = cam_avfoundation_default_camera();
+		if (!camera)
+			return 0;
+		FreeRDPCameraAVFoundation *context = cam_avfoundation_context(hal);
+		@synchronized(context)
+		{
+			context.cameras[@CAM_AVFOUNDATION_DEVICE_ID] = camera;
+			[context.modes removeObjectForKey:@CAM_AVFOUNDATION_DEVICE_ID];
+			if (!context.lens)
+				context.lens = camera.uniqueID;
+		}
+		return (callback(ecam, channel, CAM_AVFOUNDATION_DEVICE_ID,
+		                 cam_avfoundation_device_name()) == CHANNEL_RC_OK)
+		           ? 1
+		           : 0;
+#else
 		/* Request permission when the server first enumerates cameras. */
 		if (channel && !cam_avfoundation_request_access())
 			return 0;
-#endif
-		/* iOS: servers enumerate at connect, and naming the cameras needs no permission. So the
-		 * question comes with the first stream, when the user opened a program that uses one. */
 		NSMutableArray<AVCaptureDeviceType> *types =
 		    [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
-#if TARGET_OS_OSX
 #if __MAC_OS_X_VERSION_MIN_REQUIRED >= 140000
 		[types addObject:AVCaptureDeviceTypeExternal];
 #else
@@ -628,12 +852,6 @@ static UINT cam_avfoundation_enumerate(ICamHal *hal, ICamHalEnumCallback callbac
 		else
 #endif
 			[types addObject:cam_avfoundation_legacy_external_type()];
-#endif
-#else
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 170000
-		if (@available(iOS 17.0, *))
-			[types addObject:AVCaptureDeviceTypeExternal];
-#endif
 #endif
 		AVCaptureDeviceDiscoverySession *discovery = [AVCaptureDeviceDiscoverySession
 		    discoverySessionWithDeviceTypes:types
@@ -680,6 +898,7 @@ static UINT cam_avfoundation_enumerate(ICamHal *hal, ICamHalEnumCallback callbac
 			count++;
 		}
 		return count;
+#endif
 	}
 }
 
@@ -764,8 +983,13 @@ static CAM_ERROR_CODE cam_avfoundation_stop(ICamHal *hal, const char *deviceId, 
 			return CAM_ERROR_CODE_InvalidStreamNumber;
 		FreeRDPCameraAVFoundation *context = cam_avfoundation_context(hal);
 		NSString *key = @(deviceId);
-		[context.streams[key] stop];
-		[context.streams removeObjectForKey:key];
+		FreeRDPCameraAVFoundationStream *stream = nil;
+		@synchronized(context)
+		{
+			stream = [[context.streams[key] retain] autorelease];
+			[context.streams removeObjectForKey:key];
+		}
+		[stream stop];
 		return CAM_ERROR_CODE_None;
 	}
 }
@@ -813,13 +1037,36 @@ static CAM_ERROR_CODE cam_avfoundation_start(ICamHal *hal, CameraDevice *device,
 			camera = [[context.cameras[key] retain] autorelease];
 			modes = [[context.modes[key] retain] autorelease];
 		}
-		if (!camera || !camera.connected)
+		if (!camera)
 			return CAM_ERROR_CODE_ItemNotFound;
 		CMTime duration = kCMTimeInvalid;
 		AVCaptureDeviceFormat *selected = [modes formatForMediaType:mediaType
 		                                              frameDuration:&duration];
 		if (!selected)
 			return CAM_ERROR_CODE_InvalidMediaType;
+#if !TARGET_OS_OSX
+		/* the picked camera, its closest mode: the server was told the default one's */
+		NSString *lens = nil;
+		@synchronized(context)
+		{
+			lens = [[context.lens retain] autorelease];
+		}
+		if (![camera.uniqueID isEqualToString:lens])
+		{
+			camera = [AVCaptureDevice deviceWithUniqueID:lens];
+			modes = [[[FreeRDPCameraAVFoundationModes alloc] initWithFormats:camera.formats]
+			    autorelease];
+			selected = [modes nearestFormatForMediaType:mediaType frameDuration:&duration];
+		}
+		if (!camera.connected || !selected)
+		{
+			[context lens:lens failedFor:nil];
+			return CAM_ERROR_CODE_ItemNotFound;
+		}
+#else
+		if (!camera.connected)
+			return CAM_ERROR_CODE_ItemNotFound;
+#endif
 		/* Restart after request-driven idle release; drain the old delegate before replacing it. */
 		const CAM_ERROR_CODE stopError = cam_avfoundation_stop(hal, device->deviceId, streamIndex);
 		if (stopError != CAM_ERROR_CODE_None)
@@ -835,10 +1082,18 @@ static CAM_ERROR_CODE cam_avfoundation_start(ICamHal *hal, CameraDevice *device,
 		if (error != CAM_ERROR_CODE_None)
 		{
 			[stream release];
+#if !TARGET_OS_OSX
+			[context lens:lens failedFor:nil];
+#endif
 			return error;
 		}
-		context.streams[key] = stream;
+		@synchronized(context)
+		{
+			context.streams[key] = stream;
+		}
 #if !TARGET_OS_OSX
+		/* a camera picked while this one started */
+		[context putLens];
 		/* iOS's question is still open: black pictures until it is answered, then the camera's
 		 * own, or the end of this capture. The answer is also given when it came meanwhile. */
 		if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] !=
@@ -866,7 +1121,14 @@ static CAM_ERROR_CODE cam_avfoundation_free(ICamHal *hal)
 	{
 		CamAVFoundationHal *av = (CamAVFoundationHal *)hal;
 		FreeRDPCameraAVFoundation *context = (FreeRDPCameraAVFoundation *)av->context;
-		for (FreeRDPCameraAVFoundationStream *stream in context.streams.allValues)
+		[[NSNotificationCenter defaultCenter] removeObserver:context];
+		NSArray<FreeRDPCameraAVFoundationStream *> *streams = nil;
+		@synchronized(context)
+		{
+			streams = context.streams.allValues;
+			[context.streams removeAllObjects];
+		}
+		for (FreeRDPCameraAVFoundationStream *stream in streams)
 			[stream stop];
 		av->context = NULL;
 		[context release];
@@ -900,6 +1162,17 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE avfoundation_freerdp_rdpecam_client_subsystem
 		hal->iface.RequestDrivenCapture = TRUE;
 #if !TARGET_OS_OSX
 		hal->iface.LinkRate = TRUE; /* a phone is often on a slow link */
+		const size_t prefix = strlen(RDPECAM_LENS_ARG);
+		for (int x = 1; entryPoints->args && (x < entryPoints->args->argc); x++)
+		{
+			const char *arg = entryPoints->args->argv[x];
+			if (arg && (strncmp(arg, RDPECAM_LENS_ARG, prefix) == 0) && arg[prefix])
+				context.lens = @(&arg[prefix]);
+		}
+		[[NSNotificationCenter defaultCenter] addObserver:context
+		                                         selector:@selector(lensAsked:)
+		                                             name:@RDPECAM_LENS_NOTIFICATION
+		                                           object:nil];
 #endif
 		hal->iface.Enumerate = cam_avfoundation_enumerate;
 		hal->iface.Activate = cam_avfoundation_activate;
