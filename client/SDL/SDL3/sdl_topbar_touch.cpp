@@ -73,6 +73,8 @@ namespace sdl::topbar
 				{ "Fit to the screen", { "适合屏幕", "画面に合わせる", "Adapter à l'écran" } },
 				{ "Actual size (1:1)",
 				  { "实际大小（1:1）", "実際のサイズ（1:1）", "Taille réelle (1:1)" } },
+				{ "Camera", { "摄像头", "カメラ", "Caméra" } },
+				{ "Camera: {name}", { "摄像头：{name}", "カメラ：{name}", "Caméra : {name}" } },
 				{ "Info", { "信息", "情報", "Infos" } },
 				{ "Keep the bar visible",
 				  { "始终显示工具栏", "バーを常に表示", "Garder la barre affichée" } },
@@ -232,7 +234,7 @@ namespace sdl::topbar
 			add(Action::Screens, "Screens", "display.2", _menu && (_list == List::Screens));
 		if (_state.files)
 			add(Action::Files, "Files", "folder", false);
-		add(Action::More, "More", "ellipsis.circle", _menu && (_list == List::More));
+		add(Action::More, "More", "ellipsis.circle", _menu && (_list != List::Screens));
 		return list;
 	}
 
@@ -257,6 +259,13 @@ namespace sdl::topbar
 				      screen.number });
 			return list;
 		}
+		if (_list == List::Cameras)
+		{
+			for (uint32_t x = 0; x < _state.lenses.size(); x++)
+				list.push_back(
+				    { Action::Lens, _state.lenses.at(x), {}, _state.lens == x, true, x });
+			return list;
+		}
 		Item fit{ Action::View, barWord("Fit to the screen", lang), {}, _state.fit, true };
 		list.push_back(std::move(fit));
 		list.push_back({ Action::View,
@@ -264,6 +273,14 @@ namespace sdl::topbar
 		                 {},
 		                 _state.actual,
 		                 _state.canActual });
+		if (_state.lenses.size() > 1)
+		{
+			const bool known = _state.lens && (*_state.lens < _state.lenses.size());
+			auto text = barWord(known ? "Camera: {name}" : "Camera", lang);
+			if (known)
+				replace(text, "{name}", _state.lenses.at(*_state.lens));
+			list.push_back({ Action::Cameras, std::move(text), {}, false, true });
+		}
 		list.push_back({ Action::Info, barWord("Info", lang), {}, _state.info, true });
 		list.push_back({ Action::CtrlAltDel, "Ctrl+Alt+Del", {}, false, true });
 		list.push_back({ Action::Pin, barWord("Keep the bar visible", lang), {}, _pinned, true });
@@ -342,6 +359,11 @@ namespace sdl::topbar
 			return;
 		}
 		auto list = touchList();
+		if (list.empty())
+		{
+			_menu = false;
+			return;
+		}
 		const float sides = px(tickWidth) + (2.0F * px(listPad));
 		float w = px(listWidth);
 		for (auto& item : list)
@@ -426,8 +448,13 @@ namespace sdl::topbar
 				_askedAt = now;
 				return click;
 			}
-			_menu = false;
 			_askedAt.reset();
+			if (item.action == Action::Cameras)
+			{
+				_list = List::Cameras;
+				return click;
+			}
+			_menu = false;
 			/* the view that is on already */
 			if ((item.action == Action::View) && item.on)
 				return click;

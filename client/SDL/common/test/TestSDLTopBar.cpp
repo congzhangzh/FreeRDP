@@ -606,6 +606,60 @@ static int checkWrapped()
 	return 0;
 }
 
+/* the phone's cameras: a row of More, then the list of them */
+static int checkTouchCameras()
+{
+	TopBar bar(true);
+	auto state = phoneState();
+	const auto openMore = [&]()
+	{
+		bar.setState(state);
+		upright(bar);
+		if (!bar.menuOpen())
+			tap(bar, find(bar, Action::More)->rect);
+	};
+
+	/* nothing to choose from: no row */
+	openMore();
+	for (const auto& item : bar.menuItems())
+		CHECK(item.action != Action::Cameras);
+	state.lenses = { "Back Camera" };
+	state.lens = 0;
+	openMore();
+	for (const auto& item : bar.menuItems())
+		CHECK(item.action != Action::Cameras);
+
+	state.lenses = { "Back Camera", "Front Camera", "Back Ultra Wide Camera" };
+	state.lens = 1;
+	openMore();
+	const auto* cameras = row(bar, "Camera: Front Camera");
+	CHECK(cameras && (cameras->action == Action::Cameras));
+	CHECK(tap(bar, cameras->rect).action == Action::None);
+	CHECK(bar.menuOpen() && (bar.menuItems().size() == 3));
+	CHECK(find(bar, Action::More)->on);
+	CHECK(!row(bar, "Back Camera")->on && row(bar, "Front Camera")->on);
+	const auto click = tap(bar, row(bar, "Back Ultra Wide Camera")->rect);
+	CHECK((click.action == Action::Lens) && (click.screen == 2));
+	CHECK(!bar.menuOpen());
+
+	/* the chosen one is gone: no name, nothing ticked */
+	state.lens.reset();
+	openMore();
+	cameras = row(bar, "Camera");
+	CHECK(cameras);
+	tap(bar, cameras->rect);
+	CHECK(bar.menuItems().size() == 3);
+	for (const auto& item : bar.menuItems())
+		CHECK(!item.on);
+
+	/* all gone while their list is open: it closes */
+	state.lenses.clear();
+	bar.setState(state);
+	upright(bar);
+	CHECK(!bar.menuOpen());
+	return 0;
+}
+
 /* the owner's words */
 static int checkTouchWords()
 {
@@ -622,9 +676,9 @@ static int checkTouchWords()
 			      sdl::topbar::fingerNote(pointer, Lang::En));
 	}
 	/* the same English in the connection list: the same word there */
-	for (const char* english :
-	     { "Keyboard", "Touch", "Pointer", "Screens", "Files", "More", "All screens", "main",
-	       "Fit to the screen", "Actual size (1:1)", "Info", "Keep the bar visible", "Disconnect" })
+	for (const char* english : { "Keyboard", "Touch", "Pointer", "Screens", "Files", "More",
+	                             "All screens", "main", "Fit to the screen", "Actual size (1:1)",
+	                             "Info", "Keep the bar visible", "Disconnect", "Camera" })
 	{
 		for (const auto lang : { Lang::Zh, Lang::Ja, Lang::Fr })
 		{
@@ -878,10 +932,12 @@ int TestSDLTopBar(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	for (auto* check : { checkHidden, checkShown, checkNote, checkFullscreenReveal, checkHide,
-	                     checkItems, checkDisconnect, checkScreens, checkOwnScreens, checkShortPair,
-	                     checkNarrow, checkEachWindow, checkPlaces, checkTouch, checkTouchScreens,
-	                     checkTouchHides, checkTouchFits, checkWrapped, checkTouchWords })
+	for (auto* check :
+	     { checkHidden,     checkShown,        checkNote,         checkFullscreenReveal,
+	       checkHide,       checkItems,        checkDisconnect,   checkScreens,
+	       checkOwnScreens, checkShortPair,    checkNarrow,       checkEachWindow,
+	       checkPlaces,     checkTouch,        checkTouchScreens, checkTouchHides,
+	       checkTouchFits,  checkTouchCameras, checkWrapped,      checkTouchWords })
 	{
 		const int rc = check();
 		if (rc != 0)

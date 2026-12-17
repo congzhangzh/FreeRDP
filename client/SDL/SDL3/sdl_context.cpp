@@ -3119,6 +3119,16 @@ void SdlContext::topBarState()
 #if defined(SDL_PLATFORM_IOS)
 	state.files = sdl::ios::filesState() != sdl::ios::FilesState::Hidden;
 	state.copying = sdl::ios::filesBusy();
+	if (state.camera)
+	{
+		const auto now = sdl::ios::cameraLens();
+		for (const auto& lens : sdl::ios::cameraLenses())
+		{
+			if (lens.id == now)
+				state.lens = static_cast<uint32_t>(state.lenses.size());
+			state.lenses.push_back(lens.name);
+		}
+	}
 #endif
 	if (auto* host = topBarHost())
 	{
@@ -3409,6 +3419,17 @@ bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
 			WLog_Print(_log, WLOG_INFO, "top bar: files");
 			sdl::ios::filesMenu();
 			return true;
+		case Action::Lens:
+		{
+			const auto& lenses = sdl::ios::cameraLenses();
+			if (click.screen < lenses.size())
+			{
+				const auto lens = lenses.at(click.screen);
+				WLog_Print(_log, WLOG_INFO, "top bar: camera %s", lens.name.c_str());
+				sdl::ios::pickLens(lens.id);
+			}
+			return true;
+		}
 #endif
 		case Action::Screen:
 		{

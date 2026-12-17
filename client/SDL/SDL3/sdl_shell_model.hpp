@@ -102,6 +102,9 @@ namespace sdl::shell
 		bool sound = true;
 		bool microphone = false;
 		bool camera = false;
+		/** which of the phone's cameras the server's one is (iOS's uniqueID), empty for the back
+		 * one: the editor's pick, or the last one of the session's bar */
+		std::string lens;
 		/** "(default)", or a FreeRDP log level: OFF FATAL ERROR WARN INFO DEBUG TRACE */
 		std::string logLevel = "(default)";
 		bool rememberPassword = true;
@@ -218,14 +221,18 @@ namespace sdl::shell
 	                                            const std::string& password);
 
 	/** A bookmark as text fields with the desktop's names (name, host, port, user, domain, pin,
-	 * transport, gfx, gfx_order, stats, clipboard, sound, microphone, camera, log_level,
-	 * remember_password, screen, finger; "true"/"false" for the switches), for the platform's own
-	 * store: no JSON library needed. The password is never one. */
+	 * transport, gfx, gfx_order, stats, clipboard, sound, microphone, camera, camera_lens,
+	 * log_level, remember_password, screen, finger; "true"/"false" for the switches), for the
+	 * platform's own store: no JSON library needed. The password is never one. */
 	using Fields = std::map<std::string, std::string>;
 	[[nodiscard]] Fields fieldsOf(const Bookmark& bookmark);
 	/** false if there is no host; a damaged port, pin, mode or codec list falls back to its
 	 * default (a bookmark saved before the codec list gets the Default order) */
 	[[nodiscard]] bool fromFields(const Fields& fields, Bookmark& bookmark);
+
+	/** Whether a camera's uniqueID can stand in the command line: no comma, quote or control
+	 * character */
+	[[nodiscard]] bool lensIsGood(const std::string& id);
 
 	/** The log levels the editor offers, "(default)" first (the desktop's LOG_LEVELS) */
 	[[nodiscard]] const std::vector<std::string>& logLevels();

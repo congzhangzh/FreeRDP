@@ -1,4 +1,4 @@
-/* The iPhone app's words: written by make-strings.v5.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v6.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "未保存の変更が 1 件";
 "About" = "このアプリについて";
@@ -35,6 +35,7 @@
 "New" = "新規";
 "No codec is ticked: tick at least one, or choose Default order." = "コーデックが一つもチェックされていません。少なくとも一つチェックするか、「既定の順序」を選んでください。";
 "Not a SHA-256: it takes 64 hex digits" = "SHA-256ではありません。16進数64桁が必要です";
+"Not connected" = "接続されていません";
 "Not saved yet" = "まだ保存されていません";
 "OK" = "OK";
 "Only the first ticked HEVC form is offered to the server." = "サーバーに示すのは、最初にチェックした HEVC 形式だけです。";
@@ -60,5 +61,6 @@
 "Trust and remember" = "信頼して保存";
 "Trust this server?" = "このサーバーを信頼しますか？";
 "User" = "ユーザー";
+"Which camera" = "使うカメラ";
 "Your password was not sent." = "パスワードは送信されていません。";
 "{count} unsaved changes" = "未保存の変更が {count} 件";

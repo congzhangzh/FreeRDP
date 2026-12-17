@@ -104,6 +104,25 @@ namespace sdl::ios
 	 * session wants the camera and iOS does not allow it. sdl_ios_camera.mm, main thread. */
 	void watchCamera();
 
+	/** One of the phone's cameras: iOS's uniqueID and its name in the device's language */
+	struct CameraLens
+	{
+		std::string id;
+		std::string name;
+	};
+	/** The cameras there are now, the one used without a choice (the back one) first. All of these
+	 * on the main thread. */
+	[[nodiscard]] const std::vector<CameraLens>& cameraLenses();
+	/** The camera the running session sends (its uniqueID), empty without one */
+	[[nodiscard]] std::string cameraLens();
+	/** A session starts that sends this one */
+	void startLens(const std::string& id);
+	/** The user picked another one in the session: the picture changes, the server's camera stays.
+	 * Kept in the session's saved connection. */
+	void pickLens(const std::string& id);
+	/** That choice in the running session's saved connection, as rememberScreen */
+	void rememberLens(const std::string& id);
+
 	enum class Answer
 	{
 		None, /* not yet */

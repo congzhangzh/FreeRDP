@@ -286,6 +286,8 @@ static int checkArgs()
 	CHECK(!has(a, "/sound"));
 	CHECK(has(a, "/microphone"));
 	CHECK(has(a, "/dvc:rdpecam") == thisBuild().camera);
+	b.lens = "built-in_video:1";
+	CHECK(has(args(b, "pw"), "/dvc:rdpecam,lens:built-in_video:1") == thisBuild().camera);
 	CHECK(has(a, "/log-level:DEBUG"));
 	CHECK(has(a, "/sdl-screen:2") && !has(a, "/sdl-screen:all"));
 	return 0;
@@ -411,6 +413,7 @@ static int checkFields()
 	a.clipboard = false;
 	a.microphone = true;
 	a.camera = true;
+	a.lens = "com.apple.avfoundation.avcapturedevice.built-in_video:1";
 	a.logLevel = "WARN";
 	a.rememberPassword = false;
 	a.screen = 2;
@@ -431,6 +434,7 @@ static int checkFields()
 	CHECK(back.transport == Transport::TcpUdp);
 	CHECK(back.domain == "LAB");
 	CHECK(back.stats && !back.clipboard && back.sound && back.microphone && back.camera);
+	CHECK((back.lens == a.lens) && (fields.at("camera_lens") == a.lens));
 	CHECK(back.logLevel == "WARN");
 	CHECK(!back.rememberPassword);
 	CHECK((back.screen == 2) && (fields.at("screen") == "2"));
@@ -453,6 +457,12 @@ static int checkFields()
 	CHECK(back.logLevel == "(default)");
 	CHECK(back.rememberPassword);
 	CHECK(back.screen == 0);
+	CHECK(back.lens.empty());
+	for (const char* bad : { "a,b", "a\"b", "a\nb" })
+	{
+		CHECK(fromFields({ { "host", "h" }, { "camera_lens", bad } }, back));
+		CHECK(back.lens.empty());
+	}
 	CHECK(!back.pointer);
 	for (const char* bad : { "0", "17", "two", "1,2" })
 	{

@@ -491,6 +491,7 @@ struct EditorView: View {
 		("remember_password", "Remember it in the system keyring"), ("pin", "Certificate"),
 		("gfx_order", "Graphics codec"), ("stats", "Show live stats"), ("clipboard", "Clipboard"),
 		("sound", "Play remote sound here"), ("microphone", "Microphone"), ("camera", "Camera"),
+		("camera_lens", "Which camera"),
 		("transport", "Transport"), ("log_level", "Log level"),
 	]
 
@@ -522,6 +523,13 @@ struct EditorView: View {
 
 	func flag(_ key: String) -> Binding<Bool> {
 		Binding(get: { fields[key] == "true" }, set: { fields[key] = $0 ? "true" : "false" })
+	}
+
+	/* no choice is the first one */
+	func lens(_ first: String) -> Binding<String> {
+		Binding(
+			get: { (fields["camera_lens"] ?? "").isEmpty ? first : fields["camera_lens"]! },
+			set: { fields["camera_lens"] = ($0 == first) && (saved["camera_lens"] ?? "").isEmpty ? "" : $0 })
 	}
 
 	var pinIsGood: Bool {
@@ -700,6 +708,18 @@ struct EditorView: View {
 			Toggle(T("Microphone"), isOn: flag("microphone"))
 			if FRDPShellBridge.hasCamera() {
 				Toggle(T("Camera"), isOn: flag("camera"))
+				let lenses = FRDPShellBridge.cameraLenses()
+				if fields["camera"] == "true", lenses.count > 1, let first = lenses[0]["id"] {
+					let chosen = lens(first)
+					Picker(T("Which camera"), selection: chosen) {
+						ForEach(lenses, id: \.self) { camera in
+							Text(camera["name"] ?? "").tag(camera["id"] ?? "")
+						}
+						if !lenses.contains(where: { $0["id"] == chosen.wrappedValue }) {
+							Text(T("Not connected")).tag(chosen.wrappedValue)
+						}
+					}
+				}
 			}
 		}
 	}

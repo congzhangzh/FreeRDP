@@ -67,6 +67,9 @@ typedef NSDictionary<NSString *, NSString *> FRDPFields;
 
 /** Whether this build can send the phone's cameras to the remote desktop */
 + (BOOL)hasCamera NS_SWIFT_NAME(hasCamera());
+/** The phone's cameras: each one's "id" (the field "camera_lens") and "name" (iOS's own), the one
+ *  used without a choice first */
++ (NSArray<FRDPFields *> *)cameraLenses NS_SWIFT_NAME(cameraLenses());
 
 /** The transport modes (their words: auto, quic, tcp+udp, tcp), and for each its name, its gray
  *  help line and why this build refuses it ("" when it does not), in the user's language */

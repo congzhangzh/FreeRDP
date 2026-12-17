@@ -31,6 +31,8 @@
 #include <set>
 #include <sstream>
 
+#include <freerdp/channels/rdpecam.h>
+
 namespace sdl::shell
 {
 	using sdl::view::Finger;
@@ -959,10 +961,19 @@ namespace sdl::shell
 		if (bookmark.microphone)
 			out.emplace_back("/microphone");
 		if (bookmark.camera && thisBuild().camera)
-			out.emplace_back("/dvc:rdpecam");
+			out.push_back("/dvc:rdpecam" + (bookmark.lens.empty()
+			                                    ? std::string()
+			                                    : "," RDPECAM_LENS_ARG + bookmark.lens));
 		if (bookmark.logLevel != "(default)")
 			out.push_back("/log-level:" + bookmark.logLevel);
 		return out;
+	}
+
+	bool lensIsGood(const std::string& id)
+	{
+		return std::none_of(
+		    id.begin(), id.end(), [](char c)
+		    { return (static_cast<unsigned char>(c) < 0x20) || (c == ',') || (c == '"'); });
 	}
 
 	Fields fieldsOf(const Bookmark& bookmark)
@@ -983,6 +994,7 @@ namespace sdl::shell
 			     { "sound", yes(bookmark.sound) },
 			     { "microphone", yes(bookmark.microphone) },
 			     { "camera", yes(bookmark.camera) },
+			     { "camera_lens", bookmark.lens },
 			     { "log_level", bookmark.logLevel },
 			     { "remember_password", yes(bookmark.rememberPassword) },
 			     { "screen", sdl::view::screenWord(bookmark.screen) },
@@ -1021,6 +1033,8 @@ namespace sdl::shell
 		flag("sound", out.sound);
 		flag("microphone", out.microphone);
 		flag("camera", out.camera);
+		if (lensIsGood(get("camera_lens")))
+			out.lens = get("camera_lens");
 		flag("remember_password", out.rememberPassword);
 		const auto level = get("log_level");
 		const auto& levels = logLevels();

@@ -89,6 +89,8 @@ namespace sdl::topbar
 		Finger,   /**< one finger is a touch <-> slides the pointer */
 		Files,    /**< the phone's files for the server, and back */
 		More,     /**< opens the list of the rest */
+		Cameras,  /**< a row of that list: opens the list of the phone's cameras */
+		Lens,     /**< a camera of that list picked (Click::screen, its place in State::lenses) */
 		Handle,   /**< the hidden bar's: shows it */
 		Text      /**< a line of words, nothing to press */
 	};
@@ -100,7 +102,8 @@ namespace sdl::topbar
 		Rect rect;
 		bool on = false;     /**< drawn as switched on */
 		bool enabled = true; /**< a click does something */
-		uint32_t screen = 0; /**< Action::Screen: the screen's number, 0 = all of them */
+		uint32_t screen = 0; /**< Action::Screen: the screen's number, 0 = all of them;
+		                        Action::Lens: the camera's place in State::lenses */
 		/** The touch bar's: an SF Symbol's name, empty for none */
 		std::string icon = {};
 		bool danger = false;                 /**< it ends something */
@@ -133,6 +136,9 @@ namespace sdl::topbar
 		bool canActual = false; /**< 1:1 is larger than fit */
 		bool files = false;     /**< there is something to do with files */
 		bool copying = false;   /**< a file is being copied: Disconnect asks first */
+		/** the names of the cameras to choose from, none without the session's camera */
+		std::vector<std::string> lenses;
+		std::optional<uint32_t> lens; /**< the one the server gets now */
 	};
 
 	/** The width of a text in the window's pixels */
@@ -224,7 +230,8 @@ namespace sdl::topbar
 		enum class List
 		{
 			Screens,
-			More
+			More,
+			Cameras
 		};
 
 		void close();

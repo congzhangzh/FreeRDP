@@ -363,6 +363,14 @@ FRDPFields *rowFields(const sdl::shell::CodecRow &row)
 	return sdl::shell::thisBuild().camera ? YES : NO;
 }
 
++ (NSArray<FRDPFields *> *)cameraLenses
+{
+	NSMutableArray *out = [NSMutableArray array];
+	for (const auto &lens : sdl::ios::cameraLenses())
+		[out addObject:@{ @"id": ns(lens.id), @"name": ns(lens.name) }];
+	return out;
+}
+
 + (NSArray<NSString *> *)transportModes
 {
 	NSMutableArray *out = [NSMutableArray array];
@@ -421,7 +429,13 @@ FRDPFields *rowFields(const sdl::shell::CodecRow &row)
 		askMicrophone();
 	/* iOS's own question about the camera comes when a program in the session first uses it */
 	if (b.camera)
+	{
+		const auto &lenses = sdl::ios::cameraLenses();
+		if (b.lens.empty() && !lenses.empty())
+			b.lens = lenses.front().id;
 		sdl::ios::watchCamera();
+	}
+	sdl::ios::startLens(b.camera ? b.lens : "");
 	state().args = sdl::shell::args(b, str(password));
 	state().title = sdl::shell::title(b);
 	state().codecs = rows;
@@ -525,6 +539,11 @@ void sdl::ios::rememberScreen(uint32_t screen)
 void sdl::ios::rememberFinger(bool pointer)
 {
 	remember([pointer](Bookmark &have) { return std::exchange(have.pointer, pointer) != pointer; });
+}
+
+void sdl::ios::rememberLens(const std::string &id)
+{
+	remember([&id](Bookmark &have) { return std::exchange(have.lens, id) != id; });
 }
 
 namespace

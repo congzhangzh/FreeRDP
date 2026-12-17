@@ -1,4 +1,4 @@
-/* The iPhone app's words: written by make-strings.v5.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v6.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "1 处更改未保存";
 "About" = "关于";
@@ -35,6 +35,7 @@
 "New" = "新建";
 "No codec is ticked: tick at least one, or choose Default order." = "没有勾选任何编解码器：请至少勾选一个，或选择“默认顺序”。";
 "Not a SHA-256: it takes 64 hex digits" = "不是 SHA-256：需要 64 位十六进制数字";
+"Not connected" = "未连接";
 "Not saved yet" = "尚未保存";
 "OK" = "确定";
 "Only the first ticked HEVC form is offered to the server." = "只会向服务器提供第一个勾选的 HEVC 格式。";
@@ -60,5 +61,6 @@
 "Trust and remember" = "信任并记住";
 "Trust this server?" = "信任这台服务器吗？";
 "User" = "用户";
+"Which camera" = "使用哪个摄像头";
 "Your password was not sent." = "密码没有发送。";
 "{count} unsaved changes" = "{count} 处更改未保存";
