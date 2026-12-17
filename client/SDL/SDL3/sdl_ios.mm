@@ -20,12 +20,16 @@
 
 #include "sdl_ios.hpp"
 #include "sdl_key_row.hpp"
+#include "sdl_phone_mouse.hpp"
 #include "sdl_utils.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <tuple>
 
+#import <GameController/GameController.h>
+#import <UIKit/UIGestureRecognizerSubclass.h>
 #import <UIKit/UIKit.h>
 
 /* SDL has no text input property for these: its text field is found in its own view and
@@ -171,19 +175,187 @@ void sdl::ios::keyRowLit(uint32_t lit)
 	[keyRow showLit:lit];
 }
 
-sdl::ios::Mouse sdl::ios::mouse()
+bool sdl::ios::phone()
 {
-	if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone)
-		return Mouse::Pointer;
-	return UIAccessibilityIsAssistiveTouchRunning() ? Mouse::Fingers : Mouse::Moves;
+	return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+}
+
+static void mouseTold(sdl::mouse::Told what, double a, double b)
+{
+	std::ignore = sdl_push_user_event(SDL_EVENT_USER_MOUSE, static_cast<int>(what),
+	                                  static_cast<int>(std::lround(a * 64.0)),
+	                                  static_cast<int>(std::lround(b * 64.0)));
+}
+
+static void tellLock(UIScene *scene) API_AVAILABLE(ios(14.0))
+{
+	UIPointerLockState *state = scene.pointerLockState;
+	mouseTold(sdl::mouse::Told::Locked, state ? (state.locked ? 1 : 0) : -1, 0);
+}
+
+static UIWindow *uiWindow(SDL_Window *window)
+{
+	return (__bridge UIWindow *)SDL_GetPointerProperty(
+	    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr);
+}
+
+/* The places of iOS's pointer. SDL has them too, but keeps them to itself in its relative mode and
+ * never tells that the pointer left. */
+@interface FRDPPointerWatch : NSObject <UIGestureRecognizerDelegate>
+@end
+
+/* a press of iOS's pointer that is no finger: it ends the hover, its place goes on here. It never
+ * recognizes anything, the view gets its touches as ever. */
+@interface FRDPPointerPress : UIGestureRecognizer
+@end
+
+@implementation FRDPPointerPress
+- (void)tell:(NSSet<UITouch *> *)touches
+{
+	const CGPoint p = [touches.anyObject locationInView:self.view];
+	mouseTold(sdl::mouse::Told::Hover, p.x, p.y);
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
+{
+	[self tell:touches];
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
+{
+	[self tell:touches];
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
+{
+	[self tell:touches];
+	mouseTold(sdl::mouse::Told::HoverEnd, 0, 0);
+	self.state = UIGestureRecognizerStateFailed;
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
+{
+	mouseTold(sdl::mouse::Told::HoverEnd, 0, 0);
+	self.state = UIGestureRecognizerStateFailed;
+}
+@end
+
+@implementation FRDPPointerWatch
+- (void)hover:(UIHoverGestureRecognizer *)recognizer
+{
+	const CGPoint p = [recognizer locationInView:recognizer.view];
+	switch (recognizer.state)
+	{
+		case UIGestureRecognizerStateBegan:
+		case UIGestureRecognizerStateChanged:
+			mouseTold(sdl::mouse::Told::Hover, p.x, p.y);
+			break;
+		case UIGestureRecognizerStateEnded:
+		case UIGestureRecognizerStateCancelled:
+			mouseTold(sdl::mouse::Told::HoverEnd, 0, 0);
+			break;
+		default:
+			break;
+	}
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)one
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other
+{
+	return YES;
+}
+
+- (void)lockChanged:(NSNotification *)note
+{
+	if (@available(iOS 14.0, *))
+		tellLock(note.userInfo[UIPointerLockStateSceneUserInfoKey]);
+}
+@end
+
+/* iOS gives a mouse's movements to one block, SDL's, which drops them outside its relative mode.
+ * Ours goes in front of it and adds them up for the main thread. */
+static std::atomic<int64_t> movedSum{ 0 };
+
+static void watchMovements() API_AVAILABLE(ios(14.0))
+{
+	static NSMapTable<GCMouse *, id> *ours = [NSMapTable weakToStrongObjectsMapTable];
+	for (GCMouse *mouse in GCMouse.mice)
+	{
+		GCMouseMoved sdl = mouse.mouseInput.mouseMovedHandler;
+		if (!sdl || (sdl == [ours objectForKey:mouse]))
+			continue;
+		GCMouseMoved both = ^(GCMouseInput *input, float x, float y) {
+			/* 1/64 of a point; told once the last one is read, or a screen's width is together */
+			const auto by = static_cast<int64_t>(std::lround(std::hypot(x, y) * 64.0F));
+			if ((by > 0) && (movedSum.fetch_add(by) == 0))
+				dispatch_async(dispatch_get_main_queue(), ^{
+					mouseTold(sdl::mouse::Told::Moved,
+					          static_cast<double>(movedSum.exchange(0)) / 64.0, 0);
+				});
+			sdl(input, x, y);
+		};
+		mouse.mouseInput.mouseMovedHandler = both;
+		[ours setObject:mouse.mouseInput.mouseMovedHandler forKey:mouse];
+	}
+}
+
+void sdl::ios::watchMouse(SDL_Window *window)
+{
+	UIWindow *uiwindow = uiWindow(window);
+	UIView *view = uiwindow.rootViewController.view;
+	if (!view)
+		return;
+	static FRDPPointerWatch *watch = nil;
+	static __weak UIView *watched = nil;
+	if (@available(iOS 14.0, *))
+	{
+		if (!watch)
+		{
+			watch = [[FRDPPointerWatch alloc] init];
+			[NSNotificationCenter.defaultCenter addObserver:watch
+			                                       selector:@selector(lockChanged:)
+			                                           name:UIPointerLockStateDidChangeNotification
+			                                         object:nil];
+		}
+		if (watched != view)
+		{
+			watched = view;
+			auto *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:watch
+			                                                        action:@selector(hover:)];
+			auto *press = [[FRDPPointerPress alloc] initWithTarget:nil action:nil];
+			press.allowedTouchTypes = @[@(UITouchTypeIndirectPointer)];
+			for (UIGestureRecognizer *one in @[hover, press])
+			{
+				one.delegate = watch;
+				one.cancelsTouchesInView = NO;
+				one.delaysTouchesEnded = NO;
+				[view addGestureRecognizer:one];
+			}
+		}
+		watchMovements();
+		UIWindowScene *scene = uiwindow.windowScene;
+		if (uiwindow.rootViewController.prefersPointerLocked && !scene.pointerLockState.locked)
+		{
+			[uiwindow.rootViewController setNeedsUpdateOfPrefersPointerLocked];
+			/* iOS tells a change only: a lock it does not give is asked after */
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),
+			               dispatch_get_main_queue(), ^{
+				               tellLock(scene);
+			               });
+		}
+	}
+}
+
+void sdl::ios::pointerStyleChanged(SDL_Window *window)
+{
+	for (id<UIInteraction> one in uiWindow(window).rootViewController.view.interactions)
+	{
+		if ([one isKindOfClass:[UIPointerInteraction class]])
+			[static_cast<UIPointerInteraction *>(one) invalidate];
+	}
 }
 
 std::string sdl::ios::rawKeyboard(SDL_Window *window)
 {
 	if (!window)
 		return {};
-	auto *uiwindow = (__bridge UIWindow *)SDL_GetPointerProperty(
-	    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr);
+	UIWindow *uiwindow = uiWindow(window);
 	if (!uiwindow)
 		return {};
 	UITextField *field = sdlTextField(uiwindow.rootViewController.view);

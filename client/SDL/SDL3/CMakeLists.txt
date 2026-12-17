@@ -40,6 +40,8 @@ set(SRCS
     sdl_drawn_pointer.hpp
     sdl_key_row.cpp
     sdl_key_row.hpp
+    sdl_phone_mouse.cpp
+    sdl_phone_mouse.hpp
     sdl_touch.hpp
     sdl_pointer.cpp
     sdl_pointer.hpp

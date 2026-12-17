@@ -364,6 +364,10 @@ class EventWatch
 						                      (windowEvent.user.code % 2) != 0))
 							throw ErrorMsg{ -1, windowEvent.type, "sdl->keyRowTouch" };
 						break;
+					case SDL_EVENT_USER_MOUSE:
+						if (!sdl->mouseTold(windowEvent.user))
+							throw ErrorMsg{ -1, windowEvent.type, "sdl->mouseTold" };
+						break;
 					case SDL_EVENT_USER_SCREENS:
 						sdl->screenListChanged();
 						break;

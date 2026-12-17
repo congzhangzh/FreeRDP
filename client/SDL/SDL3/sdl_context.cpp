@@ -2439,8 +2439,8 @@ void SdlContext::placePointer(SdlWindow& window)
 	}
 	/* hidden by the server's word only: one that told nothing yet has a pointer all the same */
 	const bool hidden = _cursorTold && (_cursorType == CURSOR_NULL);
-	if (((_finger != sdl::view::Finger::Pointer) && !_mouseSlides) || hidden || !gdi ||
-	    (window.id() != _pointerWindow))
+	const bool shows = !_mouseSystem && ((_finger == sdl::view::Finger::Pointer) || _mouseOwn);
+	if (!shows || hidden || !gdi || (window.id() != _pointerWindow))
 	{
 		window.setPointer(nullptr, pixelFormat(), {});
 		return;
@@ -2558,6 +2558,8 @@ SDL_Point SdlContext::pointerPlace(SDL_WindowID id)
 bool SdlContext::fingerTick()
 {
 	_fingerDue = 0;
+	if (!runMouse(_mouse.tick(SDL_GetTicks())))
+		return false;
 	const auto actions = _touchGestures.tick(SDL_GetTicks());
 	if (isConnected() &&
 	    (!SdlTouch::run(this, _pointerWindow, actions) || !_input.repeatTick(SDL_GetTicks())))
@@ -2572,6 +2574,9 @@ void SdlContext::fingerSchedule()
 	const auto repeat = _input.repeatDue();
 	if (repeat && (!due || (*repeat < *due)))
 		due = repeat;
+	const auto mouse = _mouse.deadline();
+	if (mouse && (!due || (*mouse < *due)))
+		due = mouse;
 	if (!due || ((_fingerDue != 0) && (_fingerDue <= *due)))
 		return;
 	const uint64_t now = SDL_GetTicks();
@@ -2617,52 +2622,281 @@ void SdlContext::mouseChanged()
 {
 #if defined(SDL_PLATFORM_IOS)
 	auto* window = overlayWindow();
-	if (!window)
+	if (!window || !sdl::ios::phone())
 		return;
-	const auto kind = sdl::ios::mouse();
-	const bool slides = SDL_HasMouse() && (kind == sdl::ios::Mouse::Moves);
-	_mouseFingers = kind == sdl::ios::Mouse::Fingers;
-	if (slides == _mouseSlides)
-		return;
-	/* SDL tells an iPhone's mouse only in its relative mode */
-	if (!SDL_SetWindowRelativeMouseMode(window->window(), slides))
-		WLog_Print(_log, WLOG_WARN, "mouse: relative mode: %s", SDL_GetError());
-	_mouseSlides = slides;
-	_mouseMoved = false;
-	_mousePressed = false;
-	WLog_Print(_log, WLOG_INFO, "mouse: %s",
-	           slides ? "here, it slides the drawn pointer"
-	                  : (_mouseFingers ? "AssistiveTouch makes touches of it" : "gone"));
-	if (isConnected())
-		drawPointer();
+	_mousePhone = true;
+	sdl::ios::watchMouse(window->window());
+	if (SDL_HasMouse() != _mouseHere)
+	{
+		_mouseHere = SDL_HasMouse();
+		_mouse.here(_mouseHere);
+		_mouseFingers.clear();
+		WLog_Print(_log, WLOG_INFO, "mouse: %s", _mouseHere ? "here" : "gone");
+	}
+	showMouse();
 #endif
 }
 
-bool SdlContext::slidesMouse(const SDL_MouseMotionEvent& ev, bool& rc)
+void SdlContext::showMouse()
 {
-	if (!_mouseSlides)
-		return false;
-	rc = true;
-	auto* window = getWindowForId(ev.windowID);
-	if (!window)
-		window = overlayWindow();
+	auto* window = overlayWindow();
+	if (!_mousePhone || !window)
+		return;
+	if (_mouseSaid != _mouse.way())
+	{
+		_mouseSaid = _mouse.way();
+		WLog_Print(_log, WLOG_INFO, "mouse: it comes as %s", sdl::mouse::word(_mouseSaid).c_str());
+	}
+	if (const auto& pair = _mouse.pair(); pair && (!_mousePair || (*_mousePair != pair->together)))
+	{
+		_mousePair = pair->together;
+		if (!pair->together)
+			WLog_Print(_log, WLOG_INFO, "mouse: a press came as a button only");
+		else
+			WLog_Print(_log, WLOG_INFO,
+			           "mouse: a press came as a button and as a finger, the %s first, %" PRIu64
+			           " ms apart: one press",
+			           pair->buttonFirst ? "button" : "finger", pair->apart);
+	}
+	/* SDL asks iOS for the lock, and tells the movements, in its relative mode only. There it
+	 * keeps the places to itself. */
+	if (_mouse.wantsLock() != _mouseRelative)
+	{
+		_mouseRelative = _mouse.wantsLock();
+		if (!SDL_SetWindowRelativeMouseMode(window->window(), _mouseRelative))
+			WLog_Print(_log, WLOG_WARN, "mouse: relative mode: %s", SDL_GetError());
+#if defined(SDL_PLATFORM_IOS)
+		sdl::ios::watchMouse(window->window());
+#endif
+	}
+	const bool system = _mouse.systemPointer();
+	const bool own = _mouse.ownPointer();
+	if (!_mouse.here() || own)
+	{
+		_mouseAt.reset();
+		if (_barStrip > 0.0F)
+			_zoomDirty = window->id();
+		_barStrip = 0.0F;
+	}
+	if ((system == _mouseSystem) && (own == _mouseOwn))
+		return;
+	_mouseSystem = system;
+	_mouseOwn = own;
+	WLog_Print(_log, WLOG_INFO, "mouse: the pointer shown is %s",
+	           system ? "the system's" : (own ? "the client's" : "the finger's"));
+	/* SDL hides the system's over its view with its own cursor */
+	if (system || (_finger != sdl::view::Finger::Pointer))
+		std::ignore = SDL_ShowCursor();
+	else
+		std::ignore = SDL_HideCursor();
+#if defined(SDL_PLATFORM_IOS)
+	sdl::ios::pointerStyleChanged(window->window());
+#endif
+	drawPointer();
+}
+
+void SdlContext::mouseEdge(SdlWindow& window, const sdl::view::Point& at, bool left)
+{
+	const auto gdi = context()->gdi;
+	if (!gdi || !useLocalScale())
+		return;
+	const float density = SDL_GetWindowPixelDensity(window.window());
+	const float d = (density > 0.0F) ? density : 1.0F;
+	constexpr float thumb = 60.0F;
+	const float band = thumb * d;
+	const auto size = fitSize(window);
+	const auto width = static_cast<float>(size.width);
+	const auto height = static_cast<float>(size.height);
+	const sdl::view::Point was = _mouseAt.value_or(sdl::view::Point{ width / 2, height / 2 });
+	sdl::view::Point now{ at.x * d, at.y * d };
+	_mouseAt = now;
+
+	float strip = 0.0F;
+	int h = 0;
+	SDL_Rect safe = {};
+	if (SDL_GetWindowSafeArea(window.window(), &safe) &&
+	    SDL_GetWindowSize(window.window(), nullptr, &h))
+		strip = static_cast<float>(h - safe.y - safe.h) * d;
+	if (left)
+	{
+		/* it went on over an edge, to where iOS does not tell it */
+		if ((strip > 0.0F) && (now.y > height - strip - (band / 2)) && (_barStrip != strip))
+		{
+			WLog_Print(_log, WLOG_INFO, "mouse: gone at the home bar, the picture goes above it");
+			_barStrip = strip;
+			_zoomDirty = window.id();
+		}
+		const auto over = [band](float v, float end, float more)
+		{
+			if (v < band / 2)
+				return 0.0F;
+			return (v > end - more - (band / 2)) ? end : v;
+		};
+		now = { over(now.x, width, 0.0F), over(now.y, height, strip) };
+	}
+	else if ((_barStrip > 0.0F) && (now.y < height - _barStrip - (2 * band)))
+	{
+		_barStrip = 0.0F;
+		_zoomDirty = window.id();
+	}
+	const auto part =
+	    viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height)).size;
+	if (_zoom.edge(wholeFit(window, part), part, size, was, now, band))
+		_zoomDirty = window.id();
+}
+
+bool SdlContext::mouseAct(const sdl::mouse::Action& action)
+{
+	using Kind = sdl::mouse::Action::Kind;
+	auto* window = overlayWindow();
 	if (!window)
 		return true;
-	if (!_mouseMoved)
-		WLog_Print(_log, WLOG_INFO, "mouse: the first move");
-	_mouseMoved = true;
-	/* the moves are in points, the picture's place in pixels */
-	const float density = SDL_GetWindowPixelDensity(window->window());
-	const float d = (density > 0.0F) ? density : 1.0F;
-	std::ignore = pointerPlace(window->id());
-	slidePointer(window->id(), { ev.xrel * d, ev.yrel * d });
-	const auto p = pointerPlace(window->id());
-	rc = sdl::utils::inputSent(
-	         context(), _log,
-	         freerdp_client_send_button_event(common(), FALSE, PTR_FLAGS_MOVE, p.x, p.y),
-	         "mouse move") &&
-	     flushZoom();
+	const auto id = window->id();
+
+	const auto own = [&](bool down)
+	{
+		const auto p = pointerPlace((_pointerWindow != 0) ? _pointerWindow : id);
+		SDL_MouseButtonEvent ev = {};
+		ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+		ev.windowID = id;
+		ev.button = action.button;
+		ev.down = down;
+		ev.x = static_cast<float>(p.x);
+		ev.y = static_cast<float>(p.y);
+		/* a press first says where the pointer is (SdlTouch::run has why) */
+		return sdl::utils::inputSent(
+		           context(), _log,
+		           freerdp_client_send_button_event(common(), FALSE, PTR_FLAGS_MOVE, p.x, p.y),
+		           "mouse move") &&
+		       SdlTouch::handleEvent(this, ev);
+	};
+	const auto moved = [&]()
+	{
+		SDL_Event ev = {};
+		ev.motion.type = SDL_EVENT_MOUSE_MOTION;
+		ev.motion.windowID = id;
+		ev.motion.x = action.at.x;
+		ev.motion.y = action.at.y;
+		const bool rc = pointerMoved(ev.motion);
+		/* the fingers of Pointer mode go on from here */
+		if (eventToPixelCoordinates(id, ev))
+		{
+			const auto p = touchToSession(id, { ev.motion.x, ev.motion.y });
+			_pointer.place({ static_cast<float>(p.x), static_cast<float>(p.y) });
+		}
+		return rc;
+	};
+	const auto pressed = [&](bool down)
+	{
+		SDL_MouseButtonEvent ev = {};
+		ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+		ev.windowID = id;
+		ev.button = action.button;
+		ev.down = down;
+		ev.x = action.at.x;
+		ev.y = action.at.y;
+		return (!down || moved()) && pointerPressed(ev);
+	};
+
+	switch (action.kind)
+	{
+		case Kind::Move:
+			mouseEdge(*window, action.at, false);
+			return flushZoom() && moved();
+		case Kind::Jump:
+		{
+			const float density = SDL_GetWindowPixelDensity(window->window());
+			const float d = (density > 0.0F) ? density : 1.0F;
+			_mouseAt = sdl::view::Point{ action.at.x * d, action.at.y * d };
+			return moved();
+		}
+		case Kind::Edge:
+			mouseEdge(*window, action.at, true);
+			return flushZoom();
+		case Kind::Press:
+			return pressed(true);
+		case Kind::Release:
+			return pressed(false);
+		case Kind::Slide:
+		{
+			/* the moves are in points, the picture's place in pixels */
+			const float density = SDL_GetWindowPixelDensity(window->window());
+			const float d = (density > 0.0F) ? density : 1.0F;
+			std::ignore = pointerPlace(id);
+			slidePointer(id, { action.at.x * d, action.at.y * d });
+			const auto p = pointerPlace(id);
+			return sdl::utils::inputSent(
+			           context(), _log,
+			           freerdp_client_send_button_event(common(), FALSE, PTR_FLAGS_MOVE, p.x, p.y),
+			           "mouse move") &&
+			       flushZoom();
+		}
+		case Kind::PressOwn:
+			return own(true);
+		case Kind::ReleaseOwn:
+			return own(false);
+		case Kind::Replay:
+		case Kind::Forget:
+		{
+			const auto held = std::move(_mouseFingers);
+			_mouseFingers.clear();
+			bool rc = true;
+			for (const auto& ev : held)
+			{
+				if (static_cast<int64_t>(ev.fingerID) != action.finger)
+					_mouseFingers.push_back(ev);
+				else if (action.kind == Kind::Replay)
+					rc &= fingerMoved(ev);
+			}
+			return rc;
+		}
+		case Kind::Lost:
+			WLog_Print(_log, WLOG_INFO, "mouse: button %d outside the picture, not sent",
+			           static_cast<int>(action.button));
+			return true;
+	}
 	return true;
+}
+
+bool SdlContext::runMouse(const std::vector<sdl::mouse::Action>& actions)
+{
+	bool rc = true;
+	if (isConnected())
+	{
+		for (const auto& action : actions)
+			rc &= mouseAct(action);
+	}
+	showMouse();
+	fingerSchedule();
+	return ((_zoomDirty == 0) || flushZoom()) && rc;
+}
+
+bool SdlContext::mouseTold(const SDL_UserEvent& ev)
+{
+	const auto number = [](const void* data)
+	{ return static_cast<float>(reinterpret_cast<intptr_t>(data)) / 64.0F; };
+	const sdl::view::Point p{ number(ev.data1), number(ev.data2) };
+	const auto now = SDL_GetTicks();
+	switch (static_cast<sdl::mouse::Told>(ev.code))
+	{
+		case sdl::mouse::Told::HoverEnd:
+			_mouse.hoverEnd(now);
+			break;
+		case sdl::mouse::Told::Hover:
+			return runMouse(_mouse.hover(p, now));
+		case sdl::mouse::Told::Moved:
+			_mouse.told(p);
+			break;
+		case sdl::mouse::Told::Locked:
+			if (!_mouseLock || (*_mouseLock != p.x))
+				WLog_Print(_log, WLOG_INFO, "mouse: the system's pointer is %s",
+				           (p.x > 0.0F) ? "locked"
+				                        : ((p.x < 0.0F) ? "not lockable here" : "not locked"));
+			_mouseLock = p.x;
+			_mouse.locked(p.x > 0.0F, now);
+			break;
+	}
+	return runMouse({});
 }
 
 bool SdlContext::keyboardAdded()
@@ -2679,7 +2913,8 @@ bool SdlContext::letGo()
 	const auto rest = _touchGestures.cancel();
 	const bool fingers = !isConnected() || SdlTouch::run(this, _pointerWindow, rest);
 	const bool row = sendRow(_keyRow.release());
-	return _input.letGo() && row && fingers;
+	const bool held = runMouse(_mouse.letGo());
+	return _input.letGo() && row && fingers && held;
 }
 
 sdl::touch::Gestures& SdlContext::touchGestures()
@@ -3577,8 +3812,14 @@ static bool onWindowEdge(SDL_WindowID id, float x, float y)
 
 bool SdlContext::handleEvent(const SDL_MouseMotionEvent& ev)
 {
-	if (bool rc = true; slidesMouse(ev, rc))
-		return rc;
+	/* an iPhone's: its places come from mouseTold(), SDL has them only sometimes */
+	if (_mousePhone)
+		return !_mouseRelative || runMouse(_mouse.slide({ ev.xrel, ev.yrel }));
+	return pointerMoved(ev);
+}
+
+bool SdlContext::pointerMoved(const SDL_MouseMotionEvent& ev)
+{
 	SDL_Event copy{};
 	copy.motion = ev;
 	/* SDL follows a release outside the window with a motion clamped to its edge: drop it. */
@@ -3646,7 +3887,10 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 		return false;
 	/* a new window, or the app is back: AssistiveTouch may have been switched meanwhile */
 	if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+	{
+		_mouse.again();
 		mouseChanged();
+	}
 
 	auto window = getWindowForId(ev.windowID);
 	if (!window)
@@ -3838,30 +4082,19 @@ bool SdlContext::handleEvent(const SDL_DisplayEvent& ev)
 
 bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
 {
+	if (_mousePhone)
+	{
+		mouseChanged();
+		return runMouse(
+		    _mouse.button(ev.button, ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_GetTicks()));
+	}
+	return pointerPressed(ev);
+}
+
+bool SdlContext::pointerPressed(const SDL_MouseButtonEvent& ev)
+{
 	SDL_Event copy = {};
 	copy.button = ev;
-	/* AssistiveTouch may have been switched meanwhile; a release follows its press */
-	if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
-		mouseChanged();
-	if (_mouseSlides || _mouseFingers)
-	{
-		if (!_mousePressed)
-			WLog_Print(_log, WLOG_INFO, "mouse: the first button%s",
-			           _mouseFingers ? ", a touch too: not sent" : "");
-		_mousePressed = true;
-		/* iOS makes a touch of this press as well: that one is sent */
-		if (_mouseFingers)
-			return true;
-		const auto p = pointerPlace((_pointerWindow != 0) ? _pointerWindow : ev.windowID);
-		copy.button.x = static_cast<float>(p.x);
-		copy.button.y = static_cast<float>(p.y);
-		/* a press first says where the pointer is (SdlTouch::run has why) */
-		return sdl::utils::inputSent(
-		           context(), _log,
-		           freerdp_client_send_button_event(common(), FALSE, PTR_FLAGS_MOVE, p.x, p.y),
-		           "mouse move") &&
-		       SdlTouch::handleEvent(this, copy.button);
-	}
 	if (_rail.enabled())
 	{
 		/* Suppress X11 raw button during WM op. */
@@ -3917,6 +4150,28 @@ bool SdlContext::handleEvent(const SDL_TouchFingerEvent& ev)
 }
 
 bool SdlContext::handleFinger(const SDL_TouchFingerEvent& ev)
+{
+	if (!_mousePhone)
+		return fingerMoved(ev);
+	/* iOS makes a finger of a mouse's press: one press, not two */
+	int w = 0;
+	int h = 0;
+	auto* window = getWindowForId(ev.windowID);
+	if (!window || !SDL_GetWindowSize(window->window(), &w, &h))
+		return fingerMoved(ev);
+	const auto phase = (ev.type == SDL_EVENT_FINGER_DOWN)     ? sdl::mouse::Finger::Down
+	                   : (ev.type == SDL_EVENT_FINGER_MOTION) ? sdl::mouse::Finger::Motion
+	                                                          : sdl::mouse::Finger::Up;
+	auto verdict = sdl::mouse::Verdict::Pass;
+	const auto actions = _mouse.finger(
+	    static_cast<int64_t>(ev.fingerID), phase,
+	    { ev.x * static_cast<float>(w), ev.y * static_cast<float>(h) }, SDL_GetTicks(), verdict);
+	if (verdict == sdl::mouse::Verdict::Hold)
+		_mouseFingers.push_back(ev);
+	return runMouse(actions) && ((verdict != sdl::mouse::Verdict::Pass) || fingerMoved(ev));
+}
+
+bool SdlContext::fingerMoved(const SDL_TouchFingerEvent& ev)
 {
 	auto* window = getWindowForId(ev.windowID);
 	if (!window)
@@ -4679,8 +4934,11 @@ sdl::hidpi::Fit SdlContext::localFit(SdlWindow& window, int32_t sessionWidth,
 {
 	/* with the phone's zoom and the picked screen: the drawing and the taps both go by it */
 	const auto part = viewPart(sessionWidth, sessionHeight);
-	return sdl::view::ofPart(_zoom.apply(wholeFit(window, part.size), part.size, fitSize(window)),
-	                         part);
+	const auto size = fitSize(window);
+	return sdl::view::ofPart(
+	    sdl::view::lifted(_zoom.apply(wholeFit(window, part.size), part.size, size), part.size,
+	                      size, _barStrip),
+	    part);
 }
 
 /* Mainloop timer, so it runs on the RDP thread: the main thread must not send a PDU itself (a
@@ -5098,11 +5356,10 @@ bool SdlContext::restoreCursor()
 		/* a phone's SDL makes no cursor of a picture, with a Bluetooth mouse either */
 		setHasCursor(_cursorType != CURSOR_NULL);
 		pointerImage();
-		if (_finger == sdl::view::Finger::Pointer)
-		{
+		if ((_finger == sdl::view::Finger::Pointer) && !_mouseSystem)
 			std::ignore = SDL_HideCursor();
+		if ((_finger == sdl::view::Finger::Pointer) || _mouseOwn)
 			drawPointer();
-		}
 		return true;
 	}
 	switch (_cursorType)

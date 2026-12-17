@@ -92,6 +92,11 @@ namespace sdl::view
 	[[nodiscard]] Cursor cursorIn(const std::function<Point(Point)>& toWindow, Point spot,
 	                              Point size);
 
+	/** The system keeps a strip at the window's bottom for itself (an iPhone's home bar)
+	 * @return the fit with what the picture has there lifted above it */
+	[[nodiscard]] sdl::hidpi::Fit lifted(sdl::hidpi::Fit fit, Size session, Size window,
+	                                     float strip);
+
 	class Zoom
 	{
 	  public:
@@ -117,6 +122,13 @@ namespace sdl::view
 		 * to show it, margin window pixels from the edge, where the session goes on there
 		 * @return true when the picture changed */
 		bool follow(const sdl::hidpi::Fit& whole, Size session, Size window, Point p, float margin);
+
+		/** The system's pointer went from was to now, in the window's pixels: in the band along
+		 * an edge it brings in what lies beyond, the end of the picture with the edge itself.
+		 * On its way back the picture stays.
+		 * @return true when the picture changed */
+		bool edge(const sdl::hidpi::Fit& whole, Size session, Size window, Point was, Point now,
+		          float band);
 
 	  private:
 		struct Place

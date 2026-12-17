@@ -104,6 +104,16 @@ namespace sdl::view
 		return { { s.x - origin.x, s.y - origin.y }, { corner.x - origin.x, corner.y - origin.y } };
 	}
 
+	sdl::hidpi::Fit lifted(sdl::hidpi::Fit fit, Size session, Size window, float strip)
+	{
+		if (!(strip > 0.0F))
+			return fit;
+		const float bottom = fit.offsetY + (static_cast<float>(session.height) * fit.scaleY);
+		const float over = bottom - (static_cast<float>(window.height) - strip);
+		fit.offsetY -= std::round(std::clamp(over, 0.0F, strip));
+		return fit;
+	}
+
 	void Zoom::reset()
 	{
 		_on = false;
@@ -202,5 +212,39 @@ namespace sdl::view
 		if ((to.x == at.x) && (to.y == at.y))
 			return false;
 		return move(whole, session, window, at, to, 1.0F);
+	}
+
+	bool Zoom::edge(const sdl::hidpi::Fit& whole, Size session, Size window, Point was, Point now,
+	                float band)
+	{
+		if (!usable(whole, session, window) || !enlarged(whole, session) || !(band > 0.0F))
+			return false;
+		const auto p = place(whole, session, window);
+		/* what is beyond the edge comes in by the part of the rest of the band it went */
+		const auto part = [band](float from, float to)
+		{
+			const float a = std::clamp(from, 0.0F, band);
+			const float b = std::clamp(to, 0.0F, band);
+			if (b <= 0.0F)
+				return 0.0F;
+			if (b >= band)
+				return 1.0F;
+			return (b > a) ? ((b - a) / (band - a)) : 0.0F;
+		};
+		const auto shift =
+		    [&part, band](double at, double length, int32_t size, float from, float to)
+		{
+			const auto end = static_cast<float>(size);
+			const double before = std::max(0.0, -at);
+			const double after = std::max(0.0, at + length - static_cast<double>(size));
+			return static_cast<float>(
+			    (before * static_cast<double>(part(band - from, band - to))) -
+			    (after * static_cast<double>(part(from - (end - band), to - (end - band)))));
+		};
+		const Point by{ shift(p.x, session.width * p.scaleX, window.width, was.x, now.x),
+			            shift(p.y, session.height * p.scaleY, window.height, was.y, now.y) };
+		if ((by.x == 0.0F) && (by.y == 0.0F))
+			return false;
+		return move(whole, session, window, now, { now.x + by.x, now.y + by.y }, 1.0F);
 	}
 } // namespace sdl::view

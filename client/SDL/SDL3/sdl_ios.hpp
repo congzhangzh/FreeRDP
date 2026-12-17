@@ -60,15 +60,15 @@ namespace sdl::ios
 	[[nodiscard]] bool shell(const std::string& note, std::vector<std::string>& args,
 	                         std::string& title);
 
-	/** How this device gives the app a mouse */
-	enum class Mouse
-	{
-		Pointer, /**< an iPad: iOS draws the pointer and tells its place */
-		Moves,   /**< an iPhone: only how far it moved, the client draws the pointer */
-		Fingers  /**< an iPhone with AssistiveTouch on: iOS makes touches of it */
-	};
-	/** Main thread */
-	[[nodiscard]] Mouse mouse();
+	/** An iPhone, not an iPad: whether iOS shows a pointer for a mouse is the user's setting there
+	 * (AssistiveTouch), and nothing tells the app. Main thread, as the three below. */
+	[[nodiscard]] bool phone();
+	/** From now on iOS's words about the mouse come as SDL_EVENT_USER_MOUSE: where its pointer is
+	 * over the window, that it left, that it is locked, how far the mouse moved. Again and again:
+	 * a new mouse is taken in, the lock is asked for again when it was not given. */
+	void watchMouse(SDL_Window* window);
+	/** SDL's cursor was shown or hidden: iOS asks for its pointer's look only now and then */
+	void pointerStyleChanged(SDL_Window* window);
 
 	/** The user picked another of the server's screens (0: all): kept in the running session's
 	 * saved connection, for its next start. Nothing is kept for a connection not in the list.

@@ -8,7 +8,7 @@ if(WITH_CLIENT_SDL3)
   list(APPEND ${MODULE_PREFIX}_TESTS TestSDLRailWindowStyle.cpp TestSDLWebClipOffers.cpp TestSDLWheel.cpp
        TestSDLOverlayModel.cpp TestSDLStatsJson.cpp TestSDLHiDpi.cpp TestSDLTopBar.cpp TestSDLGrab.cpp
        TestSDLQuicNotice.cpp TestSDLSlowLink.cpp TestSDLTouchGestures.cpp TestSDLShellModel.cpp TestSDLViewZoom.cpp TestSDLViewScreen.cpp
-       TestSDLDrawnPointer.cpp TestSDLKeyRow.cpp TestSDLClipFiles.cpp
+       TestSDLDrawnPointer.cpp TestSDLKeyRow.cpp TestSDLPhoneMouse.cpp TestSDLClipFiles.cpp
   )
   if(NOT EMSCRIPTEN)
     list(APPEND ${MODULE_PREFIX}_TESTS TestSDLStatsIpc.cpp)
@@ -34,7 +34,7 @@ if(WITH_CLIENT_SDL3)
                            ../../SDL3/sdl_grab_model.cpp
                            ../../SDL3/sdl_touch_gestures.cpp ../../SDL3/sdl_view_zoom.cpp
                            ../../SDL3/sdl_view_screen.cpp ../../SDL3/sdl_drawn_pointer.cpp
-                           ../../SDL3/sdl_key_row.cpp
+                           ../../SDL3/sdl_key_row.cpp ../../SDL3/sdl_phone_mouse.cpp
                            ../../SDL3/sdl_shell_model.cpp ../../SDL3/sdl_clip_files.cpp
   )
   if(NOT EMSCRIPTEN)

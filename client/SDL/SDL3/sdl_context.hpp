@@ -50,6 +50,7 @@
 #include "sdl_view_screen.hpp"
 #include "sdl_drawn_pointer.hpp"
 #include "sdl_key_row.hpp"
+#include "sdl_phone_mouse.hpp"
 #include "sdl_view_zoom.hpp"
 #include "sdl_wheel.hpp"
 #include "sdl_server_layout.hpp"
@@ -302,6 +303,8 @@ class SdlContext
 	void fingerSchedule();
 	/** SDL's thread, on SDL_EVENT_USER_KEYROW: a finger on a key of the key row, or off it */
 	[[nodiscard]] bool keyRowTouch(size_t index, bool down);
+	/** SDL's thread, on SDL_EVENT_USER_MOUSE: what iOS told of an iPhone's mouse */
+	[[nodiscard]] bool mouseTold(const SDL_UserEvent& ev);
 	/** A key of the keyboard or a click was sent: Ctrl, Alt, Shift, Win of the row go up */
 	[[nodiscard]] bool keyRowUsed();
 	/** The client shows the server's pointer itself, the system has none to give it to */
@@ -544,9 +547,16 @@ class SdlContext
 	[[nodiscard]] bool sendRow(const std::vector<sdl::keys::Event>& events);
 	/** A mouse came or went, or the app came back: who draws its pointer */
 	void mouseChanged();
-	/** A mouse that tells only how far it moved: it slides the pointer the client draws.
-	 * @return the event was this mouse's */
-	[[nodiscard]] bool slidesMouse(const SDL_MouseMotionEvent& ev, bool& rc);
+	/** What an iPhone's mouse does, sent and shown */
+	[[nodiscard]] bool runMouse(const std::vector<sdl::mouse::Action>& actions);
+	[[nodiscard]] bool mouseAct(const sdl::mouse::Action& action);
+	/** Whose pointer shows, and whether iOS shall take its own away */
+	void showMouse();
+	/** iOS's pointer is at the window's point at: the picture's end comes to it at an edge */
+	void mouseEdge(SdlWindow& window, const sdl::view::Point& at, bool left);
+	[[nodiscard]] bool pointerMoved(const SDL_MouseMotionEvent& ev);
+	[[nodiscard]] bool pointerPressed(const SDL_MouseButtonEvent& ev);
+	[[nodiscard]] bool fingerMoved(const SDL_TouchFingerEvent& ev);
 	/** The pointer's place in the session, where a press goes */
 	[[nodiscard]] SDL_Point pointerPlace(SDL_WindowID id);
 	/** A hardware keyboard was connected: the on-screen one goes away */
@@ -564,10 +574,18 @@ class SdlContext
 	SDL_WindowID _pointerWindow = 0; /* where it is drawn */
 	SDL_WindowID _pointerDirty = 0;  /* the window that waits to be drawn for it */
 	sdl::keys::Row _keyRow;
-	bool _mouseSlides = false;  /**< an iPhone's mouse moves the drawn pointer */
-	bool _mouseFingers = false; /**< iOS makes touches of the mouse: its buttons are those */
-	bool _mouseMoved = false;   /**< said once each, to know what a device tells */
-	bool _mousePressed = false;
+	sdl::mouse::Phone _mouse;
+	std::vector<SDL_TouchFingerEvent> _mouseFingers; /* may be the mouse's: they wait */
+	bool _mousePhone = false;                        /* this device's mouse goes by _mouse */
+	bool _mouseHere = false;                         /* as SDL last had it */
+	bool _mouseRelative = false;                     /* SDL's relative mode is on */
+	bool _mouseSystem = false;                       /* iOS's pointer is the one that shows */
+	bool _mouseOwn = false;                          /* the mouse slides the client's */
+	std::optional<float> _mouseLock;                 /* iOS's last word about the lock */
+	std::optional<bool> _mousePair; /* how a press came, last logged: with a finger */
+	sdl::mouse::Way _mouseSaid = sdl::mouse::Way::Unknown; /* the way last logged */
+	std::optional<sdl::view::Point> _mouseAt;              /* iOS's pointer, window pixels */
+	float _barStrip = 0.0F; /* iOS took the pointer at its home bar: the picture is above it */
 	uint64_t _fingerDue = 0;                /* the gestures' timer, 0 for none */
 	std::set<SDL_FingerID> _channelFingers; /* down in the touch channel */
 	sdlClip _clip;

@@ -154,6 +154,11 @@ bool sdl_push_user_event(Uint32 type, ...)
 			event->data1 = reinterpret_cast<void*>(static_cast<uintptr_t>(va_arg(ap, UINT32)));
 			event->code = va_arg(ap, int); /* RAIL_WMSZ_* move/resize type */
 			break;
+		case SDL_EVENT_USER_MOUSE:
+			event->code = va_arg(ap, int);
+			event->data1 = reinterpret_cast<void*>(static_cast<intptr_t>(va_arg(ap, int)));
+			event->data2 = reinterpret_cast<void*>(static_cast<intptr_t>(va_arg(ap, int)));
+			break;
 		case SDL_EVENT_USER_DISPLAY_LAYOUT:
 		case SDL_EVENT_USER_SLOW_LINK:
 		case SDL_EVENT_USER_KEYROW:
@@ -432,6 +437,7 @@ namespace sdl::utils
 			EV_CASE_STR(SDL_EVENT_USER_SLOW_LINK);
 			EV_CASE_STR(SDL_EVENT_USER_FINGERS);
 			EV_CASE_STR(SDL_EVENT_USER_KEYROW);
+			EV_CASE_STR(SDL_EVENT_USER_MOUSE);
 			EV_CASE_STR(SDL_EVENT_USER_SCREENS);
 			EV_CASE_STR(SDL_EVENT_USER_DISPLAY_LAYOUT);
 			EV_CASE_STR(SDL_EVENT_USER_SERVER_LAYOUT);

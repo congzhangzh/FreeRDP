@@ -285,6 +285,56 @@ static int checkFollow(const Size& session, const Size& window)
 	return 0;
 }
 
+/* a mouse at an edge brings in what lies beyond, the picture's end with the edge; on the way back
+ * the picture stays. Above an iPhone's home bar the last line is lifted over it. */
+static int checkEdge(Size session, Size window)
+{
+	const auto whole =
+	    sdl::hidpi::fit(session.width, session.height, window.width, window.height, true);
+	const auto w = static_cast<float>(window.width);
+	const auto h = static_cast<float>(window.height);
+	constexpr float band = 180.0F;
+	Zoom zoom;
+	const Point middle{ w / 2, h / 2 };
+	CHECK(!zoom.edge(whole, session, window, middle, { w, h }, band)); /* not enlarged */
+	CHECK(zoom.move(whole, session, window, middle, middle, 5.0F));
+	const auto start = zoom.apply(whole, session, window);
+	CHECK(!zoom.edge(whole, session, window, middle, { band, h - band }, band));
+	Point was = middle;
+	for (float d = band - 10.0F; d >= 0.0F; d -= 10.0F)
+	{
+		const Point now{ w - d, h - d };
+		CHECK(zoom.edge(whole, session, window, was, now, band));
+		const auto f = zoom.apply(whole, session, window);
+		CHECK((f.scaleX == start.scaleX) && (f.offsetX <= start.offsetX));
+		was = now;
+	}
+	const auto end = zoom.apply(whole, session, window);
+	const auto corner = sdl::view::toWindow(
+	    end, { static_cast<float>(session.width), static_cast<float>(session.height) });
+	/* an enlarged picture can still be smaller than the window one way */
+	const bool wide = static_cast<float>(session.width) * end.scaleX >= w;
+	const bool high = static_cast<float>(session.height) * end.scaleY >= h;
+	CHECK(!wide || (std::fabs(corner.x - w) <= 1.0F));
+	CHECK(!high || (std::fabs(corner.y - h) <= 1.0F));
+	CHECK(!zoom.edge(whole, session, window, was, middle, band));
+	CHECK(zoom.edge(whole, session, window, middle, { 0.0F, 0.0F }, band));
+	const auto first = sdl::view::toWindow(zoom.apply(whole, session, window), { 0.0F, 0.0F });
+	CHECK(!wide || (std::fabs(first.x) <= 1.0F));
+	CHECK(!high || (std::fabs(first.y) <= 1.0F));
+
+	constexpr float strip = 63.0F;
+	const auto up = sdl::view::lifted(end, session, window, strip);
+	const auto last = sdl::view::toWindow(up, { 0.0F, static_cast<float>(session.height) });
+	CHECK(!high || (std::fabs(last.y - (h - strip)) <= 1.0F));
+	CHECK(sdl::view::lifted(end, session, window, 0.0F).offsetY == end.offsetY);
+	/* a picture that ends above the bar stays where it is */
+	const auto bottom = whole.offsetY + (static_cast<float>(session.height) * whole.scaleY);
+	if (bottom <= (h - strip))
+		CHECK(sdl::view::lifted(whole, session, window, strip).offsetY == whole.offsetY);
+	return 0;
+}
+
 int TestSDLViewZoom(int argc, char* argv[])
 {
 	(void)argc;
@@ -304,6 +354,8 @@ int TestSDLViewZoom(int argc, char* argv[])
 			if (checkTaps(session, window) != 0)
 				return -1;
 			if (checkFollow(session, window) != 0)
+				return -1;
+			if (checkEdge(session, window) != 0)
 				return -1;
 		}
 	}
