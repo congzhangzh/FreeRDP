@@ -37,6 +37,7 @@
 #include <freerdp/timer.h>
 
 #include "sdl_overlay_model.hpp"
+#include "sdl_screens_answer.hpp"
 #if !defined(__EMSCRIPTEN__)
 #include "sdl_stats_ipc.hpp"
 #endif
@@ -109,6 +110,8 @@ class SdlOverlay
 
 	/** The session thread, when a connection (or a reconnect) is up: rows start again. */
 	[[nodiscard]] bool connected();
+	/** The session thread: the server drew something */
+	void painted();
 
 	/** SDL's thread, on SDL_EVENT_USER_OVERLAY: take the newest reading, build the rows and
 	 * send them to the socket, if any. rendererName may be nullptr (no window).
@@ -178,7 +181,12 @@ class SdlOverlay
 	std::optional<sdl::overlay::Names> _logNames;
 	sdl::overlay::AbilityLog _abilityLog;
 	sdl::overlay::ScreenPicker _picker;
+	sdl::screens::Teller _screensTeller;
+	/* this connection's first picture on the steady clock; 0: none yet */
+	std::atomic<std::chrono::steady_clock::rep> _pictureAt = 0;
 	void pickScreens(rdpContext* context, const sdl::overlay::Reading& reading);
+	/** milliseconds since this connection's first picture, nothing before it */
+	[[nodiscard]] std::optional<uint64_t> pictureMs() const;
 	/** seconds since the connection (or reconnect) came up */
 	[[nodiscard]] uint64_t sessionSeconds();
 	/** the session thread: send the pick over the statistics channel; false without one */

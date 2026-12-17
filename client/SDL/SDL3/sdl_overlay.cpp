@@ -383,6 +383,14 @@ bool SdlOverlay::show(bool on)
 	return arm();
 }
 
+void SdlOverlay::painted()
+{
+#if !defined(__EMSCRIPTEN__)
+	if (_pictureAt == 0)
+		_pictureAt = std::chrono::steady_clock::now().time_since_epoch().count();
+#endif
+}
+
 bool SdlOverlay::connected()
 {
 	{
@@ -397,6 +405,8 @@ bool SdlOverlay::connected()
 	/* the abilities are logged whether the overlay shows or not; a new connection logs them
 	 * again */
 	_abilityLog = {};
+	_screensTeller.start(_sdl->context()->metrics);
+	_pictureAt = 0;
 	_picker = sdl::overlay::ScreenPicker(_serverScreens);
 	if (!_abilityTimer)
 	{
@@ -438,6 +448,9 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 	     _abilityLog.lines(*_logNames, reading, *clientAbilities(context, true), seconds))
 		WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s", line.c_str());
 	pickScreens(context, reading);
+	/* RDP Kit Client reads this line (sdl_screens_answer.hpp) */
+	if (const char* did = _screensTeller.tell(context, pictureMs()))
+		WLog_Print(_sdl->getWLog(), WLOG_INFO, "screens on the server: %s", did);
 
 	std::string screens;
 	for (const auto& [key, v] : reading.strings)
@@ -560,6 +573,16 @@ bool SdlOverlay::sendPick(WINPR_ATTR_UNUSED rdpContext* context, uint64_t list,
 }
 
 /* the ability timer's (the browser has none) */
+std::optional<uint64_t> SdlOverlay::pictureMs() const
+{
+	const std::chrono::steady_clock::duration at(_pictureAt.load());
+	if (at.count() == 0)
+		return std::nullopt;
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch() - at)
+	                                 .count());
+}
+
 uint64_t SdlOverlay::sessionSeconds()
 {
 	std::chrono::steady_clock::time_point since;

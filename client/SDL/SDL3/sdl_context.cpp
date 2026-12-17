@@ -1810,6 +1810,7 @@ BOOL SdlContext::endPaint(rdpContext* context)
 
 	if (hwnd->invalid->null)
 		return TRUE;
+	sdl->_overlay.painted();
 
 	WINPR_ASSERT(hwnd->invalid);
 	if (gdi->suppressOutput || hwnd->invalid->null)

@@ -9,6 +9,7 @@ if(WITH_CLIENT_SDL3)
        TestSDLOverlayModel.cpp TestSDLStatsJson.cpp TestSDLHiDpi.cpp TestSDLTopBar.cpp TestSDLGrab.cpp
        TestSDLQuicNotice.cpp TestSDLSlowLink.cpp TestSDLTouchGestures.cpp TestSDLShellModel.cpp TestSDLViewZoom.cpp TestSDLViewScreen.cpp
        TestSDLDrawnPointer.cpp TestSDLKeyRow.cpp TestSDLPhoneMouse.cpp TestSDLClipFiles.cpp
+       TestSDLScreensAnswer.cpp
   )
   if(NOT EMSCRIPTEN)
     list(APPEND ${MODULE_PREFIX}_TESTS TestSDLStatsIpc.cpp)

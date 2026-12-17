@@ -436,9 +436,17 @@ extern "C"
 	/**
 	 * @brief What the server did with the wish for its screens
 	 *
+	 * The metrics it reads outlive a connection: after a reconnect it still gives the last
+	 * connection's answer, or CLIENT_SCREENS_TOO_OLD from the last connection's list, until the
+	 * server answers again. A client that reconnects sets ServerScreensDidAnswers to 0 when the
+	 * session is active again and waits for a new list before it believes CLIENT_SCREENS_TOO_OLD,
+	 * as the SDL client does (sdl::screens::Teller, sdl_screens_answer.hpp).
+	 *
 	 * @param context The client's context
-	 * @param connectedMs How long the connection is active, in milliseconds: a server without
-	 * the statistics channel never answers, which is certain only after a while (10 s)
+	 * @param connectedMs How long ago the connection's first picture came, in milliseconds, 0
+	 * before it: a server without the statistics channel never answers, which is certain only
+	 * after a while (10 s). Not since the connection is active: a FreeRDP server checks the
+	 * password after that, and neither draws nor answers before it is done
 	 * @since version 3.35.0
 	 */
 	WINPR_ATTR_NODISCARD
