@@ -335,6 +335,163 @@ static int checkEdge(Size session, Size window)
 	return 0;
 }
 
+/* the on-screen keyboard covers the window's bottom */
+static int checkKeyboard(Size session, Size window)
+{
+	const auto base = whole(session, window);
+	const auto h = static_cast<float>(window.height);
+	const float keys = std::round(h * 0.45F);
+	const float top = h - keys;
+	constexpr float margin = 180.0F;
+	const float m = std::min(margin, top / 4.0F);
+	const auto edge = [&session](const Fit& f)
+	{ return f.offsetY + (static_cast<float>(session.height) * f.scaleY); };
+	const bool under = edge(base) >= top + 1.0F;
+	const Point last{ static_cast<float>(session.width) / 2.0F,
+		              static_cast<float>(session.height) - 1.0F };
+	const Point first{ last.x, 0.0F };
+	const Point finger{ 400.0F, 400.0F };
+
+	/* the last line was pressed: it shows by itself, the size stays, three times the same */
+	Zoom zoom;
+	for (int i = 0; i < 3; i++)
+	{
+		CHECK(!zoom.keyboard() && !zoom.covered(base, session, window));
+		CHECK(zoom.cover(base, session, window, keys, last, margin) == under);
+		CHECK(zoom.keyboard());
+		CHECK(zoom.covered(base, session, window) == under);
+		CHECK(!zoom.enlarged(base, session));
+		const auto f = zoom.apply(base, session, window);
+		CHECK((f.scaleX == base.scaleX) && (f.offsetX == base.offsetX));
+		CHECK(under ? near(edge(f), top, 1.0F) : same(f, base));
+		/* told again, nothing moves */
+		CHECK(!zoom.cover(base, session, window, keys, last, margin));
+		CHECK(zoom.cover(base, session, window, 0.0F, {}, margin) == under);
+		CHECK(same(zoom.apply(base, session, window), base));
+	}
+
+	/* pressed at the top, or nowhere yet: the picture stays, two fingers bring in the rest */
+	for (const auto& place : { std::optional<Point>(first), std::optional<Point>() })
+	{
+		CHECK(!zoom.cover(base, session, window, keys, place, margin));
+		CHECK(same(zoom.apply(base, session, window), base));
+		const Point higher{ finger.x, finger.y - 50.0F };
+		CHECK(zoom.move(base, session, window, finger, higher, 1.0F) == under);
+		const float gone = std::min(50.0F, std::max(0.0F, edge(base) - top));
+		CHECK(near(zoom.apply(base, session, window).offsetY, base.offsetY - gone, 1.0F));
+		(void)zoom.move(base, session, window, finger, { finger.x, finger.y - 9000.0F }, 1.0F);
+		const auto end = zoom.apply(base, session, window);
+		CHECK(under ? near(edge(end), top, 1.0F) : same(end, base));
+		/* a tap goes where the picture shows it */
+		const auto there = sdl::view::toWindow(end, { 10.0F, 20.0F });
+		const auto back = sdl::view::toSession(end, there);
+		CHECK(near(back.x, 10.0F, 0.01F) && near(back.y, 20.0F, 0.01F));
+		/* down again: not further than without the keyboard */
+		(void)zoom.move(base, session, window, finger, { finger.x, finger.y + 9000.0F }, 1.0F);
+		CHECK(same(zoom.apply(base, session, window), base));
+		(void)zoom.move(base, session, window, finger, higher, 1.0F);
+		(void)zoom.cover(base, session, window, 0.0F, {}, margin);
+		CHECK(same(zoom.apply(base, session, window), base));
+	}
+
+	/* slow fingers: less than a pixel at a time adds up */
+	if (under)
+	{
+		const float room = std::min(40.0F, edge(base) - top);
+		(void)zoom.cover(base, session, window, keys, {}, margin);
+		for (int i = 0; i < 100; i++)
+		{
+			const auto y = finger.y - (static_cast<float>(i) * room / 100.0F);
+			(void)zoom.move(base, session, window, { finger.x, y },
+			                { finger.x, y - (room / 100.0F) }, 1.0F);
+		}
+		CHECK(near(zoom.apply(base, session, window).offsetY, base.offsetY - room, 1.0F));
+		(void)zoom.cover(base, session, window, 0.0F, {}, margin);
+	}
+
+	/* enlarged: the keyboard's own moves are undone with it, at any place */
+	const Point middle{ static_cast<float>(window.width) / 2.0F, h / 2.0F };
+	for (const float by : { 9000.0F, 0.0F, -9000.0F })
+	{
+		(void)zoom.move(base, session, window, middle, { middle.x, middle.y + by }, 3.0F);
+		const auto his = zoom.apply(base, session, window);
+		const auto pressed = sdl::view::inPart({ 0, 0, session },
+		                                       sdl::view::toSession(his, { middle.x, h - 10.0F }));
+		(void)zoom.cover(base, session, window, keys, pressed, margin);
+		const auto f = zoom.apply(base, session, window);
+		const auto at = sdl::view::toWindow(f, pressed);
+		CHECK(f.scaleX == his.scaleX);
+		CHECK((at.y >= 0.0F) && (at.y <= top));
+		CHECK((at.y <= top - m + 1.0F) || near(edge(f), top, 1.0F));
+		/* the pointer goes to both ends and the picture with it */
+		(void)zoom.follow(base, session, window, last, margin);
+		CHECK(near(edge(zoom.apply(base, session, window)), top, 1.0F));
+		(void)zoom.follow(base, session, window, first, margin);
+		const auto start = sdl::view::toWindow(zoom.apply(base, session, window), first);
+		CHECK((start.y >= -1.0F) && (start.y <= top));
+		(void)zoom.cover(base, session, window, 0.0F, {}, margin);
+		CHECK(same(zoom.apply(base, session, window), his));
+
+		/* moved by two fingers meanwhile: it stays there, inside the window's own edges */
+		(void)zoom.cover(base, session, window, keys, pressed, margin);
+		const auto open = zoom.apply(base, session, window);
+		(void)zoom.move(base, session, window, middle, { middle.x, middle.y + 60.0F }, 1.0F);
+		const auto moved = zoom.apply(base, session, window);
+		(void)zoom.cover(base, session, window, 0.0F, {}, margin);
+		const auto after = zoom.apply(base, session, window);
+		CHECK(after.scaleX == his.scaleX);
+		CHECK(placed(after, session, window));
+		if (!same(open, moved) && placed(moved, session, window))
+			CHECK(same(after, moved));
+		zoom.reset();
+	}
+
+	/* zoomed while the keyboard is there: his zoom stays */
+	(void)zoom.cover(base, session, window, keys, last, margin);
+	CHECK(zoom.move(base, session, window, finger, finger, 2.0F));
+	const auto zoomed = zoom.apply(base, session, window);
+	CHECK(zoom.cover(base, session, window, 0.0F, {}, margin) || placed(zoomed, session, window));
+	CHECK(zoom.apply(base, session, window).scaleX == zoomed.scaleX);
+	CHECK(placed(zoom.apply(base, session, window), session, window));
+
+	/* the phone turned with the keyboard open: the place shows there too, then all is as before */
+	zoom.reset();
+	(void)zoom.cover(base, session, window, keys, last, margin);
+	const Size turned{ window.height, window.width };
+	const auto other = whole(session, turned);
+	const float half = static_cast<float>(turned.height) / 2.0F;
+	(void)zoom.cover(other, session, turned, half, last, margin);
+	CHECK(edge(zoom.apply(other, session, turned)) <=
+	      static_cast<float>(turned.height) - half + 1.0F);
+	(void)zoom.cover(other, session, turned, 0.0F, {}, margin);
+	CHECK(same(zoom.apply(other, session, turned), other));
+
+	/* numbers that are none */
+	CHECK(!zoom.cover(base, session, window, std::nanf(""), last, margin) && !zoom.keyboard());
+	CHECK(!zoom.cover({}, {}, {}, 100.0F, last, margin));
+	(void)zoom.cover({}, {}, {}, 0.0F, {}, margin);
+	return 0;
+}
+
+/* an iPhone 16 Pro in points: which frames cover the picture */
+static int checkKeyboardFrame()
+{
+	using sdl::view::coveredBy;
+	constexpr float row = 46.0F;
+	/* upright and on its side, our row on top */
+	CHECK(coveredBy({ 0, 492, 402, 874 }, 402, 874, row) == 382.0F);
+	CHECK(coveredBy({ 0, 156, 874, 402 }, 874, 402, row) == 246.0F);
+	/* gone: below the window */
+	CHECK(coveredBy({ 0, 874, 402, 1256 }, 402, 874, row) == 0.0F);
+	/* a hardware keyboard: our row alone, above the home bar */
+	CHECK(coveredBy({ 0, 794, 402, 874 }, 402, 874, row) == 0.0F);
+	/* an iPad's floating one, and one undocked */
+	CHECK(coveredBy({ 500, 600, 820, 1000 }, 1180, 820, row) == 0.0F);
+	CHECK(coveredBy({ 0, 300, 1180, 650 }, 1180, 820, row) == 0.0F);
+	CHECK(coveredBy({ 0, 0, 0, 0 }, 0, 0, row) == 0.0F);
+	return 0;
+}
+
 int TestSDLViewZoom(int argc, char* argv[])
 {
 	(void)argc;
@@ -357,7 +514,11 @@ int TestSDLViewZoom(int argc, char* argv[])
 				return -1;
 			if (checkEdge(session, window) != 0)
 				return -1;
+			if (checkKeyboard(session, window) != 0)
+				return -1;
 		}
 	}
+	if (checkKeyboardFrame() != 0)
+		return -1;
 	return checkTurn();
 }

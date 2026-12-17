@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <utility>
 
 #include "sdl_hidpi.hpp"
@@ -97,6 +98,21 @@ namespace sdl::view
 	[[nodiscard]] sdl::hidpi::Fit lifted(sdl::hidpi::Fit fit, Size session, Size window,
 	                                     float strip);
 
+	/** The on-screen keyboard's frame in the window, in points */
+	struct Keyboard
+	{
+		float left = 0.0F;
+		float top = 0.0F;
+		float right = 0.0F;
+		float bottom = 0.0F;
+	};
+
+	/** @param row the height of our row of keys, which is part of the frame
+	 * @return how much of the window's bottom it covers, in points. 0 for one that floats or is
+	 * split (an iPad's), and for the row alone: with a hardware keyboard there are no other keys.
+	 */
+	[[nodiscard]] float coveredBy(const Keyboard& keyboard, float width, float height, float row);
+
 	class Zoom
 	{
 	  public:
@@ -106,20 +122,37 @@ namespace sdl::view
 		/** @param whole the fit of the whole session in the window (sdl::hidpi::fit)
 		 * @return the fit to draw by: whole itself, or enlarged, the picture never leaving a gap
 		 * at an edge it can fill, on whole pixels. A turned phone keeps the text's size and the
-		 * middle of the picture; another session size shows the whole. */
+		 * middle of the picture; another session size shows the whole. Above a keyboard
+		 * (cover()) the picture may be higher, until its bottom edge is on the keyboard. */
 		[[nodiscard]] sdl::hidpi::Fit apply(const sdl::hidpi::Fit& whole, Size session,
 		                                    Size window) const;
 
 		/** The picture is larger than the whole one */
 		[[nodiscard]] bool enlarged(const sdl::hidpi::Fit& whole, Size session) const;
 
+		/** The on-screen keyboard covers that many of the window's pixels at its bottom: what is
+		 * above it is the screen. The place (the session's pixel pressed last) comes into view by
+		 * itself, margin window pixels from the edge where the picture goes on there. 0: the
+		 * keyboard went away, and with it every move the picture made by itself; what the user
+		 * moved or enlarged meanwhile stays, as far as the window's own edges allow.
+		 * @return true when the picture changed */
+		bool cover(const sdl::hidpi::Fit& whole, Size session, Size window, float pixels,
+		           std::optional<Point> place, float margin);
+
+		/** Something of the picture is under the keyboard, or was until it moved up: two fingers
+		 * move it */
+		[[nodiscard]] bool covered(const sdl::hidpi::Fit& whole, Size session, Size window) const;
+
+		/** A keyboard is there, whatever it covers */
+		[[nodiscard]] bool keyboard() const;
+
 		/** Two fingers moved: what was under from is now under to, factor times as large
 		 * @return true when the picture changed */
 		bool move(const sdl::hidpi::Fit& whole, Size session, Size window, Point from, Point to,
 		          float factor);
 
-		/** The pointer is at the session's pixel p: an enlarged picture moves as far as it must
-		 * to show it, margin window pixels from the edge, where the session goes on there
+		/** The pointer is at the session's pixel p: an enlarged or covered picture moves as far as
+		 * it must to show it, margin window pixels from the edge, where the session goes on there
 		 * @return true when the picture changed */
 		bool follow(const sdl::hidpi::Fit& whole, Size session, Size window, Point p, float margin);
 
@@ -138,7 +171,30 @@ namespace sdl::view
 			double x = 0.0;
 			double y = 0.0;
 		};
+		/** where the picture is without a keyboard */
 		[[nodiscard]] Place place(const sdl::hidpi::Fit& whole, Size session, Size window) const;
+		[[nodiscard]] static Place at(const sdl::hidpi::Fit& whole, Size session, Size window,
+		                              double scale, double x, double y);
+		/** how far it can go up from there: its bottom edge on the keyboard */
+		[[nodiscard]] double highest(double y, double picture, Size window) const;
+		/** how far it is up */
+		[[nodiscard]] double up(const Place& p, Size session, Size window) const;
+		bool put(const sdl::hidpi::Fit& whole, Size session, Size window, const Place& p,
+		         double lift);
+
+		/** what the user chose: kept while a keyboard moves the picture */
+		struct View
+		{
+			bool on = false;
+			double scale = 1.0;
+			double centerX = 0.0;
+			double centerY = 0.0;
+			Size session;
+		};
+
+		double _covered = 0.0;       /**< the window's pixels under the keyboard */
+		double _lift = 0.0;          /**< how far the picture is up for it */
+		std::optional<View> _before; /**< before the keyboard, until the user moves the picture */
 
 		bool _on = false;
 		double _scale = 1.0;   /**< the window's pixels per session pixel, on the x axis */

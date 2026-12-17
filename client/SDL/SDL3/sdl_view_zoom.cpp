@@ -114,9 +114,89 @@ namespace sdl::view
 		return fit;
 	}
 
+	float coveredBy(const Keyboard& keyboard, float width, float height, float row)
+	{
+		/* a key is about 40 points high, the lowest keyboard has four rows of them */
+		constexpr float leastKeys = 100.0F;
+		constexpr float slack = 1.0F;
+		if ((width <= 0.0F) || (height <= 0.0F))
+			return 0.0F;
+		/* docked: from side to side (an iPhone on its side has bars beside it), down to the edge */
+		if ((keyboard.right - keyboard.left) < (width * 0.75F))
+			return 0.0F;
+		if ((keyboard.bottom + slack) < height)
+			return 0.0F;
+		const float covers = std::clamp(height - keyboard.top, 0.0F, height);
+		return ((covers - row) < leastKeys) ? 0.0F : covers;
+	}
+
 	void Zoom::reset()
 	{
 		_on = false;
+		_before.reset();
+	}
+
+	double Zoom::highest(double y, double picture, Size window) const
+	{
+		if (!(_covered > 0.0))
+			return 0.0;
+		return std::max(0.0, y + picture - (window.height - _covered));
+	}
+
+	double Zoom::up(const Place& p, Size session, Size window) const
+	{
+		return std::min(_lift, highest(p.y, session.height * p.scaleY, window));
+	}
+
+	bool Zoom::keyboard() const
+	{
+		return _covered > 0.0;
+	}
+
+	bool Zoom::covered(const sdl::hidpi::Fit& whole, Size session, Size window) const
+	{
+		if (!usable(whole, session, window))
+			return false;
+		const auto p = place(whole, session, window);
+		/* whole pixels are drawn: less than one is nothing */
+		return highest(p.y, session.height * p.scaleY, window) >= 1.0;
+	}
+
+	bool Zoom::cover(const sdl::hidpi::Fit& whole, Size session, Size window, float pixels,
+	                 std::optional<Point> place, float margin)
+	{
+		const auto before = apply(whole, session, window);
+		const double most = std::max(window.height, 0);
+		const double covers =
+		    std::isfinite(pixels) ? std::clamp(static_cast<double>(pixels), 0.0, most) : 0.0;
+		if (covers > 0.0)
+		{
+			if (!(_covered > 0.0))
+			{
+				_lift = 0.0;
+				_before = View{ _on, _scale, _centerX, _centerY, _session };
+			}
+			_covered = covers;
+			if (place)
+				follow(whole, session, window, *place, margin);
+		}
+		else
+		{
+			_covered = 0.0;
+			_lift = 0.0;
+			if (_before)
+			{
+				_on = _before->on;
+				_scale = _before->scale;
+				_centerX = _before->centerX;
+				_centerY = _before->centerY;
+				_session = _before->session;
+			}
+			_before.reset();
+		}
+		const auto now = apply(whole, session, window);
+		return (now.scaleX != before.scaleX) || (now.scaleY != before.scaleY) ||
+		       (now.offsetX != before.offsetX) || (now.offsetY != before.offsetY);
 	}
 
 	bool Zoom::enlarged(const sdl::hidpi::Fit& whole, Size session) const
@@ -146,15 +226,63 @@ namespace sdl::view
 
 	sdl::hidpi::Fit Zoom::apply(const sdl::hidpi::Fit& whole, Size session, Size window) const
 	{
-		if (!enlarged(whole, session))
+		if (!usable(whole, session, window))
 			return whole;
 		const auto p = place(whole, session, window);
+		const double lift = up(p, session, window);
+		if (!enlarged(whole, session))
+		{
+			auto f = whole;
+			f.offsetY -= static_cast<float>(std::round(lift));
+			return f;
+		}
 		sdl::hidpi::Fit f;
 		f.scaleX = static_cast<float>(p.scaleX);
 		f.scaleY = static_cast<float>(p.scaleY);
 		f.offsetX = static_cast<float>(std::round(p.x));
-		f.offsetY = static_cast<float>(std::round(p.y));
+		f.offsetY = static_cast<float>(std::round(p.y - lift));
 		return f;
+	}
+
+	/* the place with its start at x, y as far as the edges allow; the whole picture's is the fit's
+	 * own, rounded: a rest of half a pixel would add up with every move */
+	Zoom::Place Zoom::at(const sdl::hidpi::Fit& whole, Size session, Size window, double scale,
+	                     double x, double y)
+	{
+		Place p;
+		p.scaleX = scale;
+		p.scaleY = scale * static_cast<double>(whole.scaleY) / static_cast<double>(whole.scaleX);
+		const bool larger = scale > static_cast<double>(whole.scaleX) * wholeSlack;
+		p.x = larger ? inside(x, session.width * p.scaleX, window.width) : whole.offsetX;
+		p.y = larger ? inside(y, session.height * p.scaleY, window.height) : whole.offsetY;
+		return p;
+	}
+
+	/* the picture's new place and how far it is up from there; what was one of the user's is now
+	 * all in the place, what the keyboard did alone is in the lift */
+	bool Zoom::put(const sdl::hidpi::Fit& whole, Size session, Size window, const Place& p,
+	               double lift)
+	{
+		const auto old = place(whole, session, window);
+		const double oldLift = up(old, session, window);
+		const bool was = enlarged(whole, session);
+		_on = true;
+		_session = session;
+		_scale = p.scaleX;
+		_centerX = ((window.width / 2.0) - p.x) / p.scaleX;
+		_centerY = ((window.height / 2.0) - p.y) / p.scaleY;
+		_lift = lift;
+		/* the place is kept by its middle: working it out again leaves a rest far under a pixel */
+		const auto differs = [](double a, double b, double least)
+		{ return std::fabs(a - b) > least; };
+		const bool lifted = differs(lift, oldLift, 1e-3);
+		if (!enlarged(whole, session))
+		{
+			_on = false;
+			return was || lifted;
+		}
+		return !was || lifted || differs(p.scaleX, old.scaleX, p.scaleX * 1e-6) ||
+		       differs(p.x, old.x, 1e-3) || differs(p.y, old.y, 1e-3);
 	}
 
 	bool Zoom::move(const sdl::hidpi::Fit& whole, Size session, Size window, Point from, Point to,
@@ -169,38 +297,30 @@ namespace sdl::view
 		const double scaleY = scale * static_cast<double>(whole.scaleY) / least;
 
 		/* the session's pixel under the fingers goes where they went */
+		const double shown = old.y - up(old, session, window);
 		const double sx = (static_cast<double>(from.x) - old.x) / old.scaleX;
-		const double sy = (static_cast<double>(from.y) - old.y) / old.scaleY;
-		const double x =
-		    inside(static_cast<double>(to.x) - (sx * scale), session.width * scale, window.width);
-		const double y = inside(static_cast<double>(to.y) - (sy * scaleY), session.height * scaleY,
-		                        window.height);
+		const double sy = (static_cast<double>(from.y) - shown) / old.scaleY;
+		const double top = static_cast<double>(to.y) - (sy * scaleY);
+		const auto p =
+		    at(whole, session, window, scale, static_cast<double>(to.x) - (sx * scale), top);
 
-		const bool was = enlarged(whole, session);
-		_on = true;
-		_session = session;
-		_scale = scale;
-		_centerX = ((window.width / 2.0) - x) / scale;
-		_centerY = ((window.height / 2.0) - y) / scaleY;
-		if (!enlarged(whole, session))
-		{
-			_on = false;
-			return was;
-		}
-		/* the place is kept by its middle: working it out again leaves a rest far under a pixel */
-		const auto differs = [](double a, double b, double least)
-		{ return std::fabs(a - b) > least; };
-		return !was || differs(scale, old.scaleX, scale * 1e-6) || differs(x, old.x, 1e-3) ||
-		       differs(y, old.y, 1e-3);
+		/* where the window's own edges stop it, it goes on above the keyboard */
+		const double lift =
+		    std::clamp(p.y - top, 0.0, highest(p.y, session.height * p.scaleY, window));
+		const bool changed = put(whole, session, window, p, lift);
+		if (changed)
+			_before.reset();
+		return changed;
 	}
 
 	bool Zoom::follow(const sdl::hidpi::Fit& whole, Size session, Size window, Point p,
 	                  float margin)
 	{
-		if (!usable(whole, session, window) || !enlarged(whole, session))
+		if (!usable(whole, session, window) ||
+		    (!enlarged(whole, session) && !covered(whole, session, window)))
 			return false;
-		const auto at = toWindow(apply(whole, session, window), p);
-		const auto into = [margin](float v, int32_t size)
+		const auto shown = toWindow(apply(whole, session, window), p);
+		const auto into = [margin](float v, double size)
 		{
 			const auto end = static_cast<float>(size);
 			const float m = std::min(margin, end / 4.0F);
@@ -208,16 +328,26 @@ namespace sdl::view
 			/* the shown place is rounded to whole pixels: a rest under one is not a move */
 			return (std::fabs(to - v) <= 1.0F) ? v : to;
 		};
-		const Point to{ into(at.x, window.width), into(at.y, window.height) };
-		if ((to.x == at.x) && (to.y == at.y))
+		const double byX = into(shown.x, window.width) - shown.x;
+		const double byY = into(shown.y, window.height - _covered) - shown.y;
+		if ((byX == 0.0) && (byY == 0.0))
 			return false;
-		return move(whole, session, window, at, to, 1.0F);
+
+		/* above a keyboard the lift does what it can: it is gone with the keyboard */
+		const auto old = place(whole, session, window);
+		const double was = up(old, session, window);
+		const double lift =
+		    std::clamp(was - byY, 0.0, highest(old.y, session.height * old.scaleY, window));
+		return put(whole, session, window,
+		           at(whole, session, window, old.scaleX, old.x + byX, old.y + byY - (was - lift)),
+		           lift);
 	}
 
 	bool Zoom::edge(const sdl::hidpi::Fit& whole, Size session, Size window, Point was, Point now,
 	                float band)
 	{
-		if (!usable(whole, session, window) || !enlarged(whole, session) || !(band > 0.0F))
+		if (!usable(whole, session, window) || !(band > 0.0F) ||
+		    (!enlarged(whole, session) && !covered(whole, session, window)))
 			return false;
 		const auto p = place(whole, session, window);
 		/* what is beyond the edge comes in by the part of the rest of the band it went */
@@ -232,17 +362,18 @@ namespace sdl::view
 			return (b > a) ? ((b - a) / (band - a)) : 0.0F;
 		};
 		const auto shift =
-		    [&part, band](double at, double length, int32_t size, float from, float to)
+		    [&part, band](double at, double length, double size, float from, float to)
 		{
 			const auto end = static_cast<float>(size);
 			const double before = std::max(0.0, -at);
-			const double after = std::max(0.0, at + length - static_cast<double>(size));
+			const double after = std::max(0.0, at + length - size);
 			return static_cast<float>(
 			    (before * static_cast<double>(part(band - from, band - to))) -
 			    (after * static_cast<double>(part(from - (end - band), to - (end - band)))));
 		};
 		const Point by{ shift(p.x, session.width * p.scaleX, window.width, was.x, now.x),
-			            shift(p.y, session.height * p.scaleY, window.height, was.y, now.y) };
+			            shift(p.y - up(p, session, window), session.height * p.scaleY,
+			                  window.height - _covered, was.y, now.y) };
 		if ((by.x == 0.0F) && (by.y == 0.0F))
 			return false;
 		return move(whole, session, window, now, { now.x + by.x, now.y + by.y }, 1.0F);
