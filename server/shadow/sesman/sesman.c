@@ -1183,6 +1183,16 @@ static int pidfd_of(pid_t pid)
 	return -1;
 }
 
+/* why a connection ended: which side, and the socket's error (a TCP limit says ETIMEDOUT, a client
+ * that closed none) */
+static void relay_ended(const char* side, const char* what, int fd, int err)
+{
+	socklen_t len = sizeof(err);
+	if (err == 0)
+		(void)getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+	logmsg("the %s ended the connection (%s: %s)", side, what, err ? strerror(err) : "closed");
+}
+
 /* a: the client, b: the shadow server, its process peer (watched when watch; pidfd -1 without
  * one) */
 static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
@@ -1241,14 +1251,20 @@ static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
 			/* RDP has no half-close: a side that is gone ends both, once nothing is left to
 			 * read from it */
 			if ((p[x].revents & (POLLHUP | POLLERR)) && !(p[x].revents & POLLIN))
+			{
+				relay_ended(names[x], "gone", fds[x], 0);
 				return;
+			}
 
 			if (p[x].revents & POLLIN)
 			{
 				RelayBuffer* buf = &in[x];
 				const ssize_t n = read(fds[x], buf->data + buf->end, RELAY_BUF - buf->end);
 				if ((n == 0) || ((n < 0) && !again()))
+				{
+					relay_ended(names[x], "read", fds[x], (n < 0) ? errno : 0);
 					return;
+				}
 				if (n > 0)
 				{
 					if (buf->end == buf->start)
@@ -1262,7 +1278,10 @@ static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
 				RelayBuffer* buf = &in[1 - x];
 				const ssize_t n = write(fds[x], buf->data + buf->start, buf->end - buf->start);
 				if ((n < 0) && !again())
+				{
+					relay_ended(names[x], "write", fds[x], errno);
 					return;
+				}
 				if (n > 0)
 				{
 					buf->start += (size_t)n;
