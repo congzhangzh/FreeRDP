@@ -101,6 +101,22 @@ struct WTSVirtualChannelManager
 	/* the data of bulk dynamic channels: sent only while queue is empty */
 	wMessageQueue* bulkQueue;
 
+	/* static channel writes over largeItem bytes (0: none), which only
+	 * WTSVirtualChannelManagerSendLarge() sends, piece by piece. While one of a channel waits,
+	 * everything this channel writes waits behind it: the chunks of two messages must not mix.
+	 * The message's id is the channel's index. */
+	size_t largeItem;
+	wMessageQueue* largeQueue;
+	/* around an item and its ready message in the first queue, two posts: the n-th ready message
+	 * is the n-th item's, also when two channels write at once. Exists with largeQueue. */
+	CRITICAL_SECTION largeLock;
+	volatile LONG largeCount[CHANNEL_MAX_COUNT];
+	/* how many of them may start: the drain has sent what was queued before them */
+	volatile LONG largeReady;
+	/* the one being sent, and how much of it went out; only the sending thread's */
+	wMessage large;
+	size_t largeOffset;
+
 	rdpPeerChannel* drdynvc_channel;
 	BYTE drdynvc_state;
 	LONG dvc_channel_id_seq;

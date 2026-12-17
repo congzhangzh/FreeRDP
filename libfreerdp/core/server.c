@@ -721,6 +721,11 @@ BOOL WTSVirtualChannelManagerOpen(HANDLE hServer)
 	return TRUE;
 }
 
+static void wts_virtual_channel_manager_free_message(void* obj);
+
+/* the id of the wake up message that goes before each large item (wts_queue_send_static) */
+#define WTS_LARGE_READY 1u
+
 /* sends one queued message (a wake up message sends nothing) and frees it; status: the drain's so
  * far, as wts_tunnel_send_message() may change it */
 static BOOL wts_vcm_send_message(WTSVirtualChannelManager* vcm, const wMessage* message, BOOL status)
@@ -730,7 +735,11 @@ static BOOL wts_vcm_send_message(WTSVirtualChannelManager* vcm, const wMessage* 
 	const UINT32 length = (UINT32)(UINT_PTR)message->lParam;
 
 	if (!buffer)
+	{
+		if (message->id == WTS_LARGE_READY)
+			(void)InterlockedIncrement(&vcm->largeReady);
 		return status;
+	}
 
 	WINPR_ASSERT(vcm->client);
 	WINPR_ASSERT(vcm->client->SendChannelData);
@@ -767,6 +776,128 @@ BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen
 		status = wts_vcm_send_message(vcm, &message, status);
 
 	return wts_tunnel_after_drain(vcm, status);
+}
+
+BOOL WTSVirtualChannelManagerSetLargeItems(HANDLE hServer, size_t threshold)
+{
+	if (!hServer || (hServer == INVALID_HANDLE_VALUE))
+		return FALSE;
+
+	WTSVirtualChannelManager* vcm = (WTSVirtualChannelManager*)hServer;
+	if (!vcm->largeQueue)
+	{
+		wObject callbacks = WINPR_C_ARRAY_INIT;
+		callbacks.fnObjectFree = wts_virtual_channel_manager_free_message;
+		if (!InitializeCriticalSectionAndSpinCount(&vcm->largeLock, 4000))
+			return FALSE;
+		vcm->largeQueue = MessageQueue_New(&callbacks);
+		if (!vcm->largeQueue)
+		{
+			DeleteCriticalSection(&vcm->largeLock);
+			return FALSE;
+		}
+	}
+	vcm->largeItem = threshold;
+	return TRUE;
+}
+
+BOOL WTSVirtualChannelManagerLargeWaiting(HANDLE hServer)
+{
+	if (!hServer || (hServer == INVALID_HANDLE_VALUE))
+		return FALSE;
+
+	WTSVirtualChannelManager* vcm = (WTSVirtualChannelManager*)hServer;
+	return vcm->large.wParam || (InterlockedCompareExchange(&vcm->largeReady, 0, 0) > 0);
+}
+
+BOOL WTSVirtualChannelManagerSendLarge(HANDLE hServer, size_t maxBytes, size_t* pSent)
+{
+	WINPR_ASSERT(pSent);
+	*pSent = 0;
+	if (!hServer || (hServer == INVALID_HANDLE_VALUE))
+		return FALSE;
+
+	WTSVirtualChannelManager* vcm = (WTSVirtualChannelManager*)hServer;
+	WINPR_ASSERT(vcm->client);
+	WINPR_ASSERT(vcm->client->SendChannelPacket);
+	/* not more than the size every client takes, so that maxBytes means what it says: a chunk may
+	 * be 16 KB, a quarter of a second at 500 kbit/s */
+	const UINT32 chunk =
+	    MIN(CHANNEL_CHUNK_LENGTH,
+	        freerdp_settings_get_uint32(vcm->client->context->settings, FreeRDP_VCChunkSize));
+	if (chunk == 0)
+		return FALSE;
+
+	while (*pSent < maxBytes)
+	{
+		if (!vcm->large.wParam)
+		{
+			if ((InterlockedCompareExchange(&vcm->largeReady, 0, 0) <= 0) ||
+			    !MessageQueue_Peek(vcm->largeQueue, &vcm->large, TRUE))
+				return TRUE;
+			(void)InterlockedDecrement(&vcm->largeReady);
+			vcm->largeOffset = 0;
+		}
+
+		const BYTE* data = (const BYTE*)vcm->large.wParam;
+		const size_t total = (size_t)(UINT_PTR)vcm->large.lParam;
+		const size_t size = MIN(chunk, total - vcm->largeOffset);
+		const BOOL last = (vcm->largeOffset + size == total);
+		UINT32 flags = 0;
+		if (vcm->largeOffset == 0)
+			flags |= CHANNEL_FLAG_FIRST;
+		if (last)
+			flags |= CHANNEL_FLAG_LAST;
+		if (!vcm->client->SendChannelPacket(vcm->client, (UINT16)(UINT_PTR)vcm->large.context,
+		                                    total, flags, &data[vcm->largeOffset], size))
+			return FALSE;
+
+		*pSent += size;
+		vcm->largeOffset += size;
+		if (last)
+		{
+			const UINT32 index = vcm->large.id;
+			wts_virtual_channel_manager_free_message(&vcm->large);
+			memset(&vcm->large, 0, sizeof(vcm->large));
+			/* sent: the channel's next write may go through the first queue again */
+			(void)InterlockedDecrement(&vcm->largeCount[index]);
+		}
+	}
+	return TRUE;
+}
+
+/* A static channel's write: through the first queue, or the one for large items. The caller holds
+ * the channel's writeLock, so a channel's writes keep their order. */
+static BOOL wts_queue_send_static(rdpPeerChannel* channel, BYTE* buffer, UINT32 length)
+{
+	WINPR_ASSERT(channel);
+	WTSVirtualChannelManager* vcm = channel->vcm;
+	WINPR_ASSERT(vcm);
+
+	if ((vcm->largeItem == 0) || (length == 0) || (channel->index >= ARRAYSIZE(vcm->largeCount)))
+		return wts_queue_send_item(channel, buffer, length);
+
+	volatile LONG* count = &vcm->largeCount[channel->index];
+	if ((length <= vcm->largeItem) && (InterlockedCompareExchange(count, 0, 0) == 0))
+		return wts_queue_send_item(channel, buffer, length);
+
+	/* Through the first queue goes a message without data: it wakes the client's thread, and once
+	 * the drain reaches it, what this channel wrote before is sent and the large item may start. */
+	EnterCriticalSection(&vcm->largeLock);
+	BOOL ok = MessageQueue_Post(vcm->queue, nullptr, WTS_LARGE_READY, nullptr, nullptr);
+	if (ok)
+	{
+		(void)InterlockedIncrement(count);
+		ok = MessageQueue_Post(vcm->largeQueue, (void*)(UINT_PTR)channel->channelId, channel->index,
+		                       (void*)buffer, (void*)(UINT_PTR)length);
+		if (!ok)
+		{
+			(void)InterlockedDecrement(count);
+			(void)InterlockedDecrement(&vcm->largeReady);
+		}
+	}
+	LeaveCriticalSection(&vcm->largeLock);
+	return ok;
 }
 
 BOOL wts_vcm_flush_bulk(WTSVirtualChannelManager* vcm)
@@ -1193,6 +1324,10 @@ static void wtsCloseVCM(WTSVirtualChannelManager* vcm, bool closeDrdynvc)
 
 		MessageQueue_Free(vcm->queue);
 		MessageQueue_Free(vcm->bulkQueue);
+		if (vcm->largeQueue)
+			DeleteCriticalSection(&vcm->largeLock);
+		MessageQueue_Free(vcm->largeQueue);
+		wts_virtual_channel_manager_free_message(&vcm->large);
 		free(vcm);
 		HashTable_Unlock(g_ServerHandles);
 	}
@@ -1896,7 +2031,7 @@ BOOL WINAPI FreeRDP_WTSVirtualChannelWrite(HANDLE hChannelHandle, PCHAR Buffer, 
 
 		CopyMemory(buffer, Buffer, uLength);
 		totalWritten = uLength;
-		if (!wts_queue_send_item(channel, buffer, uLength))
+		if (!wts_queue_send_static(channel, buffer, uLength))
 			goto fail;
 	}
 	else if (!channel->vcm->drdynvc_channel || (channel->vcm->drdynvc_state != DRDYNVC_STATE_READY))

@@ -72,6 +72,37 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen);
 
+	/** @brief Keeps large static channel writes (a clipboard picture) out of
+	 * WTSVirtualChannelManagerCheckFileDescriptorEx(), which sends an item whole: on a slow link
+	 * the calling thread did nothing else for minutes. They then wait, with every later write of
+	 * the same channel, for WTSVirtualChannelManagerSendLarge(). Call it before the channels open.
+	 *
+	 * @param hServer the channel manager
+	 * @param threshold a write of more bytes than this is large, 0: none is (the default)
+	 * @return FALSE: no memory, or no manager
+	 * @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL WTSVirtualChannelManagerSetLargeItems(HANDLE hServer, size_t threshold);
+
+	/** @return TRUE while a large write waits or is partly sent; the sending thread only
+	 * @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL WTSVirtualChannelManagerLargeWaiting(HANDLE hServer);
+
+	/** @brief Sends the next pieces of the large writes, always from the same thread.
+	 *
+	 * @param hServer the channel manager
+	 * @param maxBytes it stops at the first chunk that reaches this
+	 * @param pSent the bytes sent
+	 * @return FALSE: the connection failed
+	 * @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL WTSVirtualChannelManagerSendLarge(HANDLE hServer, size_t maxBytes,
+	                                                   size_t* pSent);
+
 	WINPR_ATTR_NODISCARD
 	FREERDP_API HANDLE WTSVirtualChannelManagerGetEventHandle(HANDLE hServer);
 

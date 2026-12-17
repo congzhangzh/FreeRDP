@@ -329,6 +329,301 @@ fail:
 	return rc;
 }
 
+typedef struct
+{
+	size_t packets;
+	size_t bytes;
+	size_t wrong; /* chunks of two messages mixed, or a wrong flag */
+	size_t expect;
+	size_t messages;
+	size_t whole; /* sent by the drain */
+} LARGE_SENT;
+static LARGE_SENT g_large;
+
+static BOOL large_whole(WINPR_ATTR_UNUSED freerdp_peer* client, WINPR_ATTR_UNUSED UINT16 channelId,
+                        WINPR_ATTR_UNUSED const BYTE* data, WINPR_ATTR_UNUSED size_t size)
+{
+	g_large.whole++;
+	return TRUE;
+}
+
+static BOOL large_packet(WINPR_ATTR_UNUSED freerdp_peer* client, WINPR_ATTR_UNUSED UINT16 channelId,
+                         size_t total, UINT32 flags, WINPR_ATTR_UNUSED const BYTE* data,
+                         size_t size)
+{
+	const BOOL first = (flags & CHANNEL_FLAG_FIRST) != 0;
+	const BOOL last = (flags & CHANNEL_FLAG_LAST) != 0;
+	if (first != (g_large.expect == 0))
+		g_large.wrong++;
+	if (first)
+		g_large.expect = total;
+	if ((size > g_large.expect) || (last != (size == g_large.expect)))
+		g_large.wrong++;
+	else
+		g_large.expect -= size;
+	g_large.packets++;
+	g_large.bytes += size;
+	if (last)
+		g_large.messages++;
+	return TRUE;
+}
+
+/* A 1 MB clipboard answer does not go out in the drain, which then sends everything else; it goes
+ * piece by piece, and what its channel writes later comes after it. */
+static BOOL test_large_item(void)
+{
+	BOOL rc = FALSE;
+	HANDLE vcm = INVALID_HANDLE_VALUE;
+	HANDLE clip = nullptr;
+	HANDLE sound = nullptr;
+	static char data[1024 * 1024];
+	ULONG written = 0;
+	size_t sent = 0;
+	memset(&g_large, 0, sizeof(g_large));
+
+	freerdp_peer* client = calloc(1, sizeof(freerdp_peer));
+	if (!client)
+		return FALSE;
+	client->ContextSize = sizeof(rdpContext);
+	if (!freerdp_peer_context_new(client))
+		goto fail;
+
+	rdpMcs* mcs = client->context->rdp->mcs;
+	mcs->channelCount = 2;
+	(void)strncpy(mcs->channels[0].Name, "cliprdr", CHANNEL_NAME_LEN);
+	mcs->channels[0].ChannelId = TEST_SVC_CHANNEL_ID;
+	mcs->channels[0].joined = TRUE;
+	(void)strncpy(mcs->channels[1].Name, RDPSND_CHANNEL_NAME, CHANNEL_NAME_LEN);
+	mcs->channels[1].ChannelId = TEST_SND_CHANNEL_ID;
+	mcs->channels[1].joined = TRUE;
+
+	vcm = WTSOpenServerA((LPSTR)client->context);
+	if (!vcm || (vcm == INVALID_HANDLE_VALUE))
+		goto fail;
+	client->SendChannelData = large_whole;
+	client->SendChannelPacket = large_packet;
+	const DWORD session = ((const WTSVirtualChannelManager*)vcm)->SessionId;
+	clip = WTSVirtualChannelOpen(vcm, session, "cliprdr");
+	sound = WTSVirtualChannelOpen(vcm, session, RDPSND_CHANNEL_NAME);
+	if (!clip || !sound)
+		goto fail;
+
+	/* without the call nothing changes: the drain sends it whole */
+	if (!WTSVirtualChannelWrite(clip, data, sizeof(data), &written) ||
+	    !WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE) || (g_large.whole != 1))
+		goto fail;
+
+	if (!WTSVirtualChannelManagerSetLargeItems(vcm, 65536) ||
+	    WTSVirtualChannelManagerLargeWaiting(vcm))
+		goto fail;
+	g_large.whole = 0;
+	if (!WTSVirtualChannelWrite(clip, data, 100, &written) ||
+	    !WTSVirtualChannelWrite(clip, data, sizeof(data), &written) ||
+	    !WTSVirtualChannelWrite(clip, data, 100, &written) ||
+	    !WTSVirtualChannelWrite(sound, data, 100, &written))
+		goto fail;
+	/* not before the drain sent what the channel wrote first: it would land between the chunks */
+	if (WTSVirtualChannelManagerLargeWaiting(vcm) ||
+	    !WTSVirtualChannelManagerSendLarge(vcm, 16384, &sent) || (sent != 0))
+		goto fail;
+	/* a write wakes the thread that sends */
+	if (WaitForSingleObject(WTSVirtualChannelManagerGetEventHandle(vcm), 0) != WAIT_OBJECT_0)
+		goto fail;
+	if (!WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE) || (g_large.whole != 2) ||
+	    (g_large.packets != 0))
+	{
+		(void)fprintf(stderr, "large item: the drain sent %" PRIuz " messages\n", g_large.whole);
+		goto fail;
+	}
+	if (!WTSVirtualChannelManagerSendLarge(vcm, 16384, &sent) || (sent < 16384) ||
+	    (sent >= 16384 + 1600))
+		goto fail;
+	while (WTSVirtualChannelManagerLargeWaiting(vcm))
+	{
+		if (!WTSVirtualChannelManagerSendLarge(vcm, 100000, &sent) || (sent == 0))
+			goto fail;
+	}
+	if ((g_large.wrong != 0) || (g_large.messages != 2) || (g_large.bytes != sizeof(data) + 100))
+	{
+		(void)fprintf(stderr, "large item: %" PRIuz " wrong, %" PRIuz " messages, %" PRIuz " B\n",
+		              g_large.wrong, g_large.messages, g_large.bytes);
+		goto fail;
+	}
+
+	/* all sent: a small write takes the drain again */
+	g_large.whole = 0;
+	if (!WTSVirtualChannelWrite(clip, data, 100, &written) ||
+	    !WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE) || (g_large.whole != 1))
+		goto fail;
+
+	/* closing with one half sent and one waiting frees both (ASan) */
+	if (!WTSVirtualChannelWrite(clip, data, sizeof(data), &written) ||
+	    !WTSVirtualChannelWrite(clip, data, sizeof(data), &written) ||
+	    !WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE) ||
+	    !WTSVirtualChannelManagerSendLarge(vcm, 1, &sent) || (sent == 0))
+		goto fail;
+	rc = TRUE;
+fail:
+	if (clip)
+		(void)WTSVirtualChannelClose(clip);
+	if (sound)
+		(void)WTSVirtualChannelClose(sound);
+	if (vcm != INVALID_HANDLE_VALUE)
+		WTSCloseServer(vcm);
+	freerdp_peer_context_free(client);
+	free(client);
+	return rc;
+}
+
+#define ORDER_ROUNDS 100000
+
+typedef struct
+{
+	HANDLE channel;
+	size_t index;
+	BOOL ok;
+} ORDER_WRITER;
+
+static struct
+{
+	volatile LONG last[2]; /* the last number that came from each channel */
+	size_t wrong;
+	size_t count;
+} g_order;
+
+static void order_seen(UINT16 channelId, const BYTE* data)
+{
+	LONG number = 0;
+	memcpy(&number, data, sizeof(number));
+	const size_t x = (channelId == TEST_SVC_CHANNEL_ID) ? 0 : 1;
+	if (number != g_order.last[x] + 1)
+		g_order.wrong++;
+	(void)InterlockedExchange(&g_order.last[x], number);
+	g_order.count++;
+}
+
+static BOOL order_whole(WINPR_ATTR_UNUSED freerdp_peer* client, UINT16 channelId, const BYTE* data,
+                        WINPR_ATTR_UNUSED size_t size)
+{
+	order_seen(channelId, data);
+	return TRUE;
+}
+
+static BOOL order_packet(WINPR_ATTR_UNUSED freerdp_peer* client, UINT16 channelId,
+                         WINPR_ATTR_UNUSED size_t total, UINT32 flags, const BYTE* data,
+                         WINPR_ATTR_UNUSED size_t size)
+{
+	if (flags & CHANNEL_FLAG_FIRST)
+		order_seen(channelId, data);
+	return TRUE;
+}
+
+static DWORD WINAPI order_writer(LPVOID arg)
+{
+	ORDER_WRITER* writer = arg;
+	char data[64] = WINPR_C_ARRAY_INIT;
+	ULONG written = 0;
+	for (LONG x = 1; x <= ORDER_ROUNDS; x++)
+	{
+		/* a small write, then a large one */
+		memcpy(data, &x, sizeof(x));
+		if (!WTSVirtualChannelWrite(writer->channel, data, (x % 2) ? 8 : sizeof(data), &written))
+			return 1;
+		/* With something large on its way a channel's small writes wait behind it anyway. So wait
+		 * until all came out: the next small one takes the first queue. */
+		const UINT64 end = GetTickCount64() + 10000;
+		while ((x % 2 == 0) && (InterlockedCompareExchange(&g_order.last[writer->index], 0, 0) < x))
+		{
+			if (GetTickCount64() > end)
+				return 1;
+		}
+	}
+	writer->ok = TRUE;
+	return 0;
+}
+
+/* Two threads write small and large items to a channel each while a third one sends: what a
+ * channel wrote comes out in its order, whatever the other channel does in between. */
+static BOOL test_large_order(void)
+{
+	BOOL rc = FALSE;
+	HANDLE vcm = INVALID_HANDLE_VALUE;
+	HANDLE threads[2] = WINPR_C_ARRAY_INIT;
+	ORDER_WRITER writers[2] = WINPR_C_ARRAY_INIT;
+	memset(&g_order, 0, sizeof(g_order));
+
+	freerdp_peer* client = calloc(1, sizeof(freerdp_peer));
+	if (!client)
+		return FALSE;
+	client->ContextSize = sizeof(rdpContext);
+	if (!freerdp_peer_context_new(client))
+		goto fail;
+
+	rdpMcs* mcs = client->context->rdp->mcs;
+	mcs->channelCount = 2;
+	(void)strncpy(mcs->channels[0].Name, "cliprdr", CHANNEL_NAME_LEN);
+	mcs->channels[0].ChannelId = TEST_SVC_CHANNEL_ID;
+	mcs->channels[0].joined = TRUE;
+	(void)strncpy(mcs->channels[1].Name, RDPSND_CHANNEL_NAME, CHANNEL_NAME_LEN);
+	mcs->channels[1].ChannelId = TEST_SND_CHANNEL_ID;
+	mcs->channels[1].joined = TRUE;
+
+	vcm = WTSOpenServerA((LPSTR)client->context);
+	if (!vcm || (vcm == INVALID_HANDLE_VALUE))
+		goto fail;
+	client->SendChannelData = order_whole;
+	client->SendChannelPacket = order_packet;
+	if (!WTSVirtualChannelManagerSetLargeItems(vcm, 16))
+		goto fail;
+	const DWORD session = ((const WTSVirtualChannelManager*)vcm)->SessionId;
+	writers[0].channel = WTSVirtualChannelOpen(vcm, session, "cliprdr");
+	writers[1].channel = WTSVirtualChannelOpen(vcm, session, RDPSND_CHANNEL_NAME);
+	if (!writers[0].channel || !writers[1].channel)
+		goto fail;
+	for (size_t x = 0; x < ARRAYSIZE(threads); x++)
+	{
+		writers[x].index = x;
+		threads[x] = CreateThread(nullptr, 0, order_writer, &writers[x], 0, nullptr);
+		if (!threads[x])
+			goto fail;
+	}
+
+	const UINT64 end = GetTickCount64() + 60000;
+	while ((g_order.count < 2ull * ORDER_ROUNDS) && (GetTickCount64() < end))
+	{
+		size_t sent = 0;
+		if (!WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE) ||
+		    !WTSVirtualChannelManagerSendLarge(vcm, 256, &sent))
+			goto fail;
+	}
+	if ((g_order.wrong != 0) || (g_order.count != 2ull * ORDER_ROUNDS))
+	{
+		(void)fprintf(stderr, "large order: %" PRIuz " of %" PRIuz " out of order\n", g_order.wrong,
+		              g_order.count);
+		goto fail;
+	}
+	rc = TRUE;
+fail:
+	for (size_t x = 0; x < ARRAYSIZE(threads); x++)
+	{
+		if (!threads[x])
+			continue;
+		(void)WaitForSingleObject(threads[x], INFINITE);
+		(void)CloseHandle(threads[x]);
+		rc = rc && writers[x].ok;
+	}
+	for (size_t x = 0; x < ARRAYSIZE(writers); x++)
+	{
+		if (writers[x].channel)
+			(void)WTSVirtualChannelClose(writers[x].channel);
+	}
+	if (vcm != INVALID_HANDLE_VALUE)
+		WTSCloseServer(vcm);
+	freerdp_peer_context_free(client);
+	free(client);
+	return rc;
+}
+
 int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	if (!WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi()))
@@ -345,6 +640,12 @@ int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[
 		return -1;
 
 	if (!test_bulk_queue())
+		return -1;
+
+	if (!test_large_item())
+		return -1;
+
+	if (!test_large_order())
 		return -1;
 
 	return 0;
