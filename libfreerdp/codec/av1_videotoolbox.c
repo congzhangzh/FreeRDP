@@ -313,17 +313,13 @@ static CFDictionaryRef av1_vt_dictionary(const void* key, const void* value)
 }
 
 /* Return: TRUE, AV1_VT_UNSUPPORTED, AV1_VT_INVALID (nothing changed) or -1 */
-/* The decoder is gone or can't be had at this moment, which says nothing about the stream. A Mac
- * has a software decoder to go on with, an iPhone waits for its hardware. */
-static BOOL av1_vt_lost(OSStatus status)
-{
+/* A Mac has a software decoder to go on with, an iPhone only its hardware (CMake): whatever becomes
+ * of a decoder there, the stream goes on with a new one from a key frame. */
 #if TARGET_OS_IPHONE
-	return (status == kVTInvalidSessionErr) || (status == kVTVideoDecoderNotAvailableNowErr);
+#define AV1_VT_ALONE TRUE
 #else
-	WINPR_UNUSED(status);
-	return FALSE;
+#define AV1_VT_ALONE FALSE
 #endif
-}
 
 static INT32 av1_vt_open(AV1_VT* vt, const BYTE* obu, size_t obuSize, const BYTE* payload,
                          size_t payloadSize)
@@ -411,7 +407,7 @@ static INT32 av1_vt_open(AV1_VT* vt, const BYTE* obu, size_t obuSize, const BYTE
 		                                                   .decompressionOutputRefCon = vt };
 	status = VTDecompressionSessionCreate(kCFAllocatorDefault, vt->format, specification,
 	                                      attributes, &callback, &vt->session);
-	if (av1_vt_lost(status))
+	if (AV1_VT_ALONE && (status == kVTVideoDecoderNotAvailableNowErr))
 	{
 		WLog_Print(vt->log, WLOG_INFO, "VideoToolbox has no AV1 decoder to give now (%d)",
 		           (int)status);
@@ -669,9 +665,11 @@ INT32 av1_vt_decode(AV1_VT* vt, const BYTE* pSrcData, UINT32 SrcSize, AV1_VT_PIC
 	if (status != noErr)
 	{
 		av1_vt_release_picture(vt);
-		if (av1_vt_lost(status))
+		if (AV1_VT_ALONE)
 		{
-			WLog_Print(vt->log, WLOG_INFO, "the system took the VideoToolbox AV1 decoder away (%d)",
+			/* iOS takes the decoder from an app in the background: kVTInvalidSessionErr */
+			WLog_Print(vt->log, (status == kVTInvalidSessionErr) ? WLOG_INFO : WLOG_WARN,
+			           "VideoToolbox AV1 decode: %d, a new decoder from the next key frame",
 			           (int)status);
 			av1_vt_close(vt);
 			return AV1_VT_LOST;
