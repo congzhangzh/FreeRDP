@@ -51,6 +51,7 @@ set(SRCS
     sdl_overlay.cpp
     sdl_overlay_model.hpp
     sdl_overlay_model.cpp
+    sdl_server_layout.hpp
     sdl_clip.hpp
     sdl_clip.cpp
     sdl_clip_format_selection.hpp
@@ -230,6 +231,12 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   set_target_properties(TestSDLInputMapping PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLInputMapping COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLInputMapping)
   set_property(TARGET TestSDLInputMapping PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  add_executable(TestSDLServerLayout test/TestSDLServerLayout.cpp)
+  target_link_libraries(TestSDLServerLayout PRIVATE freerdp)
+  set_target_properties(TestSDLServerLayout PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLServerLayout COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLServerLayout)
+  set_property(TARGET TestSDLServerLayout PROPERTY FOLDER "FreeRDP/Client/Test")
 endif()
 
 add_subdirectory(man)
