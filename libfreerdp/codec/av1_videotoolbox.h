@@ -40,6 +40,9 @@ typedef struct
 /** The input is no valid temporal unit (or comes before any sequence header): refused, the
  * decoder is as it was and keeps the stream. */
 #define AV1_VT_INVALID (-101)
+/** The system took the decoder away (iOS does when the app goes to the background), the stream is
+ * as good as before: it goes on with the next key frame. */
+#define AV1_VT_LOST (-102)
 
 /** The hardware AV1 decoder (the device) for /codec-list: VideoToolbox has one or none, it
  * picks it itself. Its name in @p names. @return 1 or 0, at most @p max */
@@ -57,7 +60,8 @@ void av1_vt_reset(AV1_VT* vt);
  * @return TRUE and @p pic filled when a frame was shown, FALSE when none was,
  *         AV1_VT_UNSUPPORTED when VideoToolbox can't decode this stream (no frame of it was
  *         decoded, so a software decoder can start with the same temporal unit),
- *         AV1_VT_INVALID for bad input (nothing changed), or another negative value when
+ *         AV1_VT_INVALID for bad input (nothing changed),
+ *         AV1_VT_LOST when the stream has to go on from a key frame, or another negative value when
  *         VideoToolbox failed in the middle of the stream.
  */
 INT32 av1_vt_decode(AV1_VT* vt, const BYTE* pSrcData, UINT32 SrcSize, AV1_VT_PICTURE* pic);

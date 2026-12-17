@@ -32,6 +32,11 @@
 #include <sstream>
 
 #include <freerdp/channels/rdpecam.h>
+#include <freerdp/codecs.h>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace sdl::shell
 {
@@ -372,7 +377,12 @@ namespace sdl::shell
 #if defined(WITH_GFX_AZURE)
 		build.hevc = true;
 #endif
-#if defined(WITH_GFX_AV1)
+#if defined(WITH_GFX_AV1) && defined(__APPLE__) && TARGET_OS_IPHONE
+		/* only in hardware, which the older phones lack: not listed there */
+		static const bool hardware =
+		    freerdp_codec_supported(nullptr, FREERDP_CODEC_AV1_I420, FALSE) != FALSE;
+		build.av1 = hardware;
+#elif defined(WITH_GFX_AV1)
 		build.av1 = true;
 #endif
 #if defined(WITH_GFX_AV2)

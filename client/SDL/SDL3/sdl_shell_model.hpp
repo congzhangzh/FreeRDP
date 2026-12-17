@@ -114,7 +114,7 @@ namespace sdl::shell
 		bool pointer = false;
 	};
 
-	/** What this client was built with */
+	/** What this client was built with (av1: and the phone decodes in hardware) */
 	struct Build
 	{
 		bool quic = false;

@@ -189,15 +189,18 @@ if(WITH_GFX_AV1)
     message(STATUS "AV1 decoder: dav1d")
   elseif(WITH_AOM AND AOM_FOUND)
     message(STATUS "AV1 decoder: libaom")
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    message(STATUS "AV1 decoder: the device's hardware only (VideoToolbox)")
   else()
     message(STATUS "AV1 decoder: none (need -DWITH_DAV1D=ON or -DWITH_AOM=ON)")
   endif()
 endif()
 
 # Hardware AV1 decoding on Apple silicon (M3, A17 Pro and later); dav1d or libaom stays the
-# fallback for older machines and streams the hardware doesn't take.
+# fallback for older machines and streams the hardware doesn't take. A phone needs none: one
+# without the hardware doesn't offer AV1 (decoding it in software costs its battery).
 set(_av1_software_decoder OFF)
-if((WITH_DAV1D AND DAV1D_FOUND) OR (WITH_AOM AND AOM_FOUND))
+if((WITH_DAV1D AND DAV1D_FOUND) OR (WITH_AOM AND AOM_FOUND) OR (CMAKE_SYSTEM_NAME STREQUAL "iOS"))
   set(_av1_software_decoder ON)
 endif()
 cmake_dependent_option(

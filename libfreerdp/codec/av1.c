@@ -88,7 +88,7 @@
 #endif
 #include "yuv_swscale.h"
 
-#if defined(WITH_LIBAOM) || defined(WITH_DAV1D)
+#if defined(WITH_LIBAOM) || defined(WITH_DAV1D) || defined(WITH_AV1_VIDEOTOOLBOX)
 
 #if defined(WITH_LIBYUV)
 #include <libyuv.h>
@@ -110,6 +110,7 @@ struct S_FREERDP_AV1_CONTEXT
 	bool chosen;              /* for the current stream (until the next reset) */
 	bool named;               /* its first picture proved and named it */
 	bool waitKey;             /* a decoder failed mid-stream: the next one from a key frame */
+	bool askKey;              /* it failed on a key frame: the next frame asks for another */
 	bool wcStream;            /* the current stream is WebCodecs' */
 	bool choiceSoftwareFirst; /* what the choice was made with */
 #if defined(WITH_AV1_FFMPEG)
@@ -1228,6 +1229,7 @@ static BOOL areRectsValid(wLog* log, UINT32 width, UINT32 height, const RECTANGL
 /* 16-bit planes to the surface: @p sampleBits is the samples' scale, 10 for dav1d's (the value in
  * the low 10 bits), 16 for P010 (in the high 10 bits; the conversion scales by it, so no pass
  * shifts them down). The whole picture, bounded to the surface. */
+WINPR_ATTR_UNUSED
 static INT32 av1_convert_planar16(FREERDP_AV1_CONTEXT* av1, BOOL i444, const BYTE* const planes[3],
                                   const UINT32 strides[3], UINT32 sampleBits, UINT32 dw, UINT32 dh,
                                   BYTE* pDstData, DWORD DstFormat, UINT32 nDstStep,
@@ -1821,9 +1823,12 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 	if ((!av1->chosen || av1->waitKey) && !keyFrame)
 	{
 		av1->lastDecode.status = FREERDP_DECODE_NO_PICTURE;
+		av1->lastDecode.fellBack = av1->askKey;
+		av1->askKey = false;
 		return TRUE;
 	}
 	av1->waitKey = false;
+	av1->askKey = false;
 	if (!av1->chosen && !av1_choose(av1, chroma, av1->depth))
 		return -1;
 	const FREERDP_DECODER_ENTRY* entry = freerdp_decode_choice_current(av1->choice);
@@ -1868,7 +1873,10 @@ static INT32 av1_decompress_chosen(FREERDP_AV1_CONTEXT* av1, BOOL keyFrame, cons
 	{
 		av1->lastDecode.backend = "VideoToolbox";
 		AV1_VT_PICTURE pic = WINPR_C_ARRAY_INIT;
-		const INT32 vrc = av1_vt_decode(av1->vt, pSrcData, SrcSize, &pic);
+		INT32 vrc = av1_vt_decode(av1->vt, pSrcData, SrcSize, &pic);
+		/* a key frame starts the stream again by itself */
+		if ((vrc == AV1_VT_LOST) && keyFrame)
+			vrc = av1_vt_decode(av1->vt, pSrcData, SrcSize, &pic);
 		if (vrc != AV1_VT_UNSUPPORTED)
 		{
 			/* VideoToolbox has the stream, whatever became of this decode */
@@ -1892,6 +1900,15 @@ static INT32 av1_decompress_chosen(FREERDP_AV1_CONTEXT* av1, BOOL keyFrame, cons
 		/* bad input: refused, the stream stays with VideoToolbox */
 		if (vrc == AV1_VT_INVALID)
 			return -1;
+		/* the stream stays too, but the references went with the decoder: gdi asks the server for a
+		 * key frame (gfx_key.h) */
+		if (vrc == AV1_VT_LOST)
+		{
+			av1->waitKey = true;
+			av1->askKey = keyFrame; /* gdi takes a key frame for the answer, not for a question */
+			av1->lastDecode.fellBack = TRUE;
+			return -1;
+		}
 
 		/* The next decoder of the order takes the rest of this stream (until the next reset):
 		 * with this temporal unit when it starts the stream (no frame of it was decoded), else
@@ -2156,6 +2173,8 @@ static INT32 av1_decompress_chosen(FREERDP_AV1_CONTEXT* av1, BOOL keyFrame, cons
 
 	av1->lastDecode.status = picture ? FREERDP_DECODE_PICTURE : FREERDP_DECODE_NO_PICTURE;
 	return TRUE;
+#else
+	return -1; /* no software decoder to go on with */
 #endif
 }
 
@@ -2229,10 +2248,11 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 		 * names the decoder once, at its first picture) */
 		av1->chosen = false;
 		av1->waitKey = false;
+		av1->askKey = false;
 #if defined(WITH_AV1_VIDEOTOOLBOX)
 		if (av1->backend == FREERDP_AV1_BACKEND_SOFTWARE)
 		{
-			/* the software decoder is always there with VideoToolbox (CMake) */
+			/* the software decoder is always there with VideoToolbox, but on iOS (CMake) */
 			av1_vt_free(av1->vt);
 			av1->vt = nullptr;
 			if (!av1->backendLogged)
@@ -2243,8 +2263,11 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 		{
 			av1->vt = av1_vt_new(av1->log);
 			WLog_Print(av1->log, WLOG_DEBUG, "AV1 decoder: %s",
-			           av1->vt ? "VideoToolbox (hardware), software as fallback"
-			                   : "software (no VideoToolbox AV1 decoder)");
+			           av1->vt
+			               ? (AV1_SOFTWARE_DECODER ? "VideoToolbox (hardware), software as fallback"
+			                                       : "VideoToolbox (hardware)")
+			               : (AV1_SOFTWARE_DECODER ? "software (no VideoToolbox AV1 decoder)"
+			                                       : "none (no VideoToolbox AV1 decoder)"));
 			av1->backendLogged = true;
 		}
 		else
@@ -2369,6 +2392,13 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 			return FALSE;
 		}
 		av1->initialized = true;
+#elif defined(WITH_AV1_VIDEOTOOLBOX)
+		if (!av1->vt)
+		{
+			/* not offered to the server then: only every surface's context says it */
+			WLog_Print(av1->log, WLOG_DEBUG, "no AV1 decoder: this device has none in hardware");
+			return FALSE;
+		}
 #else
 		WLog_Print(av1->log, WLOG_WARN,
 		           "This build does not support AV1 decoding. Recompile with '-DWITH_DAV1D=ON' "

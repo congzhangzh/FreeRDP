@@ -34,6 +34,7 @@
 #include <winpr/cast.h>
 #include <winpr/crt.h>
 
+#include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -312,6 +313,18 @@ static CFDictionaryRef av1_vt_dictionary(const void* key, const void* value)
 }
 
 /* Return: TRUE, AV1_VT_UNSUPPORTED, AV1_VT_INVALID (nothing changed) or -1 */
+/* The decoder is gone or can't be had at this moment, which says nothing about the stream. A Mac
+ * has a software decoder to go on with, an iPhone waits for its hardware. */
+static BOOL av1_vt_lost(OSStatus status)
+{
+#if TARGET_OS_IPHONE
+	return (status == kVTInvalidSessionErr) || (status == kVTVideoDecoderNotAvailableNowErr);
+#else
+	WINPR_UNUSED(status);
+	return FALSE;
+#endif
+}
+
 static INT32 av1_vt_open(AV1_VT* vt, const BYTE* obu, size_t obuSize, const BYTE* payload,
                          size_t payloadSize)
 {
@@ -373,8 +386,10 @@ static INT32 av1_vt_open(AV1_VT* vt, const BYTE* obu, size_t obuSize, const BYTE
 	CFNumberRef pfNumber = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pf);
 	CFDictionaryRef attributes =
 	    pfNumber ? av1_vt_dictionary(kCVPixelBufferPixelFormatTypeKey, pfNumber) : nullptr;
-	CFDictionaryRef specification = av1_vt_dictionary(
-	    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
+	CFDictionaryRef specification = nullptr;
+	if (__builtin_available(macOS 10.9, iOS 17.0, tvOS 17.0, *))
+		specification = av1_vt_dictionary(
+		    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
 
 	if (!extensions || !attributes || !specification)
 	{
@@ -396,11 +411,18 @@ static INT32 av1_vt_open(AV1_VT* vt, const BYTE* obu, size_t obuSize, const BYTE
 		                                                   .decompressionOutputRefCon = vt };
 	status = VTDecompressionSessionCreate(kCFAllocatorDefault, vt->format, specification,
 	                                      attributes, &callback, &vt->session);
+	if (av1_vt_lost(status))
+	{
+		WLog_Print(vt->log, WLOG_INFO, "VideoToolbox has no AV1 decoder to give now (%d)",
+		           (int)status);
+		rc = AV1_VT_LOST;
+		goto out;
+	}
 	if (status != noErr)
 	{
 		WLog_Print(vt->log, WLOG_INFO,
 		           "VideoToolbox can't decode AV1 profile %" PRIu32 " %s %" PRIu32 "x%" PRIu32
-		           " (%d): software decoder",
+		           " (%d)",
 		           s.profile, i444 ? "4:4:4" : "4:2:0", s.width, s.height, (int)status);
 		goto out;
 	}
@@ -647,11 +669,17 @@ INT32 av1_vt_decode(AV1_VT* vt, const BYTE* pSrcData, UINT32 SrcSize, AV1_VT_PIC
 	if (status != noErr)
 	{
 		av1_vt_release_picture(vt);
+		if (av1_vt_lost(status))
+		{
+			WLog_Print(vt->log, WLOG_INFO, "the system took the VideoToolbox AV1 decoder away (%d)",
+			           (int)status);
+			av1_vt_close(vt);
+			return AV1_VT_LOST;
+		}
 		if (!vt->decoded)
 		{
 			/* The first frame of the stream: a software decoder can take over from here. */
-			WLog_Print(vt->log, WLOG_INFO,
-			           "VideoToolbox can't decode this AV1 stream (%d): software decoder",
+			WLog_Print(vt->log, WLOG_INFO, "VideoToolbox can't decode this AV1 stream (%d)",
 			           (int)status);
 			av1_vt_close(vt);
 			return AV1_VT_UNSUPPORTED;
@@ -674,7 +702,9 @@ void av1_vt_reset(AV1_VT* vt)
 
 static BOOL av1_vt_hardware(void)
 {
-	if (__builtin_available(macOS 10.13, iOS 11.0, tvOS 11.0, *))
+	/* iOS 17 is the first on a device with the hardware, and the first with the key that asks for
+	 * hardware only (av1_vt_open) */
+	if (__builtin_available(macOS 10.13, iOS 17.0, tvOS 17.0, *))
 		return VTIsHardwareDecodeSupported(AV1_VT_CODEC_TYPE);
 	return FALSE;
 }

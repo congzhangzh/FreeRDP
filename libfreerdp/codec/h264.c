@@ -2356,9 +2356,21 @@ WINPR_ATTR_NODISCARD
 static BOOL test_av1(BOOL Compressor, UINT32 flags)
 {
 #if !defined(WITH_LIBAOM) && !defined(WITH_DAV1D)
+#if defined(WITH_AV1_VIDEOTOOLBOX)
+	/* Apple's hardware alone (iOS): 4:2:0 8-bit, on the devices that have it */
+	if (!Compressor)
+	{
+		size_t count = 0;
+		char** list =
+		    (flags == FREERDP_CODEC_AV1_I420) ? freerdp_av1_hardware_list(FALSE, &count) : nullptr;
+		freerdp_av1_hardware_list_free(list, count);
+		return count > 0;
+	}
+#else
 	/* no AV1 library: av1.c's context is a stub that decodes nothing, though it is made */
 	if (!Compressor)
 		return FALSE;
+#endif
 #endif
 #if !defined(WITH_LIBAOM)
 	/* no encoder library: av1.c's encoder is a stub that fails, logging that as an ERROR; that the
