@@ -72,6 +72,13 @@ typedef enum
 #define CB_CAN_LOCK_CLIPDATA 0x00000010
 #define CB_HUGE_FILE_SUPPORT_ENABLED 0x00000020
 
+/** FreeRDP's own generalFlags bit, not in [MS-RDPECLIP] (its other bits are reserved, and a peer
+ * that does not know this one ignores it). A client that sends it takes a message of the channel
+ * that starts before the last one ended: what came of the last one is dropped. A server may then
+ * end a Format Data Response early, a large picture that a newer copy made old, and send a
+ * CB_RESPONSE_FAIL in its place: the paste waiting for it gets nothing at once, never a part. */
+#define FREERDP_CB_CAP_CUT_RESPONSE 0x40000000
+
 /* File Contents Request Flags */
 #define FILECONTENTS_SIZE 0x00000001
 #define FILECONTENTS_RANGE 0x00000002
