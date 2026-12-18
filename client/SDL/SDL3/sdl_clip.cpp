@@ -288,6 +288,9 @@ sdlClip::sdlClip(SdlContext* sdl)
 	s_files_clip = this;
 	sdl::ios::filesSession(true);
 #endif
+#if defined(SDL_PLATFORM_IOS)
+	sdl::ios::watchClipboard();
+#endif
 }
 
 sdlClip::~sdlClip()
@@ -408,8 +411,22 @@ bool sdlClip::ownsClipboard() const
 	/* SDL knows nothing of it, for SDL it looks like a copy made by another program */
 	return _win32->owns();
 #else
-	return hasMime(localMimeTypes(), _mime_uuid.c_str());
+	return hasMime(localTypes(), _mime_uuid.c_str());
 #endif
+}
+
+std::vector<std::string> sdlClip::localTypes() const
+{
+#if defined(SDL_PLATFORM_IOS)
+	/* SDL knows only what it put there itself, and keeps it after another app's copy */
+	if (!_phone.ours(sdl::ios::clipboardChange()))
+	{
+		if (!sdl::ios::clipboardHasText())
+			return {};
+		return { mime_text_utf8 };
+	}
+#endif
+	return localMimeTypes();
 }
 
 bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
@@ -471,6 +488,9 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		/* SDL copies the mime type strings */
 		const bool set = SDL_SetClipboardData(sdlClip::ClipDataCb, sdlClip::ClipCleanCb, this,
 		                                      cmimes.data(), cmimes.size());
+#if defined(SDL_PLATFORM_IOS)
+		_phone.setByUs(sdl::ios::clipboardChange());
+#endif
 #if defined(WITH_SDL_CLIP_FILES)
 		/* after SDL, which may have read text with ClipDataCb() just now */
 		requestFileList();
@@ -486,6 +506,19 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 
 	if (ev.timestamp == _last_timestamp)
 		return true;
+
+#if defined(SDL_PLATFORM_IOS)
+	/* SDL says that the clipboard changed, not to what */
+	const auto phoneTypes = localTypes();
+	std::vector<const char*> phoneMimes;
+	phoneMimes.reserve(phoneTypes.size());
+	for (const auto& m : phoneTypes)
+		phoneMimes.push_back(m.c_str());
+	mime_types = phoneMimes.data();
+	nformats = phoneMimes.size();
+	if (!_phone.tell(sdl::ios::clipboardChange(), nformats > 0, ev.owner))
+		return true;
+#endif
 
 	if (contains(mime_types, WINPR_ASSERTING_INT_CAST(Sint32, nformats)))
 		return true;
@@ -990,7 +1023,7 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 {
 	len = 0;
 
-	const auto offered = localMimeTypes();
+	const auto offered = localTypes();
 
 	std::string files; /* the ones the user picked, which are on no clipboard here */
 #if defined(WITH_SDL_CLIP_FILES)
@@ -1120,7 +1153,15 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 		if (!sdldata)
 		{
 			const sdl::stall::Step step("reading the clipboard");
+#if defined(SDL_PLATFORM_IOS)
+			/* text alone is offered here; SDL would leave out a link */
+			const auto text = sdl::ios::clipboardText();
+			size = text.size();
+			if (size > 0)
+				sdldata = std::shared_ptr<void>(strdup(text.c_str()), free);
+#else
 			sdldata = std::shared_ptr<void>(SDL_GetClipboardData(candidate.mime, &size), SDL_free);
+#endif
 		}
 		if (!sdldata || (size > UINT32_MAX))
 			continue;

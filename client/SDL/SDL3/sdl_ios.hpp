@@ -41,6 +41,18 @@ namespace sdl::ios
 	 * keys as a part of it. Before SDL_StartTextInputWithProperties, which shows it. */
 	void watchKeyboard(SDL_Window* window);
 
+	/** The phone's clipboard. From now on SDL_EVENT_CLIPBOARD_UPDATE comes when the app is back in
+	 * front as well: something may have been copied in another one, which iOS does not tell. These
+	 * four on the main thread. */
+	void watchClipboard();
+	/** iOS's number of the clipboard's content, another one after each change */
+	[[nodiscard]] int64_t clipboardChange();
+	/** There is text or a link on it. Reads nothing, so iOS does not ask the user. */
+	[[nodiscard]] bool clipboardHasText();
+	/** The text, or the link, as UTF-8; empty without one or when the user says no: for what
+	 * another app copied iOS may ask first, and this waits for the answer */
+	[[nodiscard]] std::string clipboardText();
+
 	/** The held keys of the row above the keyboard (sdl::keys::Row::lit) are shown lit. The row is
 	 * the keyboard's: rawKeyboard puts it there, its keys come as SDL_EVENT_USER_KEYROW. */
 	void keyRowLit(uint32_t lit);

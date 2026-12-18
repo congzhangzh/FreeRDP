@@ -37,6 +37,7 @@
 #include "sdl_utils.hpp"
 #include "sdl_web_clip_offers.hpp"
 #include "sdl_clip_requests.hpp"
+#include "sdl_clip_phone.hpp"
 #if defined(_WIN32)
 #include "sdl_win32_clip.hpp"
 #endif
@@ -146,6 +147,8 @@ class sdlClip
 
 	[[nodiscard]] bool contains(const char** mime_types, Sint32 count);
 	[[nodiscard]] bool ownsClipboard() const;
+	/** The mime types on the local clipboard, this session's own (the server's copy) included */
+	[[nodiscard]] std::vector<std::string> localTypes() const;
 
 	[[nodiscard]] static UINT MonitorReady(CliprdrClientContext* context,
 	                                       const CLIPRDR_MONITOR_READY* monitorReady);
@@ -206,6 +209,9 @@ class sdlClip
 	std::unique_ptr<SdlWin32Clip> _win32;
 #endif
 	Uint64 _last_timestamp = 0;
+#if defined(SDL_PLATFORM_IOS)
+	PhoneClipboard _phone; /* main thread */
+#endif
 
 	std::vector<CliprdrFormat> _serverFormats;
 	CriticalSection _lock;

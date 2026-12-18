@@ -426,6 +426,44 @@ void sdl::ios::watchKeyboard(SDL_Window *window)
 	watch.view = uiWindow(window).rootViewController.view;
 }
 
+void sdl::ios::watchClipboard()
+{
+	static id watch = nil;
+	if (watch)
+		return;
+	watch = [NSNotificationCenter.defaultCenter
+	    addObserverForName:UIApplicationDidBecomeActiveNotification
+	                object:nil
+	                 queue:nil
+	            usingBlock:^(NSNotification *) {
+		            SDL_Event ev = {};
+		            ev.clipboard.type = SDL_EVENT_CLIPBOARD_UPDATE;
+		            ev.clipboard.timestamp = SDL_GetTicksNS();
+		            ev.clipboard.owner = false;
+		            std::ignore = SDL_PushEvent(&ev);
+	            }];
+}
+
+int64_t sdl::ios::clipboardChange()
+{
+	return UIPasteboard.generalPasteboard.changeCount;
+}
+
+bool sdl::ios::clipboardHasText()
+{
+	UIPasteboard *board = UIPasteboard.generalPasteboard;
+	return board.hasStrings || board.hasURLs;
+}
+
+std::string sdl::ios::clipboardText()
+{
+	UIPasteboard *board = UIPasteboard.generalPasteboard;
+	/* a link copied in Safari can be there as a link alone */
+	NSString *text = board.hasStrings ? board.string : board.URL.absoluteString;
+	const char *utf8 = text.UTF8String;
+	return utf8 ? utf8 : "";
+}
+
 std::string sdl::ios::rawKeyboard(SDL_Window *window)
 {
 	if (!window)

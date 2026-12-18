@@ -80,6 +80,7 @@ set(SRCS
     sdl_hidpi.cpp
     sdl_clip.hpp
     sdl_clip_requests.hpp
+    sdl_clip_phone.hpp
     sdl_clip.cpp
     sdl_web_clip_offers.hpp
     sdl_context.hpp
@@ -375,6 +376,11 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   set_target_properties(TestSDLClipRequests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLClipRequests COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLClipRequests)
   set_property(TARGET TestSDLClipRequests PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  add_executable(TestSDLClipPhone test/TestSDLClipPhone.cpp)
+  set_target_properties(TestSDLClipPhone PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLClipPhone COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLClipPhone)
+  set_property(TARGET TestSDLClipPhone PROPERTY FOLDER "FreeRDP/Client/Test")
 
   add_executable(TestSDLServerLayout test/TestSDLServerLayout.cpp)
   target_link_libraries(TestSDLServerLayout PRIVATE freerdp)
