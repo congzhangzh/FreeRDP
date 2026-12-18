@@ -52,6 +52,9 @@ extern "C"
 		UINT32 bytes;  /* what was on the way when the mark went, 0: no new answer */
 		UINT64 tookMs; /* until the client had it all and said so */
 		UINT64 baseMs; /* the link's lowest round trip */
+		/* the lower one of the last two regular ones: never behind a burst, so this is what the
+		 * link, the pictures on it and the client take without the marked data */
+		UINT64 latestMs;
 	} SHADOW_MARK_ANSWER;
 
 	/** a mark is an RTT Measure Request right behind data on the main connection: its answer says

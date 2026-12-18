@@ -81,6 +81,7 @@ typedef struct
 	UINT64 rttSamples;
 	UINT64 baseRttUs;
 	UINT64 averageRttUs;
+	UINT64 latestRttUs[2]; /* the last one first */
 
 	BOOL bandwidthDone;
 	UINT32 bandwidthKbps;
@@ -210,6 +211,8 @@ static BOOL shadow_autodetect_rtt_response(rdpAutoDetect* autodetect,
 		ad->averageRttUs = sample;
 	else
 		ad->averageRttUs = (ad->averageRttUs * 7 + sample) / 8;
+	ad->latestRttUs[1] = (ad->rttSamples == 0) ? sample : ad->latestRttUs[0];
+	ad->latestRttUs[0] = sample;
 	ad->rttSamples++;
 
 	WLog_DBG(TAG, "RTT %" PRIu64 " us (base %" PRIu64 " us, average %" PRIu64 " us)", sample,
@@ -409,6 +412,7 @@ SHADOW_MARK_STATE shadow_client_autodetect_mark_state(rdpShadowClient* client,
 		return SHADOW_MARK_WAIT;
 	*answer = ad->answer;
 	answer->baseMs = ad->baseRttUs / 1000;
+	answer->latestMs = MAX(MIN(ad->latestRttUs[0], ad->latestRttUs[1]), ad->baseRttUs) / 1000;
 	ad->answer.bytes = 0;
 	return SHADOW_MARK_READY;
 }

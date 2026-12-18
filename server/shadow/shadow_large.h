@@ -30,6 +30,10 @@
 #define SHADOW_LARGE_FIRST (16u * 1024u)
 #define SHADOW_LARGE_MIN (8u * 1024u)
 #define SHADOW_LARGE_MAX (4u * 1024u * 1024u)
+/* while the pictures fill the link, the most on the way is what it carries of them in this time
+ * (their own budget, shadow_gfx_bytes.h), and SHADOW_LARGE_BUSY_MAX: the rate may be seconds old */
+#define SHADOW_LARGE_BUSY_MS 1000u
+#define SHADOW_LARGE_BUSY_MAX (1024u * 1024u)
 /* to a client that answers no RTT Measure Request: SHADOW_LARGE_FIRST bytes this often, 2 Mbit/s */
 #define SHADOW_LARGE_BLIND_MS 64u
 /* what the bursts may add to the link's own round trip: a key or a picture waits behind it no
@@ -47,10 +51,16 @@
  *
  * @param onWay the bytes on the way when the answered request left, 0: the start
  * @param tookMs from the request to its answer
- * @param baseMs the link's lowest round trip
+ * @param baseMs the round trip without these bytes: the link's lowest, or with busyRate the
+ *        latest ones'
+ * @param busyRate while the pictures fill the link: the bytes per second it carries of them, else
+ *        0. Then the round trip is mostly their queue, or a client that is slow with them, and it
+ *        goes up and down: the window is never less than the link carries in
+ *        SHADOW_LARGE_QUEUE_MS, at most what it carries in SHADOW_LARGE_BUSY_MS, and it grows to
+ *        the double at a time
  * @return the window in bytes
  */
 WINPR_ATTR_NODISCARD
-UINT32 shadow_large_next(UINT32 onWay, UINT64 tookMs, UINT64 baseMs);
+UINT32 shadow_large_next(UINT32 onWay, UINT64 tookMs, UINT64 baseMs, UINT64 busyRate);
 
 #endif /* FREERDP_SERVER_SHADOW_LARGE_H */

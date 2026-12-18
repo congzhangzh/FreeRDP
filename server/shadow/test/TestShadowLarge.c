@@ -44,7 +44,7 @@ static UINT64 test_link(const char* name, const TestLink* link, UINT64* worstMs,
 	size_t answers = 0;
 	UINT64 now = 0;
 	UINT64 linkFree = 0;
-	UINT32 window = shadow_large_next(0, 0, 0);
+	UINT32 window = shadow_large_next(0, 0, 0, 0);
 	*worstMs = 0;
 	*sent = 0;
 
@@ -68,7 +68,7 @@ static UINT64 test_link(const char* name, const TestLink* link, UINT64* worstMs,
 		if (count == 0)
 			break;
 		now = way[0].answerUs;
-		window = shadow_large_next(way[0].onWay, (now - way[0].sentUs) / 1000, link->baseMs);
+		window = shadow_large_next(way[0].onWay, (now - way[0].sentUs) / 1000, link->baseMs, 0);
 		answers++;
 		way[0] = way[1];
 		count--;
@@ -86,17 +86,55 @@ int TestShadowLarge(int argc, char* argv[])
 	(void)argc;
 	(void)argv;
 
-	if (shadow_large_next(0, 0, 0) != SHADOW_LARGE_FIRST)
+	if (shadow_large_next(0, 0, 0, 0) != SHADOW_LARGE_FIRST)
 		return -1;
 	/* an outage: the next window is the smallest, never none */
-	if (shadow_large_next(SHADOW_LARGE_FIRST, 60000, 100) != SHADOW_LARGE_MIN)
+	if (shadow_large_next(SHADOW_LARGE_FIRST, 60000, 100, 0) != SHADOW_LARGE_MIN)
 		return -2;
-	if (shadow_large_next(SHADOW_LARGE_MAX, 1, 1) != SHADOW_LARGE_MAX)
+	if (shadow_large_next(SHADOW_LARGE_MAX, 1, 1, 0) != SHADOW_LARGE_MAX)
 		return -3;
 
 	/* a link the pictures fill (they alone take 500 ms more): a share of it, not nothing */
-	if (1000ull * shadow_large_next(SHADOW_LARGE_MIN, 600, 100) / 600 < 12500)
+	if (1000ull * shadow_large_next(SHADOW_LARGE_MIN, 600, 100, 0) / 600 < 12500)
 		return -8;
+
+	/* A browser that decodes a moving picture in software: it takes 2.5 Mbit/s of it, and its
+	 * answers 600 ms, give or take 150, whatever is sent here. A picture of 750 x 570 got 13 KB/s,
+	 * more than 2 minutes. */
+	for (size_t x = 0; x < 2; x++)
+	{
+		const UINT64 rate = (x == 0) ? 312500 : 60000; /* and a link of 500 kbit/s, really full */
+		const UINT64 total = (x == 0) ? 1710040 : 900048;
+		UINT32 window = shadow_large_next(0, 0, 0, rate);
+		UINT64 got = 0;
+		UINT64 ms = 0;
+		UINT64 most = 0;
+		for (size_t turn = 0; (got < total) && (ms < 600000); turn++)
+		{
+			const UINT64 others = 450 + 37ull * turn % 300;
+			const UINT64 took = others + ((x == 0) ? 0 : 1000ull * window / rate);
+			got += window;
+			ms += took;
+			if (window > most)
+				most = window;
+			window = shadow_large_next(window, took, 500, rate);
+		}
+		printf("a busy link, %llu KB/s: %llu KB in %llu ms, at most %llu KB on the way\n",
+		       (unsigned long long)(rate / 1000), (unsigned long long)(got / 1000),
+		       (unsigned long long)ms, (unsigned long long)(most / 1000));
+		/* the full link: 200 ms of each 800 are these bytes', 15 KB/s */
+		if (ms > ((x == 0) ? 8000u : 65000u))
+			return -9;
+		if (1000ull * most / rate > SHADOW_LARGE_BUSY_MS)
+			return -10;
+	}
+	/* limits: a rate that is far too high, a very low one, never more than the double */
+	if (shadow_large_next(SHADOW_LARGE_MAX, 1, 1, UINT64_MAX) != SHADOW_LARGE_BUSY_MAX)
+		return -11;
+	if (shadow_large_next(SHADOW_LARGE_MIN, 5000, 2, 1000) != SHADOW_LARGE_MIN)
+		return -12;
+	if (shadow_large_next(8 * SHADOW_LARGE_FIRST, 1, 1, 312500) != 16 * SHADOW_LARGE_FIRST)
+		return -13;
 
 	/* a slow link: nearly all of it when nothing else is sent, and the rest waits 1/4 s */
 	const TestLink slow = { 62500, 100, UINT64_MAX };

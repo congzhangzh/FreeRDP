@@ -178,7 +178,7 @@ static BOOL test_session(BOOL marks, size_t* results)
 		while (marks && (test_autodetect_mark_state(client, &answer) == SHADOW_MARK_READY))
 		{
 			CHECK(count < SHADOW_AUTODETECT_MARKS);
-			CHECK(answer.baseMs == 50);
+			CHECK((answer.baseMs == 50) && (answer.latestMs == 50));
 			if (answer.bytes > 0)
 			{
 				/* the second one left behind the first */
@@ -238,6 +238,22 @@ static BOOL test_no_answer(void)
 	CHECK(test_autodetect_poll(client));
 	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, g_sequence));
 	CHECK(test_autodetect_mark_state(client, &answer) == SHADOW_MARK_READY);
+
+	/* the round trip without the marked data follows the link, both ways; the lowest stays */
+	static const UINT32 took[] = { 600, 700, 900, 60, 55 };
+	static const UINT64 latest[] = { 50, 600, 700, 60, 55 };
+	for (size_t x = 0; x < ARRAYSIZE(took); x++)
+	{
+		const size_t before = g_requests;
+		test_now += SHADOW_AUTODETECT_RTT_INTERVAL_MS;
+		CHECK(test_autodetect_poll(client) && (g_requests == before + 1));
+		test_now += took[x];
+		CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, g_sequence));
+		CHECK(test_autodetect_mark_state(client, &answer) == SHADOW_MARK_READY);
+		if (x > 0)
+			CHECK(answer.latestMs == latest[x]);
+		CHECK(answer.baseMs <= 50);
+	}
 
 	/* a client that does not measure at all */
 	CHECK(freerdp_settings_set_bool(client->context.settings, FreeRDP_NetworkAutoDetect, FALSE));

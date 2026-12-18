@@ -5383,6 +5383,18 @@ static void shadow_client_large_ended(SHADOW_LARGE_SEND* large, const char* how)
 	large->window = 0;
 }
 
+/* what the link carries of the pictures while they fill it (shadow_gfx_bytes.h), else 0 */
+WINPR_ATTR_NODISCARD
+static UINT64 shadow_client_busy_rate(const rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	const rdpShadowEncoder* encoder = client->encoder;
+	if (!encoder || !encoder->bytes.everAcked ||
+	    !shadow_gfx_bytes_paced(&encoder->bytes, winpr_GetTickCount64NS()))
+		return 0;
+	return shadow_gfx_bytes_rate(&encoder->bytes);
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_send_large(rdpShadowClient* client, SHADOW_LARGE_SEND* large)
 {
@@ -5408,9 +5420,14 @@ static BOOL shadow_client_send_large(rdpShadowClient* client, SHADOW_LARGE_SEND*
 			return TRUE;
 		case SHADOW_MARK_READY:
 			if (large->window == 0)
-				large->window = shadow_large_next(0, 0, 0);
+				large->window = shadow_large_next(0, 0, 0, 0);
 			else if (answer.bytes > 0)
-				large->window = shadow_large_next(answer.bytes, answer.tookMs, answer.baseMs);
+			{
+				const UINT64 busyRate = shadow_client_busy_rate(client);
+				large->window =
+				    shadow_large_next(answer.bytes, answer.tookMs,
+				                      (busyRate > 0) ? answer.latestMs : answer.baseMs, busyRate);
+			}
 			burst = large->window / 2;
 			break;
 		default:
