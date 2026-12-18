@@ -128,6 +128,42 @@ int TestShadowLarge(int argc, char* argv[])
 		if (1000ull * most / rate > SHADOW_LARGE_BUSY_MS)
 			return -10;
 	}
+	/* the same browser on a fast link: its slow answers are no reason, 2 MB in a few seconds */
+	{
+		const UINT64 link = shadow_large_link_rate(12500000, 1100, 500);
+		UINT32 window = shadow_large_next(0, 0, 0, link);
+		UINT64 got = 0;
+		UINT64 ms = 0;
+		for (size_t turn = 0; (got < 1710040) && (ms < 60000); turn++)
+		{
+			const UINT64 took = 700 + 137ull * turn % 400;
+			got += window;
+			ms += took;
+			window = shadow_large_next(window, took, 600, link);
+		}
+		printf("a slow client on a fast link: %llu KB in %llu ms\n",
+		       (unsigned long long)(got / 1000), (unsigned long long)ms);
+		if (ms > 5000)
+			return -14;
+	}
+	/* a link that was 8 Mbit/s and is 500 kbit/s now, the pictures get nothing more: the bytes on
+	 * the way are down to a second's after a few answers */
+	{
+		UINT64 link = 1000000;
+		UINT32 window = shadow_large_next(0, 0, 0, link);
+		size_t turns = 0;
+		for (; turns < 20; turns++)
+		{
+			const UINT64 took = 500 + 1000ull * window / 60000;
+			if ((turns > 1) && (took <= 500 + SHADOW_LARGE_BUSY_MS))
+				break;
+			link = shadow_large_link_rate(link, took, 500);
+			window = shadow_large_next(window, took, 500, (link > 60000) ? link : 60000);
+		}
+		printf("a link that became slow: %llu answers\n", (unsigned long long)turns);
+		if (turns > 6)
+			return -15;
+	}
 	/* limits: a rate that is far too high, a very low one, never more than the double */
 	if (shadow_large_next(SHADOW_LARGE_MAX, 1, 1, UINT64_MAX) != SHADOW_LARGE_BUSY_MAX)
 		return -11;

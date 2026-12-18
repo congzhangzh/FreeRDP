@@ -63,6 +63,9 @@ extern "C"
 	WINPR_ATTR_NODISCARD SHADOW_MARK_STATE
 	shadow_client_autodetect_mark_state(rdpShadowClient* client, SHADOW_MARK_ANSWER* answer);
 
+	/** the link's rate in kbit/s, measured when the client connected, 0: not measured */
+	WINPR_ATTR_NODISCARD UINT32 shadow_client_autodetect_bandwidth(rdpShadowClient* client);
+
 	/** sends a mark behind bytes of data; only when the state is SHADOW_MARK_READY */
 	WINPR_ATTR_NODISCARD BOOL shadow_client_autodetect_mark(rdpShadowClient* client, UINT32 bytes);
 

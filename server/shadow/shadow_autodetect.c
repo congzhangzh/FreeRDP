@@ -417,6 +417,14 @@ SHADOW_MARK_STATE shadow_client_autodetect_mark_state(rdpShadowClient* client,
 	return SHADOW_MARK_READY;
 }
 
+UINT32 shadow_client_autodetect_bandwidth(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	const ShadowAutoDetect* ad =
+	    client->context.autodetect ? shadow_autodetect_get(client->context.autodetect) : nullptr;
+	return ad ? ad->bandwidthKbps : 0;
+}
+
 BOOL shadow_client_autodetect_mark(rdpShadowClient* client, UINT32 bytes)
 {
 	WINPR_ASSERT(client);

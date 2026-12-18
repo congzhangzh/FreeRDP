@@ -41,6 +41,7 @@ static UINT64 test_ns(void)
 #define shadow_client_autodetect_rtt_ms test_autodetect_rtt_ms
 #define shadow_client_autodetect_mark_state test_autodetect_mark_state
 #define shadow_client_autodetect_mark test_autodetect_mark
+#define shadow_client_autodetect_bandwidth test_autodetect_bandwidth
 #define shadow_client_autodetect_timeout test_autodetect_timeout
 #define shadow_client_autodetect_poll test_autodetect_poll
 #include "../shadow_autodetect.c"
@@ -134,6 +135,7 @@ static rdpShadowClient* test_new(void)
 	    autodetect, RDP_TRANSPORT_TCP, 0, RDP_BW_RESULTS_RESPONSE_TYPE_CONNECTTIME, 100, 32768));
 	CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
 	      FREERDP_AUTODETECT_STATE_COMPLETE);
+	CHECK(test_autodetect_bandwidth(client) == 2621); /* 32768 bytes in 100 ms */
 	g_requests = g_results = 0;
 	return client;
 fail:

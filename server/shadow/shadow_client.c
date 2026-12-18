@@ -5371,6 +5371,7 @@ typedef struct
 	UINT64 nextMs; /* without marks: when the next one goes */
 	UINT64 startMs;
 	size_t sent; /* since startMs */
+	UINT64 linkRate; /* shadow_large_link_rate(), bytes per second, 0: not read yet */
 } SHADOW_LARGE_SEND;
 
 static void shadow_client_large_ended(SHADOW_LARGE_SEND* large, const char* how)
@@ -5423,7 +5424,12 @@ static BOOL shadow_client_send_large(rdpShadowClient* client, SHADOW_LARGE_SEND*
 				large->window = shadow_large_next(0, 0, 0, 0);
 			else if (answer.bytes > 0)
 			{
-				const UINT64 busyRate = shadow_client_busy_rate(client);
+				if (large->linkRate == 0)
+					large->linkRate = 125ull * shadow_client_autodetect_bandwidth(client);
+				large->linkRate =
+				    shadow_large_link_rate(large->linkRate, answer.tookMs, answer.latestMs);
+				const UINT64 picturesRate = shadow_client_busy_rate(client);
+				const UINT64 busyRate = (picturesRate > 0) ? MAX(picturesRate, large->linkRate) : 0;
 				large->window =
 				    shadow_large_next(answer.bytes, answer.tookMs,
 				                      (busyRate > 0) ? answer.latestMs : answer.baseMs, busyRate);

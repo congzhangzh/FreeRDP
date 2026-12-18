@@ -21,6 +21,11 @@
 
 #include "shadow_large.h"
 
+UINT64 shadow_large_link_rate(UINT64 linkRate, UINT64 tookMs, UINT64 latestMs)
+{
+	return (tookMs > latestMs + SHADOW_LARGE_BUSY_MS) ? linkRate / 2 : linkRate;
+}
+
 UINT32 shadow_large_next(UINT32 onWay, UINT64 tookMs, UINT64 baseMs, UINT64 busyRate)
 {
 	if (onWay == 0)
@@ -36,7 +41,9 @@ UINT32 shadow_large_next(UINT32 onWay, UINT64 tookMs, UINT64 baseMs, UINT64 busy
 	if (busyRate > 0)
 	{
 		const UINT64 rate = (busyRate < SHADOW_LARGE_MAX) ? busyRate : SHADOW_LARGE_MAX;
-		const UINT64 least = rate * SHADOW_LARGE_QUEUE_MS / 1000u;
+		UINT64 least = rate * SHADOW_LARGE_QUEUE_MS / 1000u;
+		if (least > SHADOW_LARGE_LEAST_MAX)
+			least = SHADOW_LARGE_LEAST_MAX;
 		const UINT64 most = rate * SHADOW_LARGE_BUSY_MS / 1000u;
 		if (next > 2ull * onWay)
 			next = 2ull * onWay;
