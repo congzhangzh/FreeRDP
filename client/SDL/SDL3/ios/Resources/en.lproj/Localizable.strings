@@ -1,8 +1,9 @@
-/* The iPhone app's words: written by make-strings.v6.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v7.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "1 unsaved change";
 "About" = "About";
 "Advanced" = "Advanced";
+"An iPhone can't hand other USB devices to the server; use the desktop app for them." = "An iPhone can't hand other USB devices to the server; use the desktop app for them.";
 "Camera" = "Camera";
 "Cancel" = "Cancel";
 "Certificate" = "Certificate";

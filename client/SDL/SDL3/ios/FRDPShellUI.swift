@@ -702,7 +702,7 @@ struct EditorView: View {
 	}
 
 	var devices: some View {
-		Section(T("Devices")) {
+		Section {
 			Toggle(T("Clipboard"), isOn: flag("clipboard"))
 			Toggle(T("Play remote sound here"), isOn: flag("sound"))
 			Toggle(T("Microphone"), isOn: flag("microphone"))
@@ -721,6 +721,10 @@ struct EditorView: View {
 					}
 				}
 			}
+		} header: {
+			Text(T("Devices"))
+		} footer: {
+			Text(T("An iPhone can't hand other USB devices to the server; use the desktop app for them."))
 		}
 	}
 
