@@ -131,6 +131,9 @@ static void cliprdr_print_general_capability_flags(wLog* log, UINT32 flags)
 	if (flags & CB_HUGE_FILE_SUPPORT_ENABLED)
 		WLog_Print(log, WLOG_DEBUG, "\tCB_HUGE_FILE_SUPPORT_ENABLED");
 
+	if (flags & FREERDP_CB_CAP_CUT_RESPONSE)
+		WLog_Print(log, WLOG_DEBUG, "\tFREERDP_CB_CAP_CUT_RESPONSE");
+
 	WLog_Print(log, WLOG_DEBUG, "}");
 }
 
@@ -661,6 +664,10 @@ static UINT cliprdr_client_capabilities(CliprdrClientContext* context,
 	cliprdr->fileClipNoFilePaths = (flags & CB_FILECLIP_NO_FILE_PATHS) != 0;
 	cliprdr->canLockClipData = (flags & CB_CAN_LOCK_CLIPDATA) != 0;
 	cliprdr->hasHugeFileSupport = (flags & CB_HUGE_FILE_SUPPORT_ENABLED) != 0;
+
+	/* channel_client_post_message() takes a message that starts before the last one ended, so a
+	 * server may cut an answer short: ours, whatever the client asked for */
+	flags |= FREERDP_CB_CAP_CUT_RESPONSE;
 
 	Stream_Write_UINT32(s, flags); /* generalFlags */
 	WLog_Print(cliprdr->log, WLOG_DEBUG, "ClientCapabilities");
