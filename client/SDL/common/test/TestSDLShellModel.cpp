@@ -312,9 +312,25 @@ static int checkCodecList()
 	rows = defaultCodecs(build);
 	CHECK(rows.size() == 4);
 	CHECK(gfxList(rows) == "HEVC:i420:10,AV1:i420,AVC420");
-	/* never offered on the phone: AV2, AV1 4:4:4, H.264 4:4:4 */
+	/* never listed on the phone: AV1 4:4:4, H.264 4:4:4. AV2 4:4:4 is last and unticked: in
+	 * software, so only who ticks it offers it */
 	build.av2 = true;
-	CHECK(gfxList(defaultCodecs(build)) == "HEVC:i420:10,AV1:i420,AVC420");
+	rows = defaultCodecs(build);
+	CHECK(rows.size() == 5);
+	CHECK(gfxList(rows) == "HEVC:i420:10,AV1:i420,AVC420");
+	CHECK(rowName(rows[4].form, Lang::En) == "AV2 4:4:4");
+	CHECK(!rows[4].on);
+	/* a connection saved before AV2 gets the row at its end, unticked */
+	auto kept = orderOf("hevc:on:i420:10,av1:off:i420:auto,h264:on:i420:auto", build);
+	CHECK(kept.size() == 5);
+	CHECK(gfxList(kept) == "HEVC:i420:10,AVC420");
+	CHECK((kept[4].form.codec == Codec::Av2) && !kept[4].on);
+	/* ticked and put first: offered first, and kept so; or alone */
+	kept.insert(kept.begin(), { { Codec::Av2, true, Bits::Auto }, true });
+	kept.pop_back();
+	CHECK(gfxList(orderOf(orderWord(kept), build)) == "AV2:i444,HEVC:i420:10,AVC420");
+	CHECK(orderOf(orderWord(kept), build)[0].form.i444);
+	CHECK(gfxList({ { { Codec::Av2, true, Bits::Auto }, true } }) == "AV2:i444");
 
 	/* kept as the desktop's gfx_order, both ways; the order and the ticks survive */
 	build = Build{};

@@ -385,7 +385,12 @@ namespace sdl::shell
 #elif defined(WITH_GFX_AV1)
 		build.av1 = true;
 #endif
-#if defined(WITH_GFX_AV2)
+#if defined(WITH_GFX_AV2) && defined(__APPLE__) && TARGET_OS_IPHONE
+		/* the list's one AV2 form is 4:4:4, which not every AV2 decoder has (dav2d) */
+		static const bool av2 =
+		    freerdp_codec_supported(nullptr, FREERDP_CODEC_AV2_I444, FALSE) != FALSE;
+		build.av2 = av2;
+#elif defined(WITH_GFX_AV2)
 		build.av2 = true;
 #endif
 #if defined(CHANNEL_RDPECAM_CLIENT)
@@ -571,6 +576,9 @@ namespace sdl::shell
 			out.push_back({ { Codec::H264, false, Bits::Auto }, true });
 		if (build.hevc)
 			out.push_back({ { Codec::Hevc, true, Bits::Ten }, true });
+		/* in software: only for who ticks it */
+		if (build.av2)
+			out.push_back({ { Codec::Av2, true, Bits::Auto }, false });
 		return out;
 	}
 

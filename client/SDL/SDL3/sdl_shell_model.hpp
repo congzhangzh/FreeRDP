@@ -75,8 +75,9 @@ namespace sdl::shell
 
 	/** A row of the codec list: the desktop's list (rdp-kit-client codec_list.py), ticked rows
 	 * offered in the list's order and passed by name (/gfx:<the ticked forms>, no hidden
-	 * fallback). The phone lists only the forms it decodes in hardware (Boss Cong, 2026-12-13:
-	 * "all hardware supported and modern codec, 420 first and 444 later"). */
+	 * fallback). The phone ticks only forms it decodes in hardware (Boss Cong, 2026-12-13: "all
+	 * hardware supported and modern codec, 420 first and 444 later"); AV2 4:4:4, in software, is
+	 * listed last and unticked. */
 	struct CodecRow
 	{
 		Graphics form;
@@ -145,9 +146,10 @@ namespace sdl::shell
 	/** The forms offered in the list, those this build decodes, in the desktop list's order
 	 * (HEVC, AV1, AV2, H.264, RemoteFX progressive, RemoteFX; 4:4:4 before 4:2:0) */
 	[[nodiscard]] std::vector<Graphics> forms(const Build& build);
-	/** The phone's codec list in its Default order, every row ticked: HEVC 4:2:0 10-bit, AV1
-	 * 4:2:0 (where built), H.264 4:2:0 (for Microsoft's servers), HEVC 4:4:4 10-bit. Only forms
-	 * the phone decodes in hardware: no AV2, no AV1 4:4:4, no H.264 4:4:4. */
+	/** The phone's codec list in its Default order: HEVC 4:2:0 10-bit, AV1 4:2:0 (where built),
+	 * H.264 4:2:0 (for Microsoft's servers), HEVC 4:4:4 10-bit, all ticked and decoded in
+	 * hardware; then AV2 4:4:4 (where built), in software and unticked: the user's own choice.
+	 * Never AV1 4:4:4 or H.264 4:4:4. */
 	[[nodiscard]] std::vector<CodecRow> defaultCodecs(const Build& build);
 	/** The list as kept: the bookmark's rows, or the Default order when it has none */
 	[[nodiscard]] std::vector<CodecRow> codecsOf(const Bookmark& bookmark, const Build& build);
