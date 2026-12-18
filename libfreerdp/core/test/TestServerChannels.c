@@ -624,6 +624,209 @@ fail:
 	return rc;
 }
 
+/* what the client gets in a replace case: a message per FIRST, with how much of it came */
+typedef struct
+{
+	size_t total;
+	size_t got;
+	BYTE type; /* its first byte */
+	BOOL done;
+	BOOL cut; /* a FIRST came before its LAST */
+} REPLACE_MESSAGE;
+
+static struct
+{
+	REPLACE_MESSAGE messages[16];
+	size_t count;
+	size_t wrong;
+} g_replace;
+
+static BOOL replace_packet(WINPR_ATTR_UNUSED freerdp_peer* client,
+                           WINPR_ATTR_UNUSED UINT16 channelId, size_t total, UINT32 flags,
+                           const BYTE* data, size_t size)
+{
+	REPLACE_MESSAGE* last = (g_replace.count > 0) ? &g_replace.messages[g_replace.count - 1] : nullptr;
+	if (flags & CHANNEL_FLAG_FIRST)
+	{
+		if (last && !last->done)
+			last->cut = TRUE;
+		if (g_replace.count >= ARRAYSIZE(g_replace.messages))
+			return FALSE;
+		last = &g_replace.messages[g_replace.count++];
+		memset(last, 0, sizeof(*last));
+		last->total = total;
+		last->type = (size > 0) ? data[0] : 0;
+	}
+	else if (!last || last->done || (last->total != total))
+	{
+		g_replace.wrong++;
+		return TRUE;
+	}
+	last->got += size;
+	if (flags & CHANNEL_FLAG_LAST)
+	{
+		last->done = TRUE;
+		if (last->got != last->total)
+			g_replace.wrong++;
+	}
+	return TRUE;
+}
+
+static BOOL replace_whole(WINPR_ATTR_UNUSED freerdp_peer* client,
+                          WINPR_ATTR_UNUSED UINT16 channelId, const BYTE* data, size_t size)
+{
+	return replace_packet(client, channelId, size, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, data,
+	                      size);
+}
+
+/* a clipboard answer (CB_FORMAT_DATA_RESPONSE, 5) may be replaced, a part of a file (9) not */
+static BOOL replace_answers(const BYTE* data, size_t length)
+{
+	return (length > 0) && (data[0] == 5);
+}
+
+typedef struct
+{
+	const char* what;
+	BYTE firstType;   /* the large one */
+	BOOL secondLarge; /* a second large answer waits behind it */
+	size_t beforeCall; /* sent of it before the call: 0 not begun */
+	BOOL cutBegun;
+	BOOL afterCall; /* the large one written after the call */
+	BYTE expect[4]; /* the types the client gets, all whole: 'F' the message, 'C' cut */
+	size_t expectCount;
+} REPLACE_CASE;
+
+static BOOL replace_check(const REPLACE_CASE* c)
+{
+	BOOL rc = FALSE;
+	HANDLE vcm = INVALID_HANDLE_VALUE;
+	HANDLE clip = nullptr;
+	static BYTE big[256 * 1024];
+	static BYTE second[128 * 1024];
+	static BYTE list[100] = { 2 }; /* a Format List */
+	static const BYTE fail[8] = { 5, 0, 2, 0, 0, 0, 0, 0 };
+	ULONG written = 0;
+	size_t sent = 0;
+	memset(&g_replace, 0, sizeof(g_replace));
+	memset(big, 0, sizeof(big));
+	big[0] = c->firstType;
+	memset(second, 0, sizeof(second));
+	second[0] = 5;
+
+	freerdp_peer* client = calloc(1, sizeof(freerdp_peer));
+	if (!client)
+		return FALSE;
+	client->ContextSize = sizeof(rdpContext);
+	if (!freerdp_peer_context_new(client))
+		goto fail;
+	rdpMcs* mcs = client->context->rdp->mcs;
+	mcs->channelCount = 1;
+	(void)strncpy(mcs->channels[0].Name, "cliprdr", CHANNEL_NAME_LEN);
+	mcs->channels[0].ChannelId = TEST_SVC_CHANNEL_ID;
+	mcs->channels[0].joined = TRUE;
+	vcm = WTSOpenServerA((LPSTR)client->context);
+	if (!vcm || (vcm == INVALID_HANDLE_VALUE))
+		goto fail;
+	client->SendChannelData = replace_whole;
+	client->SendChannelPacket = replace_packet;
+	clip = WTSVirtualChannelOpen(vcm, ((const WTSVirtualChannelManager*)vcm)->SessionId, "cliprdr");
+	if (!clip || !WTSVirtualChannelManagerSetLargeItems(vcm, 65536))
+		goto fail;
+	/* no such channel, a wrong message */
+	if (WTSVirtualChannelManagerReplaceLarge(vcm, "nochan", TRUE, fail, sizeof(fail), nullptr) ||
+	    WTSVirtualChannelManagerReplaceLarge(vcm, "cliprdr", TRUE, fail, 0, nullptr))
+		goto fail;
+
+	if (!c->afterCall)
+	{
+		if (!WTSVirtualChannelWrite(clip, (PCHAR)big, sizeof(big), &written) ||
+		    (c->secondLarge &&
+		     !WTSVirtualChannelWrite(clip, (PCHAR)second, sizeof(second), &written)) ||
+		    !WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE))
+			goto fail;
+		if ((c->beforeCall > 0) &&
+		    (!WTSVirtualChannelManagerSendLarge(vcm, c->beforeCall, &sent) || (sent == 0)))
+			goto fail;
+	}
+	if (!WTSVirtualChannelManagerReplaceLarge(vcm, "cliprdr", c->cutBegun, fail, sizeof(fail),
+	                                          replace_answers))
+		goto fail;
+	if (c->afterCall && !WTSVirtualChannelWrite(clip, (PCHAR)big, sizeof(big), &written))
+		goto fail;
+	if (!WTSVirtualChannelWrite(clip, (PCHAR)list, sizeof(list), &written) ||
+	    !WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE))
+		goto fail;
+	for (size_t x = 0; WTSVirtualChannelManagerLargeWaiting(vcm) && (x < 10000); x++)
+	{
+		if (!WTSVirtualChannelManagerSendLarge(vcm, 16384, &sent))
+			goto fail;
+		if (!WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE))
+			goto fail;
+	}
+
+	BOOL ok = !WTSVirtualChannelManagerLargeWaiting(vcm) && (g_replace.wrong == 0) &&
+	          (g_replace.count == c->expectCount);
+	for (size_t x = 0; ok && (x < c->expectCount); x++)
+	{
+		const REPLACE_MESSAGE* m = &g_replace.messages[x];
+		switch (c->expect[x])
+		{
+			case 'F':
+				ok = m->done && !m->cut && (m->total == sizeof(fail)) && (m->type == 5);
+				break;
+			case 'C':
+				ok = m->cut && !m->done && (m->got > 0) && (m->got < m->total);
+				break;
+			default:
+				ok = m->done && !m->cut && (m->type == c->expect[x]) && (m->got == m->total);
+				break;
+		}
+	}
+	if (!ok)
+	{
+		(void)fprintf(stderr, "replace, %s: %" PRIuz " messages, %" PRIuz " wrong\n", c->what,
+		              g_replace.count, g_replace.wrong);
+		for (size_t x = 0; x < g_replace.count; x++)
+			(void)fprintf(stderr, "  type %u total %" PRIuz " got %" PRIuz " done %d cut %d\n",
+			              g_replace.messages[x].type, g_replace.messages[x].total,
+			              g_replace.messages[x].got, g_replace.messages[x].done,
+			              g_replace.messages[x].cut);
+		goto fail;
+	}
+	rc = TRUE;
+fail:
+	if (clip)
+		(void)WTSVirtualChannelClose(clip);
+	if (vcm != INVALID_HANDLE_VALUE)
+		WTSCloseServer(vcm);
+	freerdp_peer_context_free(client);
+	free(client);
+	return rc;
+}
+
+/* A newer copy makes the clipboard answers on their way old (WTSVirtualChannelManagerReplaceLarge):
+ * one not begun goes as the message, one begun is cut only when the client takes that, a part of a
+ * file and what the channel wrote after the call go whole, the Format List behind them comes next. */
+static BOOL test_large_replace(void)
+{
+	const REPLACE_CASE cases[] = {
+		{ "not begun", 5, FALSE, 0, FALSE, FALSE, { 'F', 2 }, 2 },
+		{ "begun, the client takes a cut", 5, FALSE, 16384, TRUE, FALSE, { 'C', 'F', 2 }, 3 },
+		{ "begun, an old client: whole", 5, FALSE, 16384, FALSE, FALSE, { 5, 2 }, 2 },
+		{ "begun, two waiting", 5, TRUE, 16384, TRUE, FALSE, { 'C', 'F', 'F', 2 }, 4 },
+		{ "not begun, two waiting, an old client", 5, TRUE, 0, FALSE, FALSE, { 'F', 'F', 2 }, 3 },
+		{ "a part of a file", 9, FALSE, 16384, TRUE, FALSE, { 9, 2 }, 2 },
+		{ "written after the call", 5, FALSE, 0, TRUE, TRUE, { 5, 2 }, 2 },
+	};
+	for (size_t x = 0; x < ARRAYSIZE(cases); x++)
+	{
+		if (!replace_check(&cases[x]))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	if (!WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi()))
@@ -646,6 +849,9 @@ int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[
 		return -1;
 
 	if (!test_large_order())
+		return -1;
+
+	if (!test_large_replace())
 		return -1;
 
 	return 0;

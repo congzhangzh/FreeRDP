@@ -101,6 +101,7 @@ typedef struct
 {
 	rdpShadowClient* client;
 	BOOL ready; /* it sent its first Format List: it may get ours */
+	BOOL takesCut; /* FREERDP_CB_CAP_CUT_RESPONSE: a begun answer may be cut short */
 } ShadowClipboardPeer;
 
 /* a client's paste: the session's data, which the subsystem delivers */
@@ -344,6 +345,33 @@ static UINT shadow_clipboard_send_list(const rdpShadowClipboard* clipboard, rdpS
 	return client->cliprdr->ServerFormatList(client->cliprdr, &list);
 }
 
+/* a Format Data Response, as cliprdr writes it: msgType, msgFlags, dataLen, data */
+static BOOL shadow_clipboard_is_answer(const BYTE* data, size_t length)
+{
+	return data && (length >= 8) && (((UINT16)data[0] | ((UINT16)data[1] << 8)) == CB_FORMAT_DATA_RESPONSE);
+}
+
+/* A newer copy made the session's answers on their way old: each goes as a CB_RESPONSE_FAIL, so
+ * that its paste gets nothing at once and the new Format List does not wait for minutes behind a
+ * large picture. One begun only when the client takes it cut short; otherwise the core sends the
+ * rest (and says so). */
+static void shadow_clipboard_end_answers(const ShadowClipboardPeer* peer)
+{
+	WINPR_ASSERT(peer);
+	WINPR_ASSERT(peer->client);
+
+	static const BYTE fail[] = { CB_FORMAT_DATA_RESPONSE & 0xFF, CB_FORMAT_DATA_RESPONSE >> 8,
+		                         CB_RESPONSE_FAIL & 0xFF,        CB_RESPONSE_FAIL >> 8,
+		                         0,
+		                         0,
+		                         0,
+		                         0 };
+	if (!WTSVirtualChannelManagerReplaceLarge(peer->client->vcm, CLIPRDR_SVC_CHANNEL_NAME,
+	                                          peer->takesCut, fail, sizeof(fail),
+	                                          shadow_clipboard_is_answer))
+		WLog_DBG(TAG, "no large answers to end");
+}
+
 /* To every client but one, which may be nullptr: what the session offers now */
 static void shadow_clipboard_announce(rdpShadowClipboard* clipboard, const rdpShadowClient* except)
 {
@@ -356,6 +384,7 @@ static void shadow_clipboard_announce(rdpShadowClipboard* clipboard, const rdpSh
 		if (!peer || !peer->ready || (peer->client == except) || !peer->client->mayInteract)
 			continue;
 
+		shadow_clipboard_end_answers(peer);
 		const UINT rc = shadow_clipboard_send_list(clipboard, peer->client);
 		if (rc != CHANNEL_RC_OK)
 			WLog_WARN(TAG, "ServerFormatList failed with %" PRIu32, rc);
@@ -1400,8 +1429,32 @@ static UINT shadow_clipboard_client_format_list(CliprdrServerContext* context,
  * just announced. The channel's thread runs this: anything to read wakes it, and the
  * list then goes out with shadow_clipboard_client_format_list(). */
 WINPR_ATTR_NODISCARD
+/* whether the client's General Capability has FREERDP_CB_CAP_CUT_RESPONSE */
+static BOOL shadow_clipboard_takes_cut(const CLIPRDR_CAPABILITIES* caps)
+{
+	if (!caps || !caps->capabilitySets)
+		return FALSE;
+	const BYTE* offset = (const BYTE*)caps->capabilitySets;
+	for (UINT32 x = 0; x < caps->cCapabilitiesSets; x++)
+	{
+		const CLIPRDR_CAPABILITY_SET* set =
+		    WINPR_PACKED_ALIGN_CAST(const CLIPRDR_CAPABILITY_SET*, offset);
+		if ((set->capabilitySetType == CB_CAPSTYPE_GENERAL) &&
+		    (set->capabilitySetLength >= sizeof(CLIPRDR_GENERAL_CAPABILITY_SET)))
+		{
+			const CLIPRDR_GENERAL_CAPABILITY_SET* general =
+			    WINPR_PACKED_ALIGN_CAST(const CLIPRDR_GENERAL_CAPABILITY_SET*, offset);
+			return (general->generalFlags & FREERDP_CB_CAP_CUT_RESPONSE) != 0;
+		}
+		if (set->capabilitySetLength < sizeof(CLIPRDR_CAPABILITY_SET))
+			break;
+		offset += set->capabilitySetLength;
+	}
+	return FALSE;
+}
+
 static UINT shadow_clipboard_client_capabilities(CliprdrServerContext* context,
-                                                 WINPR_ATTR_UNUSED const CLIPRDR_CAPABILITIES* caps)
+                                                 const CLIPRDR_CAPABILITIES* caps)
 {
 	WINPR_ASSERT(context);
 
@@ -1409,6 +1462,15 @@ static UINT shadow_clipboard_client_capabilities(CliprdrServerContext* context,
 	WINPR_ASSERT(client);
 	rdpShadowClipboard* clipboard = client->server->clipboard;
 	WINPR_ASSERT(clipboard);
+
+	const BOOL takesCut = shadow_clipboard_takes_cut(caps);
+	WLog_INFO(TAG, "clipboard: the client takes an answer cut short: %s",
+	          takesCut ? "yes" : "no (a newer copy waits for a picture on its way)");
+	EnterCriticalSection(&clipboard->lock);
+	ShadowClipboardPeer* known = shadow_clipboard_peer(clipboard, client);
+	if (known)
+		known->takesCut = takesCut;
+	LeaveCriticalSection(&clipboard->lock);
 
 	const DWORD waited =
 	    WaitForSingleObject(context->GetEventHandle(context), SHADOW_CLIPBOARD_LIST_WAIT_MS);

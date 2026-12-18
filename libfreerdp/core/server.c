@@ -810,6 +810,58 @@ BOOL WTSVirtualChannelManagerLargeWaiting(HANDLE hServer)
 	return vcm->large.wParam || (InterlockedCompareExchange(&vcm->largeReady, 0, 0) > 0);
 }
 
+static rdpMcsChannel* wts_get_joined_channel_by_name(rdpMcs* mcs, const char* channel_name);
+
+/* the item being sent is all sent, or replaced: the channel's next write may go through the first
+ * queue again */
+static void wts_large_done(WTSVirtualChannelManager* vcm)
+{
+	const UINT32 index = vcm->large.id;
+	wts_virtual_channel_manager_free_message(&vcm->large);
+	memset(&vcm->large, 0, sizeof(vcm->large));
+	vcm->largeOffset = 0;
+	(void)InterlockedDecrement(&vcm->largeCount[index]);
+}
+
+/* whether WTSVirtualChannelManagerReplaceLarge() wants the item being sent replaced now: then
+ * *pMessage is a copy of what goes in its place, to be freed */
+static BOOL wts_large_replacement(WTSVirtualChannelManager* vcm, BYTE** pMessage, size_t* pLength)
+{
+	const UINT32 index = vcm->large.id;
+	if (index >= ARRAYSIZE(vcm->largeReplace))
+		return FALSE;
+	const BYTE* data = (const BYTE*)vcm->large.wParam;
+	const size_t total = (size_t)(UINT_PTR)vcm->large.lParam;
+	BOOL due = FALSE;
+
+	EnterCriticalSection(&vcm->largeLock);
+	const BOOL old = vcm->largeReplace[index].message &&
+	                 (vcm->largeTaken <= vcm->largeReplace[index].upTo) &&
+	                 (!vcm->largeReplace[index].replaceable ||
+	                  vcm->largeReplace[index].replaceable(data, total));
+	if (old && ((vcm->largeOffset == 0) || vcm->largeReplace[index].cutBegun))
+	{
+		*pMessage = malloc(vcm->largeReplace[index].length);
+		if (*pMessage)
+		{
+			memcpy(*pMessage, vcm->largeReplace[index].message, vcm->largeReplace[index].length);
+			*pLength = vcm->largeReplace[index].length;
+			due = TRUE;
+		}
+	}
+	LeaveCriticalSection(&vcm->largeLock);
+
+	if (old && !due && (vcm->largeWholeLogged != vcm->largeTaken))
+	{
+		vcm->largeWholeLogged = vcm->largeTaken;
+		WLog_INFO(TAG,
+		          "a large write made old goes whole (%" PRIuz " of %" PRIuz
+		          " bytes sent): the client does not take one cut short",
+		          vcm->largeOffset, total);
+	}
+	return due;
+}
+
 BOOL WTSVirtualChannelManagerSendLarge(HANDLE hServer, size_t maxBytes, size_t* pSent)
 {
 	WINPR_ASSERT(pSent);
@@ -837,10 +889,33 @@ BOOL WTSVirtualChannelManagerSendLarge(HANDLE hServer, size_t maxBytes, size_t* 
 				return TRUE;
 			(void)InterlockedDecrement(&vcm->largeReady);
 			vcm->largeOffset = 0;
+			vcm->largeTaken++;
 		}
 
 		const BYTE* data = (const BYTE*)vcm->large.wParam;
 		const size_t total = (size_t)(UINT_PTR)vcm->large.lParam;
+		const UINT16 channelId = (UINT16)(UINT_PTR)vcm->large.context;
+		BYTE* message = nullptr;
+		size_t length = 0;
+		if (wts_large_replacement(vcm, &message, &length))
+		{
+			/* the message in its place: a client that was told to take it drops the chunks
+			 * of this one that went out */
+			WLog_INFO(TAG,
+			          "channel %" PRIu16 ": a large write made old %s %" PRIuz
+			          " of its %" PRIuz " bytes, a %" PRIuz " byte message in its place",
+			          channelId, (vcm->largeOffset > 0) ? "cut after" : "replaced before",
+			          vcm->largeOffset, total, length);
+			const BOOL sent = vcm->client->SendChannelPacket(
+			    vcm->client, channelId, length, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, message,
+			    length);
+			free(message);
+			if (!sent)
+				return FALSE;
+			*pSent += length;
+			wts_large_done(vcm);
+			continue;
+		}
 		const size_t size = MIN(chunk, total - vcm->largeOffset);
 		const BOOL last = (vcm->largeOffset + size == total);
 		UINT32 flags = 0;
@@ -848,21 +923,49 @@ BOOL WTSVirtualChannelManagerSendLarge(HANDLE hServer, size_t maxBytes, size_t* 
 			flags |= CHANNEL_FLAG_FIRST;
 		if (last)
 			flags |= CHANNEL_FLAG_LAST;
-		if (!vcm->client->SendChannelPacket(vcm->client, (UINT16)(UINT_PTR)vcm->large.context,
-		                                    total, flags, &data[vcm->largeOffset], size))
+		if (!vcm->client->SendChannelPacket(vcm->client, channelId, total, flags,
+		                                    &data[vcm->largeOffset], size))
 			return FALSE;
 
 		*pSent += size;
 		vcm->largeOffset += size;
 		if (last)
-		{
-			const UINT32 index = vcm->large.id;
-			wts_virtual_channel_manager_free_message(&vcm->large);
-			memset(&vcm->large, 0, sizeof(vcm->large));
-			/* sent: the channel's next write may go through the first queue again */
-			(void)InterlockedDecrement(&vcm->largeCount[index]);
-		}
+			wts_large_done(vcm);
 	}
+	return TRUE;
+}
+
+BOOL WTSVirtualChannelManagerReplaceLarge(HANDLE hServer, const char* name, BOOL cutBegun,
+                                          const BYTE* message, size_t length,
+                                          psWTSLargeReplaceable replaceable)
+{
+	if (!hServer || (hServer == INVALID_HANDLE_VALUE) || !message || (length == 0) ||
+	    (length > CHANNEL_CHUNK_LENGTH))
+		return FALSE;
+
+	WTSVirtualChannelManager* vcm = (WTSVirtualChannelManager*)hServer;
+	if (!vcm->largeQueue || !vcm->rdp)
+		return FALSE;
+	rdpMcs* mcs = vcm->rdp->mcs;
+	const rdpMcsChannel* mchannel = wts_get_joined_channel_by_name(mcs, name);
+	if (!mchannel)
+		return FALSE;
+	const size_t index = WINPR_ASSERTING_INT_CAST(size_t, mchannel - mcs->channels);
+	if (index >= ARRAYSIZE(vcm->largeReplace))
+		return FALSE;
+	BYTE* copy = malloc(length);
+	if (!copy)
+		return FALSE;
+	memcpy(copy, message, length);
+
+	EnterCriticalSection(&vcm->largeLock);
+	free(vcm->largeReplace[index].message);
+	vcm->largeReplace[index].message = copy;
+	vcm->largeReplace[index].length = length;
+	vcm->largeReplace[index].upTo = vcm->largePosted;
+	vcm->largeReplace[index].cutBegun = cutBegun;
+	vcm->largeReplace[index].replaceable = replaceable;
+	LeaveCriticalSection(&vcm->largeLock);
 	return TRUE;
 }
 
@@ -890,7 +993,9 @@ static BOOL wts_queue_send_static(rdpPeerChannel* channel, BYTE* buffer, UINT32 
 		(void)InterlockedIncrement(count);
 		ok = MessageQueue_Post(vcm->largeQueue, (void*)(UINT_PTR)channel->channelId, channel->index,
 		                       (void*)buffer, (void*)(UINT_PTR)length);
-		if (!ok)
+		if (ok)
+			vcm->largePosted++;
+		else
 		{
 			(void)InterlockedDecrement(count);
 			(void)InterlockedDecrement(&vcm->largeReady);
@@ -1326,6 +1431,8 @@ static void wtsCloseVCM(WTSVirtualChannelManager* vcm, bool closeDrdynvc)
 		MessageQueue_Free(vcm->bulkQueue);
 		if (vcm->largeQueue)
 			DeleteCriticalSection(&vcm->largeLock);
+		for (size_t x = 0; x < ARRAYSIZE(vcm->largeReplace); x++)
+			free(vcm->largeReplace[x].message);
 		MessageQueue_Free(vcm->largeQueue);
 		wts_virtual_channel_manager_free_message(&vcm->large);
 		free(vcm);

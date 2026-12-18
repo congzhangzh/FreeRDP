@@ -103,6 +103,35 @@ extern "C"
 	FREERDP_API BOOL WTSVirtualChannelManagerSendLarge(HANDLE hServer, size_t maxBytes,
 	                                                   size_t* pSent);
 
+	/** @brief Says whether a large write may be replaced, from its bytes (a clipboard answer may,
+	 * a part of a file may not)
+	 * @since version 3.35.0
+	 */
+	typedef BOOL (*psWTSLargeReplaceable)(const BYTE* data, size_t length);
+
+	/** @brief Puts a message in place of the large writes of a static channel made before this
+	 * call that are not all sent yet and that replaceable() accepts (a newer copy made a
+	 * clipboard answer old). One not begun goes as the message. One begun only when cutBegun:
+	 * the client takes a message that starts before the last one ended and drops what came of
+	 * that one (a cliprdr client with FREERDP_CB_CAP_CUT_RESPONSE); otherwise it is sent whole.
+	 * What the channel writes after the call is not touched. Any thread; a later call takes the
+	 * place of an earlier one; WTSVirtualChannelManagerSendLarge() does the work.
+	 *
+	 * @param hServer the channel manager, with WTSVirtualChannelManagerSetLargeItems() called
+	 * @param name the static channel's name
+	 * @param cutBegun whether the client takes a begun one cut short
+	 * @param message what goes in place of each, copied, 1 to 1600 bytes
+	 * @param length the message's length
+	 * @param replaceable nullptr: every one may be replaced
+	 * @return FALSE: no such channel joined, no large items, a wrong message, or no memory
+	 * @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL WTSVirtualChannelManagerReplaceLarge(HANDLE hServer, const char* name,
+	                                                      BOOL cutBegun, const BYTE* message,
+	                                                      size_t length,
+	                                                      psWTSLargeReplaceable replaceable);
+
 	WINPR_ATTR_NODISCARD
 	FREERDP_API HANDLE WTSVirtualChannelManagerGetEventHandle(HANDLE hServer);
 

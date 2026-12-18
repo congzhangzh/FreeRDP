@@ -116,6 +116,20 @@ struct WTSVirtualChannelManager
 	/* the one being sent, and how much of it went out; only the sending thread's */
 	wMessage large;
 	size_t largeOffset;
+	/* the large items posted (under largeLock) and taken by the sending thread (its own): the
+	 * n-th taken is the n-th posted */
+	UINT64 largePosted;
+	UINT64 largeTaken;
+	/* WTSVirtualChannelManagerReplaceLarge(), per channel index, under largeLock */
+	struct
+	{
+		UINT64 upTo; /* the items posted until then */
+		BOOL cutBegun;
+		BYTE* message;
+		size_t length;
+		psWTSLargeReplaceable replaceable;
+	} largeReplace[CHANNEL_MAX_COUNT];
+	UINT64 largeWholeLogged; /* the last item said to go whole: the sending thread's */
 
 	rdpPeerChannel* drdynvc_channel;
 	BYTE drdynvc_state;
