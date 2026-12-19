@@ -18,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <mutex>
 #include <vector>
 #include <winpr/sysinfo.h>
 #include <winpr/assert.h>
@@ -75,8 +76,11 @@ bool sdlDispContext::sendResize()
 	if (!settings)
 		return false;
 
-	if (!_activated || !_disp)
-		return true;
+	{
+		std::unique_lock lock(_lock);
+		if (!_activated || !_disp)
+			return true;
+	}
 
 	/* the monitor array is replaced on the event thread (a window or display changed), so it
 	 * is read there only: other threads post SDL_EVENT_USER_DISPLAY_LAYOUT (requestLayout) */
@@ -337,13 +341,19 @@ bool sdlDispContext::sendLayout(const rdpMonitor* monitors, size_t nmonitors)
 		           l.Width, l.Height, l.Left, l.Top, l.DesktopScaleFactor, l.DeviceScaleFactor,
 		           (l.Flags & DISPLAY_CONTROL_MONITOR_PRIMARY) ? " primary" : "");
 
-	WINPR_ASSERT(_disp);
 	const size_t len = layouts.size();
 	WINPR_ASSERT(len <= UINT32_MAX);
-	const auto ret = IFCALLRESULT(CHANNEL_RC_OK, _disp->SendMonitorLayout, _disp,
-	                              static_cast<UINT32>(len), layouts.data());
-	if (ret != CHANNEL_RC_OK)
-		return false;
+	{
+		/* the server may close the channel at any time, and uninit() then resets _disp on the
+		 * channel's thread: held until the layout is sent */
+		std::unique_lock lock(_lock);
+		if (!_disp)
+			return true;
+		const auto ret = IFCALLRESULT(CHANNEL_RC_OK, _disp->SendMonitorLayout, _disp,
+		                              static_cast<UINT32>(len), layouts.data());
+		if (ret != CHANNEL_RC_OK)
+			return false;
+	}
 
 	/* one line per monitor, for tools that show the session's mode (on the event thread, where
 	 * SDL's display functions may be called) */
@@ -625,7 +635,10 @@ bool sdlDispContext::init(DispClientContext* disp)
 	if (!settings)
 		return false;
 
-	_disp = disp;
+	{
+		std::unique_lock lock(_lock);
+		_disp = disp;
+	}
 	disp->custom = this;
 
 	if (freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate))
@@ -641,7 +654,11 @@ bool sdlDispContext::uninit(DispClientContext* disp)
 	if (!disp)
 		return false;
 
-	_disp = nullptr;
+	{
+		/* waits for a layout that is being sent */
+		std::unique_lock lock(_lock);
+		_disp = nullptr;
+	}
 	return _sdl->setResizeable(false);
 }
 

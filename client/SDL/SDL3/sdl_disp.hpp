@@ -25,6 +25,7 @@
 #include <freerdp/event.h>
 #include <freerdp/client/disp.h>
 
+#include <sdl_common_utils.hpp>
 #include "sdl_types.hpp"
 
 #include <SDL3/SDL.h>
@@ -87,6 +88,7 @@ class sdlDispContext
 	[[nodiscard]] static Uint32 SDLCALL OnTimer(void* param, SDL_TimerID timerID, Uint32 interval);
 
 	SdlContext* _sdl = nullptr;
+	CriticalSection _lock; /* guards _disp: set and reset on the channel's thread */
 	DispClientContext* _disp = nullptr;
 	UINT64 _lastSentDate = 0;
 	std::atomic<bool> _activated = false; /* set by the channel's thread */
