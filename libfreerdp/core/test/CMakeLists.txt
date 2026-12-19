@@ -27,6 +27,7 @@ if(BUILD_TESTING_INTERNAL)
     TestNegoCookie.c
     TestNegoOldSecurity.c
     TestInputWriteFail.c
+    TestInputDisconnect.c
     TestTransportLayerClose.c
     TestRemoteSettings.c
     TestTcp.c
