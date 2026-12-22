@@ -1467,7 +1467,12 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 #if defined(SDL_CLIP_RUNS_LOOP)
 	/* no wait then: the answer is kept for the next paste */
 	if (SDL_IsMainThread() && !sdl_can_run_while())
+	{
 		how = How::Ask;
+		WLog_Print(clip->_log, WLOG_INFO,
+		           "a paste of %s came while an event was handled: it can't wait for the server",
+		           mime_type);
+	}
 #endif
 	std::shared_ptr<void> data;
 	if (clip->fetch(mime_type, how, data, *size) != Fetched::Data)
