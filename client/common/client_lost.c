@@ -34,9 +34,9 @@
 #define ASK_MS 4000
 /* "Connected again" stays so long */
 #define BACK_MS 2000
-/* a knock every so often in the first minute, then slower and slower */
+/* a knock every so often in the first minutes, then slower and slower */
 #define KNOCK_MS 2000
-#define KNOCK_FAST_FOR_MS 60000
+#define KNOCK_FAST_FOR_MS (3 * 60000)
 #define KNOCK_SLOWEST_MS 10000
 /* Looked at every TICK_MS while an answer is due. More than ASLEEP_MS between two looks: the
  * device slept, that time says nothing about the server. */
@@ -75,7 +75,7 @@ struct client_lost
 	BOOL login;
 	size_t tries;
 	UINT64 interval;
-	UINT64 knockSince;
+	UINT64 fastSince; /* the first minutes begin again when there is news */
 	UINT64 nextTry;
 };
 
@@ -96,6 +96,13 @@ static void ask(CLIENT_LOST* lost, UINT64 now)
 		lost->waiting = TRUE;
 		lost->waitingSince = now;
 	}
+}
+
+static void try_now(CLIENT_LOST* lost, UINT64 now)
+{
+	lost->interval = KNOCK_MS;
+	lost->fastSince = now;
+	lost->nextTry = now;
 }
 
 static void end_knock(CLIENT_LOST* lost)
@@ -122,7 +129,7 @@ static void look(CLIENT_LOST* lost, UINT64 now)
 	{
 		if (!lost->login)
 			end_knock(lost);
-		lost->nextTry = now;
+		try_now(lost, now);
 	}
 	ask(lost, now);
 }
@@ -131,8 +138,7 @@ static void gone(CLIENT_LOST* lost, UINT64 now)
 {
 	set_state(lost, now, CLIENT_LOST_GONE);
 	lost->tries = 0;
-	lost->interval = KNOCK_MS;
-	lost->nextTry = now;
+	try_now(lost, now);
 	lost->login = FALSE;
 }
 
@@ -240,8 +246,7 @@ static void look_again(CLIENT_LOST* lost, UINT64 now)
 	if ((lost->state == CLIENT_LOST_GONE) && !lost->login && !lost->answered)
 	{
 		end_knock(lost);
-		lost->interval = KNOCK_MS;
-		lost->nextTry = now;
+		try_now(lost, now);
 	}
 }
 
@@ -328,7 +333,7 @@ static UINT64 next_interval(const CLIENT_LOST* lost, UINT64 now)
 		static const UINT64 delays[] = { 1000, 1000, 2000, 4000, 8000, 15000 };
 		return delays[MIN(lost->tries, ARRAYSIZE(delays) - 1)];
 	}
-	if (now - lost->since < KNOCK_FAST_FOR_MS)
+	if (now - lost->fastSince < KNOCK_FAST_FOR_MS)
 		return KNOCK_MS;
 	return MIN(lost->interval + KNOCK_MS, KNOCK_SLOWEST_MS);
 }
@@ -357,7 +362,6 @@ static void step_gone(CLIENT_LOST* lost, UINT64 now)
 		if (lost->knocks)
 		{
 			lost->knocking = TRUE;
-			lost->knockSince = now;
 			lost->todo |= CLIENT_LOST_DO_KNOCK;
 		}
 		else

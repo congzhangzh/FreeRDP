@@ -313,7 +313,9 @@ static BOOL test_away(UINT64 away, BOOL types, BOOL slow)
 	const UINT64 again = w.now;
 	run(&w, 20000);
 	CHECK(w.backAt > 0);
-	CHECK(w.backAt <= again + (slow ? w.maxKnockGap + 1000 : 2000));
+	/* a knock under way has to end first, a new one and the login take 4 round trips */
+	const UINT64 fast = slow ? 2000 + 4 * RTT_MS + 2 * STEP_MS : 2000;
+	CHECK(w.backAt <= again + ((away <= 180000) ? fast : w.maxKnockGap + 1000));
 	CHECK(w.logins == (slow ? 1u : 0u));
 	CHECK(!w.twoKnocks && !w.overlap);
 	CHECK(w.releases == 1);
@@ -368,7 +370,7 @@ fail:
 	return rc;
 }
 
-/* 10 minutes, then it waits for the user, whose "Connect again" works; slower after a minute */
+/* 10 minutes, then it waits for the user, whose "Connect again" works; slower after 3 minutes */
 static BOOL test_gives_up(void)
 {
 	BOOL rc = FALSE;
@@ -377,9 +379,9 @@ static BOOL test_gives_up(void)
 		return FALSE;
 	run(&w, 5000);
 	w.net = FALSE;
-	run(&w, 60000);
-	CHECK((w.maxKnockGap == 2000) && (w.knocks >= 24));
-	run(&w, LIMIT_MS - 60000);
+	run(&w, 180000);
+	CHECK((w.maxKnockGap == 2000) && (w.knocks >= 80));
+	run(&w, LIMIT_MS - 180000);
 	CHECK((w.maxKnockGap == 10000) && !w.endedAt);
 	run(&w, 11000);
 	CHECK(w.endedAt >= w.goneAt + LIMIT_MS);
@@ -515,6 +517,31 @@ static BOOL test_network_changed(void)
 	client_lost_network_changed(w.lost, w.now);
 	run(&w, 2000);
 	CHECK(w.backAt && (w.backAt <= again + 2000) && !w.twoKnocks);
+
+	/* and when that did not help, or the app comes to the front: every 2 s again */
+	for (int x = 0; x < 2; x++)
+	{
+		client_lost_front(w.lost, w.now, FALSE);
+		run(&w, 5000);
+		(void)key(&w);
+		w.net = FALSE;
+		w.slow = TRUE;
+		w.knocks = 0;
+		w.maxKnockGap = 0;
+		run(&w, 400000);
+		CHECK(w.maxKnockGap == 10000);
+		if (x == 0)
+			client_lost_network_changed(w.lost, w.now);
+		else
+			client_lost_front(w.lost, w.now, TRUE);
+		w.knocks = 0;
+		w.maxKnockGap = 0;
+		run(&w, 60000);
+		CHECK((w.knocks >= 30) && (w.maxKnockGap == 2000));
+		w.net = TRUE;
+		run(&w, 5000);
+		CHECK(client_lost_state(w.lost) == CLIENT_LOST_FINE);
+	}
 	rc = TRUE;
 fail:
 	client_lost_free(w.lost);
@@ -556,6 +583,62 @@ static BOOL test_sleep(void)
 	CHECK(!w.endedAt);
 	run(&w, 30000);
 	CHECK(w.endedAt);
+	rc = TRUE;
+fail:
+	client_lost_free(w.lost);
+	return rc;
+}
+
+/* The session died while the laptop slept: asked at once, and that answer decides: the small line
+ * and "lost" come within seconds. busy: a key was under way before */
+static BOOL test_died_asleep(BOOL busy)
+{
+	BOOL rc = FALSE;
+	World w;
+	if (!world_init(&w, TRUE, LIMIT_MS))
+		return FALSE;
+	run(&w, 5000);
+	if (busy)
+	{
+		CHECK(key(&w));
+		tick(&w);
+	}
+	w.session = FALSE;
+	w.asks = 0;
+	w.now += 3600000;
+	const UINT64 awake = w.now;
+	tick(&w);
+	CHECK((w.asks == 1) && !shown(&w));
+	run(&w, 15000);
+	CHECK(w.quietAt && (w.quietAt <= awake + 3000 + 2 * STEP_MS));
+	CHECK(w.goneAt && (w.goneAt <= awake + 10000));
+	CHECK(w.backAt && (w.logins == 1) && !w.overlap);
+	rc = TRUE;
+fail:
+	client_lost_free(w.lost);
+	return rc;
+}
+
+/* The app itself stood still for so long, the session is fine: nothing is shown, no key refused */
+static BOOL test_stood_still(UINT64 still)
+{
+	BOOL rc = FALSE;
+	World w;
+	if (!world_init(&w, TRUE, LIMIT_MS))
+		return FALSE;
+	for (int x = 0; x < 20; x++)
+	{
+		run(&w, 3000);
+		CHECK(key(&w));
+		tick(&w);
+		w.now += still;
+		/* the answer came meanwhile, or comes a moment later */
+		if (x % 2)
+			w.sent = w.now;
+		run(&w, 1000);
+		CHECK(!shown(&w) && key(&w));
+	}
+	CHECK(!w.knocks && !w.logins);
 	rc = TRUE;
 fail:
 	client_lost_free(w.lost);
@@ -662,6 +745,9 @@ int TestClientLost(int argc, char* argv[])
 		return -1;
 	if (!test_race() || !test_network_changed() || !test_sleep() || !test_slow_upload() ||
 	    !test_gateway())
+		return -1;
+	if (!test_died_asleep(FALSE) || !test_died_asleep(TRUE) || !test_stood_still(5500) ||
+	    !test_stood_still(30000))
 		return -1;
 	/* the default, no limit, 3 tries of today: 1 + 1 + 2 + 4 + 8 + 2 * 15 s */
 	if (!test_limit(UINT32_MAX, LIMIT_MS) || !test_limit(0, 0) || !test_limit(3, 46000))
