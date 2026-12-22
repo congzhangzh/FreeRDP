@@ -5317,7 +5317,8 @@ static SSIZE_T control_retry(freerdp* instance, const char* what, size_t current
 	if (!freerdp_settings_get_bool(settings, FreeRDP_AutoReconnectionEnabled))
 		return -1;
 	const char* kind = what ? what : "connection";
-	if (current >= client_common_retry_max(settings, kind))
+	const UINT32 max = client_common_retry_max(settings, kind);
+	if ((max > 0) && (current >= max)) /* 0: unlimited */
 		return -1;
 	const size_t delay = client_common_retry_delay(settings, kind, current);
 	WLog_Print(get_context(instance->context)->getWLog(), WLOG_INFO,
