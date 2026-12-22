@@ -680,6 +680,49 @@ static BOOL other_datagrams_go_to_one_relay_and_back(void)
 	TEST(recv_within(client, got, sizeof(got), 2000) == 4);
 	TEST(memcmp(got, "back", 4) == 0);
 
+	/* the client's address changes: a short header from there is handed on, and once the relay's
+	 * other end answered, the client is known there; not so what can be no QUIC packet */
+	const SOCKET moved = open_client(port);
+	TEST(moved != INVALID_SOCKET);
+	const BYTE movedShort[40] = { 0x41, 9, 8, 7 };
+	const BYTE notQuic[40] = { 0x01, 9, 8, 7 };
+	TEST(_send(moved, (const char*)notQuic, sizeof(notQuic), 0) == sizeof(notQuic));
+	TEST(_send(moved, (const char*)movedShort, 20, 0) == 20); /* too short */
+	TEST(recv_within((SOCKET)pair[0], message, sizeof(message), 200) < 0);
+	TEST(_send(moved, (const char*)movedShort, sizeof(movedShort), 0) == sizeof(movedShort));
+	rc = recv_within((SOCKET)pair[0], message, sizeof(message), 2000);
+	TEST(rc == UDPOTHER_HEADER + (int)sizeof(movedShort));
+	struct sockaddr_storage movedFrom = WINPR_C_ARRAY_INIT;
+	size_t movedLength = 0;
+	TEST(udpother_decode(message, (size_t)rc, &movedFrom, &movedLength));
+	TEST(ntohs(((struct sockaddr_in*)&movedFrom)->sin_port) == local_port(moved));
+	TEST(_send(moved, (const char*)notQuic, sizeof(notQuic), 0) == sizeof(notQuic));
+	TEST(recv_within((SOCKET)pair[0], message, sizeof(message), 200) < 0); /* a candidate only */
+	TEST(udpother_encode(reply, (const struct sockaddr*)&movedFrom, movedLength));
+	TEST(_send((SOCKET)pair[0], (const char*)reply, sizeof(reply), 0) == sizeof(reply));
+	TEST(recv_within(moved, got, sizeof(got), 2000) == 4);
+	TEST(_send(moved, (const char*)movedShort, 20, 0) == 20); /* known now: anything from it */
+	TEST(recv_within((SOCKET)pair[0], message, sizeof(message), 2000) == UDPOTHER_HEADER + 20);
+	closesocket(moved);
+
+	/* more unknown addresses than there are places: the newest is still answered */
+	for (size_t x = 0; x < 40; x++)
+	{
+		const SOCKET stranger = open_client(port);
+		TEST(stranger != INVALID_SOCKET);
+		TEST(_send(stranger, (const char*)movedShort, sizeof(movedShort), 0) == sizeof(movedShort));
+		rc = recv_within((SOCKET)pair[0], message, sizeof(message), 2000);
+		TEST(rc == UDPOTHER_HEADER + (int)sizeof(movedShort));
+		if (x == 39)
+		{
+			TEST(udpother_decode(message, (size_t)rc, &movedFrom, &movedLength));
+			TEST(udpother_encode(reply, (const struct sockaddr*)&movedFrom, movedLength));
+			TEST(_send((SOCKET)pair[0], (const char*)reply, sizeof(reply), 0) == sizeof(reply));
+			TEST(recv_within(stranger, got, sizeof(got), 2000) == 4);
+		}
+		closesocket(stranger);
+	}
+
 	/* never to a client it did not hear from */
 	UINT16 unheardPort = 0;
 	const SOCKET unheard = open_server(&unheardPort);
