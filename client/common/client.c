@@ -1527,7 +1527,7 @@ SSIZE_T client_common_retry_dialog(freerdp* instance, const char* what, size_t c
 
 	const size_t max = client_common_retry_max(settings, what);
 	const size_t delay = client_common_retry_delay(settings, what, current);
-	if (current >= max)
+	if ((max > 0) && (current >= max)) /* 0: unlimited */
 	{
 		WLog_ERR(TAG,
 		         "[%s] retries exceeded. Your VM failed to start. Try again later or contact your "
@@ -1536,8 +1536,13 @@ SSIZE_T client_common_retry_dialog(freerdp* instance, const char* what, size_t c
 		return -1;
 	}
 
-	WLog_INFO(TAG, "[%s] retry %" PRIuz "/%" PRIuz ", delaying %" PRIuz "ms before next attempt",
-	          what, current + 1, max, delay);
+	if (max > 0)
+		WLog_INFO(TAG,
+		          "[%s] retry %" PRIuz "/%" PRIuz ", delaying %" PRIuz "ms before next attempt",
+		          what, current + 1, max, delay);
+	else
+		WLog_INFO(TAG, "[%s] retry %" PRIuz ", delaying %" PRIuz "ms before next attempt", what,
+		          current + 1, delay);
 	return WINPR_ASSERTING_INT_CAST(SSIZE_T, delay);
 }
 
@@ -1584,8 +1589,11 @@ static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 maxRe
 		}
 
 		/* Attempt the next reconnect */
-		WLog_INFO(TAG, "Attempting reconnect (%" PRIu32 " of %" PRIu32 ")",
-		          instance->CurrentReconnectCount, maxRetries);
+		if (maxRetries > 0)
+			WLog_INFO(TAG, "Attempting reconnect (%" PRIu32 " of %" PRIu32 ")",
+			          instance->CurrentReconnectCount, maxRetries);
+		else
+			WLog_INFO(TAG, "Attempting reconnect (%" PRIu32 ")", instance->CurrentReconnectCount);
 
 		const SSIZE_T delay = IFCALLRESULT(5000, instance->RetryDialog, instance, "connection",
 		                                   instance->CurrentReconnectCount, nullptr);
