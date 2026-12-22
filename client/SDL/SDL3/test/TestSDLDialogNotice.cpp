@@ -1,7 +1,8 @@
 /* The connection dialog shows the server's notices during the session (ASTATS_PDU_NOTICE). Its
  * button, Enter and the window's own close only close a notice: they never end the session, as
  * they do for the connection's own messages (checked here too, so the test sees an abort when
- * there is one). SDL's offscreen video driver: no display needed. */
+ * there is one). A video driver of SDL without a display: "offscreen", on macOS "dummy", as
+ * "offscreen" makes no window there. */
 #include <cstdio>
 #include <cstdarg>
 
@@ -34,7 +35,8 @@ BOOL sdl_log_error_ex(Sint32 res, wLog* log, const char* what, const char* file,
                       const char* fkt)
 {
 	WINPR_UNUSED(file);
-	WLog_Print(log, WLOG_ERROR, "[%s:%" PRIuz "][%s]: %s %" PRId32, fkt, line, what, res);
+	WLog_Print(log, WLOG_ERROR, "[%s:%" PRIuz "][%s]: %" PRId32 ", %s", fkt, line, what, res,
+	           SDL_GetError());
 	return res < 0;
 }
 
@@ -88,8 +90,12 @@ static void close_window(SDLConnectionDialog& dialog)
 int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
 {
 	int rc = 0;
-	if (!SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen") || !SDL_Init(SDL_INIT_VIDEO) ||
-	    !TTF_Init())
+#if defined(SDL_PLATFORM_MACOS)
+	const char* driver = "dummy";
+#else
+	const char* driver = "offscreen";
+#endif
+	if (!SDL_SetHint(SDL_HINT_VIDEO_DRIVER, driver) || !SDL_Init(SDL_INIT_VIDEO) || !TTF_Init())
 	{
 		(void)fprintf(stderr, "SDL: %s\n", SDL_GetError());
 		return -1;
