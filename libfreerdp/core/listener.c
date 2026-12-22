@@ -59,6 +59,10 @@
 #endif
 #if defined(WITH_QUIC) && defined(WITH_RDPEUDP_SERVER)
 #include "udplistener.h"
+
+#if !defined(MSG_NOSIGNAL)
+#define MSG_NOSIGNAL 0
+#endif
 #endif
 
 #define TAG FREERDP_TAG("core.listener")
@@ -508,10 +512,16 @@ static BOOL freerdp_listener_open_quic_shared(rdpListener* listener, const char*
 			    bind_address ? bind_address : "*", port);
 		return joined;
 	}
-	/* the UDP listener owns pair[1] now; closing pair[0] ends its relay */
+	/* the UDP listener owns pair[1] now; an empty message on pair[0], then its close, end the relay
+	 * (the engine's when it is freed) */
 	rdpQuicListener* quic = quic_listener_new_relay(pair[0], settings);
 	if (!quic)
+	{
+		if (_send((SOCKET)pair[0], "", 0, MSG_NOSIGNAL) < 0)
+			WLog_DBG(TAG, "QUIC: the relay's other end has already closed");
+		closesocket((SOCKET)pair[0]);
 		return FALSE;
+	}
 	listener->quic[listener->num_quic++] = quic;
 	WLog_INFO(TAG, "QUIC: on UDP %s:%" PRIu16 ", the port of TCP and RDP-UDP",
 	          bind_address ? bind_address : "*", port);

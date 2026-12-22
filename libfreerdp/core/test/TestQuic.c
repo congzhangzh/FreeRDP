@@ -17,6 +17,8 @@
  * limitations under the License.
  */
 
+#include <freerdp/config.h>
+
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -40,7 +42,9 @@
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 #include <freerdp/freerdp.h>
+#include <freerdp/listener.h>
 #include <freerdp/metrics.h>
+#include <freerdp/peer.h>
 #include <freerdp/settings.h>
 
 #include "../quic.h"
@@ -1568,7 +1572,8 @@ static int run_cert_first(rdpQuicListener* listener, UINT16 port, DWORD answer)
 	int rc = -1;
 	certServer srv = WINPR_C_ARRAY_INIT;
 	srv.listener = listener;
-	rdpContext* context = mode_context_size(FREERDP_TRANSPORT_MODE_QUIC, FALSE, sizeof(certContext));
+	rdpContext* context =
+	    mode_context_size(FREERDP_TRANSPORT_MODE_QUIC, FALSE, sizeof(certContext));
 	if (!context)
 		return -1;
 	certContext* ctx = (certContext*)context;
@@ -1628,6 +1633,189 @@ out:
 	freerdp_client_context_free(context);
 	return rc;
 }
+
+#if defined(WITH_RDPEUDP_SERVER)
+/* what the listener's PeerAccepted got: the QUIC connection, taken from the peer */
+static BOOL one_port_accepted(freerdp_listener* instance, freerdp_peer* client)
+{
+	rdpQuicConn** conn = instance->info;
+	if (client->QuicConnection && !*conn)
+	{
+		*conn = client->QuicConnection;
+		client->QuicConnection = nullptr;
+	}
+	freerdp_peer_free(client);
+	return TRUE;
+}
+
+static BOOL one_port_send(rdpTransportLayer* from, rdpTransportLayer* to, const BYTE* data,
+                          BYTE* back, size_t len, UINT64* ms)
+{
+	const UINT64 t0 = GetTickCount64();
+	size_t sent = 0;
+	size_t got = 0;
+	while (got < len)
+	{
+		BOOL moved = FALSE;
+		if (sent < len)
+		{
+			const int n = from->Write(from->userContext, &data[sent], (int)MIN(len - sent, 60000u));
+			if (n > 0)
+			{
+				sent += (size_t)n;
+				moved = TRUE;
+			}
+		}
+		const int n = to->Read(to->userContext, &back[got], (int)MIN(len - got, 60000u));
+		if (n > 0)
+		{
+			got += (size_t)n;
+			moved = TRUE;
+		}
+		if (n == 0)
+			return FALSE; /* the connection ended */
+		if (!moved && !to->Wait(to->userContext, FALSE, 10000))
+			return FALSE;
+	}
+	*ms = GetTickCount64() - t0;
+	return memcmp(data, back, len) == 0;
+}
+
+/* One port for TCP, RDP-UDP and QUIC, as a shadow server without a session manager opens it (the
+ * only way on Windows and macOS): Open() and OpenQuic() on the same port, so QUIC comes through the
+ * process's UDP listener and a socket pair (listener.c), which differs per system. A client gets a
+ * connection there, it reaches PeerAccepted, and data passes both ways, whole and not at a crawl
+ * (a pair or a timer that loses or delays datagrams shows here; the picture goes this way). */
+static int run_one_port(const rdpSettings* settings)
+{
+	int rc = -1;
+	rdpQuicConn* sconn = nullptr;
+	rdpTransportLayer* client = nullptr;
+	rdpTransportLayer* server = nullptr;
+	freerdp_listener* listener = freerdp_listener_new();
+	BYTE* data = malloc(PAYLOAD);
+	BYTE* back = malloc(PAYLOAD);
+	if (!listener || !data || !back)
+		goto out;
+	for (size_t x = 0; x < PAYLOAD; x++)
+		data[x] = pattern(x);
+	listener->info = &sconn;
+	listener->PeerAccepted = one_port_accepted;
+
+	UINT16 port = 0;
+	BOOL open = FALSE;
+	for (int attempt = 0; (attempt < 10) && !open; attempt++)
+	{
+		UINT32 r = 0;
+		(void)winpr_RAND(&r, sizeof(r));
+		port = (UINT16)(20000u + (r % 20000u));
+		open = listener->Open(listener, "127.0.0.1", port);
+	}
+	if (!open || !listener->OpenQuic(listener, "127.0.0.1", port, settings))
+	{
+		(void)fprintf(stderr, "one port: TCP open %d, no QUIC on its port\n", open);
+		goto out;
+	}
+
+	BOOL refused = FALSE;
+	rdpQuicConn* cconn = quic_client_connect(nullptr, "127.0.0.1", port, 10000, &refused);
+	client = cconn ? quic_conn_new_layer(cconn, nullptr) : nullptr;
+	if (!client)
+	{
+		(void)fprintf(stderr, "one port: no QUIC connection\n");
+		quic_conn_unref(cconn);
+		goto out;
+	}
+	BYTE hello[16] = WINPR_C_ARRAY_INIT;
+	if (!layer_write_all(client, data, sizeof(hello)))
+		goto out;
+
+	/* the server's loop (shadow_server_thread) */
+	const UINT64 until = GetTickCount64() + 10000;
+	while (!sconn && (GetTickCount64() < until))
+	{
+		HANDLE events[8] = WINPR_C_ARRAY_INIT;
+		const DWORD n = listener->GetEventHandles(listener, events, ARRAYSIZE(events));
+		if ((n == 0) || (WaitForMultipleObjects(n, events, FALSE, 1000) == WAIT_FAILED) ||
+		    !listener->CheckFileDescriptor(listener))
+			goto out;
+	}
+	server = sconn ? quic_conn_new_layer(sconn, nullptr) : nullptr;
+	if (!server)
+	{
+		(void)fprintf(stderr, "one port: the listener accepted nothing\n");
+		goto out;
+	}
+	sconn = nullptr;
+	if (!server->Wait(server->userContext, FALSE, 10000) ||
+	    (server->Read(server->userContext, hello, sizeof(hello)) != (int)sizeof(hello)) ||
+	    (memcmp(hello, data, sizeof(hello)) != 0))
+		goto out;
+
+	UINT64 down = 0;
+	UINT64 up = 0;
+	if (!one_port_send(server, client, data, back, PAYLOAD, &down) ||
+	    !one_port_send(client, server, data, back, PAYLOAD, &up))
+	{
+		(void)fprintf(stderr, "one port: the data did not pass\n");
+		goto out;
+	}
+	printf("one port: %u bytes to the client in %" PRIu64 " ms, to the server in %" PRIu64 " ms\n",
+	       PAYLOAD, down, up);
+	rc = 0;
+out:
+	transport_layer_free(client);
+	transport_layer_free(server);
+	quic_conn_unref(sconn);
+	if (listener)
+		listener->Close(listener);
+	freerdp_listener_free(listener);
+	free(data);
+	free(back);
+	return rc;
+}
+/* a server closes its listener and opens it again on the same port, no client on it: the port's UDP
+ * listener stays, and must have let go of the first QUIC engine (one at a time) without a packet
+ * that would show it the closed socket pair */
+static int run_one_port_again(const rdpSettings* settings)
+{
+	UINT16 port = 0;
+	for (int round = 0; round < 3; round++)
+	{
+		freerdp_listener* listener = freerdp_listener_new();
+		if (!listener)
+			return -1;
+		BOOL open = FALSE;
+		for (int attempt = 0; (attempt < 10) && !open; attempt++)
+		{
+			if (round == 0)
+			{
+				UINT32 r = 0;
+				(void)winpr_RAND(&r, sizeof(r));
+				port = (UINT16)(20000u + (r % 20000u));
+			}
+			open = listener->Open(listener, "127.0.0.1", port);
+		}
+		/* the first engine's end is seen on the UDP listener's own thread */
+		BOOL quic = FALSE;
+		for (int attempt = 0; open && !quic && (attempt < 40); attempt++)
+		{
+			quic = listener->OpenQuic(listener, "127.0.0.1", port, settings);
+			if (!quic)
+				Sleep(50);
+		}
+		listener->Close(listener);
+		freerdp_listener_free(listener);
+		if (!quic)
+		{
+			(void)fprintf(stderr, "one port, opened %d time(s) before: TCP open %d, no QUIC\n",
+			              round, open);
+			return -1;
+		}
+	}
+	return 0;
+}
+#endif
 
 int TestQuic(int argc, char* argv[])
 {
@@ -1704,6 +1892,10 @@ int TestQuic(int argc, char* argv[])
 		goto out;
 	if (run_echo(listener, port, serverCert, 3.0) != 0)
 		goto out;
+#if defined(WITH_RDPEUDP_SERVER)
+	if ((run_one_port_again(settings) != 0) || (run_one_port(settings) != 0))
+		goto out;
+#endif
 	if (run_close_code(listener, port) != 0)
 		goto out;
 	if (run_server_session_ends(listener, port) != 0)

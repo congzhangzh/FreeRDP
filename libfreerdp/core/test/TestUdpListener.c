@@ -608,6 +608,15 @@ static UINT16 local_port(SOCKET sockfd)
 	return ntohs(addr.sin_port);
 }
 
+/* a relay's QUIC side goes away: an empty message, then the close, as quic_engine_free() does; a
+ * pair may not signal the close itself (udpsocket_message_pair(): macOS and Windows) */
+static void close_relay_end(int fd)
+{
+	const int rc = _send((SOCKET)fd, "", 0, MSG_NOSIGNAL);
+	WINPR_UNUSED(rc);
+	closesocket((SOCKET)fd);
+}
+
 /* One port for RDP-UDP and QUIC (udpother.h): what is no RDP-UDP goes to the other relay, with
  * its sender; a new sender only with a QUIC Initial; the relay sends only to the senders it
  * heard; it ends with its socket and another may take its place. */
@@ -685,7 +694,7 @@ static BOOL other_datagrams_go_to_one_relay_and_back(void)
 	closesocket(unheard);
 
 	/* the relay ends with its socket; then another may take its place */
-	closesocket((SOCKET)pair[0]);
+	close_relay_end(pair[0]);
 	BOOL taken = FALSE;
 	for (size_t x = 0; !taken && (x < 200); x++)
 	{
@@ -789,7 +798,7 @@ static BOOL a_shared_port_relays_quic_and_stays_open(void)
 	TEST(memcmp(&message[UDPOTHER_HEADER], initial, sizeof(initial)) == 0);
 
 	/* the relay ends with its socket; the port stays open for the next one */
-	closesocket((SOCKET)pair[0]);
+	close_relay_end(pair[0]);
 	int third[2] = { -1, -1 };
 	TEST(freerdp_udp_socket_pair(third));
 	BOOL taken = FALSE;
@@ -803,7 +812,7 @@ static BOOL a_shared_port_relays_quic_and_stays_open(void)
 	TEST(_send(client, (const char*)initial, sizeof(initial), 0) == sizeof(initial));
 	TEST(recv_within((SOCKET)third[0], message, sizeof(message), 2000) ==
 	     UDPOTHER_HEADER + QUIC_INITIAL_LENGTH);
-	closesocket((SOCKET)third[0]);
+	close_relay_end(third[0]);
 	closesocket(client);
 	return TRUE;
 }
@@ -909,7 +918,7 @@ static BOOL two_addresses_share_the_port_and_its_relay(void)
 		TEST(memcmp(got, "back", 4) == 0);
 		closesocket(client);
 	}
-	closesocket((SOCKET)pair[0]);
+	close_relay_end(pair[0]);
 	return TRUE;
 }
 

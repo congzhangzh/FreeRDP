@@ -2276,7 +2276,14 @@ static void quic_engine_free(quicEngine* e)
 		quic_conn_unref(e->ready[x]);
 	e->nready = 0;
 	if (e->sock != INVALID_SOCKET)
+	{
+		/* a relay's socket pair may not signal the close (udpsocket_message_pair(): macOS and
+		 * Windows): the listener is told with an empty message, after the last packets above, or
+		 * the port stays taken. It may be gone already: no signal, the error doesn't matter. */
+		if (e->relay && !e->relayClosed && (_send(e->sock, "", 0, MSG_DONTWAIT | MSG_NOSIGNAL) < 0))
+			WLog_DBG(TAG, "the relay's other end has already closed");
 		closesocket(e->sock);
+	}
 	if (e->sockEvent)
 		(void)CloseHandle(e->sockEvent);
 	if (e->wakeEvent)
