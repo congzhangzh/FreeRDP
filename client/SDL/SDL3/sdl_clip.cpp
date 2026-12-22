@@ -499,6 +499,9 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 #if defined(SDL_PLATFORM_IOS)
 		_phone.setByUs(sdl::ios::clipboardChange());
 #endif
+#if defined(SDL_PLATFORM_MACOS)
+		_offered = set ? sdl::mac::pasteboardChange() : -1;
+#endif
 #if defined(WITH_SDL_CLIP_FILES)
 		/* after SDL, which may have read text with ClipDataCb() just now */
 		requestFileList();
@@ -1475,7 +1478,12 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 	}
 #endif
 	std::shared_ptr<void> data;
-	if (clip->fetch(mime_type, how, data, *size) != Fetched::Data)
+	const auto fetched = clip->fetch(mime_type, how, data, *size);
+#if defined(SDL_PLATFORM_MACOS)
+	/* after this paste: what it waited for may be here already, see giveLate() */
+	std::ignore = sdl_push_user_event(SDL_EVENT_USER_CLIPBOARD);
+#endif
+	if (fetched != Fetched::Data)
 		return nullptr;
 	clip->_given = std::move(data);
 	return clip->_given.get();
@@ -1489,8 +1497,43 @@ void sdlClip::answerArrived([[maybe_unused]] const std::string& mime)
 		_win32->arrived(SdlWin32Clip::Kind::Text);
 	else if (mime_is_bmp(mime))
 		_win32->arrived(SdlWin32Clip::Kind::Picture);
+#elif defined(SDL_PLATFORM_MACOS)
+	std::ignore = sdl_push_user_event(SDL_EVENT_USER_CLIPBOARD);
 #endif
 }
+
+#if defined(SDL_PLATFORM_MACOS)
+void sdlClip::giveLate()
+{
+	/* Held to the end: a newer copy of the server is taken before this or after it, not in between.
+	 * The user's own copy macOS looks for itself. */
+	ClipboardLockGuard systemlock(_system);
+	std::scoped_lock lock(_lock);
+
+	/* not while a program waits for its paste: the event comes again after it */
+	if (!_ctx || _closing || (_reading_server > 0))
+		return;
+
+	const auto name = [](const std::string& mime) -> std::string
+	{
+		if (!mime_is_text(mime))
+			return mime;
+		return mime_is_utf8(mime) ? mime_text_utf8 : mime_text_plain;
+	};
+	const auto here = [this, &name](const std::string& mime)
+	{ return (_cache_data.count(name(mime)) > 0) || cacheFromSystem(name(mime)); };
+
+	for (const auto& mime : _unpasted.take(here))
+	{
+		const auto& entry = _cache_data.at(name(mime));
+		const bool added = sdl::mac::pasteboardAdd(_offered, mime, entry.ptr.get(), entry.size);
+		WLog_Print(_log, WLOG_INFO, "late clipboard data (%s, %" PRIuz " bytes): %s", mime.c_str(),
+		           entry.size,
+		           added ? "the next paste gets it"
+		                 : "not given, the clipboard has no such offer of ours now");
+	}
+}
+#endif
 
 /** how long a paste waits for the server, in ms */
 [[nodiscard]] static uint64_t waitLimit(const rdpSettings* settings)
@@ -1506,12 +1549,21 @@ void sdlClip::answerArrived([[maybe_unused]] const std::string& mime)
 #endif
 }
 
+sdlClip::Fetched sdlClip::later([[maybe_unused]] const std::string& asked)
+{
+#if defined(SDL_PLATFORM_MACOS)
+	_unpasted.missed(asked);
+#endif
+	return Fetched::Later;
+}
+
 sdlClip::Fetched sdlClip::fetch(const char* mime_type, How how, std::shared_ptr<void>& data,
                                 size_t& size)
 {
 	size = 0;
 	ClipRequestQueue<ClipRequest>::Id id = 0;
 	uint64_t ends = 0;
+	const std::string asked = mime_type;
 
 	if (mime_is_text(mime_type))
 	{
@@ -1571,7 +1623,7 @@ sdlClip::Fetched sdlClip::fetch(const char* mime_type, How how, std::shared_ptr<
 		if (how == How::Ask)
 		{
 			_request_queue.giveUp(id, SDL_GetTicks());
-			return Fetched::Later;
+			return later(asked);
 		}
 		_reading_server++;
 		ends = _ends;
@@ -1605,7 +1657,7 @@ sdlClip::Fetched sdlClip::fetch(const char* mime_type, How how, std::shared_ptr<
 					return Fetched::None;
 				WLog_Print(_log, WLOG_ERROR, "no reply in %" PRIu64 " ms, returning empty content",
 				           timeout);
-				return Fetched::Later;
+				return later(asked);
 			}
 			seen = _news;
 			std::ignore = ResetEvent(_event);
@@ -1638,6 +1690,9 @@ void sdlClip::tellWaiting()
 void sdlClip::endWaiting()
 {
 	_ends++;
+#if defined(SDL_PLATFORM_MACOS)
+	_unpasted.forget();
+#endif
 	tellWaiting();
 }
 

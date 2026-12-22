@@ -37,6 +37,9 @@
 #include "sdl_utils.hpp"
 #include "sdl_web_clip_offers.hpp"
 #include "sdl_clip_requests.hpp"
+#if defined(SDL_PLATFORM_MACOS)
+#include "sdl_clip_mac.hpp"
+#endif
 #include "sdl_clip_phone.hpp"
 #if defined(_WIN32)
 #include "sdl_win32_clip.hpp"
@@ -105,6 +108,11 @@ class sdlClip
 	/* Answers the queued server CB_FORMAT_DATA_REQUESTs. Runs on the SDL main thread: the SDL
 	 * clipboard API is main-thread only, and ReceiveFormatDataRequest only queues them. */
 	void handleDataRequests();
+#if defined(SDL_PLATFORM_MACOS)
+	/** Data that came too late for the paste that asked for it goes into the offer it belongs to,
+	 *  for the next paste. Main thread. */
+	void giveLate();
+#endif
 #if defined(__EMSCRIPTEN__)
 	/* SDL3 has no clipboard driver for the browser: the page exchanges text with the
 	 * browser clipboard and these functions connect it to the cliprdr channel. */
@@ -187,7 +195,9 @@ class sdlClip
 	[[nodiscard]] Fetched fetch(const char* mime_type, How how, std::shared_ptr<void>& data,
 	                            size_t& size);
 	void answerArrived(const std::string& mime);
-	/* these three are called with the locks held */
+	/* these four are called with the locks held */
+	/** the paste that asked for \p asked gets nothing now, its data may still come */
+	[[nodiscard]] Fetched later(const std::string& asked);
 	[[nodiscard]] bool cacheFromSystem(const std::string& mime);
 	void tellWaiting();
 	void endWaiting();
@@ -220,6 +230,10 @@ class sdlClip
 	Uint64 _last_timestamp = 0;
 #if defined(SDL_PLATFORM_IOS)
 	PhoneClipboard _phone; /* main thread */
+#endif
+#if defined(SDL_PLATFORM_MACOS)
+	ClipUnpasted _unpasted; /* guarded by _lock */
+	int64_t _offered = -1;  /* the pasteboard's number of SDL's offer, main thread */
 #endif
 
 	std::vector<CliprdrFormat> _serverFormats;
