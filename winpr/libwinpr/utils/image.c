@@ -1283,7 +1283,11 @@ static void* winpr_read_png_from_buffer(const void* data, size_t SrcSize, size_t
 
 	png_set_read_fn(png_ptr, &memory_reader_state, read_data_memory);
 
-	transforms |= PNG_TRANSFORM_BGR;
+	/* Whoever takes the image knows 24 bit BGR and 32 bit BGRA only: 16 bits per channel became a
+	 * bitmap of 48 bits per pixel, which no program shows, and a palette was dropped. So the
+	 * palette, gray, fewer and more bits all become 8 bits per channel here. */
+	transforms |= PNG_TRANSFORM_BGR | PNG_TRANSFORM_SCALE_16 | PNG_TRANSFORM_PACKING |
+	              PNG_TRANSFORM_EXPAND | PNG_TRANSFORM_GRAY_TO_RGB;
 	png_read_png(png_ptr, info_ptr, transforms, nullptr);
 
 	if (png_get_IHDR(png_ptr, info_ptr, &width, &height, &bit_depth, &color_type, &interlace_type,
