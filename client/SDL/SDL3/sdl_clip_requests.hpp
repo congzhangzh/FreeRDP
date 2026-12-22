@@ -22,7 +22,51 @@
 #include <list>
 #include <map>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
+
+/** What one answer of the server is wanted as. A program that asks for a picture as BMP and one
+ * that asks for it as PNG wait for the same data of the server: it crosses the link once and is
+ * converted to each of them when it is here. */
+class ClipRequestTypes
+{
+  public:
+	explicit ClipRequestTypes(std::string first) : _types{ std::move(first) }
+	{
+	}
+
+	/** what it was sent for */
+	[[nodiscard]] const std::string& first() const
+	{
+		return _types.front();
+	}
+
+	[[nodiscard]] const std::vector<std::string>& all() const
+	{
+		return _types;
+	}
+
+	/** Does the answer serve \p type? A picture's answer serves every type of picture, from now
+	 * on also this one; text and files only what they were asked for.
+	 * @param picture is this type a picture? */
+	template <typename IsPicture>
+	[[nodiscard]] bool serves(const std::string& type, IsPicture picture)
+	{
+		for (const auto& known : _types)
+		{
+			if (known == type)
+				return true;
+		}
+		if (!picture(first()) || !picture(type))
+			return false;
+		_types.push_back(type);
+		return true;
+	}
+
+  private:
+	std::vector<std::string> _types; /* never empty */
+};
 
 /** A Format Data Response does not say which request it answers: the server answers them in order
  * ([MS-RDPECLIP] 1.3.2.2.3). So a request nobody waits for any more keeps its place here until its

@@ -1438,12 +1438,19 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
 
 	/* Converted here, not by who waits: the next answer takes this one's place in _system, and a
 	 * picture takes a while to convert */
-	const auto mime = clipboard->_request_queue.front().mime();
-	bool success = clipboard->_request_queue.front().success();
-	if (success && !clipboard->cacheFromSystem(mime))
+	const auto types = clipboard->_request_queue.front().types().all();
+	bool success = false;
+	if (clipboard->_request_queue.front().success())
 	{
-		WLog_Print(clipboard->_log, WLOG_ERROR, "error retrieving clipboard data");
-		success = false;
+		for (const auto& type : types)
+		{
+			/* one that can't be converted does not take the others with it */
+			if (clipboard->cacheFromSystem(type))
+				success = true;
+			else
+				WLog_Print(clipboard->_log, WLOG_ERROR, "error retrieving clipboard data as %s",
+				           type.c_str());
+		}
 	}
 	clipboard->_request_queue.finish(success);
 
@@ -1451,9 +1458,10 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
 	{
 		/* nobody waits for it now; the next paste finds it in the clipboard */
 		if (success)
-			WLog_Print(clipboard->_log, mime_is_text(mime) ? WLOG_DEBUG : WLOG_INFO,
+			WLog_Print(clipboard->_log, mime_is_text(types.front()) ? WLOG_DEBUG : WLOG_INFO,
 			           "late clipboard answer (%" PRIu32 " bytes), kept for the next paste", size);
-		clipboard->answerArrived(mime);
+		for (const auto& type : types)
+			clipboard->answerArrived(type);
 	}
 	clipboard->tellWaiting();
 	return CHANNEL_RC_OK;
@@ -1614,8 +1622,12 @@ sdlClip::Fetched sdlClip::fetch(const char* mime_type, How how, std::shared_ptr<
 		}
 
 		id = _request_queue.revive(
-		    [formatID, &mime](const ClipRequest& request)
-		    { return (request.format() == formatID) && (request.mime() == mime); });
+		    [formatID, &mime](ClipRequest& request)
+		    {
+			    return (request.format() == formatID) &&
+			           request.types().serves(mime, [](const std::string& type)
+			                                  { return mime_is_image(type) || mime_is_bmp(type); });
+		    });
 		if (id != 0)
 			WLog_Print(_log, WLOG_DEBUG, "its answer is on the way already");
 		else if (SendDataRequest(formatID, mime, &id))
@@ -1782,7 +1794,7 @@ bool sdlClip::mime_is_html(const std::string& mime)
 }
 
 ClipRequest::ClipRequest(UINT32 format, const std::string& mime)
-    : _format(format), _mime(mime), _success(false)
+    : _format(format), _types(mime), _success(false)
 {
 }
 
@@ -1798,7 +1810,12 @@ std::string ClipRequest::formatstr() const
 
 std::string ClipRequest::mime() const
 {
-	return _mime;
+	return _types.first();
+}
+
+ClipRequestTypes& ClipRequest::types()
+{
+	return _types;
 }
 
 bool ClipRequest::success() const

@@ -97,6 +97,53 @@ int main()
 		CHECK(queue.empty());
 	}
 
+	/* a picture wanted as BMP and as PNG: one request, one answer for both */
+	{
+		const auto isPicture = [](const std::string& type) { return type.rfind("image/", 0) == 0; };
+		struct Typed
+		{
+			Typed(int id, const char* type) : format(id), types(type)
+			{
+			}
+			int format;
+			ClipRequestTypes types;
+		};
+		ClipRequestQueue<Typed> typed;
+		const auto ask = [&typed, &isPicture](int format, const char* type)
+		{
+			const auto there = typed.revive(
+			    [format, type, &isPicture](Typed& request)
+			    { return (request.format == format) && request.types.serves(type, isPicture); });
+			return (there != 0) ? there : typed.push({ format, type });
+		};
+		const auto bmp = ask(8, "image/bmp");
+		CHECK(ask(8, "image/png") == bmp);
+		CHECK(ask(8, "image/png") == bmp);
+		CHECK(ask(8, "image/bmp") == bmp);
+		CHECK(typed.front().types.all() == (std::vector<std::string>{ "image/bmp", "image/png" }));
+		CHECK(typed.front().types.first() == "image/bmp");
+
+		/* another format of the server, text and files: requests of their own */
+		const auto other = ask(17, "image/png");
+		CHECK(other != bmp);
+		const auto text = ask(13, "text/plain");
+		CHECK(ask(13, "text/plain") == text);
+		const auto utf8 = ask(13, "text/plain;charset=utf-8");
+		CHECK(utf8 != text);
+		CHECK(ask(13, "image/png") != text);
+
+		/* a failed answer is everybody's, and nothing of it is kept: the next one asks again */
+		CHECK(typed.answered(1000) == ClipRequestQueue<Typed>::Answer::Awaited);
+		typed.finish(false);
+		CHECK(typed.result(bmp) == false);
+		const auto again = ask(8, "image/png");
+		CHECK(again != bmp);
+
+		/* the server has something newer: its PNG does not wait for the older picture */
+		typed.newOffer();
+		CHECK(ask(8, "image/bmp") != again);
+	}
+
 	/* two pastes wait, the later one looks first: each gets its own answer */
 	{
 		const auto text = queue.push("text");

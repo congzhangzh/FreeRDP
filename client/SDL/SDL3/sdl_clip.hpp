@@ -65,12 +65,13 @@ class ClipRequest
 	[[nodiscard]] uint32_t format() const;
 	[[nodiscard]] std::string formatstr() const;
 	[[nodiscard]] std::string mime() const;
+	[[nodiscard]] ClipRequestTypes& types();
 	[[nodiscard]] bool success() const;
 	void setSuccess(bool status);
 
   private:
 	uint32_t _format;
-	std::string _mime;
+	ClipRequestTypes _types;
 	bool _success;
 };
 
