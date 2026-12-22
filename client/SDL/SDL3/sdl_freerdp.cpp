@@ -75,6 +75,7 @@
 #include "sdl_context.hpp"
 #include "sdl_control.hpp"
 #include "sdl_monitor.hpp"
+#include "sdl_nested.hpp"
 #include "sdl_pointer.hpp"
 #if defined(SDL_PLATFORM_IOS)
 #include "sdl_ios.hpp"
@@ -454,13 +455,11 @@ static void handleNextEvent(SdlContext* sdl)
 /* What failed in sdl_run_while(): SDL's own code is between it and sdl_run(), no exception may
  * cross that */
 static std::unique_ptr<ErrorMsg> s_failed;
-static size_t s_loops = 0;
+static sdl::nested::Loops s_loops;
 
 bool sdl_can_run_while()
 {
-	/* each program that pastes while the others wait is one loop more on the stack */
-	constexpr size_t MAX = 8;
-	return SDL_IsMainThread() && s_waits && !s_failed && (s_loops < MAX);
+	return SDL_IsMainThread() && s_waits && !s_failed && s_loops.room();
 }
 
 bool sdl_run_while(SdlContext* sdl, const std::function<bool()>& waiting, Uint64 ms)
@@ -468,9 +467,9 @@ bool sdl_run_while(SdlContext* sdl, const std::function<bool()>& waiting, Uint64
 	WINPR_ASSERT(sdl);
 	constexpr Uint64 slice = 250;
 	const sdl::stall::Loop loop;
+	const sdl::nested::Loops::Running running(s_loops);
 	const Uint64 start = SDL_GetTicks();
 
-	s_loops++;
 	s_waits = false;
 	try
 	{
@@ -487,7 +486,6 @@ bool sdl_run_while(SdlContext* sdl, const std::function<bool()>& waiting, Uint64
 	{
 		s_failed = std::make_unique<ErrorMsg>(msg);
 	}
-	s_loops--;
 	s_waits = true; /* back in the wait that called us */
 	return !s_failed && !sdl->shallAbort(true);
 }
