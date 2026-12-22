@@ -446,11 +446,40 @@ static void kwin_set_monitor_size(kwinShadowSubsystem* kwin)
 }
 
 /* MIRROR: an output's wl_output and scale (below) */
+static void kwin_mirror_follow(kwinShadowSubsystem* kwin);
 WINPR_ATTR_NODISCARD
 static const kwinWlOutput* kwin_output_entry(const kwinShadowSubsystem* kwin,
                                              const kwinOutput* output);
 WINPR_ATTR_NODISCARD
 static double kwin_wl_output_scale(const kwinShadowSubsystem* kwin, const kwinWlOutput* entry);
+
+/* MIRROR: each monitor's pixels and its place in KWin's logical space, the client threads map the
+ * pointer with it */
+static void kwin_update_places(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+
+	kwinPlace places[KWIN_SHADOW_MAX_OUTPUTS] = WINPR_C_ARRAY_INIT;
+	UINT32 placeCount = 0;
+	for (UINT32 i = 0; !kwin->headless && (i < kwin->outputCount); i++)
+	{
+		const kwinOutput* output = &kwin->outputs[i];
+		const kwinWlOutput* entry = kwin_output_entry(kwin, output);
+		if (!entry || !output->haveFormat)
+			continue;
+		places[placeCount++] = (kwinPlace){ .x = output->x,
+			                                .y = output->y,
+			                                .width = output->width,
+			                                .height = output->height,
+			                                .logicalX = entry->x,
+			                                .logicalY = entry->y,
+			                                .scale = kwin_wl_output_scale(kwin, entry) };
+	}
+	EnterCriticalSection(&kwin->inputLock);
+	memcpy(kwin->places, places, sizeof(places));
+	kwin->placeCount = placeCount;
+	LeaveCriticalSection(&kwin->inputLock);
+}
 
 /* the desktop is the box around the outputs with a picture; TRUE when its size changed */
 static BOOL kwin_update_desktop(kwinShadowSubsystem* kwin)
@@ -468,30 +497,12 @@ static BOOL kwin_update_desktop(kwinShadowSubsystem* kwin)
 		height = MAX(height, (UINT32)output->y + output->height);
 	}
 	const BOOL changed = (width != kwin->width) || (height != kwin->height);
-	/* MIRROR: each monitor's pixels and its place in KWin's logical space */
-	kwinPlace places[KWIN_SHADOW_MAX_OUTPUTS] = WINPR_C_ARRAY_INIT;
-	UINT32 placeCount = 0;
-	for (UINT32 i = 0; !kwin->headless && (i < kwin->outputCount); i++)
-	{
-		const kwinOutput* output = &kwin->outputs[i];
-		const kwinWlOutput* entry = kwin_output_entry(kwin, output);
-		if (!entry || !output->haveFormat)
-			continue;
-		places[placeCount++] = (kwinPlace){ .x = output->x,
-			                                .y = output->y,
-			                                .width = output->width,
-			                                .height = output->height,
-			                                .logicalX = entry->x,
-			                                .logicalY = entry->y,
-			                                .scale = kwin_wl_output_scale(kwin, entry) };
-	}
 	/* the client threads map the pointer with it */
 	EnterCriticalSection(&kwin->inputLock);
 	kwin->width = width;
 	kwin->height = height;
-	memcpy(kwin->places, places, sizeof(places));
-	kwin->placeCount = placeCount;
 	LeaveCriticalSection(&kwin->inputLock);
+	kwin_update_places(kwin);
 	return changed;
 }
 
@@ -1454,6 +1465,8 @@ static void kwin_device_done(void* data, struct kde_output_device_v2* device)
 		}
 		kwin->device = device;
 	}
+	/* MIRROR: its scale may come after its wl_output's done */
+	kwin_mirror_follow(kwin);
 	if (device != kwin->device)
 		return;
 
@@ -1788,6 +1801,9 @@ static void kwin_mirror_follow(kwinShadowSubsystem* kwin)
 	}
 	if (kwin_mirror_place(kwin))
 		kwin_desktop_changed(kwin);
+	else
+		/* a scale may change with no output moving: the pointer's map still follows */
+		kwin_update_places(kwin);
 }
 
 static void kwin_wl_output_geometry(void* data, WINPR_ATTR_UNUSED struct wl_output* output,
