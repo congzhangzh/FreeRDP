@@ -36,7 +36,17 @@
 #include "sdl_ios.hpp"
 #endif
 #include "sdl_context.hpp"
+#include "sdl_freerdp.hpp"
 #include "sdl_stall.hpp"
+
+/* SDL reads our offer on its own thread, for each paste, and takes the data as the return value of
+ * ClipDataCb(): X11, Wayland and macOS have no way to answer later. A picture can take minutes on a
+ * slow link, so the session's event loop goes on inside of that wait. Windows has a thread of its
+ * own for it (SdlWin32Clip). */
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(SDL_PLATFORM_IOS) && \
+    !defined(SDL_PLATFORM_ANDROID)
+#define SDL_CLIP_RUNS_LOOP
+#endif
 
 #if defined(__EMSCRIPTEN__)
 #include <mutex>
@@ -238,7 +248,7 @@ static sdlClip* s_files_clip = nullptr; /* main thread */
 sdlClip::sdlClip(SdlContext* sdl)
     : _sdl(sdl), _file(cliprdr_file_context_new(this)), _log(WLog_Get(TAG)),
       _system(ClipboardCreate()), _event(CreateEventA(nullptr, TRUE, FALSE, nullptr)),
-      _wake(CreateEventA(nullptr, TRUE, FALSE, nullptr)), _uuid(sdl::utils::generate_uuid_v4())
+      _uuid(sdl::utils::generate_uuid_v4())
 {
 	WINPR_ASSERT(sdl);
 
@@ -298,7 +308,7 @@ sdlClip::~sdlClip()
 	{
 		std::scoped_lock lock(_lock);
 		_closing = true;
-		std::ignore = SetEvent(_wake);
+		endWaiting();
 	}
 #if defined(_WIN32)
 	_win32.reset();
@@ -326,7 +336,6 @@ sdlClip::~sdlClip()
 	cliprdr_file_context_free(_file);
 	ClipboardDestroy(_system);
 	std::ignore = CloseHandle(_event);
-	std::ignore = CloseHandle(_wake);
 }
 
 bool sdlClip::init(CliprdrClientContext* clip)
@@ -389,8 +398,7 @@ bool sdlClip::uninit(CliprdrClientContext* clip)
 	_server_requests.clear();
 	/* their answers will not come on the next connection */
 	_request_queue.clear();
-	std::ignore = ResetEvent(_event);
-	std::ignore = SetEvent(_wake);
+	endWaiting();
 	return true;
 }
 
@@ -727,7 +735,7 @@ void sdlClip::clearServerFormats()
 		_serverFormats.clear();
 		_cache_data.clear();
 		_request_queue.newOffer();
-		std::ignore = SetEvent(_wake);
+		endWaiting();
 		/* The WinPR clipboard may still hold local data converted for an earlier server request.
 		 * ClipDataCb() would hand that out instead of requesting the new server data. */
 		ClipboardEmpty(_system);
@@ -1263,7 +1271,7 @@ UINT sdlClip::ReceiveFormatDataRequest(CliprdrClientContext* context,
 		 * give. Answer now. Queued for the main thread, the request would wait for the end of
 		 * that read while the server may hold its reply until we answer (seen with Windows:
 		 * a 9 s freeze until ClipDataCb timed out). */
-		if (clipboard->_reading_server)
+		if (clipboard->_reading_server > 0)
 		{
 			WLog_Print(clipboard->_log, WLOG_DEBUG,
 			           "local read of server data in progress, failing server request");
@@ -1425,24 +1433,26 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
 		           ClipboardGetFormatName(clipboard->_system, srcFormatId), srcFormatId);
 	} while (false);
 
+	/* Converted here, not by who waits: the next answer takes this one's place in _system, and a
+	 * picture takes a while to convert */
+	const auto mime = clipboard->_request_queue.front().mime();
+	bool success = clipboard->_request_queue.front().success();
+	if (success && !clipboard->cacheFromSystem(mime))
+	{
+		WLog_Print(clipboard->_log, WLOG_ERROR, "error retrieving clipboard data");
+		success = false;
+	}
+	clipboard->_request_queue.finish(success);
+
 	if (answer == ClipRequestQueue<ClipRequest>::Answer::Late)
 	{
 		/* nobody waits for it now; the next paste finds it in the clipboard */
-		const auto mime = clipboard->_request_queue.front().mime();
-		if (clipboard->_request_queue.front().success())
+		if (success)
 			WLog_Print(clipboard->_log, mime_is_text(mime) ? WLOG_DEBUG : WLOG_INFO,
 			           "late clipboard answer (%" PRIu32 " bytes), kept for the next paste", size);
-		clipboard->_request_queue.pop();
 		clipboard->answerArrived(mime);
-		return CHANNEL_RC_OK;
 	}
-
-	if (!SetEvent(clipboard->_event))
-	{
-		WLog_Print(clipboard->_log, WLOG_ERROR, "error when setting clipboard event");
-		return ERROR_INTERNAL_ERROR;
-	}
-
+	clipboard->tellWaiting();
 	return CHANNEL_RC_OK;
 }
 
@@ -1453,10 +1463,17 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 	WINPR_ASSERT(size);
 	WINPR_ASSERT(mime_type);
 
+	auto how = How::Wait;
+#if defined(SDL_CLIP_RUNS_LOOP)
+	/* no wait then: the answer is kept for the next paste */
+	if (SDL_IsMainThread() && !sdl_can_run_while())
+		how = How::Ask;
+#endif
 	std::shared_ptr<void> data;
-	if (clip->fetch(mime_type, How::Wait, data, *size) != Fetched::Data)
+	if (clip->fetch(mime_type, how, data, *size) != Fetched::Data)
 		return nullptr;
-	return data.get(); /* _cache_data keeps it */
+	clip->_given = std::move(data);
+	return clip->_given.get();
 }
 
 /* called with the locks held, when an answer came that nobody waits for */
@@ -1470,12 +1487,26 @@ void sdlClip::answerArrived([[maybe_unused]] const std::string& mime)
 #endif
 }
 
+/** how long a paste waits for the server, in ms */
+[[nodiscard]] static uint64_t waitLimit(const rdpSettings* settings)
+{
+#if defined(SDL_CLIP_RUNS_LOOP) && !defined(__APPLE__)
+	/* The program that pastes decides how long it waits, and nothing here stands still. Not
+	 * forever: a server may never answer. */
+	WINPR_UNUSED(settings);
+	return 5ull * 60ull * 1000ull;
+#else
+	/* the program that pastes stands still until we answer */
+	return freerdp_settings_get_uint32(settings, FreeRDP_TcpAckTimeout);
+#endif
+}
+
 sdlClip::Fetched sdlClip::fetch(const char* mime_type, How how, std::shared_ptr<void>& data,
                                 size_t& size)
 {
 	size = 0;
-	uint32_t len = 0;
 	ClipRequestQueue<ClipRequest>::Id id = 0;
+	uint64_t ends = 0;
 
 	if (mime_is_text(mime_type))
 	{
@@ -1484,6 +1515,8 @@ sdlClip::Fetched sdlClip::fetch(const char* mime_type, How how, std::shared_ptr<
 		else
 			mime_type = mime_text_plain;
 	}
+	/* a copy: SDL frees its own when a newer offer comes during the wait */
+	const std::string mime = mime_type;
 
 	{
 		ClipboardLockGuard systemlock(_system);
@@ -1493,7 +1526,11 @@ sdlClip::Fetched sdlClip::fetch(const char* mime_type, How how, std::shared_ptr<
 			return Fetched::None;
 
 		/* check if we already used this mime type */
-		auto cache = _cache_data.find(mime_type);
+		auto cache = _cache_data.find(mime);
+
+		/* Can we convert the data from existing formats in the clibpard? */
+		if ((cache == _cache_data.end()) && cacheFromSystem(mime))
+			cache = _cache_data.find(mime);
 		if (cache != _cache_data.end())
 		{
 			size = cache->second.size;
@@ -1501,32 +1538,16 @@ sdlClip::Fetched sdlClip::fetch(const char* mime_type, How how, std::shared_ptr<
 			return Fetched::Data;
 		}
 
-		auto formatID = serverIdForMime(mime_type);
-
-		/* Can we convert the data from existing formats in the clibpard? */
-		uint32_t fsize = 0;
-		auto mimeFormatID = ClipboardRegisterFormat(_system, mime_type);
-		auto fptr = ClipboardGetData(_system, mimeFormatID, &fsize);
-		if (fptr)
-		{
-			auto ptr = std::shared_ptr<void>(fptr, free);
-			if (mime_is_text(mime_type))
-				fsize = textLength(fptr, fsize);
-			_cache_data.emplace(mime_type, cache_entry{ fsize, ptr });
-			size = fsize;
-			data = ptr;
-			return Fetched::Data;
-		}
+		const auto formatID = serverIdForMime(mime);
 		if (how == How::Here)
 			return Fetched::None;
 
-		WLog_Print(_log, WLOG_DEBUG, "requesting format %s [%s 0x%08" PRIx32 "]", mime_type,
+		WLog_Print(_log, WLOG_DEBUG, "requesting format %s [%s 0x%08" PRIx32 "]", mime.c_str(),
 		           ClipboardGetFormatName(_system, formatID), formatID);
 
 		/* From here until the reply, server data requests are answered on arrival (see
 		 * ReceiveFormatDataRequest). Those already queued get the same answer now: a local
 		 * application is reading our offer, so there is no client data to give. */
-		_reading_server = (how == How::Wait);
 		while (!_server_requests.empty())
 		{
 			_server_requests.pop_front();
@@ -1535,86 +1556,98 @@ sdlClip::Fetched sdlClip::fetch(const char* mime_type, How how, std::shared_ptr<
 			std::ignore = SendDataResponse(nullptr, 0);
 		}
 
-		const std::string mime = mime_type;
 		id = _request_queue.revive(
 		    [formatID, &mime](const ClipRequest& request)
 		    { return (request.format() == formatID) && (request.mime() == mime); });
 		if (id != 0)
 			WLog_Print(_log, WLOG_DEBUG, "its answer is on the way already");
 		else if (SendDataRequest(formatID, mime, &id))
-		{
-			_reading_server = false;
 			return Fetched::None;
-		}
 		if (how == How::Ask)
 		{
 			_request_queue.giveUp(id, SDL_GetTicks());
 			return Fetched::Later;
 		}
-		std::ignore = ResetEvent(_wake);
+		_reading_server++;
+		ends = _ends;
 	}
+
+	const uint64_t timeout = waitLimit(_sdl->context()->settings);
+	const uint64_t start = SDL_GetTicks();
+	bool goesOn = true;
+	for (;;)
 	{
-		HANDLE hdl[3] = { freerdp_abort_event(_sdl->context()), _event, _wake };
-
-		const UINT32 timeout =
-		    freerdp_settings_get_uint32(_sdl->context()->settings, FreeRDP_TcpAckTimeout);
-		DWORD status = WaitForMultipleObjects(ARRAYSIZE(hdl), hdl, FALSE, timeout);
-
-		if (status != WAIT_OBJECT_0 + 1)
+		uint64_t seen = 0;
+		const uint64_t passed = SDL_GetTicks() - start;
 		{
 			std::scoped_lock lock(_lock);
-			/* not when the answer came just now, before the lock: it is used below */
-			if ((status != WAIT_TIMEOUT) || (WaitForSingleObject(_event, 0) != WAIT_OBJECT_0))
+			const bool ended = !goesOn || (_ends != ends) || !_ctx || _closing;
+			const auto result = _request_queue.result(id);
+			if (ended || result || (passed >= timeout))
 			{
-				_reading_server = false;
+				_reading_server--;
+				if (!ended && result)
+				{
+					const auto it = _cache_data.find(mime);
+					if (!*result || (it == _cache_data.end()))
+						return Fetched::None;
+					size = it->second.size;
+					data = it->second.ptr;
+					return Fetched::Data;
+				}
 				_request_queue.giveUp(id, SDL_GetTicks());
-
-				if (status == WAIT_TIMEOUT)
-					WLog_Print(_log, WLOG_ERROR,
-					           "no reply in %" PRIu32 " ms, returning empty content", timeout);
-
-				return (status == WAIT_TIMEOUT) ? Fetched::Later : Fetched::None;
+				if (ended)
+					return Fetched::None;
+				WLog_Print(_log, WLOG_ERROR, "no reply in %" PRIu64 " ms, returning empty content",
+				           timeout);
+				return Fetched::Later;
 			}
-		}
-	}
-
-	{
-		ClipboardLockGuard systemlock(_system);
-		std::scoped_lock lock(_lock);
-		_reading_server = false;
-		if (_request_queue.empty())
-		{
+			seen = _news;
 			std::ignore = ResetEvent(_event);
-			return Fetched::None;
 		}
-		/* take the request out of the queue: pop() destroys the queued one */
-		auto request = std::move(_request_queue.front());
-		_request_queue.pop();
-
-		/* the answer is taken; the next one sets it again */
-		std::ignore = ResetEvent(_event);
-
-		if (request.success())
-		{
-			auto formatID = ClipboardRegisterFormat(_system, mime_type);
-			auto raw = ClipboardGetData(_system, formatID, &len);
-			if (!raw)
-			{
-				WLog_Print(_log, WLOG_ERROR, "error retrieving clipboard data");
-				return Fetched::None;
-			}
-
-			auto ptr = std::shared_ptr<void>(raw, free);
-			if (mime_is_text(mime_type))
-				len = textLength(raw, len);
-			_cache_data.emplace(mime_type, cache_entry{ len, ptr });
-			size = len;
-			data = ptr;
-			return Fetched::Data;
-		}
-
-		return Fetched::None;
+		goesOn = waitForNews(seen, timeout - passed);
 	}
+}
+
+bool sdlClip::waitForNews([[maybe_unused]] uint64_t seen, uint64_t ms)
+{
+#if defined(SDL_CLIP_RUNS_LOOP)
+	if (SDL_IsMainThread())
+		return sdl_run_while(_sdl, [this, seen]() { return _news == seen; }, ms);
+#endif
+	HANDLE hdl[] = { freerdp_abort_event(_sdl->context()), _event };
+	return WaitForMultipleObjects(ARRAYSIZE(hdl), hdl, FALSE, static_cast<DWORD>(ms)) !=
+	       WAIT_OBJECT_0;
+}
+
+void sdlClip::tellWaiting()
+{
+	_news++;
+	std::ignore = SetEvent(_event);
+#if defined(SDL_CLIP_RUNS_LOOP)
+	if (_reading_server > 0)
+		std::ignore = sdl_push_user_event(SDL_EVENT_USER_CLIPBOARD);
+#endif
+}
+
+void sdlClip::endWaiting()
+{
+	_ends++;
+	tellWaiting();
+}
+
+/* _system's data as \p mime, if it has that or something winpr converts to it */
+bool sdlClip::cacheFromSystem(const std::string& mime)
+{
+	uint32_t size = 0;
+	auto data = ClipboardGetData(_system, ClipboardRegisterFormat(_system, mime.c_str()), &size);
+	if (!data)
+		return false;
+	auto ptr = std::shared_ptr<void>(data, free);
+	if (mime_is_text(mime))
+		size = textLength(data, size);
+	_cache_data.insert_or_assign(mime, cache_entry{ size, ptr });
+	return true;
 }
 
 void sdlClip::ClipCleanCb(void* userdata)
@@ -1624,6 +1657,8 @@ void sdlClip::ClipCleanCb(void* userdata)
 	ClipboardLockGuard give_me_a_name(clip->_system);
 	std::scoped_lock lock(clip->_lock);
 	ClipboardEmpty(clip->_system);
+	/* our offer is gone here, and with it who read it */
+	clip->endWaiting();
 }
 
 bool sdlClip::mime_is_file(const std::string& mime)

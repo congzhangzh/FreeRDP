@@ -187,6 +187,13 @@ class sdlClip
 	[[nodiscard]] Fetched fetch(const char* mime_type, How how, std::shared_ptr<void>& data,
 	                            size_t& size);
 	void answerArrived(const std::string& mime);
+	/* these three are called with the locks held */
+	[[nodiscard]] bool cacheFromSystem(const std::string& mime);
+	void tellWaiting();
+	void endWaiting();
+	/** Until there is news (tellWaiting()), at most @p ms
+	 *  @return false when the session ends */
+	[[nodiscard]] bool waitForNews(uint64_t seen, uint64_t ms);
 
 	[[nodiscard]] static bool mime_is_file(const std::string& mime);
 	[[nodiscard]] static bool mime_is_text(const std::string& mime);
@@ -201,9 +208,11 @@ class sdlClip
 	wLog* _log = nullptr;
 	wClipboard* _system = nullptr;
 	std::atomic<bool> _sync = false;
-	HANDLE _event = nullptr;
-	/* ends a wait for data nobody can give any more: a newer copy, the connection is gone */
-	HANDLE _wake = nullptr;
+	HANDLE _event = nullptr;         /* news for who waits in fetch(): look again */
+	std::atomic<uint64_t> _news = 0; /* the same, counted */
+	/* counts what ends a wait for data nobody can give any more: a newer copy, the connection is
+	 * gone. Guarded by _lock */
+	uint64_t _ends = 0;
 	bool _closing = false; /* guarded by _lock */
 #if defined(_WIN32)
 	std::unique_ptr<SdlWin32Clip> _win32;
@@ -228,12 +237,14 @@ class sdlClip
 		std::shared_ptr<void> ptr;
 	};
 	std::map<std::string, cache_entry> _cache_data;
+	/* what ClipDataCb gave last: SDL still copies it when a newer offer clears the cache */
+	std::shared_ptr<void> _given;
 	/* mime types of the latest server format list, not yet handed to SDL (guarded by _lock) */
 	std::vector<std::string> _current_mimetypes;
-	/* guarded by _lock: server data requests not answered yet, and whether ClipDataCb is
-	 * waiting for the server (a local application is reading our offer of server data) */
+	/* guarded by _lock: server data requests not answered yet, and how many local applications
+	 * are reading our offer of server data and wait for the server in fetch() */
 	std::deque<uint32_t> _server_requests;
-	bool _reading_server = false;
+	size_t _reading_server = 0;
 	std::string _uuid;
 	std::string _mime_uuid;
 

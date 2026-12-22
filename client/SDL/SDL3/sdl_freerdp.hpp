@@ -19,4 +19,17 @@
 
 #pragma once
 
+#include <functional>
+
 #include "sdl_context.hpp"
+
+/** SDL's thread: may sdl_run_while() be called now? Only from the main loop's wait for events, not
+ *  while an event is handled (SDL takes events there too, and dialogs take their own), nor when too
+ *  many of them run inside of each other. */
+[[nodiscard]] bool sdl_can_run_while();
+
+/** SDL's thread, from code that SDL calls and that must return with a result: the session goes on
+ *  (keys, mouse, screen) as in the main loop while @p waiting returns true, for at most @p ms. Only
+ *  if sdl_can_run_while(). Push an event when @p waiting changes: then it looks again.
+ *  @return false when the session ends */
+[[nodiscard]] bool sdl_run_while(SdlContext* sdl, const std::function<bool()>& waiting, Uint64 ms);

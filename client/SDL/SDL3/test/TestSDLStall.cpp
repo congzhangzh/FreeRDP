@@ -73,6 +73,22 @@ int main()
 		      "a step reports to the watch of its thread");
 	}
 	{
+		Watch watch;
+		{
+			const sdl::stall::Loop loop;
+			{
+				Watch inner(start);
+				check(!inner.blocked(LIMIT, start + 1500ms).empty(), "a block in the loop is one");
+			}
+			std::this_thread::sleep_for(60ms);
+		}
+		check(Watch::current() == &watch, "the outer watch runs again after the loop");
+		check(watch.blocked(50ms).empty(), "a loop inside of an event is no block");
+	}
+	{
+		const sdl::stall::Loop loop; /* no watch: must do nothing */
+	}
+	{
 		const Step step("no watch"); /* must do nothing */
 	}
 
