@@ -32,7 +32,8 @@
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 #include <xpc/xpc.h>
-#include <IOSurface/IOSurfaceRef.h>
+/* the XPC calls (IOSurfaceCreateXPCObject): IOSurfaceRef.h alone does not declare them */
+#include <IOSurface/IOSurfaceAPI.h>
 #include <ApplicationServices/ApplicationServices.h>
 
 #include <winpr/wlog.h>
