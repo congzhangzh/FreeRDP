@@ -76,6 +76,12 @@ if(WITH_SHADOW_SESMAN_UDP AND WITH_QUIC)
   list(APPEND ${MODULE_PREFIX}_TESTS TestShadowSesmanQuic.c)
 endif()
 
+set(TEST_SHADOW_WIN_SRCS "")
+if(WIN32)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowWinStop.c)
+  set(TEST_SHADOW_WIN_SRCS ../Win/win_stop.c)
+endif()
+
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
 
 # the 5 s line, the stats socket and the layout compare are private to the library: their files
@@ -87,7 +93,7 @@ add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../
                               ../shadow_udp_holder.c ../shadow_pacing.c ../shadow_large.c ../shadow_gfx_bytes.c
                               ../shadow_quality.c
                               ${TEST_SHADOW_HEVC_SRCS} ${TEST_SHADOW_DRIVE_SRCS}
-                              ${TEST_SHADOW_AUDIN_SRCS})
+                              ${TEST_SHADOW_AUDIN_SRCS} ${TEST_SHADOW_WIN_SRCS})
 
 target_link_libraries(${MODULE_NAME} PRIVATE freerdp-shadow freerdp-server freerdp winpr)
 # log10() of shadow_encode_floor.c's PSNR
@@ -99,6 +105,9 @@ if(WITH_SHADOW_SESMAN_UDP AND WITH_QUIC)
 endif()
 if(WITH_SHADOW_DRIVE)
   target_link_libraries(${MODULE_NAME} PRIVATE PkgConfig::FUSE3)
+endif()
+if(WIN32)
+  target_link_libraries(${MODULE_NAME} PRIVATE advapi32)
 endif()
 
 set_target_properties(${MODULE_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
