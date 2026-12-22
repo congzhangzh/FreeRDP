@@ -746,13 +746,19 @@ static BOOL shadow_client_capabilities(freerdp_peer* peer)
 	return ret;
 }
 
-/* The client is active at its new size: the channel data held during the reactivation may go
- * (shadow_client_drain_channels) */
 static void shadow_reset_desktop_resize(rdpShadowClient* client)
 {
 	WINPR_ASSERT(client);
-	EnterCriticalSection(&client->vcmLock);
 	client->resizeRequested = FALSE;
+}
+
+/* shadow_client_drain_channels sends nothing while the channels are held. Under the drain's lock:
+ * once this returns, no drain of another thread is still on its way. */
+static void shadow_client_hold_channels(rdpShadowClient* client, BOOL hold)
+{
+	WINPR_ASSERT(client);
+	EnterCriticalSection(&client->vcmLock);
+	client->channelsHeld = hold;
 	LeaveCriticalSection(&client->vcmLock);
 }
 
@@ -799,16 +805,15 @@ static BOOL shadow_send_desktop_resize(rdpShadowClient* client)
 		return FALSE;
 	if (!freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, resizeHeight))
 		return FALSE;
-	/* From the Deactivate All to the next activation the client takes nothing but the I/O
-	 * channel (a FreeRDP client drops the connection on "unexpected MCS channel id"): the channel
-	 * data waits until then. Set under the drain's lock, before the Deactivate All goes out, so
-	 * that no drain (the sound thread's included) can follow it. */
-	EnterCriticalSection(&client->vcmLock);
 	client->resizeRequested = TRUE;
 	client->resizeWidth = resizeWidth;
 	client->resizeHeight = resizeHeight;
-	LeaveCriticalSection(&client->vcmLock);
 
+	/* Between the Deactivate All and the Demand Active a FreeRDP client ends the connection on
+	 * channel data ("unexpected MCS channel id"). The sound thread sends on its own, so the
+	 * channel data is held until shadow_client_activate. Not by resizeRequested:
+	 * shadow_client_send_resize clears it as soon as the Deactivate All is out. */
+	shadow_client_hold_channels(client, TRUE);
 	rc = update->DesktopResize(update->context);
 	WLog_INFO(TAG, "Client %s resize requested (%" PRIu32 "x%" PRIu32 "@%" PRIu32 ")",
 	          peer->hostname, resizeWidth, resizeHeight,
@@ -1312,6 +1317,7 @@ static BOOL shadow_client_activate(freerdp_peer* peer)
 		return shadow_send_desktop_resize(client);
 
 	shadow_reset_desktop_resize(client);
+	shadow_client_hold_channels(client, FALSE);
 	client->activated = TRUE;
 	client->inLobby = !(client->mayView);
 
@@ -4827,14 +4833,14 @@ static int shadow_client_subsystem_process_message(rdpShadowClient* client, wMes
 /* Puts the queued channel data on the wire. The client thread and the sound thread both do it,
  * one at a time, so that the chunks of a channel keep their order. Only the client thread opens
  * channels (autoOpen). While a resize reactivation is in flight the data stays queued: it goes
- * once the client is active again (shadow_send_desktop_resize). */
+ * once the client is active again (shadow_client_activate). */
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_drain_channels(rdpShadowClient* client, BOOL autoOpen)
 {
 	WINPR_ASSERT(client);
 
 	EnterCriticalSection(&client->vcmLock);
-	const BOOL rc = client->resizeRequested ||
+	const BOOL rc = client->channelsHeld ||
 	                WTSVirtualChannelManagerCheckFileDescriptorEx(client->vcm, autoOpen);
 	LeaveCriticalSection(&client->vcmLock);
 	return rc;
@@ -5407,7 +5413,7 @@ static BOOL shadow_client_send_large(rdpShadowClient* client, SHADOW_LARGE_SEND*
 		shadow_client_large_ended(large, "all sent");
 		return TRUE;
 	}
-	if (!client->activated || client->resizeRequested ||
+	if (!client->activated || client->channelsHeld ||
 	    (freerdp_get_state(&client->context) != CONNECTION_STATE_ACTIVE))
 		return TRUE;
 
@@ -5599,7 +5605,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			nCount += tmp;
 		}
 		/* channel data held during a reactivation: its event would wake this loop for nothing */
-		if (!client->resizeRequested)
+		if (!client->channelsHeld)
 			events[nCount++] = ChannelEvent;
 		events[nCount++] = MessageQueue_Event(MsgQueue);
 
