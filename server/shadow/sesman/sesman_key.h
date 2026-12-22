@@ -1,0 +1,67 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * freerdp-shadow-sesman: the key of the stateless resets of RDP over QUIC
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef FREERDP_SERVER_SHADOW_SESMAN_KEY_H
+#define FREERDP_SERVER_SHADOW_SESMAN_KEY_H
+
+/* When a user's shadow server is gone, the next one can tell its clients at once that their QUIC
+ * connections are gone too (a stateless reset, libfreerdp/core/quic_cid.h), if both make the
+ * connections' tokens from the same key. The session manager keeps that key: one master key, in a
+ * file only root can read, over its own restarts. A shadow server gets only its own user's key,
+ * derived from the master key and the user's number: from it neither the master key nor another
+ * user's can be computed.
+ *
+ * In memory the master key is on a page of its own that is left out of core dumps and is empty in
+ * a forked child, since a child reads what an unknown client sends. */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+
+#define SESMAN_KEY_LEN 32
+/** the master key's file in the state directory */
+#define SESMAN_KEY_FILE "quic-reset.key"
+
+	typedef enum
+	{
+		SESMAN_KEY_NONE,     /* no key at all: no resets */
+		SESMAN_KEY_READ,     /* the file's */
+		SESMAN_KEY_CREATED,  /* there was no file: a new key, saved */
+		SESMAN_KEY_REPLACED, /* the file was damaged, or others could read it: a new key, saved */
+		SESMAN_KEY_UNSAVED   /* a new key that no file keeps: gone with this process */
+	} SesmanKeyState;
+
+	/** Reads the master key from dir, or makes a new one there. Never a reason not to start.
+	 *  @param dir the state directory, this user's and nobody else's to write to; NULL: none */
+	SesmanKeyState sesman_key_init(const char* dir);
+
+	/** The key of one user's shadow servers; the caller wipes it after use.
+	 *  @return false without a master key, and in a forked child */
+	bool sesman_key_for_user(uid_t uid, uint8_t key[SESMAN_KEY_LEN]);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FREERDP_SERVER_SHADOW_SESMAN_KEY_H */

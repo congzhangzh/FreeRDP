@@ -72,6 +72,7 @@
 #include "../shadow_usb_helper.h"
 #include "sesman_tcp.h"
 #if defined(WITH_SESMAN_QUIC)
+#include "sesman_key.h"
 #include "sesman_quic.h"
 #endif
 
@@ -1641,11 +1642,29 @@ static void udp_slots_close_in_child(void)
 			close(g_udpSlots[x].fd);
 }
 
+/* yes to a QUIC claim, with the key of the user it came from when there is one */
+static bool udp_answer_claim(int ctl, int64_t uid)
+{
+#if defined(WITH_SESMAN_QUIC)
+	uint8_t key[SESMAN_UDP_KEY_LEN];
+	if ((uid >= 0) && sesman_key_for_user((uid_t)uid, key))
+	{
+		const bool sent = sesman_udp_answer_key(ctl, key);
+		explicit_bzero(key, sizeof(key));
+		return sent;
+	}
+#else
+	(void)uid;
+#endif
+	return sesman_udp_answer(ctl, true);
+}
+
 static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 {
 	uint8_t hash[SESMAN_UDP_HASH_LEN];
 	int fd = -1;
-	const int rc = sesman_udp_read_offer(slot->fd, hash, &fd);
+	int64_t uid = -1;
+	const int rc = sesman_udp_read_offer(slot->fd, hash, &fd, &uid);
 	if (rc == 2)
 	{
 		/* a QUIC claim: the first shadow server's while its end is open */
@@ -1655,6 +1674,10 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 			       slot->peer);
 		else if (freerdp_udp_listener_set_other(udp, fd))
 		{
+			/* The shadow server dropped every connection of its last relay before this claim
+			 * (shadow_sesman_udp_claim_quic), and from here on it alone answers for connections
+			 * nobody knows. Whoever lets connections live on over a restart of this session
+			 * manager must first take the answers for unknown connections away, here and there. */
 			relayed = true;
 			fd = -1; /* the listener's now */
 			logmsg("%s: its shadow server serves QUIC on this session manager's UDP ports",
@@ -1665,7 +1688,9 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 			       slot->peer);
 		if (fd >= 0)
 			close(fd);
-		if (!sesman_udp_answer(slot->fd, relayed) && relayed)
+		if (!relayed)
+			(void)sesman_udp_answer(slot->fd, false);
+		else if (!udp_answer_claim(slot->fd, uid))
 			logmsg("%s: could not answer its QUIC claim", slot->peer);
 		return;
 	}
@@ -1823,6 +1848,38 @@ static int prestart_timeout(const Config* cfg)
 #endif
 
 #if defined(WITH_SESMAN_QUIC)
+/* the key that lets a user's next shadow server tell the last one's clients at once that it is
+ * gone (sesman_key.h), in systemd's StateDirectory= */
+static void quic_key_init(void)
+{
+	char dir[PATH_MAX] = { 0 };
+	const char* state = getenv("STATE_DIRECTORY"); /* maybe a list: the first */
+	if (state)
+		(void)snprintf(dir, sizeof(dir), "%.*s", (int)strcspn(state, ":"), state);
+	switch (sesman_key_init(dir[0] ? dir : NULL))
+	{
+		case SESMAN_KEY_READ:
+			break;
+		case SESMAN_KEY_CREATED:
+			logmsg("QUIC: a new key for its resets in %s", dir);
+			break;
+		case SESMAN_KEY_REPLACED:
+			logmsg("QUIC: the key for its resets in %s was damaged or open to others: a new one",
+			       dir);
+			break;
+		case SESMAN_KEY_UNSAVED:
+			logmsg("QUIC: the key for its resets is not kept (%s): after a restart of this session "
+			       "manager, clients wait for their own timeout",
+			       dir[0] ? "its directory cannot be used" : "no StateDirectory=");
+			break;
+		case SESMAN_KEY_NONE:
+		default:
+			logmsg("QUIC: no key for its resets: clients of a shadow server that is gone wait for "
+			       "their own timeout");
+			break;
+	}
+}
+
 /* --quic with --udp: no shadow server serves QUIC yet (FreeRDP_UdpOtherAnswerFn) */
 static size_t quic_relay_answer(void* custom, const BYTE* data, size_t length, BYTE* out,
                                 size_t size)
@@ -2637,6 +2694,7 @@ int main(int argc, char** argv)
 			else
 				logmsg("QUIC: no crypto for an answer: before a first TCP connection, a client "
 				       "that tries QUIC waits for its own timeout");
+			quic_key_init();
 #endif
 		}
 		ls.udp = udp;
@@ -2808,6 +2866,7 @@ int main(int argc, char** argv)
 			{
 				logmsg("pre-start %s: %s runs, no server serves QUIC: starting its shadow server",
 				       ppw.pw_name, desktop_name(pdesktop));
+				(void)sesman_udp_name_senders(pctl[0]); /* else no key: no resets */
 				const pid_t pid = fork();
 				if (pid == 0)
 				{
@@ -2888,6 +2947,8 @@ int main(int argc, char** argv)
 				ctl[0] = ctl[1] = -1;
 				slot = NULL;
 			}
+			if (slot)
+				(void)sesman_udp_name_senders(ctl[0]); /* else no key: no resets */
 #endif
 
 #if defined(WITH_SESMAN_QUIC)

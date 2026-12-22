@@ -3,6 +3,10 @@
  * and the shadow server does not, the next connection it relays must claim QUIC again; it did not
  * (quicOpen stayed set), and every client fell back to TCP until the shadow server ended too.
  *
+ * A client that is connected meanwhile is told that its connection is gone (a stateless reset,
+ * libfreerdp/core/quic_cid.h) when the session manager gave a key, and waits as before when it is
+ * an older one; no packet ever gets a reset for a connection that is alive.
+ *
  * The session manager here is its UDP side only: a real UDP listener and a thread that answers the
  * claims. The shadow server's side and the QUIC client are the real ones. */
 
@@ -10,6 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <sys/socket.h>
 
@@ -30,6 +38,7 @@
 #include <freerdp/server/shadow.h>
 #include <freerdp/settings.h>
 
+#include "../../../libfreerdp/core/listener.h"
 #include "../../../libfreerdp/core/quic.h"
 #include "../../../libfreerdp/core/udplistener.h"
 #include "../sesman/sesman_udp.h"
@@ -54,6 +63,9 @@ typedef struct
 	int ctl[2]; /* [0] the session manager's, [1] the shadow server's */
 	HANDLE thread;
 	LONG claims; /* that reached the session manager */
+	const uint8_t* key;     /* in its answer; nullptr: an older one, no key */
+	rdpTransportLayer* old; /* the server's end of a connection of the last session manager */
+	volatile LONG oldAlive; /* it was alive when the claim came */
 } Sesman;
 
 static char* bio_to_string(BIO* bio)
@@ -115,21 +127,28 @@ static DWORD WINAPI sesman_thread(LPVOID arg)
 	{
 		uint8_t hash[SESMAN_UDP_HASH_LEN] = WINPR_C_ARRAY_INIT;
 		int fd = -1;
-		const int rc = sesman_udp_read_offer(s->ctl[0], hash, &fd);
+		const int rc = sesman_udp_read_offer(s->ctl[0], hash, &fd, nullptr);
 		if (rc != 2)
 			break; /* the control socket closed */
+		if (s->old && (s->old->Write(s->old->userContext, "x", 1) > 0))
+			(void)InterlockedIncrement(&s->oldAlive);
 		(void)InterlockedIncrement(&s->claims);
 		const BOOL taken = freerdp_udp_listener_set_other(s->udp, fd);
 		if (!taken)
 			(void)close(fd);
-		(void)sesman_udp_answer(s->ctl[0], taken);
+		if (taken && s->key)
+			(void)sesman_udp_answer_key(s->ctl[0], s->key);
+		else
+			(void)sesman_udp_answer(s->ctl[0], taken);
 	}
 	return 0;
 }
 
-static BOOL sesman_start(Sesman* s, UINT16 port)
+static BOOL sesman_start(Sesman* s, UINT16 port, const uint8_t* key, rdpTransportLayer* old)
 {
 	memset(s, 0, sizeof(*s));
+	s->key = key;
+	s->old = old;
 	TEST(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, s->ctl) == 0);
 	s->udp = freerdp_udp_listener_new();
 	TEST(s->udp);
@@ -165,21 +184,26 @@ static BOOL client_connects(UINT16 port)
 	return TRUE;
 }
 
+/* the engine hears of the old relay's end on its own thread: like the session manager's pre-start,
+ * another try follows */
+static void claim(rdpShadowServer* server, Sesman* sesman)
+{
+	for (int x = 0; (x < 100) && (sesman->claims == 0); x++)
+	{
+		shadow_sesman_udp_claim_quic(server, sesman->ctl[1]);
+		if (sesman->claims == 0)
+			Sleep(20);
+	}
+}
+
 static BOOL quic_survives_restarts(rdpShadowServer* server, UINT16 port)
 {
 	for (int run = 0; run <= RESTARTS; run++)
 	{
 		Sesman sesman;
-		TEST(sesman_start(&sesman, port));
+		TEST(sesman_start(&sesman, port, nullptr, nullptr));
 
-		/* the engine hears of the old relay's end on its own thread: like the session manager's
-		 * pre-start, another try follows */
-		for (int x = 0; (x < 100) && (sesman.claims == 0); x++)
-		{
-			shadow_sesman_udp_claim_quic(server, sesman.ctl[1]);
-			if (sesman.claims == 0)
-				Sleep(20);
-		}
+		claim(server, &sesman);
 		const BOOL connected = client_connects(port);
 		printf("session manager %d: %" PRId32 " claim(s), a QUIC client %s\n", run,
 		       (INT32)sesman.claims, connected ? "connects" : "does not connect");
@@ -211,6 +235,224 @@ static BOOL quic_survives_restarts(rdpShadowServer* server, UINT16 port)
 	return TRUE;
 }
 
+/* between the client and the port: it reads the connection ID the client sends to */
+typedef struct
+{
+	int in;  /* the client's */
+	int out; /* connected to the port */
+	UINT16 port;
+	volatile LONG stop;
+	pthread_mutex_t lock;
+	uint8_t cid[18];
+	BOOL seen;
+	pthread_t thread;
+} Tap;
+
+static void* tap_thread(void* arg)
+{
+	Tap* tap = arg;
+	struct sockaddr_in client = WINPR_C_ARRAY_INIT;
+	while (!tap->stop)
+	{
+		struct pollfd fds[2] = { { .fd = tap->in, .events = POLLIN },
+			                     { .fd = tap->out, .events = POLLIN } };
+		if (poll(fds, 2, 50) <= 0)
+			continue;
+		uint8_t data[2048];
+		if (fds[0].revents)
+		{
+			socklen_t length = sizeof(client);
+			const ssize_t n =
+			    recvfrom(tap->in, data, sizeof(data), 0, (struct sockaddr*)&client, &length);
+			if (n > 0)
+				(void)send(tap->out, data, (size_t)n, MSG_NOSIGNAL);
+			if ((n > 19) && ((data[0] & 0xC0) == 0x40))
+			{
+				pthread_mutex_lock(&tap->lock);
+				memcpy(tap->cid, &data[1], sizeof(tap->cid));
+				tap->seen = TRUE;
+				pthread_mutex_unlock(&tap->lock);
+			}
+		}
+		if (fds[1].revents)
+		{
+			const ssize_t n = recv(tap->out, data, sizeof(data), 0);
+			if ((n > 0) && (client.sin_family == AF_INET))
+				(void)sendto(tap->in, data, (size_t)n, 0, (const struct sockaddr*)&client,
+				             sizeof(client));
+		}
+	}
+	return nullptr;
+}
+
+static int udp_socket(const char* host)
+{
+	const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_in addr = { .sin_family = AF_INET };
+	if ((fd < 0) || (inet_pton(AF_INET, host, &addr.sin_addr) != 1) ||
+	    (bind(fd, (const struct sockaddr*)&addr, sizeof(addr)) != 0))
+		return -1;
+	return fd;
+}
+
+static BOOL to_port(int fd, UINT16 port)
+{
+	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	return connect(fd, (const struct sockaddr*)&addr, sizeof(addr)) == 0;
+}
+
+static BOOL tap_start(Tap* tap, UINT16 port)
+{
+	memset(tap, 0, sizeof(*tap));
+	TEST(pthread_mutex_init(&tap->lock, nullptr) == 0);
+	tap->in = udp_socket("127.0.0.1");
+	tap->out = udp_socket("127.0.0.1");
+	TEST((tap->in >= 0) && (tap->out >= 0));
+	TEST(to_port(tap->out, port));
+	struct sockaddr_in addr = WINPR_C_ARRAY_INIT;
+	socklen_t length = sizeof(addr);
+	TEST(getsockname(tap->in, (struct sockaddr*)&addr, &length) == 0);
+	tap->port = ntohs(addr.sin_port);
+	TEST(pthread_create(&tap->thread, nullptr, tap_thread, tap) == 0);
+	return TRUE;
+}
+
+static BOOL tap_cid(Tap* tap, uint8_t cid[18])
+{
+	pthread_mutex_lock(&tap->lock);
+	const BOOL seen = tap->seen;
+	memcpy(cid, tap->cid, sizeof(tap->cid));
+	pthread_mutex_unlock(&tap->lock);
+	return seen;
+}
+
+static void tap_stop(Tap* tap)
+{
+	(void)InterlockedIncrement(&tap->stop);
+	(void)pthread_join(tap->thread, nullptr);
+	(void)close(tap->in);
+	(void)close(tap->out);
+	(void)pthread_mutex_destroy(&tap->lock);
+}
+
+/* A stranger (each at an address of its own: one reset a second for each) sends 40 bytes that look
+ * like a packet for cid: the length of the answer, 0 for none. */
+static size_t stranger(const char* host, UINT16 port, const uint8_t cid[18], uint8_t answer[64])
+{
+	uint8_t packet[40] = { 0x41 };
+	memcpy(&packet[1], cid, 18);
+	(void)winpr_RAND(&packet[19], sizeof(packet) - 19);
+	const int fd = udp_socket(host);
+	size_t length = 0;
+	if ((fd >= 0) && to_port(fd, port) && (send(fd, packet, sizeof(packet), 0) > 0))
+	{
+		struct pollfd p = { .fd = fd, .events = POLLIN };
+		if (poll(&p, 1, 400) == 1)
+		{
+			const ssize_t n = recv(fd, answer, 64, 0);
+			length = (n > 0) ? (size_t)n : 0;
+		}
+	}
+	if (fd >= 0)
+		(void)close(fd);
+	return length;
+}
+
+static BOOL a_client_is_told_that_its_connection_is_gone(rdpShadowServer* server, UINT16 port,
+                                                         const uint8_t* key)
+{
+	Sesman first;
+	TEST(sesman_start(&first, port, key, nullptr));
+	claim(server, &first);
+	TEST(server->quicOpen);
+
+	Tap tap;
+	TEST(tap_start(&tap, port));
+	BOOL refused = FALSE;
+	rdpQuicConn* conn = quic_client_connect(nullptr, "127.0.0.1", tap.port, 5000, &refused);
+	TEST(conn);
+	rdpTransportLayer* client = quic_conn_new_layer(conn, nullptr);
+	TEST(client);
+
+	/* the server hands a connection on once its first bytes came */
+	uint8_t living[18] = WINPR_C_ARRAY_INIT;
+	TEST(client->Write(client->userContext, "x", 1) == 1);
+	for (int x = 0; !tap_cid(&tap, living) && (x < 100); x++)
+		Sleep(20);
+	TEST(tap_cid(&tap, living));
+	TEST(living[0] == 0x2a);
+
+	rdpListener* listener = (rdpListener*)server->listener->listener;
+	TEST(listener->num_quic == 1);
+	rdpQuicConn* accepted = nullptr;
+	for (int x = 0; !accepted && (x < 100); x++)
+	{
+		accepted = quic_listener_accept((rdpQuicListener*)listener->quic[0]);
+		if (!accepted)
+			Sleep(20);
+	}
+	TEST(accepted);
+	rdpTransportLayer* served = quic_conn_new_layer(accepted, nullptr);
+	TEST(served);
+
+	/* alive: silence for its ID and for one that is not ours; an unknown one of ours is answered */
+	uint8_t answer[64] = WINPR_C_ARRAY_INIT;
+	uint8_t unknown[18] = { 0x2a, 1, 2, 3 };
+	const uint8_t foreign[18] = { 0x2b, 1, 2, 3 };
+	TEST(stranger("127.0.0.2", port, living, answer) == 0);
+	TEST(stranger("127.0.0.3", port, foreign, answer) == 0);
+	const size_t told = stranger("127.0.0.4", port, unknown, answer);
+	TEST(key ? ((told >= 21) && (told < 40)) : (told == 0));
+	TEST(client->Write(client->userContext, "x", 1) == 1);
+	TEST(served->Write(served->userContext, "x", 1) == 1);
+
+	/* the session manager starts again, the shadow server stays: when it claims QUIC its old
+	 * connection is no more */
+	TEST(sesman_end(&first));
+	Sesman second;
+	TEST(sesman_start(&second, port, key, served));
+	claim(server, &second);
+	TEST(second.claims == 1);
+	TEST(second.oldAlive == 0);
+
+	const UINT64 start = GetTickCount64();
+	BOOL closed = FALSE;
+	while (!closed && (GetTickCount64() - start < 3000))
+	{
+		closed = client->Write(client->userContext, "x", 1) < 0;
+		Sleep(20);
+	}
+	printf("%s: the client of the old connection %s after %" PRIu64 " ms\n",
+	       key ? "with a key" : "an older session manager",
+	       closed ? "knows that it is gone" : "still waits", GetTickCount64() - start);
+	TEST(closed == (key != nullptr));
+
+	/* its ID is unknown now: the same token to anybody who asks, in packets that differ */
+	if (key)
+	{
+		uint8_t again[64] = WINPR_C_ARRAY_INIT;
+		const size_t n = stranger("127.0.0.5", port, living, answer);
+		const size_t m = stranger("127.0.0.6", port, living, again);
+		TEST((n >= 21) && (m == n));
+		TEST(memcmp(&answer[n - 16], &again[m - 16], 16) == 0);
+		TEST(memcmp(answer, again, n) != 0);
+	}
+	TEST(client_connects(port));
+
+	transport_layer_free(client);
+	transport_layer_free(served);
+	tap_stop(&tap);
+	TEST(sesman_end(&second));
+	for (int x = 0; server->quicOpen && (x < 100); x++)
+	{
+		Sleep(20);
+		shadow_sesman_udp_check_quic(server);
+	}
+	TEST(!server->quicOpen);
+	return TRUE;
+}
+
 int TestShadowSesmanQuic(int argc, char* argv[])
 {
 	(void)argc;
@@ -233,7 +475,12 @@ int TestShadowSesmanQuic(int argc, char* argv[])
 
 	UINT32 r = 0;
 	(void)winpr_RAND(&r, sizeof(r));
-	if (quic_survives_restarts(server, (UINT16)(40000u + (r % 20000u))))
+	const UINT16 port = (UINT16)(40000u + (r % 20000u));
+	uint8_t key[SESMAN_UDP_KEY_LEN] = WINPR_C_ARRAY_INIT;
+	(void)winpr_RAND(key, sizeof(key));
+	if (quic_survives_restarts(server, port) &&
+	    a_client_is_told_that_its_connection_is_gone(server, port, key) &&
+	    a_client_is_told_that_its_connection_is_gone(server, port, nullptr))
 		rc = 0;
 out:
 	if (server)

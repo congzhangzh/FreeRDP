@@ -47,7 +47,12 @@
  * more socket pair. A shadow server claims it once, on the control socket of the first
  * connection it serves: the 4 bytes "QUIC" and one end of the pair, answered with one byte like
  * an offer. The first claim holds it while its socket stays open (the shadow server's life);
- * another is refused until then, as only one shadow server could bind a QUIC port before. */
+ * another is refused until then, as only one shadow server could bind a QUIC port before.
+ *
+ * The answer to a claim may carry a key after that byte (sesman_key.h), for the user the kernel
+ * says the claim came from: the shadow server makes its connections' stateless reset tokens from
+ * it. Either side may be older: a shadow server that reads one byte loses the rest of the message
+ * and serves as before, and one that gets one byte sends no resets. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -69,6 +74,8 @@ extern "C"
  *  refuses it as broken, and nothing else changes. */
 #define SESMAN_UDP_VERSION_CONTROL_ONLY 2
 #define SESMAN_UDP_HASH_LEN 32
+/** the key in the answer to a QUIC claim */
+#define SESMAN_UDP_KEY_LEN 32
 /** A QUIC claim's message, without its terminating zero */
 #define SESMAN_UDP_QUIC_CLAIM "QUIC"
 #define SESMAN_UDP_QUIC_CLAIM_LEN 4
@@ -98,18 +105,30 @@ extern "C"
 
 	/** The shadow server: claims QUIC on the session manager's port with the relay's end of a
 	 *  datagram socket pair, and waits at most timeoutMs for the answer. fd stays the caller's.
+	 *  @param keyed true when the session manager gave a key for the resets (an older one does
+	 *  not); the caller wipes key after use
 	 *  @return true when the session manager relays QUIC to it */
-	bool sesman_udp_claim_quic(int ctl, int fd, int timeoutMs);
+	bool sesman_udp_claim_quic(int ctl, int fd, int timeoutMs, uint8_t key[SESMAN_UDP_KEY_LEN],
+	                           bool* keyed);
+
+	/** The session manager, on its end of a new control socket: asks the kernel to name the
+	 *  sender of each message (sesman_udp_read_offer's uid). */
+	bool sesman_udp_name_senders(int ctl);
 
 	/** The session manager: reads one offer from a control socket that is readable.
 	 *  @return 1 with the hash and *fd (close-on-exec, the caller's now); 2 with *fd for a QUIC
 	 *  claim (hash untouched); 0 when the other end closed; -1 when the message was neither a
 	 *  32-byte hash nor "QUIC" with one message socket (any descriptor that came with it is
-	 *  closed already) */
-	int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd);
+	 *  closed already)
+	 *  @param uid may be NULL; the user whose process sent it, from the kernel, or -1 when it did
+	 *  not say (sesman_udp_name_senders) */
+	int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd, int64_t* uid);
 
 	/** The session manager's one-byte answer to an offer. */
 	bool sesman_udp_answer(int ctl, bool relayed);
+
+	/** The session manager's yes to a QUIC claim, with the user's key. */
+	bool sesman_udp_answer_key(int ctl, const uint8_t key[SESMAN_UDP_KEY_LEN]);
 
 #ifdef __cplusplus
 }

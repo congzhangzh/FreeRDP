@@ -723,6 +723,38 @@ static BOOL other_datagrams_go_to_one_relay_and_back(void)
 		closesocket(stranger);
 	}
 
+	/* an answer only (a stateless reset) reaches a stranger and makes nobody a client: after more
+	 * of them than there are places for clients, a new client is still heard and answered */
+	for (size_t x = 0; x < UDPLISTENER_ROUTES + 10; x++)
+	{
+		const SOCKET stranger = open_client(port);
+		TEST(stranger != INVALID_SOCKET);
+		TEST(_send(stranger, (const char*)movedShort, sizeof(movedShort), 0) == sizeof(movedShort));
+		rc = recv_within((SOCKET)pair[0], message, sizeof(message), 2000);
+		TEST(rc == UDPOTHER_HEADER + (int)sizeof(movedShort));
+		TEST(udpother_decode(message, (size_t)rc, &movedFrom, &movedLength));
+		TEST(udpother_encode(reply, (const struct sockaddr*)&movedFrom, movedLength));
+		reply[0] = UDPOTHER_ANSWER_ONLY;
+		TEST(_send((SOCKET)pair[0], (const char*)reply, sizeof(reply), 0) == sizeof(reply));
+		TEST(recv_within(stranger, got, sizeof(got), 2000) == 4);
+		if (x < 3)
+		{
+			TEST(_send(stranger, (const char*)movedShort, 20, 0) == 20); /* only from a client */
+			TEST(recv_within((SOCKET)pair[0], message, sizeof(message), 100) < 0);
+		}
+		closesocket(stranger);
+	}
+	const SOCKET late = open_client(port);
+	TEST(late != INVALID_SOCKET);
+	TEST(_send(late, (const char*)initial, sizeof(initial), 0) == sizeof(initial));
+	rc = recv_within((SOCKET)pair[0], message, sizeof(message), 2000);
+	TEST(rc == UDPOTHER_HEADER + QUIC_INITIAL_LENGTH);
+	TEST(udpother_decode(message, (size_t)rc, &movedFrom, &movedLength));
+	TEST(udpother_encode(reply, (const struct sockaddr*)&movedFrom, movedLength));
+	TEST(_send((SOCKET)pair[0], (const char*)reply, sizeof(reply), 0) == sizeof(reply));
+	TEST(recv_within(late, got, sizeof(got), 2000) == 4);
+	closesocket(late);
+
 	/* never to a client it did not hear from */
 	UINT16 unheardPort = 0;
 	const SOCKET unheard = open_server(&unheardPort);
