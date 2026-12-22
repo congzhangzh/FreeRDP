@@ -39,6 +39,9 @@ extern "C"
 	 * The admin also loads vhci-hcd and lets the server's user write its attach and detach files
 	 * (a udev rule and a group: the README). A view-only client (mayInteract FALSE) gets no USB
 	 * channel at all; hubs are never received.
+	 *
+	 * A device is plugged in for one session at a time (shadow_usb_hold.h): while another session
+	 * of this server has one with the same vid:pid, a new session's waits, for a minute at most.
 	 */
 
 	/** The client's USB state, from its channels' post connect */
