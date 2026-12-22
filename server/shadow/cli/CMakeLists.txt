@@ -19,6 +19,10 @@
 set(MODULE_NAME "freerdp-shadow-cli")
 
 set(SRCS shadow.c)
+# freerdp-shadow-service ends it with an event (../Win/win_stop.h)
+if(WIN32)
+  list(APPEND SRCS ../Win/win_stop.c ../Win/win_stop.h)
+endif()
 
 addtargetwithresourcefile(${MODULE_NAME} TRUE "${FREERDP_VERSION}" SRCS)
 

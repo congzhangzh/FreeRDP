@@ -39,6 +39,8 @@
 
 #include <winpr/synch.h>
 #include <winpr/thread.h>
+#else
+#include "../Win/win_stop.h"
 #endif
 
 #if defined(WITH_SHADOW_CAMERA_MAC)
@@ -175,6 +177,53 @@ static BOOL wait_for_stop(rdpShadowServer* server)
 	WINPR_UNUSED(rc);
 	WLog_INFO(TAG, "%s: the server stops", (number == SIGINT) ? "SIGINT" : "SIGTERM");
 	return TRUE;
+}
+#else
+/* the messages of this thread's windows, until WM_QUIT (FALSE) or until freerdp-shadow-service asks
+ * for the server's end (TRUE); the service ends the process when that takes too long */
+WINPR_ATTR_NODISCARD
+static BOOL wait_for_stop(void)
+{
+	MSG msg = WINPR_C_ARRAY_INIT;
+	HANDLE stopEvent = win_shadow_stop_event_open();
+	BOOL stop = FALSE;
+
+	while (stopEvent && !stop)
+	{
+		while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
+		{
+			if (msg.message == WM_QUIT)
+			{
+				(void)CloseHandle(stopEvent);
+				return FALSE;
+			}
+			TranslateMessage(&msg);
+			DispatchMessage(&msg);
+		}
+
+		const DWORD status = MsgWaitForMultipleObjects(1, &stopEvent, FALSE, INFINITE, QS_ALLINPUT);
+		if (status == WAIT_OBJECT_0)
+			stop = TRUE;
+		else if (status != WAIT_OBJECT_0 + 1)
+		{
+			WLog_WARN(TAG, "no clean stop: waiting failed with 0x%08lX", GetLastError());
+			break;
+		}
+	}
+	if (stopEvent)
+		(void)CloseHandle(stopEvent);
+	if (stop)
+	{
+		WLog_INFO(TAG, "freerdp-shadow-service: the server stops");
+		return TRUE;
+	}
+
+	while (GetMessage(&msg, nullptr, 0, 0))
+	{
+		TranslateMessage(&msg);
+		DispatchMessage(&msg);
+	}
+	return FALSE;
 }
 #endif
 
@@ -445,13 +494,10 @@ int main(int argc, char** argv)
 	}
 
 #ifdef _WIN32
+	if (wait_for_stop())
 	{
-		MSG msg = WINPR_C_ARRAY_INIT;
-		while (GetMessage(&msg, 0, 0, 0))
-		{
-			TranslateMessage(&msg);
-			DispatchMessage(&msg);
-		}
+		status = 0;
+		goto fail; /* shadow_server_uninit() stops it */
 	}
 	(void)WaitForSingleObject(server->thread, INFINITE);
 #else
