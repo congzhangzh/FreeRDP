@@ -80,6 +80,43 @@ bool shadow_usb_port_left(const char* vhci, int port)
 	return hub_port(vhci, port, path, sizeof(path)) && (access(path, F_OK) == 0);
 }
 
+/* the hexadecimal id in <folder>/<name>, -1 without one */
+static long device_id(const char* folder, const char* name)
+{
+	char path[420];
+	(void)snprintf(path, sizeof(path), "%s/%s", folder, name);
+	FILE* f = fopen(path, "re");
+	if (!f)
+		return -1;
+	unsigned value = 0;
+	const bool ok = fscanf(f, "%4x", &value) == 1;
+	(void)fclose(f);
+	return ok ? (long)value : -1;
+}
+
+bool shadow_usb_device_left(const char* vhci, uint16_t vid, uint16_t pid)
+{
+	char path[400];
+	(void)snprintf(path, sizeof(path), "%s/status", vhci);
+	FILE* f = fopen(path, "re");
+	if (!f)
+		return false;
+	bool left = false;
+	char line[256];
+	while (!left && fgets(line, sizeof(line), f))
+	{
+		int port = 0;
+		int state = 0;
+		/* "hs  0000 004 000 00000000 000000 0-0": 004 is VDEV_ST_NULL, no connection */
+		if ((sscanf(line, "%*s %d %d", &port, &state) != 2) || (state != 4) ||
+		    !hub_port(vhci, port, path, sizeof(path)))
+			continue;
+		left = (device_id(path, "idVendor") == vid) && (device_id(path, "idProduct") == pid);
+	}
+	(void)fclose(f);
+	return left;
+}
+
 int shadow_usb_helper_connect(const char* path)
 {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };

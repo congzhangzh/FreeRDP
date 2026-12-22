@@ -85,6 +85,10 @@ static inline void shadow_usb_hold_drop(wArrayList* holds, const void* owner, UI
 #define SHADOW_USB_WAIT_MAX_MS 60000u
 #define SHADOW_USB_WAIT_POLL_MS 250u
 
+/* no session has the device any more, but the kernel isn't done with the old one (its driver is
+ * resetting it): wait this long for that, then take another port */
+#define SHADOW_USB_LEFT_MAX_MS 10000u
+
 typedef enum
 {
 	SHADOW_USB_WAIT_ON,   /* go on waiting */

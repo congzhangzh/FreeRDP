@@ -133,6 +133,7 @@ typedef struct
 	BOOL held;        /* in g_usb.holds */
 	UINT64 waitSince; /* another session holds the same device: not plugged in yet */
 	BOOL waitTold;
+	UINT64 leftSince; /* held, but the kernel still has the old one */
 	wStream* rx;
 	wArrayList* pending; /* UsbPending* */
 	BYTE* configs[8];    /* full configuration descriptors as read, by bConfigurationValue 1..8 */
@@ -358,6 +359,30 @@ static BOOL device_hold(ShadowUsbDevice* dev)
 	dev->held = shadow_usb_hold_take(g_usb.holds, dev->owner, dev->vid, dev->pid);
 	LeaveCriticalSection(&g_usb.lock);
 	return dev->held;
+}
+
+/* TRUE: dev may be plugged in now. No other session has the same device, and the kernel let the
+ * old one go, or takes too long for it: then it gets another port (shadow_usb_port_left) */
+static BOOL device_may_plug_in(UsbClient* uc, ShadowUsbDevice* dev)
+{
+	if (!dev->held && !device_hold(dev))
+		return FALSE;
+	if (!shadow_usb_device_left(uc->vhci, dev->vid, dev->pid))
+		return TRUE;
+	const UINT64 now = GetTickCount64();
+	if (!dev->leftSince)
+	{
+		dev->leftSince = now;
+		WLog_INFO(TAG, "device %04" PRIx16 ":%04" PRIx16 ": the kernel still has the old one",
+		          dev->vid, dev->pid);
+	}
+	if (now - dev->leftSince < SHADOW_USB_LEFT_MAX_MS)
+		return FALSE;
+	WLog_WARN(TAG,
+	          "device %04" PRIx16 ":%04" PRIx16 ": the kernel still has the old one after "
+	          "%" PRIu64 " ms, taking another port",
+	          dev->vid, dev->pid, now - dev->leftSince);
+	return TRUE;
 }
 
 static BOOL vhci_attach(UsbClient* uc, ShadowUsbDevice* dev)
@@ -817,12 +842,13 @@ static BOOL on_device_added(UrbdrcServerContext* context, const URBDRC_SERVER_DE
 		wObject* obj = ArrayList_Object(dev->pending);
 		obj->fnObjectFree = free;
 	}
-	if (!device_hold(dev))
+	if (!device_may_plug_in(uc, dev))
 	{
 		dev->waitSince = GetTickCount64();
-		WLog_INFO(TAG,
-		          "device %04" PRIx16 ":%04" PRIx16 " waits: another session has it plugged in",
-		          dev->vid, dev->pid);
+		if (!dev->held)
+			WLog_INFO(TAG,
+			          "device %04" PRIx16 ":%04" PRIx16 " waits: another session has it plugged in",
+			          dev->vid, dev->pid);
 	}
 	else if (!vhci_attach(uc, dev))
 		goto fail;
@@ -1005,9 +1031,9 @@ static BOOL disk_checks(UsbClient* uc)
 	return pending;
 }
 
-/* Devices that wait for another session to let go of the same one: plugged in once it has, given
- * back to the client after a minute. A device or session that goes takes its wait with it.
- * Returns TRUE while one waits. */
+/* Devices that wait for another session, then the kernel, to let go of the same one: plugged in
+ * once they have, given back to the client after a minute. A device or session that goes takes its
+ * wait with it. Returns TRUE while one waits. */
 static BOOL waiting_devices(UsbClient* uc)
 {
 	BOOL waiting = FALSE;
@@ -1017,11 +1043,11 @@ static BOOL waiting_devices(UsbClient* uc)
 		if (!dev || !dev->waitSince)
 			continue;
 		const UINT64 waited = GetTickCount64() - dev->waitSince;
-		if (device_hold(dev))
+		if (device_may_plug_in(uc, dev))
 		{
 			WLog_INFO(TAG,
-			          "device %04" PRIx16 ":%04" PRIx16 ": the other session let it go after "
-			          "%" PRIu64 " ms",
+			          "device %04" PRIx16 ":%04" PRIx16 ": plugged in after a wait of %" PRIu64
+			          " ms",
 			          dev->vid, dev->pid, waited);
 			dev->waitSince = 0;
 			if (!vhci_attach(uc, dev)) /* frees dev */
@@ -1029,7 +1055,9 @@ static BOOL waiting_devices(UsbClient* uc)
 				                            URBDRC_RETRACT_BLOCKED_BY_POLICY);
 			continue;
 		}
-		switch (shadow_usb_wait(waited, dev->waitTold))
+		/* held: no other session is in the way, only the kernel's old device, and not for long */
+		const BOOL past = dev->held && (waited >= SHADOW_USB_WAIT_MAX_MS);
+		switch (past ? SHADOW_USB_WAIT_ON : shadow_usb_wait(waited, dev->waitTold))
 		{
 			case SHADOW_USB_WAIT_TELL:
 				dev->waitTold = TRUE;

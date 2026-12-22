@@ -467,10 +467,24 @@ int TestSesmanUsb(int argc, char* argv[])
 	ok &= check("port known", shadow_usb_port_known(dir, 0) && shadow_usb_port_known(dir, 21));
 	ok &= check("port not known",
 	            !shadow_usb_port_known(dir, 22) && !shadow_usb_port_known("/nonexistent", 0));
+	/* which device that is: at an empty port only (port 0 is in use) */
+	(void)snprintf(hub, sizeof(hub), "%s/usb2/2-2", dir);
+	write_file(hub, "idVendor", "0781\n");
+	write_file(hub, "idProduct", "5591\n");
+	ok &= check("device left", shadow_usb_device_left(dir, 0x0781, 0x5591));
+	ok &= check("other product not left", !shadow_usb_device_left(dir, 0x0781, 0x5592));
+	ok &= check("other vendor not left", !shadow_usb_device_left(dir, 0x0782, 0x5591));
+	ok &= check("no vhci: none left", !shadow_usb_device_left("/nonexistent", 0x0781, 0x5591));
+	(void)snprintf(hub, sizeof(hub), "%s/usb2/2-1", dir);
+	mkdirs(hub);
+	write_file(hub, "idVendor", "0951\n");
+	write_file(hub, "idProduct", "1666\n");
+	ok &= check("in use is not left", !shadow_usb_device_left(dir, 0x0951, 0x1666));
+	rm_tree(hub);
 	ok &= check("a port left is passed over", sesman_usb_free_port(dir, 3, NULL, 0) == 2);
 	ok &= check("the only port left: none", sesman_usb_free_port(dir, 5, NULL, 0) == -1);
 	(void)snprintf(hub, sizeof(hub), "%s/usb2/2-2", dir);
-	(void)rmdir(hub);
+	rm_tree(hub);
 	(void)snprintf(hub, sizeof(hub), "%s/usb3/3-1", dir);
 	(void)rmdir(hub);
 	ok &= check("gone from the kernel: free", (sesman_usb_free_port(dir, 3, NULL, 0) == 1) &&
