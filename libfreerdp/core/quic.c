@@ -2571,8 +2571,11 @@ static BOOL quic_engine_server_tls(quicEngine* e, const rdpSettings* settings)
 	if (krc != 1)
 		return FALSE;
 
-	e->cert = freerdp_certificate_get_x509(cert); /* a new reference */
-	if (!e->cert || (SSL_CTX_use_certificate(e->sslCtx, e->cert) != 1))
+	X509* x509 = freerdp_certificate_get_x509(cert);
+	if (!x509 || (X509_up_ref(x509) != 1))
+		return FALSE;
+	e->cert = x509;
+	if (SSL_CTX_use_certificate(e->sslCtx, e->cert) != 1)
 		return FALSE;
 
 	const size_t cnt = freerdp_certificate_get_chain_len(cert);

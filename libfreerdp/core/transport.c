@@ -1344,12 +1344,11 @@ static BOOL transport_default_accept_tls(rdpTransport* transport)
 		/* QUIC's handshake was the TLS handshake: keep our certificate's public key for NLA */
 		rdpCertificate* cert =
 		    freerdp_settings_get_pointer_writable(settings, FreeRDP_RdpServerCertificate);
-		X509* x509 = cert ? freerdp_certificate_get_x509(cert) : nullptr;
+		const X509* x509 = cert ? freerdp_certificate_get_x509(cert) : nullptr;
 		rdpTls* tls = freerdp_tls_new(context);
 		const BOOL ok =
 		    x509 && tls &&
 		    (freerdp_tls_adopt_certificate(tls, x509, nullptr, FALSE) == TLS_HANDSHAKE_SUCCESS);
-		X509_free(x509);
 		if (!ok)
 		{
 			freerdp_tls_free(tls);

@@ -60,9 +60,7 @@ FREERDP_LOCAL rdpCertificate* freerdp_certificate_clone(const rdpCertificate* ce
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL const rdpCertInfo* freerdp_certificate_get_info(const rdpCertificate* certificate);
 
-/** \brief returns a pointer to a X509 structure.
- *  Call X509_free when done.
- */
+/** \brief returns the certificate's own X509 structure. Call X509_up_ref to keep it. */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL X509* freerdp_certificate_get_x509(rdpCertificate* certificate);
 
