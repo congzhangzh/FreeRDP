@@ -96,8 +96,18 @@ static BOOL shadow_sesman_udp_offer(void* custom, rdpUdpFlow* flow, const BYTE c
 void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
 {
 	WINPR_ASSERT(server);
-	if (!server->quicSesman || server->quicOpen || (ctl < 0) ||
+	if (!server->quicSesman || (ctl < 0) ||
 	    !freerdp_settings_get_bool(server->settings, FreeRDP_QuicTransport))
+		return;
+
+	/* the session manager that relayed QUIC ended (a restart), this server did not: the one that
+	 * runs now has no relay until this server claims it again */
+	if (server->quicOpen && (freerdp_listener_drop_closed_quic_relays(server->listener) > 0))
+	{
+		WLog_INFO(TAG, "QUIC: the session manager that relayed it ended: claiming it again");
+		server->quicOpen = FALSE;
+	}
+	if (server->quicOpen)
 		return;
 
 	int pair[2] = { -1, -1 };

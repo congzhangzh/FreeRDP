@@ -71,6 +71,11 @@ if(WITH_SHADOW_DRIVE)
   set(TEST_SHADOW_DRIVE_SRCS ../drive/shadow_drive_names.c ../drive/shadow_drive_fuse.c)
 endif()
 
+# QUIC through the session manager, over its restarts (sesman/sesman_udp.h; a static build)
+if(WITH_SHADOW_SESMAN_UDP AND WITH_QUIC)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowSesmanQuic.c)
+endif()
+
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
 
 # the 5 s line, the stats socket and the layout compare are private to the library: their files
@@ -88,6 +93,9 @@ target_link_libraries(${MODULE_NAME} PRIVATE freerdp-shadow freerdp-server freer
 # log10() of shadow_encode_floor.c's PSNR
 if(SHADOW_HAVE_LIB_M)
   target_link_libraries(${MODULE_NAME} PRIVATE m)
+endif()
+if(WITH_SHADOW_SESMAN_UDP AND WITH_QUIC)
+  target_link_libraries(${MODULE_NAME} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 if(WITH_SHADOW_DRIVE)
   target_link_libraries(${MODULE_NAME} PRIVATE PkgConfig::FUSE3)

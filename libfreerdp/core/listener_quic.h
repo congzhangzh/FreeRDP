@@ -40,6 +40,12 @@ extern "C"
 	FREERDP_LOCAL BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
 	                                                    const rdpSettings* settings);
 
+	/** @brief Frees the QUIC listeners of freerdp_listener_open_quic_relay() whose relay closed
+	 * (the process that owns the port ended), with the connections they still hold: nothing reaches
+	 * those any more. Call it on the thread that runs the listener.
+	 * @return how many were freed */
+	FREERDP_LOCAL size_t freerdp_listener_drop_closed_quic_relays(freerdp_listener* instance);
+
 #ifdef __cplusplus
 }
 #endif

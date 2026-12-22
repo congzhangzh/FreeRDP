@@ -442,6 +442,31 @@ BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
 #endif
 }
 
+size_t freerdp_listener_drop_closed_quic_relays(freerdp_listener* instance)
+{
+	WINPR_ASSERT(instance);
+	size_t dropped = 0;
+#if defined(WITH_QUIC)
+	rdpListener* listener = (rdpListener*)instance->listener;
+	WINPR_ASSERT(listener);
+	size_t kept = 0;
+	for (size_t x = 0; x < listener->num_quic; x++)
+	{
+		rdpQuicListener* quic = listener->quic[x];
+		listener->quic[x] = nullptr;
+		if (quic_listener_relay_closed(quic))
+		{
+			quic_listener_free(quic);
+			dropped++;
+		}
+		else
+			listener->quic[kept++] = quic;
+	}
+	listener->num_quic = kept;
+#endif
+	return dropped;
+}
+
 #if defined(WITH_QUIC) && defined(WITH_RDPEUDP_SERVER)
 /* TRUE when one of this listener's TCP sockets listens on port */
 static BOOL freerdp_listener_has_tcp_port(const rdpListener* listener, UINT16 port)

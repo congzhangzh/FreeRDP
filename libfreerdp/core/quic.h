@@ -139,6 +139,11 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings);
 
+	/** @brief quic_listener_new_relay(): TRUE once the relay's other end closed; the listener gets
+	 * no datagrams any more, for good */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_listener_relay_closed(rdpQuicListener* listener);
+
 	/** @brief set while a connection waits in quic_listener_accept() */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL HANDLE quic_listener_get_event(rdpQuicListener* listener);

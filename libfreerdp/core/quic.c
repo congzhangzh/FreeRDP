@@ -189,7 +189,7 @@ struct quic_engine
 {
 	BOOL server;
 	/* server: datagrams come and go through a relay socket (udpother.h), not a UDP socket of
-	 * its own; relayClosed once its other end closed */
+	 * its own; relayClosed (written under lock) once its other end closed */
 	BOOL relay;
 	BOOL relayClosed;
 	UINT32 softErrors; /* client: socket errors carried through once the connection was up */
@@ -2010,7 +2010,9 @@ static void quic_engine_receive(quicEngine* e)
 			if (n == 0)
 			{
 				WLog_WARN(TAG, "the relay for RDP over QUIC closed: no new QUIC connections");
+				EnterCriticalSection(&e->lock);
 				e->relayClosed = TRUE;
+				LeaveCriticalSection(&e->lock);
 				return;
 			}
 			if (n < 0)
@@ -2723,6 +2725,16 @@ void quic_listener_free(rdpQuicListener* listener)
 		return;
 	quic_engine_free(listener->engine);
 	free(listener);
+}
+
+BOOL quic_listener_relay_closed(rdpQuicListener* listener)
+{
+	WINPR_ASSERT(listener);
+	quicEngine* e = listener->engine;
+	EnterCriticalSection(&e->lock);
+	const BOOL closed = e->relayClosed;
+	LeaveCriticalSection(&e->lock);
+	return closed;
 }
 
 HANDLE quic_listener_get_event(rdpQuicListener* listener)
