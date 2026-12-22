@@ -45,6 +45,44 @@ static void udplistener_other_not_ending(udpListenerOther* other)
 }
 
 /* Caller holds the lock. */
+static udpListenerRoute* udplistener_candidate_find(udpListenerOther* other,
+                                                    const struct sockaddr_storage* addr,
+                                                    size_t addrlen)
+{
+	for (size_t x = 0; x < other->candidateCount; x++)
+	{
+		if (udpsocket_address_equal(&other->candidates[x].addr, (const struct sockaddr*)addr,
+		                            addrlen))
+			return &other->candidates[x];
+	}
+	return nullptr;
+}
+
+/* Caller holds the lock. In a full table the one heard longest ago makes room. */
+static udpListenerRoute* udplistener_candidate_add(udpListenerOther* other,
+                                                   const struct sockaddr_storage* addr,
+                                                   size_t addrlen)
+{
+	if (addrlen > sizeof(other->candidates[0].addr))
+		return nullptr;
+	udpListenerRoute* candidate = &other->candidates[0];
+	if (other->candidateCount < UDPLISTENER_CANDIDATES)
+		candidate = &other->candidates[other->candidateCount++];
+	else
+	{
+		for (size_t x = 1; x < other->candidateCount; x++)
+		{
+			if (other->candidates[x].seen < candidate->seen)
+				candidate = &other->candidates[x];
+		}
+	}
+	memset(candidate, 0, sizeof(*candidate));
+	memcpy(&candidate->addr, addr, addrlen);
+	candidate->addrlen = addrlen;
+	return candidate;
+}
+
+/* Caller holds the lock. */
 static udpListenerRoute* udplistener_route_find(udpListenerOther* other,
                                                 const struct sockaddr_storage* addr, size_t addrlen)
 {
@@ -105,6 +143,23 @@ static void udplistener_other_send(SOCKET sockfd, const struct sockaddr_storage*
 		WLog_DBG(TAG, "a datagram for another protocol was not sent (error %d)", WSAGetLastError());
 }
 
+/* Caller holds the lock. QUIC's server answers a candidate: it knows the connection, the client
+ * moved there. Its route, nullptr when the table is full. */
+static udpListenerRoute* udplistener_candidate_accept(udpListenerOther* other,
+                                                      udpListenerRoute* candidate)
+{
+	const udpListenerRoute moved = *candidate;
+	*candidate = other->candidates[--other->candidateCount];
+	udpListenerRoute* route = udplistener_route_add(other, &moved.addr, moved.addrlen);
+	if (!route)
+		return nullptr;
+	route->sockfd = moved.sockfd;
+	route->local = moved.local;
+	route->seen = moved.seen;
+	WLog_INFO(TAG, "a QUIC client goes on from another address");
+	return route;
+}
+
 void udplistener_other_receive(freerdp_udp_listener* listener, const udpListenerSocket* sock,
                                const struct sockaddr_storage* addr, size_t addrlen,
                                const udpLocalAddress* local, const BYTE* data, size_t length)
@@ -118,6 +173,13 @@ void udplistener_other_receive(freerdp_udp_listener* listener, const udpListener
 	const BOOL open = (other->sockfd != INVALID_SOCKET) &&
 	                  (InterlockedCompareExchange(&other->ending, 0, 0) == 0);
 	udpListenerRoute* route = open ? udplistener_route_find(other, addr, addrlen) : nullptr;
+	if (!route && open && udpother_is_quic_short(data, length))
+	{
+		/* maybe a client whose address changed: QUIC's server can tell */
+		route = udplistener_candidate_find(other, addr, addrlen);
+		if (!route)
+			route = udplistener_candidate_add(other, addr, addrlen);
+	}
 	if (!route)
 	{
 		/* a new sender: only a QUIC Initial starts one (udpother.h) */
@@ -201,6 +263,12 @@ BOOL udplistener_other_forward(freerdp_udp_listener* listener)
 		/* only to a client that sent to this relay, from where it sent to */
 		EnterCriticalSection(&listener->lock);
 		const udpListenerRoute* route = udplistener_route_find(other, &to, tolen);
+		if (!route)
+		{
+			udpListenerRoute* candidate = udplistener_candidate_find(other, &to, tolen);
+			if (candidate)
+				route = udplistener_candidate_accept(other, candidate);
+		}
 		BOOL open = FALSE;
 		for (size_t x = 0; route && (x < listener->socketCount); x++)
 		{
@@ -225,6 +293,7 @@ void udplistener_other_end(freerdp_udp_listener* listener)
 	const SOCKET sockfd = other->sockfd;
 	other->sockfd = INVALID_SOCKET;
 	other->routeCount = 0;
+	other->candidateCount = 0;
 	udplistener_other_not_ending(other);
 	LeaveCriticalSection(&listener->lock);
 	if (sockfd == INVALID_SOCKET)
@@ -254,6 +323,7 @@ BOOL freerdp_udp_listener_set_other(freerdp_udp_listener* listener, int fd)
 	{
 		listener->other.sockfd = sockfd;
 		listener->other.routeCount = 0;
+		listener->other.candidateCount = 0;
 		udplistener_other_not_ending(&listener->other);
 	}
 	LeaveCriticalSection(&listener->lock);

@@ -38,6 +38,12 @@
  * datagrams (any first byte: snSourceAck counts on) and QUIC short headers (0x40-0x7F) go where
  * the first one went.
  *
+ * A QUIC client keeps its connection when its address changes (RFC 9000 9: a router that gives it
+ * another port, Wi-Fi to mobile data), and goes on with short headers from there. A short header
+ * from an unknown address is therefore handed on too, udpother_is_quic_short(), but the address is
+ * only a candidate until QUIC's server answers it: that one alone can tell, by the connection ID
+ * and the packet's encryption, whether it belongs to a connection.
+ *
  * On the socket between the listener and QUIC's server, each message is one datagram with a
  * header: to the server it names the client who sent it, from the server the client to send it
  * to. Both ends are on one computer; the listener sends only to clients that sent it QUIC. */
@@ -65,6 +71,16 @@ static inline BOOL udpother_is_quic_initial(const BYTE* data, size_t length)
 	if ((data[0] & 0xF0) != 0xC0)
 		return FALSE;
 	return (data[1] == 0) && (data[2] == 0) && (data[3] == 0) && (data[4] == 1);
+}
+
+/** the smallest QUIC packet with a short header that can be valid (RFC 9000 10.3) */
+#define UDPOTHER_QUIC_MIN_SHORT 21
+
+/** TRUE when data may be a QUIC v1 packet of a connection that is up: short header form with the
+ *  fixed bit (RFC 9000 17.3.1) */
+static inline BOOL udpother_is_quic_short(const BYTE* data, size_t length)
+{
+	return data && (length >= UDPOTHER_QUIC_MIN_SHORT) && ((data[0] & 0xC0) == 0x40);
 }
 
 /** writes the header for addr; FALSE for a family other than IPv4 and IPv6 */

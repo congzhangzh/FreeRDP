@@ -162,6 +162,9 @@ typedef struct s_udp_listener_relay
  * UDPLISTENER_ROUTE_IDLE_MS; a new sender finds no place before that and is not heard. */
 #define UDPLISTENER_ROUTES 256
 #define UDPLISTENER_ROUTE_IDLE_MS 120000
+/* unknown addresses that sent a QUIC short header: maybe a client that moved. Only a few, the one
+ * heard longest ago makes room: anyone can send such a datagram. */
+#define UDPLISTENER_CANDIDATES 16
 
 typedef struct
 {
@@ -180,6 +183,8 @@ typedef struct
 	LONG ending;   /* the relay thread ends it; access via Interlocked functions */
 	udpListenerRoute routes[UDPLISTENER_ROUTES];
 	size_t routeCount;
+	udpListenerRoute candidates[UDPLISTENER_CANDIDATES]; /* a route once QUIC's server answers */
+	size_t candidateCount;
 } udpListenerOther;
 
 #if defined(_WIN32)
