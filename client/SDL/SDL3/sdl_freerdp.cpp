@@ -432,6 +432,11 @@ static void handleNextEvent(SdlContext* sdl)
 			if (!sdl->setCursor(static_cast<rdpPointer*>(windowEvent.user.data1)))
 				throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
 			break;
+#if defined(SDL_PLATFORM_MACOS)
+		case SDL_EVENT_USER_CLIPBOARD:
+			sdl->getClipboardChannelContext().giveLate();
+			break;
+#endif
 		case SDL_EVENT_USER_RAIL_MOVE:
 		{
 			const auto id =

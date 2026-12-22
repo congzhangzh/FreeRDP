@@ -122,6 +122,12 @@ if(IOS)
   add_subdirectory(ios)
 endif()
 
+if(APPLE AND NOT IOS)
+  # AppKit, so Objective-C++, as above
+  list(APPEND SRCS sdl_clip_mac.hpp sdl_clip_mac.mm)
+  set_source_files_properties(sdl_clip_mac.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc")
+endif()
+
 # Native X11 helpers for RAIL (_NET_WM_MOVERESIZE, compositor detection); no-op stubs without libX11.
 set(SDL_X11_NATIVE OFF)
 if(NOT WIN32 AND NOT APPLE)
@@ -225,6 +231,10 @@ if(IOS)
   target_link_libraries(${MODULE_NAME} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,sdl-ios-ui>")
   # the pickers of sdl_ios_files.mm
   target_link_libraries(${MODULE_NAME} PRIVATE "-framework PhotosUI" "-framework UniformTypeIdentifiers")
+endif()
+
+if(APPLE AND NOT IOS)
+  target_link_libraries(${MODULE_NAME} PRIVATE "-framework AppKit" "-framework UniformTypeIdentifiers")
 endif()
 
 if(SDL_WAYLAND_NATIVE)
@@ -376,6 +386,12 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   set_target_properties(TestSDLClipRequests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLClipRequests COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLClipRequests)
   set_property(TARGET TestSDLClipRequests PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  # a paste whose data came too late (macOS)
+  add_executable(TestSDLClipUnpasted test/TestSDLClipUnpasted.cpp)
+  set_target_properties(TestSDLClipUnpasted PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLClipUnpasted COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLClipUnpasted)
+  set_property(TARGET TestSDLClipUnpasted PROPERTY FOLDER "FreeRDP/Client/Test")
 
   add_executable(TestSDLClipPhone test/TestSDLClipPhone.cpp)
   set_target_properties(TestSDLClipPhone PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
