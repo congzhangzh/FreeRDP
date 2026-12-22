@@ -1378,6 +1378,19 @@ static UINT shadow_clipboard_client_format_list(CliprdrServerContext* context,
 
 	rdpShadowClient* client = context->custom;
 	WINPR_ASSERT(client);
+	rdpShadowClipboard* clipboard = client->server->clipboard;
+	WINPR_ASSERT(clipboard);
+
+	/* The client's newer copy makes what it asked for before old, too: the response below and the
+	 * requests for its data would wait behind a large picture that no one takes any more. */
+	if (list->numFormats > 0)
+	{
+		EnterCriticalSection(&clipboard->lock);
+		const ShadowClipboardPeer* asked = shadow_clipboard_peer(clipboard, client);
+		if (asked && client->mayInteract)
+			shadow_clipboard_end_answers(asked);
+		LeaveCriticalSection(&clipboard->lock);
+	}
 
 	CLIPRDR_FORMAT_LIST_RESPONSE response = WINPR_C_ARRAY_INIT;
 	response.common.msgType = CB_FORMAT_LIST_RESPONSE;
@@ -1385,9 +1398,6 @@ static UINT shadow_clipboard_client_format_list(CliprdrServerContext* context,
 	const UINT rc = context->ServerFormatListResponse(context, &response);
 	if (rc != CHANNEL_RC_OK)
 		return rc;
-
-	rdpShadowClipboard* clipboard = client->server->clipboard;
-	WINPR_ASSERT(clipboard);
 
 	EnterCriticalSection(&clipboard->lock);
 	ShadowClipboardPeer* peer = shadow_clipboard_peer(clipboard, client);
