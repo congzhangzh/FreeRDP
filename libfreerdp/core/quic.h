@@ -55,6 +55,11 @@ extern "C"
 
 	FREERDP_LOCAL void quic_conn_unref(rdpQuicConn* conn);
 
+	/** @brief the owner is done with a connection that no layer took over: closed as by the layer's
+	 * Close (a CONNECTION_CLOSE; a client's engine, its thread and socket, stops and is freed), and
+	 * the caller's reference dropped. quic_conn_unref() alone leaves a client's engine running. */
+	FREERDP_LOCAL void quic_conn_close(rdpQuicConn* conn);
+
 	/** @brief one more reference (quic_conn_unref lets go of it) */
 	FREERDP_LOCAL void quic_conn_hold(rdpQuicConn* conn);
 

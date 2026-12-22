@@ -1554,7 +1554,7 @@ void freerdp_peer_free(freerdp_peer* client)
 	if (client->sockfd >= 0)
 		closesocket((SOCKET)client->sockfd);
 #if defined(WITH_QUIC)
-	quic_conn_unref(client->QuicConnection);
+	quic_conn_close(client->QuicConnection); /* no transport took it over */
 #endif
 	free(client);
 }

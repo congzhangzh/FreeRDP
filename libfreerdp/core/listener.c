@@ -720,14 +720,14 @@ static BOOL freerdp_listener_check_quic(freerdp_listener* instance, rdpQuicListe
 		const BOOL check = IFCALLRESULT(TRUE, instance->CheckPeerAcceptRestrictions, instance);
 		if (!check)
 		{
-			quic_conn_unref(conn);
+			quic_conn_close(conn);
 			continue;
 		}
 
 		freerdp_peer* client = freerdp_peer_new(-1);
 		if (!client)
 		{
-			quic_conn_unref(conn);
+			quic_conn_close(conn);
 			return FALSE;
 		}
 		client->QuicConnection = conn; /* freerdp_peer_transport_setup() takes it over */

@@ -918,7 +918,7 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	if ((rc != TLS_HANDSHAKE_SUCCESS) && tls && tls->quicChanged)
 	{
 		freerdp_tls_free(tls);
-		quic_conn_unref(conn);
+		quic_conn_close(conn);
 		if (only)
 		{
 			transport_refuse(transport,
@@ -950,7 +950,7 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 		                                           ? FREERDP_ERROR_CONNECT_CANCELLED
 		                                           : FREERDP_ERROR_TLS_CONNECT_FAILED);
 		freerdp_tls_free(tls);
-		quic_conn_unref(conn);
+		quic_conn_close(conn);
 		*fatal = TRUE;
 		return nullptr;
 	}
@@ -959,7 +959,7 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 	if (!layer)
 	{
 		freerdp_tls_free(tls);
-		quic_conn_unref(conn);
+		quic_conn_close(conn);
 		*fatal = TRUE;
 		return nullptr;
 	}
@@ -1011,7 +1011,7 @@ BOOL transport_attach_quic(rdpTransport* transport, rdpQuicConn* conn)
 	rdpTransportLayer* layer = quic_conn_new_layer(conn, transport);
 	if (!layer)
 	{
-		quic_conn_unref(conn);
+		quic_conn_close(conn);
 		return FALSE;
 	}
 	if (!transport_attach_layer(transport, layer))

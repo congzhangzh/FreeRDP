@@ -780,8 +780,7 @@ static BOOL quic_layer_close(void* userContext)
 
 	rdpQuicConn* c = layer->conn;
 	layer->conn = nullptr;
-	quic_conn_app_close(c);
-	quic_conn_unref(c);
+	quic_conn_close(c);
 	return TRUE;
 }
 
@@ -809,6 +808,14 @@ static void quic_conn_app_close(rdpQuicConn* c)
 		}
 		quic_engine_free(engine);
 	}
+}
+
+void quic_conn_close(rdpQuicConn* conn)
+{
+	if (!conn)
+		return;
+	quic_conn_app_close(conn);
+	quic_conn_unref(conn);
 }
 
 rdpTransportLayer* quic_conn_new_layer(rdpQuicConn* conn, rdpTransport* transport)
@@ -2496,11 +2503,10 @@ static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostn
 		/* the user's expectation is honoured or refused, never replaced: no TCP either */
 		WLog_ERR(TAG, "%s", why);
 		*refused = TRUE;
-		quic_conn_app_close(c); /* a CONNECTION_CLOSE, then the engine stops and is freed */
-		quic_conn_unref(c);
+		quic_conn_close(c);
 		return nullptr;
 	}
-	return c; /* the caller's reference; the client engine is freed by the layer's Close */
+	return c; /* the caller's reference; the layer's Close or quic_conn_close() ends the engine */
 
 fail:
 	if (c)
@@ -2586,8 +2592,7 @@ BOOL quic_client_answers(const char* hostname, UINT16 port, DWORD timeout, HANDL
 	rdpQuicConn* c = quic_client_connect_int(nullptr, hostname, port, timeout, cancel, &refused);
 	if (!c)
 		return FALSE;
-	quic_conn_app_close(c); /* a CONNECTION_CLOSE, then the engine stops and is freed */
-	quic_conn_unref(c);
+	quic_conn_close(c);
 	return TRUE;
 }
 
