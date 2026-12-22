@@ -324,7 +324,7 @@ int TestQuicDoor(int argc, char* argv[])
 	rdpSettings* settings = freerdp_settings_new(FREERDP_SETTINGS_SERVER_MODE);
 	if ((WSAStartup(MAKEWORD(2, 2), &wsa) == 0) && settings && server_settings(settings) &&
 	    (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0))
-		listener = quic_listener_new_relay(pair[0], settings, nullptr, &gate);
+		listener = quic_listener_new_relay(pair[0], TRUE, settings, nullptr, &gate);
 	if (listener && relay_start(&relay, (SOCKET)pair[1]) && run(listener, &relay, &gate))
 		rc = 0;
 

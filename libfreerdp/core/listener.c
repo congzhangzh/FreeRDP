@@ -446,7 +446,8 @@ BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
 		WLog_ERR(TAG, "QUIC: at most %" PRIuz " listeners", ARRAYSIZE(listener->quic));
 		return FALSE;
 	}
-	rdpQuicListener* quic = quic_listener_new_relay(fd, settings, resetKey, &listener->quicGate);
+	rdpQuicListener* quic =
+	    quic_listener_new_relay(fd, TRUE, settings, resetKey, &listener->quicGate);
 	if (!quic)
 		return FALSE;
 	listener->quic[listener->num_quic++] = quic;
@@ -565,7 +566,7 @@ static BOOL freerdp_listener_open_quic_shared(rdpListener* listener, const char*
 	/* the UDP listener owns pair[1] now; an empty message on pair[0], then its close, end the relay
 	 * (the engine's when it is freed) */
 	rdpQuicListener* quic =
-	    quic_listener_new_relay(pair[0], settings, nullptr, &listener->quicGate);
+	    quic_listener_new_relay(pair[0], FALSE, settings, nullptr, &listener->quicGate);
 	if (!quic)
 	{
 		if (_send((SOCKET)pair[0], "", 0, MSG_NOSIGNAL) < 0)
