@@ -4,12 +4,17 @@
  * (quicOpen stayed set), and every client fell back to TCP until the shadow server ended too.
  *
  * The session manager here is its UDP side only: a real UDP listener and a thread that answers the
- * claims. The shadow server's side and the QUIC client are the real ones. */
+ * claims. The shadow server's side and the QUIC client are the real ones.
+ *
+ * And who is let in: behind a session manager a client that names another user than the server's
+ * is sent to TCP, where that user's own server is; a server that stands alone, one port for all,
+ * takes any name (the login decides, as over TCP). */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <pwd.h>
 #include <unistd.h>
 #include <sys/socket.h>
 
@@ -21,12 +26,14 @@
 #include <winpr/crypto.h>
 #include <winpr/interlocked.h>
 #include <winpr/synch.h>
+#include <winpr/sysinfo.h>
 #include <winpr/thread.h>
 #include <winpr/winsock.h>
 
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 #include <freerdp/listener.h>
+#include <freerdp/peer.h>
 #include <freerdp/server/shadow.h>
 #include <freerdp/settings.h>
 
@@ -211,6 +218,142 @@ static BOOL quic_survives_restarts(rdpShadowServer* server, UINT16 port)
 	return TRUE;
 }
 
+static BOOL keep_peer(freerdp_listener* instance, freerdp_peer* peer)
+{
+	freerdp_peer** kept = instance->info;
+	if (*kept)
+		freerdp_peer_free(peer);
+	else
+		*kept = peer;
+	return TRUE;
+}
+
+/* the shadow server's side of a new client, up to the answer to its first request */
+static BOOL peer_begins(freerdp_peer* peer)
+{
+	peer->ContextSize = sizeof(rdpContext);
+	TEST(freerdp_peer_context_new(peer));
+	rdpSettings* settings = peer->context->settings;
+	TEST(set_certificate(settings)); /* its own: the settings free it */
+	TEST(freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, FALSE));
+	TEST(freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, FALSE));
+	TEST(freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, TRUE));
+	TEST(peer->Initialize(peer));
+	return TRUE;
+}
+
+/* RDP's first request with a user's name in its cookie, over QUIC: *answered by RDP, or *useTcp,
+ * the server closed QUIC with "connect over TCP" */
+static BOOL first_request(rdpShadowServer* server, UINT16 port, const char* user, BOOL* answered,
+                          BOOL* useTcp)
+{
+	*answered = FALSE;
+	*useTcp = FALSE;
+	freerdp_peer* peer = nullptr;
+	server->listener->info = &peer;
+	server->listener->PeerAccepted = keep_peer;
+
+	BOOL refused = FALSE;
+	rdpQuicConn* conn = quic_client_connect(nullptr, "127.0.0.1", port, 5000, &refused);
+	TEST(conn);
+	quic_conn_hold(conn); /* to ask why it closed */
+	rdpTransportLayer* client = quic_conn_new_layer(conn, nullptr);
+	TEST(client);
+
+	/* TPKT, X.224 Connection Request, the cookie, RDP_NEG_REQ for TLS */
+	BYTE request[256] = WINPR_C_ARRAY_INIT;
+	const int cookie =
+	    snprintf((char*)&request[11], sizeof(request) - 19, "Cookie: mstshash=%s\r\n", user);
+	TEST((cookie > 0) && (cookie < 200));
+	const int length = 11 + cookie + 8;
+	const BYTE head[] = { 3, 0, 0, (BYTE)length, (BYTE)(length - 5), 0xE0, 0, 0, 0, 0, 0 };
+	const BYTE neg[] = { 1, 0, 8, 0, 1, 0, 0, 0 };
+	memcpy(request, head, sizeof(head));
+	memcpy(&request[11 + cookie], neg, sizeof(neg));
+	TEST(client->Write(client->userContext, request, length) == length);
+
+	BOOL begun = FALSE;
+	const UINT64 until = GetTickCount64() + 10000;
+	while (!*answered && !*useTcp && (GetTickCount64() < until))
+	{
+		if (!peer)
+			TEST(server->listener->CheckFileDescriptor(server->listener));
+		if (peer && !begun)
+		{
+			TEST(peer_begins(peer));
+			begun = TRUE;
+		}
+		/* its TLS never comes: the answer was sent before it waits for it */
+		if (peer && begun && peer->CheckFileDescriptor && !peer->CheckFileDescriptor(peer))
+			peer->CheckFileDescriptor = nullptr;
+		if (peer && !peer->CheckFileDescriptor)
+		{
+			/* the shadow server's client thread ends: so does the connection */
+			freerdp_peer_context_free(peer);
+			freerdp_peer_free(peer);
+			peer = nullptr;
+			server->listener->PeerAccepted = nullptr;
+		}
+		BYTE answer[19] = WINPR_C_ARRAY_INIT;
+		const int n = client->Read(client->userContext, answer, sizeof(answer));
+		if (n > 5)
+			*answered = (answer[0] == 3) && (answer[5] == 0xD0);
+		*useTcp = quic_conn_get_peer_close_error(conn) == QUIC_RDP_ERROR_USE_TCP;
+		if (!*answered && !*useTcp)
+			Sleep(10);
+	}
+	server->listener->PeerAccepted = nullptr;
+	transport_layer_free(client);
+	quic_conn_unref(conn);
+	if (peer)
+	{
+		if (begun)
+			freerdp_peer_context_free(peer);
+		freerdp_peer_free(peer);
+	}
+	return TRUE;
+}
+
+static BOOL who_is_let_in(rdpShadowServer* server, UINT16 port)
+{
+	const struct passwd* owner = getpwuid(geteuid());
+	TEST(owner && owner->pw_name);
+	char other[128] = WINPR_C_ARRAY_INIT;
+	(void)snprintf(other, sizeof(other), "not-%.100s", owner->pw_name);
+	BOOL answered = FALSE;
+	BOOL useTcp = FALSE;
+
+	/* behind a session manager */
+	Sesman sesman;
+	TEST(sesman_start(&sesman, port));
+	for (int x = 0; (x < 100) && (sesman.claims == 0); x++)
+	{
+		shadow_sesman_udp_claim_quic(server, sesman.ctl[1]);
+		if (sesman.claims == 0)
+			Sleep(20);
+	}
+	TEST(server->quicOpen);
+	TEST(first_request(server, port, owner->pw_name, &answered, &useTcp));
+	printf("session manager, the server's user: answered %d, sent to TCP %d\n", answered, useTcp);
+	TEST(answered && !useTcp);
+	TEST(first_request(server, port, other, &answered, &useTcp));
+	printf("session manager, another user: answered %d, sent to TCP %d\n", answered, useTcp);
+	TEST(!answered && useTcp);
+	TEST(sesman_end(&sesman));
+
+	/* on its own: one port with TCP */
+	const UINT16 alone = (UINT16)(port - 20000u);
+	TEST(server->listener->Open(server->listener, "127.0.0.1", alone));
+	TEST(server->listener->OpenQuic(server->listener, "127.0.0.1", alone, server->settings));
+	TEST(first_request(server, alone, owner->pw_name, &answered, &useTcp));
+	printf("on its own, the server's user: answered %d, sent to TCP %d\n", answered, useTcp);
+	TEST(answered && !useTcp);
+	TEST(first_request(server, alone, other, &answered, &useTcp));
+	printf("on its own, another user: answered %d, sent to TCP %d\n", answered, useTcp);
+	TEST(answered && !useTcp);
+	return TRUE;
+}
+
 int TestShadowSesmanQuic(int argc, char* argv[])
 {
 	(void)argc;
@@ -233,7 +376,8 @@ int TestShadowSesmanQuic(int argc, char* argv[])
 
 	UINT32 r = 0;
 	(void)winpr_RAND(&r, sizeof(r));
-	if (quic_survives_restarts(server, (UINT16)(40000u + (r % 20000u))))
+	const UINT16 port = (UINT16)(40000u + (r % 20000u));
+	if (quic_survives_restarts(server, port) && who_is_let_in(server, port))
 		rc = 0;
 out:
 	if (server)
