@@ -82,7 +82,7 @@ int main()
 		const auto isPicture = [](const TestRequest& r) { return r == "picture"; };
 		CHECK(queue.revive(isPicture) == 0);
 		const auto first = queue.push("picture");
-		CHECK(queue.revive(isPicture) == 0); /* somebody waits for it */
+		CHECK(queue.revive(isPicture) == first); /* somebody waits for it: wait with them */
 		queue.giveUp(first, 900);
 		CHECK(queue.revive([](const TestRequest& r) { return r == "text"; }) == 0);
 		CHECK(queue.revive(isPicture) == first);
@@ -95,6 +95,38 @@ int main()
 		CHECK(queue.revive(isPicture) == 0);
 		CHECK(queue.answered(1000) == Answer::Stale);
 		CHECK(queue.empty());
+	}
+
+	/* two pastes wait, the later one looks first: each gets its own answer */
+	{
+		const auto text = queue.push("text");
+		const auto image = queue.push("picture");
+		CHECK(!queue.result(text) && !queue.result(image));
+		CHECK(queue.answered(1000) == Answer::Awaited);
+		queue.finish(true);
+		CHECK(!queue.result(image));
+		CHECK(queue.result(text) == true);
+		CHECK(queue.answered(1000) == Answer::Awaited);
+		queue.finish(false);
+		CHECK(queue.result(image) == false);
+		CHECK(queue.result(text) == true);
+		CHECK(queue.empty());
+
+		/* one of the two who wait for the same gives up: the other still gets it */
+		const auto both = queue.push("picture");
+		queue.giveUp(both, 900);
+		CHECK(queue.answered(1000) == Answer::Late);
+		queue.finish(true);
+		CHECK(queue.result(both) == true);
+
+		/* not after a newer offer or on a new connection */
+		queue.newOffer();
+		CHECK(!queue.result(both));
+		const auto last = queue.push("text");
+		queue.finish(true);
+		CHECK(queue.result(last) == true);
+		queue.clear();
+		CHECK(!queue.result(last));
 	}
 
 	/* a newer offer while somebody waits: the old picture is not the new offer's */

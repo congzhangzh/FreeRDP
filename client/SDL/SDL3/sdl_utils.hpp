@@ -77,6 +77,8 @@ enum
 	/* the server told a new screen list: the windows of /server-screens:...,windows take
 	 * their names from it */
 	SDL_EVENT_USER_SCREENS,
+	/* wakes the event loop inside of a paste (sdl_run_while): there is news for the clipboard */
+	SDL_EVENT_USER_CLIPBOARD,
 	SDL_EVENT_USER_CERT_DIALOG,
 	SDL_EVENT_USER_SHOW_DIALOG,
 	SDL_EVENT_USER_AUTH_DIALOG,

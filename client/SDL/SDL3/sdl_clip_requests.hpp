@@ -20,6 +20,8 @@
 
 #include <cstdint>
 #include <list>
+#include <map>
+#include <optional>
 #include <utility>
 
 /** A Format Data Response does not say which request it answers: the server answers them in order
@@ -78,14 +80,14 @@ template <typename Request> class ClipRequestQueue
 		}
 	}
 
-	/** The same is asked again (the user pastes once more) while a given up request's answer is
-	 * still on its way: wait for that one, do not fetch it twice.
+	/** The same is asked again (the user pastes once more, or a second program pastes) while the
+	 * answer is still on its way: wait for that one, do not fetch it twice.
 	 * @return its id, 0: there is none, send a request */
 	template <typename Same> [[nodiscard]] Id revive(Same same)
 	{
 		for (auto& entry : _entries)
 		{
-			if (entry.givenUp && (entry.offer == _offer) && same(entry.request))
+			if ((entry.offer == _offer) && same(entry.request))
 			{
 				entry.givenUp = false;
 				return entry.id;
@@ -99,6 +101,24 @@ template <typename Request> class ClipRequestQueue
 	void newOffer()
 	{
 		_offer++;
+		_results.clear();
+	}
+
+	/** front()'s answer is here: takes the request out and keeps how it went for all who wait for
+	 * it, in whatever order they look */
+	void finish(bool success)
+	{
+		_results[_entries.front().id] = success;
+		_entries.pop_front();
+	}
+
+	/** how it went, nothing: no answer yet (or the server offers something else now) */
+	[[nodiscard]] std::optional<bool> result(Id id) const
+	{
+		const auto it = _results.find(id);
+		if (it == _results.end())
+			return std::nullopt;
+		return it->second;
 	}
 
 	enum class Answer
@@ -126,6 +146,7 @@ template <typename Request> class ClipRequestQueue
 	void clear()
 	{
 		_entries.clear();
+		_results.clear();
 	}
 
   private:
@@ -137,7 +158,8 @@ template <typename Request> class ClipRequestQueue
 		bool givenUp;
 		uint64_t since;
 	};
-	std::list<Entry> _entries; /* a ClipRequest can not be assigned */
+	std::list<Entry> _entries;   /* a ClipRequest can not be assigned */
+	std::map<Id, bool> _results; /* of this offer */
 	Id _last = 0;
 	uint64_t _offer = 0;
 };

@@ -56,6 +56,12 @@ namespace sdl::stall
 			_step = name;
 		}
 
+		/** This long the thread did handle events, in a loop inside of the event it watches */
+		void exclude(Clock::duration time)
+		{
+			_start += time;
+		}
+
 		/** "5300 ms, longest step: present 5200 ms", empty if it was not over @p limit */
 		[[nodiscard]] std::string blocked(Clock::duration limit = LIMIT,
 		                                  Clock::time_point now = Clock::now()) const
@@ -93,6 +99,29 @@ namespace sdl::stall
 		Watch* _outer;
 		const char* _step = nullptr;
 		Clock::duration _longest{};
+	};
+
+	/** An event loop inside of an event: its time blocks no window, its own events are watched one
+	 * by one. */
+	class Loop
+	{
+	  public:
+		Loop() : _watch(Watch::current()), _start(Clock::now())
+		{
+		}
+		~Loop()
+		{
+			if (_watch)
+				_watch->exclude(Clock::now() - _start);
+		}
+		Loop(const Loop&) = delete;
+		Loop(Loop&&) = delete;
+		Loop& operator=(const Loop&) = delete;
+		Loop& operator=(Loop&&) = delete;
+
+	  private:
+		Watch* _watch;
+		Clock::time_point _start;
 	};
 
 	/** One step that can block, for the watch of this thread (none: it costs two loads). It names

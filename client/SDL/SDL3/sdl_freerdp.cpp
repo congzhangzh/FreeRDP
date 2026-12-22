@@ -206,20 +206,285 @@ class EventWatch
 	sdl::stall::Watch _watch;
 };
 
+/* SDL's thread is in the wait below, not in the middle of handling an event: SDL takes events there
+ * too (SDL_SyncWindow, a dialog) */
+static bool s_waits = false;
+
 /* The next event is there, and the session goes on. The wait takes up to a second by itself.
  * Longer: the system's own messages, which SDL handles in there (a window moved by its title bar
  * too), or the computer slept. */
-[[nodiscard]] static bool waitForEvent(SdlContext* sdl)
+[[nodiscard]] static bool waitForEvent(SdlContext* sdl, std::chrono::milliseconds timeout)
 {
-	constexpr std::chrono::milliseconds timeout{ 1000 };
 	const sdl::stall::Watch watch;
+	s_waits = true;
 	const bool got =
 	    !sdl->shallAbort() && SDL_WaitEventTimeout(nullptr, static_cast<Sint32>(timeout.count()));
+	s_waits = false;
 	const auto blocked = watch.blocked(timeout + sdl::stall::LIMIT);
 	if (!blocked.empty())
 		WLog_Print(sdl->getWLog(), WLOG_WARN,
 		           "the window thread was blocked in the wait for events for %s", blocked.c_str());
 	return got;
+}
+
+/* Takes the next event out of SDL's queue and handles it. Throws ErrorMsg. */
+static void handleNextEvent(SdlContext* sdl)
+{
+	/* Only poll standard SDL events and SDL_EVENT_USERS meant to create
+	 * dialogs. do not process the dialog return value events here.
+	 */
+	SDL_Event windowEvent = {};
+	const int prc =
+	    SDL_PeepEvents(&windowEvent, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_USER_RETRY_DIALOG);
+	if (prc < 0)
+	{
+		if (sdl_log_error(prc, sdl->getWLog(), "SDL_PeepEvents"))
+			return;
+	}
+
+	WLog_Print(sdl->getWLog(), WLOG_TRACE, "got event %s [0x%08" PRIx32 "]",
+	           sdl::utils::toString(windowEvent.type).c_str(), windowEvent.type);
+	/* The connection dialog paints on window events, so let it see them even
+	 * after the session is gone: it may still show an error message. */
+	const EventWatch watch(sdl, windowEvent.type);
+	if (sdl->getDialog().handleEvent(windowEvent))
+		return;
+
+	/* Still handle a quit, it cancels the session */
+	if (sdl->shallAbort(true) && (windowEvent.type != SDL_EVENT_QUIT))
+		return;
+
+	if (!sdl->handleEvent(windowEvent))
+		throw ErrorMsg{ -1, windowEvent.type, "sdl->handleEvent" };
+
+	switch (windowEvent.type)
+	{
+		case SDL_EVENT_QUIT:
+			std::ignore = sdl->abortConnect();
+			break;
+		case SDL_EVENT_USER_CERT_DIALOG:
+		{
+			SDLConnectionDialogHider hider(sdl);
+			auto title = static_cast<const char*>(windowEvent.user.data1);
+			auto msg = static_cast<const char*>(windowEvent.user.data2);
+			if (!sdl_cert_dialog_show(title, msg))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl_cert_dialog_show" };
+		}
+		break;
+		case SDL_EVENT_USER_SHOW_DIALOG:
+		{
+			SDLConnectionDialogHider hider(sdl);
+			auto title = static_cast<const char*>(windowEvent.user.data1);
+			auto msg = static_cast<const char*>(windowEvent.user.data2);
+			if (!sdl_message_dialog_show(title, msg, windowEvent.user.code))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl_message_dialog_show" };
+		}
+		break;
+		case SDL_EVENT_USER_SCARD_DIALOG:
+		{
+			SDLConnectionDialogHider hider(sdl);
+			auto title = static_cast<const char*>(windowEvent.user.data1);
+			auto msg = static_cast<const char**>(windowEvent.user.data2);
+			if (!sdl_scard_dialog_show(title, windowEvent.user.code, msg))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl_scard_dialog_show" };
+		}
+		break;
+		case SDL_EVENT_USER_AUTH_DIALOG:
+		{
+			SDLConnectionDialogHider hider(sdl);
+			if (!sdl_auth_dialog_show(
+			        reinterpret_cast<const SDL_UserAuthArg*>(windowEvent.padding)))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl_auth_dialog_show" };
+		}
+		break;
+		case SDL_EVENT_USER_UPDATE:
+		{
+			/* before the drain: a batch pushed from now on asks for a new event */
+			sdl->updateTaken();
+			std::vector<SDL_Rect> rectangles;
+			std::vector<SDL_Rect> cur;
+			do
+			{
+				cur = sdl->pop();
+				rectangles.insert(rectangles.end(), cur.begin(), cur.end());
+			} while (!cur.empty());
+
+			const auto passStart = std::chrono::steady_clock::now();
+			sdl->drainGpuVideo();
+			if (!sdl->drawToWindows(rectangles))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
+			const auto drawn = std::chrono::steady_clock::now();
+
+			/* geometry updates come with the session updates, not with the
+			 * renderers' frames */
+			if (sdl->hasRenderers() && !sdl->presentRenderers())
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->presentRenderers" };
+
+			/* a slow pass caps the frame rate: where its time goes */
+			const auto ms = [](auto d)
+			{ return std::chrono::duration_cast<std::chrono::milliseconds>(d).count(); };
+			const auto total = ms(std::chrono::steady_clock::now() - passStart);
+			if (total >= 50)
+				WLog_Print(sdl->getWLog(), WLOG_DEBUG,
+				           "update pass: %" PRIuz " rects, %lld ms (draw %lld ms, "
+				           "renderers %lld ms)",
+				           rectangles.size(), static_cast<long long>(total),
+				           static_cast<long long>(ms(drawn - passStart)),
+				           static_cast<long long>(total - ms(drawn - passStart)));
+		}
+		break;
+		case SDL_EVENT_USER_WINDOW_INFO:
+			sdl->flushWindowInfo();
+			break;
+		case SDL_EVENT_USER_RENDERER:
+			if (!sdl->presentRenderers())
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->presentRenderers" };
+			break;
+		case SDL_EVENT_USER_OVERLAY:
+			if (!sdl->updateOverlay())
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->updateOverlay" };
+			break;
+		case SDL_EVENT_USER_TOPBAR:
+			sdl->topBarTick();
+			break;
+		case SDL_EVENT_USER_SLOW_LINK:
+			sdl->slowLink(static_cast<uint32_t>(windowEvent.user.code));
+			break;
+		case SDL_EVENT_USER_FINGERS:
+			if (!sdl->fingerTick())
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->fingerTick" };
+			break;
+		case SDL_EVENT_USER_KEYROW:
+			if (!sdl->keyRowTouch(static_cast<size_t>(windowEvent.user.code / 2),
+			                      (windowEvent.user.code % 2) != 0))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->keyRowTouch" };
+			break;
+		case SDL_EVENT_USER_KEYBOARD:
+			if (!sdl->keyboardCovers(windowEvent.user.code))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->keyboardCovers" };
+			break;
+		case SDL_EVENT_USER_MOUSE:
+			if (!sdl->mouseTold(windowEvent.user))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->mouseTold" };
+			break;
+		case SDL_EVENT_USER_SCREENS:
+			sdl->screenListChanged();
+			break;
+		case SDL_EVENT_USER_DISPLAY_LAYOUT:
+			/* a layout not sent is sent by the next check, as before */
+			if (!sdl->getDisplayChannelContext().handleLayoutEvent(windowEvent.user.code))
+				WLog_Print(sdl->getWLog(), WLOG_TRACE, "display layout not sent");
+			break;
+		case SDL_EVENT_USER_SERVER_LAYOUT:
+			sdl->takeServerLayout();
+			break;
+		case SDL_EVENT_USER_CREATE_WINDOWS:
+		{
+			auto ctx = static_cast<SdlContext*>(windowEvent.user.data1);
+			if (!ctx->createWindows())
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->createWindows" };
+		}
+		break;
+		case SDL_EVENT_USER_WINDOW_RESIZEABLE:
+		{
+			auto window = static_cast<SdlWindow*>(windowEvent.user.data1);
+			const bool use = windowEvent.user.code != 0;
+			if (window)
+				window->resizeable(use);
+		}
+		break;
+		case SDL_EVENT_USER_WINDOW_FULLSCREEN:
+		{
+			auto window = static_cast<SdlWindow*>(windowEvent.user.data1);
+			const bool enter = windowEvent.user.code != 0;
+			const bool forceOriginalDisplay = windowEvent.user.data2 != nullptr;
+			if (window)
+				window->fullscreen(enter, forceOriginalDisplay);
+			else
+				sdl->multimonFullscreen(enter, forceOriginalDisplay);
+			/* a full screen change shows the bar, hidden again 3 s later; SDL's
+			 * own events (sdl_disp.cpp) show it too, for one the window manager
+			 * made */
+			sdl->topBarReveal();
+		}
+		break;
+		case SDL_EVENT_USER_WINDOW_MINIMIZE:
+			if (!sdl->minimizeAllWindows())
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->minimizeAllWindows" };
+			break;
+		case SDL_EVENT_USER_POINTER_NULL:
+			if (!sdl->setCursor(SdlContext::CURSOR_NULL))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
+			break;
+		case SDL_EVENT_USER_POINTER_DEFAULT:
+			if (!sdl->setCursor(SdlContext::CURSOR_DEFAULT))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
+			break;
+		case SDL_EVENT_USER_POINTER_POSITION:
+		{
+			const auto x = static_cast<INT32>(reinterpret_cast<uintptr_t>(windowEvent.user.data1));
+			const auto y = static_cast<INT32>(reinterpret_cast<uintptr_t>(windowEvent.user.data2));
+			if (!sdl->moveMouseTo({ static_cast<float>(x) * 1.0f, static_cast<float>(y) * 1.0f }))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->moveMouseTo" };
+		}
+		break;
+		case SDL_EVENT_USER_POINTER_SET:
+			if (!sdl->setCursor(static_cast<rdpPointer*>(windowEvent.user.data1)))
+				throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
+			break;
+		case SDL_EVENT_USER_RAIL_MOVE:
+		{
+			const auto id =
+			    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(windowEvent.user.data1));
+			const auto moveType = static_cast<uint16_t>(windowEvent.user.code);
+			sdl->getRailChannelContext().handleLocalMoveRequested(id, moveType);
+		}
+		break;
+		case SDL_EVENT_USER_QUIT:
+		default:
+			break;
+	}
+}
+
+/* What failed in sdl_run_while(): SDL's own code is between it and sdl_run(), no exception may
+ * cross that */
+static std::unique_ptr<ErrorMsg> s_failed;
+static size_t s_loops = 0;
+
+bool sdl_can_run_while()
+{
+	/* each program that pastes while the others wait is one loop more on the stack */
+	constexpr size_t MAX = 8;
+	return SDL_IsMainThread() && s_waits && !s_failed && (s_loops < MAX);
+}
+
+bool sdl_run_while(SdlContext* sdl, const std::function<bool()>& waiting, Uint64 ms)
+{
+	WINPR_ASSERT(sdl);
+	constexpr Uint64 slice = 250;
+	const sdl::stall::Loop loop;
+	const Uint64 start = SDL_GetTicks();
+
+	s_loops++;
+	s_waits = false;
+	try
+	{
+		while (waiting() && !s_failed && !sdl->shallAbort(true))
+		{
+			const Uint64 passed = SDL_GetTicks() - start;
+			if (passed >= ms)
+				break;
+			if (waitForEvent(sdl, std::chrono::milliseconds(std::min(slice, ms - passed))))
+				handleNextEvent(sdl);
+		}
+	}
+	catch (const ErrorMsg& msg)
+	{
+		s_failed = std::make_unique<ErrorMsg>(msg);
+	}
+	s_loops--;
+	s_waits = true; /* back in the wait that called us */
+	return !s_failed && !sdl->shallAbort(true);
 }
 
 [[nodiscard]] static int sdl_run(SdlContext* sdl)
@@ -231,229 +496,14 @@ class EventWatch
 	{
 		while (!sdl->shallAbort())
 		{
-			SDL_Event windowEvent = {};
-			while (waitForEvent(sdl))
+			while (waitForEvent(sdl, std::chrono::milliseconds(1000)))
 			{
-				/* Only poll standard SDL events and SDL_EVENT_USERS meant to create
-				 * dialogs. do not process the dialog return value events here.
-				 */
-				const int prc = SDL_PeepEvents(&windowEvent, 1, SDL_GETEVENT, SDL_EVENT_FIRST,
-				                               SDL_EVENT_USER_RETRY_DIALOG);
-				if (prc < 0)
-				{
-					if (sdl_log_error(prc, sdl->getWLog(), "SDL_PeepEvents"))
-						continue;
-				}
-
-				WLog_Print(sdl->getWLog(), WLOG_TRACE, "got event %s [0x%08" PRIx32 "]",
-				           sdl::utils::toString(windowEvent.type).c_str(), windowEvent.type);
-				/* The connection dialog paints on window events, so let it see them even
-				 * after the session is gone: it may still show an error message. */
-				const EventWatch watch(sdl, windowEvent.type);
-				if (sdl->getDialog().handleEvent(windowEvent))
-					continue;
-
-				/* Still handle a quit, it cancels the session */
-				if (sdl->shallAbort(true) && (windowEvent.type != SDL_EVENT_QUIT))
-					continue;
-
-				if (!sdl->handleEvent(windowEvent))
-					throw ErrorMsg{ -1, windowEvent.type, "sdl->handleEvent" };
-
-				switch (windowEvent.type)
-				{
-					case SDL_EVENT_QUIT:
-						std::ignore = sdl->abortConnect();
-						break;
-					case SDL_EVENT_USER_CERT_DIALOG:
-					{
-						SDLConnectionDialogHider hider(sdl);
-						auto title = static_cast<const char*>(windowEvent.user.data1);
-						auto msg = static_cast<const char*>(windowEvent.user.data2);
-						if (!sdl_cert_dialog_show(title, msg))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl_cert_dialog_show" };
-					}
+				if (s_failed)
 					break;
-					case SDL_EVENT_USER_SHOW_DIALOG:
-					{
-						SDLConnectionDialogHider hider(sdl);
-						auto title = static_cast<const char*>(windowEvent.user.data1);
-						auto msg = static_cast<const char*>(windowEvent.user.data2);
-						if (!sdl_message_dialog_show(title, msg, windowEvent.user.code))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl_message_dialog_show" };
-					}
-					break;
-					case SDL_EVENT_USER_SCARD_DIALOG:
-					{
-						SDLConnectionDialogHider hider(sdl);
-						auto title = static_cast<const char*>(windowEvent.user.data1);
-						auto msg = static_cast<const char**>(windowEvent.user.data2);
-						if (!sdl_scard_dialog_show(title, windowEvent.user.code, msg))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl_scard_dialog_show" };
-					}
-					break;
-					case SDL_EVENT_USER_AUTH_DIALOG:
-					{
-						SDLConnectionDialogHider hider(sdl);
-						if (!sdl_auth_dialog_show(
-						        reinterpret_cast<const SDL_UserAuthArg*>(windowEvent.padding)))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl_auth_dialog_show" };
-					}
-					break;
-					case SDL_EVENT_USER_UPDATE:
-					{
-						/* before the drain: a batch pushed from now on asks for a new event */
-						sdl->updateTaken();
-						std::vector<SDL_Rect> rectangles;
-						std::vector<SDL_Rect> cur;
-						do
-						{
-							cur = sdl->pop();
-							rectangles.insert(rectangles.end(), cur.begin(), cur.end());
-						} while (!cur.empty());
-
-						const auto passStart = std::chrono::steady_clock::now();
-						sdl->drainGpuVideo();
-						if (!sdl->drawToWindows(rectangles))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
-						const auto drawn = std::chrono::steady_clock::now();
-
-						/* geometry updates come with the session updates, not with the
-						 * renderers' frames */
-						if (sdl->hasRenderers() && !sdl->presentRenderers())
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->presentRenderers" };
-
-						/* a slow pass caps the frame rate: where its time goes */
-						const auto ms = [](auto d)
-						{
-							return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
-						};
-						const auto total = ms(std::chrono::steady_clock::now() - passStart);
-						if (total >= 50)
-							WLog_Print(sdl->getWLog(), WLOG_DEBUG,
-							           "update pass: %" PRIuz " rects, %lld ms (draw %lld ms, "
-							           "renderers %lld ms)",
-							           rectangles.size(), static_cast<long long>(total),
-							           static_cast<long long>(ms(drawn - passStart)),
-							           static_cast<long long>(total - ms(drawn - passStart)));
-					}
-					break;
-					case SDL_EVENT_USER_WINDOW_INFO:
-						sdl->flushWindowInfo();
-						break;
-					case SDL_EVENT_USER_RENDERER:
-						if (!sdl->presentRenderers())
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->presentRenderers" };
-						break;
-					case SDL_EVENT_USER_OVERLAY:
-						if (!sdl->updateOverlay())
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->updateOverlay" };
-						break;
-					case SDL_EVENT_USER_TOPBAR:
-						sdl->topBarTick();
-						break;
-					case SDL_EVENT_USER_SLOW_LINK:
-						sdl->slowLink(static_cast<uint32_t>(windowEvent.user.code));
-						break;
-					case SDL_EVENT_USER_FINGERS:
-						if (!sdl->fingerTick())
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->fingerTick" };
-						break;
-					case SDL_EVENT_USER_KEYROW:
-						if (!sdl->keyRowTouch(static_cast<size_t>(windowEvent.user.code / 2),
-						                      (windowEvent.user.code % 2) != 0))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->keyRowTouch" };
-						break;
-					case SDL_EVENT_USER_KEYBOARD:
-						if (!sdl->keyboardCovers(windowEvent.user.code))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->keyboardCovers" };
-						break;
-					case SDL_EVENT_USER_MOUSE:
-						if (!sdl->mouseTold(windowEvent.user))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->mouseTold" };
-						break;
-					case SDL_EVENT_USER_SCREENS:
-						sdl->screenListChanged();
-						break;
-					case SDL_EVENT_USER_DISPLAY_LAYOUT:
-						/* a layout not sent is sent by the next check, as before */
-						if (!sdl->getDisplayChannelContext().handleLayoutEvent(
-						        windowEvent.user.code))
-							WLog_Print(sdl->getWLog(), WLOG_TRACE, "display layout not sent");
-						break;
-					case SDL_EVENT_USER_SERVER_LAYOUT:
-						sdl->takeServerLayout();
-						break;
-					case SDL_EVENT_USER_CREATE_WINDOWS:
-					{
-						auto ctx = static_cast<SdlContext*>(windowEvent.user.data1);
-						if (!ctx->createWindows())
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->createWindows" };
-					}
-					break;
-					case SDL_EVENT_USER_WINDOW_RESIZEABLE:
-					{
-						auto window = static_cast<SdlWindow*>(windowEvent.user.data1);
-						const bool use = windowEvent.user.code != 0;
-						if (window)
-							window->resizeable(use);
-					}
-					break;
-					case SDL_EVENT_USER_WINDOW_FULLSCREEN:
-					{
-						auto window = static_cast<SdlWindow*>(windowEvent.user.data1);
-						const bool enter = windowEvent.user.code != 0;
-						const bool forceOriginalDisplay = windowEvent.user.data2 != nullptr;
-						if (window)
-							window->fullscreen(enter, forceOriginalDisplay);
-						else
-							sdl->multimonFullscreen(enter, forceOriginalDisplay);
-						/* a full screen change shows the bar, hidden again 3 s later; SDL's
-						 * own events (sdl_disp.cpp) show it too, for one the window manager
-						 * made */
-						sdl->topBarReveal();
-					}
-					break;
-					case SDL_EVENT_USER_WINDOW_MINIMIZE:
-						if (!sdl->minimizeAllWindows())
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->minimizeAllWindows" };
-						break;
-					case SDL_EVENT_USER_POINTER_NULL:
-						if (!sdl->setCursor(SdlContext::CURSOR_NULL))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
-						break;
-					case SDL_EVENT_USER_POINTER_DEFAULT:
-						if (!sdl->setCursor(SdlContext::CURSOR_DEFAULT))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
-						break;
-					case SDL_EVENT_USER_POINTER_POSITION:
-					{
-						const auto x =
-						    static_cast<INT32>(reinterpret_cast<uintptr_t>(windowEvent.user.data1));
-						const auto y =
-						    static_cast<INT32>(reinterpret_cast<uintptr_t>(windowEvent.user.data2));
-						if (!sdl->moveMouseTo(
-						        { static_cast<float>(x) * 1.0f, static_cast<float>(y) * 1.0f }))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->moveMouseTo" };
-					}
-					break;
-					case SDL_EVENT_USER_POINTER_SET:
-						if (!sdl->setCursor(static_cast<rdpPointer*>(windowEvent.user.data1)))
-							throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
-						break;
-					case SDL_EVENT_USER_RAIL_MOVE:
-					{
-						const auto id = static_cast<uint32_t>(
-						    reinterpret_cast<uintptr_t>(windowEvent.user.data1));
-						const auto moveType = static_cast<uint16_t>(windowEvent.user.code);
-						sdl->getRailChannelContext().handleLocalMoveRequested(id, moveType);
-					}
-					break;
-					case SDL_EVENT_USER_QUIT:
-					default:
-						break;
-				}
+				handleNextEvent(sdl);
 			}
+			if (s_failed)
+				throw ErrorMsg(*s_failed);
 		}
 		rc = 1;
 	}
