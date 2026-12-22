@@ -36,6 +36,7 @@
 
 #include "shadow_usb.h"
 #include "shadow_usb_desc.h"
+#include "shadow_usb_hold.h"
 #include "../shadow_usb_helper.h"
 #include "../shadow_client.h"
 
@@ -120,6 +121,7 @@ typedef struct
 
 typedef struct
 {
+	const void* owner; /* its session's UsbClient */
 	UINT32 UsbDevice;
 	UINT16 vid;
 	UINT16 pid;
@@ -127,6 +129,10 @@ typedef struct
 	HANDLE sockEvent;
 	int port;
 	BOOL attached;
+	BOOL highSpeed;
+	BOOL held;        /* in g_usb.holds */
+	UINT64 waitSince; /* another session holds the same device: not plugged in yet */
+	BOOL waitTold;
 	wStream* rx;
 	wArrayList* pending; /* UsbPending* */
 	BYTE* configs[8];    /* full configuration descriptors as read, by bConfigurationValue 1..8 */
@@ -161,6 +167,7 @@ static struct
 	CRITICAL_SECTION lock;
 	BOOL initialized;
 	wArrayList* clients; /* UsbClient* */
+	wArrayList* holds;   /* ShadowUsbHold*: what is plugged in, for all sessions */
 } g_usb;
 
 static BOOL usb_global(void)
@@ -170,7 +177,8 @@ static BOOL usb_global(void)
 	if (!InitializeCriticalSectionAndSpinCount(&g_usb.lock, 4000))
 		return FALSE;
 	g_usb.clients = ArrayList_New(TRUE);
-	if (!g_usb.clients)
+	g_usb.holds = ArrayList_New(FALSE); /* under the lock */
+	if (!g_usb.clients || !g_usb.holds)
 		return FALSE;
 	g_usb.initialized = TRUE;
 	return TRUE;
@@ -329,7 +337,16 @@ static void usb_access_reason(char* why, size_t size, const char* path, int err)
 		(void)_snprintf(why, size, "this server may not write %s (%s)", path, strerror(err));
 }
 
-static BOOL vhci_attach(UsbClient* uc, ShadowUsbDevice* dev, BOOL highSpeed)
+/* FALSE while another session has the same device plugged in */
+static BOOL device_hold(ShadowUsbDevice* dev)
+{
+	EnterCriticalSection(&g_usb.lock);
+	dev->held = shadow_usb_hold_take(g_usb.holds, dev->owner, dev->vid, dev->pid);
+	LeaveCriticalSection(&g_usb.lock);
+	return dev->held;
+}
+
+static BOOL vhci_attach(UsbClient* uc, ShadowUsbDevice* dev)
 {
 	int sv[2] = { -1, -1 };
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
@@ -338,7 +355,7 @@ static BOOL vhci_attach(UsbClient* uc, ShadowUsbDevice* dev, BOOL highSpeed)
 		return FALSE;
 	}
 
-	const int speed = highSpeed ? USBIP_SPEED_HIGH : USBIP_SPEED_FULL;
+	const int speed = dev->highSpeed ? USBIP_SPEED_HIGH : USBIP_SPEED_FULL;
 	int port = -1;
 	if (uc->helper[0])
 	{
@@ -402,6 +419,13 @@ static void device_free(void* obj)
 		(void)CloseHandle(dev->sockEvent);
 	if (dev->sock >= 0)
 		(void)close(dev->sock);
+	/* unplugged, its socket closed: a session that waits for it may plug it in */
+	if (dev->held)
+	{
+		EnterCriticalSection(&g_usb.lock);
+		shadow_usb_hold_drop(g_usb.holds, dev->owner, dev->vid, dev->pid);
+		LeaveCriticalSection(&g_usb.lock);
+	}
 	Stream_Free(dev->rx, TRUE);
 	ArrayList_Free(dev->pending);
 	for (size_t i = 0; i < ARRAYSIZE(dev->configs); i++)
@@ -766,6 +790,8 @@ static BOOL on_device_added(UrbdrcServerContext* context, const URBDRC_SERVER_DE
 	if (!dev)
 		return FALSE;
 	dev->sock = -1;
+	dev->owner = uc;
+	dev->highSpeed = device->HighSpeed;
 	dev->UsbDevice = device->UsbDevice;
 	dev->vid = device->VendorId;
 	dev->pid = device->ProductId;
@@ -777,7 +803,14 @@ static BOOL on_device_added(UrbdrcServerContext* context, const URBDRC_SERVER_DE
 		wObject* obj = ArrayList_Object(dev->pending);
 		obj->fnObjectFree = free;
 	}
-	if (!vhci_attach(uc, dev, device->HighSpeed))
+	if (!device_hold(dev))
+	{
+		dev->waitSince = GetTickCount64();
+		WLog_INFO(TAG,
+		          "device %04" PRIx16 ":%04" PRIx16 " waits: another session has it plugged in",
+		          dev->vid, dev->pid);
+	}
+	else if (!vhci_attach(uc, dev))
 		goto fail;
 	if (!ArrayList_Append(uc->devices, dev))
 	{
@@ -958,6 +991,56 @@ static BOOL disk_checks(UsbClient* uc)
 	return pending;
 }
 
+/* Devices that wait for another session to let go of the same one: plugged in once it has, given
+ * back to the client after a minute. A device or session that goes takes its wait with it.
+ * Returns TRUE while one waits. */
+static BOOL waiting_devices(UsbClient* uc)
+{
+	BOOL waiting = FALSE;
+	for (size_t i = ArrayList_Count(uc->devices); i > 0; i--)
+	{
+		ShadowUsbDevice* dev = ArrayList_GetItem(uc->devices, i - 1);
+		if (!dev || !dev->waitSince)
+			continue;
+		const UINT64 waited = GetTickCount64() - dev->waitSince;
+		if (device_hold(dev))
+		{
+			WLog_INFO(TAG,
+			          "device %04" PRIx16 ":%04" PRIx16 ": the other session let it go after "
+			          "%" PRIu64 " ms",
+			          dev->vid, dev->pid, waited);
+			dev->waitSince = 0;
+			if (!vhci_attach(uc, dev)) /* frees dev */
+				(void)urbdrc_server_retract(uc->urbdrc, dev->UsbDevice,
+				                            URBDRC_RETRACT_BLOCKED_BY_POLICY);
+			continue;
+		}
+		switch (shadow_usb_wait(waited, dev->waitTold))
+		{
+			case SHADOW_USB_WAIT_TELL:
+				dev->waitTold = TRUE;
+				shadow_client_notice(uc->client, ASTATS_NOTICE_USB,
+				                     "Your USB device comes back in a moment.");
+				break;
+			case SHADOW_USB_WAIT_END:
+				WLog_WARN(TAG,
+				          "device %04" PRIx16 ":%04" PRIx16 " refused: another session still has "
+				          "it plugged in after %" PRIu64 " ms",
+				          dev->vid, dev->pid, waited);
+				shadow_client_notice(uc->client, ASTATS_NOTICE_USB,
+				                     "This USB device is in use in another session.");
+				(void)urbdrc_server_retract(uc->urbdrc, dev->UsbDevice, /* frees dev */
+				                            URBDRC_RETRACT_BLOCKED_BY_POLICY);
+				continue;
+			case SHADOW_USB_WAIT_ON:
+			default:
+				break;
+		}
+		waiting = TRUE;
+	}
+	return waiting;
+}
+
 static DWORD WINAPI usb_thread(LPVOID arg)
 {
 	UsbClient* uc = arg;
@@ -971,6 +1054,7 @@ static DWORD WINAPI usb_thread(LPVOID arg)
 
 	for (;;)
 	{
+		const BOOL waiting = waiting_devices(uc); /* may plug in: before the handles */
 		HANDLE handles[MAXIMUM_WAIT_OBJECTS] = WINPR_C_ARRAY_INIT;
 		DWORD n = 0;
 		handles[n++] = uc->stop;
@@ -985,6 +1069,7 @@ static DWORD WINAPI usb_thread(LPVOID arg)
 
 		const BOOL checking = disk_checks(uc);
 		const DWORD timeout = urbdrc_server_is_pending(uc->urbdrc) ? 100
+		                      : waiting                            ? SHADOW_USB_WAIT_POLL_MS
 		                      : checking                           ? DISK_CHECK_POLL_MS
 		                                                           : 1000;
 		const DWORD rc = WaitForMultipleObjects(n, handles, FALSE, timeout);
@@ -1002,7 +1087,8 @@ static DWORD WINAPI usb_thread(LPVOID arg)
 		for (size_t i = ArrayList_Count(uc->devices); i > 0; i--)
 		{
 			ShadowUsbDevice* dev = ArrayList_GetItem(uc->devices, i - 1);
-			if (!dev || (WaitForSingleObject(dev->sockEvent, 0) != WAIT_OBJECT_0))
+			if (!dev || !dev->sockEvent ||
+			    (WaitForSingleObject(dev->sockEvent, 0) != WAIT_OBJECT_0))
 				continue;
 			if (!device_read(uc, dev))
 			{

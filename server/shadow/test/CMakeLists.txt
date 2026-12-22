@@ -33,6 +33,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowLarge.c
     TestShadowAutodetect.c
     TestShadowUsbDescriptor.c
+    TestShadowUsbHold.c
     TestShadowCertFiles.c
     TestShadowX11Wheel.c
     TestShadowQuality.c
