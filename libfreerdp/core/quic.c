@@ -164,7 +164,7 @@ struct rdp_quic_conn
 	BOOL queued; /* server: handed to the accept queue */
 	BOOL closed;
 	BOOL appClosed;
-	BOOL relayed;          /* server: came through a session manager's relay (udpother.h) */
+	BOOL relayed;          /* server: came through a session manager, any user's (udpother.h) */
 	UINT64 closeError;     /* the application error code our CONNECTION_CLOSE carries, 0 none */
 	UINT64 peerCloseError; /* the application error code the peer closed with, 0 none */
 	BOOL h3;               /* server: a browser over WebTransport, set before sid */
@@ -197,6 +197,7 @@ struct quic_engine
 	/* server: datagrams come and go through a relay socket (udpother.h), not a UDP socket of
 	 * its own; relayClosed (written under lock) once its other end closed */
 	BOOL relay;
+	BOOL manager; /* the relay is a session manager's, not this server's own UDP listener */
 	BOOL relayClosed;
 	UINT32 softErrors; /* client: socket errors carried through once the connection was up */
 	quicCc cc;         /* server: for the clients that name none; client: its own */
@@ -487,7 +488,7 @@ static rdpQuicConn* quic_conn_new(quicEngine* engine)
 		return nullptr;
 	c->refs = 1; /* the engine's */
 	c->engine = engine;
-	c->relayed = engine ? engine->relay : FALSE;
+	c->relayed = engine ? engine->manager : FALSE;
 	c->sid = -1;
 	c->peerCc = -1;
 	c->wtConnect = -1;
@@ -2825,13 +2826,15 @@ static rdpQuicListener* quic_listener_alloc(const rdpSettings* settings)
 	return listener;
 }
 
-rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings, const BYTE* resetKey)
+rdpQuicListener* quic_listener_new_relay(int fd, BOOL manager, const rdpSettings* settings,
+                                         const BYTE* resetKey)
 {
 	rdpQuicListener* listener = quic_listener_alloc(settings);
 	if (!listener)
 		return nullptr;
 	quicEngine* e = listener->engine;
 	e->relay = TRUE;
+	e->manager = manager;
 	e->sock = (SOCKET)fd;
 	if (resetKey)
 	{

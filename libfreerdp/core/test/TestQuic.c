@@ -1927,6 +1927,13 @@ static int run_one_port(const rdpSettings* settings)
 		    !listener->CheckFileDescriptor(listener))
 			goto out;
 	}
+	/* no session manager here: any user may log in, not only the account the server runs as (root
+	 * for a macOS service: every user would be sent away) */
+	if (sconn && quic_conn_is_relayed(sconn))
+	{
+		(void)fprintf(stderr, "one port: a standalone server takes its client for a relayed one\n");
+		goto out;
+	}
 	server = sconn ? quic_conn_new_layer(sconn, nullptr) : nullptr;
 	if (!server)
 	{
