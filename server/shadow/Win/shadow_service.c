@@ -51,6 +51,7 @@
 #include <winpr/assert.h>
 
 #include "win_sas.h"
+#include "win_stop.h"
 
 #define SERVICE_NAME L"FreeRDPShadow"
 #define SERVICE_DISPLAY L"FreeRDP shadow server"
@@ -59,6 +60,8 @@
 	L"(freerdp-shadow-cli)"
 #define SHADOW_CLI L"freerdp-shadow-cli.exe"
 #define NO_SESSION 0xFFFFFFFF
+/* how long the shadow server has to end when asked, and after that by force */
+#define SHADOW_STOP_MS 5000
 /* the longest path Windows knows, in characters (\\?\ paths) */
 #define LONGEST_PATH 32767
 
@@ -66,6 +69,8 @@ static SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
 static SERVICE_STATUS g_status = WINPR_C_ARRAY_INIT;
 static HANDLE g_stopEvent = nullptr;
 static HANDLE g_sessionEvent = nullptr;
+/* the running shadow server's own stop event (win_stop.h) */
+static HANDLE g_shadowStopEvent = nullptr;
 static WCHAR* g_logDir = nullptr;
 static WCHAR* g_options = nullptr;
 
@@ -340,6 +345,13 @@ static HANDLE start_shadow(DWORD session)
 		free(name);
 	}
 
+	if (g_shadowStopEvent)
+		(void)CloseHandle(g_shadowStopEvent);
+	g_shadowStopEvent = win_shadow_stop_event_new();
+	if (!g_shadowStopEvent)
+		say(L"no stop event, so %ls can only be ended by force: 0x%08lX", SHADOW_CLI,
+		    GetLastError());
+
 	si.cb = sizeof(si);
 	si.lpDesktop = (LPWSTR)L"winsta0\\default";
 	if (!CreateProcessAsUserW(token, exe, line, nullptr, nullptr, FALSE,
@@ -363,17 +375,23 @@ out:
 	return process;
 }
 
+/* asks the server to end, so its clients are told; by force when it has not within SHADOW_STOP_MS
+ */
 static void stop_shadow(HANDLE* process)
 {
 	WINPR_ASSERT(process);
 
 	if (!*process)
 		return;
-	if (WaitForSingleObject(*process, 0) == WAIT_TIMEOUT)
+	if (g_shadowStopEvent && SetEvent(g_shadowStopEvent) &&
+	    (WaitForSingleObject(*process, SHADOW_STOP_MS) == WAIT_OBJECT_0))
+		say(L"%ls ended as asked", SHADOW_CLI);
+	else if (WaitForSingleObject(*process, 0) == WAIT_TIMEOUT)
 	{
+		say(L"%ls did not end as asked: by force", SHADOW_CLI);
 		if (!TerminateProcess(*process, 0))
 			say(L"TerminateProcess(%ls) failed: 0x%08lX", SHADOW_CLI, GetLastError());
-		if (WaitForSingleObject(*process, 5000) != WAIT_OBJECT_0)
+		if (WaitForSingleObject(*process, SHADOW_STOP_MS) != WAIT_OBJECT_0)
 			say(L"%ls did not end within 5 s", SHADOW_CLI);
 	}
 	(void)CloseHandle(*process);
@@ -461,6 +479,9 @@ static void serve(void)
 	}
 
 	stop_shadow(&process);
+	if (g_shadowStopEvent)
+		(void)CloseHandle(g_shadowStopEvent);
+	g_shadowStopEvent = nullptr;
 	if (sasEvent)
 		(void)CloseHandle(sasEvent);
 }
@@ -476,7 +497,8 @@ static void set_state(DWORD state)
 	        ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE)
 	        : 0;
 	g_status.dwWin32ExitCode = NO_ERROR;
-	g_status.dwWaitHint = (state == SERVICE_RUNNING || state == SERVICE_STOPPED) ? 0 : 10000;
+	g_status.dwWaitHint =
+	    (state == SERVICE_RUNNING || state == SERVICE_STOPPED) ? 0 : 3 * SHADOW_STOP_MS;
 	if (!SetServiceStatus(g_statusHandle, &g_status))
 		say(L"SetServiceStatus(%lu) failed: 0x%08lX", state, GetLastError());
 }
@@ -722,7 +744,7 @@ static int uninstall(void)
 			fwprintf(stderr, L"warning: ControlService(stop): 0x%08lX\n", error);
 	}
 	for (int i = 0;
-	     i < 50 && QueryServiceStatus(service, &status) && status.dwCurrentState != SERVICE_STOPPED;
+	     i < 75 && QueryServiceStatus(service, &status) && status.dwCurrentState != SERVICE_STOPPED;
 	     i++)
 		Sleep(200);
 	/* before the service's key goes, with what it kept */
