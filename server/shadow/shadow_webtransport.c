@@ -47,6 +47,10 @@ void shadow_webtransport_check(rdpShadowClient* client)
 	if (!encoder || !server || encoder->webTransportTold ||
 	    !astats_server_context_is_open(encoder->astats))
 		return;
+	/* QUIC is not served (its port is taken, the session manager's relay ended): a page sent there
+	 * would wait for nothing. Told once it is served */
+	if (!server->quicOpen)
+		return;
 	encoder->webTransportTold = TRUE; /* once per connection, said or not */
 
 	const rdpSettings* settings = server->settings;

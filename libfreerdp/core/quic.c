@@ -2012,6 +2012,8 @@ static void quic_engine_receive(quicEngine* e)
 				WLog_WARN(TAG, "the relay for RDP over QUIC closed: no new QUIC connections");
 				EnterCriticalSection(&e->lock);
 				e->relayClosed = TRUE;
+				/* the listener's thread looks: this one is to be dropped */
+				(void)SetEvent(e->acceptEvent);
 				LeaveCriticalSection(&e->lock);
 				return;
 			}

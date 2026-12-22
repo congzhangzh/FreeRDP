@@ -193,6 +193,20 @@ static BOOL quic_survives_restarts(rdpShadowServer* server, UINT16 port)
 		TEST(client_connects(port));
 
 		TEST(sesman_end(&sesman));
+
+		/* the listener's events say so at once: no QUIC to offer, before any next connection */
+		TEST(server->quicOpen);
+		for (int x = 0; server->quicOpen && (x < 10); x++)
+		{
+			HANDLE events[MAXIMUM_WAIT_OBJECTS] = WINPR_C_ARRAY_INIT;
+			const DWORD count =
+			    server->listener->GetEventHandles(server->listener, events, ARRAYSIZE(events));
+			TEST(count > 1);
+			TEST(WaitForMultipleObjects(count, events, FALSE, 5000) != WAIT_TIMEOUT);
+			TEST(server->listener->CheckFileDescriptor(server->listener));
+			shadow_sesman_udp_check_quic(server);
+		}
+		TEST(!server->quicOpen);
 	}
 	return TRUE;
 }
@@ -212,7 +226,9 @@ int TestShadowSesmanQuic(int argc, char* argv[])
 	server->listener = freerdp_listener_new();
 	server->quicSesman = TRUE;
 	if (!server->settings || !server->listener || !set_certificate(server->settings) ||
-	    !freerdp_settings_set_bool(server->settings, FreeRDP_QuicTransport, TRUE))
+	    !freerdp_settings_set_bool(server->settings, FreeRDP_QuicTransport, TRUE) ||
+	    /* a TCP socket too, as a server has: without one the listener has no events */
+	    !server->listener->Open(server->listener, "127.0.0.1", 0))
 		goto out;
 
 	UINT32 r = 0;

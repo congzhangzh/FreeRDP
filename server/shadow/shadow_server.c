@@ -49,6 +49,9 @@
 #include "shadow_encode_floor.h"
 #include "shadow_screens.h"
 #include "shadow.h"
+#if defined(WITH_SHADOW_SESMAN_UDP)
+#include "shadow_sesman_udp.h"
+#endif
 #include "shadow_cert_files.h"
 #include "shadow_gfx_caps.h"
 #include "shadow_stats_ipc.h"
@@ -1612,6 +1615,9 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 				}
 				else
 				{
+#if defined(WITH_SHADOW_SESMAN_UDP)
+					shadow_sesman_udp_check_quic(server);
+#endif
 #ifdef _WIN32
 					Sleep(100); /* FIXME: listener event handles */
 #endif

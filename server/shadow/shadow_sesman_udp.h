@@ -41,6 +41,11 @@ BOOL shadow_sesman_udp_accept(int sockfd, int* ctl, BOOL* controlOnly);
  *  the listener's thread. */
 void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl);
 
+/** /quic:sesman: the session manager that relayed QUIC ended (a restart) and this server did not:
+ *  server->quicOpen is FALSE again, so QUIC is not offered and the next connection claims it.
+ *  Runs on the listener's thread, whose events tell of it. */
+void shadow_sesman_udp_check_quic(rdpShadowServer* server);
+
 /** Sets the peer's UDP hooks: with a control socket, the tunnel's datagrams come through the
  *  session manager (an OfferTunnel hook); without one, writeUnblocked alone, as before.
  *  client->sesmanUdpCtl must be set. */
