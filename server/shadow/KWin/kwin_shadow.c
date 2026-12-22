@@ -1955,7 +1955,7 @@ static BOOL kwin_dispatch(kwinShadowSubsystem* kwin)
 	while (wl_display_prepare_read(kwin->display) != 0)
 	{
 		if (wl_display_dispatch_pending(kwin->display) < 0)
-			break;
+			return FALSE;
 	}
 	(void)wl_display_flush(kwin->display);
 	struct pollfd pfd = { .fd = wl_display_get_fd(kwin->display), .events = POLLIN, .revents = 0 };
