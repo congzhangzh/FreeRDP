@@ -312,7 +312,7 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   add_test(NAME TestSDLMonitorRefresh COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLMonitorRefresh)
   set_property(TARGET TestSDLMonitorRefresh PROPERTY FOLDER "FreeRDP/Client/Test")
 
-  # the connection dialog's notice during the session: never ends it (SDL's offscreen driver)
+  # the connection dialog's notice during the session: never ends it (no display needed)
   add_executable(TestSDLDialogNotice test/TestSDLDialogNotice.cpp)
   target_include_directories(TestSDLDialogNotice PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
   target_link_libraries(TestSDLDialogNotice PRIVATE sdl3-dialogs freerdp-client freerdp winpr)
