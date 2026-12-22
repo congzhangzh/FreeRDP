@@ -42,6 +42,16 @@
 /* who may plug devices in: its members, read from the group database at each device */
 #define SHADOW_USB_GROUP "freerdp-usb"
 
+/* True while the kernel still has the device that was plugged into this port of vhci (vhci-hcd's
+ * sysfs folder), though its status file calls the port free: a reset by the device's driver can
+ * hold it there for seconds. Plug nothing in there: if the same stick came back into the port,
+ * the reset would go on with it, and the old disk with its old mount would live on. */
+bool shadow_usb_port_left(const char* vhci, int port);
+
+/* False when no root hub in vhci's folder covers this port (another kernel, another layout):
+ * shadow_usb_port_left() can't know then and answers "gone". Worth a line in the log, once. */
+bool shadow_usb_port_known(const char* vhci, int port);
+
 /* A connection to the helper at path: the fd, -1 on failure (errno set) */
 int shadow_usb_helper_connect(const char* path);
 

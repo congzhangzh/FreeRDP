@@ -168,6 +168,7 @@ static struct
 	BOOL initialized;
 	wArrayList* clients; /* UsbClient* */
 	wArrayList* holds;   /* ShadowUsbHold*: what is plugged in, for all sessions */
+	BOOL noHubTold;
 } g_usb;
 
 static BOOL usb_global(void)
@@ -209,7 +210,7 @@ static BOOL sysfs_write(const char* dir, const char* file, const char* text)
 	return ok && closed;
 }
 
-/* a free high-speed port (state 004, VDEV_ST_NULL) from the status file */
+/* a free high-speed port (state 004, VDEV_ST_NULL) from the status file, its last device gone */
 static int vhci_free_port(const char* vhci)
 {
 	char path[320] = WINPR_C_ARRAY_INIT;
@@ -229,13 +230,26 @@ static int vhci_free_port(const char* vhci)
 		int state = 0;
 		/* "hs  0000 004 000 00000000 000000 0-0" */
 		if ((sscanf(line, "%7s %d %d", hub, &p, &state) == 3) && (strcmp(hub, "hs") == 0) &&
-		    (state == 4))
+		    (state == 4) && !shadow_usb_port_left(vhci, p))
 		{
 			port = p;
 			break;
 		}
 	}
 	(void)fclose(fp);
+	if ((port >= 0) && !shadow_usb_port_known(vhci, port))
+	{
+		EnterCriticalSection(&g_usb.lock);
+		const BOOL told = g_usb.noHubTold;
+		g_usb.noHubTold = TRUE;
+		LeaveCriticalSection(&g_usb.lock);
+		if (!told)
+			WLog_WARN(
+			    TAG,
+			    "no root hub found for port %d of %s: whether the kernel still has an old device "
+			    "there can't be checked",
+			    port, vhci);
+	}
 	return port;
 }
 

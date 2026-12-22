@@ -83,7 +83,7 @@ void sesman_usb_ready(SesmanUsb* usb, int fd);
 void sesman_usb_close_after_fork(SesmanUsb* usb);
 
 /* "hs" ports for USB/IP speeds up to high, "ss" for super: the first free one (state 004) of
- * <vhci>/status that is not taken, -1 for none */
+ * <vhci>/status that is not taken and whose last device the kernel let go, -1 for none */
 int sesman_usb_free_port(const char* vhci, int speed, const int* taken, size_t count);
 
 #endif /* FREERDP_SERVER_SHADOW_SESMAN_USB_H */

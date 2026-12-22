@@ -17,13 +17,68 @@
  * limitations under the License.
  */
 
+#include <dirent.h>
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include "shadow_usb_helper.h"
+
+/* the number in <vhci>/usb<bus>/<name>, 0 without one */
+static int hub_number(const char* vhci, int bus, const char* name)
+{
+	char path[400];
+	(void)snprintf(path, sizeof(path), "%s/usb%d/%s", vhci, bus, name);
+	FILE* f = fopen(path, "re");
+	if (!f)
+		return 0;
+	int value = 0;
+	if (fscanf(f, "%d", &value) != 1)
+		value = 0;
+	(void)fclose(f);
+	return value;
+}
+
+/* the root hub's port behind a port of the status file, and its folder: false without one */
+static bool hub_port(const char* vhci, int port, char* path, size_t size)
+{
+	DIR* d = opendir(vhci);
+	if (!d)
+		return false;
+	bool found = false;
+	const struct dirent* e = NULL;
+	while (!found && (e = readdir(d)))
+	{
+		int bus = 0;
+		char rest = '\0';
+		if ((sscanf(e->d_name, "usb%d%c", &bus, &rest) != 1) || (bus <= 0))
+			continue;
+		/* two root hubs with as many ports each: the status file counts the high-speed ones
+		 * from 0 and goes on with the super-speed ones; the hub counts its own from 1 */
+		const int ports = hub_number(vhci, bus, "maxchild");
+		const int first = (hub_number(vhci, bus, "speed") >= 5000) ? ports : 0;
+		found = (port >= first) && (port < first + ports);
+		if (found)
+			(void)snprintf(path, size, "%s/usb%d/%d-%d", vhci, bus, bus, port - first + 1);
+	}
+	(void)closedir(d);
+	return found;
+}
+
+bool shadow_usb_port_known(const char* vhci, int port)
+{
+	char path[400];
+	return hub_port(vhci, port, path, sizeof(path));
+}
+
+bool shadow_usb_port_left(const char* vhci, int port)
+{
+	char path[400];
+	return hub_port(vhci, port, path, sizeof(path)) && (access(path, F_OK) == 0);
+}
 
 int shadow_usb_helper_connect(const char* path)
 {
