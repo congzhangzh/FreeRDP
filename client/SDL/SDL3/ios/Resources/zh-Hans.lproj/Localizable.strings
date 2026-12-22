@@ -1,9 +1,10 @@
-/* The iPhone app's words: written by make-strings.v7.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v8.py from the desktop app's i18n.py (rdp-kit-client c81355d) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "1 处更改未保存";
 "About" = "关于";
 "Advanced" = "高级";
 "An iPhone can't hand other USB devices to the server; use the desktop app for them." = "iPhone 无法把其他 USB 设备交给服务器使用；这类设备请用桌面版应用。";
+"Auto" = "自动";
 "Camera" = "摄像头";
 "Cancel" = "取消";
 "Certificate" = "证书";
@@ -24,13 +25,18 @@
 "Empty connection" = "空白连接";
 "Enter a host to connect to." = "请输入要连接的主机。";
 "Enter a name or a host first." = "请先输入名称或主机。";
+"Extra screens are removed. Their windows move to the screens that stay, and don't move back." = "多余的屏幕会被移除，上面的窗口会移到留下的屏幕，以后不会自动移回。";
 "Fingerprint (SHA-256)" = "指纹 (SHA-256)";
 "Forget" = "忘记";
 "Graphics codec" = "图形编解码器";
 "Host" = "主机";
+"Keep the server's" = "保留服务器的屏幕";
 "Language" = "语言";
+"Large" = "大";
 "Later" = "推后";
 "Log level" = "日志级别";
+"Make new screens" = "新建屏幕";
+"Medium" = "中";
 "Microphone" = "麦克风";
 "Name" = "名称";
 "New" = "新建";
@@ -51,13 +57,22 @@
 "Save the changes to {name}?" = "保存对 {name} 的更改吗？";
 "Save this new connection?" = "保存这个新连接吗？";
 "Saved connections" = "已保存的连接";
+"Screen" = "屏幕";
+"Screens on the server" = "服务器上的屏幕";
 "Settings" = "设置";
 "Show live stats" = "显示实时统计";
+"Size of the remote desktop" = "远程桌面大小";
+"Small" = "小";
+"Text size" = "文字大小";
 "The client offers the ticked codecs in this order; the server picks the first it can send. 4:4:4 keeps coloured text sharp; 10-bit gives smoother gradients." = "客户端按这个顺序提供勾选的编解码器，服务器选第一个它能发的。4:4:4 让彩色文字清晰；10 位让渐变更平滑。";
 "The password was not saved.\n\n{error}" = "密码没有保存。\n\n{error}";
+"The picture always fills the iPad's screen; there is no window." = "画面始终全屏显示，没有窗口模式。";
+"The picture always fills the phone's screen; there is no window." = "画面始终全屏显示，没有窗口模式。";
 "The server did not accept the password for {user} on {name}.\nTry another one:" = "服务器没有接受 {name} 上 {user} 的密码。\n请换一个试试：";
 "The server's certificate SHA-256 (optional)" = "服务器证书的 SHA-256（可选）";
+"This iPad's shape" = "与平板屏幕一致";
 "This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it." = "这部手机还不认识这台服务器。信任之前，请核对这个指纹与服务器显示的是否一致。";
+"This phone's shape" = "与手机屏幕一致";
 "Transport" = "传输方式";
 "Trust and remember" = "信任并记住";
 "Trust this server?" = "信任这台服务器吗？";

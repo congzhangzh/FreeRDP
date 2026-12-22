@@ -30,6 +30,8 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <tuple>
+#include <utility>
 
 #include <freerdp/channels/rdpecam.h>
 #include <freerdp/codecs.h>
@@ -268,6 +270,196 @@ namespace sdl::shell
 			}
 		}
 		return false;
+	}
+
+	namespace
+	{
+		template <typename T, size_t N>
+		const char* wordIn(const std::array<std::pair<T, const char*>, N>& words, T value)
+		{
+			for (const auto& [have, name] : words)
+			{
+				if (have == value)
+					return name;
+			}
+			return words[0].second;
+		}
+
+		template <typename T, size_t N>
+		bool valueIn(const std::array<std::pair<T, const char*>, N>& words, const std::string& word,
+		             T& value)
+		{
+			for (const auto& [have, name] : words)
+			{
+				if (word == name)
+				{
+					value = have;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		constexpr std::array<std::pair<ServerScreens, const char*>, 3> serverScreensWords = {
+			{ { ServerScreens::Auto, "auto" },
+			  { ServerScreens::Make, "make" },
+			  { ServerScreens::Keep, "keep" } }
+		};
+		constexpr std::array<std::pair<Size, const char*>, 4> sizeWords = {
+			{ { Size::Phone, "phone" },
+			  { Size::W1280, "1280x720" },
+			  { Size::W1600, "1600x900" },
+			  { Size::W1920, "1920x1080" } }
+		};
+		constexpr std::array<std::pair<TextSize, const char*>, 3> textSizeWords = {
+			{ { TextSize::Large, "large" },
+			  { TextSize::Medium, "medium" },
+			  { TextSize::Small, "small" } }
+		};
+	} // namespace
+
+	const char* serverScreensWord(ServerScreens screens)
+	{
+		return wordIn(serverScreensWords, screens);
+	}
+
+	bool serverScreensOf(const std::string& word, ServerScreens& screens)
+	{
+		return valueIn(serverScreensWords, word, screens);
+	}
+
+	const char* sizeWord(Size size)
+	{
+		return wordIn(sizeWords, size);
+	}
+
+	bool sizeOf(const std::string& word, Size& size)
+	{
+		return valueIn(sizeWords, word, size);
+	}
+
+	const char* textSizeWord(TextSize size)
+	{
+		return wordIn(textSizeWords, size);
+	}
+
+	bool textSizeOf(const std::string& word, TextSize& size)
+	{
+		return valueIn(textSizeWords, word, size);
+	}
+
+	Pixels desktopSize(const Bookmark& bookmark, Pixels device)
+	{
+		switch (bookmark.size)
+		{
+			case Size::W1280:
+				return { 1280, 720 };
+			case Size::W1600:
+				return { 1600, 900 };
+			case Size::W1920:
+				return { 1920, 1080 };
+			case Size::Phone:
+			default:
+				break;
+		}
+		uint64_t across = std::max(device.width, device.height);
+		uint64_t down = std::min(device.width, device.height);
+		if ((down == 0) || (across > down * 4))
+		{
+			across = 16;
+			down = 9;
+		}
+		const uint32_t height = (bookmark.textSize == TextSize::Small)    ? 1080
+		                        : (bookmark.textSize == TextSize::Medium) ? 900
+		                                                                  : 720;
+		/* the nearest multiple of 4: even, as every server needs it, and some round to 4 */
+		const uint64_t width = ((height * across + down * 2) / (down * 4)) * 4;
+		return { static_cast<uint32_t>(width), height };
+	}
+
+	std::string screensNote(CLIENT_SCREENS_ANSWER answer, const Asked& asked, Pixels got,
+	                        size_t screens, Lang lang)
+	{
+		const bool forced = asked.screens != ServerScreens::Auto;
+		switch (answer)
+		{
+			case CLIENT_SCREENS_OTHER_DEVICE:
+				return pick(
+				    lang,
+				    "Another device is using these screens, so they were not changed. To make new "
+				    "ones, disconnect it and connect again.",
+				    { "另一台设备正在使用这些屏幕，所以没有改动。要新建屏幕，请先断开那台设备，再重"
+				      "新"
+				      "连接。",
+				      "別の端末がこれらの画面を使用中のため、変更していません。新しく作るには、その"
+				      "端末"
+				      "を切断してから接続し直してください。",
+				      "Un autre appareil utilise ces écrans ; ils n'ont pas été modifiés. Pour en "
+				      "créer de nouveaux, déconnectez-le, puis reconnectez-vous." });
+			case CLIENT_SCREENS_REAL:
+				return pick(lang,
+				            "This computer shows its real monitors, so new screens can't be made.",
+				            { "这台电脑显示的是真实显示器，无法新建屏幕。",
+				              "このコンピューターは実際のモニターを表示しているため、新しい画面は作"
+				              "れません。",
+				              "Cet ordinateur affiche ses vrais écrans ; impossible d'en créer de "
+				              "nouveaux." });
+			case CLIENT_SCREENS_VIEW_ONLY:
+				return pick(lang, "This connection is view only, so it can't change the screens.",
+				            { "此连接仅供查看，不能更改屏幕。",
+				              "この接続は表示専用のため、画面を変更できません。",
+				              "Cette connexion est en lecture seule ; elle ne peut pas modifier "
+				              "les écrans." });
+			case CLIENT_SCREENS_TOO_OLD:
+				if (!forced)
+					return "";
+				return pick(
+				    lang,
+				    "This server is too old for this choice and used its own rule. The screens may "
+				    "have changed.",
+				    { "服务器版本太旧，不支持此选项，已按自己的规则处理，屏幕可能已改变。",
+				      "このサーバーは古く、この設定に対応していません。サーバー側の規則で処理したた"
+				      "め、"
+				      "画面が変わった可能性があります。",
+				      "Ce serveur est trop ancien pour ce choix et a suivi sa propre règle. Les "
+				      "écrans ont peut-être changé." });
+			case CLIENT_SCREENS_UNKNOWN_SERVER:
+				if (forced)
+					return pick(
+					    lang,
+					    "This server doesn't know this choice and decides about the screens "
+					    "itself.",
+					    { "此服务器不支持此选项，屏幕由它自己决定。",
+					      "このサーバーはこの設定に対応していません。画面はサーバーが決めます。",
+					      "Ce serveur ne connaît pas ce choix ; il gère lui-même les écrans." });
+				break;
+			case CLIENT_SCREENS_NOTHING:
+				if (forced)
+					return "";
+				break;
+			case CLIENT_SCREENS_MADE:
+				break;
+			case CLIENT_SCREENS_KEPT: /* as asked: another size is no surprise */
+			case CLIENT_SCREENS_WAITING:
+			case CLIENT_SCREENS_UNKNOWN_ANSWER:
+			default:
+				return "";
+		}
+		if (!forced && (asked.size == Size::Phone))
+			return "";
+		/* a server may round a side: that is the size asked for */
+		const auto alike = [](uint32_t a, uint32_t b)
+		{ return (std::max(a, b) - std::min(a, b)) < 8; };
+		if ((screens > 1) || (got.width == 0) || (got.height == 0) ||
+		    (alike(asked.pixels.width, got.width) && alike(asked.pixels.height, got.height)))
+			return "";
+		const std::string form =
+		    pick(lang, "This server can't make that size. You see {w} × {h}.",
+		         { "此服务器无法使用该大小，当前为 {w} × {h}。",
+		           "このサーバーではそのサイズにできません。現在は {w} × {h} です。",
+		           "Ce serveur ne peut pas utiliser cette taille. Taille actuelle : {w} × {h}." });
+		return replaced(replaced(form, "{w}", std::to_string(got.width)), "{h}",
+		                std::to_string(got.height));
 	}
 
 	std::string word(const std::string& english, Lang lang)
@@ -945,7 +1137,8 @@ namespace sdl::shell
 		return true;
 	}
 
-	std::vector<std::string> args(const Bookmark& bookmark, const std::string& password)
+	std::vector<std::string> args(const Bookmark& bookmark, const std::string& password,
+	                              Pixels device)
 	{
 		std::vector<std::string> out;
 		const bool v6 = bookmark.host.find(':') != std::string::npos;
@@ -964,6 +1157,12 @@ namespace sdl::shell
 		 * codec (the desktop's +gfx-codec-strict) */
 		out.push_back("/gfx:" + gfxList(codecsOf(bookmark, thisBuild())));
 		out.emplace_back("+gfx-codec-strict");
+		/* the server makes a screen of that size, unless a session is there and keeps its own */
+		const auto size = desktopSize(bookmark, device);
+		out.push_back("/size:" + std::to_string(size.width) + "x" + std::to_string(size.height));
+		if (bookmark.serverScreens != ServerScreens::Auto)
+			out.push_back(std::string("/screens-on-server:") +
+			              serverScreensWord(bookmark.serverScreens));
 		/* the screen it showed last, on this phone only */
 		out.push_back("/sdl-screen:" + sdl::view::screenWord(bookmark.screen));
 		out.push_back("/sdl-finger:" +
@@ -1017,7 +1216,10 @@ namespace sdl::shell
 			     { "remember_password", yes(bookmark.rememberPassword) },
 			     { "screen", sdl::view::screenWord(bookmark.screen) },
 			     { "finger",
-			       sdl::view::fingerWord(bookmark.pointer ? Finger::Pointer : Finger::Touch) } };
+			       sdl::view::fingerWord(bookmark.pointer ? Finger::Pointer : Finger::Touch) },
+			     { "screens_on_server", serverScreensWord(bookmark.serverScreens) },
+			     { "size", sizeWord(bookmark.size) },
+			     { "text_size", textSizeWord(bookmark.textSize) } };
 	}
 
 	bool fromFields(const Fields& fields, Bookmark& bookmark)
@@ -1060,6 +1262,10 @@ namespace sdl::shell
 			out.logLevel = level;
 		out.screen = sdl::view::parseScreen(get("screen")).value_or(0);
 		out.pointer = sdl::view::parseFinger(get("finger")) == Finger::Pointer;
+		/* a connection saved before these, or a damaged one, keeps the defaults */
+		std::ignore = serverScreensOf(get("screens_on_server"), out.serverScreens);
+		std::ignore = sizeOf(get("size"), out.size);
+		std::ignore = textSizeOf(get("text_size"), out.textSize);
 		uint16_t port = 0;
 		if (portOf(get("port"), port))
 			out.port = port;

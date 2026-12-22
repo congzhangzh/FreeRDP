@@ -492,6 +492,8 @@ struct EditorView: View {
 		("gfx_order", "Graphics codec"), ("stats", "Show live stats"), ("clipboard", "Clipboard"),
 		("sound", "Play remote sound here"), ("microphone", "Microphone"), ("camera", "Camera"),
 		("camera_lens", "Which camera"),
+		("screens_on_server", "Screens on the server"), ("size", "Size of the remote desktop"),
+		("text_size", "Text size"),
 		("transport", "Transport"), ("log_level", "Log level"),
 	]
 
@@ -540,6 +542,7 @@ struct EditorView: View {
 	var body: some View {
 		Form {
 			connection
+			screen
 			display
 			devices
 			advanced
@@ -654,6 +657,44 @@ struct EditorView: View {
 					Text(T("Not a SHA-256: it takes 64 hex digits")).font(.footnote).foregroundStyle(.red)
 				}
 			}
+		}
+	}
+
+	/* how the remote desktop's screen is made; the phone itself always shows it full screen */
+	var screen: some View {
+		let pad = UIDevice.current.userInterfaceIdiom == .pad
+		return Section {
+			Picker(T("Screens on the server"), selection: text("screens_on_server")) {
+				Text(T("Auto")).tag("auto")
+				Text(T("Make new screens")).tag("make")
+				Text(T("Keep the server's")).tag("keep")
+			}
+			if fields["screens_on_server"] == "make" {
+				Text(
+					T("Extra screens are removed. Their windows move to the screens that stay, and don't move back.")
+				)
+				.font(.footnote).foregroundStyle(.secondary)
+			}
+			Picker(T("Size of the remote desktop"), selection: text("size")) {
+				Text(pad ? T("This iPad's shape") : T("This phone's shape")).tag("phone")
+				ForEach(["1280x720", "1600x900", "1920x1080"], id: \.self) { size in
+					Text(size).tag(size)
+				}
+			}
+			if fields["size"] == "phone" {
+				Picker(T("Text size"), selection: text("text_size")) {
+					Text(T("Large")).tag("large")
+					Text(T("Medium")).tag("medium")
+					Text(T("Small")).tag("small")
+				}
+			}
+		} header: {
+			Text(T("Screen"))
+		} footer: {
+			Text(
+				pad
+					? T("The picture always fills the iPad's screen; there is no window.")
+					: T("The picture always fills the phone's screen; there is no window."))
 		}
 	}
 
