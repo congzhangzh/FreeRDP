@@ -798,18 +798,27 @@ static BOOL other_datagrams_go_to_one_relay_and_back(void)
 	return TRUE;
 }
 
-static size_t answer_no(void* custom, const BYTE* data, size_t length, BYTE* out, size_t size)
+static size_t answer_no(void* custom, const struct sockaddr* from, const BYTE* data, size_t length,
+                        BYTE* out, size_t size)
 {
 	LONG* calls = custom;
 	(void)InterlockedIncrement(calls);
+	if (from->sa_family != AF_INET)
+		return 0;
+	if ((length == 40) && (data[0] == 0x41))
+	{
+		memcpy(out, "gone", 4);
+		return 4;
+	}
 	if ((length < 5) || (data[0] != 0xC3) || (size < 2))
 		return 0;
 	memcpy(out, "no", 2);
 	return 2;
 }
 
-/* Without a relay, a new sender's QUIC Initial gets the answer (the session manager's refusal);
- * nothing else does */
+/* Without a relay, a new sender's QUIC Initial gets the answer (the session manager's refusal), and
+ * the packet of a connection that is gone (its reset); nothing else does, and neither does once a
+ * relay is there */
 static BOOL a_quic_initial_is_answered_without_a_relay(void)
 {
 	BYTE initial[QUIC_INITIAL_LENGTH] = WINPR_C_ARRAY_INIT;
@@ -837,6 +846,24 @@ static BOOL a_quic_initial_is_answered_without_a_relay(void)
 	TEST(recv_within(client, got, sizeof(got), 2000) == 2);
 	TEST(memcmp(got, "no", 2) == 0);
 	TEST(InterlockedCompareExchange(&calls, 0, 0) == 1);
+
+	const BYTE gone[40] = { 0x41, 1, 2, 3 };
+	TEST(_send(client, (const char*)gone, sizeof(gone), 0) == sizeof(gone));
+	TEST(recv_within(client, got, sizeof(got), 2000) == 4);
+	TEST(memcmp(got, "gone", 4) == 0);
+	TEST(InterlockedCompareExchange(&calls, 0, 0) == 2);
+
+	/* from the moment a relay is taken its other end answers, from the first datagram on */
+	int pair[2] = { -1, -1 };
+	TEST(freerdp_udp_socket_pair(pair));
+	TEST(freerdp_udp_listener_set_other(listener, pair[1]));
+	BYTE message[UDPOTHER_HEADER + UDPFLOW_MAX_DATAGRAM + 1] = WINPR_C_ARRAY_INIT;
+	TEST(_send(client, (const char*)gone, sizeof(gone), 0) == sizeof(gone));
+	TEST(recv_within((SOCKET)pair[0], message, sizeof(message), 2000) ==
+	     UDPOTHER_HEADER + (int)sizeof(gone));
+	TEST(recv_within(client, got, sizeof(got), 200) < 0);
+	TEST(InterlockedCompareExchange(&calls, 0, 0) == 2);
+	closesocket((SOCKET)pair[0]);
 
 	freerdp_udp_listener_free(listener);
 	closesocket(client);

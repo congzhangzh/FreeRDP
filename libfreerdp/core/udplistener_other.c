@@ -182,8 +182,10 @@ void udplistener_other_receive(freerdp_udp_listener* listener, const udpListener
 	}
 	if (!route)
 	{
-		/* a new sender: only a QUIC Initial starts one (udpother.h) */
-		if (!udpother_is_quic_initial(data, length))
+		/* a new sender: only a QUIC Initial starts one (udpother.h); with nobody to serve QUIC, the
+		 * packet of a connection that is gone gets an answer too */
+		if (!udpother_is_quic_initial(data, length) &&
+		    (open || !udpother_is_quic_short(data, length)))
 		{
 			WLog_DBG(TAG, "discarding a datagram from an unrecognized client");
 			return;
@@ -192,7 +194,8 @@ void udplistener_other_receive(freerdp_udp_listener* listener, const udpListener
 		{
 			BYTE out[UDPLISTENER_ANSWER_MAX];
 			const size_t n = listener->otherAnswer
-			                     ? listener->otherAnswer(listener->otherAnswerCustom, data, length,
+			                     ? listener->otherAnswer(listener->otherAnswerCustom,
+			                                             (const struct sockaddr*)addr, data, length,
 			                                             out, sizeof(out))
 			                     : 0;
 			if ((n > 0) && (n <= sizeof(out)))

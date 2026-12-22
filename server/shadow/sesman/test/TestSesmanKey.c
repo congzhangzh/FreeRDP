@@ -1,6 +1,7 @@
 /* The key of QUIC's stateless resets (sesman_key.h): kept over a restart in a file only its owner
  * can read, from its first moment; a new one in place of a damaged file or one that others could
- * read, and never a reason to stop; one key per user; nothing of it in a forked child. */
+ * read, and never a reason to stop; one key per user; nothing of it in a forked child. And whose
+ * server used it last, which only an undamaged file of the same master key can say. */
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -134,6 +135,77 @@ static int test_key(const char* dir)
 	return 0;
 }
 
+/* a restart: what the files say */
+static bool last_is(const char* dir, int64_t uid)
+{
+	uint8_t key[SESMAN_KEY_LEN];
+	uint8_t expected[SESMAN_KEY_LEN];
+	(void)sesman_key_init(dir);
+	if ((sesman_key_last() != uid) || (sesman_key_for_last(key) != (uid >= 0)))
+		return false;
+	return (uid < 0) || (sesman_key_for_user((uid_t)uid, expected) && same(key, expected));
+}
+
+static int test_last(const char* dir)
+{
+	char path[512];
+	char master[512];
+	(void)snprintf(path, sizeof(path), "%s/%s", dir, SESMAN_KEY_LAST_FILE);
+	(void)snprintf(master, sizeof(master), "%s/%s", dir, SESMAN_KEY_FILE);
+
+	CHECK(last_is(dir, -1)); /* nobody served yet */
+	sesman_key_set_last(1000);
+	CHECK(sesman_key_last() == 1000);
+	struct stat st;
+	CHECK(lstat(path, &st) == 0);
+	CHECK(S_ISREG(st.st_mode) && ((st.st_mode & 07777) == 0600));
+	CHECK(last_is(dir, 1000));
+	sesman_key_set_last(0x12345678);
+	CHECK(last_is(dir, 0x12345678));
+
+	uint8_t good[64];
+	const int fd = open(path, O_RDONLY);
+	CHECK(fd >= 0);
+	const ssize_t length = read(fd, good, sizeof(good));
+	close(fd);
+	CHECK(length == 4 + SESMAN_KEY_LEN);
+	/* any byte changed, cut short, longer, open to others: nobody, never somebody else */
+	for (ssize_t x = 0; x < length; x++)
+	{
+		uint8_t bad[sizeof(good)];
+		memcpy(bad, good, sizeof(bad));
+		bad[x] ^= 1;
+		CHECK(write_file(path, bad, (size_t)length, 0600) == 0);
+		CHECK(last_is(dir, -1));
+	}
+	CHECK(write_file(path, good, 4, 0600) == 0);
+	CHECK(last_is(dir, -1));
+	CHECK(write_file(path, good, (size_t)length + 1, 0600) == 0);
+	CHECK(last_is(dir, -1));
+	CHECK(write_file(path, good, (size_t)length, 0644) == 0);
+	CHECK(last_is(dir, -1));
+	CHECK(write_file(path, good, (size_t)length, 0600) == 0);
+	CHECK(last_is(dir, 0x12345678));
+
+	/* a claim whose user is not known: the one before is forgotten, on disk too */
+	sesman_key_set_last(-1);
+	CHECK(access(path, F_OK) != 0);
+	CHECK(last_is(dir, -1));
+
+	/* another master key: its last user's connections had other tokens */
+	sesman_key_set_last(1000);
+	CHECK(last_is(dir, 1000));
+	CHECK(unlink(master) == 0);
+	CHECK(last_is(dir, -1));
+
+	/* without a directory it lasts as long as the process */
+	CHECK(last_is(NULL, -1));
+	sesman_key_set_last(1000);
+	CHECK(sesman_key_last() == 1000);
+	CHECK(last_is(NULL, -1));
+	return 0;
+}
+
 int TestSesmanKey(int argc, char* argv[])
 {
 	(void)argc;
@@ -142,9 +214,12 @@ int TestSesmanKey(int argc, char* argv[])
 	char dir[256];
 	(void)snprintf(dir, sizeof(dir), "%s/TestSesmanKey.XXXXXX", (base && base[0]) ? base : "/tmp");
 	CHECK(mkdtemp(dir));
-	const int rc = test_key(dir);
+	int rc = test_key(dir);
+	if (rc == 0)
+		rc = test_last(dir);
 
-	static const char* const names[] = { SESMAN_KEY_FILE, SESMAN_KEY_FILE ".new", "target" };
+	static const char* const names[] = { SESMAN_KEY_FILE, SESMAN_KEY_FILE ".new", "target",
+		                                 SESMAN_KEY_LAST_FILE, SESMAN_KEY_LAST_FILE ".new" };
 	for (size_t x = 0; x < sizeof(names) / sizeof(names[0]); x++)
 	{
 		char path[512];

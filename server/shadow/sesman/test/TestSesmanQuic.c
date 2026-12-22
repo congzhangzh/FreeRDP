@@ -1,6 +1,7 @@
 /* The session manager's answer to QUIC (sesman_quic.h): a real ngtcp2 client's first datagram
  * gets a CONNECTION_CLOSE the client reads (CONNECTION_REFUSED, the reason), so it stops at once;
- * anything else gets no answer. */
+ * anything else gets no answer. And its answer to a packet of a connection whose server is gone:
+ * the reset that user's own server would send, not before the wait is over. */
 
 #include <stdio.h>
 #include <string.h>
@@ -16,6 +17,8 @@
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 
+#include "../../../../libfreerdp/core/quic_cid.h"
+#include "../sesman_key.h"
 #include "../sesman_quic.h"
 
 #define CHECK(cond)                                                          \
@@ -192,6 +195,75 @@ static int test_not_quic(void)
 	return 0;
 }
 
+static struct sockaddr_in client(uint32_t number)
+{
+	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(4000) };
+	addr.sin_addr.s_addr = htonl(0xC0000200u + number); /* 192.0.2.0/24 */
+	return addr;
+}
+
+static size_t reset_for(uint32_t number, uint64_t now, const uint8_t* packet, size_t length,
+                        uint8_t out[512])
+{
+	const struct sockaddr_in from = client(number);
+	return sesman_quic_reset((const struct sockaddr*)&from, now, packet, length, out, 512);
+}
+
+static int test_reset(void)
+{
+	uint8_t packet[40] = { 0x41, QUIC_SCID_FIRST, 1, 2, 3 };
+	uint8_t out[512];
+	uint8_t own[QUIC_RESET_MAX];
+	uint8_t key[SESMAN_KEY_LEN];
+	uint64_t now = 100000;
+
+	/* nobody served QUIC yet */
+	CHECK(sesman_key_init(NULL) == SESMAN_KEY_UNSAVED);
+	sesman_quic_reset_wait(0);
+	CHECK(reset_for(1, now, packet, sizeof(packet), out) == 0);
+
+	/* the token that user's next server would send, and not another user's */
+	sesman_key_set_last(1000);
+	const size_t n = reset_for(1, now, packet, sizeof(packet), out);
+	CHECK((n >= 21) && (n < sizeof(packet)));
+	const struct sockaddr_in from = client(1);
+	quicResetLimit limit = { 0 };
+	CHECK(sesman_key_for_user(1000, key));
+	CHECK(quic_reset_answer(&limit, key, (const struct sockaddr*)&from, now, packet, sizeof(packet),
+	                        own) == n);
+	CHECK(memcmp(&own[n - 16], &out[n - 16], 16) == 0);
+	CHECK(sesman_key_for_user(1001, key));
+	CHECK(quic_reset_answer(&limit, key, (const struct sockaddr*)&from, now + 1000, packet,
+	                        sizeof(packet), own) == n);
+	CHECK(memcmp(&own[n - 16], &out[n - 16], 16) != 0);
+
+	/* the same limits: one a second to an address */
+	CHECK(reset_for(1, now + 999, packet, sizeof(packet), out) == 0);
+	CHECK(reset_for(1, now + 1000, packet, sizeof(packet), out) > 0);
+	/* only IDs that can be ours, and no room for less than a whole answer */
+	packet[1]++;
+	CHECK(reset_for(2, now, packet, sizeof(packet), out) == 0);
+	packet[1]--;
+	const struct sockaddr_in third = client(3);
+	CHECK(sesman_quic_reset((const struct sockaddr*)&third, now, packet, sizeof(packet), out,
+	                        QUIC_RESET_MAX - 1) == 0);
+
+	/* the next server is on its way: silence for the wait, from the first packet on */
+	now += 50000;
+	sesman_quic_reset_wait(15000);
+	CHECK(reset_for(4, now, packet, sizeof(packet), out) == 0);
+	CHECK(reset_for(4, now + 14999, packet, sizeof(packet), out) == 0);
+	CHECK(reset_for(4, now + 15000, packet, sizeof(packet), out) > 0);
+	/* it came and went: the wait starts again */
+	sesman_quic_reset_wait(15000);
+	CHECK(reset_for(5, now + 40000, packet, sizeof(packet), out) == 0);
+	CHECK(reset_for(5, now + 55000, packet, sizeof(packet), out) > 0);
+
+	sesman_key_set_last(-1);
+	CHECK(reset_for(6, now + 60000, packet, sizeof(packet), out) == 0);
+	return 0;
+}
+
 int TestSesmanQuic(int argc, char* argv[])
 {
 	(void)argc;
@@ -201,7 +273,7 @@ int TestSesmanQuic(int argc, char* argv[])
 		(void)fprintf(stderr, "sesman_quic_init failed\n");
 		return -1;
 	}
-	if ((test_not_quic() != 0) || (test_real_client() != 0))
+	if ((test_not_quic() != 0) || (test_real_client() != 0) || (test_reset() != 0))
 		return -1;
 	printf("TestSesmanQuic: ok\n");
 	return 0;

@@ -1642,6 +1642,34 @@ static void udp_slots_close_in_child(void)
 			close(g_udpSlots[x].fd);
 }
 
+#if defined(WITH_SESMAN_QUIC)
+/* a pre-started server is there within a round of the pre-start and its own start */
+#define QUIC_RESET_WAIT_MS 15000u
+static const char* g_prestartFile;
+
+/* whether the server of the user who served QUIC last comes back by itself: then it tells the last
+ * one's clients, and they come back over QUIC (sesman_quic_reset_wait) */
+static void quic_reset_wait_update(void)
+{
+	uint32_t wait = 0;
+	const int64_t last = sesman_key_last();
+	SesmanPrestartUsers users;
+	if ((last >= 0) && g_prestartFile && g_prestartFile[0] &&
+	    sesman_prestart_read(g_prestartFile, &users))
+	{
+		for (size_t x = 0; x < users.count; x++)
+		{
+			struct passwd pw;
+			char buffer[4096];
+			if (find_user(users.name[x], &pw, buffer, sizeof(buffer)) &&
+			    ((int64_t)pw.pw_uid == last))
+				wait = QUIC_RESET_WAIT_MS;
+		}
+	}
+	sesman_quic_reset_wait(wait);
+}
+#endif
+
 /* yes to a QUIC claim, with the key of the user it came from when there is one */
 static bool udp_answer_claim(int ctl, int64_t uid)
 {
@@ -1676,8 +1704,9 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 		{
 			/* The shadow server dropped every connection of its last relay before this claim
 			 * (shadow_sesman_udp_claim_quic), and from here on it alone answers for connections
-			 * nobody knows. Whoever lets connections live on over a restart of this session
-			 * manager must first take the answers for unknown connections away, here and there. */
+			 * nobody knows: the listener asks quic_relay_answer() no more. Whoever lets connections
+			 * live on over a restart of this session manager must first take the answers for
+			 * unknown connections away, here and there. */
 			relayed = true;
 			fd = -1; /* the listener's now */
 			logmsg("%s: its shadow server serves QUIC on this session manager's UDP ports",
@@ -1692,6 +1721,13 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 			(void)sesman_udp_answer(slot->fd, false);
 		else if (!udp_answer_claim(slot->fd, uid))
 			logmsg("%s: could not answer its QUIC claim", slot->peer);
+#if defined(WITH_SESMAN_QUIC)
+		if (relayed)
+		{
+			sesman_key_set_last(uid);
+			quic_reset_wait_update();
+		}
+#endif
 		return;
 	}
 	if (rc == 1)
@@ -1881,11 +1917,12 @@ static void quic_key_init(void)
 }
 
 /* --quic with --udp: no shadow server serves QUIC yet (FreeRDP_UdpOtherAnswerFn) */
-static size_t quic_relay_answer(void* custom, const BYTE* data, size_t length, BYTE* out,
-                                size_t size)
+static size_t quic_relay_answer(void* custom, const struct sockaddr* from, const BYTE* data,
+                                size_t length, BYTE* out, size_t size)
 {
 	(void)custom;
-	return sesman_quic_answer(data, length, out, size);
+	const size_t refusal = sesman_quic_answer(data, length, out, size);
+	return (refusal > 0) ? refusal : sesman_quic_reset(from, now_ms(), data, length, out, size);
 }
 #endif
 
@@ -2695,6 +2732,8 @@ int main(int argc, char** argv)
 				logmsg("QUIC: no crypto for an answer: before a first TCP connection, a client "
 				       "that tries QUIC waits for its own timeout");
 			quic_key_init();
+			g_prestartFile = cfg.prestartFile;
+			quic_reset_wait_update();
 #endif
 		}
 		ls.udp = udp;

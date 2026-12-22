@@ -288,12 +288,13 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL freerdp_udp_listener_add_relay(freerdp_udp_listener* listener,
                                                   const BYTE cookieHash[32], int fd);
 
-/** @brief Answers a new sender's first datagram when no other relay is set (e.g. refuses QUIC at
- *  once, so the client goes to TCP without waiting). Runs on the listener's thread with its lock
- *  held: must not block or call listener functions.
+/** @brief Answers a sender's datagram when no other relay is set: a QUIC Initial (e.g. refuses QUIC
+ *  at once, so the client goes to TCP without waiting), or what may be a packet of a QUIC
+ * connection that is gone. Runs on the listener's thread with its lock held: must not block or call
+ * listener functions, and is never called once freerdp_udp_listener_set_other() took a relay.
  *  @return the answer's length in out (at most size), 0 for none */
-typedef size_t (*FreeRDP_UdpOtherAnswerFn)(void* custom, const BYTE* data, size_t length, BYTE* out,
-                                           size_t size);
+typedef size_t (*FreeRDP_UdpOtherAnswerFn)(void* custom, const struct sockaddr* from,
+                                           const BYTE* data, size_t length, BYTE* out, size_t size);
 
 /** One more protocol on the listener's port (RDP over QUIC, udpother.h): the datagrams that are
  *  no RDP-UDP go to fd, each with a header naming its sender, and what fd sends back goes to the
@@ -311,7 +312,7 @@ FREERDP_LOCAL BOOL freerdp_udp_listener_set_other(freerdp_udp_listener* listener
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL freerdp_udp_listener_has_other(freerdp_udp_listener* listener);
 
-/** Sets the answer for a new sender's QUIC Initial while no other relay is set; \b nullptr: none.
+/** Sets the answer for a sender's QUIC packet while no other relay is set; \b nullptr: none.
  *  Thread-safe. */
 FREERDP_LOCAL void freerdp_udp_listener_set_other_answer(freerdp_udp_listener* listener,
                                                          FreeRDP_UdpOtherAnswerFn answer,

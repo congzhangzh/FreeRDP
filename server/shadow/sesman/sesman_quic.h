@@ -29,11 +29,20 @@
  *
  * Nothing is kept per client: the Initial's keys come from the client's Destination Connection ID
  * (RFC 9001 5.2), so the answer is one datagram, written from the one received. It is smaller than
- * the 1200 bytes a client's Initial must fill, so the answer amplifies nothing. */
+ * the 1200 bytes a client's Initial must fill, so the answer amplifies nothing.
+ *
+ * With --udp the session manager also answers the clients whose shadow server is gone, while no
+ * other serves QUIC: a stateless reset (libfreerdp/core/quic_cid.h) tells them to connect again
+ * instead of waiting for their idle timeout. It may do that for any connection ID, since none can
+ * be alive then: each connection lives behind the relay, a shadow server drops those of a relay
+ * that ended before it claims QUIC again (shadow_sesman_udp_claim_quic()), and from the claim on it
+ * answers alone. Whoever lets connections live on over a restart of the session manager must take
+ * this answer away first. */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/socket.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -55,6 +64,19 @@ extern "C"
 	 * SESMAN_QUIC_INITIAL_MIN bytes) gets the refusal, written to out (at least
 	 * SESMAN_QUIC_ANSWER_MAX bytes); returns its length, 0 for anything else (no answer). */
 	size_t sesman_quic_answer(const uint8_t* datagram, size_t len, uint8_t* out, size_t size);
+
+	/** How long sesman_quic_reset() stays silent, from the first packet after a claim or the start:
+	 *  a client that is told at once connects again while nobody serves QUIC and ends up on TCP, so
+	 *  while the user's next server is on its way (--prestart-file) it is left to that one. 0: not
+	 *  at all. Any thread. */
+	void sesman_quic_reset_wait(uint32_t ms);
+
+	/** The answer to a packet of a connection whose server is gone, only while no shadow server
+	 *  serves QUIC, for the user who served it last (sesman_key_for_last()). One thread at a time.
+	 *  @param now in ms, a clock that never goes back and is not 0
+	 *  @return its length in out, 0: none */
+	size_t sesman_quic_reset(const struct sockaddr* from, uint64_t now, const uint8_t* datagram,
+	                         size_t len, uint8_t* out, size_t size);
 
 #ifdef __cplusplus
 }
