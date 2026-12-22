@@ -14,6 +14,7 @@ set(${MODULE_PREFIX}_TESTS
     TestClientWindowInfoService.c
     TestClientStats.c
     TestClientLoginRefused.c
+    TestClientLost.c
     TestClientMonitorScale.c
     TestClientCliprdrDownload.c
 )
