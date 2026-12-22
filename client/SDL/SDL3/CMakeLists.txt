@@ -50,6 +50,7 @@ set(SRCS
     sdl_display_offsets.hpp
     sdl_monitor.cpp
     sdl_monitor.hpp
+    sdl_nested.hpp
     sdl_freerdp.hpp
     sdl_freerdp.cpp
     sdl_channels.hpp
@@ -386,6 +387,12 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   set_target_properties(TestSDLClipRequests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLClipRequests COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLClipRequests)
   set_property(TARGET TestSDLClipRequests PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  # programs that paste one inside of the other
+  add_executable(TestSDLNested test/TestSDLNested.cpp)
+  set_target_properties(TestSDLNested PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLNested COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLNested)
+  set_property(TARGET TestSDLNested PROPERTY FOLDER "FreeRDP/Client/Test")
 
   # a paste whose data came too late (macOS)
   add_executable(TestSDLClipUnpasted test/TestSDLClipUnpasted.cpp)
