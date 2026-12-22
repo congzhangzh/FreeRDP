@@ -229,7 +229,7 @@ static int checkArgs()
 	b.port = 3388;
 	b.user = "cong";
 	b.transport = Transport::Tcp;
-	auto a = args(b, "secret");
+	auto a = args(b, "secret", { 852, 393 });
 	CHECK(has(a, "/v:192.0.2.5"));
 	CHECK(has(a, "/port:3388"));
 	CHECK(has(a, "/u:cong"));
@@ -242,7 +242,7 @@ static int checkArgs()
 	b.pin = kPin;
 	b.user.clear();
 	b.host = "2001:db8::5";
-	a = args(b, "");
+	a = args(b, "", { 852, 393 });
 	CHECK(has(a, "/v:[2001:db8::5]"));
 	CHECK(!hasPrefix(a, "/u:"));
 	CHECK(!hasPrefix(a, "/p:"));
@@ -255,7 +255,7 @@ static int checkArgs()
 	b.codecs = { { { Codec::Hevc, false, Bits::Ten }, true },
 		         { { Codec::H264, false, Bits::Auto }, false },
 		         { { Codec::Hevc, true, Bits::Ten }, true } };
-	a = args(b, "");
+	a = args(b, "", { 852, 393 });
 	CHECK(has(a, "/gfx:HEVC:i420:10"));
 	/* the desktop's other fields, as its build_args() passes them */
 	CHECK(!hasPrefix(a, "/d:"));
@@ -269,6 +269,11 @@ static int checkArgs()
 	CHECK(has(a, "/sdl-screen:all"));
 	CHECK(!hasPrefix(a, "/server-screens"));
 	CHECK(has(a, "/sdl-finger:touch"));
+	/* a screen in this phone's shape, large text; Auto sends no wish */
+	CHECK(has(a, "/size:1560x720"));
+	CHECK(!hasPrefix(a, "/screens-on-server"));
+	b.serverScreens = ServerScreens::Make;
+	b.size = Size::W1600;
 	b.pointer = true;
 	b.screen = 2;
 	b.domain = "LAB";
@@ -278,7 +283,7 @@ static int checkArgs()
 	b.microphone = true;
 	b.camera = true;
 	b.logLevel = "DEBUG";
-	a = args(b, "");
+	a = args(b, "", { 852, 393 });
 	CHECK(has(a, "/sdl-finger:pointer") && !has(a, "/sdl-finger:touch"));
 	CHECK(has(a, "/d:LAB"));
 	CHECK(has(a, "+sdl-info") && has(a, "+astats"));
@@ -287,9 +292,107 @@ static int checkArgs()
 	CHECK(has(a, "/microphone"));
 	CHECK(has(a, "/dvc:rdpecam") == thisBuild().camera);
 	b.lens = "built-in_video:1";
-	CHECK(has(args(b, "pw"), "/dvc:rdpecam,lens:built-in_video:1") == thisBuild().camera);
+	CHECK(has(args(b, "pw", { 852, 393 }), "/dvc:rdpecam,lens:built-in_video:1") ==
+	      thisBuild().camera);
 	CHECK(has(a, "/log-level:DEBUG"));
 	CHECK(has(a, "/sdl-screen:2") && !has(a, "/sdl-screen:all"));
+	CHECK(has(a, "/size:1600x900") && !has(a, "/size:1560x720"));
+	CHECK(has(a, "/screens-on-server:make"));
+	return 0;
+}
+
+static bool is(Pixels size, uint32_t width, uint32_t height)
+{
+	return (size.width == width) && (size.height == height);
+}
+
+static int checkSize()
+{
+	Bookmark b;
+	/* an iPhone 16, either way up: the size is the one lying down */
+	CHECK(is(desktopSize(b, { 393, 852 }), 1560, 720));
+	CHECK(is(desktopSize(b, { 852, 393 }), 1560, 720));
+	b.textSize = TextSize::Medium;
+	CHECK(is(desktopSize(b, { 393, 852 }), 1952, 900));
+	b.textSize = TextSize::Small;
+	CHECK(is(desktopSize(b, { 393, 852 }), 2340, 1080));
+	/* an iPad */
+	b.textSize = TextSize::Large;
+	CHECK(is(desktopSize(b, { 820, 1180 }), 1036, 720));
+	/* no screen told, or an impossible one */
+	CHECK(is(desktopSize(b, {}), 1280, 720));
+	CHECK(is(desktopSize(b, { 852, 0 }), 1280, 720));
+	CHECK(is(desktopSize(b, { 4000, 10 }), 1280, 720));
+	/* every shape: whole blocks of 4, the shape kept within them */
+	for (uint32_t across = 300; across < 1400; across += 7)
+	{
+		for (const auto text : { TextSize::Large, TextSize::Medium, TextSize::Small })
+		{
+			b.textSize = text;
+			const auto size = desktopSize(b, { 390, across });
+			CHECK((size.width % 4 == 0) && (size.height % 4 == 0));
+			const auto shortSide = std::min<uint32_t>(390, across);
+			const auto longSide = std::max<uint32_t>(390, across);
+			const double exact = static_cast<double>(size.height) * longSide / shortSide;
+			CHECK((size.width >= exact - 2.01) && (size.width <= exact + 2.01));
+		}
+	}
+	/* the text size is the phone's shape's only */
+	b.size = Size::W1280;
+	CHECK(is(desktopSize(b, { 852, 393 }), 1280, 720));
+	b.size = Size::W1920;
+	CHECK(is(desktopSize(b, { 852, 393 }), 1920, 1080));
+	return 0;
+}
+
+static int checkScreensNote()
+{
+	const Pixels asked = { 1600, 900 };
+	const Pixels other = { 1024, 768 };
+	const auto say = [&](CLIENT_SCREENS_ANSWER answer, ServerScreens wish, Pixels got)
+	{ return screensNote(answer, { wish, Size::W1600, asked }, got, 1, Lang::En); };
+
+	/* as asked: nothing. A side rounded by the server is as asked too. */
+	CHECK(say(CLIENT_SCREENS_MADE, ServerScreens::Auto, asked).empty());
+	CHECK(say(CLIENT_SCREENS_MADE, ServerScreens::Make, { 1596, 900 }).empty());
+	CHECK(say(CLIENT_SCREENS_MADE, ServerScreens::Auto, {}).empty());
+	CHECK(say(CLIENT_SCREENS_KEPT, ServerScreens::Auto, other).empty());
+	CHECK(say(CLIENT_SCREENS_KEPT, ServerScreens::Keep, other).empty());
+	CHECK(say(CLIENT_SCREENS_WAITING, ServerScreens::Make, other).empty());
+	CHECK(say(CLIENT_SCREENS_UNKNOWN_ANSWER, ServerScreens::Make, other).empty());
+
+	/* another size: what it is */
+	const std::string size = "This server can't make that size. You see 1024 × 768.";
+	CHECK(say(CLIENT_SCREENS_MADE, ServerScreens::Make, other) == size);
+	CHECK(say(CLIENT_SCREENS_UNKNOWN_SERVER, ServerScreens::Auto, other) == size);
+	CHECK(say(CLIENT_SCREENS_UNKNOWN_SERVER, ServerScreens::Auto, asked).empty());
+
+	/* Auto: no answer. One screen of another size is news, a session's several are not. */
+	CHECK(say(CLIENT_SCREENS_NOTHING, ServerScreens::Auto, other) == size);
+	CHECK(say(CLIENT_SCREENS_NOTHING, ServerScreens::Auto, asked).empty());
+	CHECK(say(CLIENT_SCREENS_NOTHING, ServerScreens::Make, other).empty());
+	CHECK(screensNote(CLIENT_SCREENS_NOTHING, { ServerScreens::Auto, Size::W1600, asked },
+	                  { 5120, 1600 }, 2, Lang::En)
+	          .empty());
+
+	/* Auto and the phone's shape: a real monitor's own size is normal, a refusal is still told */
+	const Asked phone = { ServerScreens::Auto, Size::Phone, { 1560, 720 } };
+	for (const auto answer : { CLIENT_SCREENS_NOTHING, CLIENT_SCREENS_UNKNOWN_SERVER,
+	                           CLIENT_SCREENS_MADE, CLIENT_SCREENS_KEPT, CLIENT_SCREENS_TOO_OLD })
+		CHECK(screensNote(answer, phone, other, 1, Lang::En).empty());
+	CHECK(!screensNote(CLIENT_SCREENS_OTHER_DEVICE, phone, other, 1, Lang::En).empty());
+
+	/* a forced choice that was not followed; Auto keeps quiet about a server's own rules */
+	CHECK(say(CLIENT_SCREENS_OTHER_DEVICE, ServerScreens::Make, other)
+	          .find("Another device is using these screens") == 0);
+	CHECK(say(CLIENT_SCREENS_REAL, ServerScreens::Make, other).find("This computer shows") == 0);
+	CHECK(say(CLIENT_SCREENS_VIEW_ONLY, ServerScreens::Make, other).find("This connection") == 0);
+	CHECK(say(CLIENT_SCREENS_TOO_OLD, ServerScreens::Keep, other).find("This server is too") == 0);
+	CHECK(say(CLIENT_SCREENS_TOO_OLD, ServerScreens::Auto, other).empty());
+	CHECK(say(CLIENT_SCREENS_UNKNOWN_SERVER, ServerScreens::Keep, asked)
+	          .find("This server doesn't know") == 0);
+	CHECK(screensNote(CLIENT_SCREENS_MADE, { ServerScreens::Make, Size::Phone, asked }, other, 0,
+	                  Lang::Zh) == "此服务器无法使用该大小，当前为 1024 × 768。");
 	return 0;
 }
 
@@ -434,6 +537,9 @@ static int checkFields()
 	a.rememberPassword = false;
 	a.screen = 2;
 	a.pointer = true;
+	a.serverScreens = ServerScreens::Keep;
+	a.size = Size::W1920;
+	a.textSize = TextSize::Medium;
 	a.codecs = defaultCodecs(thisBuild());
 	if (!a.codecs.empty())
 		a.codecs.front().on = false;
@@ -455,6 +561,10 @@ static int checkFields()
 	CHECK(!back.rememberPassword);
 	CHECK((back.screen == 2) && (fields.at("screen") == "2"));
 	CHECK(back.pointer && (fields.at("finger") == "pointer"));
+	CHECK(back.serverScreens == ServerScreens::Keep);
+	CHECK(fields.at("screens_on_server") == "keep");
+	CHECK((back.size == Size::W1920) && (fields.at("size") == "1920x1080"));
+	CHECK((back.textSize == TextSize::Medium) && (fields.at("text_size") == "medium"));
 	CHECK(orderWord(back.codecs) == orderWord(a.codecs));
 	CHECK(fields.at("gfx") == gfxList(a.codecs));
 	CHECK(fields.at("stats") == "true");
@@ -474,6 +584,16 @@ static int checkFields()
 	CHECK(back.rememberPassword);
 	CHECK(back.screen == 0);
 	CHECK(back.lens.empty());
+	/* saved before the section Screen: its defaults; a word it does not know too */
+	CHECK((back.serverScreens == ServerScreens::Auto) && (back.size == Size::Phone) &&
+	      (back.textSize == TextSize::Large));
+	CHECK(fromFields({ { "host", "h" },
+	                   { "screens_on_server", "MAKE" },
+	                   { "size", "80%" },
+	                   { "text_size", "huge" } },
+	                 back));
+	CHECK((back.serverScreens == ServerScreens::Auto) && (back.size == Size::Phone) &&
+	      (back.textSize == TextSize::Large));
 	for (const char* bad : { "a,b", "a\"b", "a\nb" })
 	{
 		CHECK(fromFields({ { "host", "h" }, { "camera_lens", bad } }, back));
@@ -506,6 +626,10 @@ int TestSDLShellModel(int argc, char* argv[])
 	if (checkLink() != 0)
 		return -1;
 	if (checkArgs() != 0)
+		return -1;
+	if (checkSize() != 0)
+		return -1;
+	if (checkScreensNote() != 0)
 		return -1;
 	if (checkCodecList() != 0)
 		return -1;

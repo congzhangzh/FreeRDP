@@ -28,6 +28,8 @@
 
 #include <SDL3/SDL.h>
 
+#include <freerdp/client.h>
+
 namespace sdl::ios
 {
 	/** The on-screen keyboard SDL just showed for \p window, made a raw one: ASCII only (no
@@ -92,6 +94,13 @@ namespace sdl::ios
 	void rememberScreen(uint32_t screen);
 	/** The same for what one finger is: it slides the pointer, or it is a touch. Main thread. */
 	void rememberFinger(bool pointer);
+
+	/** What the server did about its screens and the size, once the session's picture is there: a
+	 * line over it for a few seconds when that is not what the connection asked for, the same one
+	 * once per session. It takes no touch. Any thread.
+	 * @param width the session's size
+	 * @param screens how many screens the server told, 0 for none */
+	void screensTold(CLIENT_SCREENS_ANSWER answer, uint32_t width, uint32_t height, size_t screens);
 
 	/** The device's language for the list and the words around a session (BCP 47, e.g.
 	 * "zh-Hans-CN"): the first of the user's preferred languages */

@@ -44,6 +44,9 @@
 #include "sdl_stats_json.hpp"
 #include "sdl_context.hpp"
 #include "sdl_utils.hpp"
+#if defined(SDL_PLATFORM_IOS)
+#include "sdl_ios.hpp"
+#endif
 #include "dialogs/res/sdl3_resource_manager.hpp"
 
 #define TAG CLIENT_TAG("SDL.overlay")
@@ -406,6 +409,10 @@ bool SdlOverlay::connected()
 	 * again */
 	_abilityLog = {};
 	_screensTeller.start(_sdl->context()->metrics);
+#if defined(SDL_PLATFORM_IOS)
+	_screensSaid.reset();
+	_screensHeard = false;
+#endif
 	_ticks.start(_sdl->context()->metrics);
 	_pictureAt = 0;
 	_picker = sdl::overlay::ScreenPicker(_serverScreens);
@@ -451,7 +458,13 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 	pickScreens(context, reading);
 	/* RDP Kit Client reads this line (sdl_screens_answer.hpp) */
 	if (const char* did = _screensTeller.tell(context, pictureMs()))
+	{
 		WLog_Print(_sdl->getWLog(), WLOG_INFO, "screens on the server: %s", did);
+#if defined(SDL_PLATFORM_IOS)
+		_screensSaid = client_common_screens_answer(context, pictureMs().value_or(0));
+		_screensHeard = true;
+#endif
+	}
 
 	std::string screens;
 	for (const auto& [key, v] : reading.strings)
@@ -459,6 +472,24 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 		if (key == "SERVER_SCREENS")
 			screens = v;
 	}
+#if defined(SDL_PLATFORM_IOS)
+	const auto shownMs = pictureMs().value_or(0);
+	if (!_screensHeard && (shownMs >= sdl::screens::answerMs))
+	{
+		/* with Auto a server answers only when it refused: the size is looked at all the same */
+		_screensSaid = CLIENT_SCREENS_NOTHING;
+		_screensHeard = true;
+	}
+	/* the size the server first draws may not be the one it makes: a moment later it is */
+	if (_screensSaid && (shownMs >= 3000))
+	{
+		sdl::ios::screensTold(*_screensSaid,
+		                      freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopWidth),
+		                      freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopHeight),
+		                      sdl::overlay::parseScreens(screens).size());
+		_screensSaid.reset();
+	}
+#endif
 	bool changed = false;
 	{
 		std::scoped_lock lock(_barLock);

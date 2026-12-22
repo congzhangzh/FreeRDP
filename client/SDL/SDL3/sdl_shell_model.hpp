@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+#include <freerdp/client.h>
+
 /* No SDL and no UI toolkit here: the native list (UIKit on iOS) shows what this says, and the
  * tests run it on any desktop. */
 namespace sdl::shell
@@ -73,6 +75,39 @@ namespace sdl::shell
 		Fr
 	};
 
+	/** "Screens on the server" (/screens-on-server), with the desktop's words. Auto sends no wish,
+	 * as on the desktop: with nobody else there the server's one screen takes this device's size,
+	 * several stay, and another device's are never touched. */
+	enum class ServerScreens
+	{
+		Auto,
+		Make,
+		Keep
+	};
+
+	/** The remote desktop's size, asked for when a screen is made */
+	enum class Size
+	{
+		Phone, /* this device's shape, lying down */
+		W1280,
+		W1600,
+		W1920
+	};
+
+	/** With Size::Phone: how many lines the short side gets, fewer make everything bigger */
+	enum class TextSize
+	{
+		Large,
+		Medium,
+		Small
+	};
+
+	struct Pixels
+	{
+		uint32_t width = 0;
+		uint32_t height = 0;
+	};
+
 	/** A row of the codec list: the desktop's list (rdp-kit-client codec_list.py), ticked rows
 	 * offered in the list's order and passed by name (/gfx:<the ticked forms>, no hidden
 	 * fallback). The phone ticks only forms it decodes in hardware (Boss Cong, 2026-12-13: "all
@@ -113,6 +148,9 @@ namespace sdl::shell
 		uint32_t screen = 0;
 		/** one finger slides the pointer (the bar's Pointer), else it is a touch */
 		bool pointer = false;
+		ServerScreens serverScreens = ServerScreens::Auto;
+		Size size = Size::Phone;
+		TextSize textSize = TextSize::Large;
 	};
 
 	/** What this client was built with (av1: and the phone decodes in hardware) */
@@ -133,6 +171,37 @@ namespace sdl::shell
 	/** What /transport: takes: auto, quic, tcp+udp, tcp */
 	[[nodiscard]] const char* modeWord(Transport mode);
 	[[nodiscard]] bool modeOf(const std::string& word, Transport& mode);
+
+	/** The kept words: auto, make, keep; phone, 1280x720, 1600x900, 1920x1080; large, medium,
+	 * small */
+	[[nodiscard]] const char* serverScreensWord(ServerScreens screens);
+	[[nodiscard]] bool serverScreensOf(const std::string& word, ServerScreens& screens);
+	[[nodiscard]] const char* sizeWord(Size size);
+	[[nodiscard]] bool sizeOf(const std::string& word, Size& size);
+	[[nodiscard]] const char* textSizeWord(TextSize size);
+	[[nodiscard]] bool textSizeOf(const std::string& word, TextSize& size);
+
+	/** The size a connection asks for.
+	 * @param device the device's whole screen, held either way: only its shape counts. Without
+	 *               one (0), or with one longer than 4:1, 16:9 */
+	[[nodiscard]] Pixels desktopSize(const Bookmark& bookmark, Pixels device);
+
+	/** What the running session asked for */
+	struct Asked
+	{
+		ServerScreens screens = ServerScreens::Auto;
+		Size size = Size::Phone;
+		Pixels pixels; /* desktopSize()'s */
+	};
+
+	/** What the user is told, once, about the server's screens and the size: the desktop app's
+	 * words for the same answers, "" when there is nothing to say. Another size is told only to
+	 * who picked one, or new screens: with Auto and the phone's shape a server's real monitor is
+	 * no surprise.
+	 * @param got the session's size once its picture is there
+	 * @param screens how many screens the server told: several are a session's own, kept */
+	[[nodiscard]] std::string screensNote(CLIENT_SCREENS_ANSWER answer, const Asked& asked,
+	                                      Pixels got, size_t screens, Lang lang);
 
 	/** The list's words: "Transport", "Saved connections", "Name", "Host", ... (English is the key)
 	 */
@@ -218,14 +287,16 @@ namespace sdl::shell
 	 * first packet names the user, before TLS): with a pin only that certificate passes, without
 	 * one the client asks the user on the first connection. No tofu (it would trust the first one
 	 * unasked) and no deny: both answer ahead of the client's own certificate callbacks, which
-	 * ask, or refuse and say why with the SHA-256 the server showed. */
+	 * ask, or refuse and say why with the SHA-256 the server showed.
+	 * @param device the device's screen, for desktopSize() */
 	[[nodiscard]] std::vector<std::string> args(const Bookmark& bookmark,
-	                                            const std::string& password);
+	                                            const std::string& password, Pixels device);
 
 	/** A bookmark as text fields with the desktop's names (name, host, port, user, domain, pin,
 	 * transport, gfx, gfx_order, stats, clipboard, sound, microphone, camera, camera_lens,
-	 * log_level, remember_password, screen, finger; "true"/"false" for the switches), for the
-	 * platform's own store: no JSON library needed. The password is never one. */
+	 * log_level, remember_password, screen, finger, screens_on_server, size, text_size;
+	 * "true"/"false" for the switches), for the platform's own store: no JSON library needed. The
+	 * password is never one. */
 	using Fields = std::map<std::string, std::string>;
 	[[nodiscard]] Fields fieldsOf(const Bookmark& bookmark);
 	/** false if there is no host; a damaged port, pin, mode or codec list falls back to its

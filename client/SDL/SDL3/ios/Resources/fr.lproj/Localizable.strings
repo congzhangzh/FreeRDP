@@ -1,9 +1,10 @@
-/* The iPhone app's words: written by make-strings.v7.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v8.py from the desktop app's i18n.py (rdp-kit-client c81355d) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "1 modification non enregistrée";
 "About" = "À propos";
 "Advanced" = "Avancé";
 "An iPhone can't hand other USB devices to the server; use the desktop app for them." = "Un iPhone ne peut pas confier d'autres périphériques USB au serveur ; utilisez l'application de bureau pour ceux-ci.";
+"Auto" = "Auto";
 "Camera" = "Caméra";
 "Cancel" = "Annuler";
 "Certificate" = "Certificat";
@@ -24,13 +25,18 @@
 "Empty connection" = "Connexion vide";
 "Enter a host to connect to." = "Saisissez l'hôte auquel se connecter.";
 "Enter a name or a host first." = "Saisissez d'abord un nom ou un hôte.";
+"Extra screens are removed. Their windows move to the screens that stay, and don't move back." = "Les écrans en trop sont retirés. Leurs fenêtres passent sur les écrans restants, sans retour automatique.";
 "Fingerprint (SHA-256)" = "Empreinte (SHA-256)";
 "Forget" = "Oublier";
 "Graphics codec" = "Codec graphique";
 "Host" = "Hôte";
+"Keep the server's" = "Garder ceux du serveur";
 "Language" = "Langue";
+"Large" = "Grande";
 "Later" = "Descendre";
 "Log level" = "Niveau de journal";
+"Make new screens" = "Créer de nouveaux écrans";
+"Medium" = "Moyenne";
 "Microphone" = "Microphone";
 "Name" = "Nom";
 "New" = "Nouveau";
@@ -51,13 +57,22 @@
 "Save the changes to {name}?" = "Enregistrer les modifications de {name} ?";
 "Save this new connection?" = "Enregistrer cette nouvelle connexion ?";
 "Saved connections" = "Connexions enregistrées";
+"Screen" = "Écran";
+"Screens on the server" = "Écrans sur le serveur";
 "Settings" = "Réglages";
 "Show live stats" = "Afficher les statistiques en direct";
+"Size of the remote desktop" = "Taille du bureau distant";
+"Small" = "Petite";
+"Text size" = "Taille du texte";
 "The client offers the ticked codecs in this order; the server picks the first it can send. 4:4:4 keeps coloured text sharp; 10-bit gives smoother gradients." = "Le client propose les codecs cochés dans cet ordre ; le serveur prend le premier qu'il peut envoyer. Le 4:4:4 garde le texte en couleur net ; le 10 bits donne des dégradés plus doux.";
 "The password was not saved.\n\n{error}" = "Le mot de passe n'a pas été enregistré.\n\n{error}";
+"The picture always fills the iPad's screen; there is no window." = "L'image est toujours en plein écran ; il n'y a pas de fenêtre.";
+"The picture always fills the phone's screen; there is no window." = "L'image est toujours en plein écran ; il n'y a pas de fenêtre.";
 "The server did not accept the password for {user} on {name}.\nTry another one:" = "Le serveur n'a pas accepté le mot de passe de {user} sur {name}.\nEssayez-en un autre :";
 "The server's certificate SHA-256 (optional)" = "SHA-256 du certificat du serveur (facultatif)";
+"This iPad's shape" = "Au format de cet iPad";
 "This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it." = "Ce téléphone ne connaît pas encore ce serveur. Avant de lui faire confiance, comparez cette empreinte à celle que le serveur affiche.";
+"This phone's shape" = "Au format de ce téléphone";
 "Transport" = "Transport";
 "Trust and remember" = "Faire confiance et mémoriser";
 "Trust this server?" = "Faire confiance à ce serveur ?";

@@ -1,9 +1,10 @@
-/* The iPhone app's words: written by make-strings.v7.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v8.py from the desktop app's i18n.py (rdp-kit-client c81355d) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "未保存の変更が 1 件";
 "About" = "このアプリについて";
 "Advanced" = "詳細";
 "An iPhone can't hand other USB devices to the server; use the desktop app for them." = "iPhoneでは、その他のUSBデバイスをサーバーに渡せません。デスクトップ版アプリをお使いください。";
+"Auto" = "自動";
 "Camera" = "カメラ";
 "Cancel" = "キャンセル";
 "Certificate" = "証明書";
@@ -24,13 +25,18 @@
 "Empty connection" = "空の接続";
 "Enter a host to connect to." = "接続先のホストを入力してください。";
 "Enter a name or a host first." = "先に名前かホストを入力してください。";
+"Extra screens are removed. Their windows move to the screens that stay, and don't move back." = "余分な画面は取り除かれます。そのウィンドウは残る画面に移り、自動では元に戻りません。";
 "Fingerprint (SHA-256)" = "フィンガープリント (SHA-256)";
 "Forget" = "忘れる";
 "Graphics codec" = "グラフィックコーデック";
 "Host" = "ホスト";
+"Keep the server's" = "サーバーの画面をそのまま使う";
 "Language" = "言語";
+"Large" = "大";
 "Later" = "後ろへ";
 "Log level" = "ログレベル";
+"Make new screens" = "新しい画面を作る";
+"Medium" = "中";
 "Microphone" = "マイク";
 "Name" = "名前";
 "New" = "新規";
@@ -51,13 +57,22 @@
 "Save the changes to {name}?" = "{name} への変更を保存しますか？";
 "Save this new connection?" = "この新しい接続を保存しますか？";
 "Saved connections" = "保存済みの接続";
+"Screen" = "画面";
+"Screens on the server" = "サーバー上の画面";
 "Settings" = "設定";
 "Show live stats" = "ライブ統計を表示";
+"Size of the remote desktop" = "リモートデスクトップのサイズ";
+"Small" = "小";
+"Text size" = "文字の大きさ";
 "The client offers the ticked codecs in this order; the server picks the first it can send. 4:4:4 keeps coloured text sharp; 10-bit gives smoother gradients." = "クライアントは、チェックしたコーデックをこの順番で示し、サーバーは送れる最初のものを選びます。4:4:4 は色付きの文字をくっきりさせ、10 ビットはグラデーションをなめらかにします。";
 "The password was not saved.\n\n{error}" = "パスワードは保存されませんでした。\n\n{error}";
+"The picture always fills the iPad's screen; there is no window." = "常に全画面で表示されます。ウィンドウ表示はありません。";
+"The picture always fills the phone's screen; there is no window." = "常に全画面で表示されます。ウィンドウ表示はありません。";
 "The server did not accept the password for {user} on {name}.\nTry another one:" = "サーバーは {name} の {user} のパスワードを受け付けませんでした。\n別のパスワードを試してください:";
 "The server's certificate SHA-256 (optional)" = "サーバー証明書のSHA-256(任意)";
+"This iPad's shape" = "この端末の画面に合わせる";
 "This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it." = "この端末から初めて接続するサーバーです。信頼する前に、このフィンガープリントがサーバーに表示されるものと同じか確認してください。";
+"This phone's shape" = "この端末の画面に合わせる";
 "Transport" = "転送方式";
 "Trust and remember" = "信頼して保存";
 "Trust this server?" = "このサーバーを信頼しますか？";

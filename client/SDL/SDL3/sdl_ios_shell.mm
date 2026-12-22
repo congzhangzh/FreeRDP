@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <functional>
 #include <utility>
 
@@ -55,6 +56,8 @@ struct ShellState
 	std::vector<std::string> args;
 	std::string title;
 	std::vector<sdl::shell::CodecRow> codecs; /* the running session's */
+	sdl::shell::Asked asked;
+	std::string told; /* screensTold()'s last line */
 };
 
 ShellState &state()
@@ -436,7 +439,12 @@ FRDPFields *rowFields(const sdl::shell::CodecRow &row)
 		sdl::ios::watchCamera();
 	}
 	sdl::ios::startLens(b.camera ? b.lens : "");
-	state().args = sdl::shell::args(b, str(password));
+	const CGSize screen = UIScreen.mainScreen.bounds.size;
+	const sdl::shell::Pixels device = { static_cast<uint32_t>(std::lround(screen.width)),
+		                                static_cast<uint32_t>(std::lround(screen.height)) };
+	state().args = sdl::shell::args(b, str(password), device);
+	state().asked = { b.serverScreens, b.size, sdl::shell::desktopSize(b, device) };
+	state().told.clear();
 	state().title = sdl::shell::title(b);
 	state().codecs = rows;
 	state().done = true;
@@ -605,6 +613,77 @@ void sdl::ios::dropCertificateQuestion()
 	  @autoreleasepool
 	  {
 		  closeCertificateWindow();
+	  }
+	});
+}
+
+/* over the session's picture, above the keyboard when that is open */
+static void showLine(NSString *text)
+{
+	UIView *view = nil;
+	for (UIWindow *window in sceneNow().windows)
+	{
+		if (window.isKeyWindow && !window.hidden && (window != shellWindow))
+			view = window.rootViewController.view;
+	}
+	if (!view)
+		return;
+
+	UILabel *label = [[UILabel alloc] init];
+	label.text = text;
+	label.numberOfLines = 0;
+	label.textAlignment = NSTextAlignmentCenter;
+	label.textColor = UIColor.whiteColor;
+	label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+	label.translatesAutoresizingMaskIntoConstraints = NO;
+
+	UIView *plate = [[UIView alloc] init];
+	plate.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.8];
+	plate.layer.cornerRadius = 10.0;
+	plate.userInteractionEnabled = NO; /* a tap there is the session's */
+	plate.translatesAutoresizingMaskIntoConstraints = NO;
+	[plate addSubview:label];
+	[view addSubview:plate];
+
+	UILayoutGuide *safe = view.safeAreaLayoutGuide;
+	[NSLayoutConstraint activateConstraints:@[
+		[label.topAnchor constraintEqualToAnchor:plate.topAnchor constant:8.0],
+		[label.bottomAnchor constraintEqualToAnchor:plate.bottomAnchor constant:-8.0],
+		[label.leadingAnchor constraintEqualToAnchor:plate.leadingAnchor constant:12.0],
+		[label.trailingAnchor constraintEqualToAnchor:plate.trailingAnchor constant:-12.0],
+		[plate.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+		[plate.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24.0],
+		[plate.widthAnchor constraintLessThanOrEqualToConstant:520.0],
+		[plate.bottomAnchor constraintEqualToAnchor:view.keyboardLayoutGuide.topAnchor
+		                                   constant:-12.0]
+	]];
+	UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, text);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+	  [UIView animateWithDuration:0.3
+	      animations:^{
+		    plate.alpha = 0.0;
+	      }
+	      completion:^(BOOL) {
+		    [plate removeFromSuperview];
+	      }];
+	});
+}
+
+void sdl::ios::screensTold(CLIENT_SCREENS_ANSWER answer, uint32_t width, uint32_t height,
+                           size_t screens)
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+	  @autoreleasepool
+	  {
+		  auto &s = state();
+		  WLog_INFO(CLIENT_TAG("SDL"), "the remote desktop: %ux%u asked for, %ux%u shown, %zu screens told",
+		            s.asked.pixels.width, s.asked.pixels.height, width, height, screens);
+		  const auto line =
+		      sdl::shell::screensNote(answer, s.asked, { width, height }, screens, lang());
+		  if (line.empty() || (line == s.told))
+			  return;
+		  s.told = line;
+		  showLine(ns(line));
 	  }
 	});
 }

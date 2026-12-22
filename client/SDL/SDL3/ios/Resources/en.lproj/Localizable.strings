@@ -1,9 +1,10 @@
-/* The iPhone app's words: written by make-strings.v7.py from the desktop app's i18n.py (rdp-kit-client b789db0) and the phone's new words. Do not edit by hand. */
+/* The iPhone app's words: written by make-strings.v8.py from the desktop app's i18n.py (rdp-kit-client c81355d) and the phone's new words. Do not edit by hand. */
 
 "1 unsaved change" = "1 unsaved change";
 "About" = "About";
 "Advanced" = "Advanced";
 "An iPhone can't hand other USB devices to the server; use the desktop app for them." = "An iPhone can't hand other USB devices to the server; use the desktop app for them.";
+"Auto" = "Auto";
 "Camera" = "Camera";
 "Cancel" = "Cancel";
 "Certificate" = "Certificate";
@@ -24,13 +25,18 @@
 "Empty connection" = "Empty connection";
 "Enter a host to connect to." = "Enter a host to connect to.";
 "Enter a name or a host first." = "Enter a name or a host first.";
+"Extra screens are removed. Their windows move to the screens that stay, and don't move back." = "Extra screens are removed. Their windows move to the screens that stay, and don't move back.";
 "Fingerprint (SHA-256)" = "Fingerprint (SHA-256)";
 "Forget" = "Forget";
 "Graphics codec" = "Graphics codec";
 "Host" = "Host";
+"Keep the server's" = "Keep the server's";
 "Language" = "Language";
+"Large" = "Large";
 "Later" = "Later";
 "Log level" = "Log level";
+"Make new screens" = "Make new screens";
+"Medium" = "Medium";
 "Microphone" = "Microphone";
 "Name" = "Name";
 "New" = "New";
@@ -51,13 +57,22 @@
 "Save the changes to {name}?" = "Save the changes to {name}?";
 "Save this new connection?" = "Save this new connection?";
 "Saved connections" = "Saved connections";
+"Screen" = "Screen";
+"Screens on the server" = "Screens on the server";
 "Settings" = "Settings";
 "Show live stats" = "Show live stats";
+"Size of the remote desktop" = "Size of the remote desktop";
+"Small" = "Small";
+"Text size" = "Text size";
 "The client offers the ticked codecs in this order; the server picks the first it can send. 4:4:4 keeps coloured text sharp; 10-bit gives smoother gradients." = "The client offers the ticked codecs in this order; the server picks the first it can send. 4:4:4 keeps coloured text sharp; 10-bit gives smoother gradients.";
 "The password was not saved.\n\n{error}" = "The password was not saved.\n\n{error}";
+"The picture always fills the iPad's screen; there is no window." = "The picture always fills the iPad's screen; there is no window.";
+"The picture always fills the phone's screen; there is no window." = "The picture always fills the phone's screen; there is no window.";
 "The server did not accept the password for {user} on {name}.\nTry another one:" = "The server did not accept the password for {user} on {name}.\nTry another one:";
 "The server's certificate SHA-256 (optional)" = "The server's certificate SHA-256 (optional)";
+"This iPad's shape" = "This iPad's shape";
 "This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it." = "This phone does not know this server yet. Compare the fingerprint with the one the server shows before you trust it.";
+"This phone's shape" = "This phone's shape";
 "Transport" = "Transport";
 "Trust and remember" = "Trust and remember";
 "Trust this server?" = "Trust this server?";
