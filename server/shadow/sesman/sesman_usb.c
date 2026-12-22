@@ -77,6 +77,7 @@ struct SesmanUsb
 	int listener;
 	UsbConn conns[SESMAN_USB_CONNS_MAX];
 	UsbRate rates[SESMAN_USB_CONNS_MAX];
+	bool noHubTold;
 };
 
 static void nolog(const char* fmt, ...)
@@ -330,7 +331,7 @@ int sesman_usb_free_port(const char* vhci, int speed, const int* taken, size_t c
 		bool used = false;
 		for (size_t x = 0; x < count; x++)
 			used = used || (taken[x] == p);
-		if (!used)
+		if (!used && !shadow_usb_port_left(vhci, p))
 			port = p;
 	}
 	(void)fclose(f);
@@ -418,6 +419,13 @@ static void attach(SesmanUsb* usb, UsbConn* c, const char* line, int sock, char*
 		usb->log("USB: %s (shadow pid %d) refused %s: no free port on %s", c->user, (int)c->pid,
 		         ids, usb->vhci);
 		return;
+	}
+	if (!usb->noHubTold && !shadow_usb_port_known(usb->vhci, port))
+	{
+		usb->noHubTold = true;
+		usb->log("USB: no root hub found for port %d of %s: whether the kernel still has an old "
+		         "device there can't be checked",
+		         port, usb->vhci);
 	}
 	/* "<port> <sockfd> <devid> <speed>": the fd number is ours; vhci-hcd takes its own
 	 * reference to the socket, ours is closed by the caller */

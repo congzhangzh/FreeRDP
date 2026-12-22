@@ -447,6 +447,39 @@ int TestSesmanUsb(int argc, char* argv[])
 	ok &= check("free port super", sesman_usb_free_port(dir, 5, NULL, 0) == 11);
 	ok &= check("free port none", sesman_usb_free_port("/nonexistent", 3, NULL, 0) == -1);
 
+	/* the status file calls ports 1 and 11 free, the kernel still has their last devices */
+	char hub[300];
+	(void)snprintf(hub, sizeof(hub), "%s/usb2/2-2", dir);
+	mkdirs(hub);
+	(void)snprintf(hub, sizeof(hub), "%s/usb3/3-1", dir);
+	mkdirs(hub);
+	(void)snprintf(hub, sizeof(hub), "%s/usb2", dir);
+	write_file(hub, "speed", "480\n");
+	write_file(hub, "maxchild", "11\n");
+	(void)snprintf(hub, sizeof(hub), "%s/usb3", dir);
+	write_file(hub, "speed", "10000\n");
+	write_file(hub, "maxchild", "11\n");
+	ok &= check("port left", shadow_usb_port_left(dir, 1) && shadow_usb_port_left(dir, 11));
+	ok &= check("port not left", !shadow_usb_port_left(dir, 0) && !shadow_usb_port_left(dir, 2) &&
+	                                 !shadow_usb_port_left(dir, 12) &&
+	                                 !shadow_usb_port_left(dir, 22) &&
+	                                 !shadow_usb_port_left("/nonexistent", 1));
+	ok &= check("port known", shadow_usb_port_known(dir, 0) && shadow_usb_port_known(dir, 21));
+	ok &= check("port not known",
+	            !shadow_usb_port_known(dir, 22) && !shadow_usb_port_known("/nonexistent", 0));
+	ok &= check("a port left is passed over", sesman_usb_free_port(dir, 3, NULL, 0) == 2);
+	ok &= check("the only port left: none", sesman_usb_free_port(dir, 5, NULL, 0) == -1);
+	(void)snprintf(hub, sizeof(hub), "%s/usb2/2-2", dir);
+	(void)rmdir(hub);
+	(void)snprintf(hub, sizeof(hub), "%s/usb3/3-1", dir);
+	(void)rmdir(hub);
+	ok &= check("gone from the kernel: free", (sesman_usb_free_port(dir, 3, NULL, 0) == 1) &&
+	                                              (sesman_usb_free_port(dir, 5, NULL, 0) == 11));
+	(void)snprintf(hub, sizeof(hub), "%s/usb2", dir);
+	rm_tree(hub);
+	(void)snprintf(hub, sizeof(hub), "%s/usb3", dir);
+	rm_tree(hub);
+
 	SesmanUsb* usb = sesman_usb_new(dir, peer, grant, NULL, logcap);
 	/* each attached port's owner, for the system's polkit rule: <owners>/<vhci name>.<port> */
 	char owners[512];
