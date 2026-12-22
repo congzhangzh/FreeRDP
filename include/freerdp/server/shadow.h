@@ -260,6 +260,8 @@ extern "C"
 		/** how many monitors this client asked for last: another number later is its own
 		 *  screens changing. The subsystem's @since version 3.35.0 */
 		UINT32 screensAsked;
+		BOOL channelsHeld; /** no channel data during a resize reactivation, guarded by vcmLock
+		                    *  @since version 3.36.0 */
 	};
 
 	/** Whether a subsystem can share all monitors (rdpShadowSubsystem::allMonitors): its capture
