@@ -36,6 +36,9 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #endif
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -80,6 +83,8 @@
  * waiting for the idle timeout costs 30-60 s with no word to the user (the server's resends
  * restart our idle timer). Closed then, transport_connect() goes on over TCP. */
 #define QUIC_ANSWER_TIMEOUT (5ULL * NGTCP2_SECONDS)
+/* the I/O thread waits 1 s at most: more between two passes and the process stood still */
+#define QUIC_STOOD_STILL (3ULL * NGTCP2_SECONDS)
 #define QUIC_KEEP_ALIVE (10ULL * NGTCP2_SECONDS) /* RDP sessions sit idle; keep NAT bindings */
 #define QUIC_CLOSE_LINGER_MS 2000 /* after Close(): wait this long for the last bytes' ACKs */
 #define QUIC_WT_SIDE 4 /* WebTransport: our small streams (control, QPACK x2, the answer) */
@@ -120,6 +125,7 @@ struct rdp_quic_conn
 	BOOL resetReceived; /* client: the server does not know the connection */
 	BOOL closeSent;
 	UINT64 closeDeadline;
+	UINT64 lastRx; /* client: the last good packet's time (quic_now_with_sleep), 0: none */
 
 	/* WebTransport (a browser, ALPN h3; h3wt.h), the I/O thread only. The CONNECT request opens
 	 * the session; the one bidi stream the browser opens for it becomes sid below. */
@@ -193,6 +199,7 @@ struct quic_engine
 	BOOL relayClosed;
 	UINT32 softErrors; /* client: socket errors carried through once the connection was up */
 	quicCc cc;         /* server: for the clients that name none; client: its own */
+	UINT64 lastPass;   /* client: when the I/O thread last went to wait (quic_now_with_sleep) */
 	SOCKET sock;
 	HANDLE sockEvent;
 	HANDLE wakeEvent;
@@ -404,9 +411,48 @@ static BOOL quic_lose(void)
 	return (r % 10000u) < (UINT32)(quic_test_loss * 100.0);
 }
 
+/* tests only: the client's I/O thread stands still once and wakes with the clocks moved on */
+static volatile LONG quic_test_freeze_ms = 0; /* asked for, 0: no */
+static volatile LONG quic_test_asleep = 0;    /* the whole device sleeps, not only the process */
+static volatile LONG quic_test_ahead_ms = 0;  /* how far both clocks are ahead by now */
+static volatile LONG quic_test_slept_ms = 0;  /* how far quic_now_with_sleep() alone is */
+
+void quic_set_test_freeze(UINT32 ms, BOOL deviceAsleep)
+{
+	(void)InterlockedExchange(&quic_test_asleep, deviceAsleep ? 1 : 0);
+	(void)InterlockedExchange(&quic_test_freeze_ms, WINPR_ASSERTING_INT_CAST(LONG, ms));
+}
+
+static UINT64 quic_test_ahead(volatile LONG* ms)
+{
+	return (UINT64)InterlockedCompareExchange(ms, 0, 0) * NGTCP2_MILLISECONDS;
+}
+
+/* ngtcp2's clock. On iOS and Linux it stands still while the device sleeps. */
 static UINT64 quic_now(void)
 {
-	return winpr_GetTickCount64NS();
+	return winpr_GetTickCount64NS() + quic_test_ahead(&quic_test_ahead_ms);
+}
+
+/* the clock for "how long was I away": it counts the device's sleep too. Never mixed with
+ * quic_now(). */
+static UINT64 quic_now_with_sleep(void)
+{
+	UINT64 now = 0;
+#if defined(__APPLE__)
+	mach_timebase_info_data_t tb = WINPR_C_ARRAY_INIT;
+	if ((mach_timebase_info(&tb) == KERN_SUCCESS) && (tb.denom != 0))
+	{
+		/* the quotient and the rest apart: ticks * numer may pass 2^64 */
+		const UINT64 ticks = mach_continuous_time();
+		now = (ticks / tb.denom) * tb.numer + (ticks % tb.denom) * tb.numer / tb.denom;
+	}
+#else
+	/* Windows: QueryPerformanceCounter counts sleep. Linux: this clock stops in suspend, a laptop
+	 * asleep is not noticed here. */
+	now = winpr_GetTickCount64NS();
+#endif
+	return now + quic_test_ahead(&quic_test_ahead_ms) + quic_test_ahead(&quic_test_slept_ms);
 }
 
 static void quic_wake(quicEngine* engine)
@@ -1650,6 +1696,7 @@ static BOOL quic_conn_read(quicEngine* e, rdpQuicConn* c, const struct sockaddr*
 	const int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, pkt, len, quic_now());
 	if (rv == 0)
 	{
+		c->lastRx = quic_now_with_sleep();
 		EnterCriticalSection(&c->lock);
 		memcpy(&c->remote, from, (size_t)fromLen); /* follows the client on migration */
 		c->remoteLen = fromLen;
@@ -2135,6 +2182,42 @@ static void quic_engine_receive(quicEngine* e)
 	}
 }
 
+/* A client that stood still (a phone app in the background, a laptop asleep) for longer than the
+ * idle timeout: the server, which heard nothing, has given the session up. ngtcp2 does not say so:
+ * its idle time is max(30 s, 3 x PTO), and the old packets that waited in the socket read as a
+ * round trip as long as the sleep (135 s after a sleep of 40 s), those of earlier, shorter sleeps
+ * too. So it is decided here, before they are read. A client that ran all the time and heard
+ * nothing (a bad link) keeps ngtcp2's rule, and a shorter sleep goes on. */
+static BOOL quic_client_overslept(const quicEngine* e)
+{
+	if (e->server || (e->nconns == 0) || (e->lastPass == 0))
+		return FALSE;
+	const UINT64 now = quic_now_with_sleep();
+	const UINT64 lastRx = e->conns[0]->lastRx;
+	return (now - e->lastPass >= QUIC_STOOD_STILL) && (lastRx != 0) &&
+	       (now - lastRx >= QUIC_IDLE_TIMEOUT);
+}
+
+/* tests only (quic_set_test_freeze): once something is sent and not acknowledged yet, stand still
+ * long enough for the answers to wait in the socket, then move the clock */
+static void quic_client_test_freeze(quicEngine* e)
+{
+	if (e->server || (e->nconns == 0) ||
+	    (InterlockedCompareExchange(&quic_test_freeze_ms, 0, 0) == 0))
+		return;
+	rdpQuicConn* c = e->conns[0];
+	EnterCriticalSection(&c->lock);
+	const BOOL waiting = c->txSent > c->txAcked;
+	LeaveCriticalSection(&c->lock);
+	if (!waiting)
+		return;
+	Sleep(300);
+	(void)InterlockedExchangeAdd(InterlockedCompareExchange(&quic_test_asleep, 0, 0)
+	                                 ? &quic_test_slept_ms
+	                                 : &quic_test_ahead_ms,
+	                             InterlockedExchange(&quic_test_freeze_ms, 0));
+}
+
 /* timers, flow control credit, sending, closing, the accept queue; returns the next wake-up in ms
  */
 static DWORD quic_engine_service(quicEngine* e)
@@ -2297,9 +2380,29 @@ static DWORD WINAPI quic_engine_thread(LPVOID arg)
 		}
 		(void)ResetEvent(e->wakeEvent);
 		(void)WSAResetEvent(e->sockEvent);
+		const BOOL overslept = quic_client_overslept(e);
 		if (!e->relayClosed)
 			quic_engine_receive(e);
+		if (overslept)
+		{
+			/* the waiting packets may hold the server's own close: its reason stays */
+			rdpQuicConn* c = e->conns[0];
+			EnterCriticalSection(&c->lock);
+			const BOOL closed = c->closed;
+			LeaveCriticalSection(&c->lock);
+			if (!closed)
+			{
+				/* the server's own limit may come later than ours: it needn't wait for that */
+				quic_conn_send_close(e, c, 0);
+				quic_conn_set_closed_why(
+				    c, "QUIC: away for longer than %" PRIu64 " s, the server has ended the session",
+				    (uint64_t)(QUIC_IDLE_TIMEOUT / NGTCP2_SECONDS));
+				WLog_INFO(TAG, "%s", c->why);
+			}
+		}
 		timeout = quic_engine_service(e);
+		e->lastPass = quic_now_with_sleep();
+		quic_client_test_freeze(e);
 
 		/* a client engine ends with its connection */
 		if (!e->server && (e->nconns == 0))

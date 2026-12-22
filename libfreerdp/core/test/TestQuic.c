@@ -856,6 +856,140 @@ out:
 	return rc;
 }
 
+/* reads what the echo sends back; FALSE: the connection ended, or timeout ms passed */
+static BOOL layer_read_all(rdpTransportLayer* layer, BYTE* data, size_t len, UINT64 timeout)
+{
+	size_t got = 0;
+	const UINT64 t0 = GetTickCount64();
+	while (got < len)
+	{
+		errno = 0;
+		const int n = layer->Read(layer->userContext, &data[got], (int)(len - got));
+		if (n > 0)
+			got += (size_t)n;
+		else if ((n < 0) && (errno == EAGAIN) && (GetTickCount64() - t0 < timeout))
+			(void)layer->Wait(layer->userContext, FALSE, 200);
+		else
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/* A client that stands still (a phone app in the background) while the server's answers wait in its
+ * socket. 10 s and 25 s: the session goes on. 40 s: over at once after waking, for the idle
+ * timeout, also after shorter sleeps before it. Before, the waiting answers read as a round trip as
+ * long as the sleep and the client held the dead session for 135 s. The clock is moved, nobody
+ * waits for it. deviceAsleep: the whole device slept, and the clock ngtcp2 sees stood still with
+ * it. */
+static int run_client_sleeps(rdpQuicListener* listener, UINT16 port, BOOL deviceAsleep,
+                             const UINT32* sleeps, size_t count)
+{
+	int rc = -1;
+	rdpTransportLayer* client = nullptr;
+	rdpTransportLayer* server = nullptr;
+	HANDLE thread = nullptr;
+	echoArgs args = WINPR_C_ARRAY_INIT;
+	BYTE out[1024];
+	BYTE in[1024];
+	for (size_t x = 0; x < sizeof(out); x++)
+		out[x] = pattern(x);
+
+	BOOL refused = FALSE;
+	rdpQuicConn* cconn = quic_client_connect(nullptr, "127.0.0.1", port, 10000, &refused);
+	if (!cconn)
+		goto out;
+	client = quic_conn_new_layer(cconn, nullptr);
+	if (!client)
+	{
+		quic_conn_unref(cconn);
+		goto out;
+	}
+	if (!layer_write_all(client, out, sizeof(out)))
+		goto out;
+	if (WaitForSingleObject(quic_listener_get_event(listener), 10000) != WAIT_OBJECT_0)
+		goto out;
+	{
+		rdpQuicConn* sconn = quic_listener_accept(listener);
+		if (!sconn)
+			goto out;
+		server = quic_conn_new_layer(sconn, nullptr);
+		if (!server)
+		{
+			quic_conn_unref(sconn);
+			goto out;
+		}
+	}
+	args.layer = server;
+	thread = CreateThread(nullptr, 0, echo_thread, &args, 0, nullptr);
+	if (!thread || !layer_read_all(client, in, sizeof(in), 10000))
+		goto out;
+
+	for (size_t x = 0; x < count; x++)
+	{
+		const UINT32 s = sleeps[x] / 1000;
+		const BOOL over = sleeps[x] > 30000;
+		memset(in, 0, sizeof(in));
+		quic_set_test_freeze(sleeps[x], deviceAsleep);
+		if (!layer_write_all(client, out, sizeof(out)))
+			goto out;
+
+		/* the answer that waited comes in any case; whether the session lives shows after it */
+		const UINT64 t0 = GetTickCount64();
+		const BOOL first = layer_read_all(client, in, sizeof(in), 10000);
+		const BOOL alive = first && (memcmp(in, out, sizeof(in)) == 0) &&
+		                   layer_write_all(client, out, sizeof(out)) &&
+		                   layer_read_all(client, in, sizeof(in), 10000);
+		if (over)
+		{
+			/* the end itself, not only silence */
+			errno = 0;
+			const int n = client->Read(client->userContext, in, sizeof(in));
+			const BOOL waits = (n < 0) && (errno == EAGAIN);
+			const UINT64 dt = GetTickCount64() - t0;
+			printf("%s asleep for %" PRIu32 " s: %s after %" PRIu64 " ms\n",
+			       deviceAsleep ? "device" : "client", s,
+			       (alive || waits) ? "still open" : "closed", dt);
+			if (alive || waits || (dt > 3000))
+			{
+				(void)fprintf(stderr, "client asleep for %" PRIu32 " s: the dead session stays\n",
+				              s);
+				goto out;
+			}
+		}
+		else if (!alive)
+		{
+			(void)fprintf(stderr, "client asleep for %" PRIu32 " s: the session ended\n", s);
+			goto out;
+		}
+		else
+			printf("%s asleep for %" PRIu32 " s: goes on\n", deviceAsleep ? "device" : "client", s);
+	}
+	/* the device slept, the server's clock went on as usual: it is still there, and sees the close
+	 * at once, not after its own idle timeout */
+	if (deviceAsleep)
+	{
+		const UINT64 t0 = GetTickCount64();
+		if (WaitForSingleObject(thread, 3000) != WAIT_OBJECT_0)
+		{
+			(void)fprintf(stderr, "device asleep: the server still waits for the dead client\n");
+			goto out;
+		}
+		printf("device asleep: the server saw the close after %" PRIu64 " ms\n",
+		       GetTickCount64() - t0);
+	}
+	rc = 0;
+out:
+	quic_set_test_freeze(0, FALSE);
+	transport_layer_free(client);
+	if (thread)
+	{
+		(void)WaitForSingleObject(thread, 15000);
+		(void)CloseHandle(thread);
+	}
+	transport_layer_free(server);
+	return rc;
+}
+
 /* ---- /transport: the mode the user named is kept, or the connection ends with the reason ---- */
 
 static SOCKET tcp_listen(UINT16 port)
@@ -2004,6 +2138,15 @@ int TestQuic(int argc, char* argv[])
 		goto out;
 	if (run_no_answer(listener, port) != 0)
 		goto out;
+	{
+		static const UINT32 once[] = { 40000 };
+		static const UINT32 often[] = { 10000, 25000, 40000 };
+		const int a = run_client_sleeps(listener, port, FALSE, once, ARRAYSIZE(once));
+		const int b = run_client_sleeps(listener, port, FALSE, often, ARRAYSIZE(often));
+		const int d = run_client_sleeps(listener, port, TRUE, often, ARRAYSIZE(often));
+		if ((a != 0) || (b != 0) || (d != 0))
+			goto out;
+	}
 	if (run_port_closed(listener, port, serverCert) != 0)
 		goto out;
 	if (run_cc_levels(listener, port, settings) != 0)

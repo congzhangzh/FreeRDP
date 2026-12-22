@@ -178,6 +178,11 @@ extern "C"
 	/** @brief tests: drop this percentage (0-100) of the datagrams the engine sends and receives */
 	FREERDP_LOCAL void quic_set_test_loss(double percent);
 
+	/** @brief tests only: a client's I/O thread stands still once, as soon as it waits for an
+	 * answer, and finds the clocks of this process' QUIC (both ends) ms later. deviceAsleep: only
+	 * the clock that counts the device's sleep has moved on */
+	FREERDP_LOCAL void quic_set_test_freeze(UINT32 ms, BOOL deviceAsleep);
+
 #ifdef __cplusplus
 }
 #endif
