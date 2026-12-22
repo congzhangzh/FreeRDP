@@ -134,10 +134,14 @@ extern "C"
 	/** @brief server: RDP over QUIC through a relay socket instead of a UDP socket of its own: each
 	 * message on fd is a client's datagram with a header naming the client (udpother.h), from the
 	 * UDP listener that owns the port (freerdp_udp_listener_set_other()). The listener owns fd on
-	 * success. */
+	 * success.
+	 * @param resetKey 32 bytes (QUIC_RESET_KEY_LEN, quic_cid.h) that this server and the one after
+	 * it share, copied: a client of a server that is gone is then told so (a stateless reset)
+	 * instead of waiting for its idle timeout; nullptr: it waits */
 	WINPR_ATTR_MALLOC(quic_listener_free, 1)
 	WINPR_ATTR_NODISCARD
-	FREERDP_LOCAL rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings);
+	FREERDP_LOCAL rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings,
+	                                                       const BYTE* resetKey);
 
 	/** @brief quic_listener_new_relay(): TRUE once the relay's other end closed; the listener gets
 	 * no datagrams any more, for good */

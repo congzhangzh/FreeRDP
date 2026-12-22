@@ -112,6 +112,12 @@ void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
 	    !freerdp_settings_get_bool(server->settings, FreeRDP_QuicTransport))
 		return;
 
+	/* First the connections of the relay that ended go, all of them, then QUIC is claimed again:
+	 * from that claim on this server answers a packet of an unknown connection with a stateless
+	 * reset, and until it the session manager may, for a server that is gone. The token in it is
+	 * the connection's end, so neither may ever be sent for a connection that is alive. Whoever
+	 * lets connections live on over a restart of the session manager must first take those answers
+	 * away, there and here (libfreerdp/core/quic_cid.h). */
 	shadow_sesman_udp_check_quic(server);
 	if (server->quicOpen)
 		return;
@@ -122,7 +128,9 @@ void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
 		WLog_WARN(TAG, "no socket pair for QUIC through the session manager");
 		return;
 	}
-	const bool claimed = sesman_udp_claim_quic(ctl, pair[1], SESMAN_UDP_ANSWER_MS);
+	uint8_t key[SESMAN_UDP_KEY_LEN] = WINPR_C_ARRAY_INIT;
+	bool keyed = false;
+	const bool claimed = sesman_udp_claim_quic(ctl, pair[1], SESMAN_UDP_ANSWER_MS, key, &keyed);
 	(void)close(pair[1]);
 	if (!claimed)
 	{
@@ -132,7 +140,10 @@ void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
 		return;
 	}
 	/* closing pair[0] ends the relay in the session manager, so another server may claim it */
-	if (!freerdp_listener_open_quic_relay(server->listener, pair[0], server->settings))
+	const BOOL opened = freerdp_listener_open_quic_relay(server->listener, pair[0],
+	                                                     server->settings, keyed ? key : nullptr);
+	(void)SecureZeroMemory(key, sizeof(key));
+	if (!opened)
 	{
 		(void)close(pair[0]);
 		WLog_WARN(TAG, "QUIC through the session manager could not start");

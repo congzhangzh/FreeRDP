@@ -142,6 +142,17 @@ QUIC timeout. One user at a time: the first user's server serves it, another's l
 manager did not give this server QUIC (another user's server serves it)` and takes TCP and
 RDP-UDP only; once the first one ends, the next connection claims it again.
 
+**When a shadow server is gone**, its QUIC clients would hear nothing until their own timeout (30 s).
+The user's next server tells them at once, with QUIC's stateless reset (RFC 9000 10.3): the client
+sees that its connection is gone and connects again. Both servers make the resets' tokens from one
+key of that user, which comes with the answer to the QUIC claim; the session manager derives it
+from a master key in `quic-reset.key` in its `StateDirectory=` (`/var/lib/freerdp-shadow-sesman`,
+only root reads it). Without that directory the key lasts as long as the session manager; a damaged
+file, or one others could read, is replaced. A unit file of your own needs the two `StateDirectory`
+lines of `freerdp-shadow-sesman.service`. A reset is never sent for a connection that is alive, only
+for connection IDs that can be ours, is shorter than the packet that caused it, and goes out at
+most 20 times a second, once a second to one address.
+
 **Another user's QUIC** reaches the server that holds QUIC: the session manager sees only QUIC's
 encryption. That server closes the connection right after the client's X.224 cookie, before any
 credentials, when the cookie names another user than its own (`a QUIC connection for another

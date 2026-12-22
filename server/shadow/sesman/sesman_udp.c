@@ -18,7 +18,7 @@
  */
 
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE /* MSG_CMSG_CLOEXEC */
+#define _GNU_SOURCE /* MSG_CMSG_CLOEXEC, struct ucred, explicit_bzero */
 #endif
 
 #include <errno.h>
@@ -35,11 +35,12 @@ static const uint8_t preamble[SESMAN_UDP_PREAMBLE_LEN] = {
 };
 
 /* Room for two descriptors: a sender that attaches more than one is caught (exactly one is
- * taken), and the kernel says MSG_CTRUNC for anything beyond. */
+ * taken), and the kernel says MSG_CTRUNC for anything beyond; and for the sender's credentials,
+ * which come first when they were asked for. */
 typedef union
 {
 	struct cmsghdr align;
-	char buf[CMSG_SPACE(2 * sizeof(int))];
+	char buf[CMSG_SPACE(2 * sizeof(int)) + CMSG_SPACE(sizeof(struct ucred))];
 } FdControl;
 
 static bool send_with_fd(int sock, const void* data, size_t len, int fd)
@@ -66,8 +67,10 @@ static bool send_with_fd(int sock, const void* data, size_t len, int fd)
 
 /* Receives at most len bytes and the descriptors that came with them (close-on-exec). Every
  * descriptor beyond the first is closed; *fds counts all that came, so a caller can refuse a
- * message with more than one. */
-static ssize_t recv_with_fd(int sock, void* data, size_t len, int* fd, size_t* fds, int* flags)
+ * message with more than one. *uid (may be NULL): the sender's user, -1 when the kernel did not
+ * say. */
+static ssize_t recv_with_fd(int sock, void* data, size_t len, int* fd, size_t* fds, int* flags,
+                            int64_t* uid)
 {
 	FdControl control;
 	memset(&control, 0, sizeof(control));
@@ -78,6 +81,8 @@ static ssize_t recv_with_fd(int sock, void* data, size_t len, int* fd, size_t* f
 		                  .msg_controllen = sizeof(control.buf) };
 	*fd = -1;
 	*fds = 0;
+	if (uid)
+		*uid = -1;
 	ssize_t rc = 0;
 	do
 		rc = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
@@ -87,6 +92,17 @@ static ssize_t recv_with_fd(int sock, void* data, size_t len, int* fd, size_t* f
 	*flags = msg.msg_flags;
 	for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg))
 	{
+		if ((cmsg->cmsg_level == SOL_SOCKET) && (cmsg->cmsg_type == SCM_CREDENTIALS) && uid &&
+		    (cmsg->cmsg_len == CMSG_LEN(sizeof(struct ucred))))
+		{
+			struct ucred sender;
+			memcpy(&sender, CMSG_DATA(cmsg), sizeof(sender));
+			/* no process: it was sent before the credentials were asked for, or comes from
+			 * another pid namespace, where the user's number means nothing here either */
+			if (sender.pid > 0)
+				*uid = (int64_t)sender.uid;
+			continue;
+		}
 		if ((cmsg->cmsg_level != SOL_SOCKET) || (cmsg->cmsg_type != SCM_RIGHTS))
 			continue;
 		const size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
@@ -146,7 +162,7 @@ int sesman_udp_read_preamble(int stream, int timeoutMs, int* ctl)
 	int fd = -1;
 	size_t fds = 0;
 	int flags = 0;
-	rc = recv_with_fd(stream, got, sizeof(got), &fd, &fds, &flags);
+	rc = recv_with_fd(stream, got, sizeof(got), &fd, &fds, &flags, NULL);
 	size_t have = (rc > 0) ? (size_t)rc : 0;
 	while ((rc > 0) && (have < sizeof(got)) && wait_readable(stream, timeoutMs))
 	{
@@ -169,40 +185,57 @@ int sesman_udp_read_preamble(int stream, int timeoutMs, int* ctl)
 	return (version == SESMAN_UDP_VERSION_CONTROL_ONLY) ? 2 : 1;
 }
 
-/* one message with fd, then the session manager's one-byte answer */
-static bool sesman_udp_offer_message(int ctl, const void* data, size_t length, int fd,
-                                     int timeoutMs)
+/* one message with fd, then the session manager's answer: how many bytes came, 0 for none */
+static size_t sesman_udp_offer_message(int ctl, const void* data, size_t length, int fd,
+                                       int timeoutMs, uint8_t* answer, size_t size)
 {
 	if (!send_with_fd(ctl, data, length, fd))
-		return false;
+		return 0;
 	if (!wait_readable(ctl, timeoutMs))
-		return false;
-	uint8_t answer = 0;
+		return 0;
 	ssize_t rc = 0;
 	do
-		rc = recv(ctl, &answer, 1, 0);
+		rc = recv(ctl, answer, size, 0);
 	while ((rc < 0) && (errno == EINTR));
-	return (rc == 1) && (answer == 1);
+	return (rc > 0) ? (size_t)rc : 0;
 }
 
 bool sesman_udp_offer(int ctl, const uint8_t hash[SESMAN_UDP_HASH_LEN], int fd, int timeoutMs)
 {
-	return sesman_udp_offer_message(ctl, hash, SESMAN_UDP_HASH_LEN, fd, timeoutMs);
+	uint8_t answer = 0;
+	return (sesman_udp_offer_message(ctl, hash, SESMAN_UDP_HASH_LEN, fd, timeoutMs, &answer, 1) ==
+	        1) &&
+	       (answer == 1);
 }
 
-bool sesman_udp_claim_quic(int ctl, int fd, int timeoutMs)
+bool sesman_udp_claim_quic(int ctl, int fd, int timeoutMs, uint8_t key[SESMAN_UDP_KEY_LEN],
+                           bool* keyed)
 {
-	return sesman_udp_offer_message(ctl, SESMAN_UDP_QUIC_CLAIM, SESMAN_UDP_QUIC_CLAIM_LEN, fd,
-	                                timeoutMs);
+	uint8_t answer[1 + SESMAN_UDP_KEY_LEN] = { 0 };
+	const size_t length =
+	    sesman_udp_offer_message(ctl, SESMAN_UDP_QUIC_CLAIM, SESMAN_UDP_QUIC_CLAIM_LEN, fd,
+	                             timeoutMs, answer, sizeof(answer));
+	const bool claimed = (length > 0) && (answer[0] == 1);
+	*keyed = claimed && (length == sizeof(answer));
+	if (*keyed)
+		memcpy(key, &answer[1], SESMAN_UDP_KEY_LEN);
+	explicit_bzero(answer, sizeof(answer));
+	return claimed;
 }
 
-int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd)
+bool sesman_udp_name_senders(int ctl)
+{
+	const int on = 1;
+	return setsockopt(ctl, SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0;
+}
+
+int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd, int64_t* uid)
 {
 	/* one byte more than a hash: a longer message is cut short, and MSG_TRUNC says so */
 	uint8_t got[SESMAN_UDP_HASH_LEN + 1] = { 0 };
 	size_t fds = 0;
 	int flags = 0;
-	const ssize_t rc = recv_with_fd(ctl, got, sizeof(got), fd, &fds, &flags);
+	const ssize_t rc = recv_with_fd(ctl, got, sizeof(got), fd, &fds, &flags, uid);
 	if (rc == 0)
 	{
 		if (*fd >= 0)
@@ -239,4 +272,17 @@ bool sesman_udp_answer(int ctl, bool relayed)
 		rc = send(ctl, &answer, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
 	while ((rc < 0) && (errno == EINTR));
 	return rc == 1;
+}
+
+bool sesman_udp_answer_key(int ctl, const uint8_t key[SESMAN_UDP_KEY_LEN])
+{
+	uint8_t answer[1 + SESMAN_UDP_KEY_LEN];
+	answer[0] = 1;
+	memcpy(&answer[1], key, SESMAN_UDP_KEY_LEN);
+	ssize_t rc = 0;
+	do
+		rc = send(ctl, answer, sizeof(answer), MSG_NOSIGNAL | MSG_DONTWAIT);
+	while ((rc < 0) && (errno == EINTR));
+	explicit_bzero(answer, sizeof(answer));
+	return rc == (ssize_t)sizeof(answer);
 }

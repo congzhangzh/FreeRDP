@@ -253,6 +253,9 @@ BOOL udplistener_other_forward(freerdp_udp_listener* listener)
 		const size_t length = WINPR_ASSERTING_INT_CAST(size_t, rc);
 		struct sockaddr_storage to = WINPR_C_ARRAY_INIT;
 		size_t tolen = 0;
+		const BOOL answerOnly = (message[0] == UDPOTHER_ANSWER_ONLY);
+		if (answerOnly)
+			message[0] = UDPOTHER_VERSION;
 		if ((length <= UDPOTHER_HEADER) || (length > sizeof(message) - 1) ||
 		    !udpother_decode(message, length, &to, &tolen))
 		{
@@ -266,7 +269,9 @@ BOOL udplistener_other_forward(freerdp_udp_listener* listener)
 		if (!route)
 		{
 			udpListenerRoute* candidate = udplistener_candidate_find(other, &to, tolen);
-			if (candidate)
+			if (candidate && answerOnly)
+				route = candidate; /* where to send this one, nothing more */
+			else if (candidate)
 				route = udplistener_candidate_accept(other, candidate);
 		}
 		BOOL open = FALSE;

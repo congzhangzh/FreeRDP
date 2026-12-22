@@ -46,7 +46,10 @@
  *
  * On the socket between the listener and QUIC's server, each message is one datagram with a
  * header: to the server it names the client who sent it, from the server the client to send it
- * to. Both ends are on one computer; the listener sends only to clients that sent it QUIC. */
+ * to. Both ends are on one computer; the listener sends only to clients that sent it QUIC. A
+ * message with UDPOTHER_ANSWER_ONLY, from the server only, does not make its receiver a client: a
+ * stateless reset (quic_cid.h) goes to whoever sent a packet of a connection that is gone, and
+ * strangers who get one must not take the places of clients. */
 
 #include <string.h>
 
@@ -56,6 +59,8 @@
 /** the header: [0] UDPOTHER_VERSION, [1] 4 or 6, [2..3] the port, [4..19] the address (IPv4 in
  *  the first 4 bytes), [20..23] the IPv6 scope id; numbers in network byte order */
 #define UDPOTHER_VERSION 1
+/** in place of UDPOTHER_VERSION: a listener that does not know it drops the message */
+#define UDPOTHER_ANSWER_ONLY 2
 #define UDPOTHER_HEADER 24
 
 /** the smallest datagram that carries a client's first QUIC packet (RFC 9000 14.1) */

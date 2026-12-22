@@ -34,11 +34,12 @@ extern "C"
 	/** @brief Like OpenQuic, but the datagrams come through fd, the relay end of a UDP listener
 	 * that owns the port (udpother.h, freerdp_udp_listener_set_other()); accepted connections
 	 * reach PeerAccepted like the others. Call it on the thread that runs the listener. The
-	 * listener owns fd on success.
+	 * listener owns fd on success. resetKey: quic_listener_new_relay().
 	 * @return FALSE without WITH_QUIC or when the engine cannot start; the caller keeps fd */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
-	                                                    const rdpSettings* settings);
+	                                                    const rdpSettings* settings,
+	                                                    const BYTE* resetKey);
 
 	/** @brief Frees the QUIC listeners of freerdp_listener_open_quic_relay() whose relay closed
 	 * (the process that owns the port ended), with the connections they still hold: nothing reaches

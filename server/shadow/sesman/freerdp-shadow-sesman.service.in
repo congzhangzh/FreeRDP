@@ -5,6 +5,9 @@ After=network.target systemd-logind.service
 [Service]
 ExecStart=@CMAKE_INSTALL_FULL_SBINDIR@/freerdp-shadow-sesman --port 3389
 Restart=on-failure
+# the key that tells the clients of a server that is gone so at once (--quic)
+StateDirectory=freerdp-shadow-sesman
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

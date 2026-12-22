@@ -54,6 +54,7 @@
 #include "transport.h"
 #include "udpother.h"
 #include "quic.h"
+#include "quic_cid.h"
 #include "h3wt.h"
 #include "wtcerts.h"
 
@@ -66,9 +67,7 @@
 #define MSG_DONTWAIT 0
 #endif
 
-#define QUIC_SCID_LEN 18          /* our connection IDs */
 #define QUIC_MAX_CONNS 64         /* per listener */
-#define QUIC_MAX_SCIDS 8          /* IDs we remember per connection for routing */
 #define QUIC_CHUNK (64u * 1024u)  /* send buffer unit: never moved while ngtcp2 points into it */
 #define QUIC_TX_LIMIT (16u << 20) /* unacknowledged bytes before Write() says EAGAIN */
 #define QUIC_STREAM_WINDOW (4u << 20)
@@ -115,10 +114,10 @@ struct rdp_quic_conn
 	ngtcp2_crypto_conn_ref ref;
 	SSL* ssl;
 	ngtcp2_cid odcid; /* server: the DCID of the client's first Initial */
-	ngtcp2_cid scids[QUIC_MAX_SCIDS];
+	quicCids scids;   /* server: the IDs we issued, until they are retired */
 	quicCc cc; /* what this end sends with */
-	size_t nscids;
 	BOOL blocked;
+	BOOL resetReceived; /* client: the server does not know the connection */
 	BOOL closeSent;
 	UINT64 closeDeadline;
 
@@ -202,8 +201,12 @@ struct quic_engine
 	SSL_CTX* sslCtx;
 	struct sockaddr_storage local;
 	int localLen;
-	uint8_t resetSecret[32];
-	uint8_t serverId; /* first byte of every CID we issue (routing by CID, batch 4) */
+	/* what our connection IDs' stateless reset tokens are made from (quic_cid.h). Random, for this
+	 * engine only, unless resetKeyed: a key that the next server of the same user gets too. Only
+	 * then are resets worth sending. */
+	uint8_t resetSecret[QUIC_RESET_KEY_LEN];
+	BOOL resetKeyed;
+	quicResetLimit resetLimit; /* the I/O thread only */
 
 	CRITICAL_SECTION lock; /* conns, ready */
 	rdpQuicConn* conns[QUIC_MAX_CONNS];
@@ -839,17 +842,6 @@ static void quic_cb_rand(uint8_t* dest, size_t destlen,
 	(void)RAND_bytes(dest, WINPR_ASSERTING_INT_CAST(int, destlen));
 }
 
-static void quic_remember_scid(rdpQuicConn* c, const ngtcp2_cid* cid)
-{
-	if (c->nscids < QUIC_MAX_SCIDS)
-		c->scids[c->nscids++] = *cid;
-	else
-	{
-		memmove(&c->scids[0], &c->scids[1], sizeof(ngtcp2_cid) * (QUIC_MAX_SCIDS - 1));
-		c->scids[QUIC_MAX_SCIDS - 1] = *cid;
-	}
-}
-
 static int quic_cb_new_cid(WINPR_ATTR_UNUSED ngtcp2_conn* conn, ngtcp2_cid* cid,
                            ngtcp2_stateless_reset_token* token, size_t cidlen, void* user_data)
 {
@@ -858,7 +850,7 @@ static int quic_cb_new_cid(WINPR_ATTR_UNUSED ngtcp2_conn* conn, ngtcp2_cid* cid,
 	if (!e || (RAND_bytes(cid->data, WINPR_ASSERTING_INT_CAST(int, cidlen)) != 1))
 		return NGTCP2_ERR_CALLBACK_FAILURE;
 	if (e->server && (cidlen > 0))
-		cid->data[0] = e->serverId;
+		cid->data[0] = QUIC_SCID_FIRST;
 	cid->datalen = cidlen;
 	if (ngtcp2_crypto_generate_stateless_reset_token(token->data, e->resetSecret,
 	                                                 sizeof(e->resetSecret), cid) != 0)
@@ -866,9 +858,36 @@ static int quic_cb_new_cid(WINPR_ATTR_UNUSED ngtcp2_conn* conn, ngtcp2_cid* cid,
 	if (e->server)
 	{
 		EnterCriticalSection(&e->lock);
-		quic_remember_scid(c, cid);
+		const BOOL known = quic_cids_add(&c->scids, cid);
 		LeaveCriticalSection(&e->lock);
+		/* never in place of one still in use: a packet for that one would get a reset, with the
+		 * token of a living connection */
+		if (!known)
+			return NGTCP2_ERR_CALLBACK_FAILURE;
 	}
+	return 0;
+}
+
+/* the peer retired one of our connection IDs, and no packet for it is under way any more */
+static int quic_cb_remove_cid(WINPR_ATTR_UNUSED ngtcp2_conn* conn, const ngtcp2_cid* cid,
+                              void* user_data)
+{
+	rdpQuicConn* c = user_data;
+	quicEngine* e = c->engine;
+	if (!e || !e->server)
+		return 0;
+	EnterCriticalSection(&e->lock);
+	quic_cids_remove(&c->scids, cid);
+	LeaveCriticalSection(&e->lock);
+	return 0;
+}
+
+/* the token is one we got from the server (ngtcp2 checked it) */
+static int quic_cb_reset(WINPR_ATTR_UNUSED ngtcp2_conn* conn,
+                         WINPR_ATTR_UNUSED const ngtcp2_pkt_stateless_reset2* sr, void* user_data)
+{
+	rdpQuicConn* c = user_data;
+	c->resetReceived = TRUE;
 	return 0;
 }
 
@@ -1363,6 +1382,8 @@ static void quic_callbacks(ngtcp2_callbacks* cb, BOOL server)
 	cb->version_negotiation = ngtcp2_crypto_version_negotiation_cb;
 	cb->rand = quic_cb_rand;
 	cb->get_new_connection_id2 = quic_cb_new_cid;
+	cb->remove_connection_id = quic_cb_remove_cid;
+	cb->recv_stateless_reset2 = quic_cb_reset;
 	cb->handshake_completed = quic_cb_handshake_completed;
 	cb->stream_open = quic_cb_stream_open;
 	cb->recv_stream_data = quic_cb_recv_stream_data;
@@ -1652,7 +1673,12 @@ static BOOL quic_conn_read(quicEngine* e, rdpQuicConn* c, const struct sockaddr*
 			c->peerCloseError = cc->error_code;
 			LeaveCriticalSection(&c->lock);
 		}
-		if (cc && (cc->error_code != 0))
+		if (c->resetReceived)
+			quic_conn_set_closed_why(c,
+			                         "QUIC: the %s does not know this connection any more (a "
+			                         "stateless reset): it was started again",
+			                         e->server ? "client" : "server");
+		else if (cc && (cc->error_code != 0))
 			quic_conn_set_closed_why(c, "QUIC: the %s closed the connection (error 0x%" PRIx64 ")",
 			                         e->server ? "client" : "server", cc->error_code);
 		else
@@ -1676,11 +1702,8 @@ static rdpQuicConn* quic_engine_find(quicEngine* e, const uint8_t* dcid, size_t 
 		rdpQuicConn* c = e->conns[x];
 		if (quic_cid_equal(&c->odcid, dcid, dcidlen))
 			return c;
-		for (size_t y = 0; y < c->nscids; y++)
-		{
-			if (quic_cid_equal(&c->scids[y], dcid, dcidlen))
-				return c;
-		}
+		if (quic_cids_has(&c->scids, dcid, dcidlen))
+			return c;
 	}
 	return nullptr;
 }
@@ -1947,9 +1970,10 @@ static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, i
 	scid.datalen = QUIC_SCID_LEN;
 	if (RAND_bytes(scid.data, QUIC_SCID_LEN) != 1)
 		goto fail;
-	scid.data[0] = e->serverId;
+	scid.data[0] = QUIC_SCID_FIRST;
 	quic_cid_set_cc(&scid, c->cc.code); /* what we send with, for the client to check */
-	quic_remember_scid(c, &scid);
+	if (!quic_cids_add(&c->scids, &scid))
+		goto fail;
 
 	ngtcp2_path path = WINPR_C_ARRAY_INIT;
 	path.local.addr = (ngtcp2_sockaddr*)&e->local;
@@ -1974,6 +1998,11 @@ static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, i
 	}
 	tp.original_dcid = hd.dcid;
 	tp.original_dcid_present = 1;
+	/* the first connection ID's token; the later ones carry theirs (quic_cb_new_cid) */
+	if (ngtcp2_crypto_generate_stateless_reset_token(tp.stateless_reset_token, e->resetSecret,
+	                                                 sizeof(e->resetSecret), &scid) != 0)
+		goto fail;
+	tp.stateless_reset_token_present = 1;
 
 	if (ngtcp2_conn_server_new(&c->conn, &hd.scid, &scid, &path, hd.version, &cb, &st, &tp, nullptr,
 	                           c) != 0)
@@ -1991,6 +2020,26 @@ static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, i
 fail:
 	WLog_WARN(TAG, "a new QUIC connection could not be set up");
 	quic_conn_unref(c);
+}
+
+/* a packet for a connection we do not have: a client of the server before us, maybe */
+static void quic_engine_send_reset(quicEngine* e, const struct sockaddr* from, int fromLen,
+                                   const uint8_t* pkt, size_t len)
+{
+	/* through the relay only: a socket of our own has no key that outlives us yet */
+	if (!e->resetKeyed || !e->relay || quic_lose())
+		return;
+	BYTE message[UDPOTHER_HEADER + QUIC_RESET_MAX];
+	const size_t n = quic_reset_answer(&e->resetLimit, e->resetSecret, from, GetTickCount64(), pkt,
+	                                   len, &message[UDPOTHER_HEADER]);
+	if ((n == 0) || !udpother_encode(message, from, (size_t)fromLen))
+		return;
+	message[0] = UDPOTHER_ANSWER_ONLY; /* whoever sent this is no client of ours */
+	if (_send(e->sock, (const char*)message, WINPR_ASSERTING_INT_CAST(int, UDPOTHER_HEADER + n),
+	          MSG_NOSIGNAL) < 0)
+		WLog_DBG(TAG, "relay send of a stateless reset: error %d", WSAGetLastError());
+	else
+		WLog_DBG(TAG, "a client goes on with a connection of another time: a stateless reset");
 }
 
 static void quic_engine_receive(quicEngine* e)
@@ -2072,6 +2121,8 @@ static void quic_engine_receive(quicEngine* e)
 		rdpQuicConn* c = quic_engine_find(e, vc.dcid, vc.dcidlen);
 		if (c)
 			(void)quic_conn_read(e, c, (struct sockaddr*)&from, fromLen, buf, (size_t)n);
+		else if ((buf[0] & 0x80) == 0) /* a short header starts no connection */
+			quic_engine_send_reset(e, (struct sockaddr*)&from, fromLen, buf, (size_t)n);
 		else
 			quic_engine_accept_new(e, (struct sockaddr*)&from, fromLen, buf, (size_t)n);
 	}
@@ -2296,6 +2347,7 @@ static void quic_engine_free(quicEngine* e)
 	X509_free(e->cert);
 	sk_X509_pop_free(e->chain, X509_free);
 	free(e->wtOrigins);
+	OPENSSL_cleanse(e->resetSecret, sizeof(e->resetSecret));
 	DeleteCriticalSection(&e->lock);
 	free(e);
 }
@@ -2323,7 +2375,6 @@ static quicEngine* quic_engine_new(BOOL server)
 		quic_engine_free(e);
 		return nullptr;
 	}
-	e->serverId = 0x2a;
 	return e;
 }
 
@@ -2640,7 +2691,7 @@ static rdpQuicListener* quic_listener_alloc(const rdpSettings* settings)
 	return listener;
 }
 
-rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings)
+rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings, const BYTE* resetKey)
 {
 	rdpQuicListener* listener = quic_listener_alloc(settings);
 	if (!listener)
@@ -2648,6 +2699,11 @@ rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings)
 	quicEngine* e = listener->engine;
 	e->relay = TRUE;
 	e->sock = (SOCKET)fd;
+	if (resetKey)
+	{
+		memcpy(e->resetSecret, resetKey, sizeof(e->resetSecret));
+		e->resetKeyed = TRUE;
+	}
 	/* every connection's path has this one local address: the relay knows the real ones */
 	struct sockaddr_in* local = (struct sockaddr_in*)&e->local;
 	local->sin_family = AF_INET;

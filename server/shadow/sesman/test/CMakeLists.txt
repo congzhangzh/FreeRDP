@@ -7,7 +7,7 @@ set(${MODULE_PREFIX}_DRIVER ${MODULE_NAME}.c)
 
 set(${MODULE_PREFIX}_TESTS TestSesmanEnv.c TestSesmanPeer.c TestSesmanUsb.c TestSesmanUdp.c TestSesmanTcp.c TestSesmanBind.c TestSesmanPrestart.c)
 if(WITH_QUIC)
-  list(APPEND ${MODULE_PREFIX}_TESTS TestSesmanQuic.c)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestSesmanQuic.c TestSesmanKey.c)
 endif()
 
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
@@ -17,7 +17,7 @@ add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../sesman_env.c ../sesman
 find_package(Threads REQUIRED)
 target_link_libraries(${MODULE_NAME} PRIVATE Threads::Threads)
 if(WITH_QUIC)
-  target_sources(${MODULE_NAME} PRIVATE ../sesman_quic.c)
+  target_sources(${MODULE_NAME} PRIVATE ../sesman_quic.c ../sesman_key.c)
   target_link_libraries(${MODULE_NAME} PRIVATE PkgConfig::ngtcp2_crypto_ossl PkgConfig::ngtcp2 ${OPENSSL_LIBRARIES})
 endif()
 

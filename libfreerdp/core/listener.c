@@ -422,7 +422,7 @@ static BOOL freerdp_listener_open_from_socket(freerdp_listener* instance, int fd
 }
 
 BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
-                                      const rdpSettings* settings)
+                                      const rdpSettings* settings, const BYTE* resetKey)
 {
 	WINPR_ASSERT(instance);
 #if defined(WITH_QUIC)
@@ -433,7 +433,7 @@ BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
 		WLog_ERR(TAG, "QUIC: at most %" PRIuz " listeners", ARRAYSIZE(listener->quic));
 		return FALSE;
 	}
-	rdpQuicListener* quic = quic_listener_new_relay(fd, settings);
+	rdpQuicListener* quic = quic_listener_new_relay(fd, settings, resetKey);
 	if (!quic)
 		return FALSE;
 	listener->quic[listener->num_quic++] = quic;
@@ -441,6 +441,7 @@ BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
 #else
 	WINPR_UNUSED(fd);
 	WINPR_UNUSED(settings);
+	WINPR_UNUSED(resetKey);
 	WLog_ERR(TAG, "QUIC: libfreerdp was built without WITH_QUIC");
 	return FALSE;
 #endif
@@ -514,7 +515,7 @@ static BOOL freerdp_listener_open_quic_shared(rdpListener* listener, const char*
 	}
 	/* the UDP listener owns pair[1] now; an empty message on pair[0], then its close, end the relay
 	 * (the engine's when it is freed) */
-	rdpQuicListener* quic = quic_listener_new_relay(pair[0], settings);
+	rdpQuicListener* quic = quic_listener_new_relay(pair[0], settings, nullptr);
 	if (!quic)
 	{
 		if (_send((SOCKET)pair[0], "", 0, MSG_NOSIGNAL) < 0)
