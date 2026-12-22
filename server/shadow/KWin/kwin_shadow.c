@@ -23,9 +23,9 @@
  *   1. wl_output                                  the output shared: KWin's first
  *   2. zkde_screencast_unstable_v1.stream_output  casts it to a PipeWire node, the cursor as
  *                                                 metadata (the clients draw it)
- *   3. org_kde_kwin_fake_input                    keys, pointer and wheel
+ *   3. org.kde.KWin.EIS.RemoteDesktop (D-Bus)     keys, pointer and wheel through libei
  *
- * KWin offers zkde_screencast and fake_input only to clients it trusts: from KWin 6.8 every
+ * KWin offers zkde_screencast only to clients it trusts: from KWin 6.8 every
  * client that is not sandboxed (Flatpak, Snap); before, programs listed in a desktop file, or
  * all of them with KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 in KWin's environment. Casting also needs
  * KWin to composite with OpenGL: KWin 6.8 does so in software with /dev/udmabuf, older KWin
@@ -33,7 +33,7 @@
  *
  * The frames arrive as a PipeWire stream in shared memory, with the damaged regions and the
  * cursor as buffer metadata. One thread reads the Wayland connection and runs the PipeWire loop;
- * the clients' threads send input on the Wayland connection under a lock.
+ * the clients' threads send input to libei under a lock.
  */
 
 /* struct ucred (SO_PEERCRED) */
@@ -42,6 +42,7 @@
 #endif
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
 #include <string.h>
@@ -74,7 +75,6 @@
 #include <security/pam_appl.h>
 #endif
 
-#include "fake-input-client-protocol.h"
 #include "kde-output-device-v2-client-protocol.h"
 #include "kde-output-management-v2-client-protocol.h"
 #include "zkde-screencast-unstable-v1-client-protocol.h"
@@ -91,12 +91,11 @@
 /* zkde_screencast_unstable_v1 pointer mode: the cursor comes as buffer metadata, not painted in */
 #define KWIN_POINTER_METADATA 4u
 
-/* the versions bound: fake_input has keyboard_key from version 4; the output devices come from
- * the registry, which exists from version 21; custom modes come with kde_output_management_v2 18,
- * and KWin 6.8 takes them only from clients of version 22 or later: the newest version both KWin
- * and the protocol files know is bound, from 18 on */
+/* the versions bound: the output devices come from the registry, which exists from version 21;
+ * custom modes come with kde_output_management_v2 18, and KWin 6.8 takes them only from clients of
+ * version 22 or later: the newest version both KWin and the protocol files know is bound, from 18
+ * on */
 #define KWIN_SCREENCAST_VERSION 6u
-#define KWIN_FAKE_INPUT_VERSION 4u
 #define KWIN_DEVICE_REGISTRY_VERSION 21u
 #define KWIN_MANAGEMENT_VERSION 18u
 
@@ -111,6 +110,22 @@
 #define KWIN_MSG_SIZE 0x10101
 /* the subsystem thread's message: the client's monitors, a KWIN_LAYOUT in context */
 #define KWIN_MSG_LAYOUT 0x10102
+/* nothing to do for it: it wakes the subsystem thread (kwin_input_check) */
+#define KWIN_MSG_INPUT_GONE 0x10103
+
+/* connectToEIS: the kinds of devices asked for, and how long KWin may take to answer */
+#define KWIN_EIS_KEYBOARD 1
+#define KWIN_EIS_POINTER 2
+#define KWIN_INPUT_CALL_TIMEOUT_US 2000000ull
+
+/* the input connection lost: how soon it is made again, and when the clients are told */
+#define KWIN_INPUT_RETRY_MIN_MS 100u
+#define KWIN_INPUT_RETRY_MAX_MS 5000u
+#define KWIN_INPUT_TELL_MS 3000u
+
+/* xkb's bits of the lock keys (Lock, Mod2) */
+#define KWIN_MOD_LOCK (1u << 1)
+#define KWIN_MOD_NUM (1u << 4)
 
 /* how long a client that connects waits for the output to take its size, before its first frame */
 #define KWIN_SIZE_WAIT_MS 2000u
@@ -135,10 +150,6 @@
 
 /* damage rectangles taken from one buffer */
 #define KWIN_MAX_DAMAGE 16u
-
-/* one wheel notch: 15 degrees, as KRdp sends it; RDP's notch is 120 */
-#define KWIN_WHEEL_DEGREES 15
-#define KWIN_WHEEL_NOTCH 120
 
 /* "1": a headless session of the session manager, whose outputs follow the clients; else MIRROR */
 #define KWIN_HEADLESS_ENV "FREERDP_SHADOW_HEADLESS"
@@ -1894,13 +1905,6 @@ static void kwin_registry_global(void* data, struct wl_registry* registry, uint3
 			    wl_registry_bind(registry, name, &zkde_screencast_unstable_v1_interface,
 			                     MIN(version, KWIN_SCREENCAST_VERSION));
 	}
-	else if (strcmp(interface, org_kde_kwin_fake_input_interface.name) == 0)
-	{
-		kwin->fakeInputOffered = version;
-		if (!kwin->fakeInput && (version >= KWIN_FAKE_INPUT_VERSION))
-			kwin->fakeInput = wl_registry_bind(registry, name, &org_kde_kwin_fake_input_interface,
-			                                   KWIN_FAKE_INPUT_VERSION);
-	}
 	else if (strcmp(interface, kde_output_device_registry_v2_interface.name) == 0)
 	{
 		kwin->deviceRegistryOffered = version;
@@ -2097,25 +2101,317 @@ static BOOL kwin_mirror_start(kwinShadowSubsystem* kwin)
 /* input                                                                     */
 /* ------------------------------------------------------------------------ */
 
-/* under inputLock: sends what was asked at once, a key should not wait for the next frame */
-static void kwin_input_flush(kwinShadowSubsystem* kwin)
+/* under inputLock */
+static void kwin_process_ei_events(kwinShadowSubsystem* kwin)
 {
 	WINPR_ASSERT(kwin);
-	if (kwin->display)
-		(void)wl_display_flush(kwin->display);
+
+	struct ei_event* e = nullptr;
+
+	ei_dispatch(kwin->ei);
+	while ((e = ei_get_event(kwin->ei)) != nullptr)
+	{
+		struct ei_device* dev = ei_event_get_device(e);
+
+		switch (ei_event_get_type(e))
+		{
+			case EI_EVENT_SEAT_ADDED:
+				ei_seat_bind_capabilities(ei_event_get_seat(e), EI_DEVICE_CAP_POINTER_ABSOLUTE,
+				                          EI_DEVICE_CAP_KEYBOARD, EI_DEVICE_CAP_BUTTON,
+				                          EI_DEVICE_CAP_SCROLL, nullptr);
+				break;
+			case EI_EVENT_DEVICE_ADDED:
+				/* KWin gives a new keyboard when the layout changes and a new pointer when the
+				 * outputs change: the newest one counts */
+				if (ei_device_has_capability(dev, EI_DEVICE_CAP_KEYBOARD))
+				{
+					ei_device_unref(kwin->keyboard);
+					kwin->keyboard = ei_device_ref(dev);
+					kwin->keyboardReady = FALSE;
+				}
+				if (ei_device_has_capability(dev, EI_DEVICE_CAP_POINTER_ABSOLUTE))
+				{
+					ei_device_unref(kwin->pointer);
+					kwin->pointer = ei_device_ref(dev);
+					kwin->pointerReady = FALSE;
+				}
+				WLog_DBG(TAG, "libei device '%s'", ei_device_get_name(dev));
+				break;
+			case EI_EVENT_DEVICE_RESUMED:
+				ei_device_start_emulating(dev, ++kwin->sequence);
+				if (dev == kwin->keyboard)
+					kwin->keyboardReady = TRUE;
+				if (dev == kwin->pointer)
+					kwin->pointerReady = TRUE;
+				break;
+			case EI_EVENT_DEVICE_PAUSED:
+				if (dev == kwin->keyboard)
+					kwin->keyboardReady = FALSE;
+				if (dev == kwin->pointer)
+					kwin->pointerReady = FALSE;
+				break;
+			case EI_EVENT_DEVICE_REMOVED:
+				if (dev == kwin->keyboard)
+				{
+					kwin->keyboard = ei_device_unref(kwin->keyboard);
+					kwin->keyboardReady = FALSE;
+				}
+				if (dev == kwin->pointer)
+				{
+					kwin->pointer = ei_device_unref(kwin->pointer);
+					kwin->pointerReady = FALSE;
+				}
+				break;
+			case EI_EVENT_KEYBOARD_MODIFIERS:
+				kwin->lockedMods = ei_event_keyboard_get_xkb_mods_locked(e);
+				kwin->lockedModsKnown = TRUE;
+				WLog_DBG(TAG, "keyboard: locked modifiers 0x%08" PRIx32, kwin->lockedMods);
+				break;
+			case EI_EVENT_DISCONNECT:
+				kwin->inputGone = TRUE;
+				break;
+			default:
+				break;
+		}
+		ei_event_unref(e);
+	}
+}
+
+/* Asks KWin for a libei connection, at the start and again when one was lost: each call gives one
+ * of its own, with new devices. KWin ends it when this D-Bus connection goes, so that stays open.
+ */
+WINPR_ATTR_NODISCARD
+static BOOL kwin_input_connect(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	sd_bus_message* call = nullptr;
+	sd_bus_message* reply = nullptr;
+	struct ei* ei = nullptr;
+	int fd = -1;
+	int cookie = 0;
+	int rc = 0;
+
+	kwin->inputConnectAt = GetTickCount64();
+	/* a new D-Bus connection each time: KWin drops what the old one held */
+	kwin->bus = sd_bus_flush_close_unref(kwin->bus);
+	rc = sd_bus_open_user(&kwin->bus);
+	if (rc >= 0)
+		rc = sd_bus_message_new_method_call(kwin->bus, &call, "org.kde.KWin",
+		                                    "/org/kde/KWin/EIS/RemoteDesktop",
+		                                    "org.kde.KWin.EIS.RemoteDesktop", "connectToEIS");
+	if (rc >= 0)
+		rc = sd_bus_message_append(call, "i", KWIN_EIS_KEYBOARD | KWIN_EIS_POINTER);
+	if (rc >= 0)
+		rc = sd_bus_call(kwin->bus, call, KWIN_INPUT_CALL_TIMEOUT_US, &err, &reply);
+	if (rc >= 0)
+		rc = sd_bus_message_read(reply, "hi", &fd, &cookie);
+	if (rc < 0)
+	{
+		char buffer[128] = WINPR_C_ARRAY_INIT;
+		/* a KWin without it (older than 6.1, or built without libeis): it will not come */
+		kwin->inputOff = sd_bus_error_has_name(&err, SD_BUS_ERROR_UNKNOWN_OBJECT) ||
+		                 sd_bus_error_has_name(&err, SD_BUS_ERROR_UNKNOWN_INTERFACE) ||
+		                 sd_bus_error_has_name(&err, SD_BUS_ERROR_UNKNOWN_METHOD);
+		WLog_WARN(TAG, "KWin gave no libei connection: %s: the clients can only watch%s",
+		          err.message ? err.message : winpr_strerror(-rc, buffer, sizeof(buffer)),
+		          kwin->inputOff ? " (this KWin does not offer input through libei)"
+		                         : " until it works");
+		goto out;
+	}
+
+	/* the reply owns the fd */
+	fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+	ei = (fd >= 0) ? ei_new_sender(kwin) : nullptr;
+	if (!ei)
+	{
+		if (fd >= 0)
+			close(fd);
+		WLog_WARN(TAG, "no libei context: the clients can only watch until it works");
+		goto out;
+	}
+	ei_configure_name(ei, "FreeRDP shadow server");
+	if (ei_setup_backend_fd(ei, fd) != 0)
+	{
+		WLog_WARN(TAG, "libei setup failed: the clients can only watch until it works");
+		ei = ei_unref(ei);
+	}
+
+out:
+	sd_bus_error_free(&err);
+	sd_bus_message_unref(reply);
+	sd_bus_message_unref(call);
+	if (!ei)
+		return FALSE;
+	EnterCriticalSection(&kwin->inputLock);
+	kwin->ei = ei;
+	kwin->inputGone = FALSE;
+	LeaveCriticalSection(&kwin->inputLock);
+	return TRUE;
+}
+
+/* under inputLock */
+static void kwin_input_drop(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+	kwin->keyboard = ei_device_unref(kwin->keyboard);
+	kwin->pointer = ei_device_unref(kwin->pointer);
+	kwin->keyboardReady = FALSE;
+	kwin->pointerReady = FALSE;
+	kwin->lockedModsKnown = FALSE;
+	kwin->ei = ei_unref(kwin->ei);
+	kwin->inputGone = FALSE;
+}
+
+/* Subsystem thread, as the Mutter subsystem's mutter_input_check: a libei connection that was
+ * closed with the session going on is made again, at once the first time, then with longer waits.
+ * KWin releases what the old one's devices held. The clients are told when it takes longer, and
+ * when it is over. */
+static void kwin_input_check(kwinShadowSubsystem* kwin, HANDLE* eiEvent)
+{
+	WINPR_ASSERT(kwin);
+	WINPR_ASSERT(eiEvent);
+
+	if (kwin->closed || kwin->inputOff)
+		return;
+
+	const UINT64 now = GetTickCount64();
+	EnterCriticalSection(&kwin->inputLock);
+	const BOOL devices = kwin->pointerReady && kwin->keyboardReady;
+	/* also a new connection KWin gives no devices */
+	const BOOL gone =
+	    kwin->ei && (kwin->inputGone || (kwin->inputLostAt && !devices &&
+	                                     (now - kwin->inputConnectAt > KWIN_INPUT_RETRY_MAX_MS)));
+	const BOOL ready = kwin->ei && !gone && devices;
+	LeaveCriticalSection(&kwin->inputLock);
+
+	if (ready)
+	{
+		if (kwin->inputLostAt)
+		{
+			WLog_INFO(TAG, "input works again after %" PRIu64 " ms", now - kwin->inputLostAt);
+			if (kwin->inputTold)
+				shadow_subsystem_notice(&kwin->common, nullptr,
+				                        "The desktop takes the mouse and keyboard again.");
+			kwin->inputRetryDelay = MIN(kwin->inputRetryDelay, KWIN_INPUT_RETRY_MIN_MS);
+		}
+		kwin->inputTold = FALSE;
+		kwin->inputLostAt = 0;
+		return;
+	}
+
+	if (gone)
+	{
+		/* one that worked for a while: at once; one that went at once: later and later */
+		if (now - kwin->inputConnectAt > KWIN_INPUT_RETRY_MAX_MS)
+			kwin->inputRetryDelay = 0;
+		kwin->inputRetryAt = now + kwin->inputRetryDelay;
+		WLog_WARN(TAG,
+		          "the libei connection to KWin is closed: connecting the input again in %" PRIu32
+		          " ms",
+		          kwin->inputRetryDelay);
+		if (*eiEvent)
+			(void)CloseHandle(*eiEvent);
+		*eiEvent = nullptr;
+		EnterCriticalSection(&kwin->inputLock);
+		kwin_input_drop(kwin);
+		LeaveCriticalSection(&kwin->inputLock);
+	}
+	if (!kwin->ei && !kwin->inputLostAt)
+		kwin->inputLostAt = now;
+
+	if (!kwin->ei && (now >= kwin->inputRetryAt))
+	{
+		kwin->inputRetryDelay =
+		    MIN(MAX(2 * kwin->inputRetryDelay, KWIN_INPUT_RETRY_MIN_MS), KWIN_INPUT_RETRY_MAX_MS);
+		if (kwin_input_connect(kwin))
+			*eiEvent = CreateFileDescriptorEventA(nullptr, FALSE, FALSE, ei_get_fd(kwin->ei),
+			                                      WINPR_FD_READ);
+		else
+			kwin->inputRetryAt = GetTickCount64() + kwin->inputRetryDelay;
+	}
+
+	if (kwin->inputLostAt && !kwin->inputTold && (now - kwin->inputLostAt >= KWIN_INPUT_TELL_MS))
+	{
+		kwin->inputTold = TRUE;
+		WLog_WARN(TAG, "no input for %" PRIu64 " ms: the clients are told",
+		          now - kwin->inputLostAt);
+		shadow_subsystem_notice(&kwin->common, nullptr,
+		                        "The desktop does not take the mouse and keyboard right now; the "
+		                        "server keeps trying to connect them again.");
+	}
+}
+
+/* A client's thread, after it sent input. An event outside ei_dispatch: libei just closed the
+ * connection (it does when something is sent to a device KWin is taking away). Nothing on its fd
+ * tells the subsystem thread, which may sleep for a second. */
+static void kwin_input_unlock(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+
+	BOOL gone = FALSE;
+	if (kwin->ei && !kwin->inputGone)
+	{
+		struct ei_event* e = ei_peek_event(kwin->ei);
+		gone = e && (ei_event_get_type(e) == EI_EVENT_DISCONNECT);
+		ei_event_unref(e);
+		if (gone)
+			kwin->inputGone = TRUE;
+	}
+	LeaveCriticalSection(&kwin->inputLock);
+	if (gone && !MessageQueue_Post(kwin->common.MsgPipe->In, nullptr, KWIN_MSG_INPUT_GONE, nullptr,
+	                               nullptr))
+		WLog_WARN(TAG, "cannot wake the subsystem's thread");
+}
+
+/* under inputLock */
+static void kwin_key(kwinShadowSubsystem* kwin, uint32_t code, BOOL down)
+{
+	WINPR_ASSERT(kwin);
+
+	if (!kwin->keyboard || !kwin->keyboardReady)
+		return;
+	/* KWin keeps the modifier state itself, as for a real keyboard */
+	ei_device_keyboard_key(kwin->keyboard, code, down);
+	ei_device_frame(kwin->keyboard, ei_now(kwin->ei));
+
+	/* KWin reports the new locks later: until then follow the lock keys pressed here, or a
+	 * Synchronize that comes first would tap them again and undo them */
+	if (down && (code == KEY_CAPSLOCK))
+		kwin->lockedMods ^= KWIN_MOD_LOCK;
+	if (down && (code == KEY_NUMLOCK))
+		kwin->lockedMods ^= KWIN_MOD_NUM;
 }
 
 WINPR_ATTR_NODISCARD
 static BOOL kwin_shadow_input_synchronize_event(rdpShadowSubsystem* subsystem,
                                                 rdpShadowClient* client, UINT32 flags)
 {
-	if (!subsystem || !client)
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
+	if (!kwin || !client)
 		return FALSE;
 
-	/* fake_input says nothing of the lock keys' state, and a keyboard of our own on the seat
-	 * gets no modifiers without a surface in focus: the client's locks are not imposed */
-	WLog_DBG(TAG, "synchronize: client caps %d num %d, not applied",
-	         (flags & KBD_SYNC_CAPS_LOCK) ? 1 : 0, (flags & KBD_SYNC_NUM_LOCK) ? 1 : 0);
+	EnterCriticalSection(&kwin->inputLock);
+	/* KWin tells the locks with the first change of a modifier: before that they are unknown and
+	 * stay as they are */
+	if (kwin->lockedModsKnown)
+	{
+		/* the client's lock keys win: tap each one that differs */
+		const BOOL caps = (flags & KBD_SYNC_CAPS_LOCK) != 0;
+		const BOOL num = (flags & KBD_SYNC_NUM_LOCK) != 0;
+		if (caps != ((kwin->lockedMods & KWIN_MOD_LOCK) != 0))
+		{
+			kwin_key(kwin, KEY_CAPSLOCK, TRUE);
+			kwin_key(kwin, KEY_CAPSLOCK, FALSE);
+		}
+		if (num != ((kwin->lockedMods & KWIN_MOD_NUM) != 0))
+		{
+			kwin_key(kwin, KEY_NUMLOCK, TRUE);
+			kwin_key(kwin, KEY_NUMLOCK, FALSE);
+		}
+	}
+	kwin_input_unlock(kwin);
 	return TRUE;
 }
 
@@ -2134,7 +2430,7 @@ static BOOL kwin_shadow_input_keyboard_event(rdpShadowSubsystem* subsystem, rdpS
 	DWORD vkcode = GetVirtualKeyCodeFromVirtualScanCode(scancode, WINPR_KBD_TYPE_IBM_ENHANCED);
 	if (flags & KBD_FLAGS_EXTENDED)
 		vkcode |= KBDEXT;
-	/* WinPR's evdev table is indexed by the Linux input codes fake_input takes */
+	/* WinPR's evdev table is indexed by the Linux input codes libei takes */
 	const DWORD keycode = GetKeycodeFromVirtualKeyCode(vkcode, WINPR_KEYCODE_TYPE_EVDEV);
 	if (keycode == 0)
 	{
@@ -2146,15 +2442,8 @@ static BOOL kwin_shadow_input_keyboard_event(rdpShadowSubsystem* subsystem, rdpS
 	const BOOL down = (flags & KBD_FLAGS_RELEASE) == 0;
 
 	EnterCriticalSection(&kwin->inputLock);
-	if (kwin->fakeInput)
-	{
-		/* KWin keeps the modifier state itself, as for a real keyboard */
-		org_kde_kwin_fake_input_keyboard_key(kwin->fakeInput, keycode,
-		                                     down ? WL_KEYBOARD_KEY_STATE_PRESSED
-		                                          : WL_KEYBOARD_KEY_STATE_RELEASED);
-		kwin_input_flush(kwin);
-	}
-	LeaveCriticalSection(&kwin->inputLock);
+	kwin_key(kwin, keycode, down);
+	kwin_input_unlock(kwin);
 	return TRUE;
 }
 
@@ -2166,9 +2455,41 @@ static BOOL kwin_shadow_input_unicode_keyboard_event(rdpShadowSubsystem* subsyst
 	if (!subsystem || !client)
 		return FALSE;
 
-	/* fake_input sends key codes only; typing a character needs a key in the keymap */
+	/* only key codes are sent; typing a character needs a key in the keymap */
 	WLog_DBG(TAG, "unicode key U+%04" PRIX16 " (flags 0x%04" PRIx16 ") not supported", code, flags);
 	return TRUE;
+}
+
+/* under inputLock: a position in KWin's logical space, where the pointer's regions are KWin's
+ * outputs. libei drops one outside of them all (monitors of different heights): the nearest point
+ * inside is sent then. */
+static void kwin_pointer_send(kwinShadowSubsystem* kwin, double x, double y)
+{
+	WINPR_ASSERT(kwin);
+
+	double best = -1.0;
+	double px = x;
+	double py = y;
+	struct ei_region* region = nullptr;
+	for (size_t index = 0; (region = ei_device_get_region(kwin->pointer, index)) != nullptr;
+	     index++)
+	{
+		const double left = ei_region_get_x(region);
+		const double top = ei_region_get_y(region);
+		/* the right and bottom edges are the next output's: half a pixel inside */
+		const double cx = MIN(MAX(x, left), left + ei_region_get_width(region) - 0.5);
+		const double cy = MIN(MAX(y, top), top + ei_region_get_height(region) - 0.5);
+		const double off = (cx - x) * (cx - x) + (cy - y) * (cy - y);
+		if ((best < 0.0) || (off < best))
+		{
+			best = off;
+			px = cx;
+			py = cy;
+		}
+	}
+	kwin->pointerInput = GetTickCount64();
+	ei_device_pointer_motion_absolute(kwin->pointer, px, py);
+	ei_device_frame(kwin->pointer, ei_now(kwin->ei));
 }
 
 /* under inputLock: KWin's space at scale 1 is the output's, which starts at 0,0 */
@@ -2200,31 +2521,27 @@ static void kwin_pointer_move(kwinShadowSubsystem* kwin, UINT16 x, UINT16 y)
 		}
 		const INT64 lx = MIN(MAX((INT64)x - place->x, 0), (INT64)place->width - 1);
 		const INT64 ly = MIN(MAX((INT64)y - place->y, 0), (INT64)place->height - 1);
-		kwin->pointerInput = GetTickCount64();
-		org_kde_kwin_fake_input_pointer_motion_absolute(
-		    kwin->fakeInput, wl_fixed_from_double(place->logicalX + (double)lx / place->scale),
-		    wl_fixed_from_double(place->logicalY + (double)ly / place->scale));
+		kwin_pointer_send(kwin, place->logicalX + (double)lx / place->scale,
+		                  place->logicalY + (double)ly / place->scale);
 		return;
 	}
 
 	const UINT32 px = MIN((UINT32)x, (kwin->width > 0) ? kwin->width - 1 : 0);
 	const UINT32 py = MIN((UINT32)y, (kwin->height > 0) ? kwin->height - 1 : 0);
-	kwin->pointerInput = GetTickCount64();
-	org_kde_kwin_fake_input_pointer_motion_absolute(kwin->fakeInput, wl_fixed_from_int((int)px),
-	                                                wl_fixed_from_int((int)py));
+	kwin_pointer_send(kwin, px, py);
 }
 
 /* under inputLock */
 static void kwin_pointer_button(kwinShadowSubsystem* kwin, uint32_t button, BOOL down)
 {
 	WINPR_ASSERT(kwin);
-	org_kde_kwin_fake_input_button(kwin->fakeInput, button,
-	                               down ? WL_POINTER_BUTTON_STATE_PRESSED
-	                                    : WL_POINTER_BUTTON_STATE_RELEASED);
+
+	ei_device_button_button(kwin->pointer, button, down);
+	ei_device_frame(kwin->pointer, ei_now(kwin->ei));
 }
 
-/* under inputLock. RDP: 120 a notch, positive turns away from the user (up) or to the right;
- * Wayland: degrees, positive scrolls down or to the right */
+/* under inputLock; 120 is one notch, as in RDP. RDP: positive turns away from the user (up) or to
+ * the right; libei: positive scrolls down or to the right */
 static void kwin_pointer_wheel(kwinShadowSubsystem* kwin, UINT16 flags, BOOL horizontal)
 {
 	WINPR_ASSERT(kwin);
@@ -2232,15 +2549,11 @@ static void kwin_pointer_wheel(kwinShadowSubsystem* kwin, UINT16 flags, BOOL hor
 	INT32 value = flags & 0xFF;
 	if (flags & PTR_FLAGS_WHEEL_NEGATIVE)
 		value -= 0x100;
-	const INT32 degrees = value * KWIN_WHEEL_DEGREES / KWIN_WHEEL_NOTCH;
-	if (degrees == 0)
-		return;
 	if (horizontal)
-		org_kde_kwin_fake_input_axis(kwin->fakeInput, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
-		                             wl_fixed_from_int(degrees));
+		ei_device_scroll_discrete(kwin->pointer, value, 0);
 	else
-		org_kde_kwin_fake_input_axis(kwin->fakeInput, WL_POINTER_AXIS_VERTICAL_SCROLL,
-		                             wl_fixed_from_int(-degrees));
+		ei_device_scroll_discrete(kwin->pointer, 0, -value);
+	ei_device_frame(kwin->pointer, ei_now(kwin->ei));
 }
 
 WINPR_ATTR_NODISCARD
@@ -2252,7 +2565,7 @@ static BOOL kwin_shadow_input_mouse_event(rdpShadowSubsystem* subsystem, rdpShad
 		return FALSE;
 
 	EnterCriticalSection(&kwin->inputLock);
-	if (kwin->fakeInput)
+	if (kwin->pointer && kwin->pointerReady)
 	{
 		if (flags & PTR_FLAGS_WHEEL)
 			kwin_pointer_wheel(kwin, flags, FALSE);
@@ -2271,9 +2584,8 @@ static BOOL kwin_shadow_input_mouse_event(rdpShadowSubsystem* subsystem, rdpShad
 			else if (flags & PTR_FLAGS_BUTTON3)
 				kwin_pointer_button(kwin, BTN_MIDDLE, down);
 		}
-		kwin_input_flush(kwin);
 	}
-	LeaveCriticalSection(&kwin->inputLock);
+	kwin_input_unlock(kwin);
 	return TRUE;
 }
 
@@ -2287,7 +2599,7 @@ static BOOL kwin_shadow_input_extended_mouse_event(rdpShadowSubsystem* subsystem
 		return FALSE;
 
 	EnterCriticalSection(&kwin->inputLock);
-	if (kwin->fakeInput)
+	if (kwin->pointer && kwin->pointerReady)
 	{
 		kwin_pointer_move(kwin, x, y);
 
@@ -2296,9 +2608,8 @@ static BOOL kwin_shadow_input_extended_mouse_event(rdpShadowSubsystem* subsystem
 			kwin_pointer_button(kwin, BTN_SIDE, down);
 		else if ((flags & PTR_XFLAGS_BUTTON2) != 0)
 			kwin_pointer_button(kwin, BTN_EXTRA, down);
-		kwin_input_flush(kwin);
 	}
-	LeaveCriticalSection(&kwin->inputLock);
+	kwin_input_unlock(kwin);
 	return TRUE;
 }
 
@@ -2540,7 +2851,7 @@ static const struct kde_output_configuration_v2_listener kwin_layout_listener = 
 };
 
 /* Subsystem thread: once every output's device is known, KWin gets the outputs' places (KWin's
- * space is then the desktop, which fake_input's absolute positions are in) and their order, the
+ * space is then the desktop, which the pointer's positions are in) and their order, the
  * client's primary monitor first (Plasma's panel goes there) */
 static void kwin_send_layout(kwinShadowSubsystem* kwin)
 {
@@ -2718,14 +3029,17 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 	WINPR_ASSERT(kwin);
 
 	wMessagePipe* MsgPipe = kwin->common.MsgPipe;
-	HANDLE events[4] = WINPR_C_ARRAY_INIT;
+	HANDLE events[5] = WINPR_C_ARRAY_INIT;
 	DWORD count = 0;
 
 	HANDLE wlEvent = CreateFileDescriptorEventA(nullptr, FALSE, FALSE,
 	                                            wl_display_get_fd(kwin->display), WINPR_FD_READ);
 	HANDLE pwEvent = CreateFileDescriptorEventA(nullptr, FALSE, FALSE, pw_loop_get_fd(kwin->loop),
 	                                            WINPR_FD_READ);
-	if (!wlEvent || !pwEvent)
+	HANDLE eiEvent = kwin->ei ? CreateFileDescriptorEventA(nullptr, FALSE, FALSE,
+	                                                       ei_get_fd(kwin->ei), WINPR_FD_READ)
+	                          : nullptr;
+	if (!wlEvent || !pwEvent || (kwin->ei && !eiEvent))
 	{
 		WLog_ERR(TAG, "cannot wait on the session's connections");
 		goto out;
@@ -2738,7 +3052,11 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 
 	while (1)
 	{
-		const DWORD status = WaitForMultipleObjects(count, events, FALSE, 1000);
+		/* libei's is the last: it comes and goes with the connection (kwin_input_check) */
+		events[count] = eiEvent;
+		const DWORD status =
+		    WaitForMultipleObjects(eiEvent ? count + 1 : count, events, FALSE,
+		                           (kwin->inputLostAt && !kwin->inputOff) ? 100 : 1000);
 		if ((status == WAIT_FAILED) || (WaitForSingleObject(kwin->stopEvent, 0) == WAIT_OBJECT_0))
 			break;
 
@@ -2765,6 +3083,14 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 		pw_loop_enter(kwin->loop);
 		(void)pw_loop_iterate(kwin->loop, 0);
 		pw_loop_leave(kwin->loop);
+
+		if (kwin->ei)
+		{
+			EnterCriticalSection(&kwin->inputLock);
+			kwin_process_ei_events(kwin);
+			LeaveCriticalSection(&kwin->inputLock);
+		}
+		kwin_input_check(kwin, &eiEvent);
 
 		wMessage message = WINPR_C_ARRAY_INIT;
 		while (MessageQueue_Peek(MsgPipe->In, &message, TRUE))
@@ -2794,7 +3120,7 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 				kwin_apply_layout(kwin, (const KWIN_LAYOUT*)message.context);
 				(void)InterlockedIncrement(&kwin->layoutsTaken);
 			}
-			else
+			else if (message.id != KWIN_MSG_INPUT_GONE)
 				WLog_ERR(TAG, "Unknown message id: %" PRIu32 "", message.id);
 			if (message.Free)
 				message.Free(&message);
@@ -2806,6 +3132,8 @@ out:
 		(void)CloseHandle(wlEvent);
 	if (pwEvent)
 		(void)CloseHandle(pwEvent);
+	if (eiEvent)
+		(void)CloseHandle(eiEvent);
 	ExitThread(0);
 	return 0;
 }
@@ -2871,10 +3199,9 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	}
 	WLog_INFO(TAG,
 	          "the compositor offers zkde_screencast_unstable_v1 v%" PRIu32
-	          ", org_kde_kwin_fake_input v%" PRIu32 ", kde_output_device_registry_v2 v%" PRIu32
-	          ", kde_output_management_v2 v%" PRIu32 " (0: none to this server)",
-	          kwin->screencastOffered, kwin->fakeInputOffered, kwin->deviceRegistryOffered,
-	          kwin->managementOffered);
+	          ", kde_output_device_registry_v2 v%" PRIu32 ", kde_output_management_v2 v%" PRIu32
+	          " (0: none to this server)",
+	          kwin->screencastOffered, kwin->deviceRegistryOffered, kwin->managementOffered);
 	if (!kwin->output || !kwin->screencast)
 	{
 		/* another compositor (Mutter, sway), or a KWin that does not trust this server */
@@ -2888,13 +3215,6 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		                                           : ", no zkde_screencast_unstable_v1"));
 		return -1;
 	}
-	if (kwin->fakeInput)
-		org_kde_kwin_fake_input_authenticate(kwin->fakeInput, "FreeRDP shadow server",
-		                                     "remote desktop");
-	else
-		WLog_WARN(TAG, "no org_kde_kwin_fake_input v%" PRIu32 ": no input",
-		          KWIN_FAKE_INPUT_VERSION);
-
 	kwinOutput* output = &kwin->outputs[0];
 	if (!kwin->headless)
 	{
@@ -2956,6 +3276,7 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	/* the outputs made for a client's monitors are all shared, each one listed */
 	subsystem->allMonitors = SHADOW_ALL_MONITORS_DEFAULT;
 	kwin_set_monitor_size(kwin);
+	const BOOL input = kwin_input_connect(kwin);
 	kwin->audio = shadow_pipewire_audio_new(subsystem);
 
 	/* the cursor comes as metadata: the clients draw it, which needs ShowMouseCursor */
@@ -2964,8 +3285,7 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	WLog_INFO(TAG,
 	          "sharing KWin's output: %" PRIu32 "x%" PRIu32 ", PipeWire node %" PRIu32
 	          ", input %s, %s, clipboard %s",
-	          kwin->width, kwin->height, output->nodeId,
-	          kwin->fakeInput ? "through fake_input" : "off",
+	          kwin->width, kwin->height, output->nodeId, input ? "through libei" : "off",
 	          !kwin->headless                      ? "its outputs as the user's (mirrored)"
 	          : (kwin->device && kwin->management) ? "its size follows the client"
 	                                               : "its size fixed",
@@ -2985,6 +3305,13 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 
 	/* the clients' threads send input on the connection: not while it goes */
 	EnterCriticalSection(&kwin->inputLock);
+	kwin_input_drop(kwin);
+	kwin->bus = sd_bus_flush_close_unref(kwin->bus);
+	kwin->inputOff = FALSE;
+	kwin->inputTold = FALSE;
+	kwin->inputLostAt = 0;
+	kwin->inputRetryAt = 0;
+	kwin->inputRetryDelay = 0;
 	wayland_clipboard_free(kwin->clipboard);
 	kwin->clipboard = nullptr;
 	for (UINT32 i = 0; i < KWIN_SHADOW_MAX_OUTPUTS; i++)
@@ -3024,9 +3351,6 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	if (kwin->screencast)
 		zkde_screencast_unstable_v1_destroy(kwin->screencast);
 	kwin->screencast = nullptr;
-	if (kwin->fakeInput)
-		org_kde_kwin_fake_input_destroy(kwin->fakeInput);
-	kwin->fakeInput = nullptr;
 	for (UINT32 i = 0; i < ARRAYSIZE(kwin->wlOutputs); i++)
 	{
 		kwinWlOutput* entry = &kwin->wlOutputs[i];
@@ -3762,25 +4086,14 @@ static rdpShadowSubsystem* kwin_shadow_subsystem_new(void)
 	return &kwin->common;
 }
 
-/* what the probe saw in the session's registry */
-typedef struct
-{
-	BOOL screencast;
-	BOOL fakeInput;
-} kwinProbe;
-
 static void kwin_probe_global(void* data, WINPR_ATTR_UNUSED struct wl_registry* registry,
                               WINPR_ATTR_UNUSED uint32_t name, const char* interface,
                               WINPR_ATTR_UNUSED uint32_t version)
 {
-	kwinProbe* probe = (kwinProbe*)data;
-	WINPR_ASSERT(probe);
-	if (!interface)
-		return;
-	if (strcmp(interface, zkde_screencast_unstable_v1_interface.name) == 0)
-		probe->screencast = TRUE;
-	else if (strcmp(interface, org_kde_kwin_fake_input_interface.name) == 0)
-		probe->fakeInput = TRUE;
+	BOOL* screencast = (BOOL*)data;
+	WINPR_ASSERT(screencast);
+	if (interface && (strcmp(interface, zkde_screencast_unstable_v1_interface.name) == 0))
+		*screencast = TRUE;
 }
 
 static void kwin_probe_global_remove(WINPR_ATTR_UNUSED void* data,
@@ -3795,8 +4108,8 @@ static const struct wl_registry_listener kwin_probe_listener = {
 };
 
 /* The server picks the first subsystem whose probe finds a monitor (shadow_subsystem_select): a
- * monitor only where the session's compositor is KWin, which offers its screencast and fake
- * input. GNOME, sway, a session with no Wayland at all: none, and the next subsystem is tried.
+ * monitor only where the session's compositor is KWin, which offers its
+ * screencast. GNOME, sway, a session with no Wayland at all: none, and the next subsystem is tried.
  * Its outputs are known once it casts: one stands for them. */
 WINPR_ATTR_NODISCARD
 static UINT32 kwin_shadow_enum_monitors(MONITOR_DEF* monitors, UINT32 maxMonitors)
@@ -3807,20 +4120,19 @@ static UINT32 kwin_shadow_enum_monitors(MONITOR_DEF* monitors, UINT32 maxMonitor
 	struct wl_display* display = wl_display_connect(nullptr);
 	if (!display)
 		return 0;
-	kwinProbe probe = WINPR_C_ARRAY_INIT;
+	BOOL screencast = FALSE;
 	struct wl_registry* registry = wl_display_get_registry(display);
 	if (registry)
 	{
-		(void)wl_registry_add_listener(registry, &kwin_probe_listener, &probe);
+		(void)wl_registry_add_listener(registry, &kwin_probe_listener, &screencast);
 		(void)wl_display_roundtrip(display);
 		wl_registry_destroy(registry);
 	}
 	wl_display_disconnect(display);
 
-	if (!probe.screencast || !probe.fakeInput)
+	if (!screencast)
 	{
-		WLog_DBG(TAG, "the session's compositor is not KWin (screencast %s, fake input %s)",
-		         probe.screencast ? "yes" : "no", probe.fakeInput ? "yes" : "no");
+		WLog_DBG(TAG, "the session's compositor offers no zkde_screencast: not KWin");
 		return 0;
 	}
 	monitors[0] = (MONITOR_DEF){ 0, 0, 0, 0, 1 };

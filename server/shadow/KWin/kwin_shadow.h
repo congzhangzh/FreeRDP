@@ -27,6 +27,7 @@
 
 #include <pipewire/pipewire.h>
 
+#include <libei.h>
 #include <systemd/sd-bus.h>
 
 #include "../PipeWire/shadow_pipewire_audio.h"
@@ -120,17 +121,34 @@ struct kwin_shadow_subsystem
 	HANDLE thread;
 	HANDLE stopEvent;
 
-	/* KWin: one Wayland connection, read only by the subsystem thread; the clients' threads
-	 * send input on it under inputLock */
+	/* KWin: one Wayland connection, read only by the subsystem thread */
 	struct wl_display* display;
 	struct wl_registry* registry;
 	struct wl_output* output; /* the output cast: the first one KWin announces */
 	struct zkde_screencast_unstable_v1* screencast;
-	struct org_kde_kwin_fake_input* fakeInput;
-	CRITICAL_SECTION inputLock;
-	UINT64 pointerInput;      /* when a client last moved the pointer, under inputLock */
 	UINT32 screencastOffered; /* versions KWin offers, 0 for none: for the log */
-	UINT32 fakeInputOffered;
+
+	/* input through libei: under inputLock, the clients' threads send it */
+	CRITICAL_SECTION inputLock;
+	struct ei* ei;
+	struct ei_device* keyboard;
+	struct ei_device* pointer;
+	BOOL keyboardReady;
+	BOOL pointerReady;
+	uint32_t sequence;
+	UINT32 lockedMods; /* xkb modifier bits KWin holds locked */
+	BOOL lockedModsKnown;
+	UINT64 pointerInput; /* when a client last moved the pointer */
+	BOOL inputGone;      /* libei said it is disconnected */
+	/* the subsystem thread's: the connection made again (kwin_input_check) */
+	sd_bus* bus;   /* KWin ends the input when this connection goes */
+	BOOL inputOff; /* this KWin has no input through libei */
+	BOOL inputTold;
+	UINT64 inputLostAt; /* 0: the input works */
+	UINT64 inputConnectAt;
+	UINT64 inputRetryAt;
+	UINT32 inputRetryDelay;
+
 	/* the output's size (kde_output_device_v2, kde_output_management_v2): subsystem thread only */
 	struct kde_output_device_registry_v2* deviceRegistry;
 	struct kde_output_management_v2* management;

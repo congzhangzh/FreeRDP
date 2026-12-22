@@ -260,7 +260,7 @@ if(WITH_SHADOW_SUBSYSTEM)
     option(WITH_SHADOW_X11 "Share an X11 display" ON)
     # GNOME, also on Wayland: Mutter's ScreenCast and RemoteDesktop APIs
     option(WITH_SHADOW_MUTTER "Share a GNOME session through Mutter" OFF)
-    # KDE Plasma: KWin's own Wayland protocols (zkde_screencast, fake_input), KWin 6.8 and newer
+    # KDE Plasma: KWin's screen cast (Wayland) and its libei input (D-Bus), KWin 6.8 and newer
     option(WITH_SHADOW_KWIN "Share a KDE Plasma session through KWin" OFF)
     # wlroots compositors (sway, labwc): ext-image-copy-capture-v1 and the virtual pointer and
     # keyboard, wlroots 0.19 (sway 1.11) and newer
