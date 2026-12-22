@@ -199,6 +199,9 @@ struct quic_engine
 	HANDLE sockEvent;
 	HANDLE wakeEvent;
 	HANDLE stopEvent;
+#if defined(_WIN32)
+	HANDLE timer; /* for the short waits, see quic_engine_wait(); nullptr: this Windows has none */
+#endif
 	HANDLE thread;
 	SSL_CTX* sslCtx;
 	struct sockaddr_storage local;
@@ -2220,6 +2223,37 @@ static DWORD quic_engine_service(quicEngine* e)
 	return (DWORD)MIN(ms, 1000);
 }
 
+#if defined(_WIN32) && !defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* Wait for something to do, at most timeout ms.
+ *
+ * Between two bursts the pacing asks for waits of about 1 ms, and a burst is what the rate allows
+ * in 1 ms. On Windows a wait that times out ends on the system's clock tick, up to 15.6 ms later:
+ * most of the bandwidth would stay unused, and be taken for bandwidth that isn't there. A high
+ * resolution timer (Windows 10 1803) ends such a wait in time, for this thread alone: the clock of
+ * the whole system stays as it is. */
+static DWORD quic_engine_wait(quicEngine* e, DWORD timeout)
+{
+	HANDLE events[4] = { e->stopEvent, e->wakeEvent };
+	DWORD count = 2;
+
+	/* a closed relay stays readable: it is not waited on any more */
+	if (!e->relayClosed)
+		events[count++] = e->sockEvent;
+#if defined(_WIN32)
+	if (e->timer && (timeout > 0) && (timeout < 50))
+	{
+		LARGE_INTEGER due = WINPR_C_ARRAY_INIT;
+		due.QuadPart = -10000ll * timeout; /* from now on, in 100 ns */
+		if (SetWaitableTimer(e->timer, &due, 0, nullptr, nullptr, FALSE))
+			events[count++] = e->timer;
+	}
+#endif
+	return WaitForMultipleObjects(count, events, FALSE, timeout);
+}
+
 static DWORD WINAPI quic_engine_thread(LPVOID arg)
 {
 	quicEngine* e = arg;
@@ -2227,10 +2261,7 @@ static DWORD WINAPI quic_engine_thread(LPVOID arg)
 
 	for (;;)
 	{
-		/* a closed relay stays readable: it is not waited on any more */
-		HANDLE events[] = { e->stopEvent, e->wakeEvent, e->sockEvent };
-		const DWORD count = e->relayClosed ? 2 : ARRAYSIZE(events);
-		const DWORD status = WaitForMultipleObjects(count, events, FALSE, timeout);
+		const DWORD status = quic_engine_wait(e, timeout);
 		if (status == WAIT_OBJECT_0)
 			break;
 		if (status == WAIT_FAILED)
@@ -2291,6 +2322,10 @@ static void quic_engine_free(quicEngine* e)
 		(void)CloseHandle(e->wakeEvent);
 	if (e->stopEvent)
 		(void)CloseHandle(e->stopEvent);
+#if defined(_WIN32)
+	if (e->timer)
+		(void)CloseHandle(e->timer);
+#endif
 	if (e->acceptEvent)
 		(void)CloseHandle(e->acceptEvent);
 	SSL_CTX_free(e->sslCtx);
@@ -2335,6 +2370,15 @@ static BOOL quic_engine_start(quicEngine* e)
 		WLog_ERR(TAG, "WSAEventSelect failed: %d", WSAGetLastError());
 		return FALSE;
 	}
+#if defined(_WIN32)
+	e->timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+	                                  TIMER_ALL_ACCESS);
+	if (!e->timer)
+		WLog_INFO(TAG,
+		          "no high resolution timer on this Windows (error %" PRIu32
+		          "): QUIC sends slower than the network allows",
+		          (UINT32)GetLastError());
+#endif
 	e->thread = CreateThread(nullptr, 0, quic_engine_thread, e, 0, nullptr);
 	return e->thread != nullptr;
 }
