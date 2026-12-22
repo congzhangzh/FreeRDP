@@ -52,6 +52,10 @@ bool shadow_usb_port_left(const char* vhci, int port);
  * shadow_usb_port_left() can't know then and answers "gone". Worth a line in the log, once. */
 bool shadow_usb_port_known(const char* vhci, int port);
 
+/* True while such a device is still there at a port without a connection: plugged in again now, the
+ * same disk would be there twice for a moment, with the same file system ID */
+bool shadow_usb_device_left(const char* vhci, uint16_t vid, uint16_t pid);
+
 /* A connection to the helper at path: the fd, -1 on failure (errno set) */
 int shadow_usb_helper_connect(const char* path);
 
