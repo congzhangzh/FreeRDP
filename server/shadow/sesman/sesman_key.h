@@ -27,6 +27,10 @@
  * derived from the master key and the user's number: from it neither the master key nor another
  * user's can be computed.
  *
+ * While no shadow server serves QUIC, the session manager answers for the one that served it last
+ * (sesman_quic_reset()); who that was is kept in the same way, sealed with the master key: a file
+ * that is damaged, or from another master key, names nobody.
+ *
  * In memory the master key is on a page of its own that is left out of core dumps and is empty in
  * a forked child, since a child reads what an unknown client sends. */
 
@@ -42,6 +46,8 @@ extern "C"
 #define SESMAN_KEY_LEN 32
 /** the master key's file in the state directory */
 #define SESMAN_KEY_FILE "quic-reset.key"
+/** the user whose shadow server served QUIC last, beside it */
+#define SESMAN_KEY_LAST_FILE "quic-last-user"
 
 	typedef enum
 	{
@@ -59,6 +65,16 @@ extern "C"
 	/** The key of one user's shadow servers; the caller wipes it after use.
 	 *  @return false without a master key, and in a forked child */
 	bool sesman_key_for_user(uid_t uid, uint8_t key[SESMAN_KEY_LEN]);
+
+	/** Whose shadow server serves QUIC now, kept for after it: -1 when that is not known. */
+	void sesman_key_set_last(int64_t uid);
+
+	/** @return the user whose shadow server served QUIC last, -1: nobody known. Any thread. */
+	int64_t sesman_key_last(void);
+
+	/** That user's key; the caller wipes it after use. Any thread.
+	 *  @return false when nobody is known */
+	bool sesman_key_for_last(uint8_t key[SESMAN_KEY_LEN]);
 
 #ifdef __cplusplus
 }

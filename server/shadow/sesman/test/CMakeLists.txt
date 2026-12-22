@@ -17,8 +17,8 @@ add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../sesman_env.c ../sesman
 find_package(Threads REQUIRED)
 target_link_libraries(${MODULE_NAME} PRIVATE Threads::Threads)
 if(WITH_QUIC)
-  target_sources(${MODULE_NAME} PRIVATE ../sesman_quic.c ../sesman_key.c)
-  target_link_libraries(${MODULE_NAME} PRIVATE PkgConfig::ngtcp2_crypto_ossl PkgConfig::ngtcp2 ${OPENSSL_LIBRARIES})
+  target_sources(${MODULE_NAME} PRIVATE ../sesman_quic.c ../sesman_key.c ../../../../libfreerdp/core/quic_cid.c)
+  target_link_libraries(${MODULE_NAME} PRIVATE PkgConfig::ngtcp2_crypto_ossl PkgConfig::ngtcp2 ${OPENSSL_LIBRARIES} winpr)
 endif()
 
 set_target_properties(${MODULE_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")

@@ -151,7 +151,10 @@ only root reads it). Without that directory the key lasts as long as the session
 file, or one others could read, is replaced. A unit file of your own needs the two `StateDirectory`
 lines of `freerdp-shadow-sesman.service`. A reset is never sent for a connection that is alive, only
 for connection IDs that can be ours, is shorter than the packet that caused it, and goes out at
-most 20 times a second, once a second to one address.
+most 20 times a second, once a second to one address. While no server serves QUIC, the session
+manager answers for the user whose server did last (`quic-last-user`, beside the key). For a user in
+the pre-start file it waits 15 s first: their next server is on its way and answers then, so the
+client comes back over QUIC, not over TCP.
 
 **Another user's QUIC** reaches the server that holds QUIC: the session manager sees only QUIC's
 encryption. That server closes the connection right after the client's X.224 cookie, before any
