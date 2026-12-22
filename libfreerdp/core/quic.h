@@ -75,7 +75,8 @@ extern "C"
  *  connection with it right after the X.224 cookie, before any credentials. */
 #define QUIC_RDP_ERROR_USE_TCP 0x52445054u /* "RDPT" */
 
-	/** @return TRUE when a server's connection came through a session manager's relay */
+	/** @return TRUE when a server's connection came through a session manager's relay; FALSE for a
+	 * server's own port, one port with TCP included: whoever logs in there is let in as over TCP */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL BOOL quic_conn_is_relayed(rdpQuicConn* conn);
 
@@ -134,10 +135,13 @@ extern "C"
 	/** @brief server: RDP over QUIC through a relay socket instead of a UDP socket of its own: each
 	 * message on fd is a client's datagram with a header naming the client (udpother.h), from the
 	 * UDP listener that owns the port (freerdp_udp_listener_set_other()). The listener owns fd on
-	 * success. */
+	 * success.
+	 * @param manager TRUE when that UDP listener is a session manager's, which relays every user's
+	 * clients here (quic_conn_is_relayed()); FALSE for this server's own (one port with TCP) */
 	WINPR_ATTR_MALLOC(quic_listener_free, 1)
 	WINPR_ATTR_NODISCARD
-	FREERDP_LOCAL rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings);
+	FREERDP_LOCAL rdpQuicListener* quic_listener_new_relay(int fd, BOOL manager,
+	                                                       const rdpSettings* settings);
 
 	/** @brief quic_listener_new_relay(): TRUE once the relay's other end closed; the listener gets
 	 * no datagrams any more, for good */
