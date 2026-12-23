@@ -62,6 +62,16 @@ typedef struct
 	UINT16 pid;
 } VID_PID_PAIR;
 
+/* a device that arrived or left, see hotplug_callback */
+typedef struct
+{
+	libusb_hotplug_event event;
+	uint8_t bus;
+	uint8_t addr;
+	BOOL wanted; /* arrived: to be shared */
+	VID_PID_PAIR id;
+} HOTPLUG_EVENT;
+
 typedef struct
 {
 	IUDEVMAN iface;
@@ -73,6 +83,7 @@ typedef struct
 	LPCSTR devices_vid_pid;
 	LPCSTR devices_addr;
 	wArrayList* hotplug_vid_pids;
+	wQueue* hotplug_events; /* HOTPLUG_EVENT, handled by poll_thread */
 	BOOL hotplug_class_filter_set;
 	BYTE hotplug_class_filter[256 / 8];
 	UINT16 flags;
@@ -480,6 +491,7 @@ static void udevman_free(UDEVMAN* udevman)
 	libusb_exit(udevman->context);
 
 	ArrayList_Free(udevman->hotplug_vid_pids);
+	Queue_Free(udevman->hotplug_events);
 	free(udevman);
 }
 
@@ -587,14 +599,14 @@ static BOOL device_is_filtered(const UDEVMAN* udevman, struct libusb_device* dev
 	return filtered;
 }
 
+/* Runs inside libusb's event handling, where nobody else can handle events. So it only notes what
+ * happened: adding or removing a device takes loading_lock, and who holds that may wait for
+ * libusb's events (udev_free). hotplug_handle_events does the work. */
 static int LIBUSB_CALL hotplug_callback(struct libusb_context* ctx, struct libusb_device* dev,
                                         libusb_hotplug_event event, void* user_data)
 {
-	VID_PID_PAIR pair;
 	struct libusb_device_descriptor desc;
 	UDEVMAN* udevman = (UDEVMAN*)user_data;
-	const uint8_t bus = libusb_get_bus_number(dev);
-	const uint8_t addr = libusb_get_device_address(dev);
 	int rc = libusb_get_device_descriptor(dev, &desc);
 
 	WINPR_UNUSED(ctx);
@@ -602,30 +614,40 @@ static int LIBUSB_CALL hotplug_callback(struct libusb_context* ctx, struct libus
 	if (rc != LIBUSB_SUCCESS)
 		return rc;
 
-	switch (event)
-	{
-		case LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED:
-			pair.vid = desc.idVendor;
-			pair.pid = desc.idProduct;
-			if ((ArrayList_Contains(udevman->hotplug_vid_pids, &pair)) ||
-			    (udevman->iface.isAutoAdd(&udevman->iface) &&
-			     !device_is_filtered(udevman, dev, &desc, event)))
-			{
-				add_device(&udevman->iface, DEVICE_ADD_FLAG_ALL, bus, addr, desc.idVendor,
-				           desc.idProduct);
-			}
-			break;
+	HOTPLUG_EVENT* item = calloc(1, sizeof(HOTPLUG_EVENT));
+	if (!item)
+		return 0;
+	item->event = event;
+	item->bus = libusb_get_bus_number(dev);
+	item->addr = libusb_get_device_address(dev);
+	item->id.vid = desc.idVendor;
+	item->id.pid = desc.idProduct;
+	if (event == LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED)
+		item->wanted = ArrayList_Contains(udevman->hotplug_vid_pids, &item->id) ||
+		               (udevman->iface.isAutoAdd(&udevman->iface) &&
+		                !device_is_filtered(udevman, dev, &desc, event));
 
-		case LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT:
-			del_device(&udevman->iface, DEVICE_ADD_FLAG_ALL, bus, addr, desc.idVendor,
-			           desc.idProduct);
-			break;
-
-		default:
-			break;
-	}
-
+	if (!Queue_Enqueue(udevman->hotplug_events, item))
+		free(item);
 	return 0;
+}
+
+/* poll_thread, outside libusb's event handling */
+static void hotplug_handle_events(UDEVMAN* udevman)
+{
+	WINPR_ASSERT(udevman);
+
+	HOTPLUG_EVENT* item = nullptr;
+	while ((item = Queue_Dequeue(udevman->hotplug_events)))
+	{
+		if (item->event == LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT)
+			del_device(&udevman->iface, DEVICE_ADD_FLAG_ALL, item->bus, item->addr, item->id.vid,
+			           item->id.pid);
+		else if (item->wanted)
+			add_device(&udevman->iface, DEVICE_ADD_FLAG_ALL, item->bus, item->addr, item->id.vid,
+			           item->id.pid);
+		free(item);
+	}
 }
 
 static BOOL udevman_initialize(IUDEVMAN* idevman, UINT32 channelId)
@@ -933,6 +955,7 @@ static DWORD WINAPI poll_thread(LPVOID lpThreadParameter)
 	while (udevman->running)
 	{
 		poll_libusb_events(udevman);
+		hotplug_handle_events(udevman);
 	}
 
 	if (hasHotplug)
@@ -963,6 +986,12 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE libusb_freerdp_urbdrc_client_subsystem_entry(
 	obj = ArrayList_Object(udevman->hotplug_vid_pids);
 	obj->fnObjectFree = free;
 	obj->fnObjectEquals = udevman_vid_pid_pair_equals;
+
+	udevman->hotplug_events = Queue_New(TRUE, -1, -1);
+	if (!udevman->hotplug_events)
+		goto fail;
+	obj = Queue_Object(udevman->hotplug_events);
+	obj->fnObjectFree = free;
 
 	udevman->next_device_id = BASE_USBDEVICE_NUM;
 	udevman->iface.plugin = pEntryPoints->plugin;

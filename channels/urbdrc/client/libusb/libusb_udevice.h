@@ -65,6 +65,7 @@ typedef struct
 
 	wArrayList* request_queue;
 
+	libusb_context* context;
 	URBDRC_PLUGIN* urbdrc;
 } UDEVICE;
 typedef UDEVICE* PUDEVICE;
