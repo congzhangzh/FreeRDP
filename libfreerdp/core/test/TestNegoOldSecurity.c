@@ -67,7 +67,9 @@ static DWORD WINAPI server_thread(LPVOID arg)
 	Server* server = (Server*)arg;
 	for (unsigned x = 0; x < TEST_CONNECTIONS; x++)
 	{
-		SOCKET client = _accept(server->listener, nullptr, nullptr);
+		struct sockaddr_in peer = WINPR_C_ARRAY_INIT;
+		int len = sizeof(peer);
+		SOCKET client = _accept(server->listener, (struct sockaddr*)&peer, &len);
 		if (client == INVALID_SOCKET)
 			break;
 		if (receive(server, client) > 0)
