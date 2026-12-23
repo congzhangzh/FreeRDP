@@ -46,6 +46,10 @@
 /* target latency when /sound:latency is not given */
 #define PULSE_DEFAULT_LATENCY_MS 100
 
+/* Queued audio beyond the latency, same slack as rdpsnd_detect_overrun() and
+ * the SDL, Mac and winmm backends. */
+#define PULSE_OVERRUN_SLACK_MS 200
+
 typedef struct
 {
 	rdpsndDevicePlugin device;
@@ -711,19 +715,16 @@ static BOOL rdpsnd_pulse_write(rdpsndPulsePlugin* pulse, const BYTE* data, size_
 	return TRUE;
 }
 
-/* whether the queued audio has run out: the tick count estimate runs ahead of the device whenever
- * playback stalls (prebuffering after an underrun, bursts, clock drift); the stream's read and
- * write positions say how much is really queued, the estimate is only trusted when they are not
- * known */
+/* how much audio is queued in the stream, in microseconds: the tick count estimate runs ahead of
+ * the device whenever playback stalls (prebuffering after an underrun, bursts, clock drift); the
+ * stream's read and write positions say how much is really queued, the estimate is only trusted
+ * when they are not known */
 WINPR_ATTR_NODISCARD
-static BOOL rdpsnd_pulse_ran_dry(rdpsndPulsePlugin* pulse, UINT64 now)
+static UINT64 rdpsnd_pulse_queued(const rdpsndPulsePlugin* pulse, UINT64 now)
 {
-	if (now < pulse->play_end)
-		return FALSE;
-
 	const pa_timing_info* ti = pa_stream_get_timing_info(pulse->stream);
 	if (!ti || ti->write_index_corrupt || ti->read_index_corrupt)
-		return TRUE;
+		return (pulse->play_end > now) ? pulse->play_end - now : 0;
 
 	int64_t queued = ti->write_index - ti->read_index;
 	if (ti->playing)
@@ -732,13 +733,22 @@ static BOOL rdpsnd_pulse_ran_dry(rdpsndPulsePlugin* pulse, UINT64 now)
 		const pa_usec_t age = pa_timeval_age(&ti->timestamp);
 		queued -= (int64_t)pa_usec_to_bytes(age, &pulse->sample_spec);
 	}
+	return (queued > 0) ? pa_bytes_to_usec((uint64_t)queued, &pulse->sample_spec) : 0;
+}
+
+/* whether the queued audio has run out */
+WINPR_ATTR_NODISCARD
+static BOOL rdpsnd_pulse_ran_dry(rdpsndPulsePlugin* pulse, UINT64 now, UINT64 queued)
+{
+	if (now < pulse->play_end)
+		return FALSE;
 
 	/* less than 20 ms left: the device is about to run dry, as the estimate says */
-	if (queued <= (int64_t)pa_usec_to_bytes(20000ULL, &pulse->sample_spec))
+	if (queued <= 20000ULL)
 		return TRUE;
 
 	/* audio is still waiting: no silence, and the estimate follows the stream again */
-	pulse->play_end = now + pa_bytes_to_usec((uint64_t)queued, &pulse->sample_spec);
+	pulse->play_end = now + queued;
 	return FALSE;
 }
 
@@ -764,23 +774,32 @@ static UINT rdpsnd_pulse_play(rdpsndDevicePlugin* device, const BYTE* data, size
 		return 0;
 	}
 
+	const UINT32 ms = (pulse->latency > 0) ? pulse->latency : PULSE_DEFAULT_LATENCY_MS;
+	const UINT64 now = winpr_GetTickCount64NS() / 1000ull;
+	const UINT64 queued = rdpsnd_pulse_queued(pulse, now);
+
 	/* When everything queued so far has been played, the stream starts
 	 * again with this sample and nothing behind it: PipeWire plays it as
 	 * soon as one quantum is there, so the next sample has to be on time,
 	 * and PulseAudio loses some of it. Put some silence in front, so the
 	 * following samples can arrive a little late. */
-	const UINT64 now = winpr_GetTickCount64NS() / 1000ull;
-	if (rdpsnd_pulse_ran_dry(pulse, now))
+	if (rdpsnd_pulse_ran_dry(pulse, now, queued))
 	{
-		const UINT32 ms = (pulse->latency > 0) ? pulse->latency : PULSE_DEFAULT_LATENCY_MS;
 		if (!rdpsnd_pulse_write(pulse, nullptr,
 		                        pa_usec_to_bytes(1000ULL * ms, &pulse->sample_spec)))
 			WLog_WARN(TAG, "rdpsnd_pulse_write failed");
 		pulse->play_end = now + 1000ULL * ms;
 	}
 
-	if (rdpsnd_pulse_write(pulse, data, size))
-		pulse->play_end += pa_bytes_to_usec(size, &pulse->sample_spec);
+	/* The stream plays everything it is given: whatever piles up here, as the burst after a
+	 * network stall, would delay the sound for the rest of the session. What is queued already
+	 * is played, it is never more than this. */
+	const pa_usec_t duration = pa_bytes_to_usec(size, &pulse->sample_spec);
+	if (queued > duration + 1000ULL * ms + 1000ULL * PULSE_OVERRUN_SLACK_MS)
+		WLog_DBG(TAG, "%" PRIu64 " ms queued, dropping %" PRIu64 " ms", queued / 1000,
+		         (UINT64)duration / 1000);
+	else if (rdpsnd_pulse_write(pulse, data, size))
+		pulse->play_end += duration;
 
 	if (pa_stream_get_latency(pulse->stream, &latency, &negative) != 0)
 		latency = 0;
