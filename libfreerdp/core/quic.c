@@ -83,7 +83,8 @@
  * waiting for the idle timeout costs 30-60 s with no word to the user (the server's resends
  * restart our idle timer). Closed then, transport_connect() goes on over TCP. */
 #define QUIC_ANSWER_TIMEOUT (5ULL * NGTCP2_SECONDS)
-/* the I/O thread waits 1 s at most: more between two passes and the process stood still */
+/* the I/O thread waits 1 s at most: more between two of its marks (quic_client_mark) and the
+ * process stood still */
 #define QUIC_STOOD_STILL (3ULL * NGTCP2_SECONDS)
 #define QUIC_KEEP_ALIVE (10ULL * NGTCP2_SECONDS) /* RDP sessions sit idle; keep NAT bindings */
 #define QUIC_CLOSE_LINGER_MS 2000 /* after Close(): wait this long for the last bytes' ACKs */
@@ -120,12 +121,12 @@ struct rdp_quic_conn
 	SSL* ssl;
 	ngtcp2_cid odcid; /* server: the DCID of the client's first Initial */
 	quicCids scids;   /* server: the IDs we issued, until they are retired */
-	quicCc cc; /* what this end sends with */
+	quicCc cc;        /* what this end sends with */
 	BOOL blocked;
 	BOOL resetReceived; /* client: the server does not know the connection */
 	BOOL closeSent;
 	UINT64 closeDeadline;
-	UINT64 lastRx; /* client: the last good packet's time (quic_now_with_sleep), 0: none */
+	UINT64 lastRx; /* client: the last mark before the last good packet was read, 0: none */
 
 	/* WebTransport (a browser, ALPN h3; h3wt.h), the I/O thread only. The CONNECT request opens
 	 * the session; the one bidi stream the browser opens for it becomes sid below. */
@@ -199,7 +200,8 @@ struct quic_engine
 	BOOL relayClosed;
 	UINT32 softErrors; /* client: socket errors carried through once the connection was up */
 	quicCc cc;         /* server: for the clients that name none; client: its own */
-	UINT64 lastPass;   /* client: when the I/O thread last went to wait (quic_now_with_sleep) */
+	UINT64 lastMark;   /* client: when the I/O thread was last seen running (quic_client_mark) */
+	BOOL overslept;    /* client: it stood still for longer than the session lives */
 	SOCKET sock;
 	HANDLE sockEvent;
 	HANDLE wakeEvent;
@@ -414,14 +416,18 @@ static BOOL quic_lose(void)
 /* tests only: the client's I/O thread stands still once and wakes with the clocks moved on */
 static volatile LONG quic_test_freeze_ms = 0; /* asked for, 0: no */
 static volatile LONG quic_test_asleep = 0;    /* the whole device sleeps, not only the process */
+static volatile LONG quic_test_where = 0;     /* a quicTestFreeze */
 static volatile LONG quic_test_ahead_ms = 0;  /* how far both clocks are ahead by now */
 static volatile LONG quic_test_slept_ms = 0;  /* how far quic_now_with_sleep() alone is */
 
-void quic_set_test_freeze(UINT32 ms, BOOL deviceAsleep)
+void quic_set_test_freeze(UINT32 ms, BOOL deviceAsleep, quicTestFreeze where)
 {
+	(void)InterlockedExchange(&quic_test_where, (LONG)where);
 	(void)InterlockedExchange(&quic_test_asleep, deviceAsleep ? 1 : 0);
 	(void)InterlockedExchange(&quic_test_freeze_ms, WINPR_ASSERTING_INT_CAST(LONG, ms));
 }
+
+static void quic_client_test_freeze(quicEngine* e, quicTestFreeze where);
 
 static UINT64 quic_test_ahead(volatile LONG* ms)
 {
@@ -970,10 +976,12 @@ static void quic_log_handshake(rdpQuicConn* c)
 	if (c->ssl)
 		SSL_get0_alpn_selected(c->ssl, &sel, &len);
 	if (sel && (len > 0))
-		(void)_snprintf(alpn, sizeof(alpn), "%.*s", (int)MIN(len, sizeof(alpn) - 1), (const char*)sel);
+		(void)_snprintf(alpn, sizeof(alpn), "%.*s", (int)MIN(len, sizeof(alpn) - 1),
+		                (const char*)sel);
 	const char* sni = c->ssl ? SSL_get_servername(c->ssl, TLSEXT_NAMETYPE_host_name) : nullptr;
 
-	WLog_INFO(TAG, "QUIC connection%s: congestion control %s (%s), from %s port %s, ALPN %s, SNI %s",
+	WLog_INFO(TAG,
+	          "QUIC connection%s: congestion control %s (%s), from %s port %s, ALPN %s, SNI %s",
 	          c->h3 ? " (a browser, WebTransport)" : "", quic_cc_name(c->cc.code), c->cc.from, host,
 	          port, alpn, sni ? sni : "none");
 }
@@ -1694,9 +1702,11 @@ static BOOL quic_conn_read(quicEngine* e, rdpQuicConn* c, const struct sockaddr*
 	path.remote.addrlen = WINPR_ASSERTING_INT_CAST(ngtcp2_socklen, fromLen);
 
 	const int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, pkt, len, quic_now());
+	quic_client_test_freeze(e, QUIC_FREEZE_IN_PACKET);
 	if (rv == 0)
 	{
-		c->lastRx = quic_now_with_sleep();
+		/* not the time now: the thread may have stood still since the packet was read */
+		c->lastRx = e->lastMark;
 		EnterCriticalSection(&c->lock);
 		memcpy(&c->remote, from, (size_t)fromLen); /* follows the client on migration */
 		c->remoteLen = fromLen;
@@ -2096,6 +2106,54 @@ static void quic_engine_send_reset(quicEngine* e, const struct sockaddr* from, i
 		WLog_DBG(TAG, "a client goes on with a connection of another time: a stateless reset");
 }
 
+/* A client that stood still (a phone app in the background, a laptop asleep) for longer than the
+ * idle timeout: the server, which heard nothing, has given the session up. ngtcp2 does not say so:
+ * its idle time is max(30 s, 3 x PTO), and the old packets that waited in the socket read as a
+ * round trip as long as the sleep (135 s after a sleep of 40 s), those of earlier, shorter sleeps
+ * too. A client that ran all the time and heard nothing (a bad link) keeps ngtcp2's rule, and a
+ * shorter sleep goes on.
+ *
+ * The thread can be stopped anywhere, also between two packets. So it marks that it runs before
+ * each read of the socket, and a packet counts with the mark before it: wherever it stood still,
+ * the next mark is late, and a packet read since the last one has the time from before the sleep.
+ */
+static void quic_client_mark(quicEngine* e)
+{
+	if (e->server)
+		return;
+	const UINT64 now = quic_now_with_sleep();
+	const UINT64 lastRx = (e->nconns > 0) ? e->conns[0]->lastRx : 0;
+	if ((lastRx != 0) && (now - e->lastMark >= QUIC_STOOD_STILL) &&
+	    (now - lastRx >= QUIC_IDLE_TIMEOUT))
+		e->overslept = TRUE;
+	e->lastMark = now;
+}
+
+/* tests only (quic_set_test_freeze): stand still at this place of a pass, long enough for the
+ * answers to wait in the socket, then move the clock */
+static void quic_client_test_freeze(quicEngine* e, quicTestFreeze where)
+{
+	if (e->server || (e->nconns == 0) ||
+	    (InterlockedCompareExchange(&quic_test_freeze_ms, 0, 0) == 0) ||
+	    (InterlockedCompareExchange(&quic_test_where, 0, 0) != (LONG)where))
+		return;
+	if (where == QUIC_FREEZE_WAITING)
+	{
+		/* something is sent and not acknowledged yet */
+		rdpQuicConn* c = e->conns[0];
+		EnterCriticalSection(&c->lock);
+		const BOOL waiting = c->txSent > c->txAcked;
+		LeaveCriticalSection(&c->lock);
+		if (!waiting)
+			return;
+	}
+	Sleep(300);
+	(void)InterlockedExchangeAdd(InterlockedCompareExchange(&quic_test_asleep, 0, 0)
+	                                 ? &quic_test_slept_ms
+	                                 : &quic_test_ahead_ms,
+	                             InterlockedExchange(&quic_test_freeze_ms, 0));
+}
+
 static void quic_engine_receive(quicEngine* e)
 {
 	uint8_t buf[65536];
@@ -2106,6 +2164,7 @@ static void quic_engine_receive(quicEngine* e)
 		struct sockaddr_storage from = WINPR_C_ARRAY_INIT;
 		int fromLen = sizeof(from);
 		int n = 0;
+		quic_client_mark(e);
 		if (e->relay)
 		{
 			/* a message: the header naming the client, then its datagram */
@@ -2162,8 +2221,11 @@ static void quic_engine_receive(quicEngine* e)
 		if (!e->server)
 		{
 			if (e->nconns > 0)
+			{
 				(void)quic_conn_read(e, e->conns[0], (struct sockaddr*)&from, fromLen, buf,
 				                     (size_t)n);
+				quic_client_test_freeze(e, QUIC_FREEZE_AFTER_PACKET);
+			}
 			continue;
 		}
 
@@ -2180,42 +2242,6 @@ static void quic_engine_receive(quicEngine* e)
 		else
 			quic_engine_accept_new(e, (struct sockaddr*)&from, fromLen, buf, (size_t)n);
 	}
-}
-
-/* A client that stood still (a phone app in the background, a laptop asleep) for longer than the
- * idle timeout: the server, which heard nothing, has given the session up. ngtcp2 does not say so:
- * its idle time is max(30 s, 3 x PTO), and the old packets that waited in the socket read as a
- * round trip as long as the sleep (135 s after a sleep of 40 s), those of earlier, shorter sleeps
- * too. So it is decided here, before they are read. A client that ran all the time and heard
- * nothing (a bad link) keeps ngtcp2's rule, and a shorter sleep goes on. */
-static BOOL quic_client_overslept(const quicEngine* e)
-{
-	if (e->server || (e->nconns == 0) || (e->lastPass == 0))
-		return FALSE;
-	const UINT64 now = quic_now_with_sleep();
-	const UINT64 lastRx = e->conns[0]->lastRx;
-	return (now - e->lastPass >= QUIC_STOOD_STILL) && (lastRx != 0) &&
-	       (now - lastRx >= QUIC_IDLE_TIMEOUT);
-}
-
-/* tests only (quic_set_test_freeze): once something is sent and not acknowledged yet, stand still
- * long enough for the answers to wait in the socket, then move the clock */
-static void quic_client_test_freeze(quicEngine* e)
-{
-	if (e->server || (e->nconns == 0) ||
-	    (InterlockedCompareExchange(&quic_test_freeze_ms, 0, 0) == 0))
-		return;
-	rdpQuicConn* c = e->conns[0];
-	EnterCriticalSection(&c->lock);
-	const BOOL waiting = c->txSent > c->txAcked;
-	LeaveCriticalSection(&c->lock);
-	if (!waiting)
-		return;
-	Sleep(300);
-	(void)InterlockedExchangeAdd(InterlockedCompareExchange(&quic_test_asleep, 0, 0)
-	                                 ? &quic_test_slept_ms
-	                                 : &quic_test_ahead_ms,
-	                             InterlockedExchange(&quic_test_freeze_ms, 0));
 }
 
 /* timers, flow control credit, sending, closing, the accept queue; returns the next wake-up in ms
@@ -2380,10 +2406,10 @@ static DWORD WINAPI quic_engine_thread(LPVOID arg)
 		}
 		(void)ResetEvent(e->wakeEvent);
 		(void)WSAResetEvent(e->sockEvent);
-		const BOOL overslept = quic_client_overslept(e);
+		quic_client_test_freeze(e, QUIC_FREEZE_BEFORE_READ);
 		if (!e->relayClosed)
 			quic_engine_receive(e);
-		if (overslept)
+		if (e->overslept && (e->nconns > 0))
 		{
 			/* the waiting packets may hold the server's own close: its reason stays */
 			rdpQuicConn* c = e->conns[0];
@@ -2400,9 +2426,9 @@ static DWORD WINAPI quic_engine_thread(LPVOID arg)
 				WLog_INFO(TAG, "%s", c->why);
 			}
 		}
+		quic_client_test_freeze(e, QUIC_FREEZE_BEFORE_SERVICE);
 		timeout = quic_engine_service(e);
-		e->lastPass = quic_now_with_sleep();
-		quic_client_test_freeze(e);
+		quic_client_test_freeze(e, QUIC_FREEZE_WAITING);
 
 		/* a client engine ends with its connection */
 		if (!e->server && (e->nconns == 0))
