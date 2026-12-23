@@ -171,6 +171,7 @@ struct kwin_shadow_subsystem
 	 * the clients; else the user's own session, shared as it is (MIRROR) */
 	BOOL headless;
 	BOOL mirrorStarted;  /* MIRROR: the outputs are streamed: changes of the user's follow */
+	BOOL mirrorStale;    /* MIRROR: an output changed: followed once KWin said everything */
 	BOOL mirrorLogged;   /* a client's size or layout was left alone, once said */
 	pid_t compositorPid; /* KWin's, or its wrapper's: names the login session; 0: not known */
 	/* the client whose login PAM just took as the session's own user (kwin_shadow_client_connect

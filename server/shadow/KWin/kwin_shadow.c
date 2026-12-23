@@ -1465,8 +1465,8 @@ static void kwin_device_done(void* data, struct kde_output_device_v2* device)
 		}
 		kwin->device = device;
 	}
-	/* MIRROR: its scale may come after its wl_output's done */
-	kwin_mirror_follow(kwin);
+	/* MIRROR: its scale may come before or after its wl_output's place */
+	kwin->mirrorStale = TRUE;
 	if (device != kwin->device)
 		return;
 
@@ -1800,7 +1800,11 @@ static void kwin_mirror_follow(kwinShadowSubsystem* kwin)
 			kwin_stream_size(output, width, height);
 	}
 	if (kwin_mirror_place(kwin))
+	{
 		kwin_desktop_changed(kwin);
+		WLog_INFO(TAG, "the user's outputs moved: the desktop is %" PRIu32 "x%" PRIu32, kwin->width,
+		          kwin->height);
+	}
 	else
 		/* a scale may change with no output moving: the pointer's map still follows */
 		kwin_update_places(kwin);
@@ -1836,7 +1840,8 @@ static void kwin_wl_output_done(void* data, WINPR_ATTR_UNUSED struct wl_output* 
 {
 	kwinWlOutput* entry = (kwinWlOutput*)data;
 	WINPR_ASSERT(entry);
-	kwin_mirror_follow(entry->kwin);
+	WINPR_ASSERT(entry->kwin);
+	entry->kwin->mirrorStale = TRUE;
 }
 
 static void kwin_wl_output_scale_event(void* data, WINPR_ATTR_UNUSED struct wl_output* output,
@@ -1992,6 +1997,13 @@ static BOOL kwin_dispatch(kwinShadowSubsystem* kwin)
 	else
 		wl_display_cancel_read(kwin->display);
 	(void)wl_display_dispatch_pending(kwin->display);
+	/* one change of the user's comes as events of several objects: followed once, after them all,
+	 * so that no client sees a desktop of new scales at old places */
+	if (kwin->mirrorStale)
+	{
+		kwin->mirrorStale = FALSE;
+		kwin_mirror_follow(kwin);
+	}
 	(void)wl_display_flush(kwin->display);
 	return wl_display_get_error(kwin->display) == 0;
 }
