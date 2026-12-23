@@ -3202,7 +3202,8 @@ static void kwin_session_first_client(kwinShadowSubsystem* kwin)
 	WINPR_ASSERT(kwin);
 
 	const int locked = kwin_session_locked();
-	(void)InterlockedExchange(&kwin->relockOnLeave, (locked == 1) ? 1 : 0);
+	const LONG before = InterlockedExchange(&kwin->relockOnLeave, (locked == 1) ? 1 : 0);
+	WINPR_UNUSED(before);
 	if (locked == 1)
 		WLog_INFO(TAG, "the user's session was locked when the first client came: it is locked "
 		               "again when the last one leaves");
