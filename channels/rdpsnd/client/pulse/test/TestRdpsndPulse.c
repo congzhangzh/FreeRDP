@@ -21,6 +21,7 @@ typedef struct
 	BOOL skipping;
 	BOOL running;    /* the device takes sound */
 	BOOL suspended;  /* the device takes nothing, whatever is queued */
+	BOOL silent;     /* the server tells no positions, the client's grow old */
 	BOOL tellsTimes; /* the client knows the positions */
 	UINT32 slower;   /* the device leaves out one of so many milliseconds, 0 for none */
 	UINT32 ms;
@@ -56,9 +57,10 @@ static void fake_run(size_t ms)
 			if (fake.played > fake.queue)
 				fake.played = fake.queue;
 		}
-		if ((runs != fake.running) || (fake.now - fake.told >= 1500000))
+		const BOOL changed = (runs != fake.running);
+		fake.running = runs;
+		if (!fake.silent && (changed || (fake.now - fake.told >= 1500000)))
 		{
-			fake.running = runs;
 			fake_tell();
 		}
 	}
@@ -378,44 +380,82 @@ static const AUDIO_FORMAT format = { .wFormatTag = WAVE_FORMAT_PCM,
 	                                 .nBlockAlign = 4,
 	                                 .wBitsPerSample = 16 };
 
-/* a device that takes nothing for its first 1.5 s, as one that starts late: the sound of that time
- * does not stay in front of all that follows */
-static BOOL test_late_start(UINT32 latency)
+/* the device is asleep when the sound starts, in a new stream or after a minute of silence, and
+ * takes nothing for 1.4 s. The sound of that time may be all there is, as a message tone: nothing
+ * of it is skipped, whether the positions are told meanwhile or are as old as they can be. It stays
+ * late then, but a network stall adds nothing to it. */
+static BOOL test_asleep(UINT32 latency, BOOL silence, BOOL old)
 {
 	const BOOL times = TRUE;
 	const size_t ahead = (latency > 0) ? latency : DEFAULT_LATENCY_MS;
+	const size_t wake = 1400;
+	const size_t blind = old ? 1500 : 0; /* after the device woke up */
+	const size_t late = 1000 / wave_ms;
 
 	memset(&fake, 0, sizeof(fake));
 	fake.now = 1000000;
 	fake.tellsTimes = times;
 	fake_tell();
 	CHECK(device->Open(device, &format, latency));
+	if (silence)
+	{
+		for (size_t x = 0; x < 5000 / wave_ms; x++)
+		{
+			feed(1);
+			fake_run(wave_ms);
+		}
+		fake_run(60000);
+	}
+	CHECK(queued_ms() == 0);
 
 	fake.suspended = TRUE;
-	for (size_t x = 0; x < 1500 / wave_ms; x++)
+	if (old)
+	{
+		fake.silent = TRUE;
+		fake.info.playing = 1; /* the last the client heard: it plays */
+		fake.told = fake.now;
+	}
+	const size_t before = fake.silence;
+	size_t most = 0;
+	for (size_t ms = 0; ms < 20000; ms += wave_ms)
+	{
+		if (ms >= wake)
+			fake.suspended = FALSE;
+		if (ms >= wake + blind)
+			fake.silent = FALSE;
+		feed(1);
+		CHECK(fake.skips == 0);
+		if (queued_ms() > most)
+			most = queued_ms();
+		fake_run(wave_ms);
+	}
+	CHECK(most >= ahead + wake); /* the device was asleep */
+	CHECK(most <= ahead + wake + 2 * wave_ms);
+	CHECK(fake.silence == before + ahead * BYTES_PER_MS);
+
+	/* a stall shorter than what is queued: all of it is played */
+	fake_run(late * wave_ms);
+	CHECK(queued_ms() > 0);
+	feed(late);
+	CHECK(fake.skips == 0);
+	CHECK(queued_ms() <= most);
+
+	/* a long one: the stream runs dry, the device is awake, the sound is in time again */
+	fake_run(9000);
+	CHECK(queued_ms() == 0);
+	for (size_t x = 0; x < 9000 / wave_ms; x++)
 	{
 		feed(1);
-		fake_run(wave_ms);
 		CHECK(queued_ms() <= ahead + SLACK_MS + 2 * wave_ms);
 	}
-	fake.suspended = FALSE;
-	for (size_t x = 0; x < SLACK_MS / wave_ms + 3; x++)
+	for (size_t x = 0; x < 20000 / wave_ms; x++)
 	{
-		feed(1);
 		fake_run(wave_ms);
+		feed(1);
+		if (x > SLACK_MS / wave_ms + 3)
+			CHECK(queued_ms() <= ahead + 2 * wave_ms);
 	}
 	CHECK(fake.skips == 1);
-
-	const size_t sounds = fake.sounds;
-	const size_t waves = 20000 / wave_ms;
-	for (size_t x = 0; x < waves; x++)
-	{
-		feed(1);
-		CHECK(queued_ms() <= ahead + 2 * wave_ms);
-		fake_run(wave_ms);
-	}
-	CHECK(fake.sounds == sounds + waves);
-	CHECK(fake.silence == ahead * BYTES_PER_MS);
 
 	device->Close(device);
 	return TRUE;
@@ -576,8 +616,11 @@ int TestRdpsndPulse(int argc, char* argv[])
 			rc = FALSE;
 		if (!test_latency(latency, FALSE))
 			rc = FALSE;
-		if (!test_late_start(latency))
-			rc = FALSE;
+		for (size_t y = 0; y < 4; y++)
+		{
+			if (!test_asleep(latency, (y & 1) != 0, (y & 2) != 0))
+				rc = FALSE;
+		}
 	}
 	device->Free(device);
 	return rc ? 0 : -1;

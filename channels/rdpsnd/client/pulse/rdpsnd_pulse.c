@@ -50,6 +50,10 @@
  * the SDL, Mac and winmm backends. */
 #define PULSE_OVERRUN_SLACK_MS 200
 
+/* How long after the start of a sound the device may turn out to have been asleep: it needs more
+ * than a second to wake up, and libpulse may hear of it 1.5 s later. */
+#define PULSE_WAKE_UP_MS 5000
+
 typedef struct
 {
 	rdpsndDevicePlugin device;
@@ -66,6 +70,9 @@ typedef struct
 	time_t reconnect_delay_seconds;
 	time_t reconnect_time;
 	UINT64 play_end; /* microsecond tick count when the queued audio has been played */
+	UINT64 start;    /* microsecond tick count when the stream last started from empty */
+	UINT64 on_time;  /* like play_end, for a device that takes the audio from the start on */
+	UINT64 stood;    /* microseconds the device took nothing after the start */
 	BOOL overrun;    /* too much was queued, waves are skipped until it is the latency again */
 } rdpsndPulsePlugin;
 
@@ -398,6 +405,9 @@ static BOOL rdpsnd_pulse_open_stream(rdpsndDevicePlugin* device)
 	WINPR_ASSERT(pulse);
 
 	pulse->play_end = 0; /* a new stream starts empty */
+	pulse->start = 0;
+	pulse->on_time = 0;
+	pulse->stood = 0;
 	pulse->overrun = FALSE;
 	if (pa_sample_spec_valid(&pulse->sample_spec) == 0)
 	{
@@ -791,6 +801,21 @@ static UINT rdpsnd_pulse_play(rdpsndDevicePlugin* device, const BYTE* data, size
 		                        pa_usec_to_bytes(1000ULL * ms, &pulse->sample_spec)))
 			WLog_WARN(TAG, "rdpsnd_pulse_write failed");
 		pulse->play_end = now + 1000ULL * ms;
+		pulse->start = now;
+		pulse->on_time = pulse->play_end;
+		pulse->stood = 0;
+	}
+
+	/* A device that was asleep takes nothing until it has woken up, more than a second with
+	 * PulseAudio. The sound that came in meanwhile is late, but it may be all there is, as a
+	 * message tone: it is not skipped. After a network stall the device is awake, it takes the
+	 * burst at once. */
+	if (pulse->on_time < now)
+		pulse->on_time = now;
+	if (now - pulse->start < 1000ULL * PULSE_WAKE_UP_MS)
+	{
+		const UINT64 expected = pulse->on_time - now;
+		pulse->stood = (queued > expected) ? queued - expected : 0;
 	}
 
 	/* The stream plays everything it is given: whatever piles up here, as the burst after a
@@ -800,16 +825,20 @@ static UINT rdpsnd_pulse_play(rdpsndDevicePlugin* device, const BYTE* data, size
 	 * would skip again. The last wave that keeps the latency queued is played, so the queue
 	 * does not run dry. */
 	const pa_usec_t duration = pa_bytes_to_usec(size, &pulse->sample_spec);
-	if (queued > duration + 1000ULL * ms + 1000ULL * PULSE_OVERRUN_SLACK_MS)
+	const UINT64 enough = duration + 1000ULL * ms + pulse->stood;
+	if (queued > enough + 1000ULL * PULSE_OVERRUN_SLACK_MS)
 		pulse->overrun = TRUE;
-	else if (queued < duration + 1000ULL * ms)
+	else if (queued < enough)
 		pulse->overrun = FALSE;
 
 	if (pulse->overrun)
 		WLog_DBG(TAG, "%" PRIu64 " ms queued, dropping %" PRIu64 " ms", queued / 1000,
 		         (UINT64)duration / 1000);
 	else if (rdpsnd_pulse_write(pulse, data, size))
+	{
 		pulse->play_end += duration;
+		pulse->on_time += duration;
+	}
 
 	if (pa_stream_get_latency(pulse->stream, &latency, &negative) != 0)
 		latency = 0;
