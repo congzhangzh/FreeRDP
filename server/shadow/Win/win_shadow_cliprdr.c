@@ -487,6 +487,9 @@ static void rm_tree(const WCHAR* dir)
 
 static void wipe_stage_dir(ShadowClip* clip)
 {
+	WINPR_ASSERT(clip);
+	if (!clip->withFiles || !clip->stageDir[0])
+		return;
 	CreateDirectoryW(clip->stageDir, nullptr);
 	rm_tree(clip->stageDir);
 }
@@ -775,7 +778,7 @@ static UINT srv_client_format_data_response(CliprdrServerContext* ctx,
 		write_remote_text(clip, r->requestedFormatData, r->common.dataLen);
 		return CHANNEL_RC_OK;
 	}
-	if (id == clip->peerFgdId && id != 0)
+	if (clip->withFiles && clip->stageDir[0] && id == clip->peerFgdId && id != 0)
 	{
 		/* client file list -> start the materialization state machine */
 		WLog_INFO(TAG, "pull: fgd response, start");
@@ -1192,6 +1195,40 @@ static BOOL clip_may_copy_files(void)
 	return known && !IsWellKnownSid(info.user.User.Sid, WinLocalSystemSid);
 }
 
+/* stageDir: %TEMP%\freerdp-shadow-clip\<pid>, both levels must be created explicitly,
+ * CreateDirectoryW does not fill in intermediates. The directory is per-process: with several
+ * concurrent viewers pulls race for it (deliberate last-writer-wins, see #13891).
+ * It is emptied before each copy: either it is this directory as a whole, or it is not set. */
+WINPR_ATTR_NODISCARD
+static BOOL clip_make_stage_dir(ShadowClip* clip)
+{
+	WINPR_ASSERT(clip);
+
+	WCHAR temp[MAX_PATH] = WINPR_C_ARRAY_INIT;
+	WCHAR parent[MAX_PATH] = WINPR_C_ARRAY_INIT;
+	WCHAR dir[MAX_PATH] = WINPR_C_ARRAY_INIT;
+	const DWORD length = GetTempPathW(MAX_PATH, temp);
+	if ((length == 0) || (length >= MAX_PATH) ||
+	    (_snwprintf_s(parent, MAX_PATH, _TRUNCATE, L"%sfreerdp-shadow-clip", temp) < 0) ||
+	    (_snwprintf_s(dir, MAX_PATH, _TRUNCATE, L"%s\\%lu", parent, GetCurrentProcessId()) < 0))
+	{
+		WLog_WARN(TAG, "copy and paste: text only, no files: the path of the temporary directory "
+		               "is too long or not known");
+		return FALSE;
+	}
+
+	(void)CreateDirectoryW(parent, nullptr);
+	(void)CreateDirectoryW(dir, nullptr);
+	const DWORD attributes = GetFileAttributesW(dir);
+	if ((attributes == INVALID_FILE_ATTRIBUTES) || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+	{
+		WLog_WARN(TAG, "copy and paste: text only, no files: cannot make the directory %ls", dir);
+		return FALSE;
+	}
+	wcscpy_s(clip->stageDir, MAX_PATH, dir);
+	return TRUE;
+}
+
 void win_shadow_cliprdr_log_mode(void)
 {
 	if (!clip_may_copy_files())
@@ -1226,7 +1263,7 @@ int win_shadow_cliprdr_init(rdpShadowClient* client)
 	clip->ctx->custom = clip;
 	clip->ctx->rdpcontext = &client->context;
 	clip->ctx->useLongFormatNames = TRUE;
-	clip->withFiles = clip_may_copy_files();
+	clip->withFiles = clip_may_copy_files() && clip_make_stage_dir(clip);
 	clip->ctx->streamFileClipEnabled = clip->withFiles;
 	clip->ctx->hasHugeFileSupport = clip->withFiles;
 	clip->ctx->ClientCapabilities = srv_client_capabilities;
@@ -1247,22 +1284,6 @@ int win_shadow_cliprdr_init(rdpShadowClient* client)
 	clip->inFile = nullptr;
 	clip->ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	clip->stopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-
-	/* stageDir: %TEMP%\freerdp-shadow-clip\<pid> -- both levels must be
-	 * created explicitly, CreateDirectoryW does not fill in intermediates.
-	 * The directory is per-process: with several concurrent viewers pulls
-	 * race for it (deliberate last-writer-wins, see #13891). */
-	DWORD tl = 0;
-	tl = GetTempPathW(MAX_PATH, clip->stageDir);
-	if (clip->withFiles && tl && tl < MAX_PATH - 32)
-	{
-		WCHAR parent[MAX_PATH];
-		_snwprintf_s(parent, MAX_PATH, _TRUNCATE, L"%sfreerdp-shadow-clip", clip->stageDir);
-		CreateDirectoryW(parent, nullptr);
-		_snwprintf_s(clip->stageDir + wcslen(clip->stageDir), MAX_PATH - wcslen(clip->stageDir),
-		             _TRUNCATE, L"freerdp-shadow-clip\\%lu", GetCurrentProcessId());
-		CreateDirectoryW(clip->stageDir, nullptr);
-	}
 
 	client->cliprdr = clip->ctx;
 
