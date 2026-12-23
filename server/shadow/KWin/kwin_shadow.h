@@ -141,10 +141,11 @@ struct kwin_shadow_subsystem
 	UINT64 pointerInput; /* when a client last moved the pointer */
 	BOOL inputGone;      /* libei said it is disconnected */
 	/* the subsystem thread's: the connection made again (kwin_input_check) */
-	sd_bus* bus;   /* KWin ends the input when this connection goes */
-	BOOL inputOff; /* this KWin has no input through libei */
-	BOOL inputTold;
-	UINT64 inputLostAt; /* 0: the input works */
+	sd_bus* bus;            /* KWin ends the input when this connection goes */
+	volatile LONG inputOff; /* this KWin has no input through libei */
+	volatile LONG inputTold;
+	UINT64 inputLostAt;    /* 0: the input works */
+	UINT64 inputUnknownAt; /* KWin does not offer it, since when */
 	UINT64 inputConnectAt;
 	UINT64 inputRetryAt;
 	UINT32 inputRetryDelay;

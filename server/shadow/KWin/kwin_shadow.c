@@ -118,10 +118,18 @@
 #define KWIN_EIS_POINTER 2
 #define KWIN_INPUT_CALL_TIMEOUT_US 2000000ull
 
+/* what a client's user is told */
+#define KWIN_INPUT_LOST_TEXT                                                                  \
+	"The desktop does not take the mouse and keyboard right now; the server keeps trying to " \
+	"connect them again."
+#define KWIN_INPUT_OFF_TEXT                                                                   \
+	"You can only watch: this computer's KDE Plasma doesn't accept keys and clicks from the " \
+	"server."
 /* the input connection lost: how soon it is made again, and when the clients are told */
 #define KWIN_INPUT_RETRY_MIN_MS 100u
 #define KWIN_INPUT_RETRY_MAX_MS 5000u
 #define KWIN_INPUT_TELL_MS 3000u
+#define KWIN_INPUT_OFF_MS 10000u
 
 /* xkb's bits of the lock keys (Lock, Mod2) */
 #define KWIN_MOD_LOCK (1u << 1)
@@ -2238,17 +2246,25 @@ static BOOL kwin_input_connect(kwinShadowSubsystem* kwin)
 	if (rc < 0)
 	{
 		char buffer[128] = WINPR_C_ARRAY_INIT;
-		/* a KWin without it (older than 6.1, or built without libeis): it will not come */
-		kwin->inputOff = sd_bus_error_has_name(&err, SD_BUS_ERROR_UNKNOWN_OBJECT) ||
-		                 sd_bus_error_has_name(&err, SD_BUS_ERROR_UNKNOWN_INTERFACE) ||
-		                 sd_bus_error_has_name(&err, SD_BUS_ERROR_UNKNOWN_METHOD);
+		/* a KWin without it (older than 6.1, or built without libeis); one that just starts may
+		 * offer it a moment later */
+		const BOOL unknown = sd_bus_error_has_name(&err, SD_BUS_ERROR_UNKNOWN_OBJECT) ||
+		                     sd_bus_error_has_name(&err, SD_BUS_ERROR_UNKNOWN_INTERFACE) ||
+		                     sd_bus_error_has_name(&err, SD_BUS_ERROR_UNKNOWN_METHOD);
+		if (!unknown)
+			kwin->inputUnknownAt = 0;
+		else if (kwin->inputUnknownAt == 0)
+			kwin->inputUnknownAt = kwin->inputConnectAt;
+		const BOOL off =
+		    unknown && (kwin->inputConnectAt - kwin->inputUnknownAt >= KWIN_INPUT_OFF_MS);
+		(void)InterlockedExchange(&kwin->inputOff, off ? 1 : 0);
 		WLog_WARN(TAG, "KWin gave no libei connection: %s: the clients can only watch%s",
 		          err.message ? err.message : winpr_strerror(-rc, buffer, sizeof(buffer)),
-		          kwin->inputOff ? " (this KWin does not offer input through libei)"
-		                         : " until it works");
+		          off ? " (this KWin does not offer input through libei)" : " until it works");
 		goto out;
 	}
 
+	kwin->inputUnknownAt = 0;
 	/* the reply owns the fd */
 	fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
 	ei = (fd >= 0) ? ei_new_sender(kwin) : nullptr;
@@ -2324,7 +2340,7 @@ static void kwin_input_check(kwinShadowSubsystem* kwin, HANDLE* eiEvent)
 				                        "The desktop takes the mouse and keyboard again.");
 			kwin->inputRetryDelay = MIN(kwin->inputRetryDelay, KWIN_INPUT_RETRY_MIN_MS);
 		}
-		kwin->inputTold = FALSE;
+		(void)InterlockedExchange(&kwin->inputTold, 0);
 		kwin->inputLostAt = 0;
 		return;
 	}
@@ -2356,18 +2372,24 @@ static void kwin_input_check(kwinShadowSubsystem* kwin, HANDLE* eiEvent)
 		if (kwin_input_connect(kwin))
 			*eiEvent = CreateFileDescriptorEventA(nullptr, FALSE, FALSE, ei_get_fd(kwin->ei),
 			                                      WINPR_FD_READ);
+		else if (InterlockedCompareExchange(&kwin->inputOff, 0, 0) != 0)
+		{
+			/* it will not come: nothing to wait for */
+			shadow_subsystem_notice(&kwin->common, nullptr, KWIN_INPUT_OFF_TEXT);
+			return;
+		}
 		else
 			kwin->inputRetryAt = GetTickCount64() + kwin->inputRetryDelay;
 	}
 
-	if (kwin->inputLostAt && !kwin->inputTold && (now - kwin->inputLostAt >= KWIN_INPUT_TELL_MS))
+	/* not offered (yet): that has its own notice */
+	if (kwin->inputLostAt && !kwin->inputUnknownAt && !kwin->inputTold &&
+	    (now - kwin->inputLostAt >= KWIN_INPUT_TELL_MS))
 	{
-		kwin->inputTold = TRUE;
+		(void)InterlockedExchange(&kwin->inputTold, 1);
 		WLog_WARN(TAG, "no input for %" PRIu64 " ms: the clients are told",
 		          now - kwin->inputLostAt);
-		shadow_subsystem_notice(&kwin->common, nullptr,
-		                        "The desktop does not take the mouse and keyboard right now; the "
-		                        "server keeps trying to connect them again.");
+		shadow_subsystem_notice(&kwin->common, nullptr, KWIN_INPUT_LOST_TEXT);
 	}
 }
 
@@ -3335,9 +3357,10 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	EnterCriticalSection(&kwin->inputLock);
 	kwin_input_drop(kwin);
 	kwin->bus = sd_bus_flush_close_unref(kwin->bus);
-	kwin->inputOff = FALSE;
-	kwin->inputTold = FALSE;
+	(void)InterlockedExchange(&kwin->inputOff, 0);
+	(void)InterlockedExchange(&kwin->inputTold, 0);
 	kwin->inputLostAt = 0;
+	kwin->inputUnknownAt = 0;
 	kwin->inputRetryAt = 0;
 	kwin->inputRetryDelay = 0;
 	wayland_clipboard_free(kwin->clipboard);
@@ -3925,6 +3948,10 @@ static BOOL kwin_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowC
 	/* a new client gets the cursor shape with the next one seen */
 	kwin->cursorResend = TRUE;
 	const LONG clients = InterlockedIncrement(&kwin->clients);
+	if (InterlockedCompareExchange(&kwin->inputOff, 0, 0) != 0)
+		shadow_subsystem_notice(subsystem, client, KWIN_INPUT_OFF_TEXT);
+	else if (InterlockedCompareExchange(&kwin->inputTold, 0, 0) != 0)
+		shadow_subsystem_notice(subsystem, client, KWIN_INPUT_LOST_TEXT);
 	shadow_pipewire_audio_clients(kwin->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
 	/* the newest client decides the size */
 	void* older = nullptr;
