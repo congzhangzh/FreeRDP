@@ -880,9 +880,10 @@ static BOOL layer_read_all(rdpTransportLayer* layer, BYTE* data, size_t len, UIN
  * timeout, also after shorter sleeps before it. Before, the waiting answers read as a round trip as
  * long as the sleep and the client held the dead session for 135 s. The clock is moved, nobody
  * waits for it. deviceAsleep: the whole device slept, and the clock ngtcp2 sees stood still with
- * it. */
+ * it. where: the I/O thread can be stopped at any place, a busy one is rarely stopped while it
+ * waits. */
 static int run_client_sleeps(rdpQuicListener* listener, UINT16 port, BOOL deviceAsleep,
-                             const UINT32* sleeps, size_t count)
+                             quicTestFreeze where, const UINT32* sleeps, size_t count)
 {
 	int rc = -1;
 	rdpTransportLayer* client = nullptr;
@@ -929,7 +930,7 @@ static int run_client_sleeps(rdpQuicListener* listener, UINT16 port, BOOL device
 		const UINT32 s = sleeps[x] / 1000;
 		const BOOL over = sleeps[x] > 30000;
 		memset(in, 0, sizeof(in));
-		quic_set_test_freeze(sleeps[x], deviceAsleep);
+		quic_set_test_freeze(sleeps[x], deviceAsleep, where);
 		if (!layer_write_all(client, out, sizeof(out)))
 			goto out;
 
@@ -979,7 +980,7 @@ static int run_client_sleeps(rdpQuicListener* listener, UINT16 port, BOOL device
 	}
 	rc = 0;
 out:
-	quic_set_test_freeze(0, FALSE);
+	quic_set_test_freeze(0, FALSE, QUIC_FREEZE_WAITING);
 	transport_layer_free(client);
 	if (thread)
 	{
@@ -2141,10 +2142,30 @@ int TestQuic(int argc, char* argv[])
 	{
 		static const UINT32 once[] = { 40000 };
 		static const UINT32 often[] = { 10000, 25000, 40000 };
-		const int a = run_client_sleeps(listener, port, FALSE, once, ARRAYSIZE(once));
-		const int b = run_client_sleeps(listener, port, FALSE, often, ARRAYSIZE(often));
-		const int d = run_client_sleeps(listener, port, TRUE, often, ARRAYSIZE(often));
-		if ((a != 0) || (b != 0) || (d != 0))
+		static const struct
+		{
+			quicTestFreeze where;
+			const char* name;
+		} places[] = { { QUIC_FREEZE_WAITING, "before it waits" },
+			           { QUIC_FREEZE_BEFORE_READ, "before it reads" },
+			           { QUIC_FREEZE_IN_PACKET, "in a packet" },
+			           { QUIC_FREEZE_AFTER_PACKET, "between two packets" },
+			           { QUIC_FREEZE_BEFORE_SERVICE, "after it has read" } };
+		BOOL ok = TRUE;
+		for (size_t x = 0; x < ARRAYSIZE(places); x++)
+		{
+			const quicTestFreeze where = places[x].where;
+			printf("the client's I/O thread stopped %s:\n", places[x].name);
+			const int a = run_client_sleeps(listener, port, FALSE, where, once, ARRAYSIZE(once));
+			const int b = run_client_sleeps(listener, port, FALSE, where, often, ARRAYSIZE(often));
+			const int d = run_client_sleeps(listener, port, TRUE, where, often, ARRAYSIZE(often));
+			if ((a != 0) || (b != 0) || (d != 0))
+			{
+				(void)fprintf(stderr, "stopped %s: FAILED\n", places[x].name);
+				ok = FALSE;
+			}
+		}
+		if (!ok)
 			goto out;
 	}
 	if (run_port_closed(listener, port, serverCert) != 0)
