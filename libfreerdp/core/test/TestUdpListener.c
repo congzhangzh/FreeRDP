@@ -903,14 +903,25 @@ static BOOL a_shared_port_relays_quic_and_stays_open(void)
 	close_relay_end(pair[0]);
 	int third[2] = { -1, -1 };
 	TEST(freerdp_udp_socket_pair(third));
-	BOOL taken = FALSE;
-	for (size_t x = 0; !taken && (x < 200); x++)
+	/* once it has ended the next one is taken at the first try */
+	TEST(udplistener_share_wait_ended(2000));
+	TEST(udplistener_share_port("127.0.0.1", port, third[1], nullptr));
+	TEST(!udplistener_share_wait_ended(20)); /* this one is alive */
+#if !defined(_WIN32)
+	/* a forked child has no thread that ends the relay: once it closed its copy, it doesn't wait */
+	const pid_t child = fork();
+	TEST(child >= 0);
+	if (child == 0)
 	{
-		taken = udplistener_share_port("127.0.0.1", port, third[1], nullptr);
-		if (!taken)
-			Sleep(10);
+		const UINT64 begin = GetTickCount64();
+		freerdp_udp_listener_close_after_fork(nullptr);
+		const BOOL ended = udplistener_share_wait_ended(1000);
+		_exit((ended && (GetTickCount64() - begin < 500)) ? 0 : 1);
 	}
-	TEST(taken);
+	int status = -1;
+	TEST(waitpid(child, &status, 0) == child);
+	TEST(WIFEXITED(status) && (WEXITSTATUS(status) == 0));
+#endif
 	TEST(_send(client, (const char*)initial, sizeof(initial), 0) == sizeof(initial));
 	TEST(recv_within((SOCKET)third[0], message, sizeof(message), 2000) ==
 	     UDPOTHER_HEADER + QUIC_INITIAL_LENGTH);

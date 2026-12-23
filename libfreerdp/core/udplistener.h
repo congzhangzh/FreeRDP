@@ -271,6 +271,12 @@ FREERDP_LOCAL BOOL freerdp_udp_socket_pair(int fds[2]);
 FREERDP_LOCAL BOOL udplistener_share_port(const char* address, UINT16 port, int otherFd,
                                           BOOL* joined);
 
+/** After the caller closed its end of the shared port's relay: waits until the listener's thread
+ *  has let go of it. Then the port takes the next relay, and the thread logs nothing more about
+ *  this one (a process that ends right after closing would free the log under it).
+ *  @return FALSE when it has not ended within timeout ms */
+FREERDP_LOCAL BOOL udplistener_share_wait_ended(UINT32 timeout);
+
 /** Relays client traffic through a socket; a single listener thread handles all
  *  relays. Datagrams from the client (identified by cookieHash in SYN) are routed to fd,
  *  and datagrams on fd are sent to the client. Datagrams exceeding fd's buffer are dropped

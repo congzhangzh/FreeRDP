@@ -409,15 +409,17 @@ void udplistener_other_end(freerdp_udp_listener* listener)
 	udplistener_other_not_ending(other);
 	const FreeRDP_UdpOtherEndedFn ended = listener->otherEnded;
 	void* custom = listener->otherEndedCustom;
+	if (sockfd != INVALID_SOCKET)
+	{
+		/* Connectionless sockets do not signal closure automatically. */
+		if (_send(sockfd, "", 0, MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+			WLog_DBG(TAG, "the other protocol's end of the relay has already closed");
+		closesocket(sockfd);
+		/* under the lock: who waits for the end (udplistener_share_wait_ended()) may exit next */
+		WLog_INFO(TAG, "the relay for RDP over QUIC on this port ended");
+	}
 	LeaveCriticalSection(&listener->lock);
-	if (sockfd == INVALID_SOCKET)
-		return;
-	/* Connectionless sockets do not signal closure automatically. */
-	if (_send(sockfd, "", 0, MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
-		WLog_DBG(TAG, "the other protocol's end of the relay has already closed");
-	closesocket(sockfd);
-	WLog_INFO(TAG, "the relay for RDP over QUIC on this port ended");
-	if (ended)
+	if (ended && (sockfd != INVALID_SOCKET))
 		ended(custom);
 }
 
