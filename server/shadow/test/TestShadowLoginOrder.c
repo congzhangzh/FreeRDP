@@ -1,18 +1,22 @@
 /* No channel before the password is accepted: a real server on 127.0.0.1 with a stand-in
  * subsystem, and a client that joins the sound, clipboard and dynamic channels. The subsystem's
  * own password check looks which channels the server made for that client so far: none. With the
- * right password they are all there when the subsystem is told of the client. The invented account
+ * right password they are all there when the subsystem is told of the client; with a wrong one a
+ * second thread looks at the client until it is gone and must never see one. The invented account
  * exists nowhere but here. */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <winpr/collections.h>
 #include <winpr/crt.h>
 #include <winpr/file.h>
 #include <winpr/interlocked.h>
 #include <winpr/path.h>
+#include <winpr/synch.h>
 #include <winpr/sysinfo.h>
+#include <winpr/thread.h>
 #include <winpr/winsock.h>
 
 #include <freerdp/freerdp.h>
@@ -29,6 +33,9 @@ static volatile LONG s_asked = 0;     /* password checks */
 static volatile LONG s_early = 0;     /* of them: a channel was there already */
 static volatile LONG s_connected = 0; /* clients the subsystem was told of */
 static volatile LONG s_complete = 0;  /* of them: with every channel */
+static volatile LONG s_looked = 0;    /* looks at a client after its wrong password */
+static volatile LONG s_seen = 0;      /* looks that saw a channel, before or after it */
+static volatile LONG s_stop = 0;      /* ends the thread that looks */
 
 WINPR_ATTR_NODISCARD
 static unsigned made_channels(const rdpShadowClient* client, const char* when)
@@ -47,7 +54,8 @@ static unsigned made_channels(const rdpShadowClient* client, const char* when)
 		if (!channels[x].context)
 			continue;
 		made++;
-		printf("%s: %s is there\n", when, channels[x].name);
+		if (when)
+			printf("%s: %s is there\n", when, channels[x].name);
 	}
 	return made;
 }
@@ -216,12 +224,58 @@ static BOOL test_connect(UINT16 port, const char* password, volatile LONG* count
 		/* the server ends both kinds of connection, so what the client makes of it is not asked */
 		(void)freerdp_connect(instance);
 		rc = wait_for(counter, value);
+		Sleep(100); /* a server that makes channels late gets the time to */
 		(void)freerdp_disconnect(instance);
 	}
 
 	freerdp_context_free(instance);
 	freerdp_free(instance);
 	return rc;
+}
+
+/* looks at every client the server has; the list's lock keeps a client from being freed */
+WINPR_ATTR_NODISCARD
+static DWORD WINAPI look_thread(LPVOID arg)
+{
+	wArrayList* clients = ((rdpShadowServer*)arg)->clients;
+	while (InterlockedCompareExchange(&s_stop, 0, 0) == 0)
+	{
+		ArrayList_Lock(clients);
+		for (size_t x = 0; x < ArrayList_Count(clients); x++)
+		{
+			const rdpShadowClient* client = ArrayList_GetItem(clients, x);
+			const BOOL refused = InterlockedCompareExchange(&s_asked, 0, 0) > 0;
+			if (refused)
+				(void)InterlockedIncrement(&s_looked);
+			if ((made_channels(client, nullptr) > 0) && (InterlockedIncrement(&s_seen) == 1))
+				(void)made_channels(client, refused ? "after the wrong password"
+				                                    : "before the wrong password");
+		}
+		ArrayList_Unlock(clients);
+		Sleep(1);
+	}
+	ExitThread(0);
+	return 0;
+}
+
+/* a wrong password, watched from before the connection until the server has let the client go */
+WINPR_ATTR_NODISCARD
+static BOOL test_wrong_password(rdpShadowServer* server, UINT16 port)
+{
+	HANDLE thread = CreateThread(nullptr, 0, look_thread, server, 0, nullptr);
+	if (!thread)
+		return FALSE;
+	const BOOL rc = test_connect(port, "wrong-password", &s_asked, 1);
+	const UINT64 end = GetTickCount64() + 20000;
+	while ((ArrayList_Count(server->clients) > 0) && (GetTickCount64() < end))
+		Sleep(10);
+	const BOOL gone = ArrayList_Count(server->clients) == 0;
+	(void)InterlockedExchange(&s_stop, 1);
+	(void)WaitForSingleObject(thread, INFINITE);
+	(void)CloseHandle(thread);
+	printf("wrong password: %ld looks after it, %ld saw a channel, the client is %s\n",
+	       (long)s_looked, (long)s_seen, gone ? "gone" : "still there");
+	return rc && gone && (s_looked > 0);
 }
 
 /* a port of 127.0.0.1 nobody uses now */
@@ -281,9 +335,9 @@ int TestShadowLoginOrder(int argc, char* argv[])
 		goto uninit;
 	}
 
-	if (!test_connect(port, "wrong-password", &s_asked, 1))
+	if (!test_wrong_password(server, port))
 	{
-		(void)fprintf(stderr, "the wrong password was not checked\n");
+		(void)fprintf(stderr, "the wrong password was not checked, or not watched to its end\n");
 		goto uninit;
 	}
 	if (!test_connect(port, TEST_PASSWORD, &s_connected, 1) || !wait_for(&s_asked, 2))
@@ -297,6 +351,11 @@ int TestShadowLoginOrder(int argc, char* argv[])
 	{
 		(void)fprintf(stderr, "%ld of %ld clients had channels before the password check\n",
 		              (long)s_early, (long)s_asked);
+		rc = -1;
+	}
+	if (s_seen != 0)
+	{
+		(void)fprintf(stderr, "a client with a wrong password had channels\n");
 		rc = -1;
 	}
 	if (s_complete != 1)
