@@ -84,6 +84,31 @@ static BOOL test_client_connect(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
 	return FALSE;
 }
 
+/* a subsystem with a clipboard: only then the server makes that channel */
+WINPR_ATTR_NODISCARD
+static BOOL test_clipboard_offer(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
+                                 WINPR_ATTR_UNUSED const char* const* mimeTypes,
+                                 WINPR_ATTR_UNUSED size_t count)
+{
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL test_clipboard_read(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
+                                WINPR_ATTR_UNUSED const char* mimeType)
+{
+	return FALSE;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL test_clipboard_provide(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
+                                   WINPR_ATTR_UNUSED UINT32 request,
+                                   WINPR_ATTR_UNUSED const BYTE* data,
+                                   WINPR_ATTR_UNUSED size_t size)
+{
+	return TRUE;
+}
+
 /* a subsystem that can resize: only then the server makes the display channel */
 WINPR_ATTR_NODISCARD
 static BOOL test_client_resize(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
@@ -112,6 +137,9 @@ static rdpShadowSubsystem* test_new(void)
 	subsystem->Authenticate = test_authenticate;
 	subsystem->ClientConnect = test_client_connect;
 	subsystem->ClientResize = test_client_resize;
+	subsystem->ClipboardOffer = test_clipboard_offer;
+	subsystem->ClipboardRead = test_clipboard_read;
+	subsystem->ClipboardProvide = test_clipboard_provide;
 	return subsystem;
 }
 
