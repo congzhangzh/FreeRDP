@@ -524,6 +524,7 @@ static BOOL freerdp_listener_open_quic_shared(rdpListener* listener, const char*
 		return FALSE;
 	}
 	listener->quic[listener->num_quic++] = quic;
+	listener->quicShared = TRUE;
 	WLog_INFO(TAG, "QUIC: on UDP %s:%" PRIu16 ", the port of TCP and RDP-UDP",
 	          bind_address ? bind_address : "*", port);
 	return TRUE;
@@ -562,6 +563,23 @@ static BOOL freerdp_listener_open_quic(freerdp_listener* instance, const char* b
 #endif
 }
 
+#if defined(WITH_QUIC)
+static void freerdp_listener_free_quic(rdpListener* listener)
+{
+	for (size_t x = 0; x < listener->num_quic; x++)
+	{
+		quic_listener_free(listener->quic[x]);
+		listener->quic[x] = nullptr;
+	}
+	listener->num_quic = 0;
+#if defined(WITH_RDPEUDP_SERVER)
+	if (listener->quicShared && !udplistener_share_wait_ended(1000))
+		WLog_WARN(TAG, "QUIC: the UDP port's relay has not ended yet");
+#endif
+	listener->quicShared = FALSE;
+}
+#endif
+
 static void freerdp_listener_close(freerdp_listener* instance)
 {
 	rdpListener* listener = (rdpListener*)instance->listener;
@@ -574,12 +592,7 @@ static void freerdp_listener_close(freerdp_listener* instance)
 
 	listener->num_sockfds = 0;
 #if defined(WITH_QUIC)
-	for (size_t x = 0; x < listener->num_quic; x++)
-	{
-		quic_listener_free(listener->quic[x]);
-		listener->quic[x] = nullptr;
-	}
-	listener->num_quic = 0;
+	freerdp_listener_free_quic(listener);
 #endif
 }
 
@@ -848,8 +861,7 @@ void freerdp_listener_free(freerdp_listener* instance)
 		rdpListener* listener = (rdpListener*)instance->listener;
 		if (listener)
 		{
-			for (size_t x = 0; x < listener->num_quic; x++)
-				quic_listener_free(listener->quic[x]);
+			freerdp_listener_free_quic(listener);
 		}
 #endif
 		free(instance->listener);

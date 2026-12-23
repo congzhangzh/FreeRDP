@@ -42,6 +42,7 @@ struct rdp_listener
 	HANDLE events[MAX_LISTENER_HANDLES];
 	void* quic[LISTENER_QUIC_MAX]; /* rdpQuicListener* with WITH_QUIC: one per address */
 	size_t num_quic;
+	BOOL quicShared; /* one of them has the shared UDP port's relay (udplistener_share_port()) */
 };
 
 #endif /* FREERDP_LIB_CORE_LISTENER_H */

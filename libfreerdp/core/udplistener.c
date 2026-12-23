@@ -24,6 +24,7 @@
 #include <winpr/crypto.h>
 #include <winpr/interlocked.h>
 #include <winpr/synch.h>
+#include <winpr/sysinfo.h>
 #include <winpr/thread.h>
 #include <winpr/winsock.h>
 
@@ -930,6 +931,29 @@ BOOL udplistener_share_port(const char* address, UINT16 port, int otherFd, BOOL*
 		WLog_INFO(TAG, "UDP port %" PRIu16 " is shared%s%s: RDP-UDP and RDP over QUIC", port,
 		          address ? " on " : "", address ? address : "");
 	return rc;
+}
+
+BOOL udplistener_share_wait_ended(UINT32 timeout)
+{
+	if (!InitOnceExecuteOnce(&g_listenerOnce, udplistener_init, nullptr, nullptr))
+		return FALSE;
+
+	const UINT64 end = GetTickCount64() + timeout;
+	while (TRUE)
+	{
+		BOOL ended = TRUE;
+		EnterCriticalSection(&g_listenerLock);
+		if (g_listener)
+		{
+			EnterCriticalSection(&g_listener->lock);
+			ended = (g_listener->other.sockfd == INVALID_SOCKET);
+			LeaveCriticalSection(&g_listener->lock);
+		}
+		LeaveCriticalSection(&g_listenerLock);
+		if (ended || (GetTickCount64() >= end))
+			return ended;
+		Sleep(1);
+	}
 }
 
 BOOL udplistener_add_flow_on_address(const struct sockaddr* addr, size_t addrlen, rdpUdpFlow* flow)
