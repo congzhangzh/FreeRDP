@@ -209,6 +209,13 @@ namespace sdl::hidpi
 	 * when the session is not the size asked for; 1:1 (Mapped) else. */
 	[[nodiscard]] Draw draw(const DrawInput& in);
 
+	/** @return true for a window that keeps the size it was asked for: nobody resizes it, and
+	 * no other size is asked of the server. The client sets it back to that size when the
+	 * display's scale changes. Not the same as draw() == Fit: a window the user resizes is
+	 * fitted too while the server's answer is on its way, or when the server keeps its size,
+	 * and set back then it would jump to its first size under the user's hand. */
+	[[nodiscard]] bool fixedSize(const DrawInput& in);
+
 	/** @return the session pixel at a window's left (or top) edge when a session of
 	 * sessionSize is shown 1:1 in a window of windowSize with the pointer at pointer: the
 	 * pointer on the window's first pixel shows the session's first, on its last the

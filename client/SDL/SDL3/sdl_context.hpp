@@ -402,6 +402,8 @@ class SdlContext
 	void gpuVideoNotShown(const char* why);
 	/** how the session is drawn now (sdl::hidpi::draw) */
 	[[nodiscard]] sdl::hidpi::Draw drawMode() const;
+	/** the settings, the session's size and the one asked for, that decide it */
+	[[nodiscard]] sdl::hidpi::DrawInput drawInput() const;
 	/** /sdl-view:actual: the pan that shows the session's part under the pointer (window
 	 * pixels), true when it moved (the window is then redrawn) */
 	[[nodiscard]] bool updatePan(SDL_WindowID id, float x, float y);

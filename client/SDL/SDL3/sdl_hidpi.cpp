@@ -236,6 +236,14 @@ namespace sdl::hidpi
 		return Draw::Fit;
 	}
 
+	bool fixedSize(const DrawInput& in)
+	{
+		/* the page sizes the canvas, /smart-sizing leaves the size to the user */
+		if (in.inBrowser || in.smartSizing)
+			return false;
+		return !in.dynamicResolution && !in.fullscreen && !in.multimon;
+	}
+
 	int32_t pan(float pointer, int32_t windowSize, int32_t sessionSize)
 	{
 		if ((windowSize <= 1) || (sessionSize <= windowSize))

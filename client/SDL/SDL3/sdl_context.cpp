@@ -4902,12 +4902,9 @@ SdlWheelAxis& SdlContext::wheelAxis(bool horizontal)
 
 bool SdlContext::resizeToScale(SdlWindow* window)
 {
-	/* the page gives the canvas its size; SDL setting it would pin it with an inline CSS size */
-	if (sdl::hidpi::inBrowser)
-		return true;
-	if (freerdp_settings_get_bool(context()->settings, FreeRDP_SmartSizing))
-		return true;
-	if (!useLocalScale())
+	/* only a window of a fixed size is set back to it. In a browser the page gives the canvas its
+	 * size; SDL setting it would pin it with an inline CSS size */
+	if (!sdl::hidpi::fixedSize(drawInput()))
 		return true;
 	if (!window)
 		return false;
@@ -5061,6 +5058,11 @@ sdl::hidpi::Draw SdlContext::drawMode() const
 	/* one of the server's screens: never as large as the session the window asked for */
 	if (_partShown)
 		return sdl::hidpi::Draw::Fit;
+	return sdl::hidpi::draw(drawInput());
+}
+
+sdl::hidpi::DrawInput SdlContext::drawInput() const
+{
 	const auto settings = context()->settings;
 	sdl::hidpi::DrawInput in;
 	in.smartSizing = freerdp_settings_get_bool(settings, FreeRDP_SmartSizing);
@@ -5082,7 +5084,7 @@ sdl::hidpi::Draw SdlContext::drawMode() const
 	}
 	in.askedWidth = _askedWidth;
 	in.askedHeight = _askedHeight;
-	return sdl::hidpi::draw(in);
+	return in;
 }
 
 bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)

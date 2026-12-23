@@ -220,6 +220,47 @@ static bool test_draw()
 	return true;
 }
 
+static bool test_fixed_size()
+{
+	using sdl::hidpi::Draw;
+
+	/* the user drags the window's corner: a new size is asked for and the session still has the
+	 * old one. It is drawn fitted, and the window keeps the user's size: set back to its first
+	 * size here, it jumped back under the user's hand */
+	auto in = session(1600, 900, 1700, 940);
+	CHECK(sdl::hidpi::draw(in) == Draw::Fit);
+	CHECK(!sdl::hidpi::fixedSize(in));
+	in = session(1600, 900, 1100, 700);
+	CHECK(sdl::hidpi::draw(in) == Draw::Fit);
+	CHECK(!sdl::hidpi::fixedSize(in));
+
+	/* a server that keeps its own size: fitted for good, the window still is the user's */
+	in = session(5120, 1440, 1470, 956);
+	CHECK(sdl::hidpi::draw(in) == Draw::Fit);
+	CHECK(!sdl::hidpi::fixedSize(in));
+
+	/* /size without /dynamic-resolution: the size asked for, whatever the session's or the view */
+	in = session(1280, 720, 1280, 720);
+	in.dynamicResolution = false;
+	CHECK(sdl::hidpi::fixedSize(in));
+	in.view = sdl::hidpi::View::Actual;
+	CHECK(sdl::hidpi::fixedSize(in));
+
+	/* not these: the user, the displays or the page say how large they are */
+	in.smartSizing = true;
+	CHECK(!sdl::hidpi::fixedSize(in));
+	in.smartSizing = false;
+	in.fullscreen = true;
+	CHECK(!sdl::hidpi::fixedSize(in));
+	in.fullscreen = false;
+	in.multimon = true;
+	CHECK(!sdl::hidpi::fixedSize(in));
+	in.multimon = false;
+	in.inBrowser = true;
+	CHECK(!sdl::hidpi::fixedSize(in));
+	return true;
+}
+
 static bool test_pan()
 {
 	/* not larger: no pan */
@@ -258,7 +299,8 @@ static bool test_view_names()
 int main()
 {
 	if (!test_browser() || !test_stretch() || !test_empty() || !test_shadow_fit() ||
-	    !test_one_to_one() || !test_draw() || !test_pan() || !test_view_names())
+	    !test_one_to_one() || !test_draw() || !test_fixed_size() || !test_pan() ||
+	    !test_view_names())
 		return -1;
 	(void)printf("TestSDLLocalFit: OK\n");
 	return 0;

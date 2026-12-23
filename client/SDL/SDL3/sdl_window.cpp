@@ -414,6 +414,8 @@ bool SdlWindow::resizeToPixels(int width, int height)
 
 bool SdlWindow::resize(const SDL_Point& size)
 {
+	SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION, "[%u] the app sets its window to %dx%d",
+	             SDL_GetWindowID(_window), size.x, size.y);
 	return SDL_SetWindowSize(_window, size.x, size.y);
 }
 
