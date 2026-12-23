@@ -1812,10 +1812,15 @@ static void udev_free(IUDEVICE* idev)
 	/* udev_init fails before request_queue is created if the device can not be opened */
 	while (udev->request_queue && (ArrayList_Count(udev->request_queue) > 0))
 	{
-		/* HACK: We need to wait until the cancel transfer has been processed by
-		 * poll_libusb_events
-		 */
-		Sleep(100);
+		/* The cancelled transfers leave the queue in their callbacks. Handle libusb's events
+		 * here too: the event thread may itself wait for loading_lock, which is held now. */
+		struct timeval tv = { 0, 100000 };
+		rc = libusb_handle_events_timeout(udev->context, &tv);
+		if (rc != LIBUSB_SUCCESS)
+		{
+			log_libusb_result(urbdrc->log, WLOG_WARN, "libusb_handle_events_timeout", rc);
+			Sleep(100);
+		}
 	}
 
 	/* release all interface and  attach kernel driver */
@@ -2012,6 +2017,7 @@ static IUDEVICE* udev_init(URBDRC_PLUGIN* urbdrc, libusb_context* context, LIBUS
 		return nullptr;
 
 	pdev->urbdrc = urbdrc;
+	pdev->context = context;
 	udev_load_interface(pdev);
 
 	if (device)
