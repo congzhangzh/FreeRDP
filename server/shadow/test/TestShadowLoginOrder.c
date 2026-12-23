@@ -252,7 +252,7 @@ int TestShadowLoginOrder(int argc, char* argv[])
 	/* the server's own login, as with /sec:tls; its certificate goes to a folder of this test */
 	server->port = port;
 	server->ConfigPath = _strdup(config);
-	server->ipcSocket = _strdup("bind-socket,127.0.0.1");
+	server->ipcSocket = _strdup("bind-address,127.0.0.1");
 	if (!server->ConfigPath || !server->ipcSocket ||
 	    !freerdp_settings_set_bool(server->settings, FreeRDP_NlaSecurity, FALSE) ||
 	    !freerdp_settings_set_bool(server->settings, FreeRDP_ExtSecurity, FALSE))
