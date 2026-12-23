@@ -102,6 +102,12 @@ extern "C"
 		    IWTSVirtualChannelManager* pChannelMgr, UINT32 ChannelId);
 		WINPR_ATTR_NODISCARD const char* (*GetChannelName)(IWTSVirtualChannel* channel);
 		UINT (*DestroyListener)(IWTSVirtualChannelManager* pChannelMgr, IWTSListener* ppListener);
+		/** Closes the channel, as Write with no data does, and calls its OnClose. Does nothing for
+		 * a channel that is gone already. For threads other than the channel's own: the caller must
+		 * not hold a lock that a channel callback takes.
+		 * @since version 3.36.0 */
+		WINPR_ATTR_NODISCARD UINT (*CloseChannelById)(IWTSVirtualChannelManager* pChannelMgr,
+		                                              UINT32 ChannelId);
 	};
 
 	struct s_IWTSPlugin

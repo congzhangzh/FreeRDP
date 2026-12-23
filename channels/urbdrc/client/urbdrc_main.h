@@ -163,7 +163,6 @@ struct S_IUDEVICE
 	WINPR_ATTR_NODISCARD int (*isChannelClosed)(IUDEVICE* idev);
 
 	void (*setAlreadySend)(IUDEVICE* idev);
-	void (*setChannelClosed)(IUDEVICE* idev);
 	void (*markChannelClosed)(IUDEVICE* idev);
 	WINPR_ATTR_NODISCARD const char* (*getPath)(IUDEVICE* idev);
 

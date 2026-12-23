@@ -1794,46 +1794,6 @@ static void usbip_udev_mark_channel_closed(IUDEVICE* idev)
 	}
 }
 
-/* This is called by local events where the device is removed or in an error
- * state (here: the USB/IP server closed it). Remove the device from redirection and close the
- * channel. */
-static void usbip_udev_channel_closed(IUDEVICE* idev)
-{
-	UDEVICE* pdev = (UDEVICE*)idev;
-	if (pdev && ((pdev->status & URBDRC_DEVICE_CHANNEL_CLOSED) == 0))
-	{
-		URBDRC_PLUGIN* urbdrc = pdev->urbdrc;
-		const uint8_t busNr = idev->get_bus_number(idev);
-		const uint8_t devNr = idev->get_dev_number(idev);
-		IWTSVirtualChannel* channel = nullptr;
-
-		IUDEVMAN* udevman = pdev->urbdrc->udevman;
-		WINPR_ASSERT(udevman);
-
-		udevman->loading_lock(udevman);
-		if ((pdev->status & URBDRC_DEVICE_CHANNEL_CLOSED) == 0)
-		{
-			if (pdev->channelManager)
-				channel = IFCALLRESULT(nullptr, pdev->channelManager->FindChannelById,
-				                       pdev->channelManager, pdev->channelID);
-
-			pdev->status |= URBDRC_DEVICE_CHANNEL_CLOSED;
-
-			if (channel)
-			{
-				const UINT rc = channel->Write(channel, 0, nullptr, nullptr);
-				if (rc != CHANNEL_RC_OK)
-					WLog_Print(urbdrc->log, WLOG_WARN, "channel->Write failed with %" PRIu32, rc);
-			}
-		}
-		udevman->loading_unlock(udevman);
-
-		if (!urbdrc->udevman->unregister_udevice(urbdrc->udevman, busNr, devNr))
-			WLog_Print(urbdrc->log, WLOG_WARN, "unregister_udevice failed for %d, %d", busNr,
-			           devNr);
-	}
-}
-
 static void usbip_udev_set_already_send(IUDEVICE* idev)
 {
 	UDEVICE* pdev = (UDEVICE*)idev;
@@ -2252,7 +2212,6 @@ static void udev_load_interface(UDEVICE* pdev)
 	pdev->iface.isAlreadySend = usbip_udev_is_already_send;
 	pdev->iface.isChannelClosed = usbip_udev_is_channel_closed;
 	pdev->iface.setAlreadySend = usbip_udev_set_already_send;
-	pdev->iface.setChannelClosed = usbip_udev_channel_closed;
 	pdev->iface.markChannelClosed = usbip_udev_mark_channel_closed;
 	pdev->iface.getPath = usbip_udev_get_path;
 	/* Transfer */
