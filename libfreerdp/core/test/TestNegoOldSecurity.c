@@ -8,6 +8,7 @@
 #include <winpr/crt.h>
 #include <winpr/synch.h>
 #include <winpr/thread.h>
+#include <winpr/interlocked.h>
 #include <winpr/winsock.h>
 
 #include <freerdp/error.h>
@@ -25,6 +26,7 @@ typedef struct
 typedef struct
 {
 	SOCKET listener;
+	volatile LONG end; /* the next connection is the one that ends the thread */
 	const Answer* answer;
 	unsigned asked; /* connection requests */
 	size_t after;   /* bytes the client sent after an answer */
@@ -72,6 +74,11 @@ static DWORD WINAPI server_thread(LPVOID arg)
 		SOCKET client = _accept(server->listener, (struct sockaddr*)&peer, &len);
 		if (client == INVALID_SOCKET)
 			break;
+		if (InterlockedCompareExchange(&server->end, 0, 0) != 0)
+		{
+			closesocket(client);
+			break;
+		}
 		if (receive(server, client) > 0)
 		{
 			server->asked++;
@@ -89,7 +96,7 @@ WINPR_ATTR_NODISCARD
 static BOOL connect_to(const Answer* answer, BOOL allowed)
 {
 	BOOL rc = FALSE;
-	Server server = { INVALID_SOCKET, answer, 0, 0, FALSE };
+	Server server = { INVALID_SOCKET, 0, answer, 0, 0, FALSE };
 	HANDLE thread = nullptr;
 	struct sockaddr_in addr = WINPR_C_ARRAY_INIT;
 	int len = sizeof(addr);
@@ -134,10 +141,14 @@ static BOOL connect_to(const Answer* answer, BOOL allowed)
 	const UINT32 error = freerdp_get_last_error(instance->context);
 	(void)freerdp_disconnect(instance);
 
-	/* ends the server's accept */
-	(void)_shutdown(server.listener, SD_BOTH);
-	closesocket(server.listener);
-	server.listener = INVALID_SOCKET;
+	/* wakes the server's accept; the socket is closed once nobody uses it */
+	(void)InterlockedExchange(&server.end, 1);
+	SOCKET last = _socket(AF_INET, SOCK_STREAM, 0);
+	if (last != INVALID_SOCKET)
+	{
+		(void)_connect(last, (struct sockaddr*)&addr, sizeof(addr));
+		closesocket(last);
+	}
 	(void)WaitForSingleObject(thread, INFINITE);
 
 	printf("%s, %s: asked %u times, %" PRIuz " bytes after the answers, %s\n", answer->name,
