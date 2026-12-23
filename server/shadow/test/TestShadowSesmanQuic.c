@@ -283,7 +283,8 @@ static void* tap_thread(void* arg)
 		}
 		if (fds[1].revents)
 		{
-			const ssize_t n = recv(tap->out, data, sizeof(data), 0);
+			/* the send above may have taken the error poll() saw: then there is nothing to read */
+			const ssize_t n = recv(tap->out, data, sizeof(data), MSG_DONTWAIT);
 			if ((n > 0) && (client.sin_family == AF_INET))
 				(void)sendto(tap->in, data, (size_t)n, 0, (const struct sockaddr*)&client,
 				             sizeof(client));
