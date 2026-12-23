@@ -64,6 +64,16 @@ if(CHANNEL_AUDIN_SERVER)
   set(TEST_SHADOW_AUDIN_SRCS ../shadow_audin.c)
 endif()
 
+# the shared clipboard leaves one alone that a subsystem opened (needs the cliprdr server channel;
+# a static library brings the file itself)
+set(TEST_SHADOW_CLIPRDR_SRCS "")
+if(CHANNEL_CLIPRDR_SERVER)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowClipboardOwner.c)
+  if(BUILD_SHARED_LIBS)
+    set(TEST_SHADOW_CLIPRDR_SRCS ../shadow_cliprdr.c)
+  endif()
+endif()
+
 # shared drives (WITH_SHADOW_DRIVE only): the folder names, which mounts are this server's, and
 # a drive through a real FUSE mount against a fake client (skipped without /dev/fuse;
 # SHADOW_DRIVE_TEST_TIMEOUT=1 adds the 60 s no-answer case)
@@ -89,7 +99,7 @@ add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../
                               ../shadow_udp_holder.c ../shadow_pacing.c ../shadow_large.c ../shadow_gfx_bytes.c
                               ../shadow_quality.c
                               ${TEST_SHADOW_HEVC_SRCS} ${TEST_SHADOW_DRIVE_SRCS}
-                              ${TEST_SHADOW_AUDIN_SRCS})
+                              ${TEST_SHADOW_AUDIN_SRCS} ${TEST_SHADOW_CLIPRDR_SRCS})
 
 target_link_libraries(${MODULE_NAME} PRIVATE freerdp-shadow freerdp-server freerdp winpr)
 # log10() of shadow_encode_floor.c's PSNR
