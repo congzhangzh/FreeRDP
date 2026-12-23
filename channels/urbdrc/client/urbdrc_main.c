@@ -994,21 +994,11 @@ BOOL add_device(IUDEVMAN* idevman, UINT32 flags, BYTE busnum, BYTE devnum, UINT1
 	return TRUE;
 }
 
-BOOL del_device(IUDEVMAN* idevman, UINT32 flags, BYTE busnum, BYTE devnum, UINT16 idVendor,
-                UINT16 idProduct)
+/* Must be called with loading_lock held. */
+WINPR_ATTR_NODISCARD
+static IUDEVICE* find_device(IUDEVMAN* idevman, UINT32 flags, BYTE busnum, BYTE devnum,
+                             UINT16 idVendor, UINT16 idProduct)
 {
-	IUDEVICE* pdev = nullptr;
-	URBDRC_PLUGIN* urbdrc = nullptr;
-
-	if (!idevman)
-		return FALSE;
-
-	urbdrc = (URBDRC_PLUGIN*)idevman->plugin;
-
-	if (!urbdrc || !urbdrc->listener_callback)
-		return FALSE;
-
-	idevman->loading_lock(idevman);
 	idevman->rewind(idevman);
 
 	while (idevman->has_next(idevman))
@@ -1043,15 +1033,51 @@ BOOL del_device(IUDEVMAN* idevman, UINT32 flags, BYTE busnum, BYTE devnum, UINT1
 		}
 
 		if (match)
-		{
-			pdev = dev;
-			break;
-		}
+			return dev;
 	}
 
-	if (pdev)
-		pdev->setChannelClosed(pdev);
+	return nullptr;
+}
 
+/* Called for local events: the device was unplugged or is in an error state.
+ *
+ * Closing the channel takes the lock of the dynamic channel table, and drdynvc calls
+ * urbdrc_on_close, which takes loading_lock, with that lock held. So loading_lock is released
+ * first, and the device goes the way it goes when the server closes the channel: urbdrc_on_close
+ * finishes its transfers and frees it before the channel's callback is freed. */
+BOOL del_device(IUDEVMAN* idevman, UINT32 flags, BYTE busnum, BYTE devnum, UINT16 idVendor,
+                UINT16 idProduct)
+{
+	IUDEVICE* pdev = nullptr;
+	URBDRC_PLUGIN* urbdrc = nullptr;
+
+	if (!idevman)
+		return FALSE;
+
+	urbdrc = (URBDRC_PLUGIN*)idevman->plugin;
+
+	if (!urbdrc || !urbdrc->listener_callback)
+		return FALSE;
+
+	idevman->loading_lock(idevman);
+	pdev = find_device(idevman, flags, busnum, devnum, idVendor, idProduct);
+	const BOOL bound = pdev && pdev->isAlreadySend(pdev);
+	IWTSVirtualChannelManager* mgr = bound ? pdev->get_channelManager(pdev) : nullptr;
+	const UINT32 channelID = bound ? pdev->get_channelID(pdev) : 0;
+	idevman->loading_unlock(idevman);
+
+	if (mgr)
+	{
+		const UINT rc = IFCALLRESULT(CHANNEL_RC_OK, mgr->CloseChannelById, mgr, channelID);
+		if (rc != CHANNEL_RC_OK)
+			WLog_Print(urbdrc->log, WLOG_WARN, "CloseChannelById failed with %" PRIu32, rc);
+	}
+
+	/* not bound to a channel, or its channel was gone already */
+	idevman->loading_lock(idevman);
+	pdev = find_device(idevman, flags, busnum, devnum, idVendor, idProduct);
+	if (pdev)
+		pdev->markChannelClosed(pdev);
 	idevman->loading_unlock(idevman);
 	return TRUE;
 }

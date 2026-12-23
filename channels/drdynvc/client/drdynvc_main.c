@@ -72,6 +72,8 @@ static const char* channel_state2str(DVC_CHANNEL_STATE state)
 static void dvcman_channel_free(DVCMAN_CHANNEL* channel);
 
 static UINT dvcman_channel_close(DVCMAN_CHANNEL* channel, BOOL perRequest, BOOL fromHashTableFn);
+WINPR_ATTR_NODISCARD
+static UINT dvcman_close_channel_by_id(IWTSVirtualChannelManager* pChannelMgr, UINT32 ChannelId);
 static void dvcman_free(drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pChannelMgr);
 
 WINPR_ATTR_NODISCARD
@@ -367,6 +369,7 @@ static IWTSVirtualChannelManager* dvcman_new(drdynvcPlugin* plugin)
 	dvcman->iface.CreateListener = dvcman_create_listener;
 	dvcman->iface.DestroyListener = dvcman_destroy_listener;
 	dvcman->iface.FindChannelById = dvcman_find_channel_by_id;
+	dvcman->iface.CloseChannelById = dvcman_close_channel_by_id;
 	dvcman->iface.GetChannelId = dvcman_get_channel_id;
 	dvcman->iface.GetChannelName = dvcman_get_channel_name;
 	dvcman->drdynvc = plugin;
@@ -695,6 +698,20 @@ static DVCMAN_CHANNEL* dvcman_channel_new(drdynvcPlugin* drdynvc,
 fail:
 	dvcman_channel_free(channel);
 	return nullptr;
+}
+
+WINPR_ATTR_NODISCARD
+static UINT dvcman_close_channel_by_id(IWTSVirtualChannelManager* pChannelMgr, UINT32 ChannelId)
+{
+	/* The table stays locked: nobody else closes or frees the channel meanwhile */
+	DVCMAN_CHANNEL* channel = dvcman_get_channel_by_id(pChannelMgr, ChannelId, TRUE);
+	if (!channel)
+		return CHANNEL_RC_OK;
+
+	const UINT error = dvcman_channel_close(channel, FALSE, FALSE);
+	dvcman_channel_unref(channel);
+	dvcman_return_channel(pChannelMgr, channel);
+	return error;
 }
 
 static void dvcman_clear(drdynvcPlugin* drdynvc, IWTSVirtualChannelManager* pChannelMgr)
