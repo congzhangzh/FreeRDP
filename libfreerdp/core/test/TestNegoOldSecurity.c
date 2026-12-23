@@ -113,11 +113,10 @@ static BOOL connect_to(const Answer* answer, BOOL allowed)
 		goto fail;
 
 	rdpSettings* settings = instance->context->settings;
-	if (freerdp_settings_get_bool(settings, FreeRDP_RdpSecurity))
-	{
+	/* goes on to connect, so the lines below say what such a client gives away */
+	const BOOL byItself = freerdp_settings_get_bool(settings, FreeRDP_RdpSecurity);
+	if (byItself)
 		(void)fprintf(stderr, "a new client allows the old encryption by itself\n");
-		goto fail;
-	}
 	if (!freerdp_settings_set_string(settings, FreeRDP_ServerHostname, "127.0.0.1") ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_ServerPort, ntohs(addr.sin_port)) ||
 	    !freerdp_settings_set_string(settings, FreeRDP_Username, "tester") ||
@@ -144,7 +143,7 @@ static BOOL connect_to(const Answer* answer, BOOL allowed)
 	printf("%s, %s: asked %u times, %" PRIuz " bytes after the answers, %s\n", answer->name,
 	       allowed ? "allowed" : "not allowed", server.asked, server.after,
 	       freerdp_get_last_error_name(error));
-	if (connected || (server.asked == 0) || server.password)
+	if (connected || byItself || (server.asked == 0) || server.password)
 		(void)fprintf(stderr, "%s: connected %d, asked %u, password seen %d\n", answer->name,
 		              connected, server.asked, server.password);
 	else if (allowed)
