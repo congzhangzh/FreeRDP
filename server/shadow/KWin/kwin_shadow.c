@@ -660,9 +660,10 @@ static void kwin_on_process(void* data)
 		const struct spa_meta_header* h =
 		    spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(struct spa_meta_header));
 		if ((h && (h->flags & SPA_META_HEADER_FLAG_CORRUPTED)) || !d->data || !d->chunk ||
-		    (d->chunk->size == 0))
+		    (d->chunk->size == 0) || (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED))
 		{
-			/* no picture in this buffer (only the cursor moved) */
+			/* no picture in this buffer (only the cursor moved): KWin says so in the chunk's
+			 * flags, with a full size and whatever the buffer held before */
 			(void)pw_stream_queue_buffer(output->pwStream, pb);
 			continue;
 		}
