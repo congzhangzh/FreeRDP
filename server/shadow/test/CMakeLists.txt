@@ -7,6 +7,7 @@ set(${MODULE_PREFIX}_DRIVER ${MODULE_NAME}.c)
 
 set(${MODULE_PREFIX}_TESTS
     TestShadowCaptureCompare.c
+    TestShadowClipName.c
     TestShadowClipRange.c
     TestShadowCodecOptions.c
     TestShadowGfxCodecOrder.c

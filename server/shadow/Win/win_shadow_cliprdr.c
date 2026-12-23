@@ -22,6 +22,7 @@
 #include <winpr/assert.h>
 
 #include "win_shadow_cliprdr.h"
+#include "win_shadow_cliprdr_name.h"
 #include "win_shadow_cliprdr_range.h"
 
 #if defined(CHANNEL_CLIPRDR_SERVER)
@@ -521,6 +522,27 @@ static void mkdirs_under(ShadowClip* clip, const WCHAR* rel, BOOL includeLast)
 	}
 }
 
+/* The whole list or none of it: a name that is not a plain one below stageDir, or that does not
+ * fit, is neither cut nor left out. */
+WINPR_ATTR_NODISCARD
+static BOOL pull_names_are_plain(const ShadowClip* clip)
+{
+	WINPR_ASSERT(clip);
+
+	const size_t dir = wcslen(clip->stageDir) + 1;
+	const size_t size = (dir < MAX_PATH) ? MAX_PATH - dir : 0;
+	for (UINT32 x = 0; x < clip->inCount; x++)
+	{
+		if (!win_shadow_clip_name_is_plain(clip->inDesc[x].cFileName, size))
+		{
+			WLog_WARN(TAG,
+			          "nothing copied: Windows can't have a file of the name of entry %" PRIu32, x);
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
 /* Advances the pull cursor: directory descriptors create their directory and
  * are skipped; the cursor stops at the next file descriptor. */
 static void pull_skip_dirs(ShadowClip* clip)
@@ -660,7 +682,15 @@ static void on_client_file_contents(ShadowClip* clip, const CLIPRDR_FILE_CONTENT
 		                   "ServerFileContentsRequest");
 		return;
 	}
-	/* RANGE data chunk */
+	/* RANGE data chunk: something, and no more than pull_step asked for */
+	const UINT64 left = clip->inSize - clip->inGot;
+	if ((r->cbRequested == 0) || (r->cbRequested > left) || (r->cbRequested > CLIP_CHUNK))
+	{
+		WLog_WARN(TAG, "filecontents response of %" PRIu32 " bytes, not what was asked for",
+		          r->cbRequested);
+		pull_abort(clip);
+		return;
+	}
 	if (clip->inFile && clip->inFile != INVALID_HANDLE_VALUE && r->requestedData)
 	{
 		DWORD wr = 0;
@@ -759,6 +789,11 @@ static UINT srv_client_format_data_response(CliprdrServerContext* ctx,
 			free(clip->inDesc);
 			clip->inDesc = nullptr;
 			clip->inCount = 0;
+			return CHANNEL_RC_OK;
+		}
+		if (!pull_names_are_plain(clip))
+		{
+			pull_abort(clip);
 			return CHANNEL_RC_OK;
 		}
 		if (clip->inCount > CLIP_MAX_FILES)
