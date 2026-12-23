@@ -219,5 +219,12 @@ int TestClientAutoReconnect(int argc, char* argv[])
 	if (!test_reconnect(FREERDP_ERROR_CONNECT_TRANSPORT_FAILED, strict, 1))
 		return -1;
 
+	/* the old encryption only, not allowed: the same, no quiet second try */
+	const UINT32 unsafe = FREERDP_ERROR_CONNECT_NO_SAFE_ENCRYPTION;
+	if (!test_reconnect(unsafe, unsafe, 0))
+		return -1;
+	if (!test_reconnect(FREERDP_ERROR_CONNECT_TRANSPORT_FAILED, unsafe, 1))
+		return -1;
+
 	return 0;
 }

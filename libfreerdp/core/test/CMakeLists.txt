@@ -25,6 +25,7 @@ if(BUILD_TESTING_INTERNAL)
     TestClientCodecs.c
     TestTransportMode.c
     TestNegoCookie.c
+    TestNegoOldSecurity.c
     TestInputWriteFail.c
     TestTransportLayerClose.c
     TestRemoteSettings.c
