@@ -286,6 +286,8 @@ extern "C"
 #define ERRCONNECT_NTLM_BLOCKED 0x0000001F /**< @since version 3.33.0 */
 /* /gfx-codec-strict: the server did not send the video codec asked for */
 #define ERRCONNECT_GFX_CODEC_STRICT 0x00000020 /**< @since version 3.35.0 */
+/* the other side offers the old RDP encryption only, and that is not allowed (/sec:rdp) */
+#define ERRCONNECT_NO_SAFE_ENCRYPTION 0x00000021 /**< @since version 3.35.0 */
 
 #define ERRCONNECT_SUCCESS ERRINFO_SUCCESS
 #define ERRCONNECT_NONE ERRINFO_NONE
@@ -381,6 +383,8 @@ extern "C"
 	MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_NTLM_BLOCKED) /**< @since version 3.33.0 */
 #define FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT \
 	MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_GFX_CODEC_STRICT)
+#define FREERDP_ERROR_CONNECT_NO_SAFE_ENCRYPTION \
+	MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_NO_SAFE_ENCRYPTION) /**< @since version 3.35.0 */
 
 #ifdef __cplusplus
 }

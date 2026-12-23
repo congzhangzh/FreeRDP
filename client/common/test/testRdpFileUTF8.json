@@ -69,7 +69,7 @@
 		"FreeRDP_RemoteAssistanceRequestControl": false,
 		"FreeRDP_TlsSecurity": true,
 		"FreeRDP_NlaSecurity": true,
-		"FreeRDP_RdpSecurity": true,
+		"FreeRDP_RdpSecurity": false,
 		"FreeRDP_ExtSecurity": false,
 		"FreeRDP_Authentication": true,
 		"FreeRDP_NegotiateSecurityLayer": true,
