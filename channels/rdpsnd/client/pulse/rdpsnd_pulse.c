@@ -66,6 +66,7 @@ typedef struct
 	time_t reconnect_delay_seconds;
 	time_t reconnect_time;
 	UINT64 play_end; /* microsecond tick count when the queued audio has been played */
+	BOOL overrun;    /* too much was queued, waves are skipped until it is the latency again */
 } rdpsndPulsePlugin;
 
 WINPR_ATTR_NODISCARD
@@ -397,6 +398,7 @@ static BOOL rdpsnd_pulse_open_stream(rdpsndDevicePlugin* device)
 	WINPR_ASSERT(pulse);
 
 	pulse->play_end = 0; /* a new stream starts empty */
+	pulse->overrun = FALSE;
 	if (pa_sample_spec_valid(&pulse->sample_spec) == 0)
 	{
 		pa_sample_spec_snprint(ss, sizeof(ss), &pulse->sample_spec);
@@ -793,9 +795,17 @@ static UINT rdpsnd_pulse_play(rdpsndDevicePlugin* device, const BYTE* data, size
 
 	/* The stream plays everything it is given: whatever piles up here, as the burst after a
 	 * network stall, would delay the sound for the rest of the session. What is queued already
-	 * is played, it is never more than this. */
+	 * is played, it is never more than this. Waves are skipped until the queue is down to the
+	 * latency, not only just below the limit: there it would stay, late, and the next jitter
+	 * would skip again. The last wave that keeps the latency queued is played, so the queue
+	 * does not run dry. */
 	const pa_usec_t duration = pa_bytes_to_usec(size, &pulse->sample_spec);
 	if (queued > duration + 1000ULL * ms + 1000ULL * PULSE_OVERRUN_SLACK_MS)
+		pulse->overrun = TRUE;
+	else if (queued < duration + 1000ULL * ms)
+		pulse->overrun = FALSE;
+
+	if (pulse->overrun)
 		WLog_DBG(TAG, "%" PRIu64 " ms queued, dropping %" PRIu64 " ms", queued / 1000,
 		         (UINT64)duration / 1000);
 	else if (rdpsnd_pulse_write(pulse, data, size))

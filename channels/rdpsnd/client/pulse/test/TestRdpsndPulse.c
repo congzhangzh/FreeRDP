@@ -8,16 +8,17 @@
 #include <pulse/pulseaudio.h>
 
 #define BYTES_PER_MS 192
-#define WAVE_MS 20
-#define WAVE_BYTES (WAVE_MS * BYTES_PER_MS)
+#define MAX_WAVE_MS 50
 
 typedef struct
 {
-	UINT64 now;      /* microseconds */
-	int64_t queue;   /* bytes the server was given */
-	int64_t played;  /* bytes the device has taken */
-	size_t sounds;   /* waves written, as opposed to silence */
-	size_t silence;  /* bytes of silence, a long one is written in pieces */
+	UINT64 now;     /* microseconds */
+	int64_t queue;  /* bytes the server was given */
+	int64_t played; /* bytes the device has taken */
+	size_t sounds;  /* waves written, as opposed to silence */
+	size_t silence; /* bytes of silence, a long one is written in pieces */
+	size_t skips;   /* how often waves were skipped, those in a row count once */
+	BOOL skipping;
 	BOOL running;    /* the device takes sound */
 	BOOL suspended;  /* the device takes nothing, whatever is queued */
 	BOOL tellsTimes; /* the client knows the positions */
@@ -326,6 +327,7 @@ static int fake_stream_get_latency(pa_stream* s, pa_usec_t* usec, int* negative)
 
 static rdpsndDevicePlugin* device;
 static BOOL told; /* Play returned the real delay, each time */
+static size_t wave_ms = 20;
 
 static void register_device(rdpsndPlugin* rdpsnd, rdpsndDevicePlugin* plugin)
 {
@@ -340,38 +342,90 @@ static size_t queued_ms(void)
 
 static void feed(size_t waves)
 {
-	static BYTE wave[WAVE_BYTES];
+	static BYTE wave[MAX_WAVE_MS * BYTES_PER_MS];
+	const size_t size = wave_ms * BYTES_PER_MS;
 	memset(wave, 1, sizeof(wave));
 	for (size_t x = 0; x < waves; x++)
 	{
-		if (device->Play(device, wave, sizeof(wave)) != queued_ms())
+		const size_t sounds = fake.sounds;
+		if (device->Play(device, wave, size) != queued_ms())
 			told = FALSE;
+		const BOOL skipped = (fake.sounds == sounds);
+		if (skipped && !fake.skipping)
+			fake.skips++;
+		fake.skipping = skipped;
 	}
 }
 
-#define CHECK(what)                                                                          \
-	do                                                                                       \
-	{                                                                                        \
-		if (!(what))                                                                         \
-		{                                                                                    \
-			(void)fprintf(stderr, "line %d, latency %u, positions %s: %s (%zu ms queued)\n", \
-			              __LINE__, (unsigned)latency, times ? "known" : "not known", #what, \
-			              queued_ms());                                                      \
-			return FALSE;                                                                    \
-		}                                                                                    \
+#define CHECK(what)                                                                         \
+	do                                                                                      \
+	{                                                                                       \
+		if (!(what))                                                                        \
+		{                                                                                   \
+			(void)fprintf(                                                                  \
+			    stderr,                                                                     \
+			    "line %d, latency %u, waves of %zu ms, positions %s: %s (%zu ms queued)\n", \
+			    __LINE__, (unsigned)latency, wave_ms, times ? "known" : "not known", #what, \
+			    queued_ms());                                                               \
+			return FALSE;                                                                   \
+		}                                                                                   \
 	} while (0)
+
+static const AUDIO_FORMAT format = { .wFormatTag = WAVE_FORMAT_PCM,
+	                                 .nChannels = 2,
+	                                 .nSamplesPerSec = 48000,
+	                                 .nAvgBytesPerSec = 1000 * BYTES_PER_MS,
+	                                 .nBlockAlign = 4,
+	                                 .wBitsPerSample = 16 };
+
+/* a device that takes nothing for its first 1.5 s, as one that starts late: the sound of that time
+ * does not stay in front of all that follows */
+static BOOL test_late_start(UINT32 latency)
+{
+	const BOOL times = TRUE;
+	const size_t ahead = (latency > 0) ? latency : DEFAULT_LATENCY_MS;
+
+	memset(&fake, 0, sizeof(fake));
+	fake.now = 1000000;
+	fake.tellsTimes = times;
+	fake_tell();
+	CHECK(device->Open(device, &format, latency));
+
+	fake.suspended = TRUE;
+	for (size_t x = 0; x < 1500 / wave_ms; x++)
+	{
+		feed(1);
+		fake_run(wave_ms);
+		CHECK(queued_ms() <= ahead + SLACK_MS + 2 * wave_ms);
+	}
+	fake.suspended = FALSE;
+	for (size_t x = 0; x < SLACK_MS / wave_ms + 3; x++)
+	{
+		feed(1);
+		fake_run(wave_ms);
+	}
+	CHECK(fake.skips == 1);
+
+	const size_t sounds = fake.sounds;
+	const size_t waves = 20000 / wave_ms;
+	for (size_t x = 0; x < waves; x++)
+	{
+		feed(1);
+		CHECK(queued_ms() <= ahead + 2 * wave_ms);
+		fake_run(wave_ms);
+	}
+	CHECK(fake.sounds == sounds + waves);
+	CHECK(fake.silence == ahead * BYTES_PER_MS);
+
+	device->Close(device);
+	return TRUE;
+}
 
 static BOOL test_latency(UINT32 latency, BOOL times)
 {
-	const AUDIO_FORMAT format = { .wFormatTag = WAVE_FORMAT_PCM,
-		                          .nChannels = 2,
-		                          .nSamplesPerSec = 48000,
-		                          .nAvgBytesPerSec = 1000 * BYTES_PER_MS,
-		                          .nBlockAlign = 4,
-		                          .wBitsPerSample = 16 };
 	const size_t ahead = (latency > 0) ? latency : DEFAULT_LATENCY_MS;
 	/* one wave is still taken at the limit, and the limit leaves room for one */
-	const size_t most = ahead + SLACK_MS + 2 * WAVE_MS;
+	const size_t most = ahead + SLACK_MS + 2 * wave_ms;
 
 	memset(&fake, 0, sizeof(fake));
 	fake.now = 1000000;
@@ -383,65 +437,104 @@ static BOOL test_latency(UINT32 latency, BOOL times)
 	/* it starts with silence */
 	feed(1);
 	CHECK(fake.silence == ahead * BYTES_PER_MS);
-	CHECK(queued_ms() == ahead + WAVE_MS);
+	CHECK(queued_ms() == ahead + wave_ms);
 
 	/* sound in time, one wave after the other: all of it is played */
 	size_t fed = 1;
 	for (size_t x = 0; x < 500; x++, fed++)
 	{
-		fake_run(WAVE_MS);
+		fake_run(wave_ms);
 		feed(1);
 	}
 	CHECK(fake.sounds == fed);
 	CHECK(fake.silence == ahead * BYTES_PER_MS);
 
 	/* jitter: nothing for 200 ms, then what is missing at once. All of it is played */
-	for (size_t x = 0; x < 50; x++, fed += 10)
+	const size_t late = 200 / wave_ms;
+	for (size_t x = 0; x < 50; x++, fed += late)
 	{
-		fake_run(10ull * WAVE_MS);
-		feed(10);
+		fake_run(late * wave_ms);
+		feed(late);
 		CHECK(queued_ms() <= most);
 	}
 	CHECK(fake.sounds == fed);
 
-	/* the 9 s of sound that a stalled network delivers at once: most of it is skipped */
-	fake_run(9000);
-	CHECK(queued_ms() == 0);
-	for (size_t x = 0; x < 9000 / WAVE_MS; x++)
-	{
-		feed(1);
-		CHECK(queued_ms() <= most);
-	}
-	CHECK(queued_ms() > ahead + SLACK_MS);
+	CHECK(fake.skips == 0);
 
-	/* then sound comes in time again: it is not late, and no more of it is skipped */
-	fed = fake.sounds;
-	for (size_t x = 0; x < 500; x++, fed++)
+	/* the sound that a stalled network delivers at once, three times, the last one right after
+	 * the one before: most of it is skipped, in one piece */
+	const size_t stalls[] = { 9000, 15000, 3000 };
+	for (size_t s = 0; s < ARRAYSIZE(stalls); s++)
 	{
-		fake_run(WAVE_MS);
-		feed(1);
-		CHECK(queued_ms() <= most);
+		const size_t skips = fake.skips;
+		fake_run(stalls[s]);
+		CHECK(queued_ms() == 0);
+		size_t silence = fake.silence;
+		for (size_t x = 0; x < stalls[s] / wave_ms; x++)
+		{
+			feed(1);
+			CHECK(queued_ms() <= most);
+		}
+		CHECK(queued_ms() > ahead + SLACK_MS);
+		CHECK(fake.skips == skips + 1);
+		CHECK(fake.silence == silence + ahead * BYTES_PER_MS);
+		silence = fake.silence;
+
+		/* then sound comes in time again: skipped until no more than the latency is queued */
+		for (size_t x = 0; x < (s == 1 ? 2 : (SLACK_MS / wave_ms + 3)); x++)
+		{
+			fake_run(wave_ms);
+			feed(1);
+			CHECK(queued_ms() >= ahead);
+		}
+		CHECK(fake.skips == skips + 1);
+		CHECK(fake.silence == silence);
+		if (s == 1)
+		{
+			CHECK(fake.skipping); /* the next stall comes in the middle of it */
+			continue;
+		}
+		CHECK(queued_ms() <= ahead + 2 * wave_ms);
+
+		/* and nothing in the 20 s after it: not late, no wave skipped, no silence */
+		fed = fake.sounds;
+		for (size_t x = 0; x < 20000 / wave_ms; x++, fed++)
+		{
+			fake_run(wave_ms);
+			feed(1);
+			CHECK(queued_ms() >= ahead);
+			CHECK(queued_ms() <= ahead + 2 * wave_ms);
+		}
+		CHECK(fake.sounds == fed);
+		CHECK(fake.silence == silence);
+
+		/* small jitter does not reach the limit again */
+		for (size_t x = 0; x < 100; x++, fed += 2)
+		{
+			fake_run(2ull * wave_ms);
+			feed(2);
+		}
+		CHECK(fake.sounds == fed);
 	}
-	CHECK(fake.sounds == fed);
 
 	/* only the positions tell that the device itself stood still, or that its clock is slow */
 	if (times)
 	{
 		fake.suspended = TRUE;
-		for (size_t x = 0; x < 3000 / WAVE_MS; x++)
+		for (size_t x = 0; x < 3000 / wave_ms; x++)
 		{
-			fake_run(WAVE_MS);
+			fake_run(wave_ms);
 			feed(1);
 			CHECK(queued_ms() <= most);
 		}
 		fake.suspended = FALSE;
 
 		fake.slower = 100;
-		for (size_t x = 0; x < 60000 / WAVE_MS; x++)
+		for (size_t x = 0; x < 60000 / wave_ms; x++)
 		{
-			fake_run(WAVE_MS);
+			fake_run(wave_ms);
 			feed(1);
-			CHECK(queued_ms() <= most + WAVE_MS);
+			CHECK(queued_ms() <= most + wave_ms);
 		}
 		fake.slower = 0;
 	}
@@ -452,7 +545,7 @@ static BOOL test_latency(UINT32 latency, BOOL times)
 	const size_t silence = fake.silence;
 	feed(1);
 	CHECK(fake.silence == silence + ahead * BYTES_PER_MS);
-	CHECK(queued_ms() == ahead + WAVE_MS);
+	CHECK(queued_ms() == ahead + wave_ms);
 
 	CHECK(told);
 
@@ -472,13 +565,18 @@ int TestRdpsndPulse(int argc, char* argv[])
 	if ((pulse_freerdp_rdpsnd_client_subsystem_entry(&entry) != CHANNEL_RC_OK) || !device)
 		return -1;
 
+	const size_t waves[] = { 20, MAX_WAVE_MS };
 	const UINT32 latencies[] = { 0, 40, 500 };
 	BOOL rc = TRUE;
-	for (size_t x = 0; x < ARRAYSIZE(latencies); x++)
+	for (size_t x = 0; x < ARRAYSIZE(waves) * ARRAYSIZE(latencies); x++)
 	{
-		if (!test_latency(latencies[x], TRUE))
+		const UINT32 latency = latencies[x % ARRAYSIZE(latencies)];
+		wave_ms = waves[x / ARRAYSIZE(latencies)];
+		if (!test_latency(latency, TRUE))
 			rc = FALSE;
-		if (!test_latency(latencies[x], FALSE))
+		if (!test_latency(latency, FALSE))
+			rc = FALSE;
+		if (!test_late_start(latency))
 			rc = FALSE;
 	}
 	device->Free(device);
