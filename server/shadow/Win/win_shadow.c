@@ -1057,6 +1057,10 @@ static int win_shadow_subsystem_start(rdpShadowSubsystem* arg)
 		return -1;
 	}
 
+#if defined(CHANNEL_CLIPRDR_SERVER)
+	win_shadow_cliprdr_log_mode();
+#endif
+
 	/* the picture works without the sound */
 	if (!win_shadow_audio_start(subsystem))
 		WLog_WARN(TAG, "audio: no capture thread: no sound");

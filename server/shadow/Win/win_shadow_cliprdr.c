@@ -71,6 +71,7 @@ typedef struct
 	CliprdrServerContext* ctx;
 	/* channel send function replaced by srv_monitor_ready */
 	psCliprdrMonitorReady sendMonitorReady;
+	BOOL withFiles; /* FALSE: text only, see clip_may_copy_files */
 
 	HANDLE thread;  /* clipboard watcher thread */
 	HWND hwnd;      /* message-only window owned by the thread */
@@ -396,7 +397,7 @@ static void announce_local(ShadowClip* clip)
 	BOOL hasText = FALSE;
 	BOOL hasFiles = FALSE;
 	hasText = IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(CF_TEXT);
-	hasFiles = IsClipboardFormatAvailable(CF_HDROP);
+	hasFiles = clip->withFiles && IsClipboardFormatAvailable(CF_HDROP);
 	if (hasFiles)
 		snapshot_remote_files(clip);
 	CloseClipboard();
@@ -828,7 +829,7 @@ static UINT srv_client_format_data_request(CliprdrServerContext* ctx,
 			}
 		}
 	}
-	else if (req->requestedFormatId == clip->fgdId)
+	else if (clip->withFiles && (req->requestedFormatId == clip->fgdId))
 	{
 		UINT32 len = 0;
 		BYTE* data = nullptr;
@@ -1135,6 +1136,34 @@ static BOOL clip_client_is_local(rdpShadowClient* client)
 	return local;
 }
 
+/* Files are read and written with the rights of this process. Started by the service it is
+ * LocalSystem, which may do what the user at the desktop may not: only text is copied then.
+ * An account that can't be told counts as LocalSystem. */
+WINPR_ATTR_NODISCARD
+static BOOL clip_may_copy_files(void)
+{
+	HANDLE token = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+		return FALSE;
+
+	union
+	{
+		TOKEN_USER user;
+		BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+	} info = { 0 };
+	DWORD size = 0;
+	const BOOL known = GetTokenInformation(token, TokenUser, &info, sizeof(info), &size);
+	CloseHandle(token);
+	return known && !IsWellKnownSid(info.user.User.Sid, WinLocalSystemSid);
+}
+
+void win_shadow_cliprdr_log_mode(void)
+{
+	if (!clip_may_copy_files())
+		WLog_INFO(TAG, "copy and paste: text only, no files, because the server runs as a service "
+		               "(as SYSTEM). Started by a user it copies files too");
+}
+
 int win_shadow_cliprdr_init(rdpShadowClient* client)
 {
 	WINPR_ASSERT(client);
@@ -1162,8 +1191,9 @@ int win_shadow_cliprdr_init(rdpShadowClient* client)
 	clip->ctx->custom = clip;
 	clip->ctx->rdpcontext = &client->context;
 	clip->ctx->useLongFormatNames = TRUE;
-	clip->ctx->streamFileClipEnabled = TRUE;
-	clip->ctx->hasHugeFileSupport = TRUE;
+	clip->withFiles = clip_may_copy_files();
+	clip->ctx->streamFileClipEnabled = clip->withFiles;
+	clip->ctx->hasHugeFileSupport = clip->withFiles;
 	clip->ctx->ClientCapabilities = srv_client_capabilities;
 	clip->sendMonitorReady = clip->ctx->MonitorReady;
 	clip->ctx->MonitorReady = srv_monitor_ready;
@@ -1189,7 +1219,7 @@ int win_shadow_cliprdr_init(rdpShadowClient* client)
 	 * race for it (deliberate last-writer-wins, see #13891). */
 	DWORD tl = 0;
 	tl = GetTempPathW(MAX_PATH, clip->stageDir);
-	if (tl && tl < MAX_PATH - 32)
+	if (clip->withFiles && tl && tl < MAX_PATH - 32)
 	{
 		WCHAR parent[MAX_PATH];
 		_snwprintf_s(parent, MAX_PATH, _TRUNCATE, L"%sfreerdp-shadow-clip", clip->stageDir);
@@ -1208,7 +1238,8 @@ int win_shadow_cliprdr_init(rdpShadowClient* client)
 		return -1;
 	}
 	clip->thread = CreateThread(nullptr, 0, clip_watch_thread, clip, 0, nullptr);
-	WLog_INFO(TAG, "cliprdr channel mounted (text+file sync enabled)");
+	WLog_INFO(TAG, "cliprdr channel mounted (%s)",
+	          clip->withFiles ? "text+file sync enabled" : "text only");
 	return 1;
 }
 
@@ -1267,6 +1298,10 @@ int win_shadow_cliprdr_init(rdpShadowClient* client)
 void win_shadow_cliprdr_uninit(rdpShadowClient* client)
 {
 	WINPR_ASSERT(client);
+}
+
+void win_shadow_cliprdr_log_mode(void)
+{
 }
 
 #endif /* CHANNEL_CLIPRDR_SERVER */

@@ -30,6 +30,9 @@ extern "C"
 	WINPR_ATTR_NODISCARD int win_shadow_cliprdr_init(rdpShadowClient* client);
 	void win_shadow_cliprdr_uninit(rdpShadowClient* client);
 
+	/* once, when the server starts: says if clients can only copy text */
+	void win_shadow_cliprdr_log_mode(void);
+
 #ifdef __cplusplus
 }
 #endif
