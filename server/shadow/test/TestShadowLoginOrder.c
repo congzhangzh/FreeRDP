@@ -70,10 +70,19 @@ WINPR_ATTR_NODISCARD
 static BOOL test_client_connect(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
                                 rdpShadowClient* client)
 {
-	(void)InterlockedIncrement(&s_connected);
 	if (made_channels(client, "after the login") == 4)
 		(void)InterlockedIncrement(&s_complete);
+	(void)InterlockedIncrement(&s_connected);
 	return FALSE;
+}
+
+/* a subsystem that can resize: only then the server makes the display channel */
+WINPR_ATTR_NODISCARD
+static BOOL test_client_resize(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
+                               WINPR_ATTR_UNUSED rdpShadowClient* client,
+                               WINPR_ATTR_UNUSED UINT32 width, WINPR_ATTR_UNUSED UINT32 height)
+{
+	return TRUE;
 }
 
 WINPR_ATTR_NODISCARD
@@ -94,6 +103,7 @@ static rdpShadowSubsystem* test_new(void)
 		return nullptr;
 	subsystem->Authenticate = test_authenticate;
 	subsystem->ClientConnect = test_client_connect;
+	subsystem->ClientResize = test_client_resize;
 	return subsystem;
 }
 
@@ -146,9 +156,10 @@ static int test_entry(RDP_SHADOW_ENTRY_POINTS* ep)
 	return 1;
 }
 
-/* the channels a real client joins; no plugin behind them is needed to have them made */
+/* the channels a real client joins; no plugin behind them is needed to have them made. Here, not
+ * in PreConnect: the list is emptied after it */
 WINPR_ATTR_NODISCARD
-static BOOL test_pre_connect(freerdp* instance)
+static BOOL test_load_channels(freerdp* instance)
 {
 	const char* names[] = { RDPSND_CHANNEL_NAME, CLIPRDR_SVC_CHANNEL_NAME, TEST_DRDYNVC };
 	rdpSettings* settings = instance->context->settings;
@@ -164,14 +175,24 @@ static BOOL test_pre_connect(freerdp* instance)
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL test_connect(UINT16 port, const char* password)
+static BOOL wait_for(volatile LONG* counter, LONG value)
+{
+	const UINT64 end = GetTickCount64() + 20000;
+	while ((InterlockedCompareExchange(counter, 0, 0) < value) && (GetTickCount64() < end))
+		Sleep(10);
+	return InterlockedCompareExchange(counter, 0, 0) == value;
+}
+
+/* connects, and stays until the server has done what \b counter counts */
+WINPR_ATTR_NODISCARD
+static BOOL test_connect(UINT16 port, const char* password, volatile LONG* counter, LONG value)
 {
 	BOOL rc = FALSE;
 	freerdp* instance = freerdp_new();
 	if (!instance)
 		return FALSE;
 	instance->ContextSize = sizeof(rdpContext);
-	instance->PreConnect = test_pre_connect;
+	instance->LoadChannels = test_load_channels;
 	if (!freerdp_context_new(instance))
 	{
 		freerdp_free(instance);
@@ -189,26 +210,18 @@ static BOOL test_connect(UINT16 port, const char* password)
 	    freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, FALSE) &&
 	    freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, FALSE) &&
 	    freerdp_settings_set_bool(settings, FreeRDP_SupportDynamicChannels, TRUE) &&
+	    freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, TRUE) &&
 	    freerdp_settings_set_bool(settings, FreeRDP_DeactivateClientDecoding, TRUE))
 	{
 		/* the server ends both kinds of connection, so what the client makes of it is not asked */
 		(void)freerdp_connect(instance);
+		rc = wait_for(counter, value);
 		(void)freerdp_disconnect(instance);
-		rc = TRUE;
 	}
 
 	freerdp_context_free(instance);
 	freerdp_free(instance);
 	return rc;
-}
-
-WINPR_ATTR_NODISCARD
-static BOOL wait_for(volatile LONG* counter, LONG value)
-{
-	const UINT64 end = GetTickCount64() + 20000;
-	while ((InterlockedCompareExchange(counter, 0, 0) < value) && (GetTickCount64() < end))
-		Sleep(10);
-	return InterlockedCompareExchange(counter, 0, 0) == value;
 }
 
 /* a port of 127.0.0.1 nobody uses now */
@@ -268,12 +281,12 @@ int TestShadowLoginOrder(int argc, char* argv[])
 		goto uninit;
 	}
 
-	if (!test_connect(port, "wrong-password") || !wait_for(&s_asked, 1))
+	if (!test_connect(port, "wrong-password", &s_asked, 1))
 	{
 		(void)fprintf(stderr, "the wrong password was not checked\n");
 		goto uninit;
 	}
-	if (!test_connect(port, TEST_PASSWORD) || !wait_for(&s_asked, 2) || !wait_for(&s_connected, 1))
+	if (!test_connect(port, TEST_PASSWORD, &s_connected, 1) || !wait_for(&s_asked, 2))
 	{
 		(void)fprintf(stderr, "the right password did not get in\n");
 		goto uninit;
