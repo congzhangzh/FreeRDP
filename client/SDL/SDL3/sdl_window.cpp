@@ -26,6 +26,7 @@
 #include "sdl_utils.hpp"
 #include "sdl_overlay.hpp"
 #include "sdl_topbar.hpp"
+#include "sdl_panel.hpp"
 #include "sdl_probe_events.hpp"
 #include "sdl_stall.hpp"
 #include "sdl_win32_ime.hpp"
@@ -165,11 +166,12 @@ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
       _pointer(std::exchange(other._pointer, {})), _renderer(other._renderer),
       _renderTarget(other._renderTarget), _gdiTexture(other._gdiTexture),
       _overlayPainter(std::move(other._overlayPainter)), _topBar(other._topBar),
-      _barsWindow(other._barsWindow), _topBarPainter(std::move(other._topBarPainter)),
-      _gdiTextureW(other._gdiTextureW), _gdiTextureH(other._gdiTextureH),
-      _initialW(other._initialW), _initialH(other._initialH), _displayID(other._displayID),
-      _offset_x(other._offset_x), _offset_y(other._offset_y), _monitor(other._monitor),
-      _serverSource(other._serverSource), _ownSource(other._ownSource),
+      _panel(other._panel), _barsWindow(other._barsWindow),
+      _topBarPainter(std::move(other._topBarPainter)),
+      _panelPainter(std::move(other._panelPainter)), _gdiTextureW(other._gdiTextureW),
+      _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
+      _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
+      _monitor(other._monitor), _serverSource(other._serverSource), _ownSource(other._ownSource),
       _serverClear(other._serverClear), _parked(other._parked), _closed(other._closed)
 {
 	other._videoOverlays.clear();
@@ -188,6 +190,7 @@ SdlWindow::~SdlWindow()
 	/* its text lives in the renderer */
 	_overlayPainter.reset();
 	_topBarPainter.reset();
+	_panelPainter.reset();
 	if (_gdiTexture)
 		SDL_DestroyTexture(_gdiTexture);
 	if (_renderTarget)
@@ -1030,7 +1033,7 @@ void SdlWindow::updateSurface(const SdlOverlay* overlay)
 	if (overlay && overlay->visible())
 		drawOverlay(*overlay);
 	/* the bar over the overlay: it is what the user reaches for */
-	if (_topBar)
+	if (_topBar || _panel)
 		drawTopBar();
 	const sdl::stall::Step step("presenting");
 	if (!SDL_RenderPresent(_renderer))
@@ -1149,9 +1152,15 @@ void SdlWindow::setTopBar(sdl::topbar::TopBar* bar, bool barsWindow)
 	_barsWindow = barsWindow && bar;
 }
 
+void SdlWindow::setPanel(sdl::panel::Panel* panel, bool panelsWindow)
+{
+	_panel = panel;
+	_barsWindow = panelsWindow && panel;
+}
+
 bool SdlWindow::hasTopBar() const
 {
-	return _topBar != nullptr;
+	return (_topBar != nullptr) || (_panel != nullptr);
 }
 
 bool SdlWindow::barsWindow() const
@@ -1161,7 +1170,7 @@ bool SdlWindow::barsWindow() const
 
 void SdlWindow::drawTopBar()
 {
-	if (!_topBarPainter)
+	if (_topBar && !_topBarPainter)
 		_topBarPainter = std::make_unique<SdlTopBarPainter>(_renderer);
 
 	int w = 0;
@@ -1176,6 +1185,7 @@ void SdlWindow::drawTopBar()
 	float left = 0.0F;
 	float top = 0.0F;
 	float right = 0.0F;
+	float bottom = 0.0F;
 	SDL_Rect safe = {};
 	int pw = 0;
 	int ph = 0;
@@ -1185,6 +1195,23 @@ void SdlWindow::drawTopBar()
 		left = static_cast<float>(safe.x) * k;
 		top = static_cast<float>(safe.y) * k;
 		right = static_cast<float>(pw - safe.x - safe.w) * k;
+		bottom = static_cast<float>(ph - safe.y - safe.h) * k;
+	}
+	if (_panel)
+	{
+		if (!_panelPainter)
+			_panelPainter = std::make_unique<SdlPanelPainter>(_renderer);
+		sdl::panel::Frame frame;
+		frame.width = static_cast<float>(w);
+		frame.height = static_cast<float>(h);
+		frame.scale = SDL_GetWindowDisplayScale(_window);
+		frame.touch = sdl::hidpi::onMobile;
+		frame.left = left;
+		frame.top = top;
+		frame.right = right;
+		frame.bottom = bottom;
+		_panelPainter->draw(*_panel, frame);
+		return;
 	}
 	_topBarPainter->draw(*_topBar, w, h, SDL_GetWindowDisplayScale(_window), left, top, right);
 }

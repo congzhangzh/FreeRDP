@@ -36,7 +36,12 @@
 
 class SdlOverlay;
 class SdlOverlayPainter;
+class SdlPanelPainter;
 class SdlTopBarPainter;
+namespace sdl::panel
+{
+	class Panel;
+}
 namespace sdl::topbar
 {
 	class TopBar;
@@ -181,6 +186,9 @@ class SdlWindow
 	/** The top bar; barsWindow: the window the pointer is in, which draws the bar itself (every
 	 * other window draws its own handle) */
 	void setTopBar(sdl::topbar::TopBar* bar, bool barsWindow);
+	/** The round button and its panel, which take the bar's place (sdl_panel_model.hpp) */
+	void setPanel(sdl::panel::Panel* panel, bool panelsWindow);
+	/** The bar or the panel */
 	[[nodiscard]] bool hasTopBar() const;
 	[[nodiscard]] bool barsWindow() const;
 
@@ -258,8 +266,10 @@ class SdlWindow
 	std::unique_ptr<SdlOverlayPainter> _overlayPainter;
 	/* the context's, while the pointer is in this window; drawn over everything */
 	sdl::topbar::TopBar* _topBar = nullptr;
+	sdl::panel::Panel* _panel = nullptr;
 	bool _barsWindow = false;
 	std::unique_ptr<SdlTopBarPainter> _topBarPainter;
+	std::unique_ptr<SdlPanelPainter> _panelPainter;
 	int _gdiTextureW = 0;
 	int _gdiTextureH = 0;
 	int _initialW = 0;

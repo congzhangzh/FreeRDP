@@ -1,0 +1,391 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * SDL Client: the round button and its panel, drawn
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <algorithm>
+#include <cmath>
+#include <tuple>
+
+#include <freerdp/log.h>
+
+#include "sdl_panel.hpp"
+#include "dialogs/res/sdl3_resource_manager.hpp"
+
+#define TAG CLIENT_TAG("SDL.panel")
+
+using sdl::panel::Cell;
+using sdl::panel::Kind;
+using sdl::panel::Rect;
+
+namespace
+{
+	/* points */
+	constexpr float textSize = 13.0F;
+	constexpr float lineHeight = 19.0F;
+	constexpr float corner = 12.0F;
+	constexpr float cellCorner = 7.0F;
+	constexpr float cellPad = 10.0F;
+	/* the texts kept: the panel's words in one language and a few live lines */
+	constexpr size_t keptTexts = 128;
+} // namespace
+
+struct SdlPanelPainter::Colours
+{
+	SDL_Color back;
+	SDL_Color text;
+	SDL_Color heading;
+	SDL_Color grey;
+	SDL_Color cell;
+	SDL_Color hover;
+	SDL_Color chosen;
+	SDL_Color danger;
+	SDL_Color onColour; /**< text on chosen and danger */
+	SDL_Color focus;
+	SDL_Color edge;
+};
+
+SdlPanelPainter::SdlPanelPainter(SDL_Renderer* renderer)
+    : _renderer(renderer), _engine(TTF_CreateRendererTextEngine(renderer))
+{
+	if (!_engine)
+		WLog_WARN(TAG, "TTF_CreateRendererTextEngine: %s", SDL_GetError());
+}
+
+SdlPanelPainter::~SdlPanelPainter()
+{
+	clear();
+	for (auto& entry : _discs)
+		SDL_DestroyTexture(entry.second);
+	if (_font)
+		TTF_CloseFont(_font);
+	if (_engine)
+		TTF_DestroyRendererTextEngine(_engine);
+}
+
+void SdlPanelPainter::clear()
+{
+	for (auto& entry : _texts)
+		TTF_DestroyText(entry.second);
+	_texts.clear();
+	_widths.clear();
+}
+
+bool SdlPanelPainter::ready(float scale)
+{
+	if (!_engine)
+		return false;
+	if (!_font)
+	{
+		auto* ops = SDL3ResourceManager::get(SDLResourceManager::typeFonts(),
+		                                     "OpenSans-VariableFont_wdth,wght.ttf");
+		if (!ops)
+			return false;
+		_font = TTF_OpenFontIO(ops, true, textSize * scale);
+		if (!_font)
+		{
+			WLog_WARN(TAG, "TTF_OpenFontIO: %s", SDL_GetError());
+			return false;
+		}
+		_scale = scale;
+	}
+	if (std::fabs(scale - _scale) > 0.001F)
+	{
+		clear();
+		std::ignore = TTF_SetFontSize(_font, textSize * scale);
+		_scale = scale;
+	}
+	return true;
+}
+
+TTF_Text* SdlPanelPainter::text(const std::string& value)
+{
+	const auto have = _texts.find(value);
+	if (have != _texts.end())
+		return have->second;
+	if (_texts.size() >= keptTexts)
+		clear();
+	auto* made = TTF_CreateText(_engine, _font, value.c_str(), 0);
+	if (made)
+		_texts.emplace(value, made);
+	return made;
+}
+
+float SdlPanelPainter::measure(const std::string& value)
+{
+	const auto have = _widths.find(value);
+	if (have != _widths.end())
+		return have->second;
+	if (_widths.size() >= 1024)
+		_widths.clear();
+	int w = 0;
+	int h = 0;
+	if (!TTF_GetStringSize(_font, value.c_str(), 0, &w, &h))
+		w = 0;
+	_widths.emplace(value, static_cast<float>(w));
+	return static_cast<float>(w);
+}
+
+SDL_Texture* SdlPanelPainter::disc(int radius, int thick)
+{
+	const auto key = std::make_pair(radius, thick);
+	const auto have = _discs.find(key);
+	if (have != _discs.end())
+		return have->second;
+	const int size = radius * 2;
+	SDL_Texture* made = nullptr;
+	if (auto* surface = SDL_CreateSurface(size, size, SDL_PIXELFORMAT_RGBA32))
+	{
+		const auto r = static_cast<float>(radius);
+		for (int y = 0; y < size; y++)
+		{
+			auto* row =
+			    static_cast<Uint8*>(surface->pixels) + (static_cast<ptrdiff_t>(y) * surface->pitch);
+			for (int x = 0; x < size; x++)
+			{
+				const float far =
+				    std::hypot(static_cast<float>(x) + 0.5F - r, static_cast<float>(y) + 0.5F - r);
+				float cover = std::clamp(r - far + 0.5F, 0.0F, 1.0F);
+				if (thick > 0)
+					cover *= std::clamp(far - (r - static_cast<float>(thick)) + 0.5F, 0.0F, 1.0F);
+				auto* pixel = row + (static_cast<ptrdiff_t>(x) * 4);
+				pixel[0] = pixel[1] = pixel[2] = 0xFF;
+				pixel[3] = static_cast<Uint8>(std::lround(cover * 255.0F));
+			}
+		}
+		made = SDL_CreateTextureFromSurface(_renderer, surface);
+		SDL_DestroySurface(surface);
+	}
+	if (made)
+		std::ignore = SDL_SetTextureBlendMode(made, SDL_BLENDMODE_BLEND);
+	_discs.emplace(key, made);
+	return made;
+}
+
+/* a rectangle with round corners, filled or as an outline: four quarters of a disc, and what is
+ * between them, nothing twice (the colours are not opaque) */
+void SdlPanelPainter::round(const Rect& r, float radius, SDL_Color c, float thick)
+{
+	const float k = std::floor(std::min({ radius, r.w / 2.0F, r.h / 2.0F }));
+	if ((k < 1.0F) || (c.a == 0))
+		return;
+	const float t = (thick > 0.0F) ? std::clamp(std::round(thick), 1.0F, k) : k;
+	auto* texture = disc(static_cast<int>(k), (thick > 0.0F) ? static_cast<int>(t) : 0);
+	if (!texture)
+		return;
+	std::ignore = SDL_SetTextureColorMod(texture, c.r, c.g, c.b);
+	std::ignore = SDL_SetTextureAlphaMod(texture, c.a);
+	const float right = r.x + r.w - k;
+	const float low = r.y + r.h - k;
+	for (const auto& [sx, sy, x, y] :
+	     { std::make_tuple(0.0F, 0.0F, r.x, r.y), std::make_tuple(k, 0.0F, right, r.y),
+	       std::make_tuple(0.0F, k, r.x, low), std::make_tuple(k, k, right, low) })
+	{
+		const SDL_FRect from = { sx, sy, k, k };
+		const SDL_FRect to = { x, y, k, k };
+		std::ignore = SDL_RenderTexture(_renderer, texture, &from, &to);
+	}
+	const float across = r.w - (2.0F * k);
+	const float down = r.h - (2.0F * k);
+	std::vector<SDL_FRect> rest = { { r.x + k, r.y, across, t },
+		                            { r.x + k, r.y + r.h - t, across, t },
+		                            { r.x, r.y + k, t, down },
+		                            { r.x + r.w - t, r.y + k, t, down } };
+	if (thick <= 0.0F)
+		rest.push_back({ r.x + k, r.y + k, across, down });
+	std::ignore = SDL_SetRenderDrawColor(_renderer, c.r, c.g, c.b, c.a);
+	for (const auto& part : rest)
+	{
+		if ((part.w > 0.0F) && (part.h > 0.0F))
+			std::ignore = SDL_RenderFillRect(_renderer, &part);
+	}
+}
+
+void SdlPanelPainter::write(const std::string& value, float x, float y, SDL_Color c)
+{
+	auto* t = text(value);
+	if (!t)
+		return;
+	std::ignore = TTF_SetTextColor(t, c.r, c.g, c.b, c.a);
+	const auto high = static_cast<float>(TTF_GetFontHeight(_font));
+	/* whole pixels: text between two of them blurs */
+	std::ignore = TTF_DrawRendererText(t, std::round(x),
+	                                   std::round(y + (((lineHeight * _scale) - high) / 2.0F)));
+}
+
+void SdlPanelPainter::drawButton(const sdl::panel::Panel& panel, const Colours& colours)
+{
+	const auto r = panel.button();
+	const auto dim = [&](SDL_Color c)
+	{
+		if (panel.faded())
+			c.a = static_cast<Uint8>(c.a / 3);
+		return c;
+	};
+	const float radius = r.w / 2.0F;
+	round(r, radius, dim(colours.back));
+	round(r, radius, dim(colours.edge), 1.5F * _scale);
+	/* three lines: a list to open */
+	const float w = std::round(r.w * 0.40F);
+	const float h = std::max(1.0F, std::round(2.0F * _scale));
+	const float step = std::round(r.h * 0.14F);
+	const auto c = dim(colours.text);
+	std::ignore = SDL_SetRenderDrawColor(_renderer, c.r, c.g, c.b, c.a);
+	for (const float at : { -step, 0.0F, step })
+	{
+		const SDL_FRect line = { std::round(r.x + ((r.w - w) / 2.0F)),
+			                     std::round(r.y + ((r.h - h) / 2.0F) + at), w, h };
+		std::ignore = SDL_RenderFillRect(_renderer, &line);
+	}
+}
+
+void SdlPanelPainter::drawCells(const sdl::panel::Panel& panel, const Colours& colours)
+{
+	const auto box = panel.box();
+	round(box, corner * _scale, colours.back);
+	round(box, corner * _scale, colours.edge, _scale);
+
+	const float line = std::round(lineHeight * _scale);
+	const float pad = std::round(cellPad * _scale);
+	const auto edge = static_cast<int>(std::ceil(_scale));
+	const SDL_Rect clip = { static_cast<int>(box.x), static_cast<int>(box.y) + edge,
+		                    static_cast<int>(box.w), static_cast<int>(box.h) - (2 * edge) };
+	std::ignore = SDL_SetRenderClipRect(_renderer, &clip);
+	for (size_t i = 0; i < panel.cells().size(); i++)
+	{
+		const Cell& cell = panel.cells().at(i);
+		const auto& r = cell.rect;
+		if ((r.y + r.h < box.y) || (r.y > box.y + box.h))
+			continue;
+		auto colour = colours.text;
+		const bool press = cell.kind == Kind::Press;
+		if (press)
+		{
+			round(r, cellCorner * _scale,
+			      cell.danger ? colours.danger : (cell.on ? colours.chosen : colours.cell));
+			if (cell.danger || cell.on)
+				colour = colours.onColour;
+			if (!cell.enabled)
+				colour = colours.grey;
+			else if (panel.hovered() == i)
+				round(r, cellCorner * _scale, colours.hover);
+			if (panel.focused() == i)
+				round(r, cellCorner * _scale, colours.focus, 2.0F * _scale);
+		}
+		else if (cell.kind != Kind::Words)
+			colour = colours.heading;
+
+		float y = r.y + std::floor((r.h - (static_cast<float>(cell.lines.size()) * line)) / 2.0F);
+		if (!cell.state.empty())
+			write(cell.state, r.x + r.w - pad - measure(cell.state),
+			      r.y + std::floor((r.h - line) / 2.0F), colour);
+		for (const auto& value : cell.lines)
+		{
+			float x = r.x;
+			if (press)
+				x += cell.state.empty() ? ((r.w - measure(value)) / 2.0F) : pad;
+			write(value, x, y, colour);
+			y += line;
+		}
+	}
+	std::ignore = SDL_SetRenderClipRect(_renderer, nullptr);
+	const auto mark = panel.scrollMark();
+	if (mark.h > 0.0F)
+		round(mark, mark.w / 2.0F, colours.grey);
+}
+
+void SdlPanelPainter::drawNote(const sdl::panel::Panel& panel, const Colours& colours)
+{
+	if (panel.noteLines().empty())
+		return;
+	const auto r = panel.noteRect();
+	round(r, cellCorner * _scale, colours.back);
+	round(r, cellCorner * _scale, colours.edge, _scale);
+	const float line = std::round(lineHeight * _scale);
+	float y =
+	    r.y + std::floor((r.h - (static_cast<float>(panel.noteLines().size()) * line)) / 2.0F);
+	for (const auto& value : panel.noteLines())
+	{
+		write(value, r.x + ((r.w - measure(value)) / 2.0F), y, colours.text);
+		y += line;
+	}
+}
+
+void SdlPanelPainter::logPlaces(const sdl::panel::Panel& panel)
+{
+	/* DEBUG, once per change: where everything is, for tests that press it */
+	if (!WLog_IsLevelActive(WLog_Get(TAG), WLOG_DEBUG))
+		return;
+	const auto middle = [](const Rect& r)
+	{
+		return std::to_string(static_cast<int>(r.x + (r.w / 2.0F))) + "," +
+		       std::to_string(static_cast<int>(r.y + (r.h / 2.0F)));
+	};
+	std::string now = "button " + std::string(panel.hidden() ? "hidden" : "at ") +
+	                  (panel.hidden() ? "" : middle(panel.button())) + "\n";
+	for (const auto& cell : panel.cells())
+	{
+		if (cell.kind != Kind::Press)
+			continue;
+		now += "row \"";
+		for (const auto& line : cell.lines)
+			now += line;
+		now += "\" at " + middle(cell.rect) + (cell.on ? " on" : "") +
+		       (cell.enabled ? "" : " grey") + "\n";
+	}
+	if (now == _logged)
+		return;
+	_logged = now;
+	size_t start = 0;
+	for (auto end = now.find('\n'); end != std::string::npos; end = now.find('\n', start))
+	{
+		WLog_DBG(TAG, "panel %s", now.substr(start, end - start).c_str());
+		start = end + 1;
+	}
+}
+
+void SdlPanelPainter::draw(sdl::panel::Panel& panel, const sdl::panel::Frame& frame)
+{
+	if ((frame.scale <= 0.0F) || (frame.width <= 0.0F) || (frame.height <= 0.0F) ||
+	    !ready(frame.scale))
+		return;
+	panel.setFrame(frame);
+	panel.layout([this](const std::string& value) { return measure(value); });
+	logPlaces(panel);
+
+	static constexpr Colours colours = { { 0x1C, 0x1F, 0x24, 0xF4 }, { 0xF2, 0xF2, 0xF4, 0xFF },
+		                                 { 0x9D, 0xA6, 0xB4, 0xFF }, { 0x80, 0x86, 0x90, 0xFF },
+		                                 { 0xFF, 0xFF, 0xFF, 0x18 }, { 0xFF, 0xFF, 0xFF, 0x22 },
+		                                 { 0x1F, 0x5F, 0xB0, 0xFF }, { 0xB3, 0x26, 0x26, 0xFF },
+		                                 { 0xFF, 0xFF, 0xFF, 0xFF }, { 0x6A, 0xB8, 0xFF, 0xFF },
+		                                 { 0xFF, 0xFF, 0xFF, 0x50 } };
+	SDL_BlendMode mode = SDL_BLENDMODE_NONE;
+	Uint8 r = 0;
+	Uint8 g = 0;
+	Uint8 b = 0;
+	Uint8 a = 0;
+	std::ignore = SDL_GetRenderDrawBlendMode(_renderer, &mode);
+	std::ignore = SDL_GetRenderDrawColor(_renderer, &r, &g, &b, &a);
+	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, SDL_BLENDMODE_BLEND);
+	if (!panel.hidden())
+		drawButton(panel, colours);
+	drawNote(panel, colours);
+	if (panel.open())
+		drawCells(panel, colours);
+	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, mode);
+	std::ignore = SDL_SetRenderDrawColor(_renderer, r, g, b, a);
+}

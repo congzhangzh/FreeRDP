@@ -67,6 +67,8 @@ set(SRCS
     sdl_grab_model.cpp
     sdl_panel_model.hpp
     sdl_panel_model.cpp
+    sdl_panel.hpp
+    sdl_panel.cpp
     sdl_slow_link.hpp
     sdl_screens_answer.hpp
     sdl_topbar_model.hpp
