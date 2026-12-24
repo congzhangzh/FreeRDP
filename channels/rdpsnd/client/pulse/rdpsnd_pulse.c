@@ -54,6 +54,17 @@
  * than a second to wake up, and libpulse may hear of it 1.5 s later. */
 #define PULSE_WAKE_UP_MS 5000
 
+/* So much of the first sound is played whole, however late the device woke up: a message tone, an
+ * alarm. A longer one is caught up with after it. */
+#define PULSE_WHOLE_SOUND_MS 3000
+
+/* A device that takes the sound at once is not this late. More than this and the latency would be
+ * noticed. */
+#define PULSE_LATE_START_MS 100
+
+/* a pause within a sound; more silence than this is skipped to catch up */
+#define PULSE_PAUSE_MS 500
+
 typedef struct
 {
 	rdpsndDevicePlugin device;
@@ -70,9 +81,11 @@ typedef struct
 	time_t reconnect_delay_seconds;
 	time_t reconnect_time;
 	UINT64 play_end; /* microsecond tick count when the queued audio has been played */
-	UINT64 start;    /* microsecond tick count when the stream last started from empty */
+	UINT64 awake;    /* microsecond tick count from which on the device is awake for sure */
 	UINT64 on_time;  /* like play_end, for a device that takes the audio from the start on */
 	UINT64 stood;    /* microseconds the device took nothing after the start */
+	UINT64 sounding; /* microseconds of sound since the stream started from empty */
+	UINT64 silent;   /* microseconds of silence since it was last heard */
 	BOOL overrun;    /* too much was queued, waves are skipped until it is the latency again */
 } rdpsndPulsePlugin;
 
@@ -405,9 +418,11 @@ static BOOL rdpsnd_pulse_open_stream(rdpsndDevicePlugin* device)
 	WINPR_ASSERT(pulse);
 
 	pulse->play_end = 0; /* a new stream starts empty */
-	pulse->start = 0;
+	pulse->awake = 0;
 	pulse->on_time = 0;
 	pulse->stood = 0;
+	pulse->sounding = 0;
+	pulse->silent = 0;
 	pulse->overrun = FALSE;
 	if (pa_sample_spec_valid(&pulse->sample_spec) == 0)
 	{
@@ -764,6 +779,30 @@ static BOOL rdpsnd_pulse_ran_dry(rdpsndPulsePlugin* pulse, UINT64 now, UINT64 qu
 	return FALSE;
 }
 
+/* whether nothing can be heard: servers send silence too, and what a codec makes of it is not
+ * always zero */
+WINPR_ATTR_NODISCARD
+static BOOL rdpsnd_pulse_is_silence(const rdpsndPulsePlugin* pulse, const BYTE* data, size_t size)
+{
+	if (pulse->sample_spec.format == PA_SAMPLE_U8)
+	{
+		for (size_t x = 0; x < size; x++)
+		{
+			if (data[x] != 0x80)
+				return FALSE;
+		}
+		return TRUE;
+	}
+
+	for (size_t x = 0; x + 1 < size; x += 2)
+	{
+		const INT16 sample = winpr_Data_Get_INT16(&data[x]);
+		if ((sample > 8) || (sample < -8))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 WINPR_ATTR_NODISCARD
 static UINT rdpsnd_pulse_play(rdpsndDevicePlugin* device, const BYTE* data, size_t size)
 {
@@ -801,18 +840,17 @@ static UINT rdpsnd_pulse_play(rdpsndDevicePlugin* device, const BYTE* data, size
 		                        pa_usec_to_bytes(1000ULL * ms, &pulse->sample_spec)))
 			WLog_WARN(TAG, "rdpsnd_pulse_write failed");
 		pulse->play_end = now + 1000ULL * ms;
-		pulse->start = now;
+		pulse->awake = now + 1000ULL * PULSE_WAKE_UP_MS;
 		pulse->on_time = pulse->play_end;
 		pulse->stood = 0;
+		pulse->sounding = 0;
 	}
 
 	/* A device that was asleep takes nothing until it has woken up, more than a second with
-	 * PulseAudio. The sound that came in meanwhile is late, but it may be all there is, as a
-	 * message tone: it is not skipped. After a network stall the device is awake, it takes the
-	 * burst at once. */
+	 * PulseAudio. After a network stall the device is awake, it takes the burst at once. */
 	if (pulse->on_time < now)
 		pulse->on_time = now;
-	if (now - pulse->start < 1000ULL * PULSE_WAKE_UP_MS)
+	if (now < pulse->awake)
 	{
 		const UINT64 expected = pulse->on_time - now;
 		pulse->stood = (queued > expected) ? queued - expected : 0;
@@ -825,11 +863,36 @@ static UINT rdpsnd_pulse_play(rdpsndDevicePlugin* device, const BYTE* data, size
 	 * would skip again. The last wave that keeps the latency queued is played, so the queue
 	 * does not run dry. */
 	const pa_usec_t duration = pa_bytes_to_usec(size, &pulse->sample_spec);
-	const UINT64 enough = duration + 1000ULL * ms + pulse->stood;
-	if (queued > enough + 1000ULL * PULSE_OVERRUN_SLACK_MS)
+	const BOOL paused = pulse->silent > 1000ULL * PULSE_PAUSE_MS;
+	if (!rdpsnd_pulse_is_silence(pulse, data, size))
+	{
+		if (paused)
+			pulse->overrun = FALSE; /* that was silence, this is not */
+		pulse->sounding += duration;
+		pulse->silent = 0;
+	}
+	else
+		pulse->silent += duration;
+
+	/* What came in while the device woke up is late, but it may be all there is, as a message
+	 * tone: the first sound is not skipped for it. Silence is, and a sound that goes on. */
+	const BOOL whole = (pulse->sounding > 0) &&
+	                   (pulse->sounding <= 1000ULL * PULSE_WHOLE_SOUND_MS) &&
+	                   (pulse->silent <= 1000ULL * PULSE_PAUSE_MS);
+	const BOOL late = !whole && (pulse->stood > 1000ULL * PULSE_LATE_START_MS);
+	const UINT64 enough = duration + 1000ULL * ms + (whole ? pulse->stood : 0);
+	if (queued > enough + (late ? 0 : 1000ULL * PULSE_OVERRUN_SLACK_MS))
 		pulse->overrun = TRUE;
 	else if (queued < enough)
+	{
+		if (pulse->overrun && !whole)
+		{
+			/* the late start is made up for */
+			pulse->stood = 0;
+			pulse->awake = 0;
+		}
 		pulse->overrun = FALSE;
+	}
 
 	if (pulse->overrun)
 		WLog_DBG(TAG, "%" PRIu64 " ms queued, dropping %" PRIu64 " ms", queued / 1000,

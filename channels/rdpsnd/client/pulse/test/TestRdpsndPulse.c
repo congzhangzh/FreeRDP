@@ -9,6 +9,7 @@
 
 #define BYTES_PER_MS 192
 #define MAX_WAVE_MS 50
+#define SERVER_SILENCE 7 /* silence as a server sends it, not quite zero */
 
 typedef struct
 {
@@ -16,7 +17,7 @@ typedef struct
 	int64_t queue;  /* bytes the server was given */
 	int64_t played; /* bytes the device has taken */
 	size_t sounds;  /* waves written, as opposed to silence */
-	size_t silence; /* bytes of silence, a long one is written in pieces */
+	size_t silence; /* bytes of the client's own silence, a long one is written in pieces */
 	size_t skips;   /* how often waves were skipped, those in a row count once */
 	BOOL skipping;
 	BOOL running;    /* the device takes sound */
@@ -260,10 +261,11 @@ static int fake_stream_write(pa_stream* s, const void* data, size_t size, pa_fre
 	(void)cb;
 	(void)offset;
 	(void)seek;
-	if (*(const BYTE*)data == 0)
-		fake.silence += size;
-	else
+	const BYTE* bytes = data;
+	if (bytes[0] != 0)
 		fake.sounds++;
+	else if ((size < 3) || (bytes[2] != SERVER_SILENCE))
+		fake.silence += size;
 	fake.queue += (int64_t)size;
 	fake.info.write_index += (int64_t)size; /* as libpulse does, without asking the server */
 	return 0;
@@ -380,24 +382,43 @@ static const AUDIO_FORMAT format = { .wFormatTag = WAVE_FORMAT_PCM,
 	                                 .nBlockAlign = 4,
 	                                 .wBitsPerSample = 16 };
 
-/* the device is asleep when the sound starts, in a new stream or after a minute of silence, and
- * takes nothing for 1.4 s. The sound of that time may be all there is, as a message tone: nothing
- * of it is skipped, whether the positions are told meanwhile or are as old as they can be. It stays
- * late then, but a network stall adds nothing to it. */
-static BOOL test_asleep(UINT32 latency, BOOL silence, BOOL old)
+static void feed_silence(void)
+{
+	static BYTE wave[MAX_WAVE_MS * BYTES_PER_MS];
+	for (size_t x = 0; x < sizeof(wave); x += 4)
+		wave[x + 2] = SERVER_SILENCE;
+	(void)device->Play(device, wave, wave_ms * BYTES_PER_MS);
+}
+
+typedef struct
+{
+	size_t wake;   /* ms the device takes nothing */
+	size_t before; /* ms of silence the server sends in front, while the device is asleep already */
+	size_t sound;  /* ms */
+	BOOL silence;  /* the server sends silence behind it, else nothing */
+	BOOL again;    /* not a new stream: it was used, then nothing came for a minute */
+	BOOL old;      /* the positions are as old as they can be */
+} ASLEEP;
+
+/* The device is asleep when the sound starts and takes nothing for a while. A sound of up to 3 s is
+ * played whole, late. A longer one is skipped once, not in its first 3 s and by no more than it is
+ * late, and is in time from its 5th second on. A sound that is not late is not skipped at all. The
+ * sound after it is in time and whole. */
+static BOOL test_asleep(UINT32 latency, const ASLEEP* c)
 {
 	const BOOL times = TRUE;
 	const size_t ahead = (latency > 0) ? latency : DEFAULT_LATENCY_MS;
-	const size_t wake = 1400;
-	const size_t blind = old ? 1500 : 0; /* after the device woke up */
-	const size_t late = 1000 / wave_ms;
+	const size_t wake = c->wake;
+	const size_t blind = c->old ? 1500 : 0; /* after the device woke up */
+	/* awake, or the silence in front was all it took */
+	const BOOL inTime = (wake == 0) || (c->before >= 2 * wake + blind);
 
 	memset(&fake, 0, sizeof(fake));
 	fake.now = 1000000;
 	fake.tellsTimes = times;
 	fake_tell();
 	CHECK(device->Open(device, &format, latency));
-	if (silence)
+	if (c->again)
 	{
 		for (size_t x = 0; x < 5000 / wave_ms; x++)
 		{
@@ -408,57 +429,278 @@ static BOOL test_asleep(UINT32 latency, BOOL silence, BOOL old)
 	}
 	CHECK(queued_ms() == 0);
 
-	fake.suspended = TRUE;
-	if (old)
+	fake.suspended = (wake > 0);
+	if (c->old)
 	{
 		fake.silent = TRUE;
 		fake.info.playing = 1; /* the last the client heard: it plays */
 		fake.told = fake.now;
 	}
-	const size_t before = fake.silence;
+
+	const size_t sounds = fake.sounds;
+	const size_t silence = fake.silence;
 	size_t most = 0;
-	for (size_t ms = 0; ms < 20000; ms += wave_ms)
+	size_t late = 0; /* when the skip began */
+	for (size_t ms = 0; ms < c->before + c->sound + 10000; ms += wave_ms)
 	{
 		if (ms >= wake)
 			fake.suspended = FALSE;
 		if (ms >= wake + blind)
 			fake.silent = FALSE;
-		feed(1);
-		CHECK(fake.skips == 0);
+		if (ms < c->before)
+			feed_silence();
+		else if (ms < c->before + c->sound)
+		{
+			const size_t since = ms - c->before;
+			feed(1);
+			if ((fake.skips > 0) && (late == 0))
+			{
+				CHECK(queued_ms() > ahead);
+				late = queued_ms() - ahead;
+			}
+			/* only in front of the first wave, it never runs dry after that */
+			CHECK(fake.silence == silence + ahead * BYTES_PER_MS);
+			if (since < 3000)
+				CHECK(fake.skips == 0);
+			if (inTime)
+			{
+				CHECK(fake.skips == 0);
+				CHECK(queued_ms() <= ahead + 2 * wave_ms);
+			}
+			if (since >= 5000)
+			{
+				CHECK(!fake.skipping);
+				CHECK(queued_ms() <= ahead + 2 * wave_ms);
+			}
+		}
+		else if (c->silence)
+			feed_silence();
 		if (queued_ms() > most)
 			most = queued_ms();
 		fake_run(wave_ms);
 	}
-	CHECK(most >= ahead + wake); /* the device was asleep */
+	if ((wake > 1000) && (c->before < wake) && (c->before + c->sound >= wake))
+		CHECK(most > ahead + SLACK_MS); /* the device was asleep */
 	CHECK(most <= ahead + wake + 2 * wave_ms);
-	CHECK(fake.silence == before + ahead * BYTES_PER_MS);
+	CHECK(fake.skips <= 1);
+	const size_t lost = c->sound / wave_ms - (fake.sounds - sounds);
+	if ((c->sound <= 3000) || inTime)
+		CHECK(lost == 0);
+	else if (c->before == 0)
+		CHECK((fake.skips == 1) && (lost > 0));
+	CHECK(lost * wave_ms <= late + 2 * wave_ms);
 
-	/* a stall shorter than what is queued: all of it is played */
-	fake_run(late * wave_ms);
+	/* the next one */
+	const size_t next = fake.sounds;
+	for (size_t x = 0; x < 1000 / wave_ms; x++)
+	{
+		feed(1);
+		CHECK(queued_ms() <= ahead + 2 * wave_ms);
+		fake_run(wave_ms);
+	}
+	CHECK(fake.sounds == next + 1000 / wave_ms);
+
+	for (size_t x = 0; x < 5000 / wave_ms; x++)
+	{
+		feed(1);
+		fake_run(wave_ms);
+	}
+	const size_t skips = fake.skips;
+
+	/* a network stall shorter than what is queued: all of it is played */
+	const size_t brief = ahead / (2 * wave_ms);
+	const size_t whole = fake.sounds;
+	fake_run(brief * wave_ms);
 	CHECK(queued_ms() > 0);
-	feed(late);
-	CHECK(fake.skips == 0);
-	CHECK(queued_ms() <= most);
+	feed(brief);
+	CHECK((fake.skips == skips) && (fake.sounds == whole + brief));
+	CHECK(queued_ms() <= ahead + 2 * wave_ms);
 
-	/* a long one: the stream runs dry, the device is awake, the sound is in time again */
+	/* a long one in the middle of a sound: skipped once, then in time */
 	fake_run(9000);
-	CHECK(queued_ms() == 0);
 	for (size_t x = 0; x < 9000 / wave_ms; x++)
 	{
 		feed(1);
 		CHECK(queued_ms() <= ahead + SLACK_MS + 2 * wave_ms);
 	}
-	for (size_t x = 0; x < 20000 / wave_ms; x++)
+	for (size_t x = 0; x < 10000 / wave_ms; x++)
 	{
 		fake_run(wave_ms);
 		feed(1);
 		if (x > SLACK_MS / wave_ms + 3)
 			CHECK(queued_ms() <= ahead + 2 * wave_ms);
 	}
+	CHECK(fake.skips == skips + 1);
+
+	device->Close(device);
+	return TRUE;
+}
+
+/* two tones with a pause, on a device that is asleep: the pause is part of it, it is not skipped */
+static BOOL test_pause_asleep(UINT32 latency)
+{
+	const BOOL times = TRUE;
+	const size_t ahead = (latency > 0) ? latency : DEFAULT_LATENCY_MS;
+
+	memset(&fake, 0, sizeof(fake));
+	fake.now = 1000000;
+	fake.tellsTimes = times;
+	fake_tell();
+	CHECK(device->Open(device, &format, latency));
+
+	fake.suspended = TRUE;
+	for (size_t ms = 0; ms < 1000; ms += wave_ms)
+	{
+		if ((ms < 300) || (ms >= 700))
+			feed(1);
+		else
+			feed_silence();
+		fake_run(wave_ms);
+	}
+	CHECK(queued_ms() >= ahead + 1000);
+
+	device->Close(device);
+	return TRUE;
+}
+
+/* speech, phrases of 2 s with pauses of 0.6 s, on a device that is asleep: it is one long sound */
+static BOOL test_speech_asleep(UINT32 latency)
+{
+	const BOOL times = TRUE;
+	const size_t ahead = (latency > 0) ? latency : DEFAULT_LATENCY_MS;
+
+	memset(&fake, 0, sizeof(fake));
+	fake.now = 1000000;
+	fake.tellsTimes = times;
+	fake_tell();
+	CHECK(device->Open(device, &format, latency));
+
+	fake.suspended = TRUE;
+	for (size_t ms = 0; ms < 20000; ms += wave_ms)
+	{
+		if (ms >= 1400)
+			fake.suspended = FALSE;
+		if ((ms % 2600) < 2000)
+			feed(1);
+		else
+			feed_silence();
+		if (ms < 3000)
+			CHECK(fake.skips == 0);
+		if (ms >= 6000)
+			CHECK(queued_ms() <= ahead + 2 * wave_ms);
+		fake_run(wave_ms);
+	}
+	CHECK(fake.skips <= 1);
+
+	device->Close(device);
+	return TRUE;
+}
+
+/* a device that woke up late and has a slow clock: caught up with once, not again at once */
+static BOOL test_slow_asleep(UINT32 latency)
+{
+	const BOOL times = TRUE;
+
+	memset(&fake, 0, sizeof(fake));
+	fake.now = 1000000;
+	fake.tellsTimes = times;
+	fake_tell();
+	CHECK(device->Open(device, &format, latency));
+
+	fake.suspended = TRUE;
+	fake.slower = 50;
+	for (size_t ms = 0; ms < 8000; ms += wave_ms)
+	{
+		if (ms >= 250)
+			fake.suspended = FALSE;
+		feed(1);
+		fake_run(wave_ms);
+	}
 	CHECK(fake.skips == 1);
 
 	device->Close(device);
 	return TRUE;
+}
+
+/* a tone that comes while silence is being skipped, after a network stall: none of it is lost */
+static BOOL test_tone_after_stall(UINT32 latency)
+{
+	const BOOL times = TRUE;
+	const size_t ahead = (latency > 0) ? latency : DEFAULT_LATENCY_MS;
+
+	memset(&fake, 0, sizeof(fake));
+	fake.now = 1000000;
+	fake.tellsTimes = times;
+	fake_tell();
+	CHECK(device->Open(device, &format, latency));
+	for (size_t x = 0; x < 5000 / wave_ms; x++)
+	{
+		feed_silence();
+		fake_run(wave_ms);
+	}
+
+	for (size_t after = 0; after <= 300; after += wave_ms)
+	{
+		fake_run(3000);
+		for (size_t x = 0; x < 3000 / wave_ms; x++)
+			feed_silence();
+		CHECK(queued_ms() <= ahead + SLACK_MS + 2 * wave_ms);
+		for (size_t x = 0; x < after; x += wave_ms)
+		{
+			fake_run(wave_ms);
+			feed_silence();
+		}
+
+		const size_t sounds = fake.sounds;
+		for (size_t x = 0; x < 1000 / wave_ms; x++)
+		{
+			fake_run(wave_ms);
+			feed(1);
+		}
+		CHECK(fake.sounds == sounds + 1000 / wave_ms);
+		for (size_t x = 0; x < 2000 / wave_ms; x++)
+		{
+			fake_run(wave_ms);
+			feed_silence();
+		}
+	}
+
+	device->Close(device);
+	return TRUE;
+}
+
+static BOOL test_all_asleep(UINT32 latency)
+{
+	const size_t wakes[] = { 1400, 250, 0 };
+	const size_t sounds[] = { 200, 1000, 3000, 20000 };
+	const size_t before[] = { 0, 500, 1000, 5000 };
+	BOOL rc = TRUE;
+	for (size_t w = 0; w < ARRAYSIZE(wakes); w++)
+	{
+		for (size_t s = 0; s < ARRAYSIZE(sounds); s++)
+		{
+			for (size_t b = 0; b < ARRAYSIZE(before); b++)
+			{
+				for (size_t x = 0; x < 8; x++)
+				{
+					const ASLEEP c = { .wake = wakes[w],
+						               .before = before[b],
+						               .sound = sounds[s],
+						               .silence = (x & 1) != 0,
+						               .again = (x & 2) != 0,
+						               .old = (x & 4) != 0 };
+					if (test_asleep(latency, &c))
+						continue;
+					(void)fprintf(stderr,
+					              "  asleep for %zu ms, sound of %zu ms after %zu ms of silence, "
+					              "silence behind it %d, again %d, old %d\n",
+					              c.wake, c.sound, c.before, c.silence, c.again, c.old);
+					rc = FALSE;
+				}
+			}
+		}
+	}
+	return rc;
 }
 
 static BOOL test_latency(UINT32 latency, BOOL times)
@@ -616,11 +858,16 @@ int TestRdpsndPulse(int argc, char* argv[])
 			rc = FALSE;
 		if (!test_latency(latency, FALSE))
 			rc = FALSE;
-		for (size_t y = 0; y < 4; y++)
-		{
-			if (!test_asleep(latency, (y & 1) != 0, (y & 2) != 0))
-				rc = FALSE;
-		}
+		if (!test_all_asleep(latency))
+			rc = FALSE;
+		if (!test_tone_after_stall(latency))
+			rc = FALSE;
+		if (!test_pause_asleep(latency))
+			rc = FALSE;
+		if (!test_speech_asleep(latency))
+			rc = FALSE;
+		if (!test_slow_asleep(latency))
+			rc = FALSE;
 	}
 	device->Free(device);
 	return rc ? 0 : -1;
