@@ -3168,6 +3168,49 @@ static UINT rdpdr_server_drive_create_directory(RdpdrServerContext* context, voi
  * @return 0 on success, otherwise a Win32 error code
  */
 WINPR_ATTR_NODISCARD
+static UINT rdpdr_server_drive_delete_directory_callback3(RdpdrServerContext* context, wStream* s,
+                                                          RDPDR_IRP* irp, UINT32 deviceId,
+                                                          UINT32 completionId, UINT32 ioStatus)
+{
+	WINPR_UNUSED(s);
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(context->priv);
+	WINPR_ASSERT(irp);
+
+	RdpdrServerPrivate* priv = context->priv;
+	WLog_Print(priv->log, WLOG_DEBUG,
+	           "RdpdrServerDriveDeleteDirectoryCallback3: deviceId=%" PRIu32
+	           ", completionId=%" PRIu32 ", ioStatus=0x%" PRIx32 "",
+	           deviceId, completionId, ioStatus);
+	/* Invoke the delete directory completion routine. */
+	context->OnDriveDeleteDirectoryComplete(context, irp->CallbackData, ioStatus);
+	/* Destroy the IRP. */
+	rdpdr_server_irp_free(irp);
+	return CHANNEL_RC_OK;
+}
+
+/* The client refused, the directory stays and is closed */
+WINPR_ATTR_NODISCARD
+static UINT rdpdr_server_drive_delete_directory_refused(RdpdrServerContext* context, wStream* s,
+                                                        RDPDR_IRP* irp, UINT32 deviceId,
+                                                        UINT32 completionId, UINT32 ioStatus)
+{
+	WINPR_UNUSED(context);
+	WINPR_UNUSED(s);
+	WINPR_UNUSED(deviceId);
+	WINPR_UNUSED(completionId);
+	WINPR_UNUSED(ioStatus);
+
+	rdpdr_server_irp_free(irp);
+	return CHANNEL_RC_OK;
+}
+
+/**
+ * Function description
+ *
+ * @return 0 on success, otherwise a Win32 error code
+ */
+WINPR_ATTR_NODISCARD
 static UINT rdpdr_server_drive_delete_directory_callback2(RdpdrServerContext* context, wStream* s,
                                                           RDPDR_IRP* irp, UINT32 deviceId,
                                                           UINT32 completionId, UINT32 ioStatus)
@@ -3182,11 +3225,23 @@ static UINT rdpdr_server_drive_delete_directory_callback2(RdpdrServerContext* co
 	           "RdpdrServerDriveDeleteDirectoryCallback2: deviceId=%" PRIu32
 	           ", completionId=%" PRIu32 ", ioStatus=0x%" PRIx32 "",
 	           deviceId, completionId, ioStatus);
-	/* Invoke the delete directory completion routine. */
-	context->OnDriveDeleteDirectoryComplete(context, irp->CallbackData, ioStatus);
-	/* Destroy the IRP. */
-	rdpdr_server_irp_free(irp);
-	return CHANNEL_RC_OK;
+
+	irp->CompletionId = rdpdr_server_next_completion_id(priv);
+	irp->DeviceId = deviceId;
+	if (ioStatus == STATUS_SUCCESS)
+	{
+		/* The directory is deleted when it is closed, that tells whether it worked */
+		irp->Callback = rdpdr_server_drive_delete_directory_callback3;
+	}
+	else
+	{
+		/* Invoke the delete directory completion routine. */
+		context->OnDriveDeleteDirectoryComplete(context, irp->CallbackData, ioStatus);
+		irp->Callback = rdpdr_server_drive_delete_directory_refused;
+	}
+
+	/* Send a request to close the file */
+	return rdpdr_server_send_device_close_request(context, irp);
 }
 
 /**
@@ -3232,8 +3287,10 @@ static UINT rdpdr_server_drive_delete_directory_callback1(RdpdrServerContext* co
 	irp->DeviceId = deviceId;
 	irp->FileId = fileId;
 
-	/* Send a request to close the file */
-	return rdpdr_server_send_device_close_request(context, irp);
+	/* Send a request to delete the directory, the client refuses it when it is not empty */
+	const BYTE deletePending[] = { 1 }; /* [MS-FSCC] 2.4.11 FileDispositionInformation */
+	return rdpdr_server_send_device_set_information_request(
+	    context, irp, FileDispositionInformation, deletePending, sizeof(deletePending));
 }
 
 /**
@@ -3254,10 +3311,11 @@ static UINT rdpdr_server_drive_delete_directory(RdpdrServerContext* context, voi
 	if (ret != CHANNEL_RC_OK)
 		return ret;
 
-	/* Send a request to open the file. */
+	/* Send a request to open the file. Not with FILE_DELETE_ON_CLOSE: clients take that as an
+	 * order to delete the directory with everything in it. */
 	return rdpdr_server_send_device_create_request(
-	    context, irp, DELETE | SYNCHRONIZE,
-	    FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE | FILE_SYNCHRONOUS_IO_NONALERT, FILE_OPEN);
+	    context, irp, DELETE | SYNCHRONIZE, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+	    FILE_OPEN);
 }
 
 /*************************************************
