@@ -24,6 +24,7 @@
 #include <tuple>
 
 #include "sdl_context.hpp"
+#include "sdl_pointer_place.hpp"
 #if defined(SDL_PLATFORM_IOS)
 #include "sdl_ios.hpp"
 #include "sdl_shell_model.hpp"
@@ -4610,25 +4611,29 @@ void SdlContext::removeScaling(SDL_WindowID id, float& x, float& y, bool delta) 
 	std::tie(x, y) = sdl::hidpi::toSession(x, y, m);
 }
 
-SDL_FPoint SdlContext::screenToPixel(SDL_WindowID id, const SDL_FPoint& pos)
+std::optional<SDL_FPoint> SdlContext::screenToPixel(SDL_WindowID id, const SDL_FPoint& pos)
 {
+	using sdl::pointer::Under;
+
 	auto w = getWindowForId(id);
-	if (!w)
-	{
-		/* RAIL windows are server-authoritative 1:1 (no local scaling) and not in _windows. */
-		if (_rail.enabled() && _rail.ownsWindow(id))
-			return pos;
-		return {};
-	}
-
 	/* Ignore errors here, sometimes SDL has no renderer */
-	auto renderer = w->renderer();
-	if (!renderer)
-		return pos;
+	auto renderer = w ? w->renderer() : nullptr;
+	auto under = renderer ? Under::Session : Under::NoRenderer;
+	/* RAIL windows are server-authoritative 1:1 (no local scaling) and not in _windows. */
+	if (!w)
+		under = (_rail.enabled() && _rail.ownsWindow(id)) ? Under::RemoteApp : Under::Nothing;
 
-	SDL_FPoint rpos{};
-	if (!SDL_RenderCoordinatesFromWindow(renderer, pos.x, pos.y, &rpos.x, &rpos.y))
-		return {};
+	const auto place =
+	    sdl::pointer::place(under, pos,
+	                        [renderer](const SDL_FPoint& window, SDL_FPoint& drawn)
+	                        {
+		                        return SDL_RenderCoordinatesFromWindow(renderer, window.x, window.y,
+		                                                               &drawn.x, &drawn.y);
+	                        });
+	if (!place || (under != Under::Session))
+		return place;
+
+	auto rpos = *place;
 	if (useLocalScale())
 	{
 		removeLocalScaling(rpos.x, rpos.y);

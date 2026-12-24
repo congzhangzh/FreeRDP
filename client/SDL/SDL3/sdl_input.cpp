@@ -351,12 +351,16 @@ bool sdlInput::keyboard_focus_in()
 
 	auto w = SDL_GetMouseFocus();
 	auto id = SDL_GetWindowID(w);
-	const auto& pos = _sdl->screenToPixel(id, SDL_FPoint{ fx, fy });
+	const auto pos = _sdl->screenToPixel(id, SDL_FPoint{ fx, fy });
+	/* the pointer is elsewhere: the remote one stays where it is, until the pointer comes in
+	 * (SDL_EVENT_WINDOW_MOUSE_ENTER) */
+	if (!pos)
+		return true;
 
 	return sdl::utils::inputSent(
 	    _sdl->context(), _sdl->getWLog(),
 	    freerdp_client_send_button_event(_sdl->common(), FALSE, PTR_FLAGS_MOVE,
-	                                     static_cast<Sint32>(pos.x), static_cast<Sint32>(pos.y)),
+	                                     static_cast<Sint32>(pos->x), static_cast<Sint32>(pos->y)),
 	    "mouse move");
 }
 

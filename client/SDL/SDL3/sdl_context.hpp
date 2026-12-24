@@ -338,7 +338,8 @@ class SdlContext
 
 	[[nodiscard]] bool moveMouseTo(const SDL_FPoint& pos);
 
-	[[nodiscard]] SDL_FPoint screenToPixel(SDL_WindowID id, const SDL_FPoint& pos);
+	/** A place in a window as a place in the session, nothing when no session window has it */
+	[[nodiscard]] std::optional<SDL_FPoint> screenToPixel(SDL_WindowID id, const SDL_FPoint& pos);
 
 	[[nodiscard]] SDL_FPoint pixelToScreen(SDL_WindowID id, const SDL_FPoint& pos);
 	/** A cursor's hot spot (x, y) and size, not a place in the window */

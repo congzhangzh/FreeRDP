@@ -38,6 +38,7 @@ set(SRCS
     sdl_view_zoom.hpp
     sdl_drawn_pointer.cpp
     sdl_drawn_pointer.hpp
+    sdl_pointer_place.hpp
     sdl_key_row.cpp
     sdl_key_row.hpp
     sdl_phone_mouse.cpp
@@ -360,6 +361,12 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   set_target_properties(TestSDLProbeEvents PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLProbeEvents COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLProbeEvents)
   set_property(TARGET TestSDLProbeEvents PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  add_executable(TestSDLPointerPlace test/TestSDLPointerPlace.cpp)
+  target_link_libraries(TestSDLPointerPlace PRIVATE SDL3::Headers)
+  set_target_properties(TestSDLPointerPlace PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLPointerPlace COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLPointerPlace)
+  set_property(TARGET TestSDLPointerPlace PROPERTY FOLDER "FreeRDP/Client/Test")
 
   add_executable(TestSDLRefusedLogin test/TestSDLRefusedLogin.cpp)
   set_target_properties(TestSDLRefusedLogin PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
