@@ -29,6 +29,7 @@
 #include <winpr/file.h>
 #include <winpr/interlocked.h>
 #include <winpr/path.h>
+#include <winpr/synch.h>
 #include <winpr/sysinfo.h>
 #include <winpr/thread.h>
 #include <winpr/winsock.h>
@@ -477,7 +478,7 @@ out:
 	return rc;
 }
 
-static rdpQuicListener* listen_any(rdpSettings* settings, UINT16* port)
+static rdpQuicListener* listen_any(const rdpSettings* settings, UINT16* port)
 {
 	rdpQuicListener* listener = nullptr;
 	for (int attempt = 0; (attempt < 10) && !listener; attempt++)
@@ -2053,6 +2054,108 @@ static int run_one_port_again(const rdpSettings* settings)
 }
 #endif
 
+/* a client that connected and wrote len bytes; the caller's layer */
+static rdpTransportLayer* come(UINT16 port, size_t len)
+{
+	static const BYTE hello[19] = { 3, 0, 0, 19 };
+	BOOL refused = FALSE;
+	rdpQuicConn* conn = quic_client_connect(nullptr, "127.0.0.1", port, 10000, &refused);
+	if (!conn)
+		return nullptr;
+	rdpTransportLayer* layer = quic_conn_new_layer(conn, nullptr);
+	if (!layer)
+	{
+		quic_conn_unref(conn);
+		return nullptr;
+	}
+	if ((len > 0) && !layer_write_all(layer, hello, MIN(len, sizeof(hello))))
+	{
+		transport_layer_free(layer);
+		return nullptr;
+	}
+	return layer;
+}
+
+/* the listener has want connections within ms */
+static BOOL count_becomes(rdpQuicListener* listener, size_t want, UINT64 ms)
+{
+	const UINT64 end = GetTickCount64() + ms;
+	while (quic_listener_count(listener) != want)
+	{
+		if (GetTickCount64() >= end)
+			return FALSE;
+		Sleep(10);
+	}
+	return TRUE;
+}
+
+/* a few clients connect, send and leave before the server accepts them: each one is taken out of
+ * the accept queue as it ends, so nothing stale is left in it and the next client is served */
+static int run_come_and_go(const rdpSettings* settings, X509* serverCert)
+{
+	int rc = -1;
+	UINT16 port = 0;
+	rdpTransportLayer* layer[4] = WINPR_C_ARRAY_INIT;
+	rdpQuicListener* listener = listen_any(settings, &port);
+	if (!listener)
+		return -1;
+	/* they connect and send, so each becomes ready and waits in the accept queue (nobody accepts)
+	 */
+	for (size_t x = 0; x < ARRAYSIZE(layer); x++)
+	{
+		layer[x] = come(port, 19);
+		if (!layer[x])
+		{
+			(void)fprintf(stderr, "come and go: client %" PRIuz " has no connection\n", x + 1);
+			goto out;
+		}
+	}
+	if (!count_becomes(listener, ARRAYSIZE(layer), 5000))
+	{
+		(void)fprintf(stderr, "come and go: %" PRIuz " of %" PRIuz " connections are up\n",
+		              quic_listener_count(listener), ARRAYSIZE(layer));
+		goto out;
+	}
+	/* the connections count as up before they are ready; wait until the server has actually put at
+	 * least one of them in the accept queue, so leaving really takes one out of it */
+	if (WaitForSingleObject(quic_listener_get_event(listener), 5000) != WAIT_OBJECT_0)
+	{
+		(void)fprintf(stderr, "come and go: no connection reached the accept queue\n");
+		goto out;
+	}
+	/* all leave before the server takes any */
+	for (size_t x = 0; x < ARRAYSIZE(layer); x++)
+	{
+		transport_layer_free(layer[x]);
+		layer[x] = nullptr;
+	}
+	if (!count_becomes(listener, 0, 5000))
+	{
+		(void)fprintf(stderr, "come and go: %" PRIuz " connections left\n",
+		              quic_listener_count(listener));
+		goto out;
+	}
+	/* nothing stale waits to be accepted */
+	rdpQuicConn* left = quic_listener_accept(listener);
+	if (left)
+	{
+		(void)fprintf(stderr,
+		              "come and go: a connection that ended is still in the accept queue\n");
+		quic_conn_close(left);
+		goto out;
+	}
+	if (run_echo(listener, port, serverCert, 0.0) != 0)
+		goto out;
+	printf(
+	    "come and go: connections that left the queue leave nothing stale, the next is served\n");
+	rc = 0;
+out:
+	for (size_t x = 0; x < ARRAYSIZE(layer); x++)
+		transport_layer_free(layer[x]);
+	quic_listener_free(listener);
+	return rc;
+}
+
 int TestQuic(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -2127,6 +2230,8 @@ int TestQuic(int argc, char* argv[])
 	if (run_echo(listener, port, serverCert, 0.0) != 0)
 		goto out;
 	if (run_echo(listener, port, serverCert, 3.0) != 0)
+		goto out;
+	if (run_come_and_go(settings, serverCert) != 0)
 		goto out;
 #if defined(WITH_RDPEUDP_SERVER)
 	if ((run_one_port_again(settings) != 0) || (run_one_port(settings) != 0) ||

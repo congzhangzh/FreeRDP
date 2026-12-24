@@ -2244,6 +2244,25 @@ static void quic_engine_receive(quicEngine* e)
 	}
 }
 
+/* c has ended: it leaves the accept queue too, if nobody took it. So only connections in conns
+ * wait there, and ready, as large as conns, holds them all. */
+static void quic_engine_drop_ready(quicEngine* e, rdpQuicConn* c)
+{
+	BOOL found = FALSE;
+	EnterCriticalSection(&e->lock);
+	for (size_t x = 0; (x < e->nready) && !found; x++)
+	{
+		if (e->ready[x] != c)
+			continue;
+		found = TRUE;
+		memmove(&e->ready[x], &e->ready[x + 1], sizeof(rdpQuicConn*) * (e->nready - x - 1));
+		e->nready--;
+	}
+	LeaveCriticalSection(&e->lock);
+	if (found)
+		quic_conn_unref(c); /* the accept queue's */
+}
+
 /* timers, flow control credit, sending, closing, the accept queue; returns the next wake-up in ms
  */
 static DWORD quic_engine_service(quicEngine* e)
@@ -2350,9 +2369,23 @@ static DWORD quic_engine_service(quicEngine* e)
 				{
 					quic_conn_ref(c); /* the accept queue's */
 					EnterCriticalSection(&e->lock);
-					e->ready[e->nready++] = c;
-					(void)SetEvent(e->acceptEvent);
+					const BOOL room = e->nready < ARRAYSIZE(e->ready);
+					if (room)
+					{
+						e->ready[e->nready++] = c;
+						(void)SetEvent(e->acceptEvent);
+					}
 					LeaveCriticalSection(&e->lock);
+					if (!room)
+					{
+						/* ready holds as many as conns, so it cannot be full here; should that
+						 * ever change, close this connection rather than add past the end */
+						quic_conn_unref(c); /* the accept queue's, not taken */
+						WLog_WARN(TAG, "the QUIC accept queue is full: this connection is closed");
+						quic_conn_send_close(e, c, 0);
+						quic_conn_set_closed_why(c, "QUIC: the accept queue is full");
+						continue; /* removed below on the next pass */
+					}
 				}
 			}
 
@@ -2374,6 +2407,7 @@ static DWORD quic_engine_service(quicEngine* e)
 		EnterCriticalSection(&c->lock);
 		c->engine = e->server ? nullptr : c->engine; /* a client engine is freed by Close */
 		LeaveCriticalSection(&c->lock);
+		quic_engine_drop_ready(e, c);
 		quic_conn_unref(c);
 	}
 
@@ -2934,6 +2968,16 @@ BOOL quic_listener_relay_closed(rdpQuicListener* listener)
 	const BOOL closed = e->relayClosed;
 	LeaveCriticalSection(&e->lock);
 	return closed;
+}
+
+size_t quic_listener_count(rdpQuicListener* listener)
+{
+	WINPR_ASSERT(listener);
+	quicEngine* e = listener->engine;
+	EnterCriticalSection(&e->lock);
+	const size_t count = e->nconns;
+	LeaveCriticalSection(&e->lock);
+	return count;
 }
 
 HANDLE quic_listener_get_event(rdpQuicListener* listener)

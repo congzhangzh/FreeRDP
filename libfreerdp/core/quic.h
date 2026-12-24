@@ -153,7 +153,8 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL BOOL quic_listener_relay_closed(rdpQuicListener* listener);
 
-	/** @brief set while a connection waits in quic_listener_accept() */
+	/** @brief set while a connection waits in quic_listener_accept(); may also be set with none
+	 * waiting, so a caller loops accept() until it returns NULL */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL HANDLE quic_listener_get_event(rdpQuicListener* listener);
 
@@ -177,6 +178,10 @@ extern "C"
 
 	/** @brief tests: drop this percentage (0-100) of the datagrams the engine sends and receives */
 	FREERDP_LOCAL void quic_set_test_loss(double percent);
+
+	/** @brief tests only: how many connections the listener has, handshakes included */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL size_t quic_listener_count(rdpQuicListener* listener);
 
 	/** @brief tests only: where in its pass the client's I/O thread stands still */
 	typedef enum
