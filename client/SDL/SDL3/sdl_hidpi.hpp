@@ -192,7 +192,13 @@ namespace sdl::hidpi
 		bool multimon = false;
 		bool remoteApp = false;
 		bool dynamicResolution = false;
-		bool fullscreen = false;
+		bool fullscreen = false; /**< the session was started in full screen (/f) */
+		/** started in full screen, and the user has left it: the window is smaller than the
+		 * display the session was asked for */
+		bool leftFullscreen = false;
+		/** the server takes a new size (the display control channel is up); without it nothing
+		 * is asked, whatever /dynamic-resolution says */
+		bool displayControl = true;
 		View view = View::Fit;
 		int32_t sessionWidth = 0; /**< the session the server gave */
 		int32_t sessionHeight = 0;
@@ -205,8 +211,9 @@ namespace sdl::hidpi
 
 	/** @return how the session is drawn. /smart-sizing stretches it; in a browser it is
 	 * fitted always; /multimon and RemoteApp map it as before. Otherwise the view decides:
-	 * fit in a window of a fixed size (one that does not ask the server to follow it), and
-	 * when the session is not the size asked for; 1:1 (Mapped) else. */
+	 * fit in a window of a fixed size (one that does not ask the server to follow it), in one
+	 * out of full screen whose server does not follow it, and when the session is not the size
+	 * asked for; 1:1 (Mapped) else. */
 	[[nodiscard]] Draw draw(const DrawInput& in);
 
 	/** @return true for a window that keeps the size it was asked for: nobody resizes it, and

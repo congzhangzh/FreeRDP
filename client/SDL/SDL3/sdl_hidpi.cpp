@@ -225,6 +225,10 @@ namespace sdl::hidpi
 			return ((in.view == View::Actual) && !in.remoteApp) ? Draw::Mapped : Draw::Fit;
 		if (in.remoteApp || (in.view == View::Actual))
 			return Draw::Mapped;
+		/* out of full screen with a server that keeps the display's size: it is the size asked
+		 * for, but the window is smaller, and 1:1 would cut it */
+		if (in.leftFullscreen && !(in.dynamicResolution && in.displayControl))
+			return Draw::Fit;
 		if ((in.askedWidth <= 0) || (in.askedHeight <= 0))
 			return Draw::Mapped;
 		/* a server that rounds the size asked for down a little (to a multiple of 4, 8, 16)

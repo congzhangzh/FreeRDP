@@ -64,6 +64,12 @@ class sdlDispContext
 	 * be told after all, as to a server met anew */
 	[[nodiscard]] bool tellSize();
 
+	/** @return true once the server said it takes layouts (its display control caps) */
+	[[nodiscard]] bool activated() const
+	{
+		return _activated;
+	}
+
   private:
 	[[nodiscard]] UINT DisplayControlCaps(UINT32 maxNumMonitors, UINT32 maxMonitorAreaFactorA,
 	                                      UINT32 maxMonitorAreaFactorB);

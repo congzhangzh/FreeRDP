@@ -323,6 +323,13 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   add_test(NAME TestSDLFullscreenAsk COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLFullscreenAsk)
   set_property(TARGET TestSDLFullscreenAsk PROPERTY FOLDER "FreeRDP/Client/Test")
 
+  # how the session is drawn once the user has left full screen (no display needed)
+  add_executable(TestSDLFullscreenLeft test/TestSDLFullscreenLeft.cpp sdl_hidpi.cpp)
+  target_link_libraries(TestSDLFullscreenLeft PRIVATE freerdp SDL3::Headers)
+  set_target_properties(TestSDLFullscreenLeft PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLFullscreenLeft COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLFullscreenLeft)
+  set_property(TARGET TestSDLFullscreenLeft PROPERTY FOLDER "FreeRDP/Client/Test")
+
   add_executable(TestSDLLocalFit test/TestSDLLocalFit.cpp sdl_hidpi.cpp)
   target_link_libraries(TestSDLLocalFit PRIVATE freerdp SDL3::Headers)
   set_target_properties(TestSDLLocalFit PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")

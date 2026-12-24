@@ -5129,7 +5129,10 @@ sdl::hidpi::DrawInput SdlContext::drawInput() const
 	in.multimon = freerdp_settings_get_bool(settings, FreeRDP_UseMultimon);
 	in.remoteApp = freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode);
 	in.dynamicResolution = freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate);
+	/* the setting stays what the start asked for; _fullscreen is what the window is now */
 	in.fullscreen = freerdp_settings_get_bool(settings, FreeRDP_Fullscreen);
+	in.leftFullscreen = in.fullscreen && !_fullscreen;
+	in.displayControl = _disp.activated();
 	in.view = _view;
 	if (auto gdi = context()->gdi)
 	{
