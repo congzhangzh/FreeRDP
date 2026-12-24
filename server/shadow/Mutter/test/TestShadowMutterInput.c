@@ -71,6 +71,9 @@ static BOOL givesDevices = TRUE; /* a new connection gets its keyboard and point
 static int busFd = -1;
 static sentInput sent[64];
 static size_t sentCount = 0;
+static int pointerMoves = 0;
+static int emptyScrolls = 0;
+static int realScrolls = 0;
 
 static void tell(int connection, enum ei_event_type type, struct ei_device* device, UINT64 delay,
                  uint64_t ping)
@@ -304,6 +307,14 @@ void ei_device_start_emulating(WINPR_ATTR_UNUSED struct ei_device* device,
 void ei_device_pointer_motion_absolute(WINPR_ATTR_UNUSED struct ei_device* device,
                                        WINPR_ATTR_UNUSED double x, WINPR_ATTR_UNUSED double y)
 {
+	pointerMoves++;
+}
+
+void ei_device_scroll_delta(WINPR_ATTR_UNUSED struct ei_device* device, double x, double y)
+{
+	emptyScrolls++;
+	if ((x < 0.0) || (x > 0.0) || (y < 0.0) || (y > 0.0))
+		realScrolls++;
 }
 
 void ei_device_scroll_discrete(WINPR_ATTR_UNUSED struct ei_device* device,
@@ -629,12 +640,39 @@ static void test_paused(void)
 	stop();
 }
 
+/* a client connects: GNOME's screen wakes, and the pointer stays where it is */
+static void test_wake(void)
+{
+	if (!start())
+	{
+		check("start", FALSE);
+		return;
+	}
+	mutter->width = 1280;
+	mutter->height = 800;
+	pointerMoves = emptyScrolls = realScrolls = 0;
+	mutter_wake_screen(mutter);
+	check("GNOME gets some input", (pointerMoves > 0) || (emptyScrolls > 0));
+	check("the pointer does not move, nobody knows where it is", pointerMoves == 0);
+	button(TRUE);
+	button(FALSE);
+	const int moved = pointerMoves;
+	mutter_wake_screen(mutter);
+	check("nor after a client used it", pointerMoves == moved);
+	check("nothing scrolls", realScrolls == 0);
+	Sleep(50);
+	check("no key and no button goes along", (sentCount == 2) && nothing_held());
+	stop();
+}
+
 int TestShadowMutterInput(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	busFd = eventfd(0, EFD_CLOEXEC);
 	if ((busFd < 0) || !InitializeCriticalSectionAndSpinCount(&gnomeLock, 4000))
 		return -1;
 
+	(void)printf("a client wakes the screen\n");
+	test_wake();
 	(void)printf("GNOME replaces the pointer\n");
 	test_swap();
 	(void)printf("the new pointer never comes\n");

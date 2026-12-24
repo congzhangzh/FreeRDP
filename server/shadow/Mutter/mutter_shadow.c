@@ -5538,23 +5538,21 @@ static BOOL mutter_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShadow
 	                              mutter_virtual_side(height, 200));
 }
 
-/* A desktop that went idle shows a black screen until someone touches it, and a client
- * can only take that for a broken picture: a move to where the pointer already is counts
- * as a touch. Runs after the login. */
+/* An idle session blanks its screen (and locks it): a client that connects would see black until
+ * its first key or mouse move. A scroll by nothing counts as activity for GNOME, and it does not
+ * need to know where the pointer is: GNOME tells that only while it shows a cursor, and a move to
+ * a wrong place takes the pointer away from whoever uses the desktop. */
 static void mutter_wake_screen(mutterShadowSubsystem* mutter)
 {
 	WINPR_ASSERT(mutter);
 
-	if ((mutter->width == 0) || (mutter->height == 0))
-		return;
-
-	/* the client that just connected may have made the desktop smaller */
-	const UINT32 x = MIN(mutter->common.pointerX, MIN(mutter->width, UINT16_MAX + 1u) - 1u);
-	const UINT32 y = MIN(mutter->common.pointerY, MIN(mutter->height, UINT16_MAX + 1u) - 1u);
-
 	EnterCriticalSection(&mutter->eiLock);
-	if (mutter->ei && mutter->pointer && mutter->pointerReady)
-		mutter_pointer_move(mutter, (UINT16)x, (UINT16)y);
+	if (mutter->ei && mutter->pointer && mutter->pointerReady &&
+	    ei_device_has_capability(mutter->pointer, EI_DEVICE_CAP_SCROLL))
+	{
+		ei_device_scroll_delta(mutter->pointer, 0.0, 0.0);
+		ei_device_frame(mutter->pointer, ei_now(mutter->ei));
+	}
 	LeaveCriticalSection(&mutter->eiLock);
 }
 
