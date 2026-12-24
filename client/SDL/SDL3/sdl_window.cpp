@@ -328,7 +328,7 @@ void SdlWindow::raise()
 
 void SdlWindow::resizeable(bool use)
 {
-	SDL_SetWindowResizable(_window, use);
+	SDL_SetWindowResizable(_window, sdl::hidpi::draggable(use, _hadWindowedSize));
 	std::ignore = syncWindow(_window);
 }
 

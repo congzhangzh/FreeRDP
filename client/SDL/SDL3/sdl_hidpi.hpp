@@ -164,6 +164,15 @@ namespace sdl::hidpi
 	                                                       int32_t sessionWidth,
 	                                                       int32_t sessionHeight);
 
+	/** @return true when the user may drag the window's edges. asked: a session or a view that
+	 * takes any size (/dynamic-resolution, /smart-sizing, /multimon's one window, a RemoteApp).
+	 * Else a window has a fixed size, but one that got its size when it left full screen
+	 * (windowedSize()) is the user's: the session is fitted to it, whole and in its shape. */
+	[[nodiscard]] constexpr bool draggable(bool asked, bool hadWindowedSize)
+	{
+		return asked || hadWindowedSize;
+	}
+
 	/** @return true when a fit draws the session pixel for pixel: the window has the session's
 	 * size (a fixed-size window, /size without /dynamic-resolution, fits the session but at its
 	 * own size scales nothing), offsets or not */

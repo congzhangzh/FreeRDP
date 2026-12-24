@@ -141,6 +141,7 @@ class SdlWindow
 	[[nodiscard]] bool grabMouse(bool enable);
 	void setBordered(bool bordered);
 	void raise();
+	/** the user may drag its edges, or not; a window with hadWindowedSize() always may */
 	void resizeable(bool use);
 	void fullscreen(bool enter, bool forceOriginalDisplay);
 	/** @return true once a window created in full screen was given a size out of it: from then on

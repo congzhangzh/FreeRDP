@@ -51,6 +51,32 @@ static void test_size()
 	check(windowedSize(0, 0, 1280, 800) == Size{ 0, 0 }, "no display: no size");
 }
 
+/* The user drags the window after full screen: the session stays whole and in its shape. */
+static void test_drag()
+{
+	using sdl::hidpi::draggable;
+
+	check(!draggable(false, false), "a window of a fixed size stays fixed");
+	check(draggable(false, true), "after full screen the user may drag it");
+	check(draggable(true, false), "/dynamic-resolution or /smart-sizing: as before");
+
+	struct Size
+	{
+		int32_t w, h;
+	};
+	for (const auto& window : { Size{ 1024, 640 }, Size{ 1500, 700 }, Size{ 500, 900 } })
+	{
+		const auto f = sdl::hidpi::fit(1280, 800, window.w, window.h, true);
+		const auto w = f.offsetX * 2 + 1280 * f.scaleX;
+		const auto h = f.offsetY * 2 + 800 * f.scaleY;
+		check(f.scaleX == f.scaleY, "dragged: the session keeps its shape");
+		check((f.offsetX >= 0) && (f.offsetY >= 0), "dragged: no edge is cut at the left or top");
+		check((w <= window.w + 1) && (h <= window.h + 1), "dragged: nor at the right or bottom");
+		check((w >= window.w - 1) && (h >= window.h - 1), "dragged: it is in the middle");
+		check((f.offsetX == 0) || (f.offsetY == 0), "dragged: as large as the window allows");
+	}
+}
+
 int main()
 {
 	using sdl::hidpi::Draw;
@@ -58,6 +84,7 @@ int main()
 	using sdl::hidpi::View;
 
 	test_size();
+	test_drag();
 
 	/* /f on a 1280x800 display, a server that gives just that */
 	sdl::hidpi::DrawInput in;

@@ -373,7 +373,8 @@ class SdlContext
 	 * @return false when a size is not known or refused */
 	[[nodiscard]] bool placeWindowed(SdlWindow& window);
 	/** a lone window started with /f leaves full screen: the first time it gets a size its frame
-	 * has room for (it was created as large as the display); later its size is the user's */
+	 * has room for (it was created as large as the display); from then on its size is the
+	 * user's, who may drag it */
 	void firstWindowed(SdlWindow& window);
 	/** /multimon: the displays placed again, the layout made from the session's displays and
 	 * each window's part of it (after a display changed, was plugged in or removed) */

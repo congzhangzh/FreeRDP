@@ -3306,8 +3306,10 @@ void SdlContext::firstWindowed(SdlWindow& window)
 	if ((SDL_GetWindowFlags(window.window()) &
 	     (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) != 0)
 		return;
-	if (placeWindowed(window))
-		window.setHadWindowedSize();
+	if (!placeWindowed(window))
+		return;
+	window.setHadWindowedSize();
+	window.resizeable(true);
 }
 
 void SdlContext::fullscreenChanged(SDL_WindowID id, bool enter)
