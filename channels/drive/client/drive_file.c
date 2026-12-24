@@ -306,6 +306,28 @@ static BOOL drive_file_init(DRIVE_FILE* file)
 	return file->file_handle != INVALID_HANDLE_VALUE;
 }
 
+/* A path without a name in it is the shared folder itself */
+WINPR_ATTR_NODISCARD
+static BOOL drive_file_is_share(const WCHAR* path, size_t length)
+{
+	for (size_t i = 0; (i < length) && (path[i] != L'\0'); i++)
+	{
+		switch (path[i])
+		{
+			case L'\\':
+			case L'/':
+			case L'.':
+#if defined(_WIN32)
+			case L' ': /* dropped at the end of a name, as dots are */
+#endif
+				break;
+			default:
+				return FALSE;
+		}
+	}
+	return TRUE;
+}
+
 DRIVE_FILE* drive_file_new(const WCHAR* base_path, const WCHAR* path, UINT32 PathWCharLength,
                            UINT32 id, UINT32 DesiredAccess, UINT32 CreateDisposition,
                            UINT32 CreateOptions, UINT32 FileAttributes, UINT32 SharedAccess)
@@ -330,6 +352,7 @@ DRIVE_FILE* drive_file_new(const WCHAR* base_path, const WCHAR* path, UINT32 Pat
 	file->CreateDisposition = CreateDisposition;
 	file->CreateOptions = CreateOptions;
 	file->SharedAccess = SharedAccess;
+	file->is_share = drive_file_is_share(path, PathWCharLength);
 
 	WCHAR* p = drive_file_combine_fullpath(base_path, path, PathWCharLength);
 	const BOOL rc = drive_file_set_fullpath(file, p);
@@ -372,11 +395,13 @@ BOOL drive_file_free(DRIVE_FILE* file)
 	{
 		if (file->is_dir)
 		{
-			if (_wcscmp(file->basepath, file->fullpath) == 0)
+			if (file->is_share)
 			{
-				WLog_DBG(TAG, "Not deleting shared root folder, ignoring.");
+				WLog_WARN(TAG, "Not deleting the shared folder itself.");
+				SetLastError(ERROR_ACCESS_DENIED);
+				goto fail;
 			}
-			else if (!winpr_RemoveDirectory_RecursiveW(file->fullpath))
+			if (!winpr_RemoveDirectory_RecursiveW(file->fullpath))
 				goto fail;
 		}
 		else if (!DeleteFileW(file->fullpath))
@@ -811,7 +836,7 @@ static BOOL drive_file_set_disposition_information(DRIVE_FILE* file, UINT32 Leng
 		DEBUG_WSTR("SetDeletePending %s", file->fullpath);
 		const uint32_t attr = GetFileAttributesW(file->fullpath);
 
-		if (attr & FILE_ATTRIBUTE_READONLY)
+		if (file->is_share || (attr & FILE_ATTRIBUTE_READONLY))
 		{
 			SetLastError(ERROR_ACCESS_DENIED);
 			return FALSE;

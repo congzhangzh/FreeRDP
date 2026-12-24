@@ -38,6 +38,7 @@ typedef struct
 {
 	UINT32 id;
 	BOOL is_dir;
+	BOOL is_share; /* the shared folder itself */
 	HANDLE file_handle;
 	HANDLE find_handle;
 	WIN32_FIND_DATAW find_data;
