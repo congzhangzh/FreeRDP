@@ -22,6 +22,7 @@
 #include <sstream>
 #include <cmath>
 
+#include "sdl_fullscreen_ask.hpp"
 #include "sdl_window.hpp"
 #include "sdl_utils.hpp"
 #include "sdl_overlay.hpp"
@@ -172,7 +173,8 @@ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
       _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
       _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
       _monitor(other._monitor), _serverSource(other._serverSource), _ownSource(other._ownSource),
-      _serverClear(other._serverClear), _parked(other._parked), _closed(other._closed)
+      _serverClear(other._serverClear), _parked(other._parked), _closed(other._closed),
+      _presented(other._presented)
 {
 	other._videoOverlays.clear();
 	other._window = nullptr;
@@ -332,6 +334,15 @@ void SdlWindow::resizeable(bool use)
 
 void SdlWindow::fullscreen(bool enter, bool forceOriginalDisplay)
 {
+	if (!sdl::fullscreen::ask(enter, { sdl::utils::isWaylandDriver(),
+	                                   (SDL_GetWindowFlags(_window) & SDL_WINDOW_FULLSCREEN) != 0,
+	                                   _presented }))
+	{
+		SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION,
+		             "[%u] in full screen already, not asked again before its first picture",
+		             SDL_GetWindowID(_window));
+		return;
+	}
 	if (enter && forceOriginalDisplay && _displayID != 0)
 	{
 		/* Move the window to the desired display. We should not wait
@@ -1038,6 +1049,7 @@ void SdlWindow::updateSurface(const SdlOverlay* overlay)
 	const sdl::stall::Step step("presenting");
 	if (!SDL_RenderPresent(_renderer))
 		return;
+	_presented = true;
 }
 
 void SdlWindow::drawVideoOverlays()
@@ -1310,7 +1322,8 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
 	std::ignore = SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr);
 	drawVideoOverlays();
 	const sdl::stall::Step step("presenting");
-	std::ignore = SDL_RenderPresent(_renderer);
+	if (SDL_RenderPresent(_renderer))
+		_presented = true;
 	return true;
 }
 

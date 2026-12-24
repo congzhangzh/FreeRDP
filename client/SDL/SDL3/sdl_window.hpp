@@ -283,4 +283,5 @@ class SdlWindow
 	bool _serverClear = false;
 	bool _parked = false;
 	bool _closed = false;
+	bool _presented = false; /* it has shown a picture */
 };

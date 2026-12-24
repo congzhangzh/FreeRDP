@@ -63,6 +63,7 @@ set(SRCS
     sdl_overlay.cpp
     sdl_overlay_model.hpp
     sdl_overlay_model.cpp
+    sdl_fullscreen_ask.hpp
     sdl_grab_model.hpp
     sdl_grab_model.cpp
     sdl_panel_model.hpp
@@ -315,6 +316,12 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   set_target_properties(TestSDLDisplayOffsets PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLDisplayOffsets COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLDisplayOffsets)
   set_property(TARGET TestSDLDisplayOffsets PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  # when a window is asked for full screen again (no display needed)
+  add_executable(TestSDLFullscreenAsk test/TestSDLFullscreenAsk.cpp)
+  set_target_properties(TestSDLFullscreenAsk PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLFullscreenAsk COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLFullscreenAsk)
+  set_property(TARGET TestSDLFullscreenAsk PROPERTY FOLDER "FreeRDP/Client/Test")
 
   add_executable(TestSDLLocalFit test/TestSDLLocalFit.cpp sdl_hidpi.cpp)
   target_link_libraries(TestSDLLocalFit PRIVATE freerdp SDL3::Headers)
