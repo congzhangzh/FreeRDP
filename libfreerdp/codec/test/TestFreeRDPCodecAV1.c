@@ -791,6 +791,112 @@ fail:
 	return rc;
 }
 
+/* A screen of text that moves 2 pixels right and 1 down with every picture, so new parts come in
+ * over the edge. The key frame uses intra block copy; with 2 or more threads libaom 3.15 then left
+ * the borders of that frame undrawn and predicted the next pictures from them, which the decoder
+ * can't follow: wrong pixels along the edges until the next key frame, and a magenta block at the
+ * top left of a desktop. libaom fixed it in 3ca3bea9a3 ("Extend IntraBC frame borders with 2+
+ * threads"). Without intra block copy the pictures are right with any libaom. */
+WINPR_ATTR_NODISCARD
+static BOOL testMovingText(UINT32 profile, UINT32 bitDepth)
+{
+	const uint32_t width = 320;
+	const uint32_t height = 192;
+	const uint32_t format = PIXEL_FORMAT_BGRX32;
+	const size_t stride = 4ull * width;
+	BOOL rc = FALSE;
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	FREERDP_AV1_CONTEXT* enc = freerdp_av1_context_new(TRUE);
+	FREERDP_AV1_CONTEXT* dec = freerdp_av1_context_new(FALSE);
+	uint8_t* src = calloc(stride, height);
+	uint8_t* out = calloc(stride, height);
+	if (!enc || !dec || !src || !out)
+		goto fail;
+	if (!freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_PROFILE, profile) ||
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_THREADS, 2) ||
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_RATECONTROL,
+	                                    FREERDP_AV1_CQ) ||
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL, 16) ||
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE, 12000))
+		goto fail;
+	if ((bitDepth != 8) &&
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH, bitDepth))
+	{
+		rc = TRUE; /* this libaom has no high bit depth */
+		goto fail;
+	}
+	if (!freerdp_av1_context_reset(enc, width, height) ||
+	    !freerdp_av1_context_reset(dec, width, height))
+		goto fail;
+
+	/* 8 glyphs of 6x10 pixels in cells of 8x16, always the same ones */
+	uint8_t glyphs[8][10][6] = WINPR_C_ARRAY_INIT;
+	uint32_t seed = 7;
+	for (size_t g = 0; g < ARRAYSIZE(glyphs); g++)
+	{
+		for (size_t y = 0; y < 10; y++)
+		{
+			for (size_t x = 0; x < 6; x++)
+			{
+				seed = seed * 1103515245u + 12345u;
+				glyphs[g][y][x] = (seed >> 16) & 1;
+			}
+		}
+	}
+
+	const RECTANGLE_16 rect = { .left = 0, .top = 0, .right = width, .bottom = height };
+	for (uint32_t frame = 0; frame < 5; frame++)
+	{
+		for (uint32_t y = 0; y < height; y++)
+		{
+			for (uint32_t x = 0; x < width; x++)
+			{
+				const uint32_t tx = x + 64 - 2 * frame;
+				const uint32_t ty = y + 64 - frame;
+				const size_t glyph = ((tx / 8) * 7 + (ty / 16) * 13) % ARRAYSIZE(glyphs);
+				const BOOL set = (ty % 16 < 10) && (tx % 8 < 6) && glyphs[glyph][ty % 16][tx % 8];
+				uint8_t* px = &src[y * stride + 4ull * x];
+				px[0] = px[1] = px[2] = set ? 0xe6 : 0x14;
+				px[3] = 0xff;
+			}
+		}
+
+		uint8_t* dst = nullptr;
+		uint32_t dstsize = 0;
+		if (freerdp_av1_compress(enc, src, format, (uint32_t)stride, width, height, &rect, &dst,
+		                         &dstsize, &meta) < 0)
+			goto fail;
+		free_h264_metablock(&meta);
+		if (freerdp_av1_decompress(dec, dst, dstsize, out, format, (uint32_t)stride, width, height,
+		                           &rect, 1) < 0)
+			goto fail;
+
+		size_t wrong = 0;
+		for (size_t x = 0; x < stride * height; x++)
+		{
+			if ((x % 4 != 3) && (abs(src[x] - out[x]) > 80))
+				wrong++;
+		}
+		if (wrong > 0)
+		{
+			(void)fprintf(stderr,
+			              "[%s] profile %" PRIu32 ", %" PRIu32 " bits, picture %" PRIu32 ": %" PRIuz
+			              " wrong samples; does libaom have 3ca3bea9a3?\n",
+			              __func__, profile, bitDepth, frame, wrong);
+			goto fail;
+		}
+	}
+	rc = TRUE;
+
+fail:
+	freerdp_av1_context_free(enc);
+	freerdp_av1_context_free(dec);
+	free_h264_metablock(&meta);
+	free(src);
+	free(out);
+	return rc;
+}
+
 /* A build that decodes in these tests must say so, the client offers AV1 only then */
 /* One form (4:2:0 or 4:4:4, 8 or 10 bits) through libaom and back: the picture's depth and chroma
  * as the decoder says them, its backend named (the owner's RTX 5070 showed none in the overlay,
@@ -1049,6 +1155,12 @@ int TestFreeRDPCodecAV1(int argc, char* argv[])
 
 	if (!testWideText())
 		return -1;
+
+	for (UINT32 profile = 0; profile < 2; profile++)
+	{
+		if (!testMovingText(profile, 8) || !testMovingText(profile, 10))
+			return -1;
+	}
 
 	if (!testTenBit())
 		return -1;
