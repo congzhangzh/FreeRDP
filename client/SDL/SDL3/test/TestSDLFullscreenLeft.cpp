@@ -17,7 +17,9 @@
  * limitations under the License.
  */
 
+#include <cstdint>
 #include <cstdio>
+#include <utility>
 
 #include "../sdl_hidpi.hpp"
 
@@ -32,11 +34,30 @@ static void check(bool ok, const char* what)
 	}
 }
 
+/* the window's size when full screen is left for the first time. Points of the display; with
+ * /dynamic-resolution a server that follows is asked for this size in pixels. */
+static void test_size()
+{
+	using sdl::hidpi::windowedSize;
+	using Size = std::pair<int32_t, int32_t>;
+
+	check(windowedSize(1280, 800, 1280, 800) == Size{ 1024, 640 }, "a display without panels");
+	/* GNOME's top bar (32) and a title bar of 37: 32 + 37 + 614 < 800 */
+	check(windowedSize(1280, 768, 1280, 800) == Size{ 983, 614 }, "a panel takes its part");
+	check(windowedSize(1920, 1080, 1280, 1024) == Size{ 1080, 864 }, "a session of another shape");
+	check(windowedSize(960, 600, 1920, 1200) == Size{ 768, 480 }, "a display at 200 %");
+	check(windowedSize(3440, 1440, 800, 600) == Size{ 1536, 1152 }, "a small session is enlarged");
+	check(windowedSize(1280, 800, 0, 0) == Size{ 0, 0 }, "no session yet: no size");
+	check(windowedSize(0, 0, 1280, 800) == Size{ 0, 0 }, "no display: no size");
+}
+
 int main()
 {
 	using sdl::hidpi::Draw;
 	using sdl::hidpi::draw;
 	using sdl::hidpi::View;
+
+	test_size();
 
 	/* /f on a 1280x800 display, a server that gives just that */
 	sdl::hidpi::DrawInput in;

@@ -143,6 +143,16 @@ class SdlWindow
 	void raise();
 	void resizeable(bool use);
 	void fullscreen(bool enter, bool forceOriginalDisplay);
+	/** @return true once a window created in full screen was given a size out of it: from then on
+	 * its size is the user's */
+	[[nodiscard]] bool hadWindowedSize() const
+	{
+		return _hadWindowedSize;
+	}
+	void setHadWindowedSize()
+	{
+		_hadWindowedSize = true;
+	}
 	void minimize();
 
 	[[nodiscard]] bool resizeToScale();
@@ -284,4 +294,5 @@ class SdlWindow
 	bool _parked = false;
 	bool _closed = false;
 	bool _presented = false; /* it has shown a picture */
+	bool _hadWindowedSize = false;
 };

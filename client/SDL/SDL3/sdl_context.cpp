@@ -3274,12 +3274,52 @@ void SdlContext::topBarNote(const std::string& text, uint64_t forMs)
 	topBarSchedule();
 }
 
+bool SdlContext::placeWindowed(SdlWindow& window)
+{
+	auto gdi = context()->gdi;
+	if (!gdi)
+		return false;
+	SDL_Rect area = {};
+	const auto display = SDL_GetDisplayForWindow(window.window());
+	if (!SDL_GetDisplayUsableBounds(display, &area) || (area.w <= 0) || (area.h <= 0))
+		std::ignore = SDL_GetDisplayBounds(display, &area);
+	const auto [w, h] = sdl::hidpi::windowedSize(area.w, area.h, static_cast<int32_t>(gdi->width),
+	                                             static_cast<int32_t>(gdi->height));
+	if ((w <= 0) || (h <= 0) || !SDL_SetWindowSize(window.window(), w, h))
+		return false;
+	/* Wayland places windows itself and refuses this */
+	std::ignore = SDL_SetWindowPosition(window.window(), area.x + (area.w - w) / 2,
+	                                    area.y + (area.h - h) / 2);
+	WLog_Print(_log, WLOG_INFO, "full screen: left, the window gets %dx%d of the display's %dx%d",
+	           w, h, area.w, area.h);
+	return true;
+}
+
+void SdlContext::firstWindowed(SdlWindow& window)
+{
+	const auto settings = context()->settings;
+	if (sdl::hidpi::inBrowser || sdl::hidpi::onMobile || _rail.enabled() || !isConnected() ||
+	    !freerdp_settings_get_bool(settings, FreeRDP_Fullscreen) ||
+	    freerdp_settings_get_bool(settings, FreeRDP_UseMultimon) || window.hadWindowedSize())
+		return;
+	/* in full screen again already, or the window manager gave it a size of its own */
+	if ((SDL_GetWindowFlags(window.window()) &
+	     (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) != 0)
+		return;
+	if (placeWindowed(window))
+		window.setHadWindowedSize();
+}
+
 void SdlContext::fullscreenChanged(SDL_WindowID id, bool enter)
 {
 	/* a lone window follows what the window manager did; the /multimon windows are the
 	 * client's to move together */
-	if ((_windows.size() == 1) && getWindowForId(id))
+	if (auto window = getWindowForId(id); window && (_windows.size() == 1))
+	{
 		_fullscreen = enter;
+		if (!enter)
+			firstWindowed(*window);
+	}
 	/* the window has its new size: its picture again, nothing waits for the server's next */
 	std::ignore = redrawView();
 	topBarReveal();
@@ -5713,10 +5753,7 @@ void SdlContext::multimonFullscreen(bool enter, bool forceOriginalDisplay)
 	auto& kept = _windows.at(keep);
 	kept.setBordered(true);
 	kept.resizeable(true);
-	SDL_Rect area = {};
 	const auto display = SDL_GetDisplayForWindow(kept.window());
-	if (!SDL_GetDisplayUsableBounds(display, &area) || (area.w <= 0) || (area.h <= 0))
-		std::ignore = SDL_GetDisplayBounds(display, &area);
 	int sw = 0;
 	int sh = 0;
 	if (auto gdi = context()->gdi)
@@ -5724,16 +5761,8 @@ void SdlContext::multimonFullscreen(bool enter, bool forceOriginalDisplay)
 		sw = static_cast<int>(gdi->width);
 		sh = static_cast<int>(gdi->height);
 	}
-	if ((area.w > 0) && (area.h > 0) && (sw > 0) && (sh > 0))
-	{
-		const double fit = std::min(0.8 * area.w / sw, 0.8 * area.h / sh);
-		const int w = std::max(1, static_cast<int>(std::lround(sw * fit)));
-		const int h = std::max(1, static_cast<int>(std::lround(sh * fit)));
-		std::ignore = SDL_SetWindowSize(kept.window(), w, h);
-		std::ignore = SDL_SetWindowPosition(kept.window(), area.x + (area.w - w) / 2,
-		                                    area.y + (area.h - h) / 2);
+	if (placeWindowed(kept))
 		std::ignore = SDL_SyncWindow(kept.window());
-	}
 	WLog_Print(_log, WLOG_INFO,
 	           "full screen: left, one window on display %" PRIu32 " shows the session's %dx%d "
 	           "scaled, %" PRIuz " other window(s) hidden; the server's layout stays",

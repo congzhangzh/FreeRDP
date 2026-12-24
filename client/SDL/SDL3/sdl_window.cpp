@@ -174,7 +174,7 @@ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
       _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
       _monitor(other._monitor), _serverSource(other._serverSource), _ownSource(other._ownSource),
       _serverClear(other._serverClear), _parked(other._parked), _closed(other._closed),
-      _presented(other._presented)
+      _presented(other._presented), _hadWindowedSize(other._hadWindowedSize)
 {
 	other._videoOverlays.clear();
 	other._window = nullptr;

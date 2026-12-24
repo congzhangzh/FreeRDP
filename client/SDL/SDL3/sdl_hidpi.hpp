@@ -157,6 +157,13 @@ namespace sdl::hidpi
 	[[nodiscard]] Fit fit(int32_t sessionWidth, int32_t sessionHeight, int32_t windowWidth,
 	                      int32_t windowHeight, bool keepAspect);
 
+	/** @return the size of a window that leaves full screen and has none of its own yet: the
+	 * session's shape in most (0.8) of the display's usable area, so its frame and the whole
+	 * picture have room. In the area's units; 0,0 when a size is not known. */
+	[[nodiscard]] std::pair<int32_t, int32_t> windowedSize(int32_t areaWidth, int32_t areaHeight,
+	                                                       int32_t sessionWidth,
+	                                                       int32_t sessionHeight);
+
 	/** @return true when a fit draws the session pixel for pixel: the window has the session's
 	 * size (a fixed-size window, /size without /dynamic-resolution, fits the session but at its
 	 * own size scales nothing), offsets or not */

@@ -191,6 +191,17 @@ namespace sdl::hidpi
 		return f;
 	}
 
+	std::pair<int32_t, int32_t> windowedSize(int32_t areaWidth, int32_t areaHeight,
+	                                         int32_t sessionWidth, int32_t sessionHeight)
+	{
+		if ((areaWidth <= 0) || (areaHeight <= 0) || (sessionWidth <= 0) || (sessionHeight <= 0))
+			return { 0, 0 };
+		const double fit =
+		    std::min(0.8 * areaWidth / sessionWidth, 0.8 * areaHeight / sessionHeight);
+		return { std::max(1, static_cast<int32_t>(std::lround(sessionWidth * fit))),
+			     std::max(1, static_cast<int32_t>(std::lround(sessionHeight * fit))) };
+	}
+
 	bool isOneToOne(const Fit& f)
 	{
 		/* exact: a scale of 1 is the quotient of two equal sizes, no rounding */
