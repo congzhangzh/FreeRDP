@@ -24,6 +24,7 @@
 #include <winpr/crypto.h>
 
 #include <freerdp/api.h>
+#include <freerdp/crypto/privatekey.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -181,6 +182,19 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_certificate_matches_hostname(const rdpCertificate* cert,
 	                                                      const char* hostname, size_t hostlen);
+
+	/** @brief Check if a private key belongs to a certificate (its public key is the
+	 *  certificate's)
+	 *
+	 *  @param cert The certificate to check
+	 *  @param key The private key to check, of any type
+	 *
+	 *  @return \b TRUE if they belong together, \b FALSE otherwise
+	 *  @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_certificate_matches_key(const rdpCertificate* cert,
+	                                                 const rdpPrivateKey* key);
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_certificate_check_eku(const rdpCertificate* certificate, int nid);

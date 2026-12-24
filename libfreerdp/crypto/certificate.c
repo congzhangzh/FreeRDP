@@ -2013,3 +2013,19 @@ BOOL freerdp_certificate_matches_hostname(const rdpCertificate* cert, const char
 	free(common_name);
 	return hostname_match;
 }
+
+BOOL freerdp_certificate_matches_key(const rdpCertificate* cert, const rdpPrivateKey* key)
+{
+	if (!cert || !cert->x509 || !key)
+		return FALSE;
+
+	EVP_PKEY* pkey = freerdp_key_get_evp_pkey(key);
+	if (!pkey)
+		return FALSE;
+
+	const BOOL rc = X509_check_private_key(cert->x509, pkey) == 1;
+	EVP_PKEY_free(pkey);
+	if (!rc)
+		ERR_clear_error(); /* "no" is an answer: nothing left for a later call to trip over */
+	return rc;
+}
