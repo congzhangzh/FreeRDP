@@ -336,6 +336,9 @@ bool sdlInput::keyboard_focus_in()
 	auto input = _sdl->context()->input;
 	WINPR_ASSERT(input);
 
+	/* nothing is sent while the panel is open; closing it sets the lock keys */
+	if (_panelOpen)
+		return true;
 	auto syncFlags = sdl_get_kbd_flags();
 	if (!freerdp_input_send_focus_in_event(input, WINPR_ASSERTING_INT_CAST(uint16_t, syncFlags)))
 		return sdl::utils::inputSent(_sdl->context(), _sdl->getWLog(), FALSE, "focus in");
@@ -594,15 +597,148 @@ namespace
 				return sdl::grab::Key::Other;
 		}
 	}
+
+	bool isModifier(SDL_Scancode code)
+	{
+		switch (code)
+		{
+			case SDL_SCANCODE_LSHIFT:
+			case SDL_SCANCODE_RSHIFT:
+			case SDL_SCANCODE_LGUI:
+			case SDL_SCANCODE_RGUI:
+				return true;
+			default:
+				return tapKey(code) != sdl::grab::Key::Other;
+		}
+	}
 } // namespace
+
+bool sdlInput::panelKey(const SDL_KeyboardEvent& ev, bool& rc)
+{
+	if (!_sdl->hasPanel())
+		return false;
+	const bool down = ev.type == SDL_EVENT_KEY_DOWN;
+	const SDL_Keymod mods = ev.mod;
+	/* a new session or a lost one: the panel is gone, and what it took with it */
+	_sdl->panelFresh();
+	const bool ours = _owner.key(ev.scancode, isModifier(ev.scancode), down, _panelOpen);
+	if (!down)
+		return ours;
+
+	const sdl::grab::PanelMods held{
+		(mods & SDL_KMOD_CTRL) != 0,  (mods & SDL_KMOD_LALT) != 0,
+		(mods & SDL_KMOD_RALT) != 0,  (mods & (SDL_KMOD_MODE | SDL_KMOD_LEVEL5)) != 0,
+		(mods & SDL_KMOD_SHIFT) != 0, (mods & SDL_KMOD_GUI) != 0
+	};
+	/* by its place on the keyboard: on a French one the digits need Shift */
+	const bool zero = (_hotkeyPanel != SDL_SCANCODE_UNKNOWN) &&
+	                  ((ev.scancode == _hotkeyPanel) ||
+	                   ((_hotkeyPanel == SDL_SCANCODE_0) && (ev.scancode == SDL_SCANCODE_KP_0)));
+	if (sdl::grab::isPanelKey(held, zero))
+	{
+		/* its release too, also when the panel can't open */
+		_owner.take(ev.scancode);
+		if (!ev.repeat)
+			rc = _sdl->panelToggle(ev.windowID);
+		return true;
+	}
+	if (!_panelOpen)
+		return ours;
+
+	/* full screen works from here too, and closes the panel */
+	const sdl::grab::Mods own{ held.leftAlt || held.rightAlt, held.shift, held.ctrl, held.gui };
+	const bool enter =
+	    (ev.scancode == SDL_SCANCODE_RETURN) || (ev.scancode == SDL_SCANCODE_KP_ENTER);
+	if (_hotkeysEnabled && sdl::grab::isFullscreenKey(own, enter))
+	{
+		if (!ev.repeat)
+			rc = _sdl->panelKey(sdl::panel::Key::Close) && _sdl->toggleFullscreen();
+		return true;
+	}
+	if (own.alt || own.ctrl || own.gui)
+		return true;
+	switch (ev.scancode)
+	{
+		case SDL_SCANCODE_TAB:
+			rc = _sdl->panelKey(own.shift ? sdl::panel::Key::Previous : sdl::panel::Key::Next);
+			break;
+		case SDL_SCANCODE_DOWN:
+		case SDL_SCANCODE_RIGHT:
+			rc = _sdl->panelKey(sdl::panel::Key::Next);
+			break;
+		case SDL_SCANCODE_UP:
+		case SDL_SCANCODE_LEFT:
+			rc = _sdl->panelKey(sdl::panel::Key::Previous);
+			break;
+		case SDL_SCANCODE_RETURN:
+		case SDL_SCANCODE_KP_ENTER:
+		case SDL_SCANCODE_SPACE:
+			if (!ev.repeat)
+				rc = _sdl->panelKey(sdl::panel::Key::Press);
+			break;
+		case SDL_SCANCODE_ESCAPE:
+			rc = _sdl->panelKey(sdl::panel::Key::Close);
+			break;
+		default:
+			break;
+	}
+	return true;
+}
+
+void sdlInput::holdGrab(bool on)
+{
+	auto* window = _sdl->getWindowForId(_grabWindow);
+	if (!_grabbed || !window)
+		return;
+	const bool keyboard =
+	    on && freerdp_settings_get_bool(_sdl->context()->settings, FreeRDP_GrabKeyboard);
+	if (!window->grabKeyboard(keyboard) || !window->grabMouse(on && _sdl->confinesPointer()))
+		WLog_Print(_sdl->getWLog(), WLOG_WARN, "grab: refused: %s", SDL_GetError());
+}
+
+bool sdlInput::panelOpened()
+{
+	if (_panelOpen)
+		return true;
+	_panelOpen = true;
+	_owner.takeAll();
+	_tap.reset();
+	holdGrab(false);
+	return releaseHeld();
+}
+
+bool sdlInput::panelClosed(bool told)
+{
+	if (!_panelOpen)
+		return true;
+	_panelOpen = false;
+	_tap.reset();
+	holdGrab(true);
+	if (told)
+		return keyboard_sync_state();
+	/* the session that knew these keys is gone */
+	_owner.reset();
+	return true;
+}
+
+std::string sdlInput::panelKeyName() const
+{
+	if (_hotkeyPanel == SDL_SCANCODE_UNKNOWN)
+		return "";
+	const char* name = SDL_GetScancodeName(static_cast<SDL_Scancode>(_hotkeyPanel));
+	return std::string("Ctrl+Alt+") + (name ? name : "");
+}
 
 bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
 {
+	bool rc = true;
+	if (panelKey(ev, rc))
+		return rc;
 	/* while grabbed, a lone Ctrl+Alt tap releases the grab; the tap itself reaches the server
 	 * (its Ctrl and Alt are let go of with the rest) */
 	const bool tap =
 	    _grabbed && _tap.key(tapKey(ev.scancode), ev.scancode, ev.type == SDL_EVENT_KEY_DOWN);
-	const bool rc = handleKey(ev);
+	rc = handleKey(ev);
 	if (tap)
 	{
 #if defined(__APPLE__)
@@ -621,7 +757,7 @@ bool sdlInput::handleEvent(const SDL_TextInputEvent& ev)
 	/* Raw keys only: SDL types what its keymap has a key for as key presses (handleKey sends
 	 * their scancodes) and the remote computer's own input method composes Chinese or Japanese.
 	 * A character without a key is never sent as Unicode: said once, never in silence. */
-	if (!ev.text)
+	if (!ev.text || _panelOpen)
 		return true;
 	bool keyless = false;
 	for (const char* c = ev.text; *c; c++)
@@ -907,6 +1043,8 @@ bool sdlInput::setGrab(Uint32 windowID, bool on, const char* why)
 	_grabbed = true;
 	_grabWindow = windowID;
 	_tap.reset();
+	if (_panelOpen)
+		holdGrab(false);
 	std::ignore = _sdl->setGrabKeyboard(keyboard);
 	std::ignore = _sdl->setGrabMouse(confine);
 #if defined(__APPLE__)
@@ -937,6 +1075,13 @@ void sdlInput::buttonSent(uint16_t flag, bool extended, bool down, int32_t x, in
                           bool relative)
 {
 	_held.button(flag, extended, down);
+	_buttonX = x;
+	_buttonY = y;
+	_buttonRelative = relative;
+}
+
+void sdlInput::pointerSent(int32_t x, int32_t y, bool relative)
+{
 	_buttonX = x;
 	_buttonY = y;
 	_buttonRelative = relative;
@@ -1017,6 +1162,9 @@ sdlInput::sdlInput(SdlContext* sdl)
 	_hotkeyDisconnect = prefKeyValue("SDL_Disconnect", SDL_SCANCODE_D);
 	_hotkeyMinimize = prefKeyValue("SDL_Minimize", SDL_SCANCODE_M);
 	_hotkeyInfo = prefKeyValue("SDL_Info", SDL_SCANCODE_I);
+	/* "none" switches it off, as the shortcuts' own switch does */
+	if (_hotkeysEnabled && (SdlPref::instance()->get_string("SDL_Panel") != "none"))
+		_hotkeyPanel = prefKeyValue("SDL_Panel", SDL_SCANCODE_0);
 }
 
 sdlInput::~sdlInput()

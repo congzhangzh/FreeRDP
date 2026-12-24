@@ -46,6 +46,7 @@
 #include "sdl_overlay.hpp"
 #include "sdl_slow_link.hpp"
 #include "sdl_topbar_model.hpp"
+#include "sdl_panel_model.hpp"
 #include "sdl_touch_gestures.hpp"
 #include "sdl_view_screen.hpp"
 #include "sdl_drawn_pointer.hpp"
@@ -134,6 +135,13 @@ class SdlContext
 
 	/** The stats and info overlay, SDL's thread */
 	[[nodiscard]] bool toggleOverlay();
+	/** The round button and its panel (sdl_context_panel.cpp), SDL's thread */
+	[[nodiscard]] bool hasPanel() const;
+	/** The key: opens the panel in the window that has the keyboard, or closes it */
+	[[nodiscard]] bool panelToggle(SDL_WindowID id);
+	[[nodiscard]] bool panelKey(sdl::panel::Key key);
+	/** Another session than the one the panel was opened in, or none: closes it */
+	void panelFresh();
 	/** SDL's thread, on SDL_EVENT_USER_TOPBAR: the top bar's timers */
 	void topBarTick();
 	/** SDL's thread, on SDL_EVENT_USER_SCREENS: name the windows of
@@ -690,6 +698,31 @@ class SdlContext
 	[[nodiscard]] std::vector<uint32_t> shownScreens();
 	/* the buttons pressed on the bar: their releases are the bar's too */
 	Uint32 _topBarButtons = 0;
+
+	/* the round button in the bar's place, in the window _topBarWindow */
+	std::unique_ptr<sdl::panel::Panel> _panel;
+	std::optional<sdl::topbar::Option> _topBarOption; /**< /sdl-topbar, when given */
+	std::atomic<uint32_t> _sessions = 0;    /**< counts each session made or lost, any thread */
+	uint32_t _panelSession = 0;             /**< the one the panel knows */
+	bool _panelInput = false;               /**< the input knows the panel as open */
+	bool _panelCursor = false;              /**< this computer's arrow is shown over it */
+	SDL_FPoint _panelAt = { -1.0F, -1.0F }; /**< the pointer in the button's window */
+	void sessionChanged();
+	void panelCreate();
+	/** @return true when it says something else than before */
+	bool panelState();
+	/** After anything done to the panel: the input and the pointer follow, it is drawn, what the
+	 * press chose runs. @return false when that failed */
+	[[nodiscard]] bool panelSettle(const sdl::panel::Panel::Result& result);
+	void panelPointer(bool ours);
+	[[nodiscard]] bool panelMotion(SDL_WindowID id, float x, float y);
+	[[nodiscard]] bool panelButton(const SDL_MouseButtonEvent& ev);
+	[[nodiscard]] bool panelWheel(const SDL_MouseWheelEvent& ev);
+	[[nodiscard]] bool panelFinger(const SDL_TouchFingerEvent& ev, float x, float y);
+	void panelLeave();
+	void panelTick();
+	/** The timer of the bar or the panel */
+	void barTimer(std::optional<uint64_t> due);
 	SdlWindow* topBarHost();
 	void topBarAttach(SDL_WindowID id);
 	void topBarSpread();

@@ -68,6 +68,17 @@ class sdlInput
 	/** A button sent to the server (PTR_FLAGS_* or, extended, PTR_XFLAGS_*), at x,y */
 	void buttonSent(uint16_t flag, bool extended, bool down, int32_t x, int32_t y, bool relative);
 
+	/** The pointer sent to the server, for the release of a button held meanwhile */
+	void pointerSent(int32_t x, int32_t y, bool relative);
+
+	/** The panel opens: the server is told that every key and button it holds is released, the
+	 * grab pauses, and no key is sent until panelClosed(). That takes the grab back as it was;
+	 * told: the session is still there, its lock keys are set to this computer's */
+	[[nodiscard]] bool panelOpened();
+	[[nodiscard]] bool panelClosed(bool told);
+	/** The panel's key as the user reads it, empty when it is switched off */
+	[[nodiscard]] std::string panelKeyName() const;
+
 	/** Every key and button the server holds down goes up (the app is left) */
 	[[nodiscard]] bool letGo();
 	/** A key held on a phone (its hardware keyboard or the key row): when its next repeat is due,
@@ -94,6 +105,11 @@ class sdlInput
 
 	[[nodiscard]] UINT32 scancode_to_rdp(Uint32 scancode);
 	[[nodiscard]] bool handleKey(const SDL_KeyboardEvent& ev);
+	/** The panel's own keys. @return true when the key is not the server's; rc: what it did
+	 * went well */
+	[[nodiscard]] bool panelKey(const SDL_KeyboardEvent& ev, bool& rc);
+	/** The grab on its window, without a word about it */
+	void holdGrab(bool on);
 	[[nodiscard]] bool sendKey(const SDL_KeyboardEvent& ev, UINT32 scancode, SDL_Keymod mods);
 	/** Lets go of the keys and buttons the server holds down */
 	[[nodiscard]] bool releaseHeld();
@@ -111,6 +127,9 @@ class sdlInput
 	uint32_t _hotkeyDisconnect = 0;
 	uint32_t _hotkeyMinimize = 0;
 	uint32_t _hotkeyInfo = 0;
+	uint32_t _hotkeyPanel = 0; /**< with Ctrl and the left Alt; unknown: switched off */
+	sdl::grab::KeyOwner _owner;
+	bool _panelOpen = false;
 	/* the key of the client's own Alt+Shift+Enter or Alt+Shift+G while it is down: its repeats
 	 * and release are the client's too */
 	SDL_Scancode _ownKey = SDL_SCANCODE_UNKNOWN;

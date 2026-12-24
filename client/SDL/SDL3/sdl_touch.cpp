@@ -132,6 +132,8 @@ bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_MouseMotionEvent& ev)
 	    freerdp_client_use_relative_mouse_events(sdl->common()) && !sdl->hasCursor();
 	auto x = static_cast<INT32>(relative ? ev.xrel : ev.x);
 	auto y = static_cast<INT32>(relative ? ev.yrel : ev.y);
+	/* a button held now is let go of here, not where it was pressed */
+	sdl->getInputChannelContext().pointerSent(x, y, relative);
 	return sdl::utils::inputSent(
 	    sdl->context(), sdl->getWLog(),
 	    freerdp_client_send_button_event(sdl->common(), relative, PTR_FLAGS_MOVE, x, y),

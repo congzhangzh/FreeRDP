@@ -946,7 +946,12 @@ bool SdlContext::createWindows()
 	}
 
 	/* the bar starts on the first window; it moves to the one the pointer enters */
-	if ((_topBarMode != TopBarMode::Off) && !_rail.enabled() && !_windows.empty())
+	if (sdl::panel::replacesTopBar)
+	{
+		if (!_rail.enabled() && !_windows.empty())
+			panelCreate();
+	}
+	else if ((_topBarMode != TopBarMode::Off) && !_rail.enabled() && !_windows.empty())
 	{
 		if (!_topBar)
 #if defined(SDL_PLATFORM_IOS)
@@ -1211,7 +1216,7 @@ void SdlContext::applyScreenWindows()
 			extras.push_back(id); /* made just now */
 	}
 	_extraWindows = extras;
-	if (_topBar && (!topBarHost() || topBarHost()->closed()))
+	if ((_topBar || _panel) && (!topBarHost() || topBarHost()->closed()))
 	{
 		_topBarWindow = 0;
 		topBarAttach(used.empty() ? main->id() : used.front());
@@ -2075,6 +2080,8 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 
 		if (!freerdp_check_event_handles(context()))
 		{
+			/* the line broke: the panel closes, the button is there again afterwards */
+			sessionChanged();
 			if (client_auto_reconnect(instance))
 			{
 				// Retry was successful, discard dialog
@@ -3108,7 +3115,7 @@ namespace
 
 SdlWindow* SdlContext::topBarHost()
 {
-	if (!_topBar || (_topBarWindow == 0))
+	if ((!_topBar && !_panel) || (_topBarWindow == 0))
 		return nullptr;
 	return getWindowForId(_topBarWindow);
 }
@@ -3116,7 +3123,7 @@ SdlWindow* SdlContext::topBarHost()
 /* the bar goes to the window the pointer is in; the others draw nothing of it */
 void SdlContext::topBarAttach(SDL_WindowID id)
 {
-	if (!_topBar || (id == _topBarWindow) || !getWindowForId(id))
+	if ((!_topBar && !_panel) || (id == _topBarWindow) || !getWindowForId(id))
 		return;
 	_topBarWindow = id;
 	topBarSpread();
@@ -3127,14 +3134,17 @@ void SdlContext::topBarAttach(SDL_WindowID id)
  * state for the whole client: shown or hidden, pinned or not. */
 void SdlContext::topBarSpread()
 {
-	if (!_topBar)
+	if (!_topBar && !_panel)
 		return;
 	for (auto& [id, window] : _windows)
 	{
 		const bool bars = (id == _topBarWindow);
 		if (window.hasTopBar() && (window.barsWindow() == bars))
 			continue;
-		window.setTopBar(_topBar.get(), bars);
+		if (_panel)
+			window.setPanel(_panel.get(), bars);
+		else
+			window.setTopBar(_topBar.get(), bars);
 		if (!bars && isConnected())
 			window.updateSurface((&window == overlayWindow()) ? &_overlay : nullptr);
 	}
@@ -3207,19 +3217,26 @@ void SdlContext::topBarRedraw()
 	auto* host = topBarHost();
 	if (!host || !isConnected())
 		return;
-	topBarState();
+	if (_panel)
+		panelState();
+	else
+		topBarState();
 	host->updateSurface((host == overlayWindow()) ? &_overlay : nullptr);
 }
 
 void SdlContext::topBarSchedule()
 {
-	if (!_topBar)
-		return;
 	const uint64_t now = SDL_GetTicks();
-	auto due = _topBar->deadline();
-	/* an open bar follows the session: the screens, the pair */
-	if (_topBar->open())
+	auto due = _panel ? _panel->deadline() : (_topBar ? _topBar->deadline() : std::nullopt);
+	/* an open bar or panel follows the session: the screens, the pair */
+	if ((_topBar && _topBar->open()) || (_panel && _panel->open()))
 		due = due ? std::min<uint64_t>(*due, now + 1000) : now + 1000;
+	barTimer(due);
+}
+
+void SdlContext::barTimer(std::optional<uint64_t> due)
+{
+	const uint64_t now = SDL_GetTicks();
 	if (!due || ((_topBarDue != 0) && (_topBarDue <= *due)))
 		return;
 	const auto wait = (*due > now) ? (*due - now) : 1;
@@ -3237,9 +3254,12 @@ void SdlContext::slowLink(uint32_t averageMs)
 
 void SdlContext::topBarNote(const std::string& text, uint64_t forMs)
 {
-	if (!_topBar)
+	if (_panel)
+		_panel->note(text, SDL_GetTicks(), forMs);
+	else if (_topBar)
+		_topBar->note(text, SDL_GetTicks(), forMs);
+	else
 		return;
-	_topBar->note(text, SDL_GetTicks(), forMs);
 	topBarRedraw();
 	topBarSchedule();
 }
@@ -3257,6 +3277,10 @@ void SdlContext::fullscreenChanged(SDL_WindowID id, bool enter)
 
 void SdlContext::topBarReveal()
 {
+	if (_panel && _panel->wake(SDL_GetTicks()))
+		topBarRedraw();
+	if (_panel)
+		topBarSchedule();
 	if (!_topBar)
 		return;
 	if (_topBar->reveal(SDL_GetTicks()))
@@ -3270,6 +3294,8 @@ void SdlContext::topBarReveal()
 void SdlContext::topBarTick()
 {
 	_topBarDue = 0;
+	if (_panel)
+		panelTick();
 	if (!_topBar)
 		return;
 	const bool changed = _topBar->tick(SDL_GetTicks());
@@ -3280,6 +3306,8 @@ void SdlContext::topBarTick()
 
 bool SdlContext::topBarMotion(SDL_WindowID id, float x, float y)
 {
+	if (_panel)
+		return panelMotion(id, x, y);
 	if (!_topBar)
 		return false;
 	topBarAttach(id);
@@ -3296,6 +3324,8 @@ bool SdlContext::topBarMotion(SDL_WindowID id, float x, float y)
 
 void SdlContext::topBarLeave(SDL_WindowID id)
 {
+	if (_panel && (id == _topBarWindow))
+		panelLeave();
 	if (!_topBar || (id != _topBarWindow))
 		return;
 	if (_topBar->leave(SDL_GetTicks()))
@@ -3305,6 +3335,8 @@ void SdlContext::topBarLeave(SDL_WindowID id)
 
 bool SdlContext::topBarButton(const SDL_MouseButtonEvent& ev)
 {
+	if (_panel)
+		return panelButton(ev);
 	if (!_topBar || (ev.windowID != _topBarWindow))
 		return false;
 	const auto mask = SDL_BUTTON_MASK(ev.button);
@@ -3334,6 +3366,8 @@ bool SdlContext::topBarButton(const SDL_MouseButtonEvent& ev)
 
 bool SdlContext::topBarFinger(const SDL_TouchFingerEvent& ev, float x, float y)
 {
+	if (_panel)
+		return panelFinger(ev, x, y);
 	if (!_topBar)
 		return false;
 	if (ev.type != SDL_EVENT_FINGER_DOWN)
@@ -3435,7 +3469,7 @@ bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
 	{
 		case Action::View:
 			WLog_Print(_log, WLOG_INFO, "top bar: view");
-			return _topBar->touch() ? viewPhone(click.fit) : toggleView();
+			return (_topBar && _topBar->touch()) ? viewPhone(click.fit) : toggleView();
 		case Action::Info:
 			WLog_Print(_log, WLOG_INFO, "top bar: info");
 			if (!toggleOverlay())
@@ -3812,6 +3846,9 @@ bool SdlContext::showsPoint(const SdlWindow& window, const SDL_FPoint& pos) cons
 
 bool SdlContext::moveMouseTo(const SDL_FPoint& pos)
 {
+	/* the pointer is the panel's while it is open */
+	if (_panel && _panel->open())
+		return true;
 	if (drawsPointer())
 	{
 		if (_pointer.tell({ pos.x, pos.y }, SDL_GetTicks()) &&
@@ -3950,6 +3987,8 @@ bool SdlContext::handleEvent(const SDL_MouseWheelEvent& ev)
 		return true;
 	if (!eventToPixelCoordinates(ev.windowID, copy))
 		return true;
+	if (panelWheel(copy.wheel))
+		return true;
 	if (_topBar && (ev.windowID == _topBarWindow) &&
 	    _topBar->covers(copy.wheel.mouse_x, copy.wheel.mouse_y))
 		return true;
@@ -3967,6 +4006,10 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 		_mouse.again();
 		mouseChanged();
 	}
+	/* like any menu: it closes when the user goes elsewhere, and the grab is as it was */
+	if ((ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) && _panel && _panel->open() &&
+	    !panelKey(sdl::panel::Key::Close))
+		return false;
 
 	auto window = getWindowForId(ev.windowID);
 	if (!window)
@@ -4788,6 +4831,7 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 			                   : option->pinned ? TopBarMode::Pinned
 			                                    : TopBarMode::On;
 			sdl->_topBarPlace = option->place;
+			sdl->_topBarOption = option;
 		}
 		else if (strcmp(arg->Name, server_screens) == 0)
 		{
@@ -5231,6 +5275,7 @@ void SdlContext::setConnected(bool val)
 	_connected = val;
 	if (val)
 		_everConnected = true;
+	sessionChanged();
 }
 
 /* /control: what a dialog would ask fails the connect, the reason logged */
@@ -5437,6 +5482,9 @@ rdpPointer* SdlContext::cursor() const
 bool SdlContext::restoreCursor()
 {
 	WLog_Print(getWLog(), WLOG_TRACE, "restore cursor: %d", _cursorType);
+	/* over the button and the panel this computer's own arrow, also when the server hides its */
+	if (_panelCursor)
+		return SDL_SetCursor(SDL_GetDefaultCursor()) && SDL_ShowCursor();
 	if (drawsPointer())
 	{
 		/* a phone's SDL makes no cursor of a picture, with a Bluetooth mouse either */

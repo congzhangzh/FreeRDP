@@ -90,6 +90,7 @@ set(SRCS
     sdl_web_clip_offers.hpp
     sdl_context.hpp
     sdl_context.cpp
+    sdl_context_panel.cpp
     sdl_render_service.cpp
     sdl_render_service.hpp
     sdl_rail.hpp

@@ -1,0 +1,323 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * SDL Client: the round button and its panel in a session's windows
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <algorithm>
+#include <string>
+#include <utility>
+
+#include <freerdp/channels/rdpecam.h>
+#include <freerdp/channels/urbdrc.h>
+#include <freerdp/client/channels.h>
+
+#include "sdl_context.hpp"
+#include "sdl_utils.hpp"
+
+/* The part of SdlContext that runs the round button and its panel (sdl_panel_model.hpp): one for
+ * the whole client, in the window the pointer is in. Its actions are the top bar's. */
+
+using sdl::panel::Panel;
+
+bool SdlContext::hasPanel() const
+{
+	return _panel != nullptr;
+}
+
+void SdlContext::panelCreate()
+{
+	if (!_panel)
+	{
+		const bool key = !_input.panelKeyName().empty();
+		_panel = std::make_unique<Panel>(sdl::panel::startWith({}, _topBarOption, key),
+		                                 _topBarMode == TopBarMode::Pinned);
+		_panelSession = _sessions;
+		std::ignore = _panel->wake(SDL_GetTicks());
+	}
+	topBarAttach(_windows.begin()->first);
+	topBarSpread();
+	topBarSchedule();
+}
+
+bool SdlContext::panelState()
+{
+	const auto* settings = context()->settings;
+	const auto info = _overlay.barInfo();
+	sdl::panel::State state;
+	state.lang = _barLang;
+	state.fullscreen = fullscreen();
+	state.watchOnly = freerdp_settings_get_bool(settings, FreeRDP_SuspendInput);
+	state.fit = _partShown || (_view == sdl::hidpi::View::Fit);
+	state.statistics = _overlay.visible();
+	state.usb = freerdp_dynamic_channel_collection_find(settings, URBDRC_CHANNEL_NAME) != nullptr;
+	state.camera =
+	    freerdp_dynamic_channel_collection_find(settings, RDPECAM_CHANNEL_NAME) != nullptr;
+	state.live = sdl::topbar::shortPair(info.live);
+	state.key = _input.panelKeyName();
+
+	const bool own = ownView();
+	auto picked = _screenPick.shown().number;
+	if (severalPicks())
+	{
+		/* the button's own display */
+		const auto pick = _monitorPicks.find(_topBarWindow);
+		const auto* window = getWindowForId(_topBarWindow);
+		if (window && window->ownSource() && (pick != _monitorPicks.end()))
+			picked = pick->second;
+	}
+	/* one screen of the picture is always fitted */
+	state.canView = !own || (picked == 0);
+	for (const auto& screen : info.screens)
+		state.screens.push_back({ screen.number, own ? (screen.number == picked) : screen.shared,
+		                          !own || screen.shared });
+	state.allScreens = own ? (picked == 0)
+	                       : std::all_of(info.screens.begin(), info.screens.end(),
+	                                     [](const auto& screen) { return screen.shared; });
+	return _panel->setState(std::move(state));
+}
+
+/* any thread */
+void SdlContext::sessionChanged()
+{
+	_sessions++;
+	if (sdl::panel::replacesTopBar)
+		std::ignore = sdl_push_user_event(SDL_EVENT_USER_TOPBAR);
+}
+
+void SdlContext::panelFresh()
+{
+	const uint32_t now = _sessions;
+	if (!_panel || (_panelSession == now))
+		return;
+	_panelSession = now;
+	_panel->close(SDL_GetTicks());
+	if (std::exchange(_panelInput, false))
+		std::ignore = _input.panelClosed(false);
+	panelPointer(false);
+	std::ignore = _panel->wake(SDL_GetTicks());
+	topBarRedraw();
+	topBarSchedule();
+}
+
+void SdlContext::panelPointer(bool ours)
+{
+	if (_panelCursor == ours)
+		return;
+	_panelCursor = ours;
+	if (!restoreCursor())
+		WLog_Print(_log, WLOG_WARN, "panel: the pointer could not be changed");
+}
+
+bool SdlContext::panelSettle(const Panel::Result& result)
+{
+	bool rc = true;
+	const bool open = _panel->open();
+	if (open != _panelInput)
+	{
+		_panelInput = open;
+		WLog_Print(_log, WLOG_INFO, "panel: %s", open ? "opened" : "closed");
+		if (open)
+		{
+			/* the server is told that they are released: their real release is ours */
+			_topBarButtons |= SDL_GetMouseState(nullptr, nullptr);
+			rc = _input.panelOpened();
+		}
+		else
+			rc = _input.panelClosed(true);
+	}
+	panelPointer(open || _panel->covers(_panelAt.x, _panelAt.y));
+	if (result.redraw)
+		topBarRedraw();
+
+	using sdl::panel::Action;
+	sdl::topbar::TopBar::Click click;
+	switch (result.action)
+	{
+		case Action::Fullscreen:
+			click.action = sdl::topbar::Action::Fullscreen;
+			break;
+		case Action::CtrlAltDel:
+			click.action = sdl::topbar::Action::CtrlAltDel;
+			break;
+		case Action::Disconnect:
+			click.action = sdl::topbar::Action::Disconnect;
+			break;
+		case Action::Screen:
+			click.action = sdl::topbar::Action::Screen;
+			click.screen = result.value;
+			break;
+		case Action::View:
+			click.action = sdl::topbar::Action::View;
+			break;
+		case Action::Statistics:
+			click.action = sdl::topbar::Action::Info;
+			break;
+		default:
+			break;
+	}
+	if (click.action != sdl::topbar::Action::None)
+	{
+		rc = topBarRun(click) && rc;
+		topBarRedraw();
+	}
+	topBarSchedule();
+	return rc;
+}
+
+bool SdlContext::panelToggle(SDL_WindowID id)
+{
+	if (!_panel || (!_panel->open() && !getWindowForId(id)))
+		return true;
+	if (!_panel->open())
+		topBarAttach(id);
+	_panel->toggle(SDL_GetTicks());
+	Panel::Result result;
+	result.redraw = true;
+	return panelSettle(result);
+}
+
+bool SdlContext::panelKey(sdl::panel::Key key)
+{
+	return !_panel || panelSettle(_panel->key(key, SDL_GetTicks()));
+}
+
+/* @return true when the motion is not the server's */
+bool SdlContext::panelMotion(SDL_WindowID id, float x, float y)
+{
+	panelFresh();
+	/* the panel stays where it was opened; a drag that started in the session stays there */
+	const bool stays = _panel->open() || (_topBarButtons != 0);
+	if (!stays && (SDL_GetMouseState(nullptr, nullptr) != 0))
+		return false;
+	if (!stays)
+		topBarAttach(id);
+	if (id != _topBarWindow)
+		return stays;
+	_panelAt = { x, y };
+	const auto result = _panel->motion(x, y, SDL_GetTicks());
+	panelPointer(result.taken);
+	if (result.redraw)
+		topBarRedraw();
+	topBarSchedule();
+	return result.taken;
+}
+
+void SdlContext::panelLeave()
+{
+	_panelAt = { -1.0F, -1.0F };
+	if (_panel->leave(SDL_GetTicks()))
+		topBarRedraw();
+	if (!_panel->open())
+		panelPointer(false);
+	topBarSchedule();
+}
+
+bool SdlContext::panelButton(const SDL_MouseButtonEvent& ev)
+{
+	panelFresh();
+	const auto mask = SDL_BUTTON_MASK(ev.button);
+	const auto now = SDL_GetTicks();
+	const bool here = ev.windowID == _topBarWindow;
+	/* another window of the session is beside the panel */
+	const float x = here ? ev.x : -1.0F;
+	const float y = here ? ev.y : -1.0F;
+	if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP)
+	{
+		if ((_topBarButtons & mask) == 0)
+			return false;
+		_topBarButtons &= ~mask;
+		if ((ev.button == SDL_BUTTON_LEFT) && !panelSettle(_panel->release(x, y, now)))
+			WLog_Print(_log, WLOG_WARN, "panel: the release failed");
+		return true;
+	}
+	/* a release that never came does not take the next one */
+	_topBarButtons &= ~mask;
+	if (!_panel->open() && (!here || !_panel->covers(x, y)))
+		return false;
+	_topBarButtons |= mask;
+	Panel::Result result;
+	/* the other buttons press nothing, beside the panel they close it too */
+	if ((ev.button == SDL_BUTTON_LEFT) || (_panel->open() && !_panel->box().contains(x, y)))
+		result = _panel->press(x, y, now);
+	if (!panelSettle(result))
+		WLog_Print(_log, WLOG_WARN, "panel: the press failed");
+	return true;
+}
+
+bool SdlContext::panelWheel(const SDL_MouseWheelEvent& ev)
+{
+	if (!_panel)
+		return false;
+	if (ev.windowID != _topBarWindow)
+		return _panel->open();
+	const auto result = _panel->wheel(ev.mouse_x, ev.mouse_y, -ev.y);
+	if (result.redraw)
+		topBarRedraw();
+	return result.taken;
+}
+
+bool SdlContext::panelFinger(const SDL_TouchFingerEvent& ev, float x, float y)
+{
+	panelFresh();
+	const auto now = SDL_GetTicks();
+	const bool ours = _topBarFingers.count(ev.fingerID) != 0;
+	bool rc = true;
+	if (ev.type == SDL_EVENT_FINGER_DOWN)
+	{
+		if (!_panel->open())
+			topBarAttach(ev.windowID);
+		const bool here = ev.windowID == _topBarWindow;
+		if (!_panel->open() && (!here || !_panel->covers(x, y)))
+			return false;
+		/* one finger presses, the others beside it do nothing */
+		const bool first = _topBarFingers.empty();
+		_topBarFingers.insert(ev.fingerID);
+		if (first)
+			rc = panelSettle(_panel->press(here ? x : -1.0F, here ? y : -1.0F, now));
+	}
+	else if (!ours)
+		/* one that went down in the session before the panel opened: the server learns its end */
+		return _panel->open() && (ev.type == SDL_EVENT_FINGER_MOTION);
+	else if (ev.type == SDL_EVENT_FINGER_MOTION)
+	{
+		if (_panel->motion(x, y, now).redraw)
+			topBarRedraw();
+	}
+	else
+	{
+		_topBarFingers.erase(ev.fingerID);
+		if (_topBarFingers.empty())
+		{
+			rc = panelSettle(_panel->release(x, y, now));
+			/* a finger does not stay near it */
+			panelLeave();
+		}
+	}
+	if (!rc)
+		WLog_Print(_log, WLOG_WARN, "panel: the touch failed");
+	return true;
+}
+
+void SdlContext::panelTick()
+{
+	panelFresh();
+	const bool changed = _panel->tick(SDL_GetTicks());
+	/* an open panel follows the session, drawn again only when it says something else */
+	if ((_panel->open() && panelState()) || changed)
+		topBarRedraw();
+	topBarSchedule();
+}
