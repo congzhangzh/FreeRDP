@@ -37,6 +37,12 @@
 #define MUTTER_SHADOW_CONNECTOR_SIZE 64
 
 typedef struct mutter_shadow_subsystem mutterShadowSubsystem;
+
+typedef struct
+{
+	UINT64 at;
+	uint64_t ping;
+} mutterRelease;
 typedef struct mutter_output mutterOutput;
 
 /* A monitor the server records: the shared monitor, or one virtual monitor per client
@@ -191,8 +197,26 @@ struct mutter_shadow_subsystem
 	/* the buttons pressed on pointer and not released, bit (BTN_x - BTN_LEFT): Mutter drops a
 	 * device on each monitor change, and a button the old one held stays down in GNOME */
 	uint32_t pointerButtons;
+	uint32_t buttonsLate; /* of these, released by the client while the pointer was paused */
+	/* the same for the keys pressed on keyboard, one bit for each evdev code */
+	BYTE keysDown[(KEY_MAX + 8) / 8];
+	BYTE keysLate[(KEY_MAX + 8) / 8];
+	/* only a new connection makes GNOME let go of what is held: the subsystem thread makes it */
+	BOOL inputRenew;
+	UINT64 inputRenewUntil; /* a press waits for it until then at most, 0 for no */
+	/* a client's Synchronize that came while the keyboard could not take it */
+	BOOL syncPending;
+	UINT32 syncFlags;
 	/* Mutter is replacing the pointer: the clients' mouse waits until then at most, 0 for no */
 	UINT64 pointerReplaceUntil;
+	/* this Mutter does replace it when the stream streams again: the wait ends with the new one */
+	BOOL pointerReplaces;
+	/* it soon will: only a press of a button waits */
+	UINT64 pointerPressUntil;
+	/* the last releases sent to keyboard and to pointer, 0 once GNOME confirmed them: until then
+	 * they may still go to a device that Mutter has replaced meanwhile, and are lost there */
+	mutterRelease keyRelease;
+	mutterRelease buttonRelease;
 	uint32_t sequence;
 	uint32_t lockedMods;
 	BOOL lockedModsKnown;

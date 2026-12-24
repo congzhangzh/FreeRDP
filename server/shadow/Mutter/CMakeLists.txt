@@ -8,6 +8,11 @@ pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 pkg_check_modules(LIBEI REQUIRED IMPORTED_TARGET libei-1.0)
 
+# ei_ping: GNOME confirms that a release arrived
+if(LIBEI_VERSION VERSION_GREATER_EQUAL "1.4")
+  add_compile_definitions(WITH_LIBEI_PING)
+endif()
+
 set(LIBS PkgConfig::SYSTEMD PkgConfig::PIPEWIRE PkgConfig::LIBEI freerdp-shadow-pipewire)
 
 find_package(PAM)
@@ -21,3 +26,8 @@ endif()
 
 add_library(freerdp-shadow-subsystem-mutter STATIC mutter_shadow.h mutter_shadow.c)
 target_link_libraries(freerdp-shadow-subsystem-mutter PRIVATE ${LIBS})
+
+# its stand-ins for libei and sd-bus clash with a shared freerdp-shadow, which has them inside
+if(BUILD_TESTING AND NOT BUILD_SHARED_LIBS)
+  add_subdirectory(test)
+endif()

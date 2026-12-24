@@ -1693,19 +1693,51 @@ static void mutter_on_process(void* data)
 #define MUTTER_WHOLE_FRAME_MIN_MS 500
 /* the pointer's replacement by the resume: the clients' mouse waits for it, a few ms */
 #define MUTTER_POINTER_REPLACE_MS 200
+/* the same once Mutter was seen to replace it: a slow GNOME takes longer, the wait is for the new
+ * pointer and not for the clock */
+#define MUTTER_POINTER_REPLACE_MAX_MS 2000
+/* a press waits so long for a new libei connection */
+#define MUTTER_INPUT_RENEW_MS 2000
+/* and so long after it: where ours are the only pointer and keyboard, the seat was without them,
+ * and the programs have to take the new ones first. What is pressed before that they never see. */
+#define MUTTER_INPUT_SETTLE_MS 100
+/* a release GNOME has not confirmed for so long is not waited for any more */
+#define MUTTER_RELEASE_CONFIRM_MS 1000
 
 static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter);
+#if defined(WITH_LIBEI_PING)
+static BOOL mutter_release_waits(const mutterRelease* release);
+#endif
 
-/* A button the libei pointer holds down in GNOME */
-static BOOL mutter_pointer_buttons_down(mutterShadowSubsystem* mutter)
+static UINT64 mutter_pointer_replace_time(const mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+	return mutter->pointerReplaces ? MUTTER_POINTER_REPLACE_MAX_MS : MUTTER_POINTER_REPLACE_MS;
+}
+
+/* Asked before Mutter is made to replace the pointer: FALSE while a button is down, or its release
+ * is still on its way (Mutter may take the PipeWire stream's change first). With TRUE no button is
+ * pressed any more until the new pointer is there. */
+static BOOL mutter_pointer_hold_buttons(mutterShadowSubsystem* mutter)
 {
 	WINPR_ASSERT(mutter);
 
+	const UINT64 now = GetTickCount64();
+	BOOL free = TRUE;
 	EnterCriticalSection(&mutter->eiLock);
-	const BOOL down =
-	    mutter->ei && mutter->pointer && mutter->pointerReady && (mutter->pointerButtons != 0);
+	if (mutter->ei && mutter->pointer && mutter->pointerReady)
+	{
+		free = mutter->pointerButtons == 0;
+#if defined(WITH_LIBEI_PING)
+		if (mutter_release_waits(&mutter->buttonRelease))
+			free = FALSE;
+#endif
+		if (free)
+			mutter->pointerPressUntil =
+			    now + MUTTER_WHOLE_FRAME_PAUSE_MS + mutter_pointer_replace_time(mutter);
+	}
 	LeaveCriticalSection(&mutter->eiLock);
-	return down;
+	return free;
 }
 
 static DWORD mutter_whole_frame_timeout(const mutterOutput* output, DWORD timeout)
@@ -1726,11 +1758,12 @@ static void mutter_whole_frame_check(mutterOutput* output)
 		if (now < output->wholeFrameResumeAt)
 			return;
 		output->wholeFrameResumeAt = 0;
-		/* a button pressed during the pause: the resume replaces the pointer (below) */
+		/* No button is down here: a press waited since the pause (below), unless this thread came
+		 * very late. What is lost then is found when the new pointer comes. */
 		mutter_release_pointer_buttons(output->mutter);
 		EnterCriticalSection(&output->mutter->eiLock);
 		if (output->mutter->pointerReady)
-			output->mutter->pointerReplaceUntil = now + MUTTER_POINTER_REPLACE_MS;
+			output->mutter->pointerReplaceUntil = now + mutter_pointer_replace_time(output->mutter);
 		LeaveCriticalSection(&output->mutter->eiLock);
 		if (output->stream && (pw_stream_set_active(output->stream, true) < 0))
 			WLog_WARN(TAG, "output %" PRIu32 ": the stream does not stream again", output->index);
@@ -1754,7 +1787,7 @@ static void mutter_whole_frame_check(mutterOutput* output)
 	 * holds: a button down on it stays down in GNOME's seat, which then drops every later press
 	 * of that button as a repeat, and clicks die until our libei connection closes. So the
 	 * whole frame waits for the button-up (the client's, or the release when it leaves). */
-	if (mutter_pointer_buttons_down(output->mutter))
+	if (!mutter_pointer_hold_buttons(output->mutter))
 	{
 		if (!output->wholeFrameWaits)
 			WLog_INFO(TAG,
@@ -1776,6 +1809,9 @@ static void mutter_whole_frame_check(mutterOutput* output)
 	if (pw_stream_set_active(output->stream, false) < 0)
 	{
 		WLog_WARN(TAG, "output %" PRIu32 ": the stream cannot be paused", output->index);
+		EnterCriticalSection(&output->mutter->eiLock);
+		output->mutter->pointerPressUntil = 0;
+		LeaveCriticalSection(&output->mutter->eiLock);
 		return;
 	}
 	output->wholeFrameResumeAt = now + MUTTER_WHOLE_FRAME_PAUSE_MS;
@@ -2897,6 +2933,156 @@ static void mutter_log_ei_device(const char* what, struct ei_device* dev)
 	         used ? regions : "no regions");
 }
 
+/* Mutter gives a new keyboard with each new keymap, and a new pointer when the monitors change. The
+ * old device lives on in Mutter with what was pressed on it, and GNOME counts a key over all of the
+ * seat's devices: neither a release nor another press on the new device brings it up. Closing the
+ * libei connection does, GNOME then releases what all of its devices hold. */
+
+/* under eiLock: GNOME gets a release, and is asked to say when it has it */
+static void mutter_confirm_release(mutterShadowSubsystem* mutter, mutterRelease* release)
+{
+	WINPR_ASSERT(mutter);
+	WINPR_ASSERT(release);
+
+	release->at = GetTickCount64();
+#if defined(WITH_LIBEI_PING)
+	struct ei_ping* ping = ei_new_ping(mutter->ei);
+	if (!ping)
+		return;
+	release->ping = ei_ping_get_id(ping);
+	ei_ping(ping);
+	ei_ping_unref(ping);
+#endif
+}
+
+static BOOL mutter_release_waits(const mutterRelease* release)
+{
+	WINPR_ASSERT(release);
+	return release->at && (GetTickCount64() - release->at < MUTTER_RELEASE_CONFIRM_MS);
+}
+
+/* under eiLock: a key is down in GNOME, or may be, as its release is not confirmed */
+static BOOL mutter_keys_held(const mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	for (size_t i = 0; i < ARRAYSIZE(mutter->keysDown); i++)
+	{
+		if (mutter->keysDown[i])
+			return TRUE;
+	}
+	return mutter_release_waits(&mutter->keyRelease);
+}
+
+/* under eiLock: the same for the mouse buttons */
+static BOOL mutter_buttons_held(const mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+	return (mutter->pointerButtons != 0) || mutter_release_waits(&mutter->buttonRelease);
+}
+
+/* under eiLock: the subsystem thread closes the libei connection and makes a new one */
+static void mutter_input_renew(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	mutter->inputRenew = TRUE;
+	mutter->inputRenewUntil = GetTickCount64() + MUTTER_INPUT_RENEW_MS;
+	mutter->pointerReplaceUntil = 0;
+	mutter->pointerPressUntil = 0;
+}
+
+/* under eiLock: nothing is held any more, GNOME lets go of it with the connection */
+static void mutter_input_forget_held(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	ZeroMemory(mutter->keysDown, sizeof(mutter->keysDown));
+	ZeroMemory(mutter->keysLate, sizeof(mutter->keysLate));
+	mutter->pointerButtons = 0;
+	mutter->buttonsLate = 0;
+	mutter->keyRelease.at = 0;
+	mutter->buttonRelease.at = 0;
+}
+
+static BOOL mutter_key_is_modifier(uint32_t code)
+{
+	switch (code)
+	{
+		case KEY_LEFTCTRL:
+		case KEY_RIGHTCTRL:
+		case KEY_LEFTSHIFT:
+		case KEY_RIGHTSHIFT:
+		case KEY_LEFTALT:
+		case KEY_RIGHTALT:
+		case KEY_LEFTMETA:
+		case KEY_RIGHTMETA:
+			return TRUE;
+		default:
+			return FALSE;
+	}
+}
+
+/* Says that something was released late, and of what kind: never which key, it may be a part of
+ * what somebody typed */
+static void mutter_log_late(const BYTE* keys, size_t size, uint32_t buttons, const char* why)
+{
+	UINT32 modifiers = 0;
+	UINT32 others = 0;
+	UINT32 count = 0;
+	for (uint32_t code = 0; code < size * 8; code++)
+	{
+		if ((keys[code / 8] & (1u << (code % 8))) == 0)
+			continue;
+		if (mutter_key_is_modifier(code))
+			modifiers++;
+		else
+			others++;
+	}
+	for (; buttons; buttons &= buttons - 1)
+		count++;
+	if (modifiers || others || count)
+		WLog_WARN(TAG,
+		          "released late: %" PRIu32 " modifier key(s), %" PRIu32 " other key(s), %" PRIu32
+		          " mouse button(s): %s",
+		          modifiers, others, count, why);
+}
+
+static void mutter_key(mutterShadowSubsystem* mutter, uint32_t code, BOOL down);
+static void mutter_pointer_button(mutterShadowSubsystem* mutter, uint32_t button, BOOL down);
+static void mutter_synchronize(mutterShadowSubsystem* mutter);
+
+/* under eiLock: the device takes input again, the releases that waited for it go out */
+static void mutter_send_late(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	BYTE keys[ARRAYSIZE(mutter->keysLate)] = WINPR_C_ARRAY_INIT;
+	uint32_t buttons = 0;
+
+	if (mutter->inputRenew)
+		return;
+	if (mutter->keyboard && mutter->keyboardReady)
+	{
+		CopyMemory(keys, mutter->keysLate, sizeof(keys));
+		for (uint32_t code = 0; code < ARRAYSIZE(keys) * 8; code++)
+		{
+			if (keys[code / 8] & (1u << (code % 8)))
+				mutter_key(mutter, code, FALSE);
+		}
+	}
+	if (mutter->pointer && mutter->pointerReady)
+	{
+		buttons = mutter->buttonsLate;
+		for (uint32_t i = 0; i < 32; i++)
+		{
+			if (buttons & (1u << i))
+				mutter_pointer_button(mutter, BTN_LEFT + i, FALSE);
+		}
+	}
+	mutter_log_late(keys, sizeof(keys), buttons, "GNOME had paused the device");
+}
+
 /* under eiLock */
 static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 {
@@ -2944,13 +3130,10 @@ static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 					if (mutter->pointer)
 						mutter->pointer = ei_device_unref(mutter->pointer);
 					mutter->pointerReady = FALSE;
-					/* what the old pointer pressed cannot be released through the new one */
-					if (mutter->pointerButtons)
-						WLog_WARN(TAG,
-						          "Mutter replaced the pointer with buttons 0x%08" PRIx32
-						          " down: they may stay down in GNOME",
-						          mutter->pointerButtons);
-					mutter->pointerButtons = 0;
+					if (mutter->pointerReplaceUntil)
+						mutter->pointerReplaces = TRUE;
+					if (mutter_buttons_held(mutter))
+						mutter_input_renew(mutter);
 					mutter->pointer = ei_device_ref(dev);
 					WLog_DBG(TAG, "libei pointer '%s'", ei_device_get_name(dev));
 				}
@@ -2963,7 +3146,13 @@ static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 				{
 					mutter->pointerReady = TRUE;
 					mutter->pointerReplaceUntil = 0;
+					mutter->pointerPressUntil = 0;
 				}
+				if (mutter->keyboardReady && mutter->pointerReady && !mutter->inputRenew)
+					mutter->inputRenewUntil =
+					    MIN(mutter->inputRenewUntil, GetTickCount64() + MUTTER_INPUT_SETTLE_MS);
+				mutter_send_late(mutter);
+				mutter_synchronize(mutter);
 				break;
 			case EI_EVENT_DEVICE_PAUSED:
 				if (dev == mutter->keyboard)
@@ -2972,6 +3161,9 @@ static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 					mutter->pointerReady = FALSE;
 				break;
 			case EI_EVENT_DEVICE_REMOVED:
+				if (((dev == mutter->keyboard) && mutter_keys_held(mutter)) ||
+				    ((dev == mutter->pointer) && mutter_buttons_held(mutter)))
+					mutter_input_renew(mutter);
 				if (dev == mutter->keyboard)
 				{
 					mutter->keyboard = ei_device_unref(mutter->keyboard);
@@ -2987,7 +3179,19 @@ static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 				mutter->lockedMods = ei_event_keyboard_get_xkb_mods_locked(e);
 				mutter->lockedModsKnown = TRUE;
 				WLog_DBG(TAG, "keyboard: locked modifiers 0x%08" PRIx32, mutter->lockedMods);
+				mutter_synchronize(mutter);
 				break;
+#if defined(WITH_LIBEI_PING)
+			case EI_EVENT_PONG:
+			{
+				const uint64_t id = ei_ping_get_id(ei_event_pong_get_ping(e));
+				if (id == mutter->keyRelease.ping)
+					mutter->keyRelease.at = 0;
+				if (id == mutter->buttonRelease.ping)
+					mutter->buttonRelease.at = 0;
+			}
+			break;
+#endif
 			case EI_EVENT_DISCONNECT:
 				mutter->inputGone = TRUE;
 				break;
@@ -3003,11 +3207,30 @@ static void mutter_key(mutterShadowSubsystem* mutter, uint32_t code, BOOL down)
 {
 	WINPR_ASSERT(mutter);
 
-	if (!mutter->keyboard || !mutter->keyboardReady)
+	const size_t index = code / 8;
+	const BYTE bit = (BYTE)(1u << (code % 8));
+	if (index >= ARRAYSIZE(mutter->keysDown))
 		return;
+
+	if (!mutter->ei || !mutter->keyboard || !mutter->keyboardReady)
+	{
+		/* the release of a key GNOME has down waits for the keyboard (mutter_send_late); a press
+		 * does not, nobody wants to see it typed later */
+		if (!down)
+			mutter->keysLate[index] |= (BYTE)(mutter->keysDown[index] & bit);
+		return;
+	}
 	/* Mutter keeps the modifier state itself, as for a real keyboard */
 	ei_device_keyboard_key(mutter->keyboard, code, down);
 	ei_device_frame(mutter->keyboard, ei_now(mutter->ei));
+	if (down)
+		mutter->keysDown[index] |= bit;
+	else
+	{
+		mutter->keysDown[index] &= (BYTE)~bit;
+		mutter_confirm_release(mutter, &mutter->keyRelease);
+	}
+	mutter->keysLate[index] &= (BYTE)~bit;
 
 	/* Mutter reports the new locks later, through libei: until then, follow the
 	 * lock keys pressed here, or a Synchronize that comes first (clients send one
@@ -3016,24 +3239,85 @@ static void mutter_key(mutterShadowSubsystem* mutter, uint32_t code, BOOL down)
 		mutter->lockedMods ^= MUTTER_MOD_LOCK;
 	if (down && (code == KEY_NUMLOCK))
 		mutter->lockedMods ^= MUTTER_MOD_NUM;
+	if (down && ((code == KEY_CAPSLOCK) || (code == KEY_NUMLOCK)))
+		mutter->syncPending = FALSE; /* older than this press */
+}
+
+/* under eiLock: the client's lock keys win, each one that differs is tapped. Without a keyboard
+ * that takes it, or before GNOME told its locks, it waits: a client sends it once, as it connects,
+ * and the libei connection may just be a new one (mutter_shadow_client_connect). */
+static void mutter_synchronize(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	if (!mutter->syncPending || !mutter->ei || !mutter->keyboard || !mutter->keyboardReady ||
+	    !mutter->lockedModsKnown || mutter->inputRenew)
+		return;
+	mutter->syncPending = FALSE;
+
+	const BOOL caps = (mutter->syncFlags & KBD_SYNC_CAPS_LOCK) != 0;
+	const BOOL num = (mutter->syncFlags & KBD_SYNC_NUM_LOCK) != 0;
+	WLog_DBG(TAG, "synchronize: client caps %d num %d, session locked 0x%08" PRIx32, caps, num,
+	         mutter->lockedMods);
+	if (caps != ((mutter->lockedMods & MUTTER_MOD_LOCK) != 0))
+	{
+		mutter_key(mutter, KEY_CAPSLOCK, TRUE);
+		mutter_key(mutter, KEY_CAPSLOCK, FALSE);
+	}
+	if (num != ((mutter->lockedMods & MUTTER_MOD_NUM) != 0))
+	{
+		mutter_key(mutter, KEY_NUMLOCK, TRUE);
+		mutter_key(mutter, KEY_NUMLOCK, FALSE);
+	}
 }
 
 /* A client's thread, before and after it posts input. Mutter takes a device away in several
  * messages (its pointer, button and scroll parts, then the device), and libei 1.5 closes the
  * whole connection without a word when a motion is sent between two of them: no input any more
  * (mutter_input_check connects again). So the mouse waits while a pointer is replaced that the
- * server knows of (mutter_whole_frame_check), a few ms. */
-static void mutter_input_lock(mutterShadowSubsystem* mutter, BOOL mouse)
+ * server knows of (mutter_whole_frame_check), a few ms. A press waits from before that on: what is
+ * pressed on the old pointer stays down in GNOME. */
+static void mutter_input_lock(mutterShadowSubsystem* mutter, BOOL mouse, BOOL press)
 {
 	WINPR_ASSERT(mutter);
 
+	BOOL renew = FALSE;
 	EnterCriticalSection(&mutter->eiLock);
-	while (mouse && (GetTickCount64() < mutter->pointerReplaceUntil))
+	while (1)
 	{
-		LeaveCriticalSection(&mutter->eiLock);
-		Sleep(2);
-		EnterCriticalSection(&mutter->eiLock);
+		const UINT64 now = GetTickCount64();
+		if ((press && (now < mutter->inputRenewUntil)) ||
+		    (mouse && (now < mutter->pointerReplaceUntil)) ||
+		    (mouse && press && (now < mutter->pointerPressUntil)))
+		{
+			LeaveCriticalSection(&mutter->eiLock);
+			if (renew && !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr,
+			                                MUTTER_MSG_INPUT_GONE, nullptr, nullptr))
+				WLog_WARN(TAG, "cannot wake the subsystem's thread");
+			renew = FALSE;
+			Sleep(2);
+			EnterCriticalSection(&mutter->eiLock);
+			/* What this thread waits for is read here too: with a new picture the subsystem
+			 * thread waits for this very client to take it, up to a second. */
+			if (mutter->ei && !mutter->inputRenew && !mutter->inputGone)
+			{
+				mutter_process_ei_events(mutter);
+				renew = mutter->inputRenew || mutter->inputGone;
+			}
+			continue;
+		}
+		if (!mouse || !press || !mutter->ei || !mutter->pointerReplaces ||
+		    !(mutter->pointerReplaceUntil || mutter->pointerPressUntil))
+			break;
+		/* The new pointer never came. Pressed on the old one the button could stay down: with a
+		 * new connection the click goes out, and to a pointer that is there. */
+		WLog_WARN(TAG, "GNOME's new pointer did not come: connecting the input again");
+		mutter_input_renew(mutter);
+		renew = TRUE;
 	}
+	if (renew && !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_INPUT_GONE,
+	                                nullptr, nullptr))
+		WLog_WARN(TAG, "cannot wake the subsystem's thread");
 }
 
 static void mutter_input_unlock(mutterShadowSubsystem* mutter)
@@ -3064,26 +3348,10 @@ static BOOL mutter_shadow_input_synchronize_event(rdpShadowSubsystem* subsystem,
 	if (!mutter || !client)
 		return FALSE;
 
-	mutter_input_lock(mutter, FALSE);
-	WLog_DBG(TAG, "synchronize: client caps %d num %d, session %s 0x%08" PRIx32,
-	         (flags & KBD_SYNC_CAPS_LOCK) ? 1 : 0, (flags & KBD_SYNC_NUM_LOCK) ? 1 : 0,
-	         mutter->lockedModsKnown ? "locked" : "unknown", mutter->lockedMods);
-	if (mutter->ei && mutter->lockedModsKnown)
-	{
-		/* the client's lock keys win: tap each one that differs */
-		const BOOL caps = (flags & KBD_SYNC_CAPS_LOCK) != 0;
-		const BOOL num = (flags & KBD_SYNC_NUM_LOCK) != 0;
-		if (caps != ((mutter->lockedMods & MUTTER_MOD_LOCK) != 0))
-		{
-			mutter_key(mutter, KEY_CAPSLOCK, TRUE);
-			mutter_key(mutter, KEY_CAPSLOCK, FALSE);
-		}
-		if (num != ((mutter->lockedMods & MUTTER_MOD_NUM) != 0))
-		{
-			mutter_key(mutter, KEY_NUMLOCK, TRUE);
-			mutter_key(mutter, KEY_NUMLOCK, FALSE);
-		}
-	}
+	mutter_input_lock(mutter, FALSE, FALSE);
+	mutter->syncFlags = flags;
+	mutter->syncPending = TRUE;
+	mutter_synchronize(mutter);
 	mutter_input_unlock(mutter);
 	return TRUE;
 }
@@ -3114,9 +3382,8 @@ static BOOL mutter_shadow_input_keyboard_event(rdpShadowSubsystem* subsystem,
 	/* a key is pressed unless the release flag is set (KBD_FLAGS_DOWN marks a repeat) */
 	const BOOL down = (flags & KBD_FLAGS_RELEASE) == 0;
 
-	mutter_input_lock(mutter, FALSE);
-	if (mutter->ei)
-		mutter_key(mutter, keycode, down);
+	mutter_input_lock(mutter, FALSE, down);
+	mutter_key(mutter, keycode, down);
 	mutter_input_unlock(mutter);
 	return TRUE;
 }
@@ -3219,19 +3486,28 @@ static void mutter_pointer_button(mutterShadowSubsystem* mutter, uint32_t button
 {
 	WINPR_ASSERT(mutter);
 
+	WINPR_ASSERT((button >= BTN_LEFT) && (button < BTN_LEFT + 32));
+	const uint32_t bit = 1u << (button - BTN_LEFT);
+	if (!mutter->ei || !mutter->pointer || !mutter->pointerReady)
+	{
+		/* as in mutter_key */
+		if (!down)
+			mutter->buttonsLate |= mutter->pointerButtons & bit;
+		return;
+	}
+
 	if (!ei_device_has_capability(mutter->pointer, EI_DEVICE_CAP_BUTTON))
 		return;
 	ei_device_button_button(mutter->pointer, button, down);
 	ei_device_frame(mutter->pointer, ei_now(mutter->ei));
-
-	if ((button >= BTN_LEFT) && (button < BTN_LEFT + 32))
+	if (down)
+		mutter->pointerButtons |= bit;
+	else
 	{
-		const uint32_t bit = 1u << (button - BTN_LEFT);
-		if (down)
-			mutter->pointerButtons |= bit;
-		else
-			mutter->pointerButtons &= ~bit;
+		mutter->pointerButtons &= ~bit;
+		mutter_confirm_release(mutter, &mutter->buttonRelease);
 	}
+	mutter->buttonsLate &= ~bit;
 }
 
 /* Releases the buttons pressed on the pointer before a monitor change or a stream that streams
@@ -3244,18 +3520,14 @@ static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter)
 
 	EnterCriticalSection(&mutter->eiLock);
 	const uint32_t pressed = mutter->pointerButtons;
-	if (pressed && mutter->ei && mutter->pointer && mutter->pointerReady)
+	for (uint32_t i = 0; i < 32; i++)
 	{
-		for (uint32_t i = 0; i < 32; i++)
-		{
-			if ((pressed & (1u << i)) == 0)
-				continue;
-			WLog_DBG(TAG, "button 0x%" PRIx32 " released before Mutter replaces the pointer",
-			         BTN_LEFT + i);
-			mutter_pointer_button(mutter, BTN_LEFT + i, FALSE);
-		}
+		if ((pressed & (1u << i)) == 0)
+			continue;
+		WLog_DBG(TAG, "button 0x%" PRIx32 " released before Mutter replaces the pointer",
+		         BTN_LEFT + i);
+		mutter_pointer_button(mutter, BTN_LEFT + i, FALSE);
 	}
-	mutter->pointerButtons = 0;
 	LeaveCriticalSection(&mutter->eiLock);
 }
 
@@ -3288,26 +3560,27 @@ static BOOL mutter_shadow_input_mouse_event(rdpShadowSubsystem* subsystem, rdpSh
 	if (!mutter || !client)
 		return FALSE;
 
-	mutter_input_lock(mutter, TRUE);
-	if (mutter->ei && mutter->pointer && mutter->pointerReady)
+	const BOOL wheel = (flags & (PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL)) != 0;
+	const BOOL down = !wheel && ((flags & PTR_FLAGS_DOWN) != 0);
+	mutter_input_lock(mutter, TRUE, down);
+	const BOOL ready = mutter->ei && mutter->pointer && mutter->pointerReady;
+	if (wheel)
 	{
-		if (flags & PTR_FLAGS_WHEEL)
-			mutter_pointer_wheel(mutter, flags, FALSE);
-		else if (flags & PTR_FLAGS_HWHEEL)
-			mutter_pointer_wheel(mutter, flags, TRUE);
-		else
-		{
-			/* button events carry the position too */
+		if (ready)
+			mutter_pointer_wheel(mutter, flags, (flags & PTR_FLAGS_WHEEL) == 0);
+	}
+	else
+	{
+		/* button events carry the position too */
+		if (ready)
 			mutter_pointer_move(mutter, x, y);
 
-			const BOOL down = (flags & PTR_FLAGS_DOWN) != 0;
-			if (flags & PTR_FLAGS_BUTTON1)
-				mutter_pointer_button(mutter, BTN_LEFT, down);
-			else if (flags & PTR_FLAGS_BUTTON2)
-				mutter_pointer_button(mutter, BTN_RIGHT, down);
-			else if (flags & PTR_FLAGS_BUTTON3)
-				mutter_pointer_button(mutter, BTN_MIDDLE, down);
-		}
+		if (flags & PTR_FLAGS_BUTTON1)
+			mutter_pointer_button(mutter, BTN_LEFT, down);
+		else if (flags & PTR_FLAGS_BUTTON2)
+			mutter_pointer_button(mutter, BTN_RIGHT, down);
+		else if (flags & PTR_FLAGS_BUTTON3)
+			mutter_pointer_button(mutter, BTN_MIDDLE, down);
 	}
 	mutter_input_unlock(mutter);
 	return TRUE;
@@ -3322,17 +3595,15 @@ static BOOL mutter_shadow_input_extended_mouse_event(rdpShadowSubsystem* subsyst
 	if (!mutter || !client)
 		return FALSE;
 
-	mutter_input_lock(mutter, TRUE);
+	const BOOL down = (flags & PTR_XFLAGS_DOWN) != 0;
+	mutter_input_lock(mutter, TRUE, down);
 	if (mutter->ei && mutter->pointer && mutter->pointerReady)
-	{
 		mutter_pointer_move(mutter, x, y);
 
-		const BOOL down = (flags & PTR_XFLAGS_DOWN) != 0;
-		if ((flags & PTR_XFLAGS_BUTTON1) != 0)
-			mutter_pointer_button(mutter, BTN_SIDE, down);
-		else if ((flags & PTR_XFLAGS_BUTTON2) != 0)
-			mutter_pointer_button(mutter, BTN_EXTRA, down);
-	}
+	if ((flags & PTR_XFLAGS_BUTTON1) != 0)
+		mutter_pointer_button(mutter, BTN_SIDE, down);
+	else if ((flags & PTR_XFLAGS_BUTTON2) != 0)
+		mutter_pointer_button(mutter, BTN_EXTRA, down);
 	mutter_input_unlock(mutter);
 	return TRUE;
 }
@@ -4255,6 +4526,10 @@ static void mutter_shadow_process_message(mutterShadowSubsystem* mutter, wMessag
 			(void)InterlockedIncrement(&mutter->layoutsTaken);
 			break;
 
+		case MUTTER_MSG_INPUT_GONE:
+			/* only wakes the thread: mutter_input_check does the work */
+			break;
+
 		case MUTTER_MSG_UNLOCK:
 			mutter_unlock_screen(mutter);
 			break;
@@ -4511,7 +4786,9 @@ static void mutter_input_check(mutterShadowSubsystem* mutter, HANDLE* eiEvent)
 	    mutter->ei && (mutter->inputGone ||
 	                   (mutter->inputLostAt && !(mutter->pointerReady && mutter->keyboardReady) &&
 	                    (now - mutter->inputConnectAt > MUTTER_INPUT_RETRY_MAX_MS)));
-	const BOOL ready = mutter->ei && !gone && mutter->pointerReady && mutter->keyboardReady;
+	const BOOL renew = mutter->ei && !gone && mutter->inputRenew;
+	const BOOL ready =
+	    mutter->ei && !gone && !renew && mutter->pointerReady && mutter->keyboardReady;
 	LeaveCriticalSection(&mutter->eiLock);
 
 	if (ready)
@@ -4529,18 +4806,22 @@ static void mutter_input_check(mutterShadowSubsystem* mutter, HANDLE* eiEvent)
 		return;
 	}
 
-	if (gone)
+	if (gone || renew)
 	{
 		/* one that worked for a while: at once; one that went at once: later and later */
 		const BOOL worked = now - mutter->inputConnectAt > MUTTER_INPUT_RETRY_MAX_MS;
-		if (worked)
+		if (worked || renew)
 			mutter->inputRetryDelay = 0;
 		mutter->inputRetryAt = now + mutter->inputRetryDelay;
 		if (!mutter->inputLostAt)
 			mutter->inputLostAt = now;
-		WLog_WARN(TAG,
-		          "GNOME closed the libei connection: connecting the input again in %" PRIu32 " ms",
-		          mutter->inputRetryDelay);
+		if (gone)
+			WLog_WARN(TAG,
+			          "GNOME closed the libei connection: connecting the input again in %" PRIu32
+			          " ms",
+			          mutter->inputRetryDelay);
+		else
+			WLog_DBG(TAG, "a new libei connection, so that GNOME holds no key or button");
 
 		if (*eiEvent)
 			(void)CloseHandle(*eiEvent);
@@ -4550,8 +4831,12 @@ static void mutter_input_check(mutterShadowSubsystem* mutter, HANDLE* eiEvent)
 		mutter->pointer = ei_device_unref(mutter->pointer);
 		mutter->keyboardReady = FALSE;
 		mutter->pointerReady = FALSE;
-		mutter->pointerButtons = 0;
+		mutter_log_late(mutter->keysDown, sizeof(mutter->keysDown), mutter->pointerButtons,
+		                "with a new connection to GNOME");
+		mutter_input_forget_held(mutter);
+		mutter->inputRenew = FALSE;
 		mutter->pointerReplaceUntil = 0;
+		mutter->pointerPressUntil = 0;
 		mutter->lockedModsKnown = FALSE;
 		mutter->ei = ei_unref(mutter->ei);
 		mutter->inputGone = FALSE;
@@ -4657,6 +4942,8 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 		/* input that is gone, also without a word on libei's fd (a client's thread found out) */
 		if (mutter->inputLostAt || mutter->inputGone)
 			timeout = MIN(timeout, 50);
+		if (mutter->inputRenew)
+			timeout = 0;
 
 		const DWORD status =
 		    WaitForMultipleObjects(eiEvent ? count + 1 : count, events, FALSE, timeout);
@@ -4684,6 +4971,11 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 			if (mutter->common.server)
 				(void)SetEvent(mutter->common.server->StopEvent);
 		}
+
+		/* A new picture waits until the clients took it, and a client may be waiting to press on a
+		 * new libei connection: that comes first. */
+		if (mutter->inputRenew && !mutter->closed)
+			mutter_input_check(mutter, &eiEvent);
 
 		pw_loop_enter(mutter->loop);
 		(void)pw_loop_iterate(mutter->loop, 0);
@@ -5295,6 +5587,15 @@ static BOOL mutter_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShado
 	if (client->mayInteract)
 	{
 		mutter_wake_screen(mutter);
+		/* Whatever went wrong before: this client starts with no key or button down in GNOME,
+		 * so connecting again always helps. Before the client is active, so no input waits. */
+		EnterCriticalSection(&mutter->eiLock);
+		if (mutter->ei)
+			mutter_input_renew(mutter);
+		LeaveCriticalSection(&mutter->eiLock);
+		if (!MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_INPUT_GONE, nullptr,
+		                       nullptr))
+			WLog_WARN(TAG, "cannot wake the subsystem's thread");
 		/* A login with the session's own password unlocks it, on a real screen too. A session
 		 * with a monitor of its own (headless: nobody sits at it) with any login the server
 		 * checked, as before. Not a login of NLA's SAM file for a real screen: that is not the
