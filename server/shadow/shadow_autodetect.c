@@ -40,6 +40,10 @@
 #define SHADOW_AUTODETECT_BW_PAYLOADS 3
 #define SHADOW_AUTODETECT_BW_PAYLOAD_SIZE 8192
 
+/* The connect-time measurement takes this long at most: a link of 64 kbit/s has the burst through
+ * in time. */
+#define SHADOW_AUTODETECT_CONNECT_MS 5000
+
 typedef enum
 {
 	SHADOW_AUTODETECT_PHASE_NONE,
@@ -85,6 +89,8 @@ typedef struct
 
 	BOOL bandwidthDone;
 	UINT32 bandwidthKbps;
+	UINT64 connectMs; /* the connect-time measurement began */
+	UINT64 burstMs;   /* its burst was sent */
 } ShadowAutoDetect;
 
 static ShadowAutoDetect* shadow_autodetect_get(rdpAutoDetect* autodetect)
@@ -132,6 +138,7 @@ static BOOL shadow_autodetect_send_bandwidth_burst(ShadowAutoDetect* ad, rdpAuto
 	    !autodetect->BandwidthMeasureStop)
 		return FALSE;
 
+	ad->burstMs = GetTickCount64();
 	const UINT16 sequenceNumber = ad->sequenceNumber++;
 	if (!autodetect->BandwidthMeasureStart(autodetect, RDP_TRANSPORT_TCP, sequenceNumber))
 		return FALSE;
@@ -224,6 +231,25 @@ static BOOL shadow_autodetect_rtt_response(rdpAutoDetect* autodetect,
 	return TRUE;
 }
 
+/* the start rates of the picture */
+static void shadow_autodetect_set_bandwidth(ShadowAutoDetect* ad, UINT32 bytes, UINT64 tookMs)
+{
+	WINPR_ASSERT(ad);
+
+	/* bits per millisecond are kbit/s; a burst that came in less than a millisecond is counted
+	 * as 1 ms, so the bandwidth is then at least the value shown (262 Mbit/s for 32 KiB) */
+	const UINT64 kbps = (8ull * bytes) / MAX(tookMs, 1);
+	ad->bandwidthKbps = (UINT32)MIN(MAX(kbps, 1), UINT32_MAX);
+	ad->bandwidthDone = TRUE;
+	if (ad->client->encoder)
+	{
+		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, ad->bandwidthKbps);
+		shadow_quality_start_rate(&ad->client->encoder->quality, 1000ull * ad->bandwidthKbps / 8u);
+	}
+	WLog_INFO(TAG, "bandwidth %" PRIu32 " kbit/s (%" PRIu32 " bytes in %" PRIu64 " ms)",
+	          ad->bandwidthKbps, bytes, tookMs);
+}
+
 static BOOL shadow_autodetect_bandwidth_results(rdpAutoDetect* autodetect,
                                                 WINPR_ATTR_UNUSED RDP_TRANSPORT_TYPE transport,
                                                 WINPR_ATTR_UNUSED UINT16 sequenceNumber,
@@ -234,18 +260,7 @@ static BOOL shadow_autodetect_bandwidth_results(rdpAutoDetect* autodetect,
 	if (!ad || (responseType != RDP_BW_RESULTS_RESPONSE_TYPE_CONNECTTIME))
 		return TRUE;
 
-	/* bits per millisecond are kbit/s; a burst that came in less than a millisecond is counted
-	 * as 1 ms, so the bandwidth is then at least the value shown (262 Mbit/s for 32 KiB) */
-	const UINT64 kbps = (8ull * byteCount) / MAX(timeDelta, 1);
-	ad->bandwidthKbps = (UINT32)MIN(MAX(kbps, 1), UINT32_MAX);
-	ad->bandwidthDone = TRUE;
-	if (ad->client->encoder)
-	{
-		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, ad->bandwidthKbps);
-		shadow_quality_start_rate(&ad->client->encoder->quality, 1000ull * ad->bandwidthKbps / 8u);
-	}
-	WLog_INFO(TAG, "bandwidth %" PRIu32 " kbit/s (%" PRIu32 " bytes in %" PRIu32 " ms)",
-	          ad->bandwidthKbps, byteCount, timeDelta);
+	shadow_autodetect_set_bandwidth(ad, byteCount, timeDelta);
 	return TRUE;
 }
 
@@ -284,11 +299,30 @@ static FREERDP_AUTODETECT_STATE shadow_autodetect_connect_time_begin(rdpAutoDete
 	WINPR_ASSERT(ad);
 
 	ad->phase = SHADOW_AUTODETECT_PHASE_CONNECT_RTT;
+	ad->connectMs = GetTickCount64();
 	if (!shadow_autodetect_send_rtt(ad, autodetect))
 		return FREERDP_AUTODETECT_STATE_FAIL;
 	return FREERDP_AUTODETECT_STATE_REQUEST;
 }
 
+/* the measurement's time is over: an answer still counts when it comes later */
+static FREERDP_AUTODETECT_STATE shadow_autodetect_connect_time_give_up(ShadowAutoDetect* ad,
+                                                                       UINT64 now)
+{
+	WINPR_ASSERT(ad);
+	WLog_INFO(TAG, "the connect-time measurement took %d ms: going on without it",
+	          SHADOW_AUTODETECT_CONNECT_MS);
+	/* the burst is not through, so the link has this at most: a careful start */
+	if (ad->phase == SHADOW_AUTODETECT_PHASE_CONNECT_BW)
+		shadow_autodetect_set_bandwidth(
+		    ad, (SHADOW_AUTODETECT_BW_PAYLOADS + 1) * SHADOW_AUTODETECT_BW_PAYLOAD_SIZE,
+		    now - ad->burstMs);
+	ad->phase = SHADOW_AUTODETECT_PHASE_CONTINUOUS;
+	ad->nextRttMs = now + SHADOW_AUTODETECT_RTT_INTERVAL_MS;
+	return FREERDP_AUTODETECT_STATE_COMPLETE;
+}
+
+/* also called without a PDU from the client: after shadow_client_autodetect_timeout() */
 static FREERDP_AUTODETECT_STATE shadow_autodetect_connect_time_progress(rdpAutoDetect* autodetect)
 {
 	ShadowAutoDetect* ad = shadow_autodetect_get(autodetect);
@@ -297,9 +331,14 @@ static FREERDP_AUTODETECT_STATE shadow_autodetect_connect_time_progress(rdpAutoD
 	if (autodetect->state == FREERDP_AUTODETECT_STATE_FAIL)
 		return FREERDP_AUTODETECT_STATE_FAIL;
 
+	const UINT64 now = GetTickCount64();
+	const BOOL late = now - ad->connectMs >= SHADOW_AUTODETECT_CONNECT_MS;
+
 	switch (ad->phase)
 	{
 		case SHADOW_AUTODETECT_PHASE_CONNECT_RTT:
+			if (late)
+				return shadow_autodetect_connect_time_give_up(ad, now);
 			if (ad->rttPending)
 				return FREERDP_AUTODETECT_STATE_REQUEST;
 			ad->phase = SHADOW_AUTODETECT_PHASE_CONNECT_BW;
@@ -309,7 +348,8 @@ static FREERDP_AUTODETECT_STATE shadow_autodetect_connect_time_progress(rdpAutoD
 
 		case SHADOW_AUTODETECT_PHASE_CONNECT_BW:
 			if (!ad->bandwidthDone)
-				return FREERDP_AUTODETECT_STATE_REQUEST;
+				return late ? shadow_autodetect_connect_time_give_up(ad, now)
+				            : FREERDP_AUTODETECT_STATE_REQUEST;
 			if (!shadow_autodetect_send_result(ad, autodetect))
 				return FREERDP_AUTODETECT_STATE_FAIL;
 			ad->phase = SHADOW_AUTODETECT_PHASE_CONTINUOUS;
@@ -453,10 +493,15 @@ DWORD shadow_client_autodetect_timeout(rdpShadowClient* client)
 		return INFINITE;
 
 	ShadowAutoDetect* ad = shadow_autodetect_get(autodetect);
-	if (!ad || (ad->phase != SHADOW_AUTODETECT_PHASE_CONTINUOUS) || !shadow_autodetect_enabled(ad))
+	if (!ad || (ad->phase == SHADOW_AUTODETECT_PHASE_NONE) || !shadow_autodetect_enabled(ad))
 		return INFINITE;
 
 	const UINT64 now = GetTickCount64();
+	if (ad->phase != SHADOW_AUTODETECT_PHASE_CONTINUOUS)
+	{
+		const UINT64 end = ad->connectMs + SHADOW_AUTODETECT_CONNECT_MS;
+		return (now >= end) ? 0 : (DWORD)(end - now);
+	}
 	if (ad->markCount > 0)
 	{
 		/* its answer wakes the thread; shadow_client_autodetect_poll() waits for it too */

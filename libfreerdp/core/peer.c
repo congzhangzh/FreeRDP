@@ -327,6 +327,40 @@ static DWORD freerdp_peer_get_event_handles(freerdp_peer* client, WINPR_ATTR_UNU
 #endif
 }
 
+static state_run_t peer_recv_callback(rdpTransport* transport, wStream* s, void* extra);
+
+/* The callback of the connect-time auto-detection can go by the clock: it is asked whenever the
+ * descriptors are checked, not only behind a PDU. */
+static BOOL peer_check_auto_detect(freerdp_peer* peer)
+{
+	WINPR_ASSERT(peer);
+	WINPR_ASSERT(peer->context);
+
+	rdpRdp* rdp = peer->context->rdp;
+	WINPR_ASSERT(rdp);
+	if (rdp_get_state(rdp) != CONNECTION_STATE_CONNECT_TIME_AUTO_DETECT_RESPONSE)
+		return TRUE;
+
+	autodetect_on_connect_time_auto_detect_progress(rdp->autodetect);
+	switch (autodetect_get_state(rdp->autodetect))
+	{
+		case FREERDP_AUTODETECT_STATE_COMPLETE:
+			break;
+		case FREERDP_AUTODETECT_STATE_FAIL:
+			return FALSE;
+		default:
+			return TRUE;
+	}
+	if (!rdp_server_transition_to_state(rdp, CONNECTION_STATE_LICENSING))
+		return FALSE;
+
+	/* the server's turn: the next states send without reading anything */
+	BYTE nothing[1] = WINPR_C_ARRAY_INIT;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	wStream* s = Stream_StaticConstInit(&sbuffer, nothing, 0);
+	return !state_run_failed(peer_recv_callback(rdp->transport, s, peer));
+}
+
 static BOOL freerdp_peer_check_fds(freerdp_peer* peer)
 {
 	int status = 0;
@@ -338,7 +372,7 @@ static BOOL freerdp_peer_check_fds(freerdp_peer* peer)
 	rdp = peer->context->rdp;
 	status = rdp_check_fds(rdp);
 
-	return (status >= 0);
+	return (status >= 0) && peer_check_auto_detect(peer);
 }
 
 WINPR_ATTR_NODISCARD

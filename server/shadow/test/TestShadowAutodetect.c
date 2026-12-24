@@ -107,8 +107,7 @@ static void test_free(rdpShadowClient* client)
 	free(client);
 }
 
-/* a connected client, 50 ms away */
-static rdpShadowClient* test_new(void)
+static rdpShadowClient* test_connecting(void)
 {
 	rdpShadowClient* client = calloc(1, sizeof(rdpShadowClient));
 	if (!client)
@@ -124,6 +123,19 @@ static rdpShadowClient* test_new(void)
 	autodetect->BandwidthMeasureStop = test_payload;
 	autodetect->NetworkCharacteristicsResult = test_result;
 	CHECK(test_autodetect_init(client));
+
+	return client;
+fail:
+	test_free(client);
+	return nullptr;
+}
+
+/* a connected client, 50 ms away */
+static rdpShadowClient* test_new(void)
+{
+	rdpShadowClient* client = test_connecting();
+	CHECK(client);
+	rdpAutoDetect* autodetect = client->context.autodetect;
 
 	test_now = 1000;
 	CHECK(autodetect->OnConnectTimeAutoDetectBegin(autodetect) == FREERDP_AUTODETECT_STATE_REQUEST);
@@ -266,6 +278,48 @@ fail:
 	return rc;
 }
 
+/* the connect-time measurement's time */
+static BOOL test_connect_limit(BOOL rttAnswered)
+{
+	BOOL rc = FALSE;
+	rdpShadowClient* client = test_connecting();
+	CHECK(client);
+	rdpAutoDetect* autodetect = client->context.autodetect;
+	g_requests = 0;
+
+	test_now = 1000;
+	CHECK(test_autodetect_timeout(client) == INFINITE); /* it did not begin yet */
+	CHECK(autodetect->OnConnectTimeAutoDetectBegin(autodetect) == FREERDP_AUTODETECT_STATE_REQUEST);
+	CHECK(test_autodetect_timeout(client) == SHADOW_AUTODETECT_CONNECT_MS);
+	if (rttAnswered)
+	{
+		test_now += 50;
+		CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, g_sequence));
+		CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+		      FREERDP_AUTODETECT_STATE_REQUEST);
+	}
+	test_now = 1000 + SHADOW_AUTODETECT_CONNECT_MS - 1;
+	CHECK(test_autodetect_timeout(client) == 1); /* the thread wakes up for it */
+	CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+	      FREERDP_AUTODETECT_STATE_REQUEST);
+	test_now += 1;
+	CHECK(test_autodetect_timeout(client) == 0);
+	CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+	      FREERDP_AUTODETECT_STATE_COMPLETE);
+	/* not known, or what the link has at most: 32768 bytes in 4950 ms */
+	CHECK(test_autodetect_bandwidth(client) == (rttAnswered ? 52 : 0));
+	CHECK(test_autodetect_timeout(client) > 0); /* no spinning */
+
+	/* the answer comes after all */
+	CHECK(autodetect->BandwidthMeasureResults(
+	    autodetect, RDP_TRANSPORT_TCP, 0, RDP_BW_RESULTS_RESPONSE_TYPE_CONNECTTIME, 100, 32768));
+	CHECK(test_autodetect_bandwidth(client) == 2621);
+	rc = TRUE;
+fail:
+	test_free(client);
+	return rc;
+}
+
 int TestShadowAutodetect(int argc, char* argv[])
 {
 	(void)argc;
@@ -280,5 +334,7 @@ int TestShadowAutodetect(int argc, char* argv[])
 		return -2;
 	if (!test_no_answer())
 		return -3;
+	if (!test_connect_limit(FALSE) || !test_connect_limit(TRUE))
+		return -5;
 	return 0;
 }
