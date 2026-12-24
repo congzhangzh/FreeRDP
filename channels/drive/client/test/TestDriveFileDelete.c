@@ -221,31 +221,206 @@ static void test_share(void)
 	free(slash);
 }
 
-#if !defined(_WIN32)
+/* @p target and @p name are in the test's folder. A junction on Windows, it needs no privilege.
+ * @return FALSE if this system does not let the test make one */
+static BOOL make_link(const char* target, const char* name, BOOL folder)
+{
+	char* from = GetCombinedPath(g_share, name);
+	char* to = GetCombinedPath(g_share, target);
+	BOOL rc = FALSE;
+	if (from && to)
+	{
+#if defined(_WIN32)
+		char command[1024] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(command, sizeof(command), "cmd /c mklink %s \"%s\" \"%s\"",
+		                folder ? "/J" : "", from, to);
+		for (char* c = strchr(command, '"'); c && *c; c++)
+		{
+			if (*c == '/')
+				*c = '\\';
+		}
+		rc = (system(command) == 0) && there(name);
+#else
+		WINPR_UNUSED(folder);
+		rc = symlink(to, from) == 0;
+#endif
+	}
+	free(from);
+	free(to);
+	return rc;
+}
+
 /* what a link points to is not part of the folder */
 static void test_link(void)
 {
 	const char* what = "delete on close, a link to a folder";
 	make_full_folder("target");
-	char* target = GetCombinedPath(g_share, "target");
-	char* link = GetCombinedPath(g_share, "link");
-	EXPECT(what, target && link && (symlink(target, link) == 0));
+	EXPECT(what, make_link("target", "link", TRUE));
 	EXPECT(what, delete_on_close(g_shareW, "\\link", FILE_DIRECTORY_FILE) == ERROR_SUCCESS);
 	EXPECT(what, !there("link"));
 	EXPECT(what, still_full("target"));
 
 	what = "delete on close, a folder with a link in it";
 	make_folder("holder");
-	char* inside = GetCombinedPath(g_share, "holder/link");
-	EXPECT(what, inside && (symlink(target, inside) == 0));
+	EXPECT(what, make_link("target", "holder/link", TRUE));
 	EXPECT(what, delete_on_close(g_shareW, "\\holder", FILE_DIRECTORY_FILE) == ERROR_DIR_NOT_EMPTY);
 	EXPECT(what, there("holder/link"));
 	EXPECT(what, still_full("target"));
-	free(target);
-	free(link);
-	free(inside);
 }
-#endif
+
+static void test_link_to_file(void)
+{
+	const char* what = "a link to a file";
+	make_file("behind.txt");
+	if (!make_link("behind.txt", "link.txt", FALSE))
+	{
+		(void)fprintf(stderr, "SKIPPED %s: this system does not let the test make one\n", what);
+		return;
+	}
+	EXPECT(what, delete_on_close(g_shareW, "\\link.txt", 0) == ERROR_SUCCESS);
+	EXPECT(what, !there("link.txt"));
+	EXPECT(what, there("behind.txt"));
+
+	EXPECT(what, make_link("behind.txt", "link.txt", FALSE));
+	DRIVE_FILE* file = open_with(g_shareW, "\\link.txt", 0);
+	EXPECT(what, file && set_disposition(file));
+	EXPECT(what, drive_file_free(file));
+	EXPECT(what, !there("link.txt"));
+	EXPECT(what, there("behind.txt"));
+}
+
+/* both ways a server deletes. @p path is in the share @p base, @p name in the test's folder */
+static void refused(const WCHAR* base, const char* path, const char* name, UINT32 options)
+{
+	EXPECT(path, delete_on_close(base, path, options) == ERROR_ACCESS_DENIED);
+	EXPECT(path, there(name));
+	if (!there(name))
+		return;
+	DRIVE_FILE* file = open_with(base, path, options);
+	EXPECT(path, file && !set_disposition(file) && (GetLastError() == ERROR_ACCESS_DENIED));
+	EXPECT(path, drive_file_free(file));
+	EXPECT(path, there(name));
+}
+
+static void deleted(const WCHAR* base, const char* path, const char* name, BOOL folder)
+{
+	const UINT32 options = folder ? FILE_DIRECTORY_FILE : 0;
+	for (size_t x = 0; x < 2; x++)
+	{
+		if (folder)
+			make_folder(name);
+		else
+			make_file(name);
+		if (x == 0)
+			EXPECT(path, delete_on_close(base, path, options) == ERROR_SUCCESS);
+		else
+		{
+			DRIVE_FILE* file = open_with(base, path, options);
+			EXPECT(path, file && set_disposition(file));
+			EXPECT(path, drive_file_free(file));
+		}
+		EXPECT(path, !there(name));
+	}
+}
+
+static BOOL rename_to(DRIVE_FILE* file, const char* path)
+{
+	BYTE buffer[256] = WINPR_C_ARRAY_INIT;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	size_t length = 0;
+	WCHAR* wpath = ConvertUtf8ToWCharAlloc(path, &length);
+	const UINT32 bytes = (UINT32)((length + 1) * sizeof(WCHAR));
+	if (!wpath || (bytes + 6 > sizeof(buffer)))
+	{
+		free(wpath);
+		return FALSE;
+	}
+	wStream* s = Stream_StaticInit(&sbuffer, buffer, sizeof(buffer));
+	Stream_Write_UINT8(s, 1); /* ReplaceIfExists */
+	Stream_Write_UINT8(s, 0); /* RootDirectory */
+	Stream_Write_UINT32(s, bytes);
+	Stream_Write(s, wpath, bytes);
+	Stream_ResetPosition(s);
+	free(wpath);
+	return drive_file_set_information(file, FileRenameInformation, bytes + 6, s);
+}
+
+/* The server shows a link to a folder as a folder, and deletes what it lists in it */
+static void test_through_link(void)
+{
+	make_folder("shared");
+	make_folder("shared/dir");
+	make_full_folder("shared/inside");
+	make_folder("shared/inside/empty");
+	make_full_folder("outside");
+	make_folder("outside/empty");
+	EXPECT("links", make_link("shared/inside", "shared/in", TRUE));
+	EXPECT("links", make_link("outside", "shared/out", TRUE));
+	EXPECT("links", make_link("outside", "shared/dir/mid", TRUE));
+	EXPECT("links", make_link("shared", "shared-link", TRUE));
+	WCHAR* base = full_path("shared");
+	WCHAR* slash = full_path("shared/");
+	WCHAR* linked = full_path("shared-link");
+	WCHAR* linkedSlash = full_path("shared-link/");
+	const WCHAR* bases[] = { base, slash, linked, linkedSlash };
+
+	for (size_t x = 0; x < ARRAYSIZE(bases); x++)
+	{
+		refused(bases[x], "\\in\\a.txt", "shared/inside/a.txt", 0);
+		refused(bases[x], "\\in\\sub\\b.txt", "shared/inside/sub/b.txt", 0);
+		refused(bases[x], "\\in\\empty", "shared/inside/empty", FILE_DIRECTORY_FILE);
+		refused(bases[x], "\\out\\a.txt", "outside/a.txt", 0);
+		refused(bases[x], "out\\a.txt", "outside/a.txt", 0);
+		refused(bases[x], "\\out\\\\a.txt", "outside/a.txt", 0);
+		refused(bases[x], "\\.\\out\\.\\a.txt", "outside/a.txt", 0);
+		refused(bases[x], "\\out\\empty", "outside/empty", FILE_DIRECTORY_FILE);
+		refused(bases[x], "\\dir\\mid\\sub\\b.txt", "outside/sub/b.txt", 0);
+		refused(bases[x], "\\dir\\mid\\empty", "outside/empty", FILE_DIRECTORY_FILE);
+
+		/* the same folder, not through the link */
+		deleted(bases[x], "\\inside\\sub\\c.txt", "shared/inside/sub/c.txt", FALSE);
+		deleted(bases[x], "\\inside\\sub\\d", "shared/inside/sub/d", TRUE);
+		deleted(bases[x], "\\c.txt", "shared/c.txt", FALSE);
+		deleted(bases[x], "c.txt", "shared/c.txt", FALSE);
+		deleted(bases[x], "\\d", "shared/d", TRUE);
+	}
+
+	/* a file that is moved behind a link is there now */
+	const char* what = "delete on close, after a rename through a link";
+	make_file("shared/e.txt");
+	DRIVE_FILE* file = open_with(base, "\\e.txt", FILE_DELETE_ON_CLOSE);
+	EXPECT(what, file && rename_to(file, "\\out\\e.txt"));
+	EXPECT(what, there("outside/e.txt") && !there("shared/e.txt"));
+	SetLastError(ERROR_SUCCESS);
+	EXPECT(what, !drive_file_free(file) && (GetLastError() == ERROR_ACCESS_DENIED));
+	EXPECT(what, there("outside/e.txt"));
+
+	/* an editor saves so: a new file, written, moved over the old one */
+	what = "saving through a link";
+	WCHAR* wnew = ConvertUtf8ToWCharAlloc("\\out\\new.tmp", nullptr);
+	if (wnew)
+		file = drive_file_new(base, wnew, (UINT32)_wcslen(wnew) + 1, 1, GENERIC_WRITE | DELETE,
+		                      FILE_CREATE, 0, 0, FILE_SHARE_READ | FILE_SHARE_WRITE);
+	else
+		file = nullptr;
+	free(wnew);
+	const BYTE text[] = { 't', 'e', 'x', 't' };
+	EXPECT(what, file && drive_file_write(file, text, sizeof(text)));
+	EXPECT(what, file && rename_to(file, "\\out\\e.txt"));
+	EXPECT(what, drive_file_free(file));
+	EXPECT(what, there("outside/e.txt") && !there("outside/new.tmp"));
+
+	/* the link itself goes, what it points to stays */
+	what = "delete on close, the link itself";
+	EXPECT(what, delete_on_close(base, "\\out", FILE_DIRECTORY_FILE) == ERROR_SUCCESS);
+	EXPECT(what, !there("shared/out"));
+	EXPECT(what, still_full("outside"));
+
+	free(base);
+	free(slash);
+	free(linked);
+	free(linkedSlash);
+}
 
 int TestDriveFileDelete(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
@@ -266,9 +441,9 @@ int TestDriveFileDelete(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv
 	test_empty_folders();
 	test_file();
 	test_share();
-#if !defined(_WIN32)
 	test_link();
-#endif
+	test_link_to_file();
+	test_through_link();
 
 	(void)winpr_RemoveDirectory_RecursiveA(g_share);
 	free(g_share);

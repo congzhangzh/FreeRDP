@@ -353,6 +353,7 @@ DRIVE_FILE* drive_file_new(const WCHAR* base_path, const WCHAR* path, UINT32 Pat
 	file->CreateOptions = CreateOptions;
 	file->SharedAccess = SharedAccess;
 	file->is_share = drive_file_is_share(path, PathWCharLength);
+	file->share_length = _wcsnlen(base_path, MAX_PATH);
 
 	WCHAR* p = drive_file_combine_fullpath(base_path, path, PathWCharLength);
 	const BOOL rc = drive_file_set_fullpath(file, p);
@@ -367,6 +368,63 @@ DRIVE_FILE* drive_file_new(const WCHAR* base_path, const WCHAR* path, UINT32 Pat
 	}
 
 	return file;
+}
+
+/* @return FALSE unless @p path is a directory and not a link to one */
+WINPR_ATTR_NODISCARD
+static BOOL drive_file_is_real_directory(const WCHAR* path)
+{
+	const DWORD attributes = GetFileAttributesW(path);
+	if ((attributes == INVALID_FILE_ATTRIBUTES) || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+		return FALSE;
+	if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+		return TRUE;
+#if defined(_WIN32)
+	/* Not every reparse point leads elsewhere, folders of a cloud storage do not */
+	WIN32_FIND_DATAW data = WINPR_C_ARRAY_INIT;
+	HANDLE find = FindFirstFileW(path, &data);
+	if (find == INVALID_HANDLE_VALUE)
+		return FALSE;
+	(void)FindClose(find);
+	return !IsReparseTagNameSurrogate(data.dwReserved0);
+#else
+	return FALSE;
+#endif
+}
+
+/* The server sees a link to a directory as a directory. When it deletes a directory with
+ * everything in it, it must not delete what a link in there points to: nothing is deleted if a
+ * directory between the share and @p file is a link. The share itself may be one. */
+WINPR_ATTR_NODISCARD
+static BOOL drive_file_may_delete(const DRIVE_FILE* file)
+{
+	BOOL rc = FALSE;
+	WCHAR* path = file->fullpath ? _wcsdup(file->fullpath) : nullptr;
+	const size_t length = path ? _wcslen(path) : 0;
+
+	if (length < file->share_length)
+		goto fail;
+
+	for (size_t i = file->share_length + 1; i < length; i++)
+	{
+		if ((path[i] != L'/') || (path[i - 1] == L'/'))
+			continue;
+		path[i] = L'\0';
+		const BOOL real = drive_file_is_real_directory(path);
+		path[i] = L'/';
+		if (!real)
+			goto fail;
+	}
+
+	rc = TRUE;
+fail:
+	free(path);
+	if (!rc)
+	{
+		WLog_WARN(TAG, "Not deleting through a link.");
+		SetLastError(ERROR_ACCESS_DENIED);
+	}
+	return rc;
 }
 
 /* Only an empty directory, never what is in it. The server lists a directory and deletes its
@@ -407,6 +465,8 @@ BOOL drive_file_free(DRIVE_FILE* file)
 
 	if (file->delete_pending)
 	{
+		if (!drive_file_may_delete(file))
+			goto fail;
 		if (file->is_dir)
 		{
 			if (file->is_share)
@@ -855,6 +915,8 @@ static BOOL drive_file_set_disposition_information(DRIVE_FILE* file, UINT32 Leng
 			SetLastError(ERROR_ACCESS_DENIED);
 			return FALSE;
 		}
+		if (!drive_file_may_delete(file))
+			return FALSE;
 	}
 
 	file->delete_pending = delete_pending;
