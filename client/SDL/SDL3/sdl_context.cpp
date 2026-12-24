@@ -155,6 +155,25 @@ static DWORD ios_refuse_changed_certificate(
 }
 #endif
 
+static const char* topBarHelp()
+{
+	if (sdl::panel::replacesTopBar)
+		return "The round button at the edge of the session window. It opens a panel over the "
+		       "picture: full screen, Ctrl+Alt+Del, disconnect (asked once), the server's screens "
+		       "to pick, fit or actual size, how the connection runs, USB and camera; Ctrl+Alt+0 "
+		       "(the left Alt) opens it too. The button can be dragged along both side edges. "
+		       "on: the button. off: it is hidden, the key works. pin: it never fades. left or "
+		       "right: the edge, e.g. pin,left.";
+	return "The bar at the top of the session window: the server's screens to pick, fit or 1:1, "
+	       "the codec pair in use (a click shows both ends' abilities), full screen, USB and "
+	       "camera, Ctrl+Alt+Del and disconnect (asked once). Entering or leaving full screen "
+	       "(Alt+Shift+Enter, the bar's own item, the window manager) shows it. Hidden, nothing of "
+	       "it is drawn. on (default): hidden, and once shown it hides 3 s after the pointer left "
+	       "it; its Pin keeps it shown. pin: shown and pinned from the start. off: no bar. left or "
+	       "right puts the bar against that edge, e.g. pin,right; the top centre is the "
+	       "default";
+}
+
 SdlContext::SdlContext(rdpContext* context)
     : _context(context), _log(WLog_Get(CLIENT_TAG("SDL"))), _cursor(nullptr, sdl_Pointer_FreeCopy),
       _rdpThreadRunning(false), _primary(nullptr, SDL_DestroySurface), _disp(this), _input(this),
@@ -283,17 +302,8 @@ SdlContext::SdlContext(rdpContext* context)
 	      "the server shares); with /multimon each goes full screen on a client screen of its "
 	      "own when there are enough." });
 
-	_args.push_back(
-	    { sdl_topbar, COMMAND_LINE_VALUE_OPTIONAL, "[on|off|pin][,left|right]", nullptr, nullptr,
-	      -1, nullptr,
-	      "The bar at the top of the session window: the server's screens to pick, fit or 1:1, "
-	      "the codec pair in use (a click shows both ends' abilities), full screen, USB and "
-	      "camera, Ctrl+Alt+Del and disconnect (asked once). Entering or leaving full screen "
-	      "(Alt+Shift+Enter, the bar's own item, the window manager) shows it. Hidden, nothing of "
-	      "it is drawn. on (default): hidden, and once shown it hides 3 s after the pointer left "
-	      "it; its Pin keeps it shown. pin: shown and pinned from the start. off: no bar. left or "
-	      "right puts the bar against that edge, e.g. pin,right; the top centre is the "
-	      "default" });
+	_args.push_back({ sdl_topbar, COMMAND_LINE_VALUE_OPTIONAL, "[on|off|pin][,left|right]", nullptr,
+	                  nullptr, -1, nullptr, topBarHelp() });
 
 	/* Push a null element used as abort when iterating the array */
 	_args.push_back({ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr });

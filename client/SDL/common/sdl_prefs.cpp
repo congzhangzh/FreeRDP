@@ -242,6 +242,15 @@ void SdlPref::print_config_file_help(int version)
 		             "has to be typed with the left one."
 		          << std::endl;
 		std::cout << "      A string as defined at " << url << "/SDLScancodeLookup" << std::endl;
+		std::cout << std::endl;
+		std::cout << "    SDL_Panel" << std::endl;
+		std::cout << "      With Ctrl and the left Alt, whatever SDL_KeyModMask says: opens and "
+		             "closes the panel of the round button (Linux)."
+		          << std::endl;
+		std::cout << "      Default SDL_SCANCODE_0, which is the 0 of the number pad too. \"none\" "
+		             "switches it off."
+		          << std::endl;
+		std::cout << "      A string as defined at " << url << "/SDLScancodeLookup" << std::endl;
 	}
 
 #endif

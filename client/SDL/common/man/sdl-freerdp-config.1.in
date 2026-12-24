@@ -162,4 +162,22 @@ A string as defined at
 \fI@SDL_WIKI_BASE_URL@/SDL_Scancode\fR
 .RE
 .RE
+.PP
+\fISDL_Panel\fR
+.RS 4
+.PP
+.RS 4
+With Ctrl and the left Alt, whatever \fISDL_KeyModMask\fR says: opens and closes the panel of the round button at the window's edge (Linux)\&.
+.br
+\fInone\fR switches the key off\&.
+.br
+
+Default
+\fISDL_SCANCODE_0\fR, which is the 0 of the number pad too\&.
+.br
+
+A string as defined at
+\fI@SDL_WIKI_BASE_URL@/SDL_Scancode\fR
+.RE
+.RE
 .RE
