@@ -36,6 +36,7 @@ static UINT64 test_ns(void)
 #define GetTickCount64 test_ms
 #define winpr_GetTickCount64NS test_ns
 #define freerdp_get_state(context) CONNECTION_STATE_ACTIVE
+#define shadow_client_came_back test_came_back
 #define shadow_client_autodetect_init test_autodetect_init
 #define shadow_client_autodetect_uninit test_autodetect_uninit
 #define shadow_client_autodetect_rtt_ms test_autodetect_rtt_ms
@@ -45,6 +46,13 @@ static UINT64 test_ns(void)
 #define shadow_client_autodetect_timeout test_autodetect_timeout
 #define shadow_client_autodetect_poll test_autodetect_poll
 #include "../shadow_autodetect.c"
+
+BOOL test_came_back(const rdpShadowClient* client)
+{
+	const ARC_CS_PRIVATE_PACKET* cookie =
+	    freerdp_settings_get_pointer(client->context.settings, FreeRDP_ClientAutoReconnectCookie);
+	return cookie && (cookie->cbLen > 0);
+}
 
 #define CHECK(x)                                                  \
 	do                                                            \
@@ -320,6 +328,67 @@ fail:
 	return rc;
 }
 
+/* an automatic reconnect: the line now counts, not the one the client remembers.
+ * how: 0 the client only answers with its old values, 1 it measures too, 2 it only measures, 3 as
+ * 0, and the answer comes after the time is over */
+static BOOL test_reconnect(UINT32 tookMs, int how, UINT32 expected)
+{
+	BOOL rc = FALSE;
+	const ARC_CS_PRIVATE_PACKET cookie = { .cbLen = 28, .version = 1 };
+	rdpShadowClient* client = test_connecting();
+	CHECK(client);
+	rdpAutoDetect* autodetect = client->context.autodetect;
+	CHECK(freerdp_settings_set_pointer_len(client->context.settings,
+	                                       FreeRDP_ClientAutoReconnectCookie, &cookie, 1));
+
+	test_now = 1000;
+	CHECK(autodetect->OnConnectTimeAutoDetectBegin(autodetect) == FREERDP_AUTODETECT_STATE_REQUEST);
+	test_now += 50;
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, g_sequence));
+	const size_t before = g_requests;
+	CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+	      FREERDP_AUTODETECT_STATE_REQUEST);
+	CHECK(g_requests == before + 1); /* behind the burst */
+	const UINT64 start = test_now;
+	if (how != 2)
+	{
+		test_now += 50;
+		CHECK(autodetect->NetworkCharacteristicsSync(autodetect, RDP_TRANSPORT_TCP, 0, 100000, 5));
+		CHECK(test_autodetect_bandwidth(client) == 0);
+		CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+		      FREERDP_AUTODETECT_STATE_REQUEST);
+	}
+	test_now = MAX(test_now, start + 50 + tookMs);
+	if ((how == 1) || (how == 2))
+	{
+		CHECK(autodetect->BandwidthMeasureResults(autodetect, RDP_TRANSPORT_TCP, 0,
+		                                          RDP_BW_RESULTS_RESPONSE_TYPE_CONNECTTIME, tookMs,
+		                                          32768));
+		CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+		      FREERDP_AUTODETECT_STATE_REQUEST);
+	}
+	if (how == 3)
+	{
+		test_now = 1000 + SHADOW_AUTODETECT_CONNECT_MS;
+		CHECK(test_autodetect_timeout(client) == 0);
+		CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+		      FREERDP_AUTODETECT_STATE_COMPLETE);
+		CHECK(test_autodetect_bandwidth(client) == 52); /* not the old line's */
+		test_now = start + 50 + tookMs;
+	}
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, g_sequence));
+	CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+	      FREERDP_AUTODETECT_STATE_COMPLETE);
+	printf("reconnect, %d: %" PRIu32 " kbit/s\n", how, test_autodetect_bandwidth(client));
+	CHECK(test_autodetect_bandwidth(client) == expected);
+	/* the request behind the burst is no round trip */
+	CHECK((g_base == 50) && (g_average == 50));
+	rc = TRUE;
+fail:
+	test_free(client);
+	return rc;
+}
+
 int TestShadowAutodetect(int argc, char* argv[])
 {
 	(void)argc;
@@ -336,5 +405,14 @@ int TestShadowAutodetect(int argc, char* argv[])
 		return -3;
 	if (!test_connect_limit(FALSE) || !test_connect_limit(TRUE))
 		return -5;
+	/* 40 kbit/s: longer than the server waits */
+	if (!test_reconnect(6550, 3, 40))
+		return -6;
+	for (int how = 0; how < 3; how++)
+	{
+		/* 500 kbit/s, and a fast line */
+		if (!test_reconnect(524, how, 500) || !test_reconnect(1, how, 262144))
+			return -4;
+	}
 	return 0;
 }

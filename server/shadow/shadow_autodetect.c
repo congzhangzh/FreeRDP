@@ -27,6 +27,7 @@
 
 #include "shadow.h"
 #include "shadow_autodetect.h"
+#include "shadow_client.h"
 #include "shadow_encoder.h"
 
 #define TAG SERVER_TAG("shadow.autodetect")
@@ -89,8 +90,14 @@ typedef struct
 
 	BOOL bandwidthDone;
 	UINT32 bandwidthKbps;
-	UINT64 connectMs; /* the connect-time measurement began */
-	UINT64 burstMs;   /* its burst was sent */
+	BOOL bandwidthGuess; /* the time was over: any answer is better */
+	UINT64 connectMs;    /* the connect-time measurement began */
+	UINT64 burstMs;      /* its burst was sent */
+
+	/* an automatic reconnect: the request behind the connect-time burst */
+	BOOL behindPending;
+	UINT16 behindSequenceNumber;
+	UINT64 behindSentNs;
 } ShadowAutoDetect;
 
 static ShadowAutoDetect* shadow_autodetect_get(rdpAutoDetect* autodetect)
@@ -139,6 +146,7 @@ static BOOL shadow_autodetect_send_bandwidth_burst(ShadowAutoDetect* ad, rdpAuto
 		return FALSE;
 
 	ad->burstMs = GetTickCount64();
+	const UINT64 sentNs = winpr_GetTickCount64NS();
 	const UINT16 sequenceNumber = ad->sequenceNumber++;
 	if (!autodetect->BandwidthMeasureStart(autodetect, RDP_TRANSPORT_TCP, sequenceNumber))
 		return FALSE;
@@ -148,8 +156,42 @@ static BOOL shadow_autodetect_send_bandwidth_burst(ShadowAutoDetect* ad, rdpAuto
 		                                         SHADOW_AUTODETECT_BW_PAYLOAD_SIZE))
 			return FALSE;
 	}
-	return autodetect->BandwidthMeasureStop(autodetect, RDP_TRANSPORT_TCP, sequenceNumber,
-	                                        SHADOW_AUTODETECT_BW_PAYLOAD_SIZE);
+	if (!autodetect->BandwidthMeasureStop(autodetect, RDP_TRANSPORT_TCP, sequenceNumber,
+	                                      SHADOW_AUTODETECT_BW_PAYLOAD_SIZE))
+		return FALSE;
+
+	/* An automatic reconnect may answer the Start with the values of the connection before
+	 * (shadow_autodetect_netchar_sync), and need not measure ([MS-RDPBCGR] 2.2.14.2.3). It often
+	 * is a new network: a request right behind the burst is answered once the burst is there,
+	 * by any client. */
+	if (!shadow_client_came_back(ad->client))
+		return TRUE;
+	if (!autodetect->RTTMeasureRequest)
+		return FALSE;
+	ad->behindSequenceNumber = ad->sequenceNumber++;
+	ad->behindPending = TRUE;
+	ad->behindSentNs = sentNs;
+	return autodetect->RTTMeasureRequest(autodetect, RDP_TRANSPORT_TCP, ad->behindSequenceNumber);
+}
+
+/* the start rates of the picture */
+static void shadow_autodetect_set_bandwidth(ShadowAutoDetect* ad, UINT32 bytes, UINT64 tookMs)
+{
+	WINPR_ASSERT(ad);
+
+	/* bits per millisecond are kbit/s; a burst that came in less than a millisecond is counted
+	 * as 1 ms, so the bandwidth is then at least the value shown (262 Mbit/s for 32 KiB) */
+	const UINT64 kbps = (8ull * bytes) / MAX(tookMs, 1);
+	ad->bandwidthKbps = (UINT32)MIN(MAX(kbps, 1), UINT32_MAX);
+	ad->bandwidthDone = TRUE;
+	ad->bandwidthGuess = FALSE;
+	if (ad->client->encoder)
+	{
+		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, ad->bandwidthKbps);
+		shadow_quality_start_rate(&ad->client->encoder->quality, 1000ull * ad->bandwidthKbps / 8u);
+	}
+	WLog_INFO(TAG, "bandwidth %" PRIu32 " kbit/s (%" PRIu32 " bytes in %" PRIu64 " ms)",
+	          ad->bandwidthKbps, bytes, tookMs);
 }
 
 static BOOL shadow_autodetect_send_result(ShadowAutoDetect* ad, rdpAutoDetect* autodetect)
@@ -198,6 +240,19 @@ static BOOL shadow_autodetect_rtt_response(rdpAutoDetect* autodetect,
 		memmove(ad->marks, &ad->marks[x + 1], ad->markCount * sizeof(ad->marks[0]));
 		return TRUE;
 	}
+	if (ad->behindPending && (sequenceNumber == ad->behindSequenceNumber))
+	{
+		ad->behindPending = FALSE;
+		if (ad->bandwidthDone && !ad->bandwidthGuess)
+			return TRUE; /* the client measured the burst itself */
+		/* the burst's time on the link: beyond the network's round trip */
+		const UINT64 took = (winpr_GetTickCount64NS() - ad->behindSentNs) / 1000;
+		const UINT64 base = MIN(took, ad->baseRttUs);
+		shadow_autodetect_set_bandwidth(
+		    ad, (SHADOW_AUTODETECT_BW_PAYLOADS + 1) * SHADOW_AUTODETECT_BW_PAYLOAD_SIZE,
+		    (took - base) / 1000);
+		return TRUE;
+	}
 	if (!ad->rttPending || (sequenceNumber != ad->rttSequenceNumber))
 		return TRUE;
 
@@ -231,25 +286,6 @@ static BOOL shadow_autodetect_rtt_response(rdpAutoDetect* autodetect,
 	return TRUE;
 }
 
-/* the start rates of the picture */
-static void shadow_autodetect_set_bandwidth(ShadowAutoDetect* ad, UINT32 bytes, UINT64 tookMs)
-{
-	WINPR_ASSERT(ad);
-
-	/* bits per millisecond are kbit/s; a burst that came in less than a millisecond is counted
-	 * as 1 ms, so the bandwidth is then at least the value shown (262 Mbit/s for 32 KiB) */
-	const UINT64 kbps = (8ull * bytes) / MAX(tookMs, 1);
-	ad->bandwidthKbps = (UINT32)MIN(MAX(kbps, 1), UINT32_MAX);
-	ad->bandwidthDone = TRUE;
-	if (ad->client->encoder)
-	{
-		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, ad->bandwidthKbps);
-		shadow_quality_start_rate(&ad->client->encoder->quality, 1000ull * ad->bandwidthKbps / 8u);
-	}
-	WLog_INFO(TAG, "bandwidth %" PRIu32 " kbit/s (%" PRIu32 " bytes in %" PRIu64 " ms)",
-	          ad->bandwidthKbps, bytes, tookMs);
-}
-
 static BOOL shadow_autodetect_bandwidth_results(rdpAutoDetect* autodetect,
                                                 WINPR_ATTR_UNUSED RDP_TRANSPORT_TYPE transport,
                                                 WINPR_ATTR_UNUSED UINT16 sequenceNumber,
@@ -264,7 +300,8 @@ static BOOL shadow_autodetect_bandwidth_results(rdpAutoDetect* autodetect,
 	return TRUE;
 }
 
-/* an auto-reconnect may answer the burst with the values the client had before */
+/* An automatic reconnect may answer the burst with the values of the connection before. They are
+ * not used: the network may be another one now, and the request behind the burst measures it. */
 static BOOL shadow_autodetect_netchar_sync(rdpAutoDetect* autodetect,
                                            WINPR_ATTR_UNUSED RDP_TRANSPORT_TYPE transport,
                                            WINPR_ATTR_UNUSED UINT16 sequenceNumber,
@@ -274,22 +311,13 @@ static BOOL shadow_autodetect_netchar_sync(rdpAutoDetect* autodetect,
 	if (!ad)
 		return TRUE;
 
-	ad->bandwidthKbps = bandwidth;
-	ad->bandwidthDone = TRUE;
-	if (ad->client->encoder)
-	{
-		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, bandwidth);
-		shadow_quality_start_rate(&ad->client->encoder->quality, 1000ull * bandwidth / 8u);
-	}
-	if ((ad->rttSamples == 0) && (rtt > 0))
-	{
-		ad->baseRttUs = ad->averageRttUs = 1000ull * rtt;
-		ad->rttSamples = 1;
-		if (ad->client->encoder)
-			shadow_quality_base_rtt(&ad->client->encoder->quality, 1000ull * ad->baseRttUs);
-	}
-	WLog_INFO(TAG, "bandwidth %" PRIu32 " kbit/s, RTT %" PRIu32 " ms (from the client)", bandwidth,
-	          rtt);
+	WLog_INFO(TAG,
+	          "bandwidth %" PRIu32 " kbit/s, RTT %" PRIu32
+	          " ms before the reconnect (from the client): measured again",
+	          bandwidth, rtt);
+	/* without a request behind the burst: not known, as with a client that does not measure */
+	if (!ad->behindPending)
+		ad->bandwidthDone = TRUE;
 	return TRUE;
 }
 
@@ -313,10 +341,13 @@ static FREERDP_AUTODETECT_STATE shadow_autodetect_connect_time_give_up(ShadowAut
 	WLog_INFO(TAG, "the connect-time measurement took %d ms: going on without it",
 	          SHADOW_AUTODETECT_CONNECT_MS);
 	/* the burst is not through, so the link has this at most: a careful start */
-	if (ad->phase == SHADOW_AUTODETECT_PHASE_CONNECT_BW)
+	if ((ad->phase == SHADOW_AUTODETECT_PHASE_CONNECT_BW) && !ad->bandwidthDone)
+	{
 		shadow_autodetect_set_bandwidth(
 		    ad, (SHADOW_AUTODETECT_BW_PAYLOADS + 1) * SHADOW_AUTODETECT_BW_PAYLOAD_SIZE,
 		    now - ad->burstMs);
+		ad->bandwidthGuess = TRUE;
+	}
 	ad->phase = SHADOW_AUTODETECT_PHASE_CONTINUOUS;
 	ad->nextRttMs = now + SHADOW_AUTODETECT_RTT_INTERVAL_MS;
 	return FREERDP_AUTODETECT_STATE_COMPLETE;
@@ -347,7 +378,7 @@ static FREERDP_AUTODETECT_STATE shadow_autodetect_connect_time_progress(rdpAutoD
 			return FREERDP_AUTODETECT_STATE_REQUEST;
 
 		case SHADOW_AUTODETECT_PHASE_CONNECT_BW:
-			if (!ad->bandwidthDone)
+			if (!ad->bandwidthDone || ad->behindPending)
 				return late ? shadow_autodetect_connect_time_give_up(ad, now)
 				            : FREERDP_AUTODETECT_STATE_REQUEST;
 			if (!shadow_autodetect_send_result(ad, autodetect))

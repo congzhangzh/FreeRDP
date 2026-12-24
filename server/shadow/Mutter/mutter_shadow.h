@@ -22,6 +22,7 @@
 #include <freerdp/server/shadow.h>
 
 #include "shadow_pipewire_audio.h"
+#include "../shadow_lock.h"
 #include <freerdp/codec/audio.h>
 
 #include <winpr/crt.h>
@@ -261,18 +262,21 @@ struct mutter_shadow_subsystem
 	/* the client whose login PAM just took as the session's own user (mutter_shadow_client_connect
 	 * takes it), only ever compared */
 	void* volatile pamClient;
-	/* subsystem thread: a real screen (no monitor of its own) that a client's login unlocked; it
-	 * is locked again when the last client goes (mutter_relock_screen) */
+	/* subsystem thread: a real screen (no monitor of its own) that a client's login unlocked, or
+	 * that an automatic reconnect left locked; it is locked again when the last client goes
+	 * (mutter_relock_screen) */
 	BOOL unlockedByLogin;
 	/* subsystem thread: GNOME answers, and brings its lock screen up, in its own time; nothing
 	 * waits for it */
-	sd_bus_slot* lockSlot;   /* mutter_on_lock_changed */
-	sd_bus_slot* unlockSlot; /* a login's question whether the session is locked */
-	sd_bus_slot* relockSlot; /* the same question of the lock behind the last client */
-	sd_bus_slot* tellSlot;   /* the last Lock or SetActive(false) (mutter_on_tell_answer) */
-	BOOL toldLock;           /* it was Lock */
-	UINT64 lockAskedAt;      /* a Lock was sent then, and it does not show yet; 0: none */
-	BOOL unlockAfterLock;    /* a client logged in meanwhile: its unlock follows the lock */
+	sd_bus_slot* lockSlot;       /* mutter_on_lock_changed */
+	sd_bus_slot* unlockSlot;     /* a login's question whether the session is locked */
+	sd_bus_slot* relockSlot;     /* the same question of the lock behind the last client */
+	sd_bus_slot* tellSlot;       /* the last Lock or SetActive(false) (mutter_on_tell_answer) */
+	BOOL toldLock;               /* it was Lock */
+	UINT64 lockAskedAt;          /* a Lock was sent then, and it does not show yet; 0: none */
+	BOOL unlockAfterLock;        /* a client logged in meanwhile: its unlock follows the lock */
+	BOOL unlockCameBack;         /* that client's, or the question's, is an automatic reconnect */
+	SHADOW_LOCK_OWNER lockOwner; /* whose lock the session has */
 	/* subsystem thread: said once that this GNOME cannot lock (no screen shield: no GDM) */
 	BOOL noShieldSaid;
 

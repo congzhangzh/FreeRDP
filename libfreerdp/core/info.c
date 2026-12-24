@@ -1628,13 +1628,13 @@ static BOOL rdp_write_logon_info_ex(wStream* s, const logon_info_ex* info)
 	if (info->haveCookie)
 	{
 		FieldsPresent |= LOGON_EX_AUTORECONNECTCOOKIE;
-		Size += 28;
+		Size += 4 + 28; /* cbFieldData and the field */
 	}
 
 	if (info->haveErrorInfo)
 	{
 		FieldsPresent |= LOGON_EX_LOGONERRORS;
-		Size += 8;
+		Size += 4 + 8;
 	}
 
 	if (!Stream_EnsureRemainingCapacity(s, Size))
@@ -1659,7 +1659,7 @@ static BOOL rdp_write_logon_info_ex(wStream* s, const logon_info_ex* info)
 		Stream_Write_UINT32(s, info->ErrorNotificationData); /* ErrorNotificationData (4 bytes) */
 	}
 
-	Stream_Seek(s, 570);
+	Stream_Zero(s, 570); /* pad (570 bytes) */
 	return TRUE;
 }
 

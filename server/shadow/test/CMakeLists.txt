@@ -23,6 +23,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowPipeline.c
     TestShadowMonitors.c
     TestShadowLayout.c
+    TestShadowLockOwner.c
     TestShadowMonitorList.c
     TestShadowCapsOrder.c
     TestShadowMissedRounds.c

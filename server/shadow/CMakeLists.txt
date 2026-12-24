@@ -68,6 +68,7 @@ set(SRCS
     shadow_quality.h
     shadow_layout.c
     shadow_layout.h
+    shadow_lock.h
     shadow_stats_ipc.c
     shadow_stats_ipc.h
     shadow_channels.c

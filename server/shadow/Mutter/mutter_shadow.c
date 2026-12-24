@@ -75,6 +75,7 @@
 #endif
 
 #include "mutter_shadow.h"
+#include "../shadow_client.h"
 #include "../shadow_layout.h"
 
 #define TAG SERVER_TAG("shadow.mutter")
@@ -889,6 +890,7 @@ static BOOL mutter_setup_sessions(mutterShadowSubsystem* mutter, const char* con
 	if (sd_bus_match_signal(mutter->bus, &mutter->lockSlot, SCREEN_SAVER_NAME, SCREEN_SAVER_PATH,
 	                        SCREEN_SAVER_NAME, "ActiveChanged", mutter_on_lock_changed, mutter) < 0)
 		WLog_WARN(TAG, "cannot watch GNOME's lock screen");
+	mutter->lockOwner = SHADOW_LOCK_OTHERS;
 	/* org.gnome.ScreenSaver is a program of its own that D-Bus starts for its first question. It
 	 * stays for who asked, and forwards ActiveChanged: ask now, the first login finds it there */
 	mutter_warm_screen_saver(mutter);
@@ -4439,17 +4441,22 @@ static int mutter_on_lock_changed(sd_bus_message* message, void* userdata,
 	WINPR_ASSERT(mutter);
 
 	int locked = 0;
-	if ((sd_bus_message_read(message, "b", &locked) < 0) || !locked)
+	const BOOL known = sd_bus_message_read(message, "b", &locked) >= 0;
+	const BOOL asked = mutter_lock_pending(mutter);
+	if (!known || (!asked && (mutter->lockOwner == SHADOW_LOCK_ASKED)))
+		mutter->lockOwner = SHADOW_LOCK_OTHERS;
+	else
+		mutter->lockOwner = shadow_lock_changed(mutter->lockOwner, locked != 0);
+	if (!known || !locked)
 		return 0;
 
-	const BOOL asked = mutter_lock_pending(mutter);
 	const BOOL unlock = asked && mutter->unlockAfterLock;
 	mutter->lockAskedAt = 0;
 	mutter->unlockAfterLock = FALSE;
 	if (asked)
 		WLog_INFO(TAG, "the session is locked again");
 	if (unlock && !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_UNLOCK,
-	                                 nullptr, nullptr))
+	                                 mutter->unlockCameBack ? mutter : nullptr, nullptr))
 		WLog_WARN(TAG, "cannot ask for the session to unlock");
 	return 0;
 }
@@ -4523,6 +4530,8 @@ static int mutter_on_tell_answer(sd_bus_message* message, void* userdata,
 		return 0;
 	mutter->lockAskedAt = 0;
 	mutter->unlockAfterLock = FALSE;
+	/* a lock that comes later is not known to be this one */
+	mutter->lockOwner = SHADOW_LOCK_OTHERS;
 	WLog_WARN(TAG, "the last client left, but the session is not locked again: %s",
 	          silent ? "GNOME shows no lock screen" : why);
 	return 0;
@@ -4587,8 +4596,16 @@ static int mutter_on_unlock_answer(sd_bus_message* message, void* userdata,
 			return 0;
 		}
 	}
+	else if (locked && !shadow_lock_opens(mutter->lockOwner, mutter->unlockCameBack))
+	{
+		WLog_INFO(TAG, "an automatic reconnect: the session's lock stays as it is");
+		/* opened at the lock screen later, it is locked again with the last client all the same */
+		if (!mutter->virtualMonitor)
+			mutter->unlockedByLogin = TRUE;
+	}
 	else if (locked)
 	{
+		mutter->lockOwner = SHADOW_LOCK_OTHERS;
 		mutter->lockAskedAt = 0;
 		mutter->unlockAfterLock = FALSE;
 		rc = mutter_screen_tell(mutter, FALSE);
@@ -4613,10 +4630,13 @@ static int mutter_on_unlock_answer(sd_bus_message* message, void* userdata,
  * for the same password again. On a real screen the desktop is then unlocked there too, for
  * anyone at the computer, while the client is connected (the owner, 2026-11-30: "yes, RDP login
  * unlocks it"; the README says so). */
-static void mutter_unlock_screen(mutterShadowSubsystem* mutter)
+static void mutter_unlock_screen(mutterShadowSubsystem* mutter, BOOL cameBack)
 {
 	WINPR_ASSERT(mutter);
 
+	/* a login that waits for its answer counts on */
+	const BOOL waits = mutter->unlockSlot || mutter->unlockAfterLock;
+	mutter->unlockCameBack = cameBack && (!waits || mutter->unlockCameBack);
 	/* the lock of the client before is still on its way: this one's unlock follows it */
 	mutter->unlockAfterLock = mutter_lock_pending(mutter);
 	const int rc = mutter_ask_locked(mutter, &mutter->unlockSlot, mutter_on_unlock_answer);
@@ -4640,6 +4660,7 @@ static int mutter_on_relock_answer(sd_bus_message* message, void* userdata,
 	if ((mutter_read_locked(message, &locked) < 0) || !locked)
 		return 0;
 	mutter->lockAskedAt = 0;
+	mutter->lockOwner = SHADOW_LOCK_OTHERS;
 	WLog_INFO(TAG, "the session was locked already");
 	return 0;
 }
@@ -4663,13 +4684,18 @@ static void mutter_relock_screen(mutterShadowSubsystem* mutter)
 	/* The question goes first, so its answer is from before the lock. Lock all the same when the
 	 * lock screen is up already: "active" can be a dark screen that is not locked yet */
 	mutter->lockAskedAt = GetTickCount64();
+	mutter->lockOwner = SHADOW_LOCK_ASKED;
 	int rc = mutter_ask_locked(mutter, &mutter->relockSlot, mutter_on_relock_answer);
 	if (rc < 0)
+	{
 		WLog_DBG(TAG, "cannot ask whether the session is locked");
+		mutter->lockOwner = SHADOW_LOCK_OTHERS;
+	}
 	rc = mutter_screen_tell(mutter, TRUE);
 	if (rc < 0)
 	{
 		mutter->lockAskedAt = 0;
+		mutter->lockOwner = SHADOW_LOCK_OTHERS;
 		char buffer[128] = WINPR_C_ARRAY_INIT;
 		WLog_WARN(TAG, "the last client left, but the session could not be locked again: %s",
 		          winpr_strerror(-rc, buffer, sizeof(buffer)));
@@ -4718,7 +4744,7 @@ static void mutter_shadow_process_message(mutterShadowSubsystem* mutter, wMessag
 			break;
 
 		case MUTTER_MSG_UNLOCK:
-			mutter_unlock_screen(mutter);
+			mutter_unlock_screen(mutter, message->wParam != nullptr);
 			break;
 
 		case MUTTER_MSG_RELOCK:
@@ -5795,8 +5821,9 @@ static BOOL mutter_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShado
 		 * account's own password. */
 		const BOOL unlock =
 		    ownPassword || (mutter->virtualMonitor && mutter->common.server->authentication);
+		void* cameBack = shadow_client_came_back(client) ? client : nullptr;
 		if (unlock && !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_UNLOCK,
-		                                 nullptr, nullptr))
+		                                 cameBack, nullptr))
 			WLog_WARN(TAG, "cannot ask for the session to unlock");
 	}
 	return TRUE;

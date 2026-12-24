@@ -545,6 +545,10 @@ static BOOL shadow_client_context_new(freerdp_peer* peer, rdpContext* context)
 		return FALSE;
 	if (!freerdp_settings_set_bool(settings, FreeRDP_SurfaceFrameMarkerEnabled, TRUE))
 		return FALSE;
+	/* said in the server's capabilities: a client answers with its own (its Confirm Active is what
+	 * counts then), and FreeRDP's says yes only to a server that does */
+	if (!freerdp_settings_set_bool(settings, FreeRDP_AutoReconnectionPacketSupported, TRUE))
+		return FALSE;
 	if (!freerdp_settings_set_bool(
 	        settings, FreeRDP_SupportGraphicsPipeline,
 	        freerdp_settings_get_bool(srvSettings, FreeRDP_SupportGraphicsPipeline)))
@@ -978,6 +982,36 @@ static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd)
 	}
 }
 
+BOOL shadow_client_came_back(const rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+
+	const ARC_CS_PRIVATE_PACKET* cookie =
+	    freerdp_settings_get_pointer(client->context.settings, FreeRDP_ClientAutoReconnectCookie);
+	return cookie && (cookie->cbLen > 0);
+}
+
+/* The auto-reconnect cookie ([MS-RDPBCGR] 2.2.4.2): the client sends it at an automatic
+ * reconnect. It is no credential here, the login is checked as ever: so its random bits are not
+ * kept, and any cookie counts (shadow_client_came_back). */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_send_reconnect_cookie(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+
+	rdpContext* context = &client->context;
+	if (!freerdp_settings_get_bool(context->settings, FreeRDP_AutoReconnectionPacketSupported) ||
+	    !context->update->SaveSessionInfo)
+		return TRUE;
+
+	logon_info_ex info = WINPR_C_ARRAY_INIT;
+	info.haveCookie = TRUE;
+	info.LogonId = 1;
+	if (winpr_RAND(info.ArcRandomBits, sizeof(info.ArcRandomBits)) < 0)
+		return FALSE;
+	return context->update->SaveSessionInfo(context, INFO_TYPE_LOGON_EXTENDED_INF, &info);
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_post_connect(freerdp_peer* peer)
 {
@@ -1070,6 +1104,8 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 	    !peer->context->update->SaveSessionInfo(peer->context, INFO_TYPE_LOGON_PLAIN_NOTIFY,
 	                                            nullptr))
 		WLog_WARN(TAG, "could not tell the client it is logged on");
+	if (!shadow_client_send_reconnect_cookie(client))
+		WLog_WARN(TAG, "could not give the client its auto-reconnect cookie");
 
 	/* a subsystem that makes no screens: a client with a wish gets its answer here. The others ask
 	 * themselves, with the client's monitors */

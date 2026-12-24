@@ -35,6 +35,10 @@ extern "C"
 	 *  without the channel only sees it in the server's log. */
 	void shadow_client_notice(rdpShadowClient* client, BYTE area, const char* text);
 
+	/** An automatic reconnect: the client sent an auto-reconnect cookie ([MS-RDPBCGR] 5.5). Any
+	 *  cookie counts: it is no credential here (shadow_lock_opens). */
+	WINPR_ATTR_NODISCARD BOOL shadow_client_came_back(const rdpShadowClient* client);
+
 #ifdef __cplusplus
 }
 #endif

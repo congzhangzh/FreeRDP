@@ -83,6 +83,7 @@
 
 #include "kwin_shadow.h"
 #include "../Wayland/wayland_clipboard.h"
+#include "../shadow_client.h"
 #include "../shadow_layout.h"
 
 #define TAG SERVER_TAG("shadow.kwin")
@@ -3211,13 +3212,6 @@ static void kwin_follow_client(kwinShadowSubsystem* kwin, rdpShadowClient* clien
 /* how long KDE may take to do what it was told; it took 0.24 to 0.46 s to unlock */
 #define KWIN_LOGIND_SETTLE_MS 3000u
 
-typedef struct
-{
-	sd_bus* bus;
-	char path[256]; /* the session's object */
-	BOOL ofItsUser; /* KWin is in no session: its user's display session, as KDE takes it */
-} kwinSession;
-
 static void kwin_session_close(kwinSession* session)
 {
 	WINPR_ASSERT(session);
@@ -3386,6 +3380,67 @@ static BOOL kwin_session_is_plasma(const kwinSession* session)
 	return plasma;
 }
 
+/* under sessionLock, from kwin_session_hear: the session's lock changed (LockedHint) */
+static int kwin_session_on_changed(sd_bus_message* message, void* userdata,
+                                   WINPR_ATTR_UNUSED sd_bus_error* error)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)userdata;
+	WINPR_ASSERT(kwin);
+
+	/* PropertiesChanged: the interface, the new values by name, the names without a value */
+	int rc = sd_bus_message_skip(message, "s");
+	if (rc >= 0)
+		rc = sd_bus_message_enter_container(message, SD_BUS_TYPE_ARRAY, "{sv}");
+	while ((rc >= 0) &&
+	       ((rc = sd_bus_message_enter_container(message, SD_BUS_TYPE_DICT_ENTRY, "sv")) > 0))
+	{
+		const char* name = nullptr;
+		int locked = 0;
+		rc = sd_bus_message_read(message, "s", &name);
+		if (rc < 0)
+			break;
+		if (strcmp(name, "LockedHint") != 0)
+			rc = sd_bus_message_skip(message, "v");
+		else
+		{
+			rc = sd_bus_message_read(message, "v", "b", &locked);
+			if (rc >= 0)
+				kwin->lockOwner = shadow_lock_changed(kwin->lockOwner, locked != 0);
+		}
+		if (rc >= 0)
+			rc = sd_bus_message_exit_container(message);
+	}
+	if (rc < 0)
+		kwin->lockOwner = SHADOW_LOCK_OTHERS;
+	return 0;
+}
+
+/* under sessionLock: the lock's changes that came until now. A connection that broke may have
+ * missed one: then the lock is not this server's any more */
+static void kwin_session_hear(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+
+	int rc = -ENOTCONN;
+	if (kwin->lockSession.bus)
+	{
+		do
+		{
+			rc = sd_bus_process(kwin->lockSession.bus, nullptr);
+		} while (rc > 0);
+	}
+	if (rc < 0)
+		kwin->lockOwner = SHADOW_LOCK_OTHERS;
+}
+
+static void kwin_session_forget(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+	kwin->lockOwner = SHADOW_LOCK_OTHERS;
+	if (kwin->lockSession.bus)
+		kwin_session_close(&kwin->lockSession);
+}
+
 /* MIRROR: the first client came: was the user's session locked? */
 static void kwin_session_first_client(kwinShadowSubsystem* kwin)
 {
@@ -3422,7 +3477,7 @@ static void kwin_session_first_client(kwinShadowSubsystem* kwin)
  * It waits until the lock is gone: KDE ends its lock screen first and takes a Lock that comes
  * before that for one it has already, so a client that left in between would leave the session
  * open. */
-static void kwin_session_unlock(kwinShadowSubsystem* kwin)
+static void kwin_session_unlock(kwinShadowSubsystem* kwin, BOOL cameBack)
 {
 	WINPR_ASSERT(kwin);
 
@@ -3430,8 +3485,15 @@ static void kwin_session_unlock(kwinShadowSubsystem* kwin)
 	kwinSession session = WINPR_C_ARRAY_INIT;
 	if (kwin_session_open(kwin, &session))
 	{
-		if ((kwin_session_locked(&session) == 1) && kwin_session_is_plasma(&session))
+		const int locked = kwin_session_locked(&session);
+		kwin_session_hear(kwin);
+		if (strcmp(session.path, kwin->lockSession.path) != 0)
+			kwin->lockOwner = SHADOW_LOCK_OTHERS;
+		if ((locked == 1) && !shadow_lock_opens(kwin->lockOwner, cameBack))
+			WLog_INFO(TAG, "an automatic reconnect: the session's lock stays as it is");
+		else if ((locked == 1) && kwin_session_is_plasma(&session))
 		{
+			kwin_session_forget(kwin);
 			/* first: whatever comes of it, the session is locked again */
 			if (!kwin->headless)
 				kwin->relockOnLeave = TRUE;
@@ -3472,15 +3534,33 @@ static void kwin_session_relock(kwinShadowSubsystem* kwin, BOOL serverEnds)
 			if (kwin->unlockUnseen && !kwin_session_settle(&session, 0))
 				WLog_DBG(TAG, "the session did not unlock");
 			if (kwin_session_locked(&session) == 1)
+			{
 				WLog_INFO(TAG, "the last client left: the user's session is locked already");
-			else if (kwin_session_tell(&session, "Lock") && kwin_session_settle(&session, 1))
-				WLog_INFO(TAG, "the last client left: the user's session is locked again");
+				kwin_session_close(&session);
+			}
 			else
-				WLog_WARN(TAG, "the last client left, but the session is not locked again");
-			kwin_session_close(&session);
+			{
+				/* its changes from here on: the first is this server's Lock */
+				kwin_session_forget(kwin);
+				if (sd_bus_match_signal(session.bus, nullptr, KWIN_LOGIND_NAME, session.path,
+				                        "org.freedesktop.DBus.Properties", "PropertiesChanged",
+				                        kwin_session_on_changed, kwin) >= 0)
+					kwin->lockOwner = SHADOW_LOCK_ASKED;
+				kwin->lockSession = session;
+				if (kwin_session_tell(&session, "Lock") && kwin_session_settle(&session, 1))
+					WLog_INFO(TAG, "the last client left: the user's session is locked again");
+				else
+				{
+					WLog_WARN(TAG, "the last client left, but the session is not locked again");
+					/* a lock that comes later is not known to be this one */
+					kwin_session_forget(kwin);
+				}
+			}
 		}
 		kwin->unlockUnseen = FALSE;
 	}
+	if (serverEnds)
+		kwin_session_forget(kwin);
 	LeaveCriticalSection(&kwin->sessionLock);
 }
 
@@ -3516,7 +3596,7 @@ static BOOL kwin_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowC
 	const BOOL marked =
 	    InterlockedCompareExchangePointer(&kwin->pamClient, nullptr, client) == client;
 	if (viaPam && marked && client->mayInteract)
-		kwin_session_unlock(kwin);
+		kwin_session_unlock(kwin, shadow_client_came_back(client));
 	return TRUE;
 }
 

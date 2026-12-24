@@ -27,7 +27,10 @@
 
 #include <pipewire/pipewire.h>
 
+#include <systemd/sd-bus.h>
+
 #include "../PipeWire/shadow_pipewire_audio.h"
+#include "../shadow_lock.h"
 
 typedef struct kwin_shadow_subsystem kwinShadowSubsystem;
 
@@ -61,6 +64,14 @@ typedef struct
 	BOOL fullPaint;
 	UINT32 wlIndex; /* MIRROR: its wl_output, kwin->wlOutputs[wlIndex]; UINT32_MAX: gone */
 } kwinOutput;
+
+/* the login session KWin runs in (kwin_session_open) */
+typedef struct
+{
+	sd_bus* bus;
+	char path[256]; /* the session's object */
+	BOOL ofItsUser; /* KWin is in no session: its user's display session, as KDE takes it */
+} kwinSession;
 
 /* MIRROR: a wl_output KWin announced; a free entry has no output, entries stay where they are
  * (the listener's data points into them) */
@@ -152,6 +163,11 @@ struct kwin_shadow_subsystem
 	 * login unlocked it: it is locked again when the last one leaves (kwin_session_relock) */
 	BOOL relockOnLeave;
 	BOOL unlockUnseen; /* under sessionLock: an Unlock was sent, and nothing showed it yet */
+	/* under sessionLock: who locked the session. While it is this server, the connection that
+	 * hears the lock's changes stays open (kwin_session_relock); they wait in it until the next
+	 * login asks (kwin_session_hear) */
+	SHADOW_LOCK_OWNER lockOwner;
+	kwinSession lockSession;
 	kwinWlOutput wlOutputs[KWIN_SHADOW_MAX_OUTPUTS];
 	UINT32 devicePriorities[KWIN_SHADOW_MAX_DEVICES]; /* of devices[]: 1 the primary, 0 not known */
 	double deviceScales[KWIN_SHADOW_MAX_DEVICES];     /* of devices[]: 0 not known */
