@@ -126,7 +126,8 @@ struct kwin_shadow_subsystem
 	struct wl_registry* registry;
 	struct wl_output* output; /* the output cast: the first one KWin announces */
 	struct zkde_screencast_unstable_v1* screencast;
-	UINT32 screencastOffered; /* versions KWin offers, 0 for none: for the log */
+	UINT32 screencastOffered;               /* versions KWin offers, 0 for none: for the log */
+	struct org_kde_kwin_dpms_manager* dpms; /* switches the screens on (kwin_wake_screens) */
 
 	/* input through libei: under inputLock, the clients' threads send it */
 	CRITICAL_SECTION inputLock;

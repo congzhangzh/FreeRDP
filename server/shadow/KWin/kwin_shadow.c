@@ -75,6 +75,7 @@
 #include <security/pam_appl.h>
 #endif
 
+#include "dpms-client-protocol.h"
 #include "kde-output-device-v2-client-protocol.h"
 #include "kde-output-management-v2-client-protocol.h"
 #include "zkde-screencast-unstable-v1-client-protocol.h"
@@ -112,6 +113,8 @@
 #define KWIN_MSG_LAYOUT 0x10102
 /* nothing to do for it: it wakes the subsystem thread (kwin_input_check) */
 #define KWIN_MSG_INPUT_GONE 0x10103
+/* a client logged in: the screens are switched on (kwin_wake_screens) */
+#define KWIN_MSG_WAKE 0x10104
 
 /* connectToEIS: the kinds of devices asked for, and how long KWin may take to answer */
 #define KWIN_EIS_KEYBOARD 1
@@ -1955,6 +1958,11 @@ static void kwin_registry_global(void* data, struct wl_registry* registry, uint3
 			    registry, name, &kde_output_management_v2_interface,
 			    MIN(version, (uint32_t)kde_output_management_v2_interface.version));
 	}
+	else if (strcmp(interface, org_kde_kwin_dpms_manager_interface.name) == 0)
+	{
+		if (!kwin->dpms)
+			kwin->dpms = wl_registry_bind(registry, name, &org_kde_kwin_dpms_manager_interface, 1);
+	}
 }
 
 /* MIRROR: an output the user took away; its stream closes (kwin_stream_closed) */
@@ -2839,6 +2847,29 @@ static void kwin_shadow_refresh(kwinShadowSubsystem* kwin)
 	LeaveCriticalSection(&surface->lock);
 }
 
+/* Subsystem thread: a desktop left alone switches its screens off, and KWin draws nothing then: a
+ * client that connects would see black until its first key or mouse move. Asked for directly, not
+ * by some input: nobody knows where the pointer is, and KWin drops a scroll by nothing. One output
+ * is enough, KWin switches them all; with the screens on nothing happens. */
+static void kwin_wake_screens(kwinShadowSubsystem* kwin)
+{
+	WINPR_ASSERT(kwin);
+
+	/* MIRROR: the first output may have gone since */
+	struct wl_output* output = kwin->headless ? kwin->output : nullptr;
+	for (size_t i = 0; !output && (i < ARRAYSIZE(kwin->wlOutputs)); i++)
+		output = kwin->wlOutputs[i].output;
+	if (!kwin->dpms || !output || kwin->closed)
+		return;
+
+	struct org_kde_kwin_dpms* dpms = org_kde_kwin_dpms_manager_get(kwin->dpms, output);
+	if (!dpms)
+		return;
+	org_kde_kwin_dpms_set(dpms, ORG_KDE_KWIN_DPMS_MODE_ON);
+	org_kde_kwin_dpms_release(dpms);
+	(void)wl_display_flush(kwin->display);
+}
+
 /* ------------------------------------------------------------------------ */
 /* several monitors                                                          */
 /* ------------------------------------------------------------------------ */
@@ -3149,6 +3180,8 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 				goto out;
 			if (message.id == SHADOW_MSG_IN_REFRESH_REQUEST_ID)
 				kwin_shadow_refresh(kwin);
+			else if (message.id == KWIN_MSG_WAKE)
+				kwin_wake_screens(kwin);
 			else if (message.id == KWIN_MSG_SIZE)
 			{
 				/* one monitor: the outputs KWin made go */
@@ -3265,6 +3298,10 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		                                           : ", no zkde_screencast_unstable_v1"));
 		return -1;
 	}
+	if (!kwin->dpms)
+		WLog_INFO(TAG,
+		          "KWin offers no org_kde_kwin_dpms_manager: screens that are switched off stay "
+		          "black after a login until a key or the mouse is used");
 	kwinOutput* output = &kwin->outputs[0];
 	if (!kwin->headless)
 	{
@@ -3399,6 +3436,9 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	if (kwin->management)
 		kde_output_management_v2_destroy(kwin->management);
 	kwin->management = nullptr;
+	if (kwin->dpms)
+		org_kde_kwin_dpms_manager_destroy(kwin->dpms);
+	kwin->dpms = nullptr;
 	if (kwin->screencast)
 		zkde_screencast_unstable_v1_destroy(kwin->screencast);
 	kwin->screencast = nullptr;
@@ -3964,6 +4004,11 @@ static BOOL kwin_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowC
 		kwin_follow_client(kwin, client);
 	else if (clients == 1)
 		kwin_session_first_client(kwin);
+
+	/* before the unlock, which can take a moment: the picture comes back meanwhile */
+	if (client->mayInteract &&
+	    !MessageQueue_Post(kwin->common.MsgPipe->In, nullptr, KWIN_MSG_WAKE, nullptr, nullptr))
+		WLog_WARN(TAG, "cannot wake the subsystem's thread");
 
 	/* PAM took this client's login as the session's own user, with that account's password (the
 	 * two halves: mutter_shadow_client_connect). A login of NLA's SAM file is not the account's

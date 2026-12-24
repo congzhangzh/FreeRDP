@@ -6,12 +6,13 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
-# sd-bus: the input (above), and logind: a session of the user's own locked when a client came is locked again after
+# sd-bus: the input (above), and logind: a session of the user's own locked when a client came is
+# locked again after
 pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
 pkg_check_modules(LIBEI REQUIRED IMPORTED_TARGET libei-1.0)
 find_program(WAYLAND_SCANNER_EXECUTABLE NAMES wayland-scanner REQUIRED)
 
-# KDE's protocol files (plasma-wayland-protocols: zkde-screencast LGPL-2.1-or-later,
+# KDE's protocol files (plasma-wayland-protocols: dpms and zkde-screencast LGPL-2.1-or-later,
 # kde-output-device-v2 and kde-output-management-v2 MIT-CMU): only the code
 # wayland-scanner generates from them is built in. Its CMake package, or the folder that has them
 # (the release tarball's src/protocols needs no install).
@@ -25,7 +26,7 @@ if(NOT PLASMA_WAYLAND_PROTOCOLS_DIR OR NOT EXISTS "${PLASMA_WAYLAND_PROTOCOLS_DI
   )
 endif()
 
-set(KWIN_PROTOCOLS zkde-screencast-unstable-v1 kde-output-device-v2 kde-output-management-v2)
+set(KWIN_PROTOCOLS dpms zkde-screencast-unstable-v1 kde-output-device-v2 kde-output-management-v2)
 set(KWIN_GENERATED "")
 foreach(protocol ${KWIN_PROTOCOLS})
   set(xml "${PLASMA_WAYLAND_PROTOCOLS_DIR}/${protocol}.xml")
