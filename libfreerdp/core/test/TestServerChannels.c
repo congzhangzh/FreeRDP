@@ -234,6 +234,7 @@ static BOOL test_bulk_queue(void)
 	BOOL rc = FALSE;
 	HANDLE vcm = INVALID_HANDLE_VALUE;
 	HANDLE gfx = nullptr;
+	HANDLE sound = nullptr;
 	memset(&g_bulk, 0, sizeof(g_bulk));
 
 	freerdp_peer* client = calloc(1, sizeof(freerdp_peer));
@@ -260,7 +261,7 @@ static BOOL test_bulk_queue(void)
 	if (!recv_pdu(client, capsRsp, sizeof(capsRsp)))
 		goto fail;
 	const DWORD session = ((const WTSVirtualChannelManager*)vcm)->SessionId;
-	HANDLE sound = WTSVirtualChannelOpen(vcm, session, RDPSND_CHANNEL_NAME);
+	sound = WTSVirtualChannelOpen(vcm, session, RDPSND_CHANNEL_NAME);
 	gfx = WTSVirtualChannelOpenEx(session, RDPGFX_DVC_CHANNEL_NAME, WTS_CHANNEL_OPTION_DYNAMIC);
 	if (!sound || !gfx)
 		goto fail;
@@ -322,6 +323,8 @@ static BOOL test_bulk_queue(void)
 fail:
 	if (gfx)
 		(void)WTSVirtualChannelClose(gfx);
+	if (sound)
+		(void)WTSVirtualChannelClose(sound);
 	if (vcm != INVALID_HANDLE_VALUE)
 		WTSCloseServer(vcm);
 	freerdp_peer_context_free(client);

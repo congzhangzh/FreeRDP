@@ -340,6 +340,8 @@ static BOOL test_reconnect(UINT32 tookMs, int how, UINT32 expected)
 	rdpAutoDetect* autodetect = client->context.autodetect;
 	CHECK(freerdp_settings_set_pointer_len(client->context.settings,
 	                                       FreeRDP_ClientAutoReconnectCookie, &cookie, 1));
+	g_results = 0;
+	g_base = g_average = 0;
 
 	test_now = 1000;
 	CHECK(autodetect->OnConnectTimeAutoDetectBegin(autodetect) == FREERDP_AUTODETECT_STATE_REQUEST);
@@ -381,6 +383,17 @@ static BOOL test_reconnect(UINT32 tookMs, int how, UINT32 expected)
 	      FREERDP_AUTODETECT_STATE_COMPLETE);
 	printf("reconnect, %d: %" PRIu32 " kbit/s\n", how, test_autodetect_bandwidth(client));
 	CHECK(test_autodetect_bandwidth(client) == expected);
+	if (how == 3)
+	{
+		/* the time was over: the first result comes with the next regular request's answer */
+		CHECK(g_results == 0);
+		const size_t requests = g_requests;
+		test_now += SHADOW_AUTODETECT_RTT_INTERVAL_MS;
+		CHECK(test_autodetect_poll(client) && (g_requests == requests + 1));
+		test_now += 50;
+		CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, g_sequence));
+	}
+	CHECK(g_results == 1);
 	/* the request behind the burst is no round trip */
 	CHECK((g_base == 50) && (g_average == 50));
 	rc = TRUE;
