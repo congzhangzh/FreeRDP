@@ -72,7 +72,8 @@ static void test_drag()
 		check(f.scaleX == f.scaleY, "dragged: the session keeps its shape");
 		check((f.offsetX >= 0) && (f.offsetY >= 0), "dragged: no edge is cut at the left or top");
 		check((w <= window.w + 1) && (h <= window.h + 1), "dragged: nor at the right or bottom");
-		check((w >= window.w - 1) && (h >= window.h - 1), "dragged: it is in the middle");
+		/* placed on whole pixels: the edges beside it may differ by one, and its size by half */
+		check((w > window.w - 2) && (h > window.h - 2), "dragged: it is in the middle");
 		check((f.offsetX == 0) || (f.offsetY == 0), "dragged: as large as the window allows");
 	}
 }
