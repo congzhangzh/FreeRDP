@@ -369,6 +369,20 @@ DRIVE_FILE* drive_file_new(const WCHAR* base_path, const WCHAR* path, UINT32 Pat
 	return file;
 }
 
+/* Only an empty directory, never what is in it. The server lists a directory and deletes its
+ * entries itself when it wants them deleted. */
+WINPR_ATTR_NODISCARD
+static BOOL drive_file_remove_directory(const WCHAR* path)
+{
+#if !defined(_WIN32)
+	/* rmdir does not take a link to a directory. Windows removes the link. */
+	const DWORD attributes = GetFileAttributesW(path);
+	if ((attributes != INVALID_FILE_ATTRIBUTES) && (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+		return DeleteFileW(path);
+#endif
+	return RemoveDirectoryW(path);
+}
+
 BOOL drive_file_free(DRIVE_FILE* file)
 {
 	BOOL rc = FALSE;
@@ -401,7 +415,7 @@ BOOL drive_file_free(DRIVE_FILE* file)
 				SetLastError(ERROR_ACCESS_DENIED);
 				goto fail;
 			}
-			if (!winpr_RemoveDirectory_RecursiveW(file->fullpath))
+			if (!drive_file_remove_directory(file->fullpath))
 				goto fail;
 		}
 		else if (!DeleteFileW(file->fullpath))

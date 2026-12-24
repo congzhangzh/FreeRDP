@@ -847,7 +847,7 @@ UINT32 map_posix_err(int fs_errno)
 			break;
 
 		case ENOTEMPTY:
-			rc = STATUS_DIRECTORY_NOT_EMPTY;
+			rc = ERROR_DIR_NOT_EMPTY;
 			break;
 
 		case EMFILE:

@@ -1,6 +1,6 @@
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
- * Deleting folders of a shared folder, on the disk
+ * Deleting folders and files of a shared folder, on the disk
  *
  * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
  *
@@ -19,6 +19,10 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include <winpr/crt.h>
 #include <winpr/file.h>
@@ -69,6 +73,40 @@ static void make_folder(const char* name)
 	free(path);
 }
 
+static void make_file(const char* name)
+{
+	WCHAR* path = full_path(name);
+	HANDLE file = path ? CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+	                                 FILE_ATTRIBUTE_NORMAL, nullptr)
+	                   : INVALID_HANDLE_VALUE;
+	EXPECT(name, file != INVALID_HANDLE_VALUE);
+	if (file != INVALID_HANDLE_VALUE)
+		(void)CloseHandle(file);
+	free(path);
+}
+
+static void make_full_folder(const char* name)
+{
+	char path[256] = WINPR_C_ARRAY_INIT;
+	make_folder(name);
+	(void)_snprintf(path, sizeof(path), "%s/a.txt", name);
+	make_file(path);
+	(void)_snprintf(path, sizeof(path), "%s/sub", name);
+	make_folder(path);
+	(void)_snprintf(path, sizeof(path), "%s/sub/b.txt", name);
+	make_file(path);
+}
+
+static BOOL still_full(const char* name)
+{
+	char path[256] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(path, sizeof(path), "%s/a.txt", name);
+	if (!there(path))
+		return FALSE;
+	(void)_snprintf(path, sizeof(path), "%s/sub/b.txt", name);
+	return there(path);
+}
+
 /* as a server opens it: @p path is in the share, with '\' */
 static DRIVE_FILE* open_with(const WCHAR* base, const char* path, UINT32 options)
 {
@@ -103,6 +141,62 @@ static BOOL set_disposition(DRIVE_FILE* file)
 	return drive_file_set_information(file, FileDispositionInformation, sizeof(deletePending), s);
 }
 
+static void test_full_folder(void)
+{
+	const char* what = "delete on close, a folder with files in it";
+	make_full_folder("full");
+	EXPECT(what, delete_on_close(g_shareW, "\\full", FILE_DIRECTORY_FILE) == ERROR_DIR_NOT_EMPTY);
+	EXPECT(what, still_full("full"));
+
+	what = "disposition, a folder with files in it";
+	make_full_folder("full2");
+	DRIVE_FILE* file = open_with(g_shareW, "\\full2", FILE_DIRECTORY_FILE);
+	EXPECT(what, file && !set_disposition(file) && (GetLastError() == ERROR_DIR_NOT_EMPTY));
+	EXPECT(what, drive_file_free(file));
+	EXPECT(what, still_full("full2"));
+
+	/* the person puts a file into it between the server's two requests */
+	what = "disposition, a folder that gets a file before the close";
+	make_folder("late");
+	file = open_with(g_shareW, "\\late", FILE_DIRECTORY_FILE);
+	EXPECT(what, file && set_disposition(file));
+	make_file("late/new.txt");
+	SetLastError(ERROR_SUCCESS);
+	EXPECT(what, !drive_file_free(file) && (GetLastError() == ERROR_DIR_NOT_EMPTY));
+	EXPECT(what, there("late/new.txt"));
+}
+
+static void test_empty_folders(void)
+{
+	/* Chinese, Japanese, French, as UTF-8 */
+	const char* names[] = { "empty", "\xE6\x96\xB0\xE5\xBB\xBA\xE6\x96\x87\xE4\xBB\xB6\xE5\xA4\xB9",
+		                    "\xE3\x83\x95\xE3\x82\xA9\xE3\x83\xAB\xE3\x83\x80\xE3\x83\xBC",
+		                    "\xC3\x89t\xC3\xA9 \xC3\xA0 No\xC3\xABl" };
+	for (size_t x = 0; x < ARRAYSIZE(names); x++)
+	{
+		char path[128] = WINPR_C_ARRAY_INIT;
+		(void)_snprintf(path, sizeof(path), "\\%s", names[x]);
+
+		make_folder(names[x]);
+		EXPECT(names[x], delete_on_close(g_shareW, path, FILE_DIRECTORY_FILE) == ERROR_SUCCESS);
+		EXPECT(names[x], !there(names[x]));
+
+		make_folder(names[x]);
+		DRIVE_FILE* file = open_with(g_shareW, path, FILE_DIRECTORY_FILE);
+		EXPECT(names[x], file && set_disposition(file));
+		EXPECT(names[x], drive_file_free(file));
+		EXPECT(names[x], !there(names[x]));
+	}
+}
+
+static void test_file(void)
+{
+	const char* what = "delete on close, a file";
+	make_file("file.txt");
+	EXPECT(what, delete_on_close(g_shareW, "\\file.txt", 0) == ERROR_SUCCESS);
+	EXPECT(what, !there("file.txt"));
+}
+
 /* the shared folder itself, even when it is empty */
 static void test_share(void)
 {
@@ -127,6 +221,32 @@ static void test_share(void)
 	free(slash);
 }
 
+#if !defined(_WIN32)
+/* what a link points to is not part of the folder */
+static void test_link(void)
+{
+	const char* what = "delete on close, a link to a folder";
+	make_full_folder("target");
+	char* target = GetCombinedPath(g_share, "target");
+	char* link = GetCombinedPath(g_share, "link");
+	EXPECT(what, target && link && (symlink(target, link) == 0));
+	EXPECT(what, delete_on_close(g_shareW, "\\link", FILE_DIRECTORY_FILE) == ERROR_SUCCESS);
+	EXPECT(what, !there("link"));
+	EXPECT(what, still_full("target"));
+
+	what = "delete on close, a folder with a link in it";
+	make_folder("holder");
+	char* inside = GetCombinedPath(g_share, "holder/link");
+	EXPECT(what, inside && (symlink(target, inside) == 0));
+	EXPECT(what, delete_on_close(g_shareW, "\\holder", FILE_DIRECTORY_FILE) == ERROR_DIR_NOT_EMPTY);
+	EXPECT(what, there("holder/link"));
+	EXPECT(what, still_full("target"));
+	free(target);
+	free(link);
+	free(inside);
+}
+#endif
+
 int TestDriveFileDelete(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	char name[64] = WINPR_C_ARRAY_INIT;
@@ -142,7 +262,13 @@ int TestDriveFileDelete(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv
 		return -1;
 	}
 
+	test_full_folder();
+	test_empty_folders();
+	test_file();
 	test_share();
+#if !defined(_WIN32)
+	test_link();
+#endif
 
 	(void)winpr_RemoveDirectory_RecursiveA(g_share);
 	free(g_share);
