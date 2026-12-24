@@ -38,6 +38,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowUsbDescriptor.c
     TestShadowUsbHold.c
     TestShadowCertFiles.c
+    TestShadowCertPair.c
     TestShadowX11Wheel.c
     TestShadowQuality.c
     TestShadowLoginOrder.c
@@ -101,7 +102,7 @@ add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../
                               ../shadow_link_rate.c ../shadow_encoder_info.c ../shadow_bind.c
                               ../shadow_abilities.c ../shadow_encode_floor.c ../shadow_screens.c
                               ../shadow_udp_holder.c ../shadow_pacing.c ../shadow_large.c ../shadow_gfx_bytes.c
-                              ../shadow_quality.c
+                              ../shadow_quality.c ../shadow_cert_pair.c
                               ${TEST_SHADOW_HEVC_SRCS} ${TEST_SHADOW_DRIVE_SRCS}
                               ${TEST_SHADOW_AUDIN_SRCS} ${TEST_SHADOW_CLIPRDR_SRCS})
 
@@ -112,6 +113,11 @@ if(SHADOW_HAVE_LIB_M)
 endif()
 if(WITH_SHADOW_SESMAN_UDP AND WITH_QUIC)
   target_link_libraries(${MODULE_NAME} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+# TestShadowCertPair makes certificates and keys of its own
+if(TARGET OpenSSL::Crypto)
+  target_link_libraries(${MODULE_NAME} PRIVATE OpenSSL::Crypto)
+  target_compile_definitions(${MODULE_NAME} PRIVATE TEST_SHADOW_OPENSSL)
 endif()
 if(WITH_SHADOW_DRIVE)
   target_link_libraries(${MODULE_NAME} PRIVATE PkgConfig::FUSE3)

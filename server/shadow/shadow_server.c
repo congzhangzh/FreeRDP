@@ -53,6 +53,7 @@
 #include "shadow_sesman_udp.h"
 #endif
 #include "shadow_cert_files.h"
+#include "shadow_cert_pair.h"
 #include "shadow_gfx_caps.h"
 #include "shadow_stats_ipc.h"
 #include "shadow_bind.h"
@@ -2008,9 +2009,13 @@ static int shadow_server_init_config_path(rdpShadowServer* server)
 	return 1;
 }
 
+/* how long a start waits for another one that makes the certificate and its key */
+#define SHADOW_CERT_WAIT_MS 10000
+
 #if defined(WITH_WINPR_TOOLS)
+/* a new certificate and its key in folder, an empty one: makecert writes over what is there */
 WINPR_ATTR_NODISCARD
-static BOOL shadow_server_create_certificate(rdpShadowServer* server, const char* filepath)
+static BOOL shadow_server_make_certificate(const char* folder, WINPR_ATTR_UNUSED void* arg)
 {
 	BOOL rc = FALSE;
 	char* makecert_argv[6] = { "makecert", "-rdp", "-live", "-silent", "-y", "5" };
@@ -2019,37 +2024,47 @@ static BOOL shadow_server_create_certificate(rdpShadowServer* server, const char
 	const size_t makecert_argc = ARRAYSIZE(makecert_argv);
 
 	MAKECERT_CONTEXT* makecert = makecert_context_new();
-
 	if (!makecert)
-		goto out_fail;
+		return FALSE;
 
 	if (makecert_context_process(makecert, (int)makecert_argc, makecert_argv) < 0)
 		goto out_fail;
-
 	if (makecert_context_set_output_file_name(makecert, "shadow") != 1)
 		goto out_fail;
-
-	WINPR_ASSERT(server);
-	WINPR_ASSERT(filepath);
-	if (!winpr_PathFileExists(server->CertificateFile))
-	{
-		if (makecert_context_output_certificate_file(makecert, filepath) != 1)
-			goto out_fail;
-	}
-
-	if (!winpr_PathFileExists(server->PrivateKeyFile))
-	{
-		if (makecert_context_output_private_key_file(makecert, filepath) != 1)
-			goto out_fail;
-	}
+	if (makecert_context_output_certificate_file(makecert, folder) != 1)
+		goto out_fail;
+	if (makecert_context_output_private_key_file(makecert, folder) != 1)
+		goto out_fail;
 	rc = TRUE;
 out_fail:
-	if (!rc)
-		WLog_ERR(TAG, "cannot make the certificate and its key in %s", filepath);
 	makecert_context_free(makecert);
 	return rc;
 }
 #endif
+
+/* FALSE, with the one sentence that says why, unless the certificate and its key are there and
+ * belong together: with any others no client could connect securely, and nobody would know why.
+ * Neither there: the first start, both are made. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_certificate_pair(const char* folder)
+{
+	SHADOW_CERT_PAIR pair = WINPR_C_ARRAY_INIT;
+#if defined(WITH_WINPR_TOOLS)
+	const SHADOW_CERT_PAIR_MAKER maker = { .make = shadow_server_make_certificate,
+		                                   .waitMs = SHADOW_CERT_WAIT_MS };
+	shadow_cert_pair_ensure(folder, &maker, &pair);
+#else
+	shadow_cert_pair_check(folder, &pair);
+#endif
+	if (pair.unlocked)
+		WLog_WARN(TAG, "the folder %s can't be locked", folder);
+
+	char text[2048] = WINPR_C_ARRAY_INIT;
+	if (!shadow_cert_pair_text(folder, &pair, text, sizeof(text)))
+		return TRUE;
+	WLog_ERR(TAG, "%s", text);
+	return FALSE;
+}
 
 WINPR_ATTR_NODISCARD
 static BOOL shadow_server_read_pem(rdpShadowServer* server)
@@ -2154,25 +2169,14 @@ static BOOL shadow_server_init_certificate(rdpShadowServer* server)
 	 * moment */
 	(void)shadow_server_cert_private(filepath, TRUE);
 
-	server->CertificateFile = GetCombinedPath(filepath, "shadow.crt");
-	server->PrivateKeyFile = GetCombinedPath(filepath, "shadow.key");
+	server->CertificateFile = GetCombinedPath(filepath, SHADOW_CERT_PAIR_CRT);
+	server->PrivateKeyFile = GetCombinedPath(filepath, SHADOW_CERT_PAIR_KEY);
 
 	if (!server->CertificateFile || !server->PrivateKeyFile)
 		goto out_fail;
 
-	if ((!winpr_PathFileExists(server->CertificateFile)) ||
-	    (!winpr_PathFileExists(server->PrivateKeyFile)))
-	{
-#if defined(WITH_WINPR_TOOLS)
-		if (!shadow_server_create_certificate(server, filepath))
-#else
-		const char* cexist = winpr_PathFileExists(server->CertificateFile) ? "exists" : "not found";
-		const char* pexist = winpr_PathFileExists(server->PrivateKeyFile) ? "exists" : "not found";
-		WLog_ERR(TAG, "PEM files do not exist: cert: %s (%s), key: %s (%s)",
-		         server->CertificateFile, cexist, server->PrivateKeyFile, pexist);
-#endif
-			goto out_fail;
-	}
+	if (!shadow_server_certificate_pair(filepath))
+		goto out_fail;
 
 	(void)shadow_server_cert_private(server->PrivateKeyFile, FALSE);
 	ret = shadow_server_read_pem(server);

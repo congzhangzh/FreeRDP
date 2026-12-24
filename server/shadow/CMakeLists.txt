@@ -50,6 +50,8 @@ set(SRCS
     shadow_link_rate.h
     shadow_bind.c
     shadow_bind.h
+    shadow_cert_pair.c
+    shadow_cert_pair.h
     shadow_udp_holder.c
     shadow_udp_holder.h
     shadow_pacing.c
