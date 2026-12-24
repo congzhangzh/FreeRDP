@@ -141,11 +141,17 @@ struct kwin_shadow_subsystem
 	/* FREERDP_SHADOW_HEADLESS=1: a headless session of the session manager, whose outputs follow
 	 * the clients; else the user's own session, shared as it is (MIRROR) */
 	BOOL headless;
-	BOOL mirrorStarted; /* MIRROR: the outputs are streamed: changes of the user's follow */
-	BOOL mirrorLogged;  /* a client's size or layout was left alone, once said */
-	/* MIRROR: the user's session was locked when the first client came: it is locked again when
-	 * the last one leaves (kwin_session_relock) */
-	volatile LONG relockOnLeave;
+	BOOL mirrorStarted;  /* MIRROR: the outputs are streamed: changes of the user's follow */
+	BOOL mirrorLogged;   /* a client's size or layout was left alone, once said */
+	pid_t compositorPid; /* KWin's, or its wrapper's: names the login session; 0: not known */
+	/* the client whose login PAM just took as the session's own user (kwin_shadow_client_connect
+	 * takes it), only ever compared */
+	void* volatile pamClient;
+	CRITICAL_SECTION sessionLock; /* the clients' threads read and change the session's lock */
+	/* MIRROR, under sessionLock: the user's session was locked when the first client came, or a
+	 * login unlocked it: it is locked again when the last one leaves (kwin_session_relock) */
+	BOOL relockOnLeave;
+	BOOL unlockUnseen; /* under sessionLock: an Unlock was sent, and nothing showed it yet */
 	kwinWlOutput wlOutputs[KWIN_SHADOW_MAX_OUTPUTS];
 	UINT32 devicePriorities[KWIN_SHADOW_MAX_DEVICES]; /* of devices[]: 1 the primary, 0 not known */
 	double deviceScales[KWIN_SHADOW_MAX_DEVICES];     /* of devices[]: 0 not known */
