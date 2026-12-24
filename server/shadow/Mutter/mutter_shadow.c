@@ -99,6 +99,8 @@
 #define MUTTER_CHECK_TILE 64
 #define SCREEN_SAVER_NAME "org.gnome.ScreenSaver"
 #define SCREEN_SAVER_PATH "/org/gnome/ScreenSaver"
+/* a lock screen that comes later than this after Lock is another one */
+#define SCREEN_SAVER_LOCK_MS 10000u
 
 /* FREERDP_SHADOW_MUTTER_VIRTUAL=<w>x<h>: TRUE and the size when set and valid */
 WINPR_ATTR_NODISCARD
@@ -640,6 +642,9 @@ static int mutter_on_closed(WINPR_ATTR_UNUSED sd_bus_message* msg, void* data,
 	return 0;
 }
 
+static int mutter_on_lock_changed(sd_bus_message* message, void* userdata, sd_bus_error* error);
+static void mutter_warm_screen_saver(mutterShadowSubsystem* mutter);
+
 /* GNOME Shell left the session bus (it ended, or crashed): the sessions went with it */
 WINPR_ATTR_NODISCARD
 static int mutter_on_name_owner_changed(sd_bus_message* msg, void* data,
@@ -881,6 +886,12 @@ static BOOL mutter_setup_sessions(mutterShadowSubsystem* mutter, const char* con
 		WLog_ERR(TAG, "cannot watch the stream's signals");
 		goto out;
 	}
+	if (sd_bus_match_signal(mutter->bus, &mutter->lockSlot, SCREEN_SAVER_NAME, SCREEN_SAVER_PATH,
+	                        SCREEN_SAVER_NAME, "ActiveChanged", mutter_on_lock_changed, mutter) < 0)
+		WLog_WARN(TAG, "cannot watch GNOME's lock screen");
+	/* org.gnome.ScreenSaver is a program of its own that D-Bus starts for its first question. It
+	 * stays for who asked, and forwards ActiveChanged: ask now, the first login finds it there */
+	mutter_warm_screen_saver(mutter);
 
 	/* 4. start, then wait for the PipeWire node */
 	WLog_DBG(TAG, "RemoteDesktop.Session.Start");
@@ -4411,27 +4422,176 @@ static void mutter_clipboard_enable(mutterShadowSubsystem* mutter)
 	sd_bus_error_free(&err);
 }
 
-/* subsystem thread. A client gets here with the user's password: a lock screen would only ask
- * for the same password again. On a real screen the desktop is then unlocked there too, for
- * anyone at the computer, while the client is connected (Boss Cong, 2026-11-30: "yes, RDP login
- * unlocks it"; the README says so). */
-static void mutter_unlock_screen(mutterShadowSubsystem* mutter)
+/* subsystem thread: a Lock was sent, and GNOME does not show its lock screen yet */
+WINPR_ATTR_NODISCARD
+static BOOL mutter_lock_pending(const mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+	return (mutter->lockAskedAt != 0) &&
+	       (GetTickCount64() - mutter->lockAskedAt < SCREEN_SAVER_LOCK_MS);
+}
+
+/* subsystem thread, in sd_bus_process: GNOME's lock screen is up, or gone */
+static int mutter_on_lock_changed(sd_bus_message* message, void* userdata,
+                                  WINPR_ATTR_UNUSED sd_bus_error* error)
+{
+	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)userdata;
+	WINPR_ASSERT(mutter);
+
+	int locked = 0;
+	if ((sd_bus_message_read(message, "b", &locked) < 0) || !locked)
+		return 0;
+
+	const BOOL asked = mutter_lock_pending(mutter);
+	const BOOL unlock = asked && mutter->unlockAfterLock;
+	mutter->lockAskedAt = 0;
+	mutter->unlockAfterLock = FALSE;
+	if (asked)
+		WLog_INFO(TAG, "the session is locked again");
+	if (unlock && !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_UNLOCK,
+	                                 nullptr, nullptr))
+		WLog_WARN(TAG, "cannot ask for the session to unlock");
+	return 0;
+}
+
+/* an answer to GetActive: is GNOME's lock screen up? < 0: GNOME does not say */
+WINPR_ATTR_NODISCARD
+static int mutter_read_locked(sd_bus_message* message, BOOL* locked)
+{
+	WINPR_ASSERT(locked);
+	int active = 0;
+	int rc = -sd_bus_message_get_errno(message);
+	if (rc >= 0)
+		rc = sd_bus_message_read(message, "b", &active);
+	*locked = (rc >= 0) && (active != 0);
+	return rc;
+}
+
+/* subsystem thread: ask whether GNOME's lock screen is up; answer hears it. No answer comes after
+ * *slot is let go */
+WINPR_ATTR_NODISCARD
+static int mutter_ask_locked(mutterShadowSubsystem* mutter, sd_bus_slot** slot,
+                             sd_bus_message_handler_t answer)
+{
+	WINPR_ASSERT(mutter);
+	WINPR_ASSERT(slot);
+	*slot = sd_bus_slot_unref(*slot);
+	return sd_bus_call_method_async(mutter->bus, slot, SCREEN_SAVER_NAME, SCREEN_SAVER_PATH,
+	                                SCREEN_SAVER_NAME, "GetActive", answer, mutter, "");
+}
+
+static int mutter_on_screen_saver_there(WINPR_ATTR_UNUSED sd_bus_message* message, void* userdata,
+                                        WINPR_ATTR_UNUSED sd_bus_error* error)
+{
+	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)userdata;
+	WINPR_ASSERT(mutter);
+	mutter->relockSlot = sd_bus_slot_unref(mutter->relockSlot);
+	return 0;
+}
+
+static void mutter_warm_screen_saver(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+	if (mutter_ask_locked(mutter, &mutter->relockSlot, mutter_on_screen_saver_there) < 0)
+		WLog_DBG(TAG, "cannot ask for GNOME's lock screen");
+}
+
+/* subsystem thread, in sd_bus_process: what became of SetActive(false), or of Lock. GNOME Shell
+ * (51) answers Lock when its lock screen comes up. It never does when the lock screen is up
+ * already, nor when it may not lock (org.gnome.desktop.lockdown disable-lock-screen): then
+ * lockAskedAt says that no lock screen came */
+static int mutter_on_tell_answer(sd_bus_message* message, void* userdata,
+                                 WINPR_ATTR_UNUSED sd_bus_error* error)
+{
+	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)userdata;
+	WINPR_ASSERT(mutter);
+	mutter->tellSlot = sd_bus_slot_unref(mutter->tellSlot);
+
+	const sd_bus_error* err = sd_bus_message_get_error(message);
+	if (!err)
+		return 0;
+
+	const BOOL silent = sd_bus_error_has_name(err, SD_BUS_ERROR_NO_REPLY) ||
+	                    sd_bus_error_has_name(err, SD_BUS_ERROR_TIMEOUT);
+	const char* why = err->message ? err->message : err->name;
+	if (!mutter->toldLock)
+	{
+		WLog_WARN(TAG, "the login asked for the session to unlock, but GNOME did not: %s", why);
+		return 0;
+	}
+	if (silent && (mutter->lockAskedAt == 0))
+		return 0;
+	mutter->lockAskedAt = 0;
+	mutter->unlockAfterLock = FALSE;
+	WLog_WARN(TAG, "the last client left, but the session is not locked again: %s",
+	          silent ? "GNOME shows no lock screen" : why);
+	return 0;
+}
+
+/* subsystem thread: SetActive(false), or Lock. Nothing waits for the answer
+ * (mutter_on_tell_answer) */
+WINPR_ATTR_NODISCARD
+static int mutter_screen_tell(mutterShadowSubsystem* mutter, BOOL lock)
 {
 	WINPR_ASSERT(mutter);
 
-	sd_bus_error err = SD_BUS_ERROR_NULL;
-	sd_bus_message* reply = nullptr;
-	int locked = 0;
-	int rc = sd_bus_call_method(mutter->bus, SCREEN_SAVER_NAME, SCREEN_SAVER_PATH,
-	                            SCREEN_SAVER_NAME, "GetActive", &err, &reply, "");
+	sd_bus_message* call = nullptr;
+	int rc =
+	    sd_bus_message_new_method_call(mutter->bus, &call, SCREEN_SAVER_NAME, SCREEN_SAVER_PATH,
+	                                   SCREEN_SAVER_NAME, lock ? "Lock" : "SetActive");
+	if ((rc >= 0) && !lock)
+		rc = sd_bus_message_append(call, "b", 0);
+	mutter->tellSlot = sd_bus_slot_unref(mutter->tellSlot);
+	mutter->toldLock = lock;
 	if (rc >= 0)
-		rc = sd_bus_message_read(reply, "b", &locked);
-	sd_bus_message_unref(reply);
+		rc = sd_bus_call_async(mutter->bus, &mutter->tellSlot, call, mutter_on_tell_answer, mutter,
+		                       1000ull * SCREEN_SAVER_LOCK_MS);
+	if (rc >= 0)
+		rc = sd_bus_flush(mutter->bus);
+	sd_bus_message_unref(call);
+	return rc;
+}
 
-	if ((rc >= 0) && locked)
+/* subsystem thread, in sd_bus_process: is the session a login wants to unlock locked? */
+static int mutter_on_unlock_answer(sd_bus_message* message, void* userdata,
+                                   WINPR_ATTR_UNUSED sd_bus_error* error)
+{
+	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)userdata;
+	WINPR_ASSERT(mutter);
+	mutter->unlockSlot = sd_bus_slot_unref(mutter->unlockSlot);
+
+	/* it left before the answer: MUTTER_MSG_RELOCK comes */
+	if (InterlockedCompareExchange(&mutter->clients, 0, 0) == 0)
+		return 0;
+
+	BOOL locked = FALSE;
+	int rc = mutter_read_locked(message, &locked);
+	const char* why = nullptr;
+	if (rc < 0)
 	{
-		rc = sd_bus_call_method(mutter->bus, SCREEN_SAVER_NAME, SCREEN_SAVER_PATH,
-		                        SCREEN_SAVER_NAME, "SetActive", &err, nullptr, "b", 0);
+		const sd_bus_error* err = sd_bus_message_get_error(message);
+		why = err ? err->message : nullptr;
+		/* GNOME Shell makes its screen shield (org.gnome.Shell.ScreenShield, which
+		 * org.gnome.ScreenSaver forwards to) only with GDM on the system bus (gnome-shell
+		 * js/ui/main.js, LoginManager.canLock()): without GDM nothing can lock, so there is
+		 * nothing to unlock. Said once at INFO, then at DEBUG: no warning on every login. */
+		if (sd_bus_error_has_name(err, SD_BUS_ERROR_SERVICE_UNKNOWN) ||
+		    (why && strstr(why, "org.gnome.Shell.ScreenShield")))
+		{
+			if (!mutter->noShieldSaid)
+				WLog_INFO(TAG, "this GNOME can't lock (no GDM): nothing to unlock (%s)",
+				          why ? why : "");
+			else
+				WLog_DBG(TAG, "this GNOME can't lock (no GDM): nothing to unlock");
+			mutter->noShieldSaid = TRUE;
+			return 0;
+		}
+	}
+	else if (locked)
+	{
+		mutter->lockAskedAt = 0;
+		mutter->unlockAfterLock = FALSE;
+		rc = mutter_screen_tell(mutter, FALSE);
 		if (rc >= 0)
 		{
 			WLog_INFO(TAG, "the login unlocked the session");
@@ -4442,25 +4602,46 @@ static void mutter_unlock_screen(mutterShadowSubsystem* mutter)
 	}
 	if (rc < 0)
 	{
-		/* GNOME Shell makes its screen shield (org.gnome.Shell.ScreenShield, which
-		 * org.gnome.ScreenSaver forwards to) only with GDM on the system bus (gnome-shell
-		 * js/ui/main.js, LoginManager.canLock()): without GDM nothing can lock, so there is
-		 * nothing to unlock. Said once at INFO, then at DEBUG: no warning on every login. */
-		const BOOL noShield = sd_bus_error_has_name(&err, SD_BUS_ERROR_SERVICE_UNKNOWN) ||
-		                      (err.message && strstr(err.message, "org.gnome.Shell.ScreenShield"));
 		char buffer[128] = WINPR_C_ARRAY_INIT;
-		const char* why = err.message ? err.message : winpr_strerror(-rc, buffer, sizeof(buffer));
-		if (noShield && !mutter->noShieldSaid)
-		{
-			WLog_INFO(TAG, "this GNOME can't lock (no GDM): nothing to unlock (%s)", why);
-			mutter->noShieldSaid = TRUE;
-		}
-		else if (noShield)
-			WLog_DBG(TAG, "this GNOME can't lock (no GDM): nothing to unlock");
-		else
-			WLog_WARN(TAG, "the screen stays as it is: %s", why);
+		WLog_WARN(TAG, "the screen stays as it is: %s",
+		          why ? why : winpr_strerror(-rc, buffer, sizeof(buffer)));
 	}
-	sd_bus_error_free(&err);
+	return 0;
+}
+
+/* subsystem thread. A client gets here with the user's password: a lock screen would only ask
+ * for the same password again. On a real screen the desktop is then unlocked there too, for
+ * anyone at the computer, while the client is connected (the owner, 2026-11-30: "yes, RDP login
+ * unlocks it"; the README says so). */
+static void mutter_unlock_screen(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	/* the lock of the client before is still on its way: this one's unlock follows it */
+	mutter->unlockAfterLock = mutter_lock_pending(mutter);
+	const int rc = mutter_ask_locked(mutter, &mutter->unlockSlot, mutter_on_unlock_answer);
+	if (rc < 0)
+	{
+		char buffer[128] = WINPR_C_ARRAY_INIT;
+		WLog_WARN(TAG, "the screen stays as it is: %s",
+		          winpr_strerror(-rc, buffer, sizeof(buffer)));
+	}
+}
+
+/* subsystem thread, in sd_bus_process: was the session locked before mutter_relock_screen()? */
+static int mutter_on_relock_answer(sd_bus_message* message, void* userdata,
+                                   WINPR_ATTR_UNUSED sd_bus_error* error)
+{
+	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)userdata;
+	WINPR_ASSERT(mutter);
+	mutter->relockSlot = sd_bus_slot_unref(mutter->relockSlot);
+
+	BOOL locked = FALSE;
+	if ((mutter_read_locked(message, &locked) < 0) || !locked)
+		return 0;
+	mutter->lockAskedAt = 0;
+	WLog_INFO(TAG, "the session was locked already");
+	return 0;
 }
 
 /* subsystem thread: the last client went (or the server ends). A real screen that a client's
@@ -4471,25 +4652,31 @@ static void mutter_relock_screen(mutterShadowSubsystem* mutter)
 {
 	WINPR_ASSERT(mutter);
 
+	mutter->unlockAfterLock = FALSE;
+	mutter->unlockSlot = sd_bus_slot_unref(mutter->unlockSlot);
 	if (!mutter->unlockedByLogin)
 		return;
 	mutter->unlockedByLogin = FALSE;
 	if (!mutter->bus)
 		return;
 
-	sd_bus_error err = SD_BUS_ERROR_NULL;
-	const int rc = sd_bus_call_method(mutter->bus, SCREEN_SAVER_NAME, SCREEN_SAVER_PATH,
-	                                  SCREEN_SAVER_NAME, "Lock", &err, nullptr, "");
-	if (rc >= 0)
-		WLog_INFO(TAG, "the last client left: the session is locked again (a login had "
-		               "unlocked it)");
-	else
+	/* The question goes first, so its answer is from before the lock. Lock all the same when the
+	 * lock screen is up already: "active" can be a dark screen that is not locked yet */
+	mutter->lockAskedAt = GetTickCount64();
+	int rc = mutter_ask_locked(mutter, &mutter->relockSlot, mutter_on_relock_answer);
+	if (rc < 0)
+		WLog_DBG(TAG, "cannot ask whether the session is locked");
+	rc = mutter_screen_tell(mutter, TRUE);
+	if (rc < 0)
 	{
+		mutter->lockAskedAt = 0;
 		char buffer[128] = WINPR_C_ARRAY_INIT;
 		WLog_WARN(TAG, "the last client left, but the session could not be locked again: %s",
-		          err.message ? err.message : winpr_strerror(-rc, buffer, sizeof(buffer)));
+		          winpr_strerror(-rc, buffer, sizeof(buffer)));
+		return;
 	}
-	sd_bus_error_free(&err);
+	WLog_INFO(TAG, "the last client left: GNOME is asked to lock the session (a login had "
+	               "unlocked it)");
 }
 
 static void mutter_shadow_process_message(mutterShadowSubsystem* mutter, wMessage* message)
@@ -4535,7 +4722,9 @@ static void mutter_shadow_process_message(mutterShadowSubsystem* mutter, wMessag
 			break;
 
 		case MUTTER_MSG_RELOCK:
-			mutter_relock_screen(mutter);
+			/* another client came meanwhile: the session is locked when that one leaves */
+			if (InterlockedCompareExchange(&mutter->clients, 0, 0) == 0)
+				mutter_relock_screen(mutter);
 			break;
 
 		case MUTTER_MSG_CLIPBOARD_OFFER:
@@ -5241,6 +5430,12 @@ static int mutter_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 			    sd_bus_slot_unref(mutter->outputs[i].streamAddedSlot);
 		mutter->closedSlot = sd_bus_slot_unref(mutter->closedSlot);
 		mutter->ownerSlot = sd_bus_slot_unref(mutter->ownerSlot);
+		mutter->lockSlot = sd_bus_slot_unref(mutter->lockSlot);
+		mutter->unlockSlot = sd_bus_slot_unref(mutter->unlockSlot);
+		mutter->relockSlot = sd_bus_slot_unref(mutter->relockSlot);
+		mutter->tellSlot = sd_bus_slot_unref(mutter->tellSlot);
+		mutter->lockAskedAt = 0;
+		mutter->unlockAfterLock = FALSE;
 		mutter->selectionOwnerSlot = sd_bus_slot_unref(mutter->selectionOwnerSlot);
 		mutter->selectionTransferSlot = sd_bus_slot_unref(mutter->selectionTransferSlot);
 		mutter->bus = sd_bus_flush_close_unref(mutter->bus);

@@ -264,6 +264,15 @@ struct mutter_shadow_subsystem
 	/* subsystem thread: a real screen (no monitor of its own) that a client's login unlocked; it
 	 * is locked again when the last client goes (mutter_relock_screen) */
 	BOOL unlockedByLogin;
+	/* subsystem thread: GNOME answers, and brings its lock screen up, in its own time; nothing
+	 * waits for it */
+	sd_bus_slot* lockSlot;   /* mutter_on_lock_changed */
+	sd_bus_slot* unlockSlot; /* a login's question whether the session is locked */
+	sd_bus_slot* relockSlot; /* the same question of the lock behind the last client */
+	sd_bus_slot* tellSlot;   /* the last Lock or SetActive(false) (mutter_on_tell_answer) */
+	BOOL toldLock;           /* it was Lock */
+	UINT64 lockAskedAt;      /* a Lock was sent then, and it does not show yet; 0: none */
+	BOOL unlockAfterLock;    /* a client logged in meanwhile: its unlock follows the lock */
 	/* subsystem thread: said once that this GNOME cannot lock (no screen shield: no GDM) */
 	BOOL noShieldSaid;
 
