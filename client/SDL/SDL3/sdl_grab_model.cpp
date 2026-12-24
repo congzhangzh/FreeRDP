@@ -19,6 +19,9 @@
 
 #include "sdl_grab_model.hpp"
 
+#include <algorithm>
+#include <utility>
+
 namespace sdl::grab
 {
 	namespace
@@ -34,6 +37,46 @@ namespace sdl::grab
 	bool isGrabKey(const Mods& mods, bool g)
 	{
 		return mods.alt && mods.shift && !mods.ctrl && !mods.gui && g;
+	}
+
+	bool isPanelKey(const PanelMods& mods, bool zero)
+	{
+		return mods.ctrl && mods.leftAlt && !mods.rightAlt && !mods.altGr && !mods.shift &&
+		       !mods.gui && zero;
+	}
+
+	bool KeyOwner::key(uint32_t code, bool modifier, bool down, bool open)
+	{
+		if (!down)
+		{
+			_down.erase(code);
+			return (_ours.erase(code) != 0) || open;
+		}
+		if (_ours.count(code) != 0)
+			return true;
+		const bool ours = open || std::any_of(_ours.begin(), _ours.end(),
+		                                      [](const auto& held) { return held.second; });
+		(ours ? _ours : _down)[code] = modifier;
+		return ours;
+	}
+
+	void KeyOwner::take(uint32_t code)
+	{
+		auto held = _down.extract(code);
+		if (!held.empty())
+			_ours.insert(std::move(held));
+	}
+
+	void KeyOwner::takeAll()
+	{
+		_ours.insert(_down.begin(), _down.end());
+		_down.clear();
+	}
+
+	void KeyOwner::reset()
+	{
+		_down.clear();
+		_ours.clear();
 	}
 
 	bool CtrlAltTap::key(Key key, uint32_t code, bool down)

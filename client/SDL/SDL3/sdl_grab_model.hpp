@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -44,6 +45,46 @@ namespace sdl::grab
 	[[nodiscard]] bool isFullscreenKey(const Mods& mods, bool enter);
 	/** Alt+Shift+G (no Ctrl, no GUI key): the grab on or off */
 	[[nodiscard]] bool isGrabKey(const Mods& mods, bool g);
+
+	/** The modifiers held with a key, left and right Alt told apart */
+	struct PanelMods
+	{
+		bool ctrl = false;
+		bool leftAlt = false;
+		bool rightAlt = false;
+		bool altGr = false; /**< AltGr, whatever the system calls it */
+		bool shift = false;
+		bool gui = false;
+	};
+
+	/** Ctrl+Alt+0 opens and closes the panel: either Ctrl, the left Alt only. AltGr+0 types @ on
+	 * a French keyboard and } on a German one, and Windows reports AltGr as Ctrl and the right Alt
+	 * together: it goes to the server */
+	[[nodiscard]] bool isPanelKey(const PanelMods& mods, bool zero);
+
+	/** Whose a key press is. While the panel is open every key is the client's, and one the client
+	 * took stays the client's until it is let go, also after the panel closed: the server never
+	 * sees half of a press. When the panel closes with Ctrl, Alt, Shift or the GUI key still held,
+	 * the keys pressed with it are the client's too: the server was told that it is up, so Ctrl+C
+	 * would arrive there as a plain c. */
+	class KeyOwner
+	{
+	  public:
+		/** A key went down (repeats too) or up; modifier: Ctrl, Alt, Shift or the GUI key.
+		 * @return true when it is the client's */
+		[[nodiscard]] bool key(uint32_t code, bool modifier, bool down, bool open);
+		/** The panel's own key, whether it opens or not: its repeats and release are the client's
+		 */
+		void take(uint32_t code);
+		/** The panel opens: the server is told that the keys now down are released, so their real
+		 * release is the client's */
+		void takeAll();
+		void reset();
+
+	  private:
+		std::map<uint32_t, bool> _down; /**< held, the server knows them; true: a modifier */
+		std::map<uint32_t, bool> _ours;
+	};
 
 	/** What a key is to the lone Ctrl+Alt tap */
 	enum class Key

@@ -1,0 +1,646 @@
+/* The round button and its panel (sdl_panel_model): places, times, presses, keys, words. */
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "../../SDL3/sdl_panel_model.hpp"
+
+using sdl::panel::Action;
+using sdl::panel::Cell;
+using sdl::panel::Change;
+using sdl::panel::Frame;
+using sdl::panel::Kept;
+using sdl::panel::Key;
+using sdl::panel::Kind;
+using sdl::panel::Panel;
+using sdl::panel::Rect;
+using sdl::panel::Side;
+using sdl::panel::State;
+using sdl::shell::Lang;
+
+#define CHECK(cond)                                              \
+	if (!(cond))                                                 \
+	{                                                            \
+		(void)fprintf(stderr, "line %d: %s\n", __LINE__, #cond); \
+		return __LINE__;                                         \
+	}
+
+static float scaleNow = 1.0F;
+
+/* 7 points a letter, 13 a Chinese or Japanese one */
+static float measure(const std::string& text)
+{
+	float w = 0.0F;
+	for (const char c : text)
+	{
+		const auto u = static_cast<unsigned char>(c);
+		if (u < 0x80U)
+			w += 7.0F;
+		else if (u >= 0xE0U)
+			w += 13.0F;
+		else if (u >= 0xC0U)
+			w += 7.0F;
+	}
+	return w * scaleNow;
+}
+
+static State twoScreens(Lang lang = Lang::En)
+{
+	State state;
+	state.lang = lang;
+	state.screens = { { 1, true, true }, { 2, true, true } };
+	state.live = "AV1 4:2:0 8-bit \xC2\xB7 libaom (sw) \xC2\xBB dav1d (sw)";
+	state.key = "Ctrl+Alt+0";
+	return state;
+}
+
+static void lay(Panel& panel, const State& state = twoScreens(), float width = 1280.0F,
+                float height = 720.0F, float scale = 1.0F, bool touch = false)
+{
+	scaleNow = scale;
+	Frame frame;
+	frame.width = width;
+	frame.height = height;
+	frame.scale = scale;
+	frame.touch = touch;
+	panel.setFrame(frame);
+	panel.setState(state);
+	panel.layout(measure);
+}
+
+static float midX(const Rect& r)
+{
+	return r.x + (r.w / 2.0F);
+}
+
+static float midY(const Rect& r)
+{
+	return r.y + (r.h / 2.0F);
+}
+
+static const Cell* find(const Panel& panel, Action action, uint32_t value = 0)
+{
+	for (const auto& cell : panel.cells())
+	{
+		if ((cell.kind == Kind::Press) && (cell.action == action) && (cell.value == value))
+			return &cell;
+	}
+	return nullptr;
+}
+
+static std::string textOf(const Cell& cell)
+{
+	std::string all;
+	for (const auto& line : cell.lines)
+		all += line;
+	return all;
+}
+
+static bool says(const Panel& panel, const std::string& text)
+{
+	return std::any_of(panel.cells().begin(), panel.cells().end(),
+	                   [&](const Cell& cell) { return textOf(cell) == text; });
+}
+
+static Panel::Result press(Panel& panel, const Rect& r, uint64_t now)
+{
+	return panel.press(midX(r), midY(r), now);
+}
+
+/* a press and its release on the button */
+static void click(Panel& panel, uint64_t now)
+{
+	const auto r = panel.button();
+	std::ignore = panel.press(midX(r), midY(r), now);
+	std::ignore = panel.release(midX(r), midY(r), now);
+}
+
+static int checkButtonPlace()
+{
+	Panel panel;
+	lay(panel);
+	const auto r = panel.button();
+	CHECK((r.w == 36.0F) && (r.h == 36.0F));
+	CHECK((r.x + r.w <= 1280.0F) && (r.x + r.w > 1270.0F));
+	CHECK(midY(r) == 180.0F); /* a quarter down */
+	/* round: its square's corner is the session's, and so is the window's own corner */
+	CHECK(panel.covers(midX(r), midY(r)) && !panel.covers(r.x + 1.0F, r.y + 1.0F));
+	CHECK(!panel.covers(1279.0F, 0.0F) && !panel.press(1279.0F, 0.0F, 0).taken);
+	CHECK(!panel.covers(1260.0F, 59.0F));
+
+	/* never in the outer 60 points, wherever it was left */
+	for (const uint32_t height : { 0U, 1000U })
+	{
+		Panel edge(Kept{ Side::Left, height, false });
+		lay(edge);
+		CHECK((edge.button().y >= 60.0F) && (edge.button().y + 36.0F <= 660.0F));
+		CHECK((edge.button().x >= 0.0F) && (edge.button().x < 10.0F));
+	}
+	/* a low window: the middle; fingers need more */
+	Panel low;
+	lay(low, twoScreens(), 640.0F, 100.0F);
+	CHECK(midY(low.button()) == 50.0F);
+	Panel touch;
+	lay(touch, twoScreens(), 1280.0F, 720.0F, 1.0F, true);
+	CHECK(touch.button().w == 44.0F);
+	Panel large;
+	lay(large, twoScreens(), 2560.0F, 1440.0F, 2.0F);
+	CHECK(large.button().w == 72.0F);
+	return 0;
+}
+
+static int checkFades()
+{
+	Panel panel;
+	lay(panel);
+	/* still: nothing to wait for, so nothing is drawn again */
+	CHECK(panel.faded() && !panel.deadline() && !panel.tick(100000));
+	CHECK(panel.wake(1000) && !panel.faded() && (panel.deadline() == 4000U));
+	CHECK(!panel.tick(3999) && panel.tick(4000) && panel.faded());
+	CHECK(!panel.deadline() && !panel.tick(5000));
+
+	/* the pointer near it: bright as long as it stays, 3 s more after it left */
+	const auto r = panel.button();
+	auto m = panel.motion(r.x - 50.0F, midY(r), 10000);
+	CHECK(m.redraw && !m.taken && !panel.faded() && !panel.deadline());
+	CHECK(!panel.tick(60000) && !panel.faded());
+	CHECK(!panel.motion(300.0F, 500.0F, 60000).redraw && !panel.faded());
+	CHECK(panel.deadline() == 63000U);
+	CHECK(panel.tick(63000) && panel.faded());
+	/* elsewhere it stays as it is */
+	CHECK(!panel.motion(310.0F, 500.0F, 70000).redraw && !panel.deadline());
+	/* the pointer left the window from beside it */
+	std::ignore = panel.motion(r.x - 5.0F, midY(r), 80000);
+	std::ignore = panel.leave(80100);
+	CHECK(panel.deadline() == 83100U);
+
+	Panel pinned(Kept{}, true);
+	lay(pinned);
+	CHECK(!pinned.faded() && !pinned.wake(5) && !pinned.deadline() && !pinned.tick(99999));
+
+	Panel hidden(Kept{ Side::Right, 250, true });
+	lay(hidden);
+	const auto h = hidden.button();
+	CHECK(!hidden.wake(10) && !hidden.deadline());
+	CHECK(!hidden.covers(midX(h), midY(h)) && !hidden.press(midX(h), midY(h), 20).taken);
+	CHECK(!hidden.motion(midX(h), midY(h), 30).redraw && !hidden.deadline());
+	return 0;
+}
+
+static int checkDrag()
+{
+	Panel panel;
+	lay(panel);
+	const auto r = panel.button();
+	CHECK(panel.press(midX(r), midY(r), 0).taken && !panel.open());
+	/* a shaking hand is no drag */
+	CHECK(panel.motion(midX(r) + 4.0F, midY(r), 10).taken);
+	auto up = panel.release(midX(r) + 4.0F, midY(r), 20);
+	CHECK(up.taken && (up.change == Change::None) && panel.open());
+	panel.close(30);
+
+	std::ignore = panel.press(midX(r), midY(r), 100);
+	/* the session never sees it, wherever it goes */
+	CHECK(panel.motion(700.0F, 400.0F, 110).taken && panel.motion(100.0F, 400.0F, 120).redraw);
+	CHECK(panel.covers(100.0F, 400.0F));
+	up = panel.release(100.0F, 400.0F, 130);
+	CHECK(up.taken && (up.change == Change::Place) && !panel.open());
+	CHECK((panel.kept().side == Side::Left) && (panel.kept().height == 556));
+	lay(panel);
+	CHECK((panel.button().x < 10.0F) && (std::fabs(midY(panel.button()) - 400.0F) <= 1.0F));
+
+	/* into the corner: it stops before it, and that is what is kept */
+	std::ignore = panel.press(midX(panel.button()), midY(panel.button()), 200);
+	std::ignore = panel.motion(1279.0F, 0.0F, 210);
+	std::ignore = panel.release(1279.0F, 0.0F, 220);
+	CHECK((panel.kept().side == Side::Right) && (panel.kept().height == 108));
+	/* a release without its press is not ours */
+	CHECK(!panel.release(5.0F, 5.0F, 300).taken);
+	return 0;
+}
+
+static int checkRows()
+{
+	Panel panel;
+	lay(panel);
+	CHECK(panel.cells().empty());
+	click(panel, 0);
+	CHECK(panel.open() && !panel.focused());
+	lay(panel);
+	std::vector<Action> order;
+	for (const auto& cell : panel.cells())
+	{
+		if (cell.kind == Kind::Press)
+			order.push_back(cell.action);
+	}
+	const std::vector<Action> want = { Action::Fullscreen, Action::CtrlAltDel, Action::Disconnect,
+		                               Action::Screen,     Action::Screen,     Action::Screen,
+		                               Action::View,       Action::View,       Action::Statistics,
+		                               Action::Side,       Action::Side,       Action::Hide };
+	CHECK(order == want);
+	CHECK(says(panel, "Full screen") && says(panel, "Ctrl+Alt+Del") && says(panel, "USB: Off"));
+	CHECK(says(panel, "Camera: Off") && says(panel, "Key: Ctrl+Alt+0"));
+	CHECK(find(panel, Action::Screen, 0)->on && !find(panel, Action::Screen, 1)->on);
+	CHECK(find(panel, Action::View, 1)->on && find(panel, Action::Statistics)->state == "Off");
+
+	/* one screen: nothing to choose; only shown screens are ticked */
+	auto state = twoScreens();
+	state.screens.pop_back();
+	state.fullscreen = state.usb = state.statistics = true;
+	lay(panel, state);
+	CHECK(!find(panel, Action::Screen, 0) && !says(panel, "Show") && says(panel, "Window"));
+	CHECK(says(panel, "USB: On") && find(panel, Action::Statistics)->on);
+	state = twoScreens();
+	state.allScreens = false;
+	state.screens.at(0).shown = false;
+	state.screens.at(0).enabled = false;
+	lay(panel, state);
+	CHECK(!find(panel, Action::Screen, 0)->on && find(panel, Action::Screen, 2)->on);
+	auto r = press(panel, find(panel, Action::Screen, 1)->rect, 5);
+	CHECK(r.taken && (r.action == Action::None));
+
+	/* watching only: grey, with its reason, and the next key passes over it */
+	state = twoScreens();
+	state.watchOnly = true;
+	lay(panel, state);
+	CHECK(!find(panel, Action::CtrlAltDel)->enabled);
+	CHECK(says(panel, "You can only watch in this connection."));
+	r = press(panel, find(panel, Action::CtrlAltDel)->rect, 5);
+	CHECK(r.taken && (r.action == Action::None) && panel.open());
+
+	/* no key: nothing else opens the panel, so the button can't be hidden */
+	state = twoScreens();
+	state.key.clear();
+	lay(panel, state);
+	CHECK(!find(panel, Action::Hide)->enabled && says(panel, "Key: Off"));
+	std::ignore = press(panel, find(panel, Action::Hide)->rect, 5);
+	CHECK(!panel.hidden());
+	return 0;
+}
+
+static int checkPresses()
+{
+	Panel panel;
+	lay(panel);
+	/* full screen and Ctrl+Alt+Del close it, the others leave it open */
+	const std::vector<std::pair<Action, uint32_t>> all = { { Action::Fullscreen, 0 },
+		                                                   { Action::CtrlAltDel, 0 },
+		                                                   { Action::Screen, 2 },
+		                                                   { Action::View, 0 },
+		                                                   { Action::Statistics, 0 } };
+	for (const auto& [action, value] : all)
+	{
+		if (!panel.open())
+			panel.toggle(0);
+		lay(panel);
+		const auto r = press(panel, find(panel, action, value)->rect, 10);
+		CHECK(r.taken && (r.action == action) && (r.value == value));
+		CHECK(panel.open() == ((action != Action::Fullscreen) && (action != Action::CtrlAltDel)));
+	}
+	/* what is chosen already does nothing */
+	lay(panel);
+	CHECK(press(panel, find(panel, Action::View, 1)->rect, 10).action == Action::None);
+
+	/* disconnect asks, for 3 s; another row takes the question back */
+	auto r = press(panel, find(panel, Action::Disconnect)->rect, 1000);
+	CHECK((r.action == Action::None) && panel.asking() && (panel.deadline() == 4000U));
+	lay(panel);
+	CHECK(says(panel, "Disconnect? Press again") && find(panel, Action::Disconnect)->danger);
+	CHECK(panel.tick(4000) && !panel.asking() && !panel.deadline());
+	std::ignore = press(panel, find(panel, Action::Disconnect)->rect, 5000);
+	std::ignore = press(panel, find(panel, Action::Statistics)->rect, 5100);
+	CHECK(!panel.asking());
+	std::ignore = press(panel, find(panel, Action::Disconnect)->rect, 6000);
+	r = press(panel, find(panel, Action::Disconnect)->rect, 6500);
+	CHECK((r.action == Action::Disconnect) && !panel.open());
+
+	/* beside it: closes, and the server sees no click */
+	panel.toggle(7000);
+	lay(panel);
+	CHECK(panel.covers(5.0F, 5.0F));
+	r = panel.press(5.0F, 5.0F, 7100);
+	CHECK(r.taken && r.redraw && (r.action == Action::None) && !panel.open());
+	CHECK(!panel.covers(5.0F, 5.0F));
+	/* between two rows: nothing, and it stays */
+	panel.toggle(7200);
+	lay(panel);
+	r = panel.press(panel.box().x + 1.0F, panel.box().y + 1.0F, 7300);
+	CHECK(r.taken && (r.action == Action::None) && panel.open());
+	/* the button closes it too */
+	click(panel, 7400);
+	CHECK(!panel.open());
+	return 0;
+}
+
+static int checkHideAndSide()
+{
+	Panel panel;
+	panel.toggle(0);
+	lay(panel);
+	CHECK(panel.box().x + panel.box().w <= panel.button().x);
+	auto r = press(panel, find(panel, Action::Side, 1)->rect, 10);
+	CHECK((r.change == Change::Place) && (r.action == Action::None) && panel.open());
+	lay(panel);
+	CHECK((panel.button().x < 10.0F) && (panel.box().x >= panel.button().x + 36.0F));
+
+	r = press(panel, find(panel, Action::Hide)->rect, 1000);
+	CHECK((r.change == Change::Hidden) && panel.hidden() && panel.open());
+	lay(panel);
+	CHECK(panel.noteLines().size() == 1);
+	CHECK(panel.noteLines().at(0) == "The button is hidden. Ctrl+Alt+0 opens this panel.");
+	CHECK(!panel.tick(8999) && panel.tick(9000));
+	lay(panel);
+	CHECK(panel.noteLines().empty() && (panel.noteRect().w == 0.0F));
+	/* the key still opens it, and the same row brings the button back, without a note */
+	panel.close(9100);
+	panel.toggle(9200);
+	lay(panel);
+	CHECK(find(panel, Action::Hide)->on);
+	r = press(panel, find(panel, Action::Hide)->rect, 9300);
+	CHECK((r.change == Change::Hidden) && !panel.hidden());
+	lay(panel);
+	CHECK(panel.noteLines().empty());
+	return 0;
+}
+
+static int checkKeys()
+{
+	Panel panel;
+	lay(panel);
+	CHECK(!panel.key(Key::Next, 0).taken);
+	panel.toggle(0);
+	lay(panel);
+	/* opened by the key: the first row is marked, every enabled one is reached, both ways */
+	CHECK(panel.focused() && (panel.cells().at(*panel.focused()).action == Action::Fullscreen));
+	std::vector<size_t> seen;
+	for (int i = 0; i < 12; i++)
+	{
+		seen.push_back(*panel.focused());
+		CHECK(panel.key(Key::Next, 1).redraw);
+		lay(panel);
+	}
+	CHECK(*panel.focused() == seen.at(0));
+	std::sort(seen.begin(), seen.end());
+	CHECK(std::unique(seen.begin(), seen.end()) == seen.end());
+	std::ignore = panel.key(Key::Previous, 1);
+	CHECK(panel.cells().at(*panel.focused()).action == Action::Hide);
+	auto r = panel.key(Key::Press, 2);
+	CHECK(panel.hidden() && (r.change == Change::Hidden));
+	r = panel.key(Key::Close, 3);
+	CHECK(r.taken && r.redraw && !panel.open());
+
+	/* disconnect by keys: twice */
+	panel.toggle(10);
+	lay(panel);
+	std::ignore = panel.key(Key::Next, 11);
+	std::ignore = panel.key(Key::Next, 12);
+	CHECK(panel.key(Key::Press, 13).action == Action::None);
+	lay(panel);
+	CHECK(panel.key(Key::Press, 14).action == Action::Disconnect);
+	/* opened with the pointer: nothing is marked before a key moves */
+	click(panel, 20);
+
+	/* a grey row is passed over, both ways */
+	Panel watching;
+	auto state = twoScreens();
+	state.watchOnly = true;
+	watching.toggle(0);
+	lay(watching, state);
+	CHECK(!find(watching, Action::CtrlAltDel)->enabled);
+	for (const auto way : { Key::Next, Key::Previous })
+	{
+		for (size_t i = 0; i < 2 * watching.cells().size(); i++)
+		{
+			CHECK(watching.key(way, 1).redraw && watching.focused());
+			CHECK(watching.cells().at(*watching.focused()).enabled);
+		}
+	}
+	return 0;
+}
+
+/* every size, scale and language: inside the window, no text wider than its place, everything
+ * reached with the keys */
+static int checkFits()
+{
+	struct Size
+	{
+		float w;
+		float h;
+		float scale;
+		bool touch;
+	};
+	for (const auto& size : { Size{ 640, 480, 1, false },
+	                          { 640, 480, 2, false },
+	                          { 1280, 720, 1, false },
+	                          { 3840, 2160, 2, false },
+	                          { 390, 844, 1, true },
+	                          { 844, 390, 1, true },
+	                          { 1170, 2532, 3, true } })
+	{
+		for (const auto lang : { Lang::En, Lang::Zh, Lang::Ja, Lang::Fr })
+		{
+			auto state = twoScreens(lang);
+			state.watchOnly = true;
+			for (uint32_t n = 3; n <= 6; n++)
+				state.screens.push_back({ n, true, true });
+			Panel panel;
+			panel.toggle(0);
+			const auto again = [&]() { lay(panel, state, size.w, size.h, size.scale, size.touch); };
+			again();
+			const auto box = panel.box();
+			CHECK((box.x >= 0.0F) && (box.y >= 0.0F));
+			CHECK((box.x + box.w <= size.w) && (box.y + box.h <= size.h));
+			for (const auto& cell : panel.cells())
+			{
+				CHECK(!cell.lines.empty());
+				CHECK((cell.rect.x >= box.x) && (cell.rect.x + cell.rect.w <= box.x + box.w));
+				float room = cell.rect.w;
+				if (cell.kind == Kind::Press)
+					room -= 20.0F * size.scale;
+				if (!cell.state.empty())
+					room -= measure(cell.state) + (10.0F * size.scale);
+				for (const auto& line : cell.lines)
+					CHECK(measure(line) <= room + 1.0F);
+				CHECK(static_cast<float>(cell.lines.size()) * 19.0F * size.scale <=
+				      cell.rect.h + 1.0F);
+				if (size.touch && (cell.kind == Kind::Press))
+					CHECK(cell.rect.h >= 44.0F * size.scale);
+			}
+			/* no two rows over each other */
+			for (size_t i = 0; i < panel.cells().size(); i++)
+			{
+				for (size_t j = i + 1; j < panel.cells().size(); j++)
+				{
+					const auto& a = panel.cells().at(i).rect;
+					const auto& b = panel.cells().at(j).rect;
+					CHECK((a.x + a.w <= b.x) || (b.x + b.w <= a.x) || (a.y + a.h <= b.y) ||
+					      (b.y + b.h <= a.y));
+				}
+			}
+			for (size_t i = 0; i < panel.cells().size(); i++)
+			{
+				std::ignore = panel.key(Key::Next, 1);
+				again();
+				CHECK(panel.focused().has_value());
+				const auto& r = panel.cells().at(*panel.focused()).rect;
+				CHECK((r.y >= box.y) && (r.y + r.h <= box.y + box.h));
+			}
+		}
+	}
+	return 0;
+}
+
+static int checkScroll()
+{
+	Panel panel;
+	panel.toggle(0);
+	lay(panel, twoScreens(), 640.0F, 300.0F);
+	const auto top = panel.cells().at(0).rect.y;
+	const auto mark = panel.scrollMark();
+	CHECK((mark.h > 0.0F) && (mark.h < panel.box().h));
+	auto r = panel.wheel(300.0F, 100.0F, 1.0F);
+	CHECK(r.taken && r.redraw);
+	lay(panel, twoScreens(), 640.0F, 300.0F);
+	CHECK((panel.cells().at(0).rect.y < top) && (panel.scrollMark().y > mark.y));
+	/* a row scrolled out of the panel is not pressed through its edge */
+	const auto gone = panel.cells().at(0).rect;
+	CHECK(gone.y < panel.box().y);
+	CHECK(panel.press(midX(gone), panel.box().y - 1.0F, 5).action == Action::None);
+	panel.toggle(6);
+	if (!panel.open())
+		panel.toggle(7);
+	lay(panel);
+	CHECK((panel.scrollMark().h == 0.0F) && !panel.wheel(5.0F, 5.0F, 1.0F).redraw);
+	panel.close(8);
+	CHECK(!panel.wheel(5.0F, 5.0F, 1.0F).taken);
+	return 0;
+}
+
+static int checkPhone()
+{
+	Panel panel;
+	click(panel, 0);
+	panel.toggle(0);
+	lay(panel, twoScreens(), 390.0F, 844.0F, 1.0F, true);
+	const auto box = panel.box();
+	CHECK((box.x == 0.0F) && (box.w == 390.0F) && (box.y + box.h == 844.0F));
+	CHECK(find(panel, Action::Keyboard) && find(panel, Action::Finger));
+	CHECK(!find(panel, Action::Fullscreen) && !find(panel, Action::Hide));
+	CHECK(panel.cells().at(0).action == Action::Keyboard);
+	return 0;
+}
+
+static int checkKept()
+{
+	using sdl::panel::fromText;
+	using sdl::panel::toText;
+	const Kept left{ Side::Left, 612, true };
+	const auto back = fromText(toText(left));
+	CHECK((back.side == Side::Left) && (back.height == 612) && back.hidden);
+	for (const std::string broken :
+	     { "", "side=up\nheight=-3\nhidden=maybe\n", "height=99999999999999\n", "height=\n",
+	       "\x01\x02\xFF", "{ \"side\": \"left\" }" })
+	{
+		const auto kept = fromText(broken);
+		CHECK((kept.side == Side::Right) && (kept.height == 250) && !kept.hidden);
+	}
+	CHECK(fromText("height=5000").height == 1000);
+
+	const auto start = [](const Kept& kept, const char* value, bool key)
+	{ return sdl::panel::startWith(kept, sdl::topbar::parseOption(value), key); };
+	const Kept hidden{ Side::Left, 400, true };
+	/* nothing given: as it was left, but never without any way in */
+	CHECK(sdl::panel::startWith(hidden, std::nullopt, true).hidden);
+	CHECK(!sdl::panel::startWith(hidden, std::nullopt, false).hidden);
+	/* every old value */
+	CHECK(!start(hidden, "on", true).hidden && !start(hidden, "", true).hidden);
+	CHECK(start({}, "off", true).hidden && start({}, "off", false).hidden);
+	CHECK(!start(hidden, "pin", true).hidden);
+	CHECK(start(hidden, "on", true).side == Side::Left);
+	CHECK(start(hidden, "pin,right", true).side == Side::Right);
+	CHECK(start({}, "on,left", true).side == Side::Left);
+	CHECK(start({}, "on", true).side == Side::Right);
+
+	/* only what the user changed is kept, not the command line's */
+	const Kept run = start({ Side::Right, 300, false }, "off,left", true);
+	auto kept = sdl::panel::changed({ Side::Right, 300, false }, run, Change::None);
+	CHECK((kept.side == Side::Right) && !kept.hidden);
+	kept = sdl::panel::changed({ Side::Right, 300, false }, run, Change::Place);
+	CHECK((kept.side == Side::Left) && !kept.hidden);
+	kept = sdl::panel::changed({ Side::Right, 300, false }, run, Change::Hidden);
+	CHECK((kept.side == Side::Right) && kept.hidden);
+	return 0;
+}
+
+static int checkWords()
+{
+	using sdl::panel::panelWord;
+	for (const char* english : { "Keyboard",
+	                             "Touch",
+	                             "Pointer",
+	                             "Full screen",
+	                             "Window",
+	                             "Disconnect",
+	                             "Disconnect? Press again",
+	                             "You can only watch in this connection.",
+	                             "Screen",
+	                             "Show",
+	                             "All screens",
+	                             "Screen {n}",
+	                             "Picture",
+	                             "Fit",
+	                             "Actual size",
+	                             "Connection",
+	                             "Live statistics",
+	                             "Devices",
+	                             "Camera",
+	                             "On",
+	                             "Off",
+	                             "This button",
+	                             "Side",
+	                             "Right",
+	                             "Left",
+	                             "Hide the button",
+	                             "Key: {key}",
+	                             "The button is hidden. {key} opens this panel." })
+	{
+		CHECK(panelWord(english, Lang::En) == english);
+		for (const auto lang : { Lang::Zh, Lang::Ja, Lang::Fr })
+		{
+			const auto other = panelWord(english, lang);
+			CHECK(!other.empty() && (other != english));
+			for (const char* mark : { "{n}", "{key}" })
+				CHECK((other.find(mark) == std::string::npos) ==
+				      (std::string(english).find(mark) == std::string::npos));
+		}
+	}
+	using sdl::panel::languageOf;
+	CHECK((languageOf("zh") == Lang::Zh) && (languageOf("ja") == Lang::Ja));
+	CHECK((languageOf("fr") == Lang::Fr) && (languageOf("de") == Lang::En));
+	Panel panel;
+	panel.toggle(0);
+	lay(panel, twoScreens(Lang::Fr));
+	CHECK(says(panel, "Raccourci : Ctrl+Alt+0") && says(panel, "USB : Désactivé"));
+	lay(panel, twoScreens(Lang::Zh));
+	CHECK(says(panel, "摄像头：关") && says(panel, "屏幕 2"));
+	return 0;
+}
+
+int TestSDLPanel(int argc, char* argv[])
+{
+	(void)argc;
+	(void)argv;
+	for (const auto check :
+	     { checkButtonPlace, checkFades, checkDrag, checkRows, checkPresses, checkHideAndSide,
+	       checkKeys, checkFits, checkScroll, checkPhone, checkKept, checkWords })
+	{
+		if (const int rc = check())
+			return rc;
+	}
+	return 0;
+}

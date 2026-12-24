@@ -1,0 +1,279 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * SDL Client: the round button and its panel: what they show and do
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "sdl_shell_model.hpp"
+#include "sdl_topbar_model.hpp"
+
+/* A round button on the right (or left) edge of a session window, and the panel it opens. The
+ * button fades to a third 3 s after its last use and never goes away by itself; it can be dragged
+ * along both side edges and hidden, then Ctrl+Alt+0 still opens the panel. While the panel is open
+ * nothing the user presses reaches the server. One layout for a computer and a phone: it takes the
+ * size of the window and whether fingers are used. Nothing here draws or knows SDL, so the unit
+ * tests drive it with plain numbers. */
+namespace sdl::panel
+{
+	/** The round button in place of the bar at the top. Linux only for now: Windows, the Mac, the
+	 * phones and the web page keep their bars until their own step */
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+	constexpr bool replacesTopBar = true;
+#else
+	constexpr bool replacesTopBar = false;
+#endif
+
+	using topbar::Measure;
+	using topbar::Rect;
+
+	enum class Side
+	{
+		Right,
+		Left
+	};
+
+	/** What is kept for this computer */
+	struct Kept
+	{
+		Side side = Side::Right;
+		uint32_t height = 250; /**< the button's middle, in thousandths of the window's height */
+		bool hidden = false;
+	};
+	/** The kept values as lines of name=value, and back; what can't be read stays the default.
+	 * @param whole set when each of them was there */
+	[[nodiscard]] std::string toText(const Kept& kept);
+	[[nodiscard]] Kept fromText(const std::string& text, bool* whole = nullptr);
+	/** What a run starts with: /sdl-topbar's value, when given, over what was kept. A kept
+	 * "hidden" does not count when the key is switched off: nothing would open the panel */
+	[[nodiscard]] Kept startWith(Kept kept, const std::optional<topbar::Option>& option, bool key);
+
+	/** What the user just changed */
+	enum class Change
+	{
+		None,
+		Place,
+		Hidden
+	};
+	/** The kept values with that change: what the command line gave this run is not kept */
+	[[nodiscard]] Kept changed(Kept kept, const Kept& now, Change change);
+
+	enum class Action
+	{
+		None,
+		Keyboard,   /**< the on-screen keyboard (touch) */
+		Finger,     /**< one finger is a touch <-> slides the pointer (touch) */
+		Fullscreen, /**< full screen <-> window */
+		CtrlAltDel,
+		Disconnect, /**< asked twice */
+		Screen,     /**< Cell::value: the screen's number, 0 = all */
+		View,       /**< Cell::value: 1 = fit, 0 = actual size */
+		Statistics,
+		Side, /**< Cell::value: 0 = right, 1 = left */
+		Hide
+	};
+
+	enum class Kind
+	{
+		Heading,
+		Label, /**< the name before its choices */
+		Words, /**< text, nothing to press */
+		Press
+	};
+
+	struct Cell
+	{
+		Kind kind = Kind::Words;
+		Action action = Action::None;
+		uint32_t value = 0;
+		std::vector<std::string> lines; /**< the text, broken to fit */
+		std::string state;              /**< "On" or "Off" at the right end */
+		bool on = false;                /**< drawn as chosen */
+		bool enabled = true;
+		bool danger = false; /**< it ends the session at the next press */
+		Rect rect;
+	};
+
+	struct Screen
+	{
+		uint32_t number = 0;
+		bool shown = false;
+		bool enabled = true;
+	};
+
+	/** The client's state the panel shows */
+	struct State
+	{
+		shell::Lang lang = shell::Lang::En;
+		bool fullscreen = false;
+		bool watchOnly = false; /**< no input is sent in this connection */
+		std::vector<Screen> screens;
+		bool allScreens = true;
+		bool fit = true;
+		bool canView = true; /**< fit and actual size can be chosen now */
+		std::string live;    /**< how the connection runs, empty before the first picture */
+		bool statistics = false;
+		bool usb = false;
+		bool camera = false;
+		std::string key; /**< "Ctrl+Alt+0", empty when it is switched off */
+		bool keyboard = false;
+		bool pointer = false;
+	};
+
+	/** The window: pixels, the display's scale, what is cut off (a phone's corners) */
+	struct Frame
+	{
+		float width = 0.0F;
+		float height = 0.0F;
+		float scale = 1.0F;
+		bool touch = false;
+		float left = 0.0F;
+		float top = 0.0F;
+		float right = 0.0F;
+		float bottom = 0.0F;
+	};
+
+	/** The keys that move in the open panel */
+	enum class Key
+	{
+		Next,
+		Previous,
+		Press,
+		Close
+	};
+
+	class Panel
+	{
+	  public:
+		static constexpr uint64_t brightMs = 3000;
+		static constexpr uint64_t confirmMs = 3000;
+		static constexpr uint64_t noteMs = 2500;
+		static constexpr uint64_t hiddenNoteMs = 8000;
+
+		explicit Panel(const Kept& kept = {}, bool pinned = false);
+
+		void setFrame(const Frame& frame);
+		/** @return true when it differs from the last one */
+		bool setState(State state);
+		/** Places everything with the painter's font */
+		void layout(const Measure& measure);
+
+		struct Result
+		{
+			bool taken = false; /**< the client's: the server never sees it */
+			bool redraw = false;
+			Change change = Change::None; /**< of kept(), to be saved */
+			Action action = Action::None; /**< for the context to run */
+			uint32_t value = 0;
+		};
+		[[nodiscard]] Result press(float x, float y, uint64_t now);
+		[[nodiscard]] Result motion(float x, float y, uint64_t now);
+		[[nodiscard]] Result release(float x, float y, uint64_t now);
+		/** down: towards the panel's end */
+		[[nodiscard]] Result wheel(float x, float y, float down);
+		[[nodiscard]] Result key(Key key, uint64_t now);
+		/** The pointer left the window. @return true to redraw */
+		[[nodiscard]] bool leave(uint64_t now);
+
+		/** The key: opens with the first row marked, or closes */
+		void toggle(uint64_t now);
+		void close(uint64_t now);
+		/** Connected, or full screen entered or left: the button in full brightness */
+		[[nodiscard]] bool wake(uint64_t now);
+
+		void note(std::string text, uint64_t now, uint64_t forMs = noteMs);
+		[[nodiscard]] const std::vector<std::string>& noteLines() const;
+		[[nodiscard]] Rect noteRect() const;
+
+		/** @return true to redraw */
+		[[nodiscard]] bool tick(uint64_t now);
+		/** When tick() has something to do, none while all is still */
+		[[nodiscard]] std::optional<uint64_t> deadline() const;
+
+		/** A press or the pointer here is the client's */
+		[[nodiscard]] bool covers(float x, float y) const;
+		[[nodiscard]] bool open() const;
+		[[nodiscard]] bool faded() const;
+		[[nodiscard]] bool asking() const;
+		[[nodiscard]] bool hidden() const;
+		[[nodiscard]] const Kept& kept() const;
+		[[nodiscard]] Rect button() const;
+		[[nodiscard]] Rect box() const;
+		[[nodiscard]] const std::vector<Cell>& cells() const;
+		/** Indexes into cells() */
+		[[nodiscard]] std::optional<size_t> focused() const;
+		[[nodiscard]] std::optional<size_t> hovered() const;
+		/** The scroll mark at the panel's edge, empty when all of it is seen */
+		[[nodiscard]] Rect scrollMark() const;
+		[[nodiscard]] const State& state() const;
+
+	  private:
+		using Id = std::pair<Action, uint32_t>;
+
+		void open(uint64_t now, bool byKey);
+		void bright(uint64_t now);
+		void placeButton();
+		void placeNote(const Measure& measure);
+		[[nodiscard]] bool onButton(float x, float y) const;
+		[[nodiscard]] bool near(float x, float y) const;
+		[[nodiscard]] std::optional<size_t> hit(float x, float y) const;
+		[[nodiscard]] Result run(const Cell& cell, uint64_t now);
+		[[nodiscard]] float points(float value) const;
+
+		struct Grip
+		{
+			float x = 0.0F;
+			float y = 0.0F;
+			bool drag = false;
+		};
+
+		Kept _kept;
+		bool _pinned = false;
+		Frame _frame;
+		State _state;
+		bool _open = false;
+		bool _near = false;
+		std::optional<uint64_t> _brightAt;
+		std::optional<uint64_t> _askedAt;
+		std::optional<Grip> _grip; /**< the button is held */
+		std::optional<Id> _focus;
+		bool _showFocus = false; /**< the next layout scrolls to it */
+		std::optional<size_t> _hover;
+		float _scroll = 0.0F;
+		float _content = 0.0F; /**< the height of all rows */
+		Rect _button;
+		Rect _box;
+		std::vector<Cell> _cells;
+		std::string _note;
+		uint64_t _noteFor = noteMs;
+		std::optional<uint64_t> _noteAt;
+		Rect _noteRect;
+		std::vector<std::string> _noteLines;
+	};
+
+	/** The panel's language for the computer's ("zh", "ja", "fr" of a locale), else English */
+	[[nodiscard]] shell::Lang languageOf(const std::string& code);
+	/** The panel's words; English is the key */
+	[[nodiscard]] std::string panelWord(const std::string& english, shell::Lang lang);
+} // namespace sdl::panel

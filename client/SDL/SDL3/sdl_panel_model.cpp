@@ -1,0 +1,896 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * SDL Client: the round button and its panel: what they show and do
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "sdl_panel_model.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <map>
+#include <sstream>
+#include <tuple>
+
+namespace sdl::panel
+{
+	namespace
+	{
+		/* points */
+		constexpr float buttonSize = 36.0F;
+		constexpr float buttonTouch = 44.0F;
+		constexpr float edgeGap = 6.0F;
+		constexpr float cornerFree = 60.0F; /**< a remote window's own buttons are there */
+		constexpr float nearby = 60.0F;
+		constexpr float dragFrom = 6.0F;
+		constexpr float panelWidth = 320.0F;
+		constexpr float panelTouch = 360.0F;
+		constexpr float panelLeast = 200.0F;
+		constexpr float sheetBelow = 600.0F; /**< a narrower touch screen: from the lower edge */
+		constexpr float pad = 12.0F;
+		constexpr float gap = 6.0F;
+		constexpr float cellPad = 10.0F;
+		constexpr float rowHeight = 30.0F;
+		constexpr float rowTouch = 44.0F;
+		constexpr float lineHeight = 19.0F;
+		constexpr float wheelStep = 40.0F;
+
+		using Words = std::array<const char*, 3>; /* zh, ja, fr; English is the key */
+
+		const std::map<std::string, Words>& table()
+		{
+			static const std::map<std::string, Words> words = {
+				{ "Keyboard", { "键盘", "キーボード", "Clavier" } },
+				{ "Touch", { "触摸", "タッチ", "Tactile" } },
+				{ "Pointer", { "指针", "ポインター", "Pointeur" } },
+				{ "Full screen", { "全屏", "全画面", "Plein écran" } },
+				{ "Window", { "窗口", "ウィンドウ", "Fenêtre" } },
+				{ "Disconnect", { "断开连接", "切断", "Déconnecter" } },
+				{ "Disconnect? Press again",
+				  { "确定断开？再按一次", "切断しますか？もう一度押す",
+				    "Déconnecter ? Appuyez encore" } },
+				{ "You can only watch in this connection.",
+				  { "此连接只能观看。", "この接続では見ることしかできません。",
+				    "Cette connexion permet seulement de regarder." } },
+				{ "Screen", { "屏幕", "画面", "Écran" } },
+				{ "Show", { "显示", "表示", "Afficher" } },
+				{ "All screens", { "所有屏幕", "すべての画面", "Tous les écrans" } },
+				{ "Screen {n}", { "屏幕 {n}", "画面 {n}", "Écran {n}" } },
+				{ "Picture", { "画面", "表示サイズ", "Image" } },
+				{ "Fit", { "适应窗口", "合わせる", "Ajuster" } },
+				{ "Actual size", { "实际大小", "原寸", "Taille réelle" } },
+				{ "Connection", { "连接", "接続", "Connexion" } },
+				{ "Live statistics", { "实时统计", "リアルタイム統計", "Statistiques en direct" } },
+				{ "Devices", { "设备", "デバイス", "Appareils" } },
+				{ "Camera", { "摄像头", "カメラ", "Caméra" } },
+				{ "On", { "开", "オン", "Activé" } },
+				{ "Off", { "关", "オフ", "Désactivé" } },
+				{ "This button", { "此按钮", "このボタン", "Ce bouton" } },
+				{ "Side", { "位置", "位置", "Côté" } },
+				{ "Right", { "右侧", "右", "Droite" } },
+				{ "Left", { "左侧", "左", "Gauche" } },
+				{ "Hide the button", { "隐藏圆形按钮", "ボタンを隠す", "Masquer le bouton" } },
+				{ "Key: {key}", { "快捷键：{key}", "キー：{key}", "Raccourci : {key}" } },
+				{ "The button is hidden. {key} opens this panel.",
+				  { "按钮已隐藏。按 {key} 可打开此面板。",
+				    "ボタンを隠しました。{key} でこのパネルを開けます。",
+				    "Le bouton est masqué. {key} ouvre ce panneau." } },
+			};
+			return words;
+		}
+
+		std::string with(std::string text, const std::string& what, const std::string& value)
+		{
+			const auto at = text.find(what);
+			if (at != std::string::npos)
+				text.replace(at, what.size(), value);
+			return text;
+		}
+
+		std::string named(const std::string& name, const std::string& value, shell::Lang lang)
+		{
+			switch (lang)
+			{
+				case shell::Lang::Zh:
+				case shell::Lang::Ja:
+					return name + "：" + value;
+				case shell::Lang::Fr:
+					return name + " : " + value;
+				default:
+					return name + ": " + value;
+			}
+		}
+
+		bool reached(const std::optional<uint64_t>& since, uint64_t now, uint64_t wait)
+		{
+			return since && (now >= *since) && (now - *since >= wait);
+		}
+	} // namespace
+
+	shell::Lang languageOf(const std::string& code)
+	{
+		if (code == "zh")
+			return shell::Lang::Zh;
+		if (code == "ja")
+			return shell::Lang::Ja;
+		return (code == "fr") ? shell::Lang::Fr : shell::Lang::En;
+	}
+
+	std::string panelWord(const std::string& english, shell::Lang lang)
+	{
+		const auto it = table().find(english);
+		if (it == table().end())
+			return english;
+		switch (lang)
+		{
+			case shell::Lang::Zh:
+				return it->second.at(0);
+			case shell::Lang::Ja:
+				return it->second.at(1);
+			case shell::Lang::Fr:
+				return it->second.at(2);
+			default:
+				return english;
+		}
+	}
+
+	std::string toText(const Kept& kept)
+	{
+		return std::string("side=") + (kept.side == Side::Left ? "left" : "right") +
+		       "\nheight=" + std::to_string(kept.height) +
+		       "\nhidden=" + (kept.hidden ? "yes" : "no") + "\n";
+	}
+
+	Kept fromText(const std::string& text, bool* whole)
+	{
+		Kept kept;
+		bool side = false;
+		bool height = false;
+		bool hidden = false;
+		std::istringstream in(text);
+		std::string line;
+		while (std::getline(in, line))
+		{
+			if ((line == "side=left") || (line == "side=right"))
+			{
+				kept.side = (line == "side=left") ? Side::Left : Side::Right;
+				side = true;
+			}
+			else if ((line == "hidden=yes") || (line == "hidden=no"))
+			{
+				kept.hidden = (line == "hidden=yes");
+				hidden = true;
+			}
+			else if (line.rfind("height=", 0) == 0)
+			{
+				const auto digits = line.substr(7);
+				if (!digits.empty() && (digits.size() <= 4) &&
+				    (digits.find_first_not_of("0123456789") == std::string::npos))
+				{
+					kept.height =
+					    std::min<uint32_t>(static_cast<uint32_t>(std::stoul(digits)), 1000);
+					height = true;
+				}
+			}
+		}
+		if (whole)
+			*whole = side && height && hidden;
+		return kept;
+	}
+
+	Kept startWith(Kept kept, const std::optional<topbar::Option>& option, bool key)
+	{
+		if (!option)
+		{
+			kept.hidden = kept.hidden && key;
+			return kept;
+		}
+		kept.hidden = !option->on;
+		if (option->place == topbar::Place::Left)
+			kept.side = Side::Left;
+		else if (option->place == topbar::Place::Right)
+			kept.side = Side::Right;
+		return kept;
+	}
+
+	Kept changed(Kept kept, const Kept& now, Change change)
+	{
+		if (change == Change::Place)
+		{
+			kept.side = now.side;
+			kept.height = now.height;
+		}
+		else if (change == Change::Hidden)
+			kept.hidden = now.hidden;
+		return kept;
+	}
+
+	Panel::Panel(const Kept& kept, bool pinned) : _kept(kept), _pinned(pinned)
+	{
+	}
+
+	float Panel::points(float value) const
+	{
+		return std::round(value * _frame.scale);
+	}
+
+	void Panel::setFrame(const Frame& frame)
+	{
+		_frame = frame;
+		if (!(_frame.scale > 0.0F))
+			_frame.scale = 1.0F;
+	}
+
+	bool Panel::setState(State state)
+	{
+		const auto values = [](const State& s)
+		{
+			return std::tie(s.lang, s.fullscreen, s.watchOnly, s.allScreens, s.fit, s.canView,
+			                s.live, s.statistics, s.usb, s.camera, s.key, s.keyboard, s.pointer);
+		};
+		const bool same = (values(state) == values(_state)) &&
+		                  std::equal(state.screens.begin(), state.screens.end(),
+		                             _state.screens.begin(), _state.screens.end(),
+		                             [](const Screen& a, const Screen& b)
+		                             {
+			                             return (a.number == b.number) && (a.shown == b.shown) &&
+			                                    (a.enabled == b.enabled);
+		                             });
+		_state = std::move(state);
+		return !same;
+	}
+
+	void Panel::placeButton()
+	{
+		const float size = points(_frame.touch ? buttonTouch : buttonSize);
+		const float free = points(cornerFree);
+		const float least = _frame.top + free;
+		const float most = _frame.height - _frame.bottom - free - size;
+		float y = (_frame.height * static_cast<float>(_kept.height) / 1000.0F) - (size / 2.0F);
+		/* a window too low for free corners: the middle */
+		y = (most < least) ? ((_frame.height - size) / 2.0F) : std::clamp(y, least, most);
+		const float x = (_kept.side == Side::Left)
+		                    ? (_frame.left + points(edgeGap))
+		                    : (_frame.width - _frame.right - points(edgeGap) - size);
+		_button = { std::round(x), std::round(y), size, size };
+	}
+
+	void Panel::placeNote(const Measure& measure)
+	{
+		_noteLines.clear();
+		_noteRect = {};
+		if (_note.empty())
+			return;
+		const float room = _frame.width - _frame.left - _frame.right - (2.0F * points(gap));
+		const float inner = room - (2.0F * points(cellPad));
+		_noteLines = topbar::wrapped(_note, inner, measure);
+		float widest = 0.0F;
+		for (const auto& line : _noteLines)
+			widest = std::max(widest, std::ceil(measure(line)));
+		const float w = std::min(room, widest + (2.0F * points(cellPad)));
+		const float h = (static_cast<float>(_noteLines.size()) * points(lineHeight)) + points(gap);
+		_noteRect = { _frame.left + points(gap) + std::floor((room - w) / 2.0F),
+			          _frame.top + points(gap), w, h };
+	}
+
+	void Panel::layout(const Measure& measure)
+	{
+		placeButton();
+		placeNote(measure);
+		_cells.clear();
+		_box = {};
+		if (!_open)
+			return;
+
+		const auto lang = _state.lang;
+		const bool sheet = _frame.touch && (_frame.width < points(sheetBelow));
+		const float margin = points(gap);
+		const float room = std::max(0.0F, _frame.width - _frame.left - _frame.right);
+		float w = room;
+		if (!sheet)
+		{
+			const float beside = room - _button.w - points(edgeGap) - (2.0F * margin);
+			w = std::min(points(_frame.touch ? panelTouch : panelWidth),
+			             std::max(beside, std::min(room, points(panelLeast))));
+		}
+		const float inner = w - (2.0F * points(pad));
+		const float row = points(_frame.touch ? rowTouch : rowHeight);
+		const float line = points(lineHeight);
+		const float between = points(gap);
+		const float side = points(cellPad);
+		float y = points(pad);
+
+		/* places a cell at x,y in the panel's own numbers; its height follows its text */
+		const auto place = [&](Cell cell, const std::string& text, float x, float width)
+		{
+			const bool press = cell.kind == Kind::Press;
+			const float end = cell.state.empty() ? 0.0F : (std::ceil(measure(cell.state)) + side);
+			cell.lines =
+			    topbar::wrapped(text, width - (press ? (2.0F * side) : 0.0F) - end, measure);
+			const float tall = static_cast<float>(cell.lines.size()) * line;
+			cell.rect = { x, y, width, press ? std::max(row, tall + between) : tall };
+			_cells.push_back(std::move(cell));
+			return _cells.back().rect.h;
+		};
+		const auto whole = [&](Cell cell, const std::string& text)
+		{ y += place(std::move(cell), text, points(pad), inner) + between; };
+		const auto heading = [&](const char* text)
+		{
+			y += between;
+			Cell cell;
+			cell.kind = Kind::Heading;
+			whole(std::move(cell), panelWord(text, lang));
+		};
+		const auto words = [&](const std::string& text) { whole(Cell{}, text); };
+		using Choice = std::pair<Cell, std::string>;
+		/* side by side in equal parts, under each other when a text does not fit its part */
+		const auto pairOf = [&](const std::vector<Choice>& list)
+		{
+			const auto count = static_cast<float>(list.size());
+			const float part = std::floor((inner - (between * (count - 1.0F))) / count);
+			const bool fits = std::all_of(list.begin(), list.end(), [&](const Choice& c)
+			                              { return measure(c.second) + (2.0F * side) <= part; });
+			float x = points(pad);
+			float tallest = 0.0F;
+			for (const auto& [cell, text] : list)
+			{
+				if (!fits)
+				{
+					whole(cell, text);
+					continue;
+				}
+				tallest = std::max(tallest, place(cell, text, x, part));
+				x += part + between;
+			}
+			if (fits)
+				y += tallest + between;
+		};
+		/* a name, then its choices, as many on a line as fit */
+		const auto choices = [&](const char* name, const std::vector<Choice>& list)
+		{
+			const auto text = panelWord(name, lang);
+			const float start = points(pad);
+			const float width = std::min(inner, std::ceil(measure(text)));
+			Cell label;
+			label.kind = Kind::Label;
+			std::ignore = place(std::move(label), text, start, width);
+			_cells.back().rect.h = row; /* the painter puts it in the middle of the row */
+			float x = start + width + side;
+			float tallest = row;
+			for (const auto& [cell, choice] : list)
+			{
+				const float need = std::min(inner, std::ceil(measure(choice)) + (2.0F * side));
+				if ((x > start) && (x + need > start + inner))
+				{
+					y += tallest + between;
+					x = start;
+					tallest = row;
+				}
+				tallest = std::max(tallest, place(cell, choice, x, need));
+				x += need + between;
+			}
+			y += tallest + between;
+		};
+		const auto pressed =
+		    [](Action action, uint32_t value = 0, bool on = false, bool enabled = true)
+		{
+			Cell cell;
+			cell.kind = Kind::Press;
+			cell.action = action;
+			cell.value = value;
+			cell.on = on;
+			cell.enabled = enabled;
+			return cell;
+		};
+		const auto onOff = [&](bool on) { return panelWord(on ? "On" : "Off", lang); };
+
+		/* the top */
+		std::vector<Choice> top;
+		if (_frame.touch)
+		{
+			top.emplace_back(pressed(Action::Keyboard, 0, _state.keyboard),
+			                 panelWord("Keyboard", lang));
+			top.emplace_back(pressed(Action::Finger),
+			                 panelWord(_state.pointer ? "Pointer" : "Touch", lang));
+		}
+		else
+			top.emplace_back(pressed(Action::Fullscreen),
+			                 panelWord(_state.fullscreen ? "Window" : "Full screen", lang));
+		top.emplace_back(pressed(Action::CtrlAltDel, 0, false, !_state.watchOnly), "Ctrl+Alt+Del");
+		pairOf(top);
+		if (_state.watchOnly)
+			words(panelWord("You can only watch in this connection.", lang));
+		auto leave = pressed(Action::Disconnect);
+		leave.danger = _askedAt.has_value();
+		whole(std::move(leave),
+		      panelWord(_askedAt ? "Disconnect? Press again" : "Disconnect", lang));
+
+		heading("Screen");
+		if (_state.screens.size() > 1)
+		{
+			std::vector<Choice> list;
+			list.emplace_back(pressed(Action::Screen, 0, _state.allScreens),
+			                  panelWord("All screens", lang));
+			for (const auto& screen : _state.screens)
+				list.emplace_back(
+				    pressed(Action::Screen, screen.number, screen.shown && !_state.allScreens,
+				            screen.enabled),
+				    with(panelWord("Screen {n}", lang), "{n}", std::to_string(screen.number)));
+			choices("Show", list);
+		}
+		choices("Picture",
+		        { { pressed(Action::View, 1, _state.fit, _state.canView), panelWord("Fit", lang) },
+		          { pressed(Action::View, 0, !_state.fit, _state.canView),
+		            panelWord("Actual size", lang) } });
+
+		heading("Connection");
+		if (!_state.live.empty())
+			words(_state.live);
+		auto statistics = pressed(Action::Statistics, 0, _state.statistics);
+		statistics.state = onOff(_state.statistics);
+		whole(std::move(statistics), panelWord("Live statistics", lang));
+
+		heading("Devices");
+		words(named("USB", onOff(_state.usb), lang));
+		words(named(panelWord("Camera", lang), onOff(_state.camera), lang));
+
+		heading("This button");
+		choices(
+		    "Side",
+		    { { pressed(Action::Side, 0, _kept.side == Side::Right), panelWord("Right", lang) },
+		      { pressed(Action::Side, 1, _kept.side == Side::Left), panelWord("Left", lang) } });
+		if (!_frame.touch)
+		{
+			/* without the key nothing else would open the panel; a hidden one can come back */
+			auto hide = pressed(Action::Hide, 0, _kept.hidden, !_state.key.empty() || _kept.hidden);
+			hide.state = onOff(_kept.hidden);
+			whole(std::move(hide), panelWord("Hide the button", lang));
+		}
+		words(with(panelWord("Key: {key}", lang), "{key}",
+		           _state.key.empty() ? panelWord("Off", lang) : _state.key));
+
+		_content = y - between + points(pad);
+		const float highest =
+		    std::max(0.0F, _frame.height - _frame.top - _frame.bottom - (2.0F * margin));
+		const float h = std::min(_content, highest);
+		if (sheet)
+			_box = { _frame.left, _frame.height - _frame.bottom - h, w, h };
+		else
+		{
+			const float x = (_kept.side == Side::Left) ? (_button.x + _button.w + margin)
+			                                           : (_button.x - margin - w);
+			const float low = _frame.left;
+			const float high = std::max(low, _frame.width - _frame.right - w);
+			const float up = _frame.top + margin;
+			_box = { std::clamp(x, low, high),
+				     std::clamp(_button.y, up, std::max(up, up + highest - h)), w, h };
+		}
+
+		const auto focus = focused();
+		if (_showFocus && focus)
+		{
+			const auto& r = _cells.at(*focus).rect;
+			_scroll = std::min(_scroll, r.y - points(pad));
+			_scroll = std::max(_scroll, r.y + r.h + points(pad) - h);
+		}
+		_showFocus = false;
+		_scroll = std::clamp(_scroll, 0.0F, std::max(0.0F, _content - h));
+		for (auto& cell : _cells)
+		{
+			cell.rect.x += _box.x;
+			cell.rect.y += _box.y - _scroll;
+		}
+		if (_hover && (*_hover >= _cells.size()))
+			_hover.reset();
+	}
+
+	bool Panel::onButton(float x, float y) const
+	{
+		if (_kept.hidden || (_button.w <= 0.0F))
+			return false;
+		const float r = _button.w / 2.0F;
+		return std::hypot(x - (_button.x + r), y - (_button.y + r)) <= r;
+	}
+
+	bool Panel::near(float x, float y) const
+	{
+		const float r = _button.w / 2.0F;
+		return !_kept.hidden &&
+		       (std::hypot(x - (_button.x + r), y - (_button.y + r)) <= r + points(nearby));
+	}
+
+	bool Panel::covers(float x, float y) const
+	{
+		return _open || _grip || onButton(x, y);
+	}
+
+	std::optional<size_t> Panel::hit(float x, float y) const
+	{
+		if (!_open || !_box.contains(x, y))
+			return std::nullopt;
+		for (size_t i = 0; i < _cells.size(); i++)
+		{
+			if ((_cells.at(i).kind == Kind::Press) && _cells.at(i).rect.contains(x, y))
+				return i;
+		}
+		return std::nullopt;
+	}
+
+	void Panel::bright(uint64_t now)
+	{
+		_brightAt = now;
+	}
+
+	bool Panel::wake(uint64_t now)
+	{
+		const bool redraw = faded();
+		bright(now);
+		return redraw && !_kept.hidden;
+	}
+
+	void Panel::open(uint64_t now, bool byKey)
+	{
+		_open = true;
+		_scroll = 0.0F;
+		_hover.reset();
+		_focus.reset();
+		if (byKey)
+			_focus = Id{ _frame.touch ? Action::Keyboard : Action::Fullscreen, 0 };
+		bright(now);
+	}
+
+	void Panel::close(uint64_t now)
+	{
+		if (!_open)
+			return;
+		_open = false;
+		_askedAt.reset();
+		_focus.reset();
+		_hover.reset();
+		bright(now);
+	}
+
+	void Panel::toggle(uint64_t now)
+	{
+		_grip.reset();
+		if (_open)
+			close(now);
+		else
+			open(now, true);
+	}
+
+	Panel::Result Panel::run(const Cell& cell, uint64_t now)
+	{
+		Result result;
+		result.taken = true;
+		if (!cell.enabled)
+			return result;
+		result.redraw = true;
+		if (cell.action != Action::Disconnect)
+			_askedAt.reset();
+		switch (cell.action)
+		{
+			case Action::Disconnect:
+				if (!_askedAt)
+				{
+					_askedAt = now;
+					return result;
+				}
+				close(now);
+				break;
+			case Action::Fullscreen:
+			case Action::CtrlAltDel:
+				close(now);
+				break;
+			case Action::Screen:
+			case Action::View:
+				if (cell.on)
+					return result; /* it is so already */
+				break;
+			case Action::Side:
+				_kept.side = (cell.value == 1) ? Side::Left : Side::Right;
+				result.change = Change::Place;
+				return result;
+			case Action::Hide:
+				_kept.hidden = !_kept.hidden;
+				if (_kept.hidden)
+					note(with(panelWord("The button is hidden. {key} opens this panel.",
+					                    _state.lang),
+					          "{key}", _state.key),
+					     now, hiddenNoteMs);
+				result.change = Change::Hidden;
+				return result;
+			default:
+				break;
+		}
+		result.action = cell.action;
+		result.value = cell.value;
+		return result;
+	}
+
+	Panel::Result Panel::press(float x, float y, uint64_t now)
+	{
+		Result result;
+		if (onButton(x, y))
+		{
+			_grip = Grip{ x, y, false };
+			result.taken = true;
+			result.redraw = faded();
+			bright(now);
+			return result;
+		}
+		if (!_open)
+			return result;
+		if (!_box.contains(x, y))
+		{
+			close(now);
+			result.taken = true;
+			result.redraw = true;
+			return result;
+		}
+		result.taken = true;
+		const auto index = hit(x, y);
+		if (!index)
+			return result;
+		const Cell cell = _cells.at(*index);
+		_focus.reset();
+		return run(cell, now);
+	}
+
+	Panel::Result Panel::motion(float x, float y, uint64_t now)
+	{
+		Result result;
+		const bool was = faded();
+		if (_grip)
+		{
+			result.taken = true;
+			if (!_grip->drag && (std::hypot(x - _grip->x, y - _grip->y) > points(dragFrom)))
+				_grip->drag = true;
+			if (_grip->drag && (_frame.height > 0.0F))
+			{
+				_kept.side = (x < _frame.width / 2.0F) ? Side::Left : Side::Right;
+				/* kept where it can stand, not where the pointer went */
+				_kept.height = static_cast<uint32_t>(
+				    std::lround(std::clamp(y / _frame.height, 0.0F, 1.0F) * 1000.0F));
+				placeButton();
+				_kept.height = static_cast<uint32_t>(
+				    std::lround((_button.y + (_button.h / 2.0F)) / _frame.height * 1000.0F));
+				result.redraw = true;
+			}
+			return result;
+		}
+		const bool close = near(x, y);
+		if (close || _near)
+			bright(now);
+		_near = close;
+		const auto hover = hit(x, y);
+		result.redraw = (hover != _hover) || (was != faded());
+		_hover = hover;
+		result.taken = covers(x, y);
+		return result;
+	}
+
+	Panel::Result Panel::release(float /* x */, float /* y */, uint64_t now)
+	{
+		Result result;
+		if (!_grip)
+			return result;
+		const bool drag = _grip->drag;
+		_grip.reset();
+		bright(now);
+		result.taken = true;
+		result.redraw = true;
+		if (drag)
+		{
+			result.change = Change::Place;
+			return result;
+		}
+		if (_open)
+			close(now);
+		else
+			open(now, false);
+		return result;
+	}
+
+	Panel::Result Panel::wheel(float x, float y, float down)
+	{
+		Result result;
+		result.taken = covers(x, y);
+		if (!_open)
+			return result;
+		const float before = _scroll;
+		_scroll = std::clamp(_scroll + (down * points(wheelStep)), 0.0F,
+		                     std::max(0.0F, _content - _box.h));
+		_hover.reset();
+		result.redraw = std::fabs(before - _scroll) > 0.0F;
+		return result;
+	}
+
+	Panel::Result Panel::key(Key key, uint64_t now)
+	{
+		Result result;
+		if (!_open)
+			return result;
+		result.taken = true;
+		if (key == Key::Close)
+		{
+			close(now);
+			result.redraw = true;
+			return result;
+		}
+		const auto at = focused();
+		if (key == Key::Press)
+			return at ? run(Cell(_cells.at(*at)), now) : result;
+
+		const auto count = _cells.size();
+		if (count == 0)
+			return result;
+		const bool next = key == Key::Next;
+		size_t i = at ? *at : (next ? (count - 1) : 0);
+		for (size_t tried = 0; tried < count; tried++)
+		{
+			i = next ? ((i + 1) % count) : ((i + count - 1) % count);
+			const auto& cell = _cells.at(i);
+			if ((cell.kind != Kind::Press) || !cell.enabled)
+				continue;
+			_focus = Id{ cell.action, cell.value };
+			_showFocus = true;
+			result.redraw = true;
+			break;
+		}
+		return result;
+	}
+
+	bool Panel::leave(uint64_t now)
+	{
+		const bool redraw = _hover.has_value();
+		_hover.reset();
+		if (_near)
+			bright(now);
+		_near = false;
+		return redraw;
+	}
+
+	void Panel::note(std::string text, uint64_t now, uint64_t forMs)
+	{
+		_note = std::move(text);
+		_noteFor = forMs;
+		_noteAt = now;
+		if (_note.empty())
+			_noteAt.reset();
+	}
+
+	bool Panel::tick(uint64_t now)
+	{
+		bool redraw = false;
+		if (!_pinned && !_open && !_near && !_grip && reached(_brightAt, now, brightMs))
+		{
+			_brightAt.reset();
+			redraw = !_kept.hidden;
+		}
+		if (reached(_askedAt, now, confirmMs))
+		{
+			_askedAt.reset();
+			redraw = true;
+		}
+		if (reached(_noteAt, now, _noteFor))
+		{
+			_note.clear();
+			_noteAt.reset();
+			redraw = true;
+		}
+		return redraw;
+	}
+
+	std::optional<uint64_t> Panel::deadline() const
+	{
+		std::optional<uint64_t> next;
+		const auto earliest = [&](const std::optional<uint64_t>& since, uint64_t wait)
+		{
+			if (since && (!next || (*since + wait < *next)))
+				next = *since + wait;
+		};
+		if (!_pinned && !_open && !_near && !_grip && !_kept.hidden)
+			earliest(_brightAt, brightMs);
+		earliest(_askedAt, confirmMs);
+		earliest(_noteAt, _noteFor);
+		return next;
+	}
+
+	bool Panel::faded() const
+	{
+		return !_pinned && !_open && !_near && !_grip && !_brightAt;
+	}
+
+	const std::vector<std::string>& Panel::noteLines() const
+	{
+		return _noteLines;
+	}
+
+	Rect Panel::noteRect() const
+	{
+		return _noteRect;
+	}
+
+	bool Panel::open() const
+	{
+		return _open;
+	}
+
+	bool Panel::asking() const
+	{
+		return _askedAt.has_value();
+	}
+
+	bool Panel::hidden() const
+	{
+		return _kept.hidden;
+	}
+
+	const Kept& Panel::kept() const
+	{
+		return _kept;
+	}
+
+	Rect Panel::button() const
+	{
+		return _button;
+	}
+
+	Rect Panel::box() const
+	{
+		return _box;
+	}
+
+	const std::vector<Cell>& Panel::cells() const
+	{
+		return _cells;
+	}
+
+	std::optional<size_t> Panel::focused() const
+	{
+		if (!_focus)
+			return std::nullopt;
+		for (size_t i = 0; i < _cells.size(); i++)
+		{
+			const auto& cell = _cells.at(i);
+			if ((cell.kind == Kind::Press) && (Id{ cell.action, cell.value } == *_focus))
+				return i;
+		}
+		return std::nullopt;
+	}
+
+	std::optional<size_t> Panel::hovered() const
+	{
+		return _hover;
+	}
+
+	Rect Panel::scrollMark() const
+	{
+		if (!_open || (_content <= _box.h) || (_content <= 0.0F))
+			return {};
+		const float h = std::round(_box.h * _box.h / _content);
+		const float w = points(3.0F);
+		const float y = _box.y + std::round((_box.h - h) * _scroll / (_content - _box.h));
+		return { _box.x + _box.w - w - points(3.0F), y, w, h };
+	}
+
+	const State& Panel::state() const
+	{
+		return _state;
+	}
+} // namespace sdl::panel
