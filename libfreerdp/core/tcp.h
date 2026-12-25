@@ -155,6 +155,7 @@ typedef struct
 	UINT64 lastReceived; /* ms, GetTickCount64() */
 	UINT64 lastAcked;
 	BOOL asked; /* the keep-alive's delay is shortened, see freerdp_tcp_ask() */
+	BOOL addressSeen; /* see freerdp_tcp_is_address_gone() */
 } rdpTcpLife;
 
 /** @param waiting something was sent that the peer has not confirmed
@@ -169,6 +170,21 @@ FREERDP_LOCAL BOOL freerdp_tcp_get_life(const rdpSettings* settings, int sockfd,
  *  @return FALSE without a keep-alive, or where freerdp_tcp_get_life() can't see its answer */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL freerdp_tcp_ask(const rdpSettings* settings, int sockfd, rdpTcpLife* life);
+
+/** Whether this computer has lost the address the connection uses: nothing can arrive any more. An
+ *  address that is still listed is there, also a deprecated one. One that never was listed (a
+ *  transparent proxy's) can't get lost.
+ *  @return FALSE too where nothing can be said: 127.0.0.1 and ::1, no TCP socket, no list of the
+ *          addresses, all systems but Linux */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL freerdp_tcp_is_address_gone(int sockfd, rdpTcpLife* life);
+
+#if defined(__linux__)
+struct ifaddrs;
+/** @return 1 own is in the list, 0 it isn't, -1 that says nothing */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL int freerdp_tcp_find_address(const struct ifaddrs* list, const struct sockaddr* own);
+#endif
 
 WINPR_ATTR_MALLOC(free, 1)
 WINPR_ATTR_NODISCARD

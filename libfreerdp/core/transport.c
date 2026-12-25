@@ -1090,6 +1090,16 @@ BOOL transport_get_life(rdpTransport* transport, UINT64* received, UINT64* acked
 	return TRUE;
 }
 
+BOOL transport_is_address_gone(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+#if defined(WITH_QUIC)
+	if (transport->quicConn)
+		return FALSE;
+#endif
+	return freerdp_tcp_is_address_gone(transport_get_tcp_socket(transport), &transport->tcpLife);
+}
+
 BOOL transport_ask_for_life(rdpTransport* transport)
 {
 	WINPR_ASSERT(transport);

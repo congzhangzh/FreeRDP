@@ -34,6 +34,7 @@ if(BUILD_TESTING_INTERNAL)
     TestRemoteSettings.c
     TestTcp.c
     TestTcpKeepsCancel.c
+    TestTcpAddress.c
     TestSignsOfLife.c
     TestSignsOfLifePause.c
     TestKnock.c

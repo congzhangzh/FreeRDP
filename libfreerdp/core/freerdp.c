@@ -1355,6 +1355,13 @@ BOOL freerdp_get_life(rdpContext* context, UINT64* received, UINT64* acked, BOOL
 	return transport_get_life(context->rdp->transport, received, acked, waiting);
 }
 
+BOOL freerdp_is_address_gone(rdpContext* context)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(context->rdp);
+	return transport_is_address_gone(context->rdp->transport);
+}
+
 BOOL freerdp_ask_for_life(rdpContext* context)
 {
 	WINPR_ASSERT(context);

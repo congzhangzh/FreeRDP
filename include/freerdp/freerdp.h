@@ -916,6 +916,16 @@ owned by rdpRdp */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_ask_for_life(rdpContext* context);
 
+	/** This computer no longer has the network address that the connection uses, for example after
+	 *  a change of the network. A TCP connection can't go on then, unless the same address comes
+	 *  back. Does not wait for the network. Only on the thread that runs the connection, and to be
+	 *  asked while the address is still there too.
+	 *  @return FALSE as well when nothing is known: over QUIC, behind a gateway or a proxy, to this
+	 *          computer itself, on all systems but Linux
+	 *  @since version 3.36.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_is_address_gone(rdpContext* context);
+
 	/** A knock: is the server there? Asked beside a connection that is lost, before a login. It is
 	 *  a connection of its own, only up to the server's first answer, and is closed at once then: no
 	 *  login, no session, no look at the certificate, nothing is changed in a context or in the

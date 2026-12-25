@@ -124,6 +124,10 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_get_life(rdpTransport* transport, UINT64* received, UINT64* acked,
                                       BOOL* waiting);
 
+/** see freerdp_is_address_gone() */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_is_address_gone(rdpTransport* transport);
+
 /** Sends something the peer has to answer, see freerdp_ask_for_life() */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_ask_for_life(rdpTransport* transport);

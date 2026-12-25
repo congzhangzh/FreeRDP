@@ -91,6 +91,7 @@
 #endif
 
 #if defined(__linux__)
+#include <ifaddrs.h>
 #include <linux/sockios.h> /* SIOCOUTQ */
 #endif
 
@@ -1782,6 +1783,86 @@ BOOL freerdp_tcp_get_life(WINPR_ATTR_UNUSED const rdpSettings* settings,
 
 BOOL freerdp_tcp_ask(WINPR_ATTR_UNUSED const rdpSettings* settings, WINPR_ATTR_UNUSED int sockfd,
                      WINPR_ATTR_UNUSED rdpTcpLife* life)
+{
+	return FALSE;
+}
+#endif
+
+#if defined(__linux__)
+/* IPv4 as the IPv6 address that stands for it: a socket for both kinds says it that way. Only a
+ * link-local address needs its interface to be told from another one. */
+static BOOL tcp_plain_address(const struct sockaddr* from, struct in6_addr* address, UINT32* scope)
+{
+	*scope = 0;
+	if (from->sa_family == AF_INET6)
+	{
+		struct sockaddr_in6 in6 = WINPR_C_ARRAY_INIT;
+		memcpy(&in6, from, sizeof(in6));
+		*address = in6.sin6_addr;
+		if (IN6_IS_ADDR_LINKLOCAL(address))
+			*scope = in6.sin6_scope_id;
+		return TRUE;
+	}
+	if (from->sa_family != AF_INET)
+		return FALSE;
+
+	const BYTE prefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+	struct sockaddr_in in = WINPR_C_ARRAY_INIT;
+	memcpy(&in, from, sizeof(in));
+	memcpy(&address->s6_addr[0], prefix, sizeof(prefix));
+	memcpy(&address->s6_addr[sizeof(prefix)], &in.sin_addr, sizeof(in.sin_addr));
+	return TRUE;
+}
+
+int freerdp_tcp_find_address(const struct ifaddrs* list, const struct sockaddr* own)
+{
+	WINPR_ASSERT(own);
+
+	struct in6_addr address = WINPR_C_ARRAY_INIT;
+	UINT32 scope = 0;
+	/* 127.x.x.x and ::1 say nothing of a network: a proxy or a tunnel on this computer */
+	if (!tcp_plain_address(own, &address, &scope) || IN6_IS_ADDR_UNSPECIFIED(&address) ||
+	    IN6_IS_ADDR_LOOPBACK(&address) ||
+	    (IN6_IS_ADDR_V4MAPPED(&address) &&
+	     ((address.s6_addr[12] == 127) || (address.s6_addr[12] == 0))))
+		return -1;
+
+	int rc = -1;
+	for (const struct ifaddrs* cur = list; cur; cur = cur->ifa_next)
+	{
+		struct in6_addr there = WINPR_C_ARRAY_INIT;
+		UINT32 thereScope = 0;
+		if (!cur->ifa_addr || !tcp_plain_address(cur->ifa_addr, &there, &thereScope))
+			continue;
+		rc = 0;
+		if (IN6_ARE_ADDR_EQUAL(&address, &there) && (scope == thereScope))
+			return 1;
+	}
+	/* not one address, not even the loopback's: the list isn't shown to us */
+	return rc;
+}
+
+BOOL freerdp_tcp_is_address_gone(int sockfd, rdpTcpLife* life)
+{
+	WINPR_ASSERT(life);
+
+	struct sockaddr_storage own = WINPR_C_ARRAY_INIT;
+	socklen_t len = sizeof(own);
+	if ((sockfd < 0) || (getsockname(sockfd, (struct sockaddr*)&own, &len) != 0))
+		return FALSE;
+
+	struct ifaddrs* list = nullptr;
+	if (getifaddrs(&list) != 0)
+		return FALSE;
+	const int found = freerdp_tcp_find_address(list, (const struct sockaddr*)&own);
+	freeifaddrs(list);
+
+	if (found > 0)
+		life->addressSeen = TRUE;
+	return (found == 0) && life->addressSeen;
+}
+#else
+BOOL freerdp_tcp_is_address_gone(WINPR_ATTR_UNUSED int sockfd, WINPR_ATTR_UNUSED rdpTcpLife* life)
 {
 	return FALSE;
 }
