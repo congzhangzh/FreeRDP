@@ -42,7 +42,8 @@
 #define HUB_PACKET_MIN 1200
 #define HUB_PIPES 16 /* that the other side may open in one line at a time */
 /** What one pipe may send before the receiver says that it passed bytes on. It bounds what waits
- * at the hub, and with a long road also the speed: this much per round trip. */
+ * at the hub, and with a long road also the speed: this much per round trip. The usual value; see
+ * hub_tls_pipe_window(). */
 #define HUB_PIPE_WINDOW (512 * 1024)
 
 typedef struct hubTls hubTls;
@@ -53,6 +54,8 @@ typedef int (*hubMay)(void* user, const char* fingerprint);
 
 /** Key and certificate from two PEM files. */
 hubTls* hub_tls_new(int server, const char* keyFile, const char* certFile, hubMay may, void* user);
+/** For the lines made after this. */
+void hub_tls_pipe_window(hubTls* tls, size_t bytes);
 void hub_tls_free(hubTls* tls);
 
 /** Makes a key and its certificate. The key file is readable by its owner only; neither file may

@@ -133,7 +133,7 @@ typedef struct
 	int connecting;
 	int greeted;
 	hubSeal* seal;
-	uint8_t* out; /* for the socket; at most HUB_PIPE_WINDOW: more the sender may not send */
+	uint8_t* out; /* for the socket; at most pipeWindow: more the sender may not send */
 	size_t outLen;
 	size_t outSize;
 	size_t owed; /* bytes of the pipe for which no new room was given yet */
@@ -148,6 +148,7 @@ typedef struct program
 	int role; /* KIND_NONE: the hub */
 	int numbers;
 	uint64_t queueLimit;
+	size_t pipeWindow;
 	int road; /* the UDP socket to the other side of the line */
 	struct sockaddr_storage local;
 	socklen_t localLen;
@@ -1374,8 +1375,8 @@ static int usage(void)
 	    "freerdp-session-hub app <folder> <hub> <port> <computer> <local port>\n"
 	    "freerdp-session-hub computer <folder> <hub> <port> <desktop server> <port>\n"
 	    "    the folder holds the device's key and 'hub': the hub's fingerprint\n"
-	    "In front: --queue-ms <n> (a packet waits no longer, 20) and --numbers (a line a "
-	    "second)\n");
+	    "In front: --queue-ms <n> (a packet waits no longer, 20), --pipe-kb <n> (what a "
+	    "TCP connection sends ahead, 512) and --numbers (a line a second)\n");
 	return 2;
 }
 
@@ -1386,6 +1387,7 @@ int main(int argc, char* argv[])
 	char crt[512];
 	char file[512];
 	p.queueLimit = 20 * MS;
+	p.pipeWindow = HUB_PIPE_WINDOW;
 	p.road = p.inside = p.door = -1;
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 		p.mine[x].sock = -1;
@@ -1407,6 +1409,14 @@ int main(int argc, char* argv[])
 			if ((ms < 1) || (ms > 1000) || (*end != '\0'))
 				return usage();
 			p.queueLimit = ms * MS;
+		}
+		else if ((strcmp(argv[a], "--pipe-kb") == 0) && (a + 1 < argc))
+		{
+			char* end = NULL;
+			const unsigned long kb = strtoul(argv[++a], &end, 10);
+			if ((kb < 64) || (kb > 16384) || (*end != '\0'))
+				return usage();
+			p.pipeWindow = kb * 1024;
 		}
 		else
 			return usage();
@@ -1545,7 +1555,9 @@ int main(int argc, char* argv[])
 	(void)sigaction(SIGINT, &act, NULL);
 	/* the pacing asks for waits far under a millisecond */
 	(void)prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
-	say("%s: ready, a packet waits %llu ms at most", what, (unsigned long long)(p.queueLimit / MS));
+	hub_tls_pipe_window(p.tls, p.pipeWindow);
+	say("%s: ready, a packet waits %llu ms at most, a TCP connection sends %zu KB ahead", what,
+	    (unsigned long long)(p.queueLimit / MS), p.pipeWindow / 1024);
 	run(&p);
 
 	const uint64_t now = hub_now();

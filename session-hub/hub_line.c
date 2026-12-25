@@ -60,6 +60,7 @@ struct hubTls
 {
 	SSL_CTX* ctx;
 	int server;
+	size_t pipeWindow;
 	hubMay may;
 	void* user;
 };
@@ -236,6 +237,7 @@ hubTls* hub_tls_new(int server, const char* keyFile, const char* certFile, hubMa
 	if (!tls)
 		return NULL;
 	tls->server = server;
+	tls->pipeWindow = HUB_PIPE_WINDOW;
 	tls->may = may;
 	tls->user = user;
 	tls->ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
@@ -256,6 +258,11 @@ hubTls* hub_tls_new(int server, const char* keyFile, const char* certFile, hubMa
 	if (server)
 		SSL_CTX_set_alpn_select_cb(tls->ctx, hub_alpn, NULL);
 	return tls;
+}
+
+void hub_tls_pipe_window(hubTls* tls, size_t bytes)
+{
+	tls->pipeWindow = bytes;
 }
 
 void hub_tls_free(hubTls* tls)
@@ -500,7 +507,8 @@ static void hub_callbacks(ngtcp2_callbacks* cb, int server)
  * and the smallest one that still carries a session's first packet */
 static const uint16_t hub_probes[] = { 1350, HUB_PKT, 1252 };
 
-static void hub_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, uint64_t now)
+static void hub_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, size_t pipeWindow,
+                         uint64_t now)
 {
 	ngtcp2_settings_default(st);
 	st->initial_ts = now;
@@ -512,9 +520,9 @@ static void hub_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, uint6
 	st->pmtud_probeslen = sizeof(hub_probes) / sizeof(hub_probes[0]);
 
 	ngtcp2_transport_params_default(tp);
-	tp->initial_max_stream_data_bidi_local = HUB_PIPE_WINDOW;
-	tp->initial_max_stream_data_bidi_remote = HUB_PIPE_WINDOW;
-	tp->initial_max_data = (uint64_t)HUB_PIPES * HUB_PIPE_WINDOW;
+	tp->initial_max_stream_data_bidi_local = pipeWindow;
+	tp->initial_max_stream_data_bidi_remote = pipeWindow;
+	tp->initial_max_data = HUB_PIPES * (uint64_t)pipeWindow;
 	tp->initial_max_streams_bidi = HUB_PIPES;
 	tp->max_idle_timeout = HUB_IDLE;
 	tp->max_datagram_frame_size = 65535;
@@ -596,7 +604,7 @@ hubLine* hub_line_connect(const hubTls* tls, const hubCalls* calls, const struct
 	ngtcp2_settings st;
 	ngtcp2_transport_params tp;
 	hub_callbacks(&cb, 0);
-	hub_settings(&st, &tp, now);
+	hub_settings(&st, &tp, tls->pipeWindow, now);
 	const ngtcp2_path path =
 	    hub_path((const struct sockaddr*)&line->local, localLen, remote, remoteLen);
 	if ((RAND_bytes(dcid.data, (int)dcid.datalen) != 1) ||
@@ -661,7 +669,7 @@ hubLine* hub_line_accept(const hubTls* tls, const hubCalls* calls, const uint8_t
 	ngtcp2_settings st;
 	ngtcp2_transport_params tp;
 	hub_callbacks(&cb, 1);
-	hub_settings(&st, &tp, now);
+	hub_settings(&st, &tp, tls->pipeWindow, now);
 	st.token = hd.token;
 	st.tokenlen = hd.tokenlen;
 	st.token_type = NGTCP2_TOKEN_TYPE_RETRY;

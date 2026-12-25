@@ -629,14 +629,15 @@ static int test_pipe(const keys* k, unsigned loss)
 
 /* One reader passes nothing on: its sender stops after one window. The other pipe, the words and
  * the packets go on as if nothing were. When it reads again, the rest comes. */
-static int test_pipe_slow(const keys* k)
+static int test_pipe_slow(const keys* k, size_t window)
 {
-	const uint64_t whole = 4 * HUB_PIPE_WINDOW;
+	const uint64_t whole = 4 * (uint64_t)window;
 	uint8_t data[HUB_PACKET_MIN] = { 0 };
 	road r;
 	road_init(&r);
 	r.bitsPerSec = 100000000;
 	r.buffer = 50 * MS;
+	hub_tls_pipe_window(k->device, window);
 	CHECK(road_open(&r, k) == 0);
 	r.lazy = 1;
 	const int64_t pipe = hub_line_pipe_open(r.server);
@@ -647,7 +648,7 @@ static int test_pipe_slow(const keys* k)
 		at = pipe_feed(r.server, pipe, at, whole);
 		road_run(&r, r.now + MS);
 	}
-	CHECK(r.pipeGot[0] == HUB_PIPE_WINDOW);
+	CHECK(r.pipeGot[0] == window);
 	CHECK(hub_line_pipe_waits(r.server, pipe) < 64 * 1024 + 16384);
 	hubNumbers n;
 	hub_line_numbers(r.server, &n);
@@ -862,7 +863,8 @@ int main(void)
 	RUN(test_narrow(&k));
 	RUN(test_pipe(&k, 0));
 	RUN(test_pipe(&k, 10));
-	RUN(test_pipe_slow(&k));
+	RUN(test_pipe_slow(&k, 128 * 1024));
+	RUN(test_pipe_slow(&k, HUB_PIPE_WINDOW));
 	RUN(test_pipe_places(&k));
 	RUN(test_pipe_beside(&k));
 	RUN(test_seal(&k));
