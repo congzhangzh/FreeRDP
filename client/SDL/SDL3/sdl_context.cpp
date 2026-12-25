@@ -1837,6 +1837,7 @@ BOOL SdlContext::endPaint(rdpContext* context)
 	if (hwnd->invalid->null)
 		return TRUE;
 	sdl->_overlay.painted();
+	sdl->_lostPicture = true;
 
 	WINPR_ASSERT(hwnd->invalid);
 	if (gdi->suppressOutput || hwnd->invalid->null)
@@ -2067,6 +2068,7 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 	WINPR_ASSERT(instance);
 
 	int exit_code = sdl::error::SUCCESS;
+	lostBegin();
 	while (!freerdp_shall_disconnect_context(context()))
 	{
 		HANDLE handles[MAXIMUM_WAIT_OBJECTS] = {};
@@ -2099,7 +2101,11 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 		if (tick && (nCount < ARRAYSIZE(handles)))
 			handles[nCount++] = tick;
 
-		const DWORD status = WaitForMultipleObjects(nCount, handles, FALSE, INFINITE);
+		const HANDLE lost = lostEvent();
+		if (lost && (nCount < ARRAYSIZE(handles)))
+			handles[nCount++] = lost;
+
+		const DWORD status = WaitForMultipleObjects(nCount, handles, FALSE, lostWait());
 		_overlay.sessionTick(context());
 
 		if (status == WAIT_FAILED)
@@ -2108,14 +2114,17 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 			break;
 		}
 
-		if (!freerdp_check_event_handles(context()))
+		const bool there = (status == WAIT_TIMEOUT) || freerdp_check_event_handles(context());
+		if (there ? !lostWatch() : !lostClosed())
 		{
+			lostOver();
 			/* the line broke: the panel closes, the button is there again afterwards */
 			sessionChanged();
 			if (client_auto_reconnect(instance))
 			{
 				setLoginCertDeclined(false);
 				setNotAsked(sdl::not_asked::Question::None);
+				lostBegin();
 				// Retry was successful, discard dialog
 				getDialog().show(false);
 				/* no dialog window (an iPhone): its last word was "connecting again" */
@@ -4106,6 +4115,11 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 	{
 		_mouse.again();
 		mouseChanged();
+	}
+	if ((ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) || (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST))
+	{
+		_lostFront = (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
+		_lostWake.set();
 	}
 	/* like any menu: it closes when the user goes elsewhere, and the grab is as it was */
 	if ((ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) && _panel && _panel->open() &&

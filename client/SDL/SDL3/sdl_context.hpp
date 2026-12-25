@@ -153,6 +153,23 @@ class SdlContext
 	[[nodiscard]] sdl::lost::Action lostAsked();
 	/** SDL's thread, on SDL_EVENT_USER_LOST */
 	void lostTick();
+	/** The session's thread. A connection begins: whether it is watched, and from its first picture
+	 * on a silent server shows as a line */
+	void lostBegin();
+	/** The session's thread, for its wait: the event that ends it, how long it may take */
+	[[nodiscard]] HANDLE lostEvent() const;
+	[[nodiscard]] DWORD lostWait() const;
+	/** The session's thread, after its wait, as long as the connection is there.
+	 * @return false when the user stopped it and pressed Connect again: the connection has been
+	 * ended here, a new one is to be made */
+	[[nodiscard]] bool lostWatch();
+	/** The session's thread: the connection ended by itself.
+	 * @return as lostWatch(): false, and a new one is to be made; true when the user had pressed
+	 * Stop and then Close */
+	[[nodiscard]] bool lostClosed();
+	/** The session's thread: the connection is over, what follows is not the lines'. Input that is
+	 * held stays held until lostBegin() */
+	void lostOver();
 	[[nodiscard]] bool lostKey(sdl::lost::Key key, bool repeat);
 	/** Another session than the one the panel was opened in, or none: closes it */
 	void panelFresh();
@@ -762,7 +779,26 @@ class SdlContext
 	SDL_WindowID _lostWindow = 0; /**< the pointer's */
 	bool _lostCursor = false;     /**< this computer's arrow is shown */
 	std::set<SDL_FingerID> _lostFingers;
-	SDL_TimerID _lostTimer = 0; /**< only in test builds */
+	SDL_TimerID _lostTimer = 0;          /**< only in test builds */
+	std::atomic<bool> _lostFront = true; /**< a window of the session has the keyboard */
+	WinPREvent _lostWake;                /**< there is news for lostWatch() */
+	/* the session thread's */
+	struct LostDeleter
+	{
+		void operator()(CLIENT_LOST* lost) const
+		{
+			client_lost_free(lost);
+		}
+	};
+	std::unique_ptr<CLIENT_LOST, LostDeleter> _lostRules; /**< none: nothing is watched */
+	bool _lostWanted = false;
+	bool _lostHeld = false;  /**< a line was shown since the input was let go of */
+	bool _lostKnown = false; /**< the connection gives signs of life that can be read */
+	Uint64 _lostSampled = 0;
+	[[nodiscard]] bool lostSample(Uint64 now);
+	void lostRelease();
+	std::atomic<bool> _lostPicture = false; /**< this connection has shown one */
+	[[nodiscard]] bool lostStopped();
 	void lostCreate();
 	void lostWindows();
 	void lostRedraw();
