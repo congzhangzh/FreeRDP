@@ -78,4 +78,37 @@ typedef int (*SesmanStartConnect)(void* context);
 int sesman_start_wait(char* const argv[], SesmanStartConnect connect, void* context, int seconds,
                       SesmanBrake* brake, char* reason, size_t size);
 
+/* What "systemctl is-active" writes about the unit */
+typedef enum
+{
+	SESMAN_UNIT_UNKNOWN, /* the user's systemd manager did not say */
+	SESMAN_UNIT_THERE,
+	SESMAN_UNIT_GONE
+} SesmanUnitState;
+
+SesmanUnitState sesman_unit_parse(const char* text);
+
+/* What is looked at while a server starts; each may be NULL, context goes to both */
+typedef struct
+{
+	/* Is the desktop still there that the server is for? One that was logged off still has its
+	 * processes for a moment: a server started for it has nothing to share. Often: a cheap look */
+	bool (*desktop)(void* context);
+	/* The server's unit, asked for once a second: "systemd-run --wait" does not say that the unit
+	 * is over when it is cut off from the user's bus, which GNOME restarts as it ends */
+	SesmanUnitState (*unit)(void* context);
+	/* The desktop is gone and a server for it was started here: ends it, without waiting. Called
+	 * while the brake still keeps every other connection from starting one */
+	void (*stop)(void* context);
+	void* context;
+} SesmanStartWatch;
+
+#define SESMAN_START_NO_DESKTOP (-2)
+
+/* sesman_start_wait() with a watch. SESMAN_START_NO_DESKTOP, at once, when the desktop is gone;
+ * that is no failed start */
+int sesman_start_watch(char* const argv[], SesmanStartConnect connect, void* context,
+                       const SesmanStartWatch* watch, int seconds, SesmanBrake* brake, char* reason,
+                       size_t size);
+
 #endif /* FREERDP_SERVER_SHADOW_SESMAN_START_H */

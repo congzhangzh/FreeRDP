@@ -69,6 +69,7 @@
 #include "sesman_env.h"
 #include "sesman_peer.h"
 #include "sesman_prestart.h"
+#include "sesman_process.h"
 #include "sesman_relay.h"
 #include "sesman_start.h"
 #include "sesman_usb.h"
@@ -97,6 +98,9 @@
 #define CR_MAX 1024          /* a Connection Request is far smaller */
 #define CR_TIMEOUT_S 10      /* to send it */
 #define SHADOW_TIMEOUT_S 120 /* for the shadow server to listen (GNOME may be starting) */
+#define DESKTOP_END_MS 5000  /* for a desktop that was logged off to be gone */
+#define DESKTOP_LOOK_MS 100
+#define COMMAND_MS 2000 /* for systemctl to say how a unit is */
 #define GNOME_SESSION "/usr/bin/gnome-session"
 #define RUN_DIR "/run/freerdp-sesman" /* ours, root's */
 #define AUTOSTART_ROOT RUN_DIR
@@ -322,43 +326,6 @@ static bool find_user(const char* name, struct passwd* out, char* buf, size_t si
 	return (getpwnam_r(match, out, buf, size, &found) == 0) && found;
 }
 
-/* Does the user run this program (its name as /proc/<pid>/status says, 15 characters at most)? */
-static bool has_process(uid_t uid, const char* name)
-{
-	DIR* proc = opendir("/proc");
-	if (!proc)
-		return false;
-
-	bool found = false;
-	for (struct dirent* e = readdir(proc); e && !found; e = readdir(proc))
-	{
-		if (!isdigit((unsigned char)e->d_name[0]))
-			continue;
-		char path[300];
-		snprintf(path, sizeof(path), "/proc/%s/status", e->d_name);
-		FILE* f = fopen(path, "r");
-		if (!f)
-			continue;
-		char line[256];
-		char wanted[64];
-		snprintf(wanted, sizeof(wanted), "Name:\t%s\n", name);
-		bool shell = false;
-		bool mine = false;
-		while (fgets(line, sizeof(line), f))
-		{
-			if (strcmp(line, wanted) == 0)
-				shell = true;
-			unsigned real = 0;
-			if (sscanf(line, "Uid:\t%u", &real) == 1)
-				mine = (real == uid);
-		}
-		fclose(f);
-		found = shell && mine;
-	}
-	closedir(proc);
-	return found;
-}
-
 static bool in_group(const struct passwd* pw, const char* group)
 {
 	if (!group)
@@ -420,6 +387,22 @@ static const char* desktop_name(Desktop desktop)
 			return "GNOME";
 		case DESKTOP_PLASMA:
 			return "KDE Plasma";
+		case DESKTOP_SWAY:
+			return "sway";
+		default:
+			return "?";
+	}
+}
+
+/* its compositor's process, as /proc/<pid>/status names it */
+static const char* desktop_program(Desktop desktop)
+{
+	switch (desktop)
+	{
+		case DESKTOP_GNOME:
+			return "gnome-shell";
+		case DESKTOP_PLASMA:
+			return "kwin_wayland";
 		case DESKTOP_SWAY:
 			return "sway";
 		default:
@@ -587,6 +570,66 @@ static bool mutter_ready(const struct passwd* pw, int seconds)
 		sleep(1);
 	} while (time(NULL) < end);
 	return false;
+}
+
+/* A desktop of the user's that runs now, and its compositor's process */
+static bool running_desktop(const struct passwd* pw, Desktop* desktop, pid_t* pid)
+{
+	static const Desktop desktops[] = { DESKTOP_GNOME, DESKTOP_PLASMA, DESKTOP_SWAY };
+	for (size_t x = 0; x < sizeof(desktops) / sizeof(desktops[0]); x++)
+	{
+		*pid = sesman_process_find(NULL, pw->pw_uid, desktop_program(desktops[x]));
+		if (*pid > 0)
+		{
+			*desktop = desktops[x];
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Is a unit of a headless desktop started here still there? One that ends is */
+static bool desktop_unit_there(const struct passwd* pw)
+{
+	char gnome[USER_MAX + 32];
+	char plasma[USER_MAX + 32];
+	char sway[USER_MAX + 32];
+	(void)snprintf(gnome, sizeof(gnome), GNOME_UNIT "-%s.service", pw->pw_name);
+	(void)snprintf(plasma, sizeof(plasma), PLASMA_UNIT "-%s.service", pw->pw_name);
+	(void)snprintf(sway, sizeof(sway), SWAY_UNIT "-%s.service", pw->pw_name);
+	char* argv[] = { "systemctl", "is-active", gnome, plasma, sway, NULL };
+	char text[256];
+	if (!sesman_process_output(argv, COMMAND_MS, text, sizeof(text)))
+		return false;
+	/* a line for each */
+	for (const char* line = text; line && *line;)
+	{
+		if (sesman_unit_parse(line) == SESMAN_UNIT_THERE)
+			return true;
+		line = strchr(line, '\n');
+		if (line)
+			line++;
+	}
+	return false;
+}
+
+/* The desktop to share, true, or none: one is to be started. The unit of a desktop that was logged
+ * off outlives its compositor for a moment, and the next one cannot start before it is gone; that
+ * of a desktop another connection starts is there before its compositor. Both are waited for. */
+static bool find_desktop(const struct passwd* pw, Desktop* desktop, pid_t* pid)
+{
+	const uint64_t end = sesman_brake_now() + DESKTOP_END_MS;
+	bool waits = false;
+	while (!running_desktop(pw, desktop, pid))
+	{
+		if (!desktop_unit_there(pw) || (sesman_brake_now() >= end))
+			return false;
+		if (!waits)
+			logmsg("%s: a desktop of theirs ends or starts: waiting for it", pw->pw_name);
+		waits = true;
+		(void)usleep(DESKTOP_LOOK_MS * 1000);
+	}
+	return true;
 }
 
 /* GNOME Software stays in the background of a desktop and refreshes and updates what
@@ -1011,7 +1054,44 @@ static int connect_to_path(void* context)
 	return connect_unix((const char*)context);
 }
 
-static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop desktop)
+typedef struct
+{
+	const struct passwd* pw;
+	const char* program; /* the desktop's compositor */
+	pid_t pid;           /* its process, 0: not looked at */
+	char* machine;
+} ShadowWatch;
+
+static bool watch_desktop(void* context)
+{
+	const ShadowWatch* watch = (const ShadowWatch*)context;
+	return (watch->pid <= 0) ||
+	       sesman_process_is(NULL, watch->pid, watch->pw->pw_uid, watch->program);
+}
+
+static SesmanUnitState watch_unit(void* context)
+{
+	const ShadowWatch* watch = (const ShadowWatch*)context;
+	char* argv[] = { "systemctl", watch->machine,         "--user",
+		             "is-active", SHADOW_UNIT ".service", NULL };
+	char text[64];
+	if (!sesman_process_output(argv, COMMAND_MS, text, sizeof(text)))
+		return SESMAN_UNIT_UNKNOWN;
+	return sesman_unit_parse(text);
+}
+
+static void watch_stop(void* context)
+{
+	const ShadowWatch* watch = (const ShadowWatch*)context;
+	char* argv[] = { "systemctl", watch->machine,         "--user", "--no-block",
+		             "stop",      SHADOW_UNIT ".service", NULL };
+	char text[64];
+	(void)sesman_process_output(argv, COMMAND_MS, text, sizeof(text));
+}
+
+/* The socket of the user's shadow server, which is started when there is none; pid is the desktop's
+ * compositor. -1: no server; SESMAN_START_NO_DESKTOP: that desktop has ended meanwhile */
+static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop desktop, pid_t pid)
 {
 	char path[128];
 	snprintf(path, sizeof(path), "/run/user/%u/" SOCKET_NAME, (unsigned)pw->pw_uid);
@@ -1019,14 +1099,18 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	char machine[USER_MAX + 16];
 	snprintf(machine, sizeof(machine), "--machine=%s@.host", pw->pw_name);
 
+	ShadowWatch watch = {
+		.pw = pw, .program = desktop_program(desktop), .pid = pid, .machine = machine
+	};
+
 	int fd = connect_unix(path);
 	if (fd >= 0)
 	{
-		const pid_t pid = peer_pid(fd);
-		if (sesman_peer_state(NULL, pid) == SESMAN_PEER_DUMPING)
+		const pid_t server = peer_pid(fd);
+		if (sesman_peer_state(NULL, server) == SESMAN_PEER_DUMPING)
 		{
 			close(fd);
-			if (!stop_crashed(pw, machine, pid))
+			if (!stop_crashed(pw, machine, server))
 				return -1;
 			fd = -1;
 		}
@@ -1063,10 +1147,18 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	if ((desktop == DESKTOP_PLASMA) || (desktop == DESKTOP_SWAY))
 	{
 		char socketName[64];
-		if (!wayland_socket(pw, socketName, sizeof(socketName)))
+		const uint64_t end = sesman_brake_now() + DESKTOP_END_MS;
+		while (!wayland_socket(pw, socketName, sizeof(socketName)))
 		{
-			logmsg("the %s of %s has no Wayland socket", desktop_name(desktop), pw->pw_name);
-			return -1;
+			/* it starts, or was logged off */
+			if (!watch_desktop(&watch))
+				return SESMAN_START_NO_DESKTOP;
+			if (sesman_brake_now() >= end)
+			{
+				logmsg("the %s of %s has no Wayland socket", desktop_name(desktop), pw->pw_name);
+				return -1;
+			}
+			(void)usleep(DESKTOP_LOOK_MS * 1000);
 		}
 		snprintf(wayland, sizeof(wayland), "--setenv=WAYLAND_DISPLAY=%s", socketName);
 	}
@@ -1121,8 +1213,11 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	SesmanBrake brake;
 	(void)mkdir(RUN_DIR, 0755);
 	sesman_brake_open(&brake, RUN_DIR, pw->pw_uid);
-	fd = sesman_start_wait(argv, connect_to_path, path, SHADOW_TIMEOUT_S, &brake, reason,
-	                       sizeof(reason));
+	const SesmanStartWatch look = {
+		.desktop = watch_desktop, .unit = watch_unit, .stop = watch_stop, .context = &watch
+	};
+	fd = sesman_start_watch(argv, connect_to_path, path, &look, SHADOW_TIMEOUT_S, &brake, reason,
+	                        sizeof(reason));
 	sesman_brake_close(&brake);
 	if (fd < 0)
 		logmsg("the shadow server of %s did not come up on %s: %s", pw->pw_name, path, reason);
@@ -1155,6 +1250,59 @@ static void keep_alive(int fd)
 	(void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
 	(void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
 	(void)setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ackMs, sizeof(ackMs));
+}
+
+/* The user's desktop, started when there is none, and its shadow server: the server's socket, or
+ * -1. A desktop that is logged off still runs for a moment, and a client can be back that soon: the
+ * next one is started once it is gone. */
+static int desktop_connect(const Config* cfg, const char* peer, const struct passwd* pw,
+                           Desktop* desktop)
+{
+	/* the user's running desktop first; the choice only for a new one */
+	const Desktop chosen = user_desktop(cfg, pw);
+	for (int tries = 0; tries < 3; tries++)
+	{
+		pid_t pid = 0;
+		*desktop = chosen;
+		if (find_desktop(pw, desktop, &pid))
+		{
+			/* one the user started (a local login) is shared as it is: mirrored */
+			if ((*desktop == DESKTOP_PLASMA) && !unit_is_active(PLASMA_UNIT, pw))
+				logmsg(
+				    "%s: %s runs a KDE Plasma of their own: sharing it mirrored, its monitors as "
+				    "they are",
+				    peer, pw->pw_name);
+			else if ((*desktop == DESKTOP_SWAY) && !unit_is_active(SWAY_UNIT, pw))
+				logmsg("%s: %s runs a sway of their own: sharing it mirrored, its monitors as they "
+				       "are",
+				       peer, pw->pw_name);
+		}
+		else
+		{
+			if (!in_group(pw, cfg->headlessGroup))
+			{
+				logmsg("%s: %s has no %s session: refused", peer, pw->pw_name,
+				       desktop_name(chosen));
+				return -1;
+			}
+			const bool started = (chosen == DESKTOP_PLASMA) ? start_plasma(cfg, pw)
+			                     : (chosen == DESKTOP_SWAY) ? start_sway(cfg, pw)
+			                                                : start_headless(cfg, pw);
+			if (!started)
+				return -1;
+			pid = sesman_process_find(NULL, pw->pw_uid, desktop_program(chosen));
+		}
+		if (*desktop != chosen)
+			logmsg("%s: %s chose %s, but runs %s: sharing it", peer, pw->pw_name,
+			       desktop_word(chosen), desktop_name(*desktop));
+
+		const int shadow = shadow_connect(cfg, pw, *desktop, pid);
+		if (shadow != SESMAN_START_NO_DESKTOP)
+			return shadow;
+		logmsg("%s: the %s of %s has ended meanwhile: once more", peer, desktop_name(*desktop),
+		       pw->pw_name);
+	}
+	return -1;
 }
 
 static void handle(const Config* cfg, int client, const char* peer, int ctl)
@@ -1191,45 +1339,8 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 		return;
 	}
 
-	/* the user's running desktop first; the choice only for a new one */
-	const Desktop chosen = user_desktop(cfg, &pw);
-	Desktop desktop = chosen;
-	if (has_process(pw.pw_uid, "gnome-shell"))
-		desktop = DESKTOP_GNOME;
-	else if (has_process(pw.pw_uid, "kwin_wayland"))
-	{
-		/* one the user started (a local login) is shared as it is: mirrored */
-		if (!unit_is_active(PLASMA_UNIT, &pw))
-			logmsg("%s: %s runs a KDE Plasma of their own: sharing it mirrored, its monitors as "
-			       "they are",
-			       peer, pw.pw_name);
-		desktop = DESKTOP_PLASMA;
-	}
-	else if (has_process(pw.pw_uid, "sway"))
-	{
-		if (!unit_is_active(SWAY_UNIT, &pw))
-			logmsg("%s: %s runs a sway of their own: sharing it mirrored, its monitors as they are",
-			       peer, pw.pw_name);
-		desktop = DESKTOP_SWAY;
-	}
-	else
-	{
-		if (!in_group(&pw, cfg->headlessGroup))
-		{
-			logmsg("%s: %s has no %s session: refused", peer, pw.pw_name, desktop_name(chosen));
-			return;
-		}
-		const bool started = (chosen == DESKTOP_PLASMA) ? start_plasma(cfg, &pw)
-		                     : (chosen == DESKTOP_SWAY) ? start_sway(cfg, &pw)
-		                                                : start_headless(cfg, &pw);
-		if (!started)
-			return;
-	}
-	if (desktop != chosen)
-		logmsg("%s: %s chose %s, but runs %s: sharing it", peer, pw.pw_name, desktop_word(chosen),
-		       desktop_name(desktop));
-
-	const int shadow = shadow_connect(cfg, &pw, desktop);
+	Desktop desktop = DESKTOP_UNKNOWN;
+	const int shadow = desktop_connect(cfg, peer, &pw, &desktop);
 	if (shadow < 0)
 		return;
 
@@ -1581,25 +1692,12 @@ static uint64_t g_prestartNext;
 static pid_t g_prestartPid;      /* the try's child; 0: none */
 static unsigned g_prestartTries; /* tries since a server last served QUIC */
 
-/* a desktop of the user's that runs now; none is ever started for a pre-start */
-static bool running_desktop(const struct passwd* pw, Desktop* desktop)
-{
-	if (has_process(pw->pw_uid, "gnome-shell"))
-		*desktop = DESKTOP_GNOME;
-	else if (has_process(pw->pw_uid, "kwin_wayland"))
-		*desktop = DESKTOP_PLASMA;
-	else if (has_process(pw->pw_uid, "sway"))
-		*desktop = DESKTOP_SWAY;
-	else
-		return false;
-	return true;
-}
-
 /* the child: the user's shadow server, reached (or started) as for a client, gets the
  * control-only preamble; it claims QUIC on the control socket and closes the connection */
-static void prestart_child(const Config* cfg, const struct passwd* pw, Desktop desktop, int ctl)
+static void prestart_child(const Config* cfg, const struct passwd* pw, Desktop desktop, pid_t pid,
+                           int ctl)
 {
-	const int shadow = shadow_connect(cfg, pw, desktop);
+	const int shadow = shadow_connect(cfg, pw, desktop, pid);
 	if (shadow < 0)
 	{
 		logmsg("pre-start %s: its shadow server did not answer", pw->pw_name);
@@ -1631,9 +1729,9 @@ static void prestart_child(const Config* cfg, const struct passwd* pw, Desktop d
 	close(shadow);
 }
 
-/* the parent: whether a listed user's server is to be pre-started now (*pw, *desktop) */
+/* the parent: whether a listed user's server is to be pre-started now (*pw, *desktop, *pid) */
 static bool prestart_due(const Config* cfg, freerdp_udp_listener* udp, struct passwd* pw,
-                         char* pwbuf, size_t size, Desktop* desktop)
+                         char* pwbuf, size_t size, Desktop* desktop, pid_t* pid)
 {
 	if (!g_quicRelay || !udp || !cfg->prestartFile || !cfg->prestartFile[0])
 		return false;
@@ -1664,7 +1762,7 @@ static bool prestart_due(const Config* cfg, freerdp_udp_listener* udp, struct pa
 	unreadable = false;
 	for (size_t x = 0; x < users.count; x++)
 	{
-		if (find_user(users.name[x], pw, pwbuf, size) && running_desktop(pw, desktop))
+		if (find_user(users.name[x], pw, pwbuf, size) && running_desktop(pw, desktop, pid))
 		{
 			if (users.skipped > 0)
 				logmsg("pre-start: %zu lines of %s are no user name", users.skipped,
@@ -2707,9 +2805,10 @@ int main(int argc, char** argv)
 			struct passwd ppw;
 			char ppwbuf[4096];
 			Desktop pdesktop = DESKTOP_GNOME;
+			pid_t pcompositor = 0;
 			UdpSlot* pslot = NULL;
 			int pctl[2] = { -1, -1 };
-			if (prestart_due(&cfg, udp, &ppw, ppwbuf, sizeof(ppwbuf), &pdesktop) &&
+			if (prestart_due(&cfg, udp, &ppw, ppwbuf, sizeof(ppwbuf), &pdesktop, &pcompositor) &&
 			    ((pslot = udp_free_slot()) != NULL) &&
 			    (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pctl) == 0))
 			{
@@ -2725,7 +2824,7 @@ int main(int argc, char** argv)
 					freerdp_udp_listener_close_after_fork(udp);
 					close(pctl[0]);
 					signal(SIGCHLD, SIG_DFL);
-					prestart_child(&cfg, &ppw, pdesktop, pctl[1]);
+					prestart_child(&cfg, &ppw, pdesktop, pcompositor, pctl[1]);
 					_exit(0);
 				}
 				close(pctl[1]);

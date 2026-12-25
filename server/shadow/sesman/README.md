@@ -69,6 +69,11 @@ so the next connection finds the same desktop. It ends when the user logs out
 in it, or with `systemctl stop freerdp-sesman-gnome-<user>` (`freerdp-sesman-plasma-<user>`,
 `freerdp-sesman-sway-<user>`).
 
+A desktop that is logged off needs a moment to end, and the user can be back before that (from
+another device, for one). The session manager then waits up to 5 seconds for its end and starts
+the next one. A shadow server started for the desktop that ends is given up at once and does
+not count as a failed start (see below).
+
 An update of the shadow server takes effect at the next connection: the session manager
 sees that the running program is gone from disk and restarts it. The desktop stays; a client
 connected to the old server is dropped and reconnects.

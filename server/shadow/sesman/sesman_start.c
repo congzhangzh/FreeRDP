@@ -38,6 +38,8 @@
 
 #define LOOK_MS 250       /* for the socket */
 #define TRY_AGAIN_MS 1000 /* to start a server when the last one was not gone yet */
+#define UNIT_LOOK_MS 1000 /* for the server's unit */
+#define UNIT_SAID_MS 5000 /* for systemd-run to say that it started one */
 
 static uint64_t now_ms(void)
 {
@@ -64,6 +66,24 @@ void sesman_start_reason(const char* text, char* reason, size_t size)
 		from = from ? from + strlen(FINISHED) : text;
 	}
 	(void)snprintf(reason, size, "%.*s", (int)strcspn(from, "\n"), from);
+}
+
+SesmanUnitState sesman_unit_parse(const char* text)
+{
+	static const struct
+	{
+		const char* word;
+		SesmanUnitState state;
+	} words[] = { { "active", SESMAN_UNIT_THERE },       { "activating", SESMAN_UNIT_THERE },
+		          { "deactivating", SESMAN_UNIT_THERE }, { "reloading", SESMAN_UNIT_THERE },
+		          { "inactive", SESMAN_UNIT_GONE },      { "failed", SESMAN_UNIT_GONE } };
+	const size_t length = strcspn(text, "\n");
+	for (size_t x = 0; x < sizeof(words) / sizeof(words[0]); x++)
+	{
+		if ((length == strlen(words[x].word)) && (strncmp(text, words[x].word, length) == 0))
+			return words[x].state;
+	}
+	return SESMAN_UNIT_UNKNOWN;
 }
 
 bool sesman_start_run(SesmanStart* start, char* const argv[])
@@ -165,17 +185,40 @@ static void sleep_ms(unsigned ms)
 	(void)nanosleep(&ts, NULL);
 }
 
+static bool desktop_gone(const SesmanStartWatch* watch)
+{
+	return watch && watch->desktop && !watch->desktop(watch->context);
+}
+
+static bool unit_gone(const SesmanStartWatch* watch)
+{
+	return watch && watch->unit && (watch->unit(watch->context) == SESMAN_UNIT_GONE);
+}
+
 int sesman_start_wait(char* const argv[], SesmanStartConnect connect, void* context, int seconds,
                       SesmanBrake* brake, char* reason, size_t size)
+{
+	return sesman_start_watch(argv, connect, context, NULL, seconds, brake, reason, size);
+}
+
+int sesman_start_watch(char* const argv[], SesmanStartConnect connect, void* context,
+                       const SesmanStartWatch* watch, int seconds, SesmanBrake* brake, char* reason,
+                       size_t size)
 {
 	SesmanStart start = { .out = -1, .state = SESMAN_START_NOT_STARTED };
 	const uint64_t end = now_ms() + ((uint64_t)seconds * 1000u);
 	uint64_t tried = 0;
+	uint64_t looked = 0;
 	int fd = -1;
 
 	(void)snprintf(reason, size, "not started");
 	while (now_ms() < end)
 	{
+		if (desktop_gone(watch))
+		{
+			fd = SESMAN_START_NO_DESKTOP;
+			break;
+		}
 		/* a client told that the server stops is back before its old unit is gone, and nothing
 		 * else starts the new one: asked again each second */
 		if ((start.state == SESMAN_START_NOT_STARTED) &&
@@ -198,11 +241,12 @@ int sesman_start_wait(char* const argv[], SesmanStartConnect connect, void* cont
 			}
 			sesman_start_free(&start);
 			tried = now_ms();
+			looked = tried;
 			if (!sesman_start_run(&start, argv))
 				(void)snprintf(reason, size, "cannot run %s: %s", argv[0], strerror(errno));
 		}
 
-		const SesmanStartState state = sesman_start_state(&start, LOOK_MS);
+		SesmanStartState state = sesman_start_state(&start, LOOK_MS);
 		/* the socket is looked at after the state: another connection may have started a server
 		 * while ours ended */
 		fd = connect(context);
@@ -212,10 +256,42 @@ int sesman_start_wait(char* const argv[], SesmanStartConnect connect, void* cont
 				sesman_brake_result(brake, true);
 			break;
 		}
+		bool silent = false; /* it is over, and systemd-run does not say so */
+		if (((state == SESMAN_START_RUNS) || (state == SESMAN_START_UNKNOWN)) &&
+		    (now_ms() - looked >= UNIT_LOOK_MS))
+		{
+			looked = now_ms();
+			/* before systemd-run says that it started the unit there may be none yet */
+			const bool said = sesman_start_parse(start.text) != SESMAN_START_NOT_STARTED;
+			if ((said || (looked - tried >= UNIT_SAID_MS)) && unit_gone(watch))
+			{
+				if (said)
+				{
+					/* it may have been about to say how */
+					state = sesman_start_state(&start, 0);
+					silent = state != SESMAN_START_ENDED;
+					state = SESMAN_START_ENDED;
+				}
+				else
+				{
+					sesman_start_free(&start);
+					state = start.state;
+				}
+			}
+		}
 		if (state == SESMAN_START_ENDED)
 		{
+			/* a server whose desktop went is no server that cannot start */
+			if (desktop_gone(watch))
+			{
+				fd = SESMAN_START_NO_DESKTOP;
+				break;
+			}
 			sesman_brake_result(brake, false);
-			sesman_start_reason(start.text, reason, size);
+			if (silent)
+				(void)snprintf(reason, size, "its unit is over");
+			else
+				sesman_start_reason(start.text, reason, size);
 			break;
 		}
 		if (state == SESMAN_START_NOT_STARTED)
@@ -230,6 +306,13 @@ int sesman_start_wait(char* const argv[], SesmanStartConnect connect, void* cont
 			if (state == SESMAN_START_UNKNOWN)
 				sleep_ms(LOOK_MS);
 		}
+	}
+	if (fd == SESMAN_START_NO_DESKTOP)
+	{
+		(void)snprintf(reason, size, "its desktop has ended");
+		const SesmanStartState said = sesman_start_parse(start.text);
+		if (watch->stop && (said != SESMAN_START_NOT_STARTED) && (said != SESMAN_START_ENDED))
+			watch->stop(watch->context);
 	}
 	sesman_start_free(&start);
 	return fd;
