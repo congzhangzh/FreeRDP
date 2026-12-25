@@ -1564,10 +1564,63 @@ static BOOL client_auto_reconnect_credentials_rejected(UINT32 error)
 		case FREERDP_ERROR_CONNECT_ACCOUNT_LOCKED_OUT:
 		case FREERDP_ERROR_CONNECT_ACCOUNT_EXPIRED:
 		case FREERDP_ERROR_CONNECT_NO_OR_MISSING_CREDENTIALS:
+		case FREERDP_ERROR_CONNECT_ACCOUNT_DISABLED:
+		case FREERDP_ERROR_CONNECT_LOGON_TYPE_NOT_GRANTED:
+		case FREERDP_ERROR_CONNECT_PASSWORD_EXPIRED:
+		case FREERDP_ERROR_CONNECT_PASSWORD_CERTAINLY_EXPIRED:
+		case FREERDP_ERROR_CONNECT_PASSWORD_MUST_CHANGE:
+		/* a server without NLA looks at the password in the session and says so there: FreeRDP's
+		 * shadow server, for a wrong name or password too */
+		case FREERDP_ERROR_INSUFFICIENT_PRIVILEGES:
+		case FREERDP_ERROR_SERVER_INSUFFICIENT_PRIVILEGES:
+		case FREERDP_ERROR_SERVER_FRESH_CREDENTIALS_REQUIRED:
 			return TRUE;
+		/* not FREERDP_ERROR_AUTHENTICATION_FAILED: a line that breaks during the login ends with
+		 * it too */
 		default:
 			return FALSE;
 	}
+}
+
+CLIENT_LOGIN_RESULT client_auto_reconnect_result(freerdp* instance)
+{
+	WINPR_ASSERT(instance);
+
+	/* The server can also reject the credentials on a reconnect attempt, e.g. after a
+	 * password change. Retrying them only locks the account sooner. */
+	const UINT err = freerdp_get_last_error(instance->context);
+	if (client_auto_reconnect_credentials_rejected(err))
+	{
+		WLog_WARN(TAG, "Autoreconnect aborted: credentials do not work [%s]",
+		          freerdp_get_last_error_name(err));
+		return CLIENT_LOGIN_REFUSED;
+	}
+	/* the reason the server gave, whatever failed after it */
+	const UINT32 info = freerdp_error_info(instance);
+	if ((info != ERRINFO_SUCCESS) &&
+	    client_auto_reconnect_credentials_rejected(MAKE_FREERDP_ERROR(ERRINFO, info)))
+	{
+		WLog_WARN(TAG, "Autoreconnect aborted: the server refused the login [%s]",
+		          freerdp_get_error_info_name(info));
+		return CLIENT_LOGIN_REFUSED;
+	}
+	if (err == FREERDP_ERROR_CONNECT_CANCELLED)
+	{
+		WLog_WARN(TAG, "Autoreconnect aborted by user");
+		return CLIENT_LOGIN_REFUSED;
+	}
+	if (err == FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT)
+	{
+		WLog_WARN(TAG, "Autoreconnect aborted: the server doesn't send a codec named with "
+		               "/gfx");
+		return CLIENT_LOGIN_REFUSED;
+	}
+	if (err == FREERDP_ERROR_CONNECT_NO_SAFE_ENCRYPTION)
+	{
+		WLog_WARN(TAG, "Autoreconnect aborted: no safe encryption with this server");
+		return CLIENT_LOGIN_REFUSED;
+	}
+	return CLIENT_LOGIN_FAILED;
 }
 
 WINPR_ATTR_NODISCARD
@@ -1604,31 +1657,8 @@ static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 maxRe
 		if (freerdp_reconnect(instance))
 			return TRUE;
 
-		/* The server can also reject the credentials on a reconnect attempt, e.g. after a
-		 * password change. Retrying them only locks the account sooner. */
-		const UINT err = freerdp_get_last_error(instance->context);
-		if (client_auto_reconnect_credentials_rejected(err))
-		{
-			WLog_WARN(TAG, "Autoreconnect aborted: credentials do not work [%s]",
-			          freerdp_get_last_error_name(err));
+		if (client_auto_reconnect_result(instance) == CLIENT_LOGIN_REFUSED)
 			return FALSE;
-		}
-		if (err == FREERDP_ERROR_CONNECT_CANCELLED)
-		{
-			WLog_WARN(TAG, "Autoreconnect aborted by user");
-			return FALSE;
-		}
-		if (err == FREERDP_ERROR_CONNECT_GFX_CODEC_STRICT)
-		{
-			WLog_WARN(TAG, "Autoreconnect aborted: the server doesn't send a codec named with "
-			               "/gfx");
-			return FALSE;
-		}
-		if (err == FREERDP_ERROR_CONNECT_NO_SAFE_ENCRYPTION)
-		{
-			WLog_WARN(TAG, "Autoreconnect aborted: no safe encryption with this server");
-			return FALSE;
-		}
 
 		for (SSIZE_T x = 0; x < delay / 10; x++)
 			Sleep(10);
@@ -1656,9 +1686,8 @@ static DWORD WINAPI handle_window_events(void* parg)
 	return 0;
 }
 
-BOOL client_auto_reconnect_ex(freerdp* instance, window_events_fkt_t window_events)
+BOOL client_auto_reconnect_allowed(freerdp* instance)
 {
-	BOOL retry = TRUE;
 	UINT32 error = 0;
 
 	if (!instance)
@@ -1668,9 +1697,6 @@ BOOL client_auto_reconnect_ex(freerdp* instance, window_events_fkt_t window_even
 
 	rdpSettings* settings = instance->context->settings;
 	WINPR_ASSERT(settings);
-
-	const UINT32 maxRetries =
-	    freerdp_settings_get_uint32(settings, FreeRDP_AutoReconnectMaxRetries);
 
 	/* Only auto reconnect on network disconnects. */
 	error = freerdp_error_info(instance);
@@ -1727,6 +1753,18 @@ BOOL client_auto_reconnect_ex(freerdp* instance, window_events_fkt_t window_even
 		WLog_WARN(TAG, "Connection ended, not reconnecting: %s", metrics->TransportRefusal);
 		return FALSE;
 	}
+	return TRUE;
+}
+
+BOOL client_auto_reconnect_ex(freerdp* instance, window_events_fkt_t window_events)
+{
+	const BOOL retry = TRUE;
+
+	if (!client_auto_reconnect_allowed(instance))
+		return FALSE;
+
+	const UINT32 maxRetries =
+	    freerdp_settings_get_uint32(instance->context->settings, FreeRDP_AutoReconnectMaxRetries);
 
 	handle_window_events_t arg = { .instance = instance,
 		                           .window_events = window_events,

@@ -453,6 +453,41 @@ extern "C"
 	FREERDP_API CLIENT_SCREENS_ANSWER client_common_screens_answer(const rdpContext* context,
 	                                                               UINT64 connectedMs);
 
+	/** What a login meant, see client_auto_reconnect_result() */
+	typedef enum
+	{
+		CLIENT_LOGIN_OK,
+		CLIENT_LOGIN_FAILED, /**< the network or the server: to be tried again */
+		CLIENT_LOGIN_REFUSED /**< trying again does not help, for example a changed password */
+	} CLIENT_LOGIN_RESULT;
+
+	/**
+	 * @brief Whether an ended connection may be followed by a new one without asking the user
+	 *
+	 * Not when somebody wanted the end or the server gave a reason for it, not when its settings
+	 * say no (FreeRDP_AutoReconnectionEnabled), and not when the same end would come again.
+	 *
+	 * @param instance The client instance, right after its connection ended
+	 * @return TRUE for a lost network
+	 * @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL client_auto_reconnect_allowed(freerdp* instance);
+
+	/**
+	 * @brief What a freerdp_reconnect() that returned FALSE means for the next try
+	 *
+	 * A login that the server refused, for its password or its account, must never be tried again
+	 * without the user: that locks the account.
+	 *
+	 * @param instance The client instance, right after the attempt
+	 * @return CLIENT_LOGIN_FAILED or CLIENT_LOGIN_REFUSED, that one also when the user ended the
+	 * attempt
+	 * @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API CLIENT_LOGIN_RESULT client_auto_reconnect_result(freerdp* instance);
+
 	/**
 	 * @brief Tries to reconnect a session that lost network
 	 *

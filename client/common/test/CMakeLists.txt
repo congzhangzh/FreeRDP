@@ -13,6 +13,7 @@ set(${MODULE_PREFIX}_TESTS
     TestClientAutoReconnect.c
     TestClientWindowInfoService.c
     TestClientStats.c
+    TestClientLoginRefused.c
     TestClientMonitorScale.c
     TestClientCliprdrDownload.c
 )
