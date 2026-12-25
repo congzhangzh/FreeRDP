@@ -1931,8 +1931,9 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 					            exit_code,
 					            freerdp_settings_get_string(settings, FreeRDP_GfxCodecStrictReason),
 					            error_msg)));
-					/* nobody may be there when a session that ran for hours ends like this */
-					if (_lostRefused)
+					/* nobody may be there when a session that ran for hours ends like this, and
+					 * without this window nothing says why there was no picture */
+					if (_lostRefused || (exit_code == sdl::error::CONNECT_ENDED_BY_SERVER))
 						getDialog().showErrorStays(text);
 					else
 						getDialog().showError(text);
