@@ -383,6 +383,17 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   add_test(NAME TestSDLLostRefusal COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLLostRefusal)
   set_property(TARGET TestSDLLostRefusal PROPERTY FOLDER "FreeRDP/Client/Test")
 
+  # the box that asks about a certificate: its keys and clicks, one result for each question, and
+  # the names out of the certificate
+  find_package(Threads REQUIRED)
+  foreach(NAME TestSDLCertKeys TestSDLCertName TestSDLQuestions)
+    add_executable(${NAME} test/${NAME}.cpp)
+    target_link_libraries(${NAME} PRIVATE SDL3::Headers Threads::Threads)
+    set_target_properties(${NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+    add_test(NAME ${NAME} COMMAND ${TESTING_OUTPUT_DIRECTORY}/${NAME})
+    set_property(TARGET ${NAME} PROPERTY FOLDER "FreeRDP/Client/Test")
+  endforeach()
+
   # a question that could not be shown is not a "no"; no window opens (the dummy video driver)
   add_executable(TestSDLNotAsked test/TestSDLNotAsked.cpp)
   if(NOT WITH_SDL_LINK_SHARED)
