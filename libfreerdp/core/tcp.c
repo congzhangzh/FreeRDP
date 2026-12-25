@@ -1694,11 +1694,13 @@ BOOL freerdp_tcp_get_life(const rdpSettings* settings, int sockfd, rdpTcpLife* l
 	struct tcp_info info = WINPR_C_ARRAY_INIT;
 	socklen_t len = sizeof(info);
 	int unconfirmed = 0;
+	/* Before the system is asked: when this thread stands still in between, the times get too old
+	 * and not too new. Too new is a sign of life that never was. */
+	const UINT64 now = GetTickCount64();
 	if ((sockfd < 0) || (getsockopt(sockfd, IPPROTO_TCP, TCP_INFO, (void*)&info, &len) != 0) ||
 	    (ioctl(sockfd, SIOCOUTQ, &unconfirmed) != 0))
 		return FALSE;
 
-	const UINT64 now = GetTickCount64();
 	const UINT64 before = life->received + life->acked;
 	tcp_life_seen(now - MIN(now, info.tcpi_last_data_recv), &life->lastReceived, &life->received);
 	tcp_life_seen(now - MIN(now, info.tcpi_last_ack_recv), &life->lastAcked, &life->acked);
