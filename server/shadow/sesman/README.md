@@ -73,6 +73,12 @@ An update of the shadow server takes effect at the next connection: the session 
 sees that the running program is gone from disk and restarts it. The desktop stays; a client
 connected to the old server is dropped and reconnects.
 
+A shadow server that ends before it takes connections (a wrong setting, for one) ends the
+client's connection at once. The session manager logs `the shadow server of <user> did not
+come up on <socket>: code=exited, status=255/EXCEPTION`; the server's own words are in the
+user's journal, unit `freerdp-sesman-shadow`. The client gets none of them: it has not logged
+in yet.
+
 A session started this way has no seat, and polkit takes a session with no seat for a
 remote one: what a desktop on a seat may simply do asks for an administrator. GNOME
 Software refreshes and updates in the background, so it would bring password dialogs

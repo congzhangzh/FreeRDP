@@ -68,6 +68,7 @@
 #include "sesman_env.h"
 #include "sesman_peer.h"
 #include "sesman_prestart.h"
+#include "sesman_start.h"
 #include "sesman_usb.h"
 #include "../shadow_usb_helper.h"
 #include "sesman_tcp.h"
@@ -1002,6 +1003,11 @@ static bool stop_crashed(const struct passwd* pw, const char* machine, pid_t pid
 	return false;
 }
 
+static int connect_to_path(void* context)
+{
+	return connect_unix((const char*)context);
+}
+
 static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop desktop)
 {
 	char path[128];
@@ -1077,7 +1083,7 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	char* argv[32 + 16 + SESMAN_ENV_MAX] = { "systemd-run",
 		                                     machine,
 		                                     "--user",
-		                                     "--quiet",
+		                                     "--wait", /* its end is seen, see sesman_start.h */
 		                                     "--collect",
 		                                     "--unit=" SHADOW_UNIT,
 		                                     "--setenv=WLOG_APPENDER=journald",
@@ -1108,23 +1114,11 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	argv[argc] = NULL;
 
 	logmsg("starting the shadow server for %s", pw->pw_name);
-	bool started = run(argv);
-	if (!started)
-		logmsg("systemd-run failed (the unit may be starting or stopping): waiting for it");
-
-	for (int x = 0; x < SHADOW_TIMEOUT_S * 4; x++)
-	{
-		fd = connect_unix(path);
-		if (fd >= 0)
-			return fd;
-		usleep(250 * 1000);
-		/* a client told that the server stops is back before its old unit is gone, and nothing
-		 * else starts the new one: asked again each second */
-		if (!started && (x % 4 == 3))
-			started = run(argv);
-	}
-	logmsg("the shadow server of %s did not listen on %s", pw->pw_name, path);
-	return -1;
+	char reason[256];
+	fd = sesman_start_wait(argv, connect_to_path, path, SHADOW_TIMEOUT_S, reason, sizeof(reason));
+	if (fd < 0)
+		logmsg("the shadow server of %s did not come up on %s: %s", pw->pw_name, path, reason);
+	return fd;
 }
 
 /* ---------------------------------------------------------------------- */
