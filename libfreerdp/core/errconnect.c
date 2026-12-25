@@ -108,9 +108,9 @@
 #define ERRCONNECT_NO_SAFE_ENCRYPTION_STRING \
 	"No safe encryption with this server: it is very old, or somebody in between is interfering."
 
-#define ERRCONNECT_ENDED_BY_SERVER_STRING                                         \
-	"The server ended the connection before showing anything. Connect again. If " \
-	"it happens again, check the user name and password."
+#define ERRCONNECT_ENDED_BY_SERVER_STRING                                            \
+	"The server ended the connection shortly after the login. Connect again. If it " \
+	"happens again, check the user name and password."
 
 /* Special codes */
 #define ERRCONNECT_SUCCESS_STRING "Success."
