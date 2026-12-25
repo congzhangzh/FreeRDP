@@ -908,6 +908,55 @@ fail:
 	return rc;
 }
 
+/* The authentication failed and nobody says why: three such logins for one lost connection,
+ * whatever else comes between them, then the user decides about each. Only a picture forgets them.
+ */
+static BOOL test_auth_failed(void)
+{
+	BOOL rc = FALSE;
+	World w;
+	if (!world_init(&w, TRUE, 0))
+		return FALSE;
+	client_lost_closed(w.lost, w.now);
+	CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_AUTH_FAILED));
+	CHECK(client_lost_state(w.lost) == CLIENT_LOST_GONE);
+	CHECK(pause_of(w.lost, &w.now, 2000));
+	CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_FAILED));
+	CHECK(pause_of(w.lost, &w.now, 4000));
+	CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_AUTH_FAILED));
+	CHECK(client_lost_state(w.lost) == CLIENT_LOST_GONE);
+	CHECK(pause_of(w.lost, &w.now, 8000));
+	/* a login that worked and never showed a picture */
+	CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_OK));
+	(void)client_lost_step(w.lost, w.now);
+	client_lost_closed(w.lost, w.now);
+	CHECK(pause_of(w.lost, &w.now, 10000));
+	CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_AUTH_FAILED));
+	CHECK(client_lost_state(w.lost) == CLIENT_LOST_ENDED);
+	CHECK(pause_of(w.lost, &w.now, 60000));
+
+	for (int x = 0; x < 3; x++)
+	{
+		client_lost_again(w.lost, w.now);
+		CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_AUTH_FAILED));
+		CHECK(client_lost_state(w.lost) == CLIENT_LOST_ENDED);
+		CHECK(pause_of(w.lost, &w.now, 60000));
+	}
+
+	client_lost_again(w.lost, w.now);
+	CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_OK));
+	client_lost_picture(w.lost);
+	(void)client_lost_step(w.lost, w.now);
+	client_lost_closed(w.lost, w.now);
+	CHECK(pause_of(w.lost, &w.now, 2000));
+	CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_AUTH_FAILED));
+	CHECK(client_lost_state(w.lost) == CLIENT_LOST_GONE);
+	rc = TRUE;
+fail:
+	client_lost_free(w.lost);
+	return rc;
+}
+
 /* The server answers, but the login fails: it is tried again after longer and longer pauses, which
  * start over after a good login and when this device's network is another one. Refused: never. */
 static BOOL test_login_fails(void)
@@ -1018,6 +1067,8 @@ int TestClientLost(int argc, char* argv[])
 	    !test_old_first(1000, TRUE))
 		return -1;
 	if (!test_dropped(0) || !test_dropped(9900) || !test_dropped(10000))
+		return -1;
+	if (!test_auth_failed())
 		return -1;
 	if (!test_refused_stays(TRUE) || !test_refused_stays(FALSE))
 		return -1;

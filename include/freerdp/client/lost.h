@@ -113,6 +113,10 @@ extern "C"
 	 *  runs. */
 	FREERDP_API void client_lost_login(CLIENT_LOST* lost, UINT64 now, CLIENT_LOGIN_RESULT result);
 
+	/** This connection has shown its first picture. Before that a login may work and still be
+	 * refused: the CLIENT_LOGIN_AUTH_FAILED that were counted are forgotten only now. */
+	FREERDP_API void client_lost_picture(CLIENT_LOST* lost);
+
 	/** The user pressed Stop. The caller ends a login that runs. */
 	FREERDP_API void client_lost_stop(CLIENT_LOST* lost, UINT64 now);
 

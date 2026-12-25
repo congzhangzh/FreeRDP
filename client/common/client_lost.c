@@ -85,7 +85,8 @@ struct client_lost
 	UINT64 nextAsk;    /* of the old connection, meanwhile */
 	BOOL login;
 	size_t tries;
-	size_t failed; /* logins, one after the other, at a server that answers */
+	size_t failed;     /* logins, one after the other, at a server that answers */
+	UINT32 authFailed; /* CLIENT_LOGIN_AUTH_FAILED since the last picture */
 	UINT64 interval;
 	UINT64 fastSince; /* the first minutes begin again when there is news */
 	UINT64 nextTry;
@@ -346,10 +347,27 @@ void client_lost_login(CLIENT_LOST* lost, UINT64 now, CLIENT_LOGIN_RESULT result
 		case CLIENT_LOGIN_REFUSED:
 			set_state(lost, now, CLIENT_LOST_ENDED);
 			break;
+		case CLIENT_LOGIN_AUTH_FAILED:
+			/* Connect again does not start the count over: each is one login then */
+			if (lost->authFailed < CLIENT_LOGIN_AUTH_FAILED_MAX)
+				lost->authFailed++;
+			if (lost->authFailed >= CLIENT_LOGIN_AUTH_FAILED_MAX)
+			{
+				set_state(lost, now, CLIENT_LOST_ENDED);
+				break;
+			}
+			lost->nextTry = now + next_after_failed(lost);
+			break;
 		default:
 			lost->nextTry = now + next_after_failed(lost);
 			break;
 	}
+}
+
+void client_lost_picture(CLIENT_LOST* lost)
+{
+	WINPR_ASSERT(lost);
+	lost->authFailed = 0;
 }
 
 void client_lost_stop(CLIENT_LOST* lost, UINT64 now)
