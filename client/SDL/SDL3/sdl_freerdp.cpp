@@ -348,6 +348,9 @@ static void handleNextEvent(SdlContext* sdl)
 		case SDL_EVENT_USER_TOPBAR:
 			sdl->topBarTick();
 			break;
+		case SDL_EVENT_USER_LOST:
+			sdl->lostTick();
+			break;
 		case SDL_EVENT_USER_SLOW_LINK:
 			sdl->slowLink(static_cast<uint32_t>(windowEvent.user.code));
 			break;

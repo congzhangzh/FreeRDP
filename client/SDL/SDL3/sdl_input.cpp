@@ -336,8 +336,9 @@ bool sdlInput::keyboard_focus_in()
 	auto input = _sdl->context()->input;
 	WINPR_ASSERT(input);
 
-	/* nothing is sent while the panel is open; closing it sets the lock keys */
-	if (_panelOpen)
+	/* nothing is sent while the panel is open or the connection may be lost; the end of it sets
+	 * the lock keys */
+	if (_panelOpen || _lostOpen)
 		return true;
 	auto syncFlags = sdl_get_kbd_flags();
 	if (!freerdp_input_send_focus_in_event(input, WINPR_ASSERTING_INT_CAST(uint16_t, syncFlags)))
@@ -619,14 +620,16 @@ namespace
 
 bool sdlInput::panelKey(const SDL_KeyboardEvent& ev, bool& rc)
 {
-	if (!_sdl->hasPanel())
-		return false;
 	const bool down = ev.type == SDL_EVENT_KEY_DOWN;
 	const SDL_Keymod mods = ev.mod;
 	/* a new session or a lost one: the panel is gone, and what it took with it */
-	_sdl->panelFresh();
+	if (_sdl->hasPanel())
+		_sdl->panelFresh();
 	const bool ours = _owner.key(ev.scancode, isModifier(ev.scancode), down, _panelOpen);
-	if (!down)
+	/* of a hotkey pressed under the line of a lost connection */
+	if (!down && ours && (ev.scancode == _ownKey))
+		_ownKey = SDL_SCANCODE_UNKNOWN;
+	if (!down || !_sdl->hasPanel())
 		return ours;
 
 	const sdl::grab::PanelMods held{
@@ -725,6 +728,52 @@ bool sdlInput::panelClosed(bool told)
 	return true;
 }
 
+void sdlInput::lostOpened()
+{
+	if (_lostOpen)
+		return;
+	_lostOpen = true;
+	_owner.takeAll();
+	/* freerdp_input_hold() lets go of them as soon as the server is there again */
+	std::ignore = _held.takeKeys();
+	std::ignore = _held.takeButtons();
+	_tap.reset();
+	holdGrab(false);
+}
+
+bool sdlInput::lostClosed()
+{
+	if (!_lostOpen)
+		return true;
+	_lostOpen = false;
+	_tap.reset();
+	holdGrab(true);
+	return keyboard_sync_state();
+}
+
+bool sdlInput::lostKey(const SDL_KeyboardEvent& ev)
+{
+	const bool down = ev.type == SDL_EVENT_KEY_DOWN;
+	std::ignore = _owner.key(ev.scancode, isModifier(ev.scancode), down, true);
+	/* nobody is caught in the window: the grab goes, full screen and the hotkeys work as ever */
+	if (_tap.key(tapKey(ev.scancode), ev.scancode, down) && _grabbed)
+		return setGrab(ev.windowID, false, "a lone Ctrl+Alt tap");
+	if (const auto done = clientKey(ev))
+		return *done;
+	if (!down)
+		return true;
+	auto key = sdl::lost::Key::Other;
+	if ((ev.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0)
+	{
+		if (ev.scancode == SDL_SCANCODE_TAB)
+			key =
+			    ((ev.mod & SDL_KMOD_SHIFT) != 0) ? sdl::lost::Key::Previous : sdl::lost::Key::Next;
+		else if ((ev.scancode == SDL_SCANCODE_RETURN) || (ev.scancode == SDL_SCANCODE_KP_ENTER))
+			key = sdl::lost::Key::Press;
+	}
+	return _sdl->lostKey(key, ev.repeat);
+}
+
 std::string sdlInput::panelKeyName() const
 {
 	if (_hotkeyPanel == SDL_SCANCODE_UNKNOWN)
@@ -735,6 +784,8 @@ std::string sdlInput::panelKeyName() const
 
 bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
 {
+	if (_lostOpen)
+		return lostKey(ev);
 	bool rc = true;
 	if (panelKey(ev, rc))
 		return rc;
@@ -761,7 +812,7 @@ bool sdlInput::handleEvent(const SDL_TextInputEvent& ev)
 	/* Raw keys only: SDL types what its keymap has a key for as key presses (handleKey sends
 	 * their scancodes) and the remote computer's own input method composes Chinese or Japanese.
 	 * A character without a key is never sent as Unicode: said once, never in silence. */
-	if (!ev.text || _panelOpen)
+	if (!ev.text || _panelOpen || _lostOpen)
 		return true;
 	bool keyless = false;
 	for (const char* c = ev.text; *c; c++)
@@ -779,25 +830,9 @@ bool sdlInput::handleEvent(const SDL_TextInputEvent& ev)
 	return true;
 }
 
-bool sdlInput::handleKey(const SDL_KeyboardEvent& ev)
+std::optional<bool> sdlInput::clientKey(const SDL_KeyboardEvent& ev)
 {
-	/* a character no key of SDL's keymap types (the on-screen keyboard's é, 中): SDL gives it a
-	 * scancode of its own (400 and up) the server cannot know; it is not sent (the text input
-	 * handler says so once) */
-	if (ev.scancode >= SDL_SCANCODE_RESERVED)
-		return true;
-	UINT32 rdp_scancode = scancode_to_rdp(ev.scancode);
-#if defined(_WIN32)
-	/* CJK IMEs on Windows may set the extended bit for Right Shift, producing
-	 * the invalid scan code E0 36. SDL maps that event to SDL_SCANCODE_UNKNOWN,
-	 * so normalize it in the same way as the native Windows client. */
-	if ((rdp_scancode == RDP_SCANCODE_UNKNOWN) && (ev.raw == 0xE036))
-		rdp_scancode = RDP_SCANCODE_RSHIFT;
-#endif
-	/* The modifiers held when this key was pressed: SDL_GetModState() is the state after every
-	 * event already queued, so a hotkey could be missed, or fire on a plain key typed just
-	 * before a modifier. */
-	const SDL_Keymod mods = ev.mod;
+	const SDL_Keymod mods = ev.mod; /* see handleKey() */
 
 	/* the client's own keys, before the hotkeys (their mask, right Shift by default, needs a
 	 * right Shift): Alt+Shift+Enter is full screen and back, Alt+Shift+G the grab, with either
@@ -895,6 +930,31 @@ bool sdlInput::handleKey(const SDL_KeyboardEvent& ev)
 			}
 		}
 	}
+	return std::nullopt;
+}
+
+bool sdlInput::handleKey(const SDL_KeyboardEvent& ev)
+{
+	/* a character no key of SDL's keymap types (the on-screen keyboard's é, 中): SDL gives it a
+	 * scancode of its own (400 and up) the server cannot know; it is not sent (the text input
+	 * handler says so once) */
+	if (ev.scancode >= SDL_SCANCODE_RESERVED)
+		return true;
+	UINT32 rdp_scancode = scancode_to_rdp(ev.scancode);
+#if defined(_WIN32)
+	/* CJK IMEs on Windows may set the extended bit for Right Shift, producing
+	 * the invalid scan code E0 36. SDL maps that event to SDL_SCANCODE_UNKNOWN,
+	 * so normalize it in the same way as the native Windows client. */
+	if ((rdp_scancode == RDP_SCANCODE_UNKNOWN) && (ev.raw == 0xE036))
+		rdp_scancode = RDP_SCANCODE_RSHIFT;
+#endif
+	/* The modifiers held when this key was pressed: SDL_GetModState() is the state after every
+	 * event already queued, so a hotkey could be missed, or fire on a plain key typed just
+	 * before a modifier. */
+	const SDL_Keymod mods = ev.mod;
+
+	if (const auto done = clientKey(ev))
+		return *done;
 
 #if defined(WITH_DEBUG_KBD)
 	{
@@ -1047,7 +1107,7 @@ bool sdlInput::setGrab(Uint32 windowID, bool on, const char* why)
 	_grabbed = true;
 	_grabWindow = windowID;
 	_tap.reset();
-	if (_panelOpen)
+	if (_panelOpen || _lostOpen)
 		holdGrab(false);
 	std::ignore = _sdl->setGrabKeyboard(keyboard);
 	std::ignore = _sdl->setGrabMouse(confine);

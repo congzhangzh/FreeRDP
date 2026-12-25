@@ -75,6 +75,11 @@ namespace sdl::lost
 		 * complete a name in a shell. Enter counts only this long after Tab */
 		static constexpr uint64_t settleMs = 1000;
 
+		/** false when a window can't draw it (no font): it stays invisible then and takes
+		 * nothing, a dark picture without a word would be worse than none */
+		void setUsable(bool usable);
+		[[nodiscard]] bool usable() const;
+
 		/** @return true when it is to be drawn again */
 		bool setState(CLIENT_LOST_STATE state);
 		[[nodiscard]] CLIENT_LOST_STATE state() const;
@@ -96,24 +101,28 @@ namespace sdl::lost
 		[[nodiscard]] bool chosen(size_t button) const;
 		[[nodiscard]] bool hovered(size_t button) const;
 
-		[[nodiscard]] Result press(float x, float y);
+		/** The mouse, its buttons numbered as SDL does; a finger is the left one. Only that one
+		 * presses a button of the box. The release of a press that was taken is taken too, also
+		 * after the line is gone */
+		static constexpr uint32_t leftButton = 1;
+		[[nodiscard]] Result press(uint32_t button, float x, float y);
 		[[nodiscard]] Result motion(float x, float y);
-		[[nodiscard]] Result release(float x, float y);
+		[[nodiscard]] Result release(uint32_t button, float x, float y);
+		/** It was down when the line came: the server is told that it is up, the real release is
+		 * the client's */
+		void takeButton(uint32_t button);
 
-		/** To be told of every key in every state: a key that was pressed under a line stays the
-		 * client's until it is let go, and one that is held down never presses a second button
-		 * @param code tells the keys apart, for example the scancode */
-		[[nodiscard]] Result keyDown(uint32_t code, Key key, uint64_t now);
-		[[nodiscard]] Result keyUp(uint32_t code);
-		/** The window lost the keyboard: no key will be reported as let go */
-		void keysGone();
+		/** A key went down while the line takes the input; whose a key is, also after the line,
+		 * sdl::grab::KeyOwner knows. repeat: it is still the same press, which never does a
+		 * second thing */
+		[[nodiscard]] Result key(Key key, bool repeat, uint64_t now);
 
 	  private:
 		static constexpr size_t none = SIZE_MAX;
 
 		[[nodiscard]] size_t at(float x, float y) const;
-		[[nodiscard]] Result move(Key key, uint64_t now);
 
+		bool _usable = true;
 		CLIENT_LOST_STATE _state = CLIENT_LOST_FINE;
 		Rect _box;
 		Rect _place;
@@ -123,9 +132,7 @@ namespace sdl::lost
 		size_t _chosen = none;
 		uint64_t _chosenAt = 0;
 		size_t _hover = none;
-		size_t _armed = none;      /**< the mouse button went down on it */
-		bool _pressTaken = false;  /**< then its release is ours too */
-		std::set<uint32_t> _down;  /**< every key that is held */
-		std::set<uint32_t> _taken; /**< those of them that went down under a line */
+		size_t _armed = none;     /**< the mouse button went down on it */
+		std::set<uint32_t> _held; /**< the mouse buttons whose release is ours */
 	};
 }

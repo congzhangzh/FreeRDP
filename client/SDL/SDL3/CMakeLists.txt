@@ -95,6 +95,7 @@ set(SRCS
     sdl_context.hpp
     sdl_context.cpp
     sdl_context_panel.cpp
+    sdl_context_lost.cpp
     sdl_render_service.cpp
     sdl_render_service.hpp
     sdl_rail.hpp

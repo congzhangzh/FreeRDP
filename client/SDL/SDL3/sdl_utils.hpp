@@ -62,6 +62,8 @@ enum
 	SDL_EVENT_USER_WINDOW_INFO,
 	/* the top bar's timer: open, hide, the disconnect question, a refresh */
 	SDL_EVENT_USER_TOPBAR,
+	/* what became of a lost connection is to be shown: SdlContext::lostShow() */
+	SDL_EVENT_USER_LOST,
 	/* the server takes long to answer (code: ms): told once per connection */
 	SDL_EVENT_USER_SLOW_LINK,
 	/* the fingers' timer: a tap in Pointer mode lets its button go */

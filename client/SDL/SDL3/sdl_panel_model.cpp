@@ -813,7 +813,12 @@ namespace sdl::panel
 
 	bool Panel::faded() const
 	{
-		return !_pinned && !_open && !_near && !_grip && !_brightAt;
+		return _blocked || (!_pinned && !_open && !_near && !_grip && !_brightAt);
+	}
+
+	void Panel::setBlocked(bool blocked)
+	{
+		_blocked = blocked;
 	}
 
 	const std::vector<std::string>& Panel::noteLines() const

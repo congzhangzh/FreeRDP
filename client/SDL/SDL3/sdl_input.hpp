@@ -76,6 +76,10 @@ class sdlInput
 	 * told: the session is still there, its lock keys are set to this computer's */
 	[[nodiscard]] bool panelOpened();
 	[[nodiscard]] bool panelClosed(bool told);
+	/** A line says that the connection may be lost: like the panel, but nothing is sent, the
+	 * library holds the input back and releases what the server holds down */
+	void lostOpened();
+	[[nodiscard]] bool lostClosed();
 	/** The panel's key as the user reads it, empty when it is switched off */
 	[[nodiscard]] std::string panelKeyName() const;
 
@@ -108,6 +112,11 @@ class sdlInput
 	/** The panel's own keys. @return true when the key is not the server's; rc: what it did
 	 * went well */
 	[[nodiscard]] bool panelKey(const SDL_KeyboardEvent& ev, bool& rc);
+	/** The client's own keys: full screen, the grab, the hotkeys. @return nothing when it is none
+	 * of them, else whether what it did went well */
+	[[nodiscard]] std::optional<bool> clientKey(const SDL_KeyboardEvent& ev);
+	/** Any key while a line says that the connection may be lost */
+	[[nodiscard]] bool lostKey(const SDL_KeyboardEvent& ev);
 	/** The grab on its window, without a word about it */
 	void holdGrab(bool on);
 	[[nodiscard]] bool sendKey(const SDL_KeyboardEvent& ev, UINT32 scancode, SDL_Keymod mods);
@@ -130,6 +139,7 @@ class sdlInput
 	uint32_t _hotkeyPanel = 0; /**< with Ctrl and the left Alt; unknown: switched off */
 	sdl::grab::KeyOwner _owner;
 	bool _panelOpen = false;
+	bool _lostOpen = false;
 	/* the key of the client's own Alt+Shift+Enter or Alt+Shift+G while it is down: its repeats
 	 * and release are the client's too */
 	SDL_Scancode _ownKey = SDL_SCANCODE_UNKNOWN;

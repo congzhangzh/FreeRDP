@@ -1,8 +1,10 @@
-/* The lines of a lost connection (sdl_lost_model): words, places, clicks, keys. */
+/* The lines of a lost connection (sdl_lost_model): words, places, clicks, keys, and with
+ * sdl_grab_model whose a key is before, under and after them. */
 
 #include <cstdio>
 #include <string>
 
+#include "../../SDL3/sdl_grab_model.hpp"
 #include "../../SDL3/sdl_lost_model.hpp"
 
 using sdl::lost::Action;
@@ -20,9 +22,9 @@ using sdl::lost::Rect;
 
 namespace
 {
-	constexpr uint32_t tab = 43;
-	constexpr uint32_t enter = 40;
-	constexpr uint32_t letter = 4;
+	constexpr uint32_t left = Line::leftButton;
+	constexpr uint32_t middle = 2;
+	constexpr uint32_t right = 3;
 
 	/* 7 points a letter, at the frame's scale */
 	sdl::lost::Measure font(float scale)
@@ -63,18 +65,16 @@ namespace
 		return (a.x + a.w <= b.x) || (b.x + b.w <= a.x) || (a.y + a.h <= b.y) || (b.y + b.h <= a.y);
 	}
 
-	Action tap(Line& line, uint32_t code, Key key, uint64_t now)
+	Action tap(Line& line, Key key, uint64_t now)
 	{
-		const auto action = line.keyDown(code, key, now).action;
-		(void)line.keyUp(code);
-		return action;
+		return line.key(key, false, now).action;
 	}
 
-	Action click(Line& line, size_t button)
+	Action click(Line& line, size_t button, uint32_t mouse = left)
 	{
 		const auto r = line.buttons().at(button).rect;
-		(void)line.press(r.x + 1.0F, r.y + 1.0F);
-		return line.release(r.x + 2.0F, r.y + 2.0F).action;
+		(void)line.press(mouse, r.x + 1.0F, r.y + 1.0F);
+		return line.release(mouse, r.x + 2.0F, r.y + 2.0F).action;
 	}
 }
 
@@ -166,15 +166,22 @@ static int mouse()
 	Line line;
 	show(line, CLIENT_LOST_GONE);
 	CHECK(click(line, 0) == Action::Stop);
+	/* the other buttons press nothing, and reach nobody */
+	CHECK(click(line, 0, right) == Action::None && click(line, 0, middle) == Action::None);
 	/* beside the button nothing happens, and the server gets nothing */
-	auto r = line.press(500.0F, 500.0F);
+	auto r = line.press(left, 500.0F, 500.0F);
 	CHECK(r.taken && r.action == Action::None);
 	const auto stop = line.buttons()[0].rect;
-	r = line.release(stop.x + 1.0F, stop.y + 1.0F);
+	r = line.release(left, stop.x + 1.0F, stop.y + 1.0F);
 	CHECK(r.taken && r.action == Action::None);
+	/* the right one let go over it does not end the left one's press */
+	(void)line.press(left, stop.x + 1.0F, stop.y + 1.0F);
+	(void)line.press(right, stop.x + 1.0F, stop.y + 1.0F);
+	CHECK(line.release(right, stop.x + 1.0F, stop.y + 1.0F).action == Action::None);
+	CHECK(line.release(left, stop.x + 1.0F, stop.y + 1.0F).action == Action::Stop);
 	/* slid off the button */
-	(void)line.press(stop.x + 1.0F, stop.y + 1.0F);
-	CHECK(line.release(500.0F, 500.0F).action == Action::None);
+	(void)line.press(left, stop.x + 1.0F, stop.y + 1.0F);
+	CHECK(line.release(left, 500.0F, 500.0F).action == Action::None);
 	r = line.motion(stop.x + 1.0F, stop.y + 1.0F);
 	CHECK(r.taken && r.redraw && line.hovered(0));
 	CHECK(line.motion(500.0F, 500.0F).redraw && !line.hovered(0));
@@ -185,12 +192,12 @@ static int mouse()
 
 	/* pressed on Stop, let go after the state changed: on none of the new buttons */
 	show(line, CLIENT_LOST_GONE);
-	(void)line.press(line.buttons()[0].rect.x + 1.0F, line.buttons()[0].rect.y + 1.0F);
+	(void)line.press(left, line.buttons()[0].rect.x + 1.0F, line.buttons()[0].rect.y + 1.0F);
 	show(line, CLIENT_LOST_ENDED);
 	for (const auto& b : line.buttons())
 	{
 		Line copy = line;
-		CHECK(copy.release(b.rect.x + 1.0F, b.rect.y + 1.0F).action == Action::None);
+		CHECK(copy.release(left, b.rect.x + 1.0F, b.rect.y + 1.0F).action == Action::None);
 	}
 	return 0;
 }
@@ -201,25 +208,25 @@ static int stopByKeys()
 	Line line;
 	show(line, CLIENT_LOST_GONE);
 	CHECK(!line.chosen(0));
-	CHECK(tap(line, enter, Key::Press, 0) == Action::None);
-	CHECK(tap(line, enter, Key::Press, 5000) == Action::None);
+	CHECK(tap(line, Key::Press, 0) == Action::None);
+	CHECK(tap(line, Key::Press, 5000) == Action::None);
 
-	CHECK(tap(line, tab, Key::Next, 10000) == Action::None && line.chosen(0));
-	CHECK(tap(line, enter, Key::Press, 10999) == Action::None && !line.chosen(0));
+	CHECK(tap(line, Key::Next, 10000) == Action::None && line.chosen(0));
+	CHECK(tap(line, Key::Press, 10999) == Action::None && !line.chosen(0));
 	/* the early Enter took the choice away */
-	CHECK(tap(line, enter, Key::Press, 12500) == Action::None);
+	CHECK(tap(line, Key::Press, 12500) == Action::None);
 
-	(void)tap(line, tab, Key::Next, 20000);
-	CHECK(tap(line, letter, Key::Other, 21000) == Action::None && !line.chosen(0));
-	CHECK(tap(line, enter, Key::Press, 22000) == Action::None);
+	(void)tap(line, Key::Next, 20000);
+	CHECK(tap(line, Key::Other, 21000) == Action::None && !line.chosen(0));
+	CHECK(tap(line, Key::Press, 22000) == Action::None);
 
 	/* a second Tab counts anew */
-	(void)tap(line, tab, Key::Next, 30000);
-	(void)tap(line, tab, Key::Next, 30900);
-	CHECK(tap(line, enter, Key::Press, 31500) == Action::None);
+	(void)tap(line, Key::Next, 30000);
+	(void)tap(line, Key::Next, 30900);
+	CHECK(tap(line, Key::Press, 31500) == Action::None);
 
-	(void)tap(line, tab, Key::Next, 40000);
-	CHECK(tap(line, enter, Key::Press, 41000) == Action::Stop);
+	(void)tap(line, Key::Next, 40000);
+	CHECK(tap(line, Key::Press, 41000) == Action::Stop);
 	return 0;
 }
 
@@ -231,18 +238,20 @@ static int backTakesNothing()
 	const float x = box.x + 5.0F;
 	const float y = box.y + 5.0F;
 	CHECK(line.visible() && !line.takesInput());
-	CHECK(!line.motion(x, y).taken && !line.press(x, y).taken && !line.release(x, y).taken);
-	CHECK(!line.keyDown(letter, Key::Other, 0).taken && !line.keyUp(letter).taken);
-	CHECK(!line.keyDown(enter, Key::Press, 0).taken && !line.keyUp(enter).taken);
+	CHECK(!line.motion(x, y).taken && !line.press(left, x, y).taken);
+	CHECK(!line.release(left, x, y).taken);
+	CHECK(!line.key(Key::Press, false, 0).taken && !line.key(Key::Other, false, 0).taken);
 
-	/* what went down under the line stays ours until it is let go, then it is the server's */
+	/* what went down under the line, or was down when it came, is let go of as the client's */
+	line.takeButton(right);
 	show(line, CLIENT_LOST_GONE);
-	CHECK(line.keyDown(letter, Key::Other, 0).taken && line.press(500.0F, 500.0F).taken);
+	CHECK(line.press(left, 500.0F, 500.0F).taken);
 	show(line, CLIENT_LOST_BACK);
-	CHECK(line.keyDown(letter, Key::Other, 10).taken && line.keyUp(letter).taken);
-	CHECK(line.release(500.0F, 500.0F).taken);
-	CHECK(!line.keyDown(letter, Key::Other, 20).taken && !line.keyUp(letter).taken);
-	CHECK(!line.press(500.0F, 500.0F).taken && !line.release(500.0F, 500.0F).taken);
+	CHECK(line.release(left, 500.0F, 500.0F).taken && line.release(right, 500.0F, 500.0F).taken);
+	CHECK(!line.press(left, 500.0F, 500.0F).taken && !line.release(left, 500.0F, 500.0F).taken);
+	/* a release that never came does not take the next one */
+	line.takeButton(left);
+	CHECK(!line.press(left, 500.0F, 500.0F).taken && !line.release(left, 500.0F, 500.0F).taken);
 	return 0;
 }
 
@@ -250,33 +259,87 @@ static int onePressOneThing()
 {
 	Line line;
 	show(line, CLIENT_LOST_GONE);
-	(void)tap(line, tab, Key::Next, 0);
-	CHECK(line.keyDown(enter, Key::Press, 2000).action == Action::Stop);
+	(void)tap(line, Key::Next, 0);
+	CHECK(line.key(Key::Press, false, 2000).action == Action::Stop);
 	show(line, CLIENT_LOST_ENDED);
 	CHECK(line.chosen(0));
 	/* still held: the system repeats it */
 	for (uint64_t now = 2030; now < 5000; now += 30)
 	{
-		const auto r = line.keyDown(enter, Key::Press, now);
+		const auto r = line.key(Key::Press, true, now);
 		CHECK(r.taken && r.action == Action::None);
 	}
-	CHECK(line.keyUp(enter).taken);
-	CHECK(tap(line, enter, Key::Press, 5000) == Action::Again);
-
-	/* held since before any line */
-	(void)line.setState(CLIENT_LOST_FINE);
-	CHECK(!line.keyDown(enter, Key::Press, 6000).taken);
-	show(line, CLIENT_LOST_ENDED);
-	auto r = line.keyDown(enter, Key::Press, 6030);
-	CHECK(r.taken && r.action == Action::None);
-	/* the window lost the keyboard meanwhile, the key was let go elsewhere */
-	line.keysGone();
-	CHECK(tap(line, enter, Key::Press, 7000) == Action::Again);
-
-	(void)tap(line, tab, Key::Next, 7100);
-	CHECK(line.chosen(1) && tap(line, enter, Key::Press, 7110) == Action::Close);
-	(void)tap(line, tab, Key::Previous, 7200);
+	CHECK(tap(line, Key::Press, 5000) == Action::Again);
+	(void)tap(line, Key::Next, 7100);
+	CHECK(line.chosen(1) && !line.key(Key::Next, true, 7105).redraw);
+	CHECK(tap(line, Key::Press, 7110) == Action::Close);
+	(void)tap(line, Key::Previous, 7200);
 	CHECK(line.chosen(0));
+	return 0;
+}
+
+/* no font: as if there were no lines at all */
+static int notUsable()
+{
+	Line line;
+	line.setUsable(false);
+	for (const auto state :
+	     { CLIENT_LOST_QUIET, CLIENT_LOST_GONE, CLIENT_LOST_BACK, CLIENT_LOST_ENDED })
+	{
+		CHECK(!line.setState(state) && !line.visible() && !line.darker() && !line.takesInput());
+		CHECK(!line.press(left, 500.0F, 10.0F).taken && !line.key(Key::Press, false, 0).taken);
+	}
+	line.setUsable(true);
+	CHECK(line.setState(CLIENT_LOST_GONE) && line.visible());
+	line.setUsable(false);
+	CHECK(!line.visible() && !line.takesInput());
+	return 0;
+}
+
+/* the round button can't be pressed under a line, so it doesn't light up either */
+static int roundButton()
+{
+	for (const bool pinned : { false, true })
+	{
+		sdl::panel::Panel panel({}, pinned);
+		(void)panel.wake(1000);
+		CHECK(!panel.faded());
+		panel.setBlocked(true);
+		CHECK(panel.faded());
+		(void)panel.wake(2000); /* full screen and back wakes it */
+		CHECK(panel.faded());
+		panel.setBlocked(false);
+		CHECK(!panel.faded());
+	}
+	return 0;
+}
+
+/* The client asks KeyOwner as the panel does. The library tells the server that all it holds down
+ * is up, so Ctrl+C with a Ctrl held since before the return would arrive there as a plain c */
+static int heldModifiers()
+{
+	constexpr uint32_t letter = 4;
+	for (const uint32_t modifier : { 224U /* left Ctrl */, 229U /* right Shift */ })
+	{
+		for (const bool before : { true, false })
+		{
+			sdl::grab::KeyOwner owner;
+			if (before)
+				CHECK(!owner.key(modifier, true, true, false));
+			owner.takeAll(); /* the line comes */
+			if (!before)
+				CHECK(owner.key(modifier, true, true, true));
+			CHECK(owner.key(letter, false, true, true) && owner.key(letter, false, false, true));
+			/* connected again, the modifier is still held */
+			CHECK(owner.key(letter, false, true, false) && owner.key(letter, false, false, false));
+			CHECK(owner.key(modifier, true, false, false));
+			/* and pressed anew */
+			CHECK(!owner.key(modifier, true, true, false) &&
+			      !owner.key(letter, false, true, false));
+			CHECK(!owner.key(letter, false, false, false) &&
+			      !owner.key(modifier, true, false, false));
+		}
+	}
 	return 0;
 }
 
@@ -284,12 +347,15 @@ int TestSDLLost(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	for (const auto test : { words, places, mouse, stopByKeys, backTakesNothing, onePressOneThing })
+	for (const auto test : { words, places, mouse, stopByKeys, backTakesNothing, onePressOneThing,
+	                         notUsable, roundButton, heldModifiers })
 	{
 		const int rc = test();
 		if (rc != 0)
 			return rc;
 	}
-	(void)printf("lost: words, places, mouse, Stop by keys, back takes nothing, one press\n");
+	(void)printf(
+	    "lost: words, places, mouse, Stop by keys, back takes nothing, one press, no font, "
+	    "round button, held modifiers\n");
 	return 0;
 }

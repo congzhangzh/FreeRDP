@@ -215,6 +215,8 @@ namespace sdl::panel
 		[[nodiscard]] bool covers(float x, float y) const;
 		[[nodiscard]] bool open() const;
 		[[nodiscard]] bool faded() const;
+		/** It can't be pressed now: faded, whatever else is true */
+		void setBlocked(bool blocked);
 		[[nodiscard]] bool asking() const;
 		[[nodiscard]] bool hidden() const;
 		[[nodiscard]] const Kept& kept() const;
@@ -255,6 +257,7 @@ namespace sdl::panel
 		bool _open = false;
 		bool _near = false;
 		std::optional<uint64_t> _brightAt;
+		bool _blocked = false;
 		std::optional<uint64_t> _askedAt;
 		std::optional<Grip> _grip; /**< the button is held */
 		std::optional<Id> _focus;

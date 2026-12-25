@@ -46,6 +46,7 @@
 #include "sdl_overlay.hpp"
 #include "sdl_slow_link.hpp"
 #include "sdl_topbar_model.hpp"
+#include "sdl_lost_model.hpp"
 #include "sdl_panel_model.hpp"
 #include "sdl_touch_gestures.hpp"
 #include "sdl_view_screen.hpp"
@@ -141,6 +142,18 @@ class SdlContext
 	/** The key: opens the panel in the window that has the keyboard, or closes it */
 	[[nodiscard]] bool panelToggle(SDL_WindowID id);
 	[[nodiscard]] bool panelKey(sdl::panel::Key key);
+
+	/** Any thread: show what became of the connection (client_lost_state()). From the first line on
+	 * the input is held back; freerdp_input_hold(FALSE) is the caller's, before it shows
+	 * CLIENT_LOST_BACK or CLIENT_LOST_FINE.
+	 * @return false when nothing can be shown (no font, the windows are gone): this call held
+	 * nothing back, go on as if there were no lines */
+	bool lostShow(CLIENT_LOST_STATE state);
+	/** Any thread: Stop or Connect again was pressed since the last call */
+	[[nodiscard]] sdl::lost::Action lostAsked();
+	/** SDL's thread, on SDL_EVENT_USER_LOST */
+	void lostTick();
+	[[nodiscard]] bool lostKey(sdl::lost::Key key, bool repeat);
 	/** Another session than the one the panel was opened in, or none: closes it */
 	void panelFresh();
 	/** SDL's thread, on SDL_EVENT_USER_TOPBAR: the top bar's timers */
@@ -740,6 +753,23 @@ class SdlContext
 	[[nodiscard]] bool panelFinger(const SDL_TouchFingerEvent& ev, float x, float y);
 	void panelLeave();
 	void panelTick();
+
+	/* the line of a lost connection, in every window */
+	std::unique_ptr<sdl::lost::Line> _lost;
+	std::atomic<bool> _lostUsable = false; /**< there is a window and a font for it */
+	std::atomic<CLIENT_LOST_STATE> _lostState = CLIENT_LOST_FINE;
+	std::atomic<sdl::lost::Action> _lostAsked = sdl::lost::Action::None;
+	SDL_WindowID _lostWindow = 0; /**< the pointer's */
+	bool _lostCursor = false;     /**< this computer's arrow is shown */
+	std::set<SDL_FingerID> _lostFingers;
+	SDL_TimerID _lostTimer = 0; /**< only in test builds */
+	void lostCreate();
+	void lostWindows();
+	void lostRedraw();
+	[[nodiscard]] bool lostSettle(const sdl::lost::Result& result);
+	[[nodiscard]] bool lostMotion(SDL_WindowID id, float x, float y);
+	[[nodiscard]] bool lostButton(const SDL_MouseButtonEvent& ev);
+	[[nodiscard]] bool lostFinger(const SDL_TouchFingerEvent& ev, float x, float y);
 	/** The timer of the bar or the panel */
 	void barTimer(std::optional<uint64_t> due);
 	SdlWindow* topBarHost();

@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 
 namespace sdl::lost
 {
@@ -83,8 +84,22 @@ namespace sdl::lost
 		}
 	}
 
+	void Line::setUsable(bool usable)
+	{
+		_usable = usable;
+		if (!usable)
+			std::ignore = setState(CLIENT_LOST_FINE);
+	}
+
+	bool Line::usable() const
+	{
+		return _usable;
+	}
+
 	bool Line::setState(CLIENT_LOST_STATE state)
 	{
+		if (!_usable)
+			state = CLIENT_LOST_FINE;
 		if (state == _state)
 			return false;
 		_state = state;
@@ -216,16 +231,24 @@ namespace sdl::lost
 		return none;
 	}
 
-	Result Line::press(float x, float y)
+	Result Line::press(uint32_t button, float x, float y)
 	{
 		Result result;
-		_armed = none;
-		_pressTaken = takesInput();
-		if (!_pressTaken)
+		result.taken = takesInput();
+		if (!result.taken)
+		{
+			_held.erase(button); /* its release never came */
 			return result;
-		result.taken = true;
-		_armed = at(x, y);
+		}
+		_held.insert(button);
+		if (button == leftButton)
+			_armed = at(x, y);
 		return result;
+	}
+
+	void Line::takeButton(uint32_t button)
+	{
+		_held.insert(button);
 	}
 
 	Result Line::motion(float x, float y)
@@ -238,20 +261,24 @@ namespace sdl::lost
 		return result;
 	}
 
-	Result Line::release(float x, float y)
+	Result Line::release(uint32_t button, float x, float y)
 	{
 		Result result;
-		result.taken = _pressTaken || takesInput();
+		result.taken = (_held.erase(button) != 0) || takesInput();
+		if (button != leftButton)
+			return result;
 		if ((_armed != none) && (at(x, y) == _armed))
 			result.action = _buttons[_armed].action;
 		_armed = none;
-		_pressTaken = false;
 		return result;
 	}
 
-	Result Line::move(Key key, uint64_t now)
+	Result Line::key(Key key, bool repeat, uint64_t now)
 	{
 		Result result;
+		result.taken = takesInput();
+		if (!result.taken || repeat)
+			return result;
 		const auto before = _chosen;
 		const auto count = _buttons.size();
 		if ((key == Key::Next) || (key == Key::Previous))
@@ -274,36 +301,5 @@ namespace sdl::lost
 			result.action = _buttons[_chosen].action;
 		result.redraw = _chosen != before;
 		return result;
-	}
-
-	Result Line::keyDown(uint32_t code, Key key, uint64_t now)
-	{
-		const bool again = !_down.insert(code).second;
-		if (again && (_taken.count(code) == 0) && takesInput())
-			_taken.insert(code); /* held since before the line came */
-		else if (!again && takesInput())
-		{
-			_taken.insert(code);
-			auto result = move(key, now);
-			result.taken = true;
-			return result;
-		}
-		Result result;
-		result.taken = _taken.count(code) != 0;
-		return result;
-	}
-
-	Result Line::keyUp(uint32_t code)
-	{
-		Result result;
-		_down.erase(code);
-		result.taken = (_taken.erase(code) != 0) || takesInput();
-		return result;
-	}
-
-	void Line::keysGone()
-	{
-		_down.clear();
-		_taken.clear();
 	}
 }

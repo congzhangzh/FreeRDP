@@ -1202,11 +1202,17 @@ bool SdlWindow::placeLost()
 void SdlWindow::darken()
 {
 	SDL_BlendMode mode = SDL_BLENDMODE_NONE;
+	Uint8 r = 0;
+	Uint8 g = 0;
+	Uint8 b = 0;
+	Uint8 a = 0;
 	std::ignore = SDL_GetRenderDrawBlendMode(_renderer, &mode);
+	std::ignore = SDL_GetRenderDrawColor(_renderer, &r, &g, &b, &a);
 	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, SDL_BLENDMODE_BLEND);
 	std::ignore = SDL_SetRenderDrawColor(_renderer, 0, 0, 0, 0x55); /* a third */
 	std::ignore = SDL_RenderFillRect(_renderer, nullptr);
 	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, mode);
+	std::ignore = SDL_SetRenderDrawColor(_renderer, r, g, b, a);
 }
 
 bool SdlWindow::hasTopBar() const

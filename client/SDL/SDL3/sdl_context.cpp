@@ -321,6 +321,8 @@ SdlContext::SdlContext(rdpContext* context)
 
 SdlContext::~SdlContext()
 {
+	if (_lostTimer != 0)
+		SDL_RemoveTimer(_lostTimer);
 	if (_displayWatch)
 		SDL_RemoveEventWatch(keepFullscreenDisplay, this);
 	/* the channels, freed after us, may still hold the services */
@@ -421,6 +423,7 @@ void SdlContext::cleanup()
 		auto it = _windows.begin();
 		_gpuVideo.shutdown((it != _windows.end()) ? it->second.renderer() : nullptr);
 	}
+	_lostUsable = false;
 	_windows.clear();
 	_dialog.destroy();
 	_primary.reset();
@@ -963,7 +966,10 @@ bool SdlContext::createWindows()
 	if (sdl::panel::replacesTopBar)
 	{
 		if (!_rail.enabled() && !_windows.empty())
+		{
 			panelCreate();
+			lostCreate();
+		}
 	}
 	else if ((_topBarMode != TopBarMode::Off) && !_rail.enabled() && !_windows.empty())
 	{
@@ -1236,6 +1242,7 @@ void SdlContext::applyScreenWindows()
 		topBarAttach(used.empty() ? main->id() : used.front());
 	}
 	topBarSpread(); /* a new window knows the bar */
+	lostWindows();
 
 	_followsServer = !wanted.empty();
 	if (!_followsServer)
@@ -3760,6 +3767,7 @@ bool SdlContext::addDisplayWindow(SDL_DisplayID id)
 	auto title = sdl::utils::windowTitle(context()->settings);
 	auto w = SdlWindow::create(id, title, flags);
 	_windows.emplace(w.id(), std::move(w));
+	lostWindows();
 	return true;
 }
 
@@ -3774,6 +3782,7 @@ bool SdlContext::removeDisplayWindow(SDL_DisplayID id)
 		else
 			++it;
 	}
+	lostWindows();
 	return true;
 }
 
@@ -4051,7 +4060,8 @@ bool SdlContext::pointerMoved(const SDL_MouseMotionEvent& ev)
 		return true; /* Event for an untracked window (e.g. closed dialog) */
 	if (!eventToPixelCoordinates(ev.windowID, copy))
 		return true;
-	if (topBarMotion(ev.windowID, copy.motion.x, copy.motion.y))
+	if (lostMotion(ev.windowID, copy.motion.x, copy.motion.y) ||
+	    topBarMotion(ev.windowID, copy.motion.x, copy.motion.y))
 		return true;
 	/* /sdl-view:actual: the window shows the part of a larger session under the pointer */
 	if (updatePan(ev.windowID, copy.motion.x, copy.motion.y))
@@ -4078,7 +4088,7 @@ bool SdlContext::handleEvent(const SDL_MouseWheelEvent& ev)
 		return true;
 	if (!eventToPixelCoordinates(ev.windowID, copy))
 		return true;
-	if (panelWheel(copy.wheel))
+	if ((_lost && _lost->takesInput()) || panelWheel(copy.wheel))
 		return true;
 	if (_topBar && (ev.windowID == _topBarWindow) &&
 	    _topBar->covers(copy.wheel.mouse_x, copy.wheel.mouse_y))
@@ -4355,7 +4365,7 @@ bool SdlContext::pointerPressed(const SDL_MouseButtonEvent& ev)
 		return true;
 	if (!eventToPixelCoordinates(ev.windowID, copy))
 		return true;
-	if (topBarButton(copy.button))
+	if (lostButton(copy.button) || topBarButton(copy.button))
 		return true;
 	removeScaling(ev.windowID, copy.button.x, copy.button.y);
 	applyMonitorOffset(copy.button.windowID, copy.button.x, copy.button.y);
@@ -4399,7 +4409,8 @@ bool SdlContext::fingerMoved(const SDL_TouchFingerEvent& ev)
 	if (!eventToPixelCoordinates(ev.windowID, copy))
 		return true;
 	/* in the window's pixels, as the bar lays itself out */
-	if (topBarFinger(ev, copy.tfinger.x, copy.tfinger.y))
+	if (lostFinger(ev, copy.tfinger.x, copy.tfinger.y) ||
+	    topBarFinger(ev, copy.tfinger.x, copy.tfinger.y))
 		return true;
 	/* a finger stays where it went down, also when the mode changes under it */
 	const bool down = ev.type == SDL_EVENT_FINGER_DOWN;
@@ -5587,7 +5598,7 @@ bool SdlContext::restoreCursor()
 {
 	WLog_Print(getWLog(), WLOG_TRACE, "restore cursor: %d", _cursorType);
 	/* over the button and the panel this computer's own arrow, also when the server hides its */
-	if (_panelCursor)
+	if (_panelCursor || _lostCursor)
 		return SDL_SetCursor(SDL_GetDefaultCursor()) && SDL_ShowCursor();
 	if (drawsPointer())
 	{
