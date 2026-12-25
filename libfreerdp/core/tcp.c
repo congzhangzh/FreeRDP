@@ -1701,10 +1701,18 @@ BOOL freerdp_tcp_get_life(const rdpSettings* settings, int sockfd, rdpTcpLife* l
 	    (ioctl(sockfd, SIOCOUTQ, &unconfirmed) != 0))
 		return FALSE;
 
+	const UINT64 took = GetTickCount64() - now;
 	const UINT64 before = life->received + life->acked;
 	tcp_life_seen(now - MIN(now, info.tcpi_last_data_recv), &life->lastReceived, &life->received);
 	tcp_life_seen(now - MIN(now, info.tcpi_last_ack_recv), &life->lastAcked, &life->acked);
 	*waiting = unconfirmed > 0;
+
+	if ((life->received + life->acked != before) || (took > TCP_LIFE_STEP_MS))
+		WLog_Print(WLog_Get(FREERDP_TAG("core.life")), WLOG_TRACE,
+		           "at %" PRIu64 ": data %" PRIu32 " ms ago, a confirmation %" PRIu32
+		           " ms ago, asked in %" PRIu64 " ms: %" PRIu64 " signs before, %" PRIu64 " now",
+		           now, info.tcpi_last_data_recv, info.tcpi_last_ack_recv, took, before,
+		           life->received + life->acked);
 
 	if (life->asked && (life->received + life->acked != before))
 	{
