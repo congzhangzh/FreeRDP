@@ -58,6 +58,7 @@ namespace sdl::lost
 		Next,
 		Previous,
 		Press,
+		Modifier, /**< Ctrl, Alt, Shift or the GUI key */
 		Other
 	};
 
@@ -72,7 +73,8 @@ namespace sdl::lost
 	{
 	  public:
 		/** While it connects again the keys may still be meant for the document: Tab and Enter
-		 * complete a name in a shell. Enter counts only this long after Tab */
+		 * complete a name in a shell. Enter counts only this long after Tab. When it gave up, a
+		 * button is chosen from the start: keys count only when none was typed for this long */
 		static constexpr uint64_t settleMs = 1000;
 
 		/** false when a window can't draw it (no font): it stays invisible then and takes
@@ -80,8 +82,8 @@ namespace sdl::lost
 		void setUsable(bool usable);
 		[[nodiscard]] bool usable() const;
 
-		/** @return true when it is to be drawn again */
-		bool setState(CLIENT_LOST_STATE state);
+		/** now: as for key(). @return true when it is to be drawn again */
+		bool setState(CLIENT_LOST_STATE state, uint64_t now = 0);
 		[[nodiscard]] CLIENT_LOST_STATE state() const;
 		[[nodiscard]] bool visible() const;
 		/** Another window says what happened: the box is gone, the picture stays dark and nothing

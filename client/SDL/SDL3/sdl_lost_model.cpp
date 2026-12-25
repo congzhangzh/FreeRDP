@@ -96,7 +96,7 @@ namespace sdl::lost
 		return _usable;
 	}
 
-	bool Line::setState(CLIENT_LOST_STATE state)
+	bool Line::setState(CLIENT_LOST_STATE state, uint64_t now)
 	{
 		if (!_usable)
 			state = CLIENT_LOST_FINE;
@@ -116,6 +116,7 @@ namespace sdl::lost
 			_buttons.push_back({ Action::Again, text(CLIENT_LOST_TEXT_AGAIN), {} });
 			_buttons.push_back({ Action::Close, text(CLIENT_LOST_TEXT_CLOSE), {} });
 			_chosen = 0;
+			_chosenAt = now;
 		}
 		return true;
 	}
@@ -294,7 +295,14 @@ namespace sdl::lost
 			return result;
 		const auto before = _chosen;
 		const auto count = _buttons.size();
-		if ((key == Key::Next) || (key == Key::Previous))
+		if ((_state == CLIENT_LOST_ENDED) && (count != 0) && (key != Key::Modifier) &&
+		    ((key == Key::Other) || (now < _chosenAt + settleMs)))
+		{
+			/* somebody types on: the wait begins anew */
+			_chosen = 0;
+			_chosenAt = now;
+		}
+		else if ((key == Key::Next) || (key == Key::Previous))
 		{
 			if (count == 0)
 				return result;
@@ -302,7 +310,8 @@ namespace sdl::lost
 				_chosen = (key == Key::Next) ? 0 : count - 1;
 			else
 				_chosen = (_chosen + ((key == Key::Next) ? 1 : count - 1)) % count;
-			_chosenAt = now;
+			if (_state == CLIENT_LOST_GONE)
+				_chosenAt = now;
 		}
 		else if (_state == CLIENT_LOST_GONE)
 		{

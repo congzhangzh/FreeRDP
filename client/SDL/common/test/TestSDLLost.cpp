@@ -278,6 +278,39 @@ static int onePressOneThing()
 	return 0;
 }
 
+/* it gave up while somebody typed: the first button is chosen, but Enter was meant for the document
+ */
+static int typedOnAtTheEnd()
+{
+	Line line;
+	show(line, CLIENT_LOST_GONE);
+	CHECK(line.setState(CLIENT_LOST_ENDED, 10000) && line.chosen(0));
+	CHECK(tap(line, Key::Press, 10999) == Action::None && line.chosen(0));
+	/* each key begins the wait anew, Tab too: it completes a name and chooses nothing */
+	CHECK(tap(line, Key::Other, 11500) == Action::None);
+	CHECK(tap(line, Key::Next, 12400) == Action::None && line.chosen(0));
+	CHECK(tap(line, Key::Press, 13300) == Action::None);
+	/* a key still held and Shift begin nothing */
+	CHECK(line.key(Key::Press, true, 14000).action == Action::None);
+	CHECK(tap(line, Key::Modifier, 14100) == Action::None);
+	CHECK(tap(line, Key::Press, 14400) == Action::Again);
+
+	/* quiet for a while: Tab chooses, with Shift too */
+	(void)tap(line, Key::Modifier, 20000);
+	CHECK(tap(line, Key::Previous, 20100) == Action::None && line.chosen(1));
+	/* a letter takes that back */
+	CHECK(line.key(Key::Other, false, 20200).redraw && line.chosen(0));
+	CHECK(tap(line, Key::Next, 20900) == Action::None && line.chosen(0));
+	CHECK(tap(line, Key::Press, 21800) == Action::None);
+	CHECK(tap(line, Key::Press, 22800) == Action::Again);
+
+	/* the mouse needs no wait */
+	CHECK(line.setState(CLIENT_LOST_GONE, 30000) && line.setState(CLIENT_LOST_ENDED, 30000));
+	line.layout(window(1280.0F), font(1.0F));
+	CHECK(click(line, 0) == Action::Again);
+	return 0;
+}
+
 /* no font: as if there were no lines at all */
 static int notUsable()
 {
@@ -368,14 +401,14 @@ int TestSDLLost(int argc, char* argv[])
 	(void)argc;
 	(void)argv;
 	for (const auto test : { words, places, mouse, stopByKeys, backTakesNothing, onePressOneThing,
-	                         notUsable, refused, roundButton, heldModifiers })
+	                         typedOnAtTheEnd, notUsable, refused, roundButton, heldModifiers })
 	{
 		const int rc = test();
 		if (rc != 0)
 			return rc;
 	}
-	(void)printf(
-	    "lost: words, places, mouse, Stop by keys, back takes nothing, one press, no font, "
-	    "refused, round button, held modifiers\n");
+	(void)printf("lost: words, places, mouse, Stop by keys, back takes nothing, one press, typed "
+	             "on, no font, "
+	             "refused, round button, held modifiers\n");
 	return 0;
 }

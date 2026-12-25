@@ -146,7 +146,7 @@ void SdlContext::lostTick()
 		return;
 	}
 	const bool took = _lost->takesInput();
-	if (!_lost->setState(_lostState))
+	if (!_lost->setState(_lostState, SDL_GetTicks()))
 		return;
 	const bool takes = _lost->takesInput();
 	WLog_Print(_log, WLOG_INFO, "lost: the window shows %d", static_cast<int>(_lost->state()));

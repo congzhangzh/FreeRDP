@@ -762,7 +762,7 @@ bool sdlInput::lostKey(const SDL_KeyboardEvent& ev)
 		return *done;
 	if (!down)
 		return true;
-	auto key = sdl::lost::Key::Other;
+	auto key = isModifier(ev.scancode) ? sdl::lost::Key::Modifier : sdl::lost::Key::Other;
 	if ((ev.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0)
 	{
 		if (ev.scancode == SDL_SCANCODE_TAB)
