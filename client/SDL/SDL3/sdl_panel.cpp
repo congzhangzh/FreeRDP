@@ -157,11 +157,12 @@ SDL_Texture* SdlPanelPainter::disc(int radius, int thick)
 			    static_cast<Uint8*>(surface->pixels) + (static_cast<ptrdiff_t>(y) * surface->pitch);
 			for (int x = 0; x < size; x++)
 			{
-				const float far =
+				const float distance =
 				    std::hypot(static_cast<float>(x) + 0.5F - r, static_cast<float>(y) + 0.5F - r);
-				float cover = std::clamp(r - far + 0.5F, 0.0F, 1.0F);
+				float cover = std::clamp(r - distance + 0.5F, 0.0F, 1.0F);
 				if (thick > 0)
-					cover *= std::clamp(far - (r - static_cast<float>(thick)) + 0.5F, 0.0F, 1.0F);
+					cover *=
+					    std::clamp(distance - (r - static_cast<float>(thick)) + 0.5F, 0.0F, 1.0F);
 				auto* pixel = row + (static_cast<ptrdiff_t>(x) * 4);
 				pixel[0] = pixel[1] = pixel[2] = 0xFF;
 				pixel[3] = static_cast<Uint8>(std::lround(cover * 255.0F));

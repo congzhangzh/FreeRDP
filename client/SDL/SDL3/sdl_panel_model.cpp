@@ -506,7 +506,7 @@ namespace sdl::panel
 		return std::hypot(x - (_button.x + r), y - (_button.y + r)) <= r;
 	}
 
-	bool Panel::near(float x, float y) const
+	bool Panel::nearButton(float x, float y) const
 	{
 		const float r = _button.w / 2.0F;
 		return !_kept.hidden &&
@@ -673,7 +673,7 @@ namespace sdl::panel
 			}
 			return result;
 		}
-		const bool close = near(x, y);
+		const bool close = nearButton(x, y);
 		if (close || _near)
 			bright(now);
 		_near = close;

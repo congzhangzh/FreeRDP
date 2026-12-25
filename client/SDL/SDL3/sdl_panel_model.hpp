@@ -236,7 +236,7 @@ namespace sdl::panel
 		void placeButton();
 		void placeNote(const Measure& measure);
 		[[nodiscard]] bool onButton(float x, float y) const;
-		[[nodiscard]] bool near(float x, float y) const;
+		[[nodiscard]] bool nearButton(float x, float y) const;
 		[[nodiscard]] std::optional<size_t> hit(float x, float y) const;
 		[[nodiscard]] Result run(const Cell& cell, uint64_t now);
 		[[nodiscard]] float points(float value) const;
