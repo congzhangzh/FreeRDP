@@ -248,6 +248,9 @@ static void handleNextEvent(SdlContext* sdl)
 	/* The connection dialog paints on window events, so let it see them even
 	 * after the session is gone: it may still show an error message. */
 	const EventWatch watch(sdl, windowEvent.type);
+	/* the keyboard is the certificate box's while it is open, whichever window has it */
+	if (sdl->certBox().handle(windowEvent))
+		return;
 	if (sdl->getDialog().handleEvent(windowEvent))
 		return;
 
@@ -272,6 +275,9 @@ static void handleNextEvent(SdlContext* sdl)
 				throw ErrorMsg{ -1, windowEvent.type, "sdl_cert_dialog_show" };
 		}
 		break;
+		case SDL_EVENT_USER_CERT_BOX:
+			sdl->certBox().look();
+			break;
 		case SDL_EVENT_USER_SHOW_DIALOG:
 		{
 			SDLConnectionDialogHider hider(sdl);

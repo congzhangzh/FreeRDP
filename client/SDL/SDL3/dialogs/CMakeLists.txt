@@ -20,6 +20,8 @@ set(SRCS
     sdl_button.cpp
     sdl_buttons.hpp
     sdl_buttons.cpp
+    sdl_cert_box.hpp
+    sdl_cert_box.cpp
     sdl_dialogs.cpp
     sdl_dialogs.hpp
     sdl_widget.hpp

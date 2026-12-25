@@ -81,6 +81,8 @@ enum
 	SDL_EVENT_USER_SCREENS,
 	/* wakes the event loop inside of a paste (sdl_run_while): there is news for the clipboard */
 	SDL_EVENT_USER_CLIPBOARD,
+	/* a question about a certificate waits, or is over: SdlCertBox::look() */
+	SDL_EVENT_USER_CERT_BOX,
 	SDL_EVENT_USER_CERT_DIALOG,
 	SDL_EVENT_USER_SHOW_DIALOG,
 	SDL_EVENT_USER_AUTH_DIALOG,

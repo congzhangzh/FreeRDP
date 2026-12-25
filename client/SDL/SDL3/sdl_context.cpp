@@ -1874,7 +1874,8 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 	bool showError = false;
 	/* a question that could not be shown: the user reads that first, then the code's text */
 	const std::string notAskedText =
-	    sdl::not_asked::message(notAsked(), sdl::not_asked::zenityMissing(getenv("PATH")));
+	    sdl::not_asked::message(notAsked(), (notAsked() == sdl::not_asked::Question::Gateway) &&
+	                                             sdl::not_asked::zenityMissing(getenv("PATH")));
 	/* A stop the user asked for ends the client without an error dialog, whatever the connect
 	 * it cancelled failed with (the abort can turn into a connect or transport error), and the
 	 * event loop ends with it: a dialog would keep the process waiting for a click. */
@@ -3937,6 +3938,11 @@ sdlClip& SdlContext::getClipboardChannelContext()
 SdlRail& SdlContext::getRailChannelContext()
 {
 	return _rail;
+}
+
+SdlCertBox& SdlContext::certBox()
+{
+	return _certBox;
 }
 
 SdlConnectionDialogWrapper& SdlContext::getDialog()

@@ -58,6 +58,7 @@
 #include "sdl_wheel.hpp"
 #include "sdl_server_layout.hpp"
 
+#include "dialogs/sdl_cert_box.hpp"
 #include "dialogs/sdl_connection_dialog_wrapper.hpp"
 
 namespace sdl::control
@@ -375,6 +376,7 @@ class SdlContext
 	[[nodiscard]] bool topBarFinger(const SDL_TouchFingerEvent& ev, float x, float y);
 
 	[[nodiscard]] SdlConnectionDialogWrapper& getDialog();
+	[[nodiscard]] SdlCertBox& certBox();
 
 	[[nodiscard]] wLog* getWLog();
 
@@ -665,6 +667,7 @@ class SdlContext
 	SdlRail _rail;
 
 	SdlConnectionDialogWrapper _dialog;
+	SdlCertBox _certBox{ this };
 
 	std::map<SDL_DisplayID, rdpMonitor> _displays;
 	std::map<SDL_WindowID, SdlWindow> _windows;

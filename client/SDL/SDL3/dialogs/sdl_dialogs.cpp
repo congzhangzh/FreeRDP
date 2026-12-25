@@ -28,6 +28,7 @@
 #include <SDL3/SDL.h>
 
 #include "../sdl_context.hpp"
+#include "../sdl_cert_name.hpp"
 #include "../sdl_not_asked.hpp"
 #include "sdl_dialogs.hpp"
 #include "sdl_input_widget_pair.hpp"
@@ -358,9 +359,25 @@ int sdl_logon_error_info(freerdp* instance, UINT32 data, UINT32 type)
 	return 1;
 }
 
+#if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_FREEBSD) || \
+    defined(SDL_PLATFORM_OPENBSD) || defined(SDL_PLATFORM_NETBSD)
+/* SDL's message box would need another program here (sdl_not_asked.hpp) */
+#define OWN_CERT_BOX
+#endif
+
 static DWORD sdl_show_ceritifcate_dialog(rdpContext* context, const char* title,
                                          const char* message, sdl::not_asked::Question question)
 {
+#if defined(OWN_CERT_BOX)
+	auto own = get_context(context);
+	const auto result = own->certBox().ask(
+	    title, message, question == sdl::not_asked::Question::ChangedCertificate,
+	    [context]() { return freerdp_shall_disconnect_context(context) != FALSE; });
+	own->setNotAsked((result == sdl::Questions::Result::NotAsked) ? question
+	                                                              : sdl::not_asked::Question::None);
+	own->setLoginCertDeclined(result == sdl::Questions::Result::Declined);
+	return sdl::Questions::accepts(result);
+#else
 	if (!sdl_push_user_event(SDL_EVENT_USER_CERT_DIALOG, title, message))
 		return 0;
 
@@ -373,6 +390,7 @@ static DWORD sdl_show_ceritifcate_dialog(rdpContext* context, const char* title,
 	sdl->setLoginCertDeclined(event.user.code == 0);
 	/* anything but an answer that accepts is 0: no connection */
 	return (event.user.code > 0) ? static_cast<DWORD>(event.user.code) : 0;
+#endif
 }
 
 static char* sdl_pem_cert(const char* pem)
@@ -405,6 +423,7 @@ DWORD sdl_verify_changed_certificate_ex(freerdp* instance, const char* host, UIN
                                         const char* old_subject, const char* old_issuer,
                                         const char* old_fingerprint, DWORD flags)
 {
+	using sdl::cert_name::line;
 	const char* type = type_str_for_flags(flags);
 
 	WINPR_ASSERT(instance);
@@ -442,6 +461,17 @@ DWORD sdl_verify_changed_certificate_ex(freerdp* instance, const char* host, UIN
 		    "\n";
 	}
 
+	/* the own box says it in its first lines, and stays low: Stop is above it */
+#if defined(OWN_CERT_BOX)
+	const char* what_it_means = "";
+#else
+	const char* what_it_means =
+	    "The above X.509 certificate does not match the certificate used for previous "
+	    "connections.\n"
+	    "This may indicate that the certificate has been tampered with.\n"
+	    "Please contact the administrator of the RDP server and clarify.\n";
+#endif
+
 	char* title = nullptr;
 	size_t tlen = 0;
 	winpr_asprintf(&title, &tlen, "Certificate for %s:%" PRIu16 " (%s) has changed", host, port,
@@ -460,12 +490,10 @@ DWORD sdl_verify_changed_certificate_ex(freerdp* instance, const char* host, UIN
 	               "Issuer:      %s\n"
 	               "%s\n"
 	               "%s\n"
-	               "The above X.509 certificate does not match the certificate used for previous "
-	               "connections.\n"
-	               "This may indicate that the certificate has been tampered with.\n"
-	               "Please contact the administrator of the RDP server and clarify.\n",
-	               common_name, subject, issuer, new_fp_str, old_subject, old_issuer, old_fp_str,
-	               collission_str);
+	               "%s",
+	               line(common_name).c_str(), line(subject).c_str(), line(issuer).c_str(),
+	               new_fp_str, line(old_subject).c_str(), line(old_issuer).c_str(), old_fp_str,
+	               collission_str, what_it_means);
 
 	const DWORD rc = sdl_show_ceritifcate_dialog(instance->context, title, message,
 	                                             sdl::not_asked::Question::ChangedCertificate);
@@ -481,6 +509,7 @@ DWORD sdl_verify_certificate_ex(freerdp* instance, const char* host, UINT16 port
                                 const char* common_name, const char* subject, const char* issuer,
                                 const char* fingerprint, DWORD flags)
 {
+	using sdl::cert_name::line;
 	const char* type = type_str_for_flags(flags);
 
 	/* Newer versions of FreeRDP allow exposing the whole PEM by setting
@@ -508,7 +537,7 @@ DWORD sdl_verify_certificate_ex(freerdp* instance, const char* host, UINT16 port
 	    "The above X.509 certificate could not be verified, possibly because you do not have\n"
 	    "the CA certificate in your certificate store, or the certificate has expired.\n"
 	    "Please look at the OpenSSL documentation on how to add a private CA to the store.\n",
-	    common_name, subject, issuer, fp_str);
+	    line(common_name).c_str(), line(subject).c_str(), line(issuer).c_str(), fp_str);
 
 	const DWORD rc = sdl_show_ceritifcate_dialog(instance->context, title, message,
 	                                             sdl::not_asked::Question::NewCertificate);
