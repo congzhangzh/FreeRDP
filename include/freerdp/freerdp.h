@@ -886,6 +886,29 @@ owned by rdpRdp */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API ULONG freerdp_get_transport_sent(const rdpContext* context, BOOL resetCount);
 
+	/** The signs of life of the server on the connection there is. Two calls tell something
+	 *  together: a counter that moved means that the server was there in between. They begin
+	 *  anew with each connection. Only on the thread that runs the connection.
+	 *  @param received counts what came from the server
+	 *  @param acked counts what the server has confirmed
+	 *  @param waiting something was sent that the server has not confirmed yet
+	 *  @return FALSE when nothing is known: behind a gateway or a proxy, and over TCP on all systems
+	 *          but Linux. The parameters are not set then, and silence says nothing about the server.
+	 *          A tunnel that the client does not know of, for example through SSH, can't be seen: the
+	 *          signs are those of the tunnel's near end then.
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_get_life(rdpContext* context, UINT64* received, UINT64* acked,
+	                                  BOOL* waiting);
+
+	/** Sends something that the server has to answer, beside the session: it notices nothing. The
+	 *  answer shows in freerdp_get_life(). Only on the thread that runs the connection.
+	 *  @return FALSE when the connection can't, as with freerdp_get_life() or without a TCP
+	 *          keep-alive in the settings
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_ask_for_life(rdpContext* context);
+
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_nla_impersonate(rdpContext* context);
 

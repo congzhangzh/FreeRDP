@@ -32,6 +32,7 @@ if(BUILD_TESTING_INTERNAL)
     TestRemoteSettings.c
     TestTcp.c
     TestTcpKeepsCancel.c
+    TestSignsOfLife.c
     TestClientChannelQueue.c
   )
   if(WITH_RDPEUDP)

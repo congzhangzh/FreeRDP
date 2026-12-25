@@ -1335,6 +1335,20 @@ ULONG freerdp_get_transport_sent(const rdpContext* context, BOOL resetCount)
 	return WINPR_CXX_COMPAT_CAST(ULONG, MIN(rc, UINT32_MAX));
 }
 
+BOOL freerdp_get_life(rdpContext* context, UINT64* received, UINT64* acked, BOOL* waiting)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(context->rdp);
+	return transport_get_life(context->rdp->transport, received, acked, waiting);
+}
+
+BOOL freerdp_ask_for_life(rdpContext* context)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(context->rdp);
+	return transport_ask_for_life(context->rdp->transport);
+}
+
 BOOL freerdp_nla_impersonate(rdpContext* context)
 {
 	rdpNla* nla = nullptr;

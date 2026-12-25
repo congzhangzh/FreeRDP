@@ -116,6 +116,15 @@ typedef struct rdp_quic_conn rdpQuicConn;
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_attach_quic(rdpTransport* transport, rdpQuicConn* conn);
 
+/** The peer's signs of life, see freerdp_get_life() */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_get_life(rdpTransport* transport, UINT64* received, UINT64* acked,
+                                      BOOL* waiting);
+
+/** Sends something the peer has to answer, see freerdp_ask_for_life() */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_ask_for_life(rdpTransport* transport);
+
 /** server: the attached QUIC connection's send side (quic_conn_get_tx); FALSE without one */
 WINPR_ATTR_NODISCARD
 /* rdpMetrics::Transport names a multitransport tunnel beside the main connection: "TCP + RDP-UDP

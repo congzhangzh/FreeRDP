@@ -68,6 +68,16 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL BOOL quic_conn_get_tx(rdpQuicConn* conn, UINT64* total, UINT64* unacked);
 
+	/** @brief the peer's signs of life: received counts its good packets, acked the bytes of
+	 * stream 0 it has acknowledged; waiting: some are not yet */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_conn_get_life(rdpQuicConn* conn, UINT64* received, UINT64* acked,
+	                                      BOOL* waiting);
+
+	/** @brief send something the peer has to answer now (a PING), instead of after
+	 * QUIC_KEEP_ALIVE. Its answer counts as received in quic_conn_get_life(). */
+	FREERDP_LOCAL void quic_conn_ask(rdpQuicConn* conn);
+
 	/** @brief server: the client is a browser over WebTransport (ALPN h3, /quic-web). Its stream
 	 * carries RDP as a TCP connection would, with RDP's own TLS inside: the browser's FreeRDP does
 	 * not know it runs over QUIC. */

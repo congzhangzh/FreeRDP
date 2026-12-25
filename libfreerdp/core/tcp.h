@@ -54,6 +54,7 @@
 #define BIO_C_WAIT_WRITE 1108
 #define BIO_C_SET_HANDLE 1109
 #define BIO_C_SET_REPLYING 1110
+#define BIO_C_GET_TCP_LAYER_SOCKET 1111 /* int*: of a freerdp_tcp_connect_layer() */
 
 WINPR_ATTR_NODISCARD
 static inline long BIO_set_socket(BIO* b, SOCKET s, long c)
@@ -132,10 +133,33 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL rdpTransportLayer*
 freerdp_tcp_connect_layer(rdpContext* context, const char* hostname, int port, DWORD timeout);
 
-#if defined(__EMSCRIPTEN__)
 /* the socket of a layer made by freerdp_tcp_connect_layer(), -1 for any other layer */
+WINPR_ATTR_NODISCARD
 FREERDP_LOCAL int freerdp_tcp_layer_get_socket(const rdpTransportLayer* layer);
-#endif
+
+/** The peer's signs of life on a TCP connection. The system tells how long ago something came, not
+ *  how often: a time later than the last one seen counts as one more. */
+typedef struct
+{
+	UINT64 received;
+	UINT64 acked;
+	UINT64 lastReceived; /* ms, GetTickCount64() */
+	UINT64 lastAcked;
+	BOOL asked; /* the keep-alive's delay is shortened, see freerdp_tcp_ask() */
+} rdpTcpLife;
+
+/** @param waiting something was sent that the peer has not confirmed
+ *  @return FALSE where the system does not tell (all but Linux), or for no TCP socket: nothing is
+ *          known then, life and waiting stay as they are */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL freerdp_tcp_get_life(const rdpSettings* settings, int sockfd, rdpTcpLife* life,
+                                        BOOL* waiting);
+
+/** Lets the system's keep-alive ask the peer now, if the connection was quiet for a second. The
+ *  answer counts as acked. The delay of the settings is back with the next sign of life.
+ *  @return FALSE without a keep-alive, or where freerdp_tcp_get_life() can't see its answer */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL freerdp_tcp_ask(const rdpSettings* settings, int sockfd, rdpTcpLife* life);
 
 WINPR_ATTR_MALLOC(free, 1)
 WINPR_ATTR_NODISCARD

@@ -87,6 +87,7 @@ struct rdp_transport
 	rdpQuicCheck* quicCheck; /* that question, while it runs */
 #endif
 	BIO* frontBio;
+	rdpTcpLife tcpLife; /* transport_get_life() */
 	rdpRdg* rdg;
 	rdpTsg* tsg;
 	rdpWst* wst;
@@ -1039,6 +1040,57 @@ BOOL transport_get_quic_tx(rdpTransport* transport, UINT64* total, UINT64* unack
 	return transport->quicConn && quic_conn_get_tx(transport->quicConn, total, unacked);
 }
 #endif
+
+/* the TCP socket to the server, -1 for any other way */
+static int transport_get_tcp_socket(rdpTransport* transport)
+{
+	int sockfd = -1;
+	WINPR_ASSERT(transport->context);
+	/* a proxy confirms what we send, also when the server behind it is gone. One from the
+	 * environment is in the settings too (proxy_prepare()). */
+	const UINT32 proxy =
+	    freerdp_settings_get_uint32(transport->context->settings, FreeRDP_ProxyType);
+	if ((proxy != PROXY_TYPE_NONE) && (proxy != PROXY_TYPE_IGNORE))
+		return -1;
+	if (!transport->frontBio ||
+	    (BIO_ctrl(transport->frontBio, BIO_C_GET_TCP_LAYER_SOCKET, 0, &sockfd) != 1))
+		return -1;
+	return sockfd;
+}
+
+BOOL transport_get_life(rdpTransport* transport, UINT64* received, UINT64* acked, BOOL* waiting)
+{
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(received);
+	WINPR_ASSERT(acked);
+	WINPR_ASSERT(waiting);
+#if defined(WITH_QUIC)
+	if (transport->quicConn)
+		return quic_conn_get_life(transport->quicConn, received, acked, waiting);
+#endif
+	WINPR_ASSERT(transport->context);
+	if (!freerdp_tcp_get_life(transport->context->settings, transport_get_tcp_socket(transport),
+	                          &transport->tcpLife, waiting))
+		return FALSE;
+	*received = transport->tcpLife.received;
+	*acked = transport->tcpLife.acked;
+	return TRUE;
+}
+
+BOOL transport_ask_for_life(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+#if defined(WITH_QUIC)
+	if (transport->quicConn)
+	{
+		quic_conn_ask(transport->quicConn);
+		return TRUE;
+	}
+#endif
+	WINPR_ASSERT(transport->context);
+	return freerdp_tcp_ask(transport->context->settings, transport_get_tcp_socket(transport),
+	                       &transport->tcpLife);
+}
 
 BOOL transport_quic_is_relayed(rdpTransport* transport)
 {
@@ -2438,6 +2490,8 @@ static BOOL transport_default_attach_layer(rdpTransport* transport, rdpTransport
 		/* BIO takes over the layer reference at this point. */
 		BIO_set_data(layerBio, layer);
 
+		const rdpTcpLife none = WINPR_C_ARRAY_INIT;
+		transport->tcpLife = none;
 		transport->frontBio = bufferedBio;
 	}
 	return TRUE;
@@ -2950,6 +3004,11 @@ static long transport_layer_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
 			break;
 
 		case BIO_C_SET_NONBLOCK:
+			status = 1;
+			break;
+
+		case BIO_C_GET_TCP_LAYER_SOCKET:
+			*((int*)arg2) = freerdp_tcp_layer_get_socket(layer);
 			status = 1;
 			break;
 

@@ -90,6 +90,10 @@
 #include <linux/vm_sockets.h>
 #endif
 
+#if defined(__linux__)
+#include <linux/sockios.h> /* SIOCOUTQ */
+#endif
+
 #define TAG FREERDP_TAG("core")
 
 /* Simple Socket BIO */
@@ -1603,7 +1607,6 @@ static HANDLE freerdp_tcp_layer_get_event(void* userContext)
 	return tcpLayer->hEvent;
 }
 
-#if defined(__EMSCRIPTEN__)
 int freerdp_tcp_layer_get_socket(const rdpTransportLayer* layer)
 {
 	if (!layer || (layer->Read != freerdp_tcp_layer_read))
@@ -1611,7 +1614,6 @@ int freerdp_tcp_layer_get_socket(const rdpTransportLayer* layer)
 	const rdpTcpLayer* tcpLayer = (const rdpTcpLayer*)layer->userContext;
 	return tcpLayer ? tcpLayer->sockfd : -1;
 }
-#endif
 
 rdpTransportLayer* freerdp_tcp_connect_layer(rdpContext* context, const char* hostname, int port,
                                              DWORD timeout)
@@ -1665,6 +1667,77 @@ fail:
 	transport_layer_free(layer);
 	return nullptr;
 }
+
+#if defined(__linux__) && defined(TCP_INFO) && defined(TCP_KEEPIDLE) && defined(SIOCOUTQ)
+/* The system counts in ms, from its own clock's ticks: a time is another one only when it is so
+ * much later. */
+#define TCP_LIFE_STEP_MS 100
+
+static void tcp_life_seen(UINT64 at, UINT64* last, UINT64* count)
+{
+	if (at <= *last + TCP_LIFE_STEP_MS)
+		return;
+	*last = at;
+	(*count)++;
+}
+
+static BOOL tcp_set_keep_alive_delay(int sockfd, UINT32 seconds)
+{
+	return setsockopt(sockfd, IPPROTO_TCP, TCP_KEEPIDLE, (void*)&seconds, sizeof(seconds)) == 0;
+}
+
+BOOL freerdp_tcp_get_life(const rdpSettings* settings, int sockfd, rdpTcpLife* life, BOOL* waiting)
+{
+	WINPR_ASSERT(life);
+	WINPR_ASSERT(waiting);
+
+	struct tcp_info info = WINPR_C_ARRAY_INIT;
+	socklen_t len = sizeof(info);
+	int unconfirmed = 0;
+	if ((sockfd < 0) || (getsockopt(sockfd, IPPROTO_TCP, TCP_INFO, (void*)&info, &len) != 0) ||
+	    (ioctl(sockfd, SIOCOUTQ, &unconfirmed) != 0))
+		return FALSE;
+
+	const UINT64 now = GetTickCount64();
+	const UINT64 before = life->received + life->acked;
+	tcp_life_seen(now - MIN(now, info.tcpi_last_data_recv), &life->lastReceived, &life->received);
+	tcp_life_seen(now - MIN(now, info.tcpi_last_ack_recv), &life->lastAcked, &life->acked);
+	*waiting = unconfirmed > 0;
+
+	if (life->asked && (life->received + life->acked != before))
+	{
+		life->asked = FALSE;
+		if (!tcp_set_keep_alive_delay(
+		        sockfd, freerdp_settings_get_uint32(settings, FreeRDP_TcpKeepAliveDelay)))
+			WLog_WARN(TAG, "the keep-alive's delay stays at 1 s");
+	}
+	return TRUE;
+}
+
+BOOL freerdp_tcp_ask(const rdpSettings* settings, int sockfd, rdpTcpLife* life)
+{
+	WINPR_ASSERT(life);
+
+	if ((sockfd < 0) || !freerdp_settings_get_bool(settings, FreeRDP_TcpKeepAlive) ||
+	    !tcp_set_keep_alive_delay(sockfd, 1))
+		return FALSE;
+	life->asked = TRUE;
+	return TRUE;
+}
+#else
+BOOL freerdp_tcp_get_life(WINPR_ATTR_UNUSED const rdpSettings* settings,
+                          WINPR_ATTR_UNUSED int sockfd, WINPR_ATTR_UNUSED rdpTcpLife* life,
+                          WINPR_ATTR_UNUSED BOOL* waiting)
+{
+	return FALSE;
+}
+
+BOOL freerdp_tcp_ask(WINPR_ATTR_UNUSED const rdpSettings* settings, WINPR_ATTR_UNUSED int sockfd,
+                     WINPR_ATTR_UNUSED rdpTcpLife* life)
+{
+	return FALSE;
+}
+#endif
 
 BOOL freerdp_tcp_set_nodelay(wLog* log, DWORD level, int sockfd)
 {

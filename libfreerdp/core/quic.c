@@ -186,6 +186,8 @@ struct rdp_quic_conn
 	UINT64 txAcked;
 	UINT64 txSent;
 	UINT64 txEnd;
+	UINT64 rxPackets; /* from the peer, without those that ngtcp2 discarded */
+	BOOL ask;         /* a PING is wanted (quic_conn_ask) */
 
 	X509* cert;
 	STACK_OF(X509) * chain;
@@ -560,6 +562,28 @@ BOOL quic_conn_get_tx(rdpQuicConn* conn, UINT64* total, UINT64* unacked)
 	*unacked = conn->txEnd - conn->txAcked;
 	LeaveCriticalSection(&conn->lock);
 	return TRUE;
+}
+
+BOOL quic_conn_get_life(rdpQuicConn* conn, UINT64* received, UINT64* acked, BOOL* waiting)
+{
+	if (!conn || !received || !acked || !waiting)
+		return FALSE;
+	EnterCriticalSection(&conn->lock);
+	*received = conn->rxPackets;
+	*acked = conn->txAcked;
+	*waiting = conn->txEnd > conn->txAcked;
+	LeaveCriticalSection(&conn->lock);
+	return TRUE;
+}
+
+void quic_conn_ask(rdpQuicConn* conn)
+{
+	if (!conn)
+		return;
+	EnterCriticalSection(&conn->lock);
+	conn->ask = TRUE;
+	LeaveCriticalSection(&conn->lock);
+	quic_conn_wake(conn);
 }
 
 void quic_conn_unref(rdpQuicConn* conn)
@@ -1707,9 +1731,13 @@ static BOOL quic_conn_read(quicEngine* e, rdpQuicConn* c, const struct sockaddr*
 	{
 		/* not the time now: the thread may have stood still since the packet was read */
 		c->lastRx = e->lastMark;
+		/* 0 for a packet that was thrown away too: anybody can send that */
+		ngtcp2_conn_info info = WINPR_C_ARRAY_INIT;
+		ngtcp2_conn_get_conn_info2(c->conn, &info);
 		EnterCriticalSection(&c->lock);
 		memcpy(&c->remote, from, (size_t)fromLen); /* follows the client on migration */
 		c->remoteLen = fromLen;
+		c->rxPackets = info.pkt_recv;
 		LeaveCriticalSection(&c->lock);
 		return TRUE;
 	}
@@ -2283,6 +2311,9 @@ static DWORD quic_engine_service(quicEngine* e)
 		const BOOL closed = c->closed;
 		const BOOL drained = (c->txAcked == c->txEnd);
 		const BOOL queued = c->queued;
+		const BOOL ask = c->ask && c->handshakeDone;
+		if (ask)
+			c->ask = FALSE;
 		const UINT64 answerBy =
 		    (!e->server && (c->firstTx != 0) && !c->rxAny) ? c->firstTx + QUIC_ANSWER_TIMEOUT : 0;
 		LeaveCriticalSection(&c->lock);
@@ -2294,6 +2325,11 @@ static DWORD quic_engine_service(quicEngine* e)
 				(void)ngtcp2_conn_extend_max_stream_offset(c->conn, sid, credit);
 				ngtcp2_conn_extend_max_offset(c->conn, credit);
 			}
+
+			/* ngtcp2 has no call for a PING: its keep-alive sends one when it is due, and it is due
+			 * now. The flush below sends it, then the usual time counts again. */
+			if (ask)
+				ngtcp2_conn_set_keep_alive_timeout(c->conn, 1);
 
 			if (ngtcp2_conn_get_expiry2(c->conn) <= now)
 			{
@@ -2351,7 +2387,10 @@ static DWORD quic_engine_service(quicEngine* e)
 				}
 			}
 
-			if (!quic_conn_flush(e, c, now))
+			const BOOL flushed = quic_conn_flush(e, c, now);
+			if (ask)
+				ngtcp2_conn_set_keep_alive_timeout(c->conn, QUIC_KEEP_ALIVE);
+			if (!flushed)
 			{
 				quic_conn_send_close(e, c, NGTCP2_ERR_INTERNAL);
 				quic_conn_set_closed_why(c, "QUIC: sending failed");
