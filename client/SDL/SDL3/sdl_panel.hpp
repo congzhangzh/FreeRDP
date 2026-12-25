@@ -27,6 +27,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
 
+#include "sdl_lost_model.hpp"
 #include "sdl_panel_model.hpp"
 
 /** Draws the round button and its panel with one window's renderer; the window owns it and frees
@@ -44,9 +45,15 @@ class SdlPanelPainter
 
 	/** Draw onto the renderer's current target, of the frame's size in pixels */
 	void draw(sdl::panel::Panel& panel, const sdl::panel::Frame& frame);
+	/** The box of a lost connection, in the panel's look. Every window of the session has one:
+	 * @param pointerHere the pointer is in this one */
+	void draw(sdl::lost::Line& line, const sdl::panel::Frame& frame, bool pointerHere);
+	/** Place the box without drawing it, before a press in a window of another size */
+	bool place(sdl::lost::Line& line, const sdl::panel::Frame& frame);
 
   private:
 	struct Colours;
+	static const Colours colours;
 
 	[[nodiscard]] bool ready(float scale);
 	[[nodiscard]] TTF_Text* text(const std::string& value);

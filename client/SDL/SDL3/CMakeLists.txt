@@ -65,6 +65,8 @@ set(SRCS
     sdl_overlay_model.hpp
     sdl_overlay_model.cpp
     sdl_fullscreen_ask.hpp
+    sdl_lost_model.hpp
+    sdl_lost_model.cpp
     sdl_grab_model.hpp
     sdl_grab_model.cpp
     sdl_panel_model.hpp

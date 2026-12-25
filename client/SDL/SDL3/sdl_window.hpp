@@ -41,6 +41,12 @@ class SdlTopBarPainter;
 namespace sdl::panel
 {
 	class Panel;
+	struct Frame;
+}
+
+namespace sdl::lost
+{
+	class Line;
 }
 namespace sdl::topbar
 {
@@ -201,6 +207,11 @@ class SdlWindow
 	void setTopBar(sdl::topbar::TopBar* bar, bool barsWindow);
 	/** The round button and its panel, which take the bar's place (sdl_panel_model.hpp) */
 	void setPanel(sdl::panel::Panel* panel, bool panelsWindow);
+	/** What became of a lost connection, drawn over everything, in every window of the session;
+	 * nullptr for nothing. pointerHere: the pointer is in this window */
+	void setLost(sdl::lost::Line* line, bool pointerHere);
+	/** Place its box and buttons as in this window, before a press or a motion in it */
+	bool placeLost();
 	/** The bar or the panel */
 	[[nodiscard]] bool hasTopBar() const;
 	[[nodiscard]] bool barsWindow() const;
@@ -248,6 +259,9 @@ class SdlWindow
 	void ensureRenderTarget();
 	void drawOverlay(const SdlOverlay& overlay);
 	void drawTopBar();
+	void darken();
+	/** The size of this window, its scale and its safe area, in the renderer's pixels */
+	bool panelFrame(sdl::panel::Frame& frame) const;
 	bool ensureGdiTexture(SDL_Surface* surface);
 
 	SDL_Window* _window = nullptr;
@@ -281,6 +295,8 @@ class SdlWindow
 	sdl::topbar::TopBar* _topBar = nullptr;
 	sdl::panel::Panel* _panel = nullptr;
 	bool _barsWindow = false;
+	sdl::lost::Line* _lost = nullptr; /**< the context's */
+	bool _lostPointer = false;
 	std::unique_ptr<SdlTopBarPainter> _topBarPainter;
 	std::unique_ptr<SdlPanelPainter> _panelPainter;
 	int _gdiTextureW = 0;

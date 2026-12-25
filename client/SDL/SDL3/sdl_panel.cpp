@@ -59,6 +59,13 @@ struct SdlPanelPainter::Colours
 	SDL_Color edge;
 };
 
+const SdlPanelPainter::Colours SdlPanelPainter::colours = {
+	{ 0x1C, 0x1F, 0x24, 0xF4 }, { 0xF2, 0xF2, 0xF4, 0xFF }, { 0x9D, 0xA6, 0xB4, 0xFF },
+	{ 0x80, 0x86, 0x90, 0xFF }, { 0xFF, 0xFF, 0xFF, 0x18 }, { 0xFF, 0xFF, 0xFF, 0x22 },
+	{ 0x1F, 0x5F, 0xB0, 0xFF }, { 0xB3, 0x26, 0x26, 0xFF }, { 0xFF, 0xFF, 0xFF, 0xFF },
+	{ 0x6A, 0xB8, 0xFF, 0xFF }, { 0xFF, 0xFF, 0xFF, 0x50 }
+};
+
 SdlPanelPainter::SdlPanelPainter(SDL_Renderer* renderer)
     : _renderer(renderer), _engine(TTF_CreateRendererTextEngine(renderer))
 {
@@ -368,12 +375,6 @@ void SdlPanelPainter::draw(sdl::panel::Panel& panel, const sdl::panel::Frame& fr
 	panel.layout([this](const std::string& value) { return measure(value); });
 	logPlaces(panel);
 
-	static constexpr Colours colours = { { 0x1C, 0x1F, 0x24, 0xF4 }, { 0xF2, 0xF2, 0xF4, 0xFF },
-		                                 { 0x9D, 0xA6, 0xB4, 0xFF }, { 0x80, 0x86, 0x90, 0xFF },
-		                                 { 0xFF, 0xFF, 0xFF, 0x18 }, { 0xFF, 0xFF, 0xFF, 0x22 },
-		                                 { 0x1F, 0x5F, 0xB0, 0xFF }, { 0xB3, 0x26, 0x26, 0xFF },
-		                                 { 0xFF, 0xFF, 0xFF, 0xFF }, { 0x6A, 0xB8, 0xFF, 0xFF },
-		                                 { 0xFF, 0xFF, 0xFF, 0x50 } };
 	SDL_BlendMode mode = SDL_BLENDMODE_NONE;
 	Uint8 r = 0;
 	Uint8 g = 0;
@@ -387,6 +388,51 @@ void SdlPanelPainter::draw(sdl::panel::Panel& panel, const sdl::panel::Frame& fr
 	drawNote(panel, colours);
 	if (panel.open())
 		drawCells(panel, colours);
+	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, mode);
+	std::ignore = SDL_SetRenderDrawColor(_renderer, r, g, b, a);
+}
+
+bool SdlPanelPainter::place(sdl::lost::Line& line, const sdl::panel::Frame& frame)
+{
+	if ((frame.scale <= 0.0F) || (frame.width <= 0.0F) || (frame.height <= 0.0F) ||
+	    !ready(frame.scale))
+		return false;
+	line.layout(frame, [this](const std::string& value) { return measure(value); });
+	return true;
+}
+
+void SdlPanelPainter::draw(sdl::lost::Line& line, const sdl::panel::Frame& frame, bool pointerHere)
+{
+	if (!line.visible() || !place(line, frame))
+		return;
+	SDL_BlendMode mode = SDL_BLENDMODE_NONE;
+	Uint8 r = 0;
+	Uint8 g = 0;
+	Uint8 b = 0;
+	Uint8 a = 0;
+	std::ignore = SDL_GetRenderDrawBlendMode(_renderer, &mode);
+	std::ignore = SDL_GetRenderDrawColor(_renderer, &r, &g, &b, &a);
+	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, SDL_BLENDMODE_BLEND);
+	round(line.box(), corner * _scale, colours.back);
+	round(line.box(), corner * _scale, colours.edge, _scale);
+	float y = line.wordsPlace().y;
+	for (const auto& words : line.words())
+	{
+		write(words, line.wordsPlace().x, y, colours.text);
+		y += line.lineHeight();
+	}
+	for (size_t i = 0; i < line.buttons().size(); i++)
+	{
+		const auto& button = line.buttons()[i];
+		const auto& at = button.rect;
+		round(at, cellCorner * _scale, colours.cell);
+		if (pointerHere && line.hovered(i))
+			round(at, cellCorner * _scale, colours.hover);
+		if (line.chosen(i))
+			round(at, cellCorner * _scale, colours.focus, 2.0F * _scale);
+		write(button.text, at.x + ((at.w - measure(button.text)) / 2.0F),
+		      at.y + ((at.h - line.lineHeight()) / 2.0F), colours.text);
+	}
 	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, mode);
 	std::ignore = SDL_SetRenderDrawColor(_renderer, r, g, b, a);
 }
