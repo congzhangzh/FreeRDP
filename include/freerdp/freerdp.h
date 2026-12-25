@@ -926,6 +926,13 @@ owned by rdpRdp */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_is_address_gone(rdpContext* context);
 
+	/** For a connection that is given up although it may still live: what it has not sent yet, or
+	 *  the server has not confirmed, is thrown away when it is closed. Without this the system goes
+	 *  on trying, and keys typed long ago could arrive beside the next connection. Over TCP
+	 *  without a proxy; does nothing elsewhere. Only on the thread that runs the connection.
+	 *  @since version 3.36.0 */
+	FREERDP_API void freerdp_drop_unsent(rdpContext* context);
+
 	/** A knock: is the server there? Asked beside a connection that is lost, before a login. It is
 	 *  a connection of its own, only up to the server's first answer, and is closed at once then: no
 	 *  login, no session, no look at the certificate, nothing is changed in a context or in the

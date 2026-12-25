@@ -1100,6 +1100,17 @@ BOOL transport_is_address_gone(rdpTransport* transport)
 	return freerdp_tcp_is_address_gone(transport_get_tcp_socket(transport), &transport->tcpLife);
 }
 
+void transport_drop_unsent(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+#if defined(WITH_QUIC)
+	/* a closed QUIC connection sends nothing again */
+	if (transport->quicConn)
+		return;
+#endif
+	freerdp_tcp_drop_unsent(transport_get_tcp_socket(transport));
+}
+
 BOOL transport_ask_for_life(rdpTransport* transport)
 {
 	WINPR_ASSERT(transport);

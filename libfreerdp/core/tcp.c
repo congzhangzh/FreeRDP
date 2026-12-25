@@ -1868,6 +1868,16 @@ BOOL freerdp_tcp_is_address_gone(WINPR_ATTR_UNUSED int sockfd, WINPR_ATTR_UNUSED
 }
 #endif
 
+void freerdp_tcp_drop_unsent(int sockfd)
+{
+	if (sockfd < 0)
+		return;
+	struct linger now = WINPR_C_ARRAY_INIT;
+	now.l_onoff = 1; /* for 0 s */
+	if (_setsockopt((SOCKET)sockfd, SOL_SOCKET, SO_LINGER, (const char*)&now, sizeof(now)) != 0)
+		WLog_WARN(TAG, "what the old connection has not sent can't be thrown away");
+}
+
 BOOL freerdp_tcp_set_nodelay(wLog* log, DWORD level, int sockfd)
 {
 	WINPR_ASSERT(log);

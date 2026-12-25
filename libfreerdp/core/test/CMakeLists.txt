@@ -35,6 +35,7 @@ if(BUILD_TESTING_INTERNAL)
     TestTcp.c
     TestTcpKeepsCancel.c
     TestTcpAddress.c
+    TestTcpDropUnsent.c
     TestSignsOfLife.c
     TestSignsOfLifePause.c
     TestKnock.c

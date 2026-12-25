@@ -186,6 +186,9 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL int freerdp_tcp_find_address(const struct ifaddrs* list, const struct sockaddr* own);
 #endif
 
+/** The close of the socket ends the connection at once and throws away what is still to be sent */
+FREERDP_LOCAL void freerdp_tcp_drop_unsent(int sockfd);
+
 WINPR_ATTR_MALLOC(free, 1)
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL char* freerdp_tcp_get_peer_address(SOCKET sockfd);

@@ -1362,6 +1362,13 @@ BOOL freerdp_is_address_gone(rdpContext* context)
 	return transport_is_address_gone(context->rdp->transport);
 }
 
+void freerdp_drop_unsent(rdpContext* context)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(context->rdp);
+	transport_drop_unsent(context->rdp->transport);
+}
+
 BOOL freerdp_ask_for_life(rdpContext* context)
 {
 	WINPR_ASSERT(context);
