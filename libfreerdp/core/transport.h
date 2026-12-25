@@ -290,6 +290,14 @@ FREERDP_LOCAL BOOL transport_set_blocking(rdpTransport* transport, BOOL blocking
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_set_connected_event(rdpTransport* transport);
 
+/** Client: a write failed, and what the server sent before it closed is still to be read:
+ * transport_check_fds() does it */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_has_last_words(const rdpTransport* transport);
+/** ... and that is being read now: only the end's reason and another server count */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_reads_last_words(const rdpTransport* transport);
+
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_set_recv_callbacks(rdpTransport* transport, TransportRecv recv,
                                                 void* extra);

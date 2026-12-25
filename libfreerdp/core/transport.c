@@ -74,9 +74,22 @@
 
 #define BUFFER_SIZE 16384
 
+/* transport_read_last_words(): at most so long, for a server that goes on sending */
+#define LAST_WORDS_MS 250
+
+/* client: a write of the running session failed, what had arrived by then is still to be read */
+typedef enum
+{
+	LAST_WORDS_NONE = 0,
+	LAST_WORDS_WAIT,
+	LAST_WORDS_READING,
+	LAST_WORDS_READ
+} LAST_WORDS;
+
 struct rdp_transport
 {
 	TRANSPORT_LAYER layer;
+	LAST_WORDS lastWords;
 #if defined(WITH_QUIC)
 	rdpQuicConn* quicConn; /* our own reference, for transport_get_quic_tx() */
 	BOOL quicUseTcp;       /* client: the server's QUIC is another user's desktop */
@@ -2011,6 +2024,15 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
 	if (!transport->frontBio)
 		goto out_cleanup;
 
+	/* a write has failed: nothing goes out any more. While the last words are read an answer to
+	 * them is dropped without an error, which would end the reading. */
+	if (transport->lastWords != LAST_WORDS_NONE)
+	{
+		if (transport->lastWords == LAST_WORDS_READING)
+			status = 1;
+		goto out_cleanup;
+	}
+
 	{
 		size_t length = Stream_GetPosition(s);
 		size_t writtenlength = length;
@@ -2123,7 +2145,12 @@ out_cleanup:
 
 	if (status < 0)
 	{
-		/* A write error indicates that the peer has dropped the connection */
+		/* A write error indicates that the peer has dropped the connection. Why it did may have
+		 * arrived already: the thread that reads looks (transport_read_last_words()) */
+		if ((transport->lastWords == LAST_WORDS_NONE) && !transport->blocking &&
+		    (rdp_get_state(rdp) == CONNECTION_STATE_ACTIVE) &&
+		    !freerdp_settings_get_bool(context->settings, FreeRDP_ServerMode))
+			transport->lastWords = LAST_WORDS_WAIT;
 		transport->layer = TRANSPORT_LAYER_CLOSED;
 		freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
 		/* Wake the thread that reads: transport_check_fds() then reports the closed layer and
@@ -2351,24 +2378,22 @@ int transport_drain_output_buffer(rdpTransport* transport)
 	return status;
 }
 
-int transport_check_fds(rdpTransport* transport)
+BOOL transport_has_last_words(const rdpTransport* transport)
+{
+	return transport && (transport->lastWords == LAST_WORDS_WAIT);
+}
+
+BOOL transport_reads_last_words(const rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+	return transport->lastWords == LAST_WORDS_READING;
+}
+
+static int transport_receive(rdpTransport* transport)
 {
 	int status = 0;
 	state_run_t recv_status = STATE_RUN_FAILED;
 	wStream* received = nullptr;
-	rdpContext* context = transport_get_context(transport);
-
-	WINPR_ASSERT(context);
-
-	if (transport->layer == TRANSPORT_LAYER_CLOSED)
-	{
-		WLog_Print(transport->log, WLOG_DEBUG, "transport_check_fds: transport layer closed");
-		freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
-		/* set by a failed write; the next connection must not find it set */
-		transport->haveMoreBytesToRead = FALSE;
-		(void)ResetEvent(transport->rereadEvent);
-		return -1;
-	}
 
 	/**
 	 * Note: transport_read_pdu tries to read one PDU from
@@ -2428,6 +2453,56 @@ int transport_check_fds(rdpTransport* transport)
 		(void)SetEvent(transport->rereadEvent);
 	}
 	return recv_status;
+}
+
+/* The server gives its reason and closes: a client that is just writing learns of the end by that
+ * write, before it has read the reason. Read what is there, without waiting: the reason, or the
+ * other server to go to, counts as read in time. Nothing else that is read here does anything
+ * (transport_reads_last_words() in rdp.c), and no answer goes out. */
+static int transport_read_last_words(rdpTransport* transport)
+{
+	rdpContext* context = transport_get_context(transport);
+	const UINT64 end = GetTickCount64() + LAST_WORDS_MS;
+	int status = 0;
+
+	/* a reason read now is the error, as if it had been read in time */
+	if (freerdp_get_last_error(context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED)
+		freerdp_set_last_error_log(context, FREERDP_ERROR_SUCCESS);
+
+	transport->lastWords = LAST_WORDS_READING;
+	do
+	{
+		status = transport_receive(transport);
+	} while ((status == STATE_RUN_SUCCESS) && transport->haveMoreBytesToRead &&
+	         !freerdp_shall_disconnect_context(context) && (GetTickCount64() < end));
+
+	transport->lastWords = LAST_WORDS_READ;
+	transport->layer = TRANSPORT_LAYER_CLOSED;
+	return (status == STATE_RUN_REDIRECT) ? status : -1;
+}
+
+int transport_check_fds(rdpTransport* transport)
+{
+	rdpContext* context = transport_get_context(transport);
+
+	WINPR_ASSERT(context);
+
+	if (transport->layer == TRANSPORT_LAYER_CLOSED)
+	{
+		int status = -1;
+		if (transport_has_last_words(transport))
+			status = transport_read_last_words(transport);
+
+		WLog_Print(transport->log, WLOG_DEBUG, "transport_check_fds: transport layer closed");
+		if (status < 0)
+			freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
+		/* set by a failed write; the next connection must not find it set */
+		transport->haveMoreBytesToRead = FALSE;
+		(void)ResetEvent(transport->rereadEvent);
+		return status;
+	}
+
+	return transport_receive(transport);
 }
 
 BOOL transport_set_blocking_mode(rdpTransport* transport, BOOL blocking)
@@ -2594,6 +2669,7 @@ static BOOL transport_default_disconnect(rdpTransport* transport)
 
 	transport->frontBio = nullptr;
 	transport->layer = TRANSPORT_LAYER_TCP;
+	transport->lastWords = LAST_WORDS_NONE;
 	transport->earlyUserAuth = FALSE;
 	LeaveCriticalSection(&(transport->WriteLock));
 	LeaveCriticalSection(&(transport->ReadLock));

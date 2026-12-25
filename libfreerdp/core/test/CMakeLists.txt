@@ -21,6 +21,7 @@ if(BUILD_TESTING_INTERNAL)
     TestUpdateBitmap.c
     TestRdpPacketLengths.c
     TestTransportWriteFail.c
+    TestTransportLastWords.c
     TestTransportName.c
     TestClientCodecs.c
     TestTransportMode.c

@@ -485,6 +485,10 @@ BOOL freerdp_check_event_handles(rdpContext* context)
 
 	status = freerdp_channels_check_fds(context->channels, context->instance);
 
+	/* a channel's write failed: read why the server closed, it may send us to another one */
+	if (!status && transport_has_last_words(context->rdp->transport))
+		status = freerdp_check_fds(context->instance);
+
 	if (!status)
 	{
 		if (freerdp_get_last_error(context) == FREERDP_ERROR_SUCCESS)

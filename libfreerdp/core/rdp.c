@@ -1282,6 +1282,14 @@ state_run_t rdp_recv_data_pdu(rdpRdp* rdp, wStream* s)
 	WLog_Print(rdp->log, WLOG_DEBUG, "recv %s Data PDU (0x%02" PRIX8 "), length: %" PRIu16 "",
 	           data_pdu_type_to_string(type), type, length);
 
+	if (transport_reads_last_words(rdp->transport) && (type != DATA_PDU_TYPE_SET_ERROR_INFO))
+	{
+		if (cs != s)
+			Stream_Release(cs);
+		return Stream_SafeSeek(s, Stream_GetRemainingLength(s)) ? STATE_RUN_SUCCESS
+		                                                        : STATE_RUN_FAILED;
+	}
+
 	switch (type)
 	{
 		case DATA_PDU_TYPE_UPDATE:
@@ -1451,6 +1459,10 @@ state_run_t rdp_recv_message_channel_pdu(rdpRdp* rdp, wStream* s, UINT16 securit
 {
 	WINPR_ASSERT(rdp);
 	WINPR_ASSERT(s);
+
+	if (transport_reads_last_words(rdp->transport))
+		return Stream_SafeSeek(s, Stream_GetRemainingLength(s)) ? STATE_RUN_SUCCESS
+		                                                        : STATE_RUN_FAILED;
 
 	if (securityFlags & SEC_AUTODETECT_REQ)
 	{
@@ -1831,6 +1843,12 @@ static state_run_t rdp_recv_tpkt_pdu(rdpRdp* rdp, wStream* s)
 					break;
 
 				case PDU_TYPE_DEACTIVATE_ALL:
+					if (transport_reads_last_words(rdp->transport))
+					{
+						if (!Stream_SafeSeek(sub, remain))
+							return STATE_RUN_FAILED;
+						break;
+					}
 					if (!rdp_recv_deactivate_all(rdp, sub))
 					{
 						WLog_Print(rdp->log, WLOG_ERROR,
@@ -1876,7 +1894,12 @@ static state_run_t rdp_recv_tpkt_pdu(rdpRdp* rdp, wStream* s)
 	{
 		rdp->inPackets++;
 
-		if (!freerdp_channel_process(instance, s, channelId, length))
+		if (transport_reads_last_words(rdp->transport))
+		{
+			if (!Stream_SafeSeek(s, length))
+				return STATE_RUN_FAILED;
+		}
+		else if (!freerdp_channel_process(instance, s, channelId, length))
 			return STATE_RUN_FAILED;
 	}
 
@@ -1914,6 +1937,9 @@ static state_run_t rdp_recv_fastpath_pdu(rdpRdp* rdp, wStream* s)
 
 	if (!fastpath_decrypt(fastpath, s, &length))
 		return STATE_RUN_FAILED;
+
+	if (transport_reads_last_words(rdp->transport))
+		return STATE_RUN_SUCCESS;
 
 	return fastpath_recv_updates(rdp->fastpath, s);
 }
@@ -2400,6 +2426,14 @@ int rdp_check_fds(rdpRdp* rdp)
 
 	if ((status >= 0) && !multitransport_check(rdp->multitransport))
 		status = -1;
+
+	/* the write that failed was made here, in the answer to a message or by a timer */
+	if ((status < 0) && transport_has_last_words(rdp->transport))
+	{
+		status = transport_check_fds(rdp->transport);
+		if ((status == STATE_RUN_REDIRECT) && !rdp_client_redirect(rdp))
+			return -1;
+	}
 
 	return status;
 }
