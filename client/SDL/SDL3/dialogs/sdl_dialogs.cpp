@@ -28,6 +28,7 @@
 #include <SDL3/SDL.h>
 
 #include "../sdl_context.hpp"
+#include "../sdl_not_asked.hpp"
 #include "sdl_dialogs.hpp"
 #include "sdl_input_widget_pair.hpp"
 #include "sdl_input_widget_pair_list.hpp"
@@ -235,6 +236,13 @@ SSIZE_T sdl_retry_dialog(freerdp* instance, const char* what, size_t current,
 	WINPR_ASSERT(what);
 
 	auto sdl = get_context(instance->context);
+	if (sdl->notAsked() != sdl::not_asked::Question::None)
+	{
+		/* the next try could not show it either */
+		WLog_Print(sdl->getWLog(), WLOG_ERROR,
+		           "a question for the user could not be shown: not connecting again");
+		return -1;
+	}
 	if ((strcmp(what, "connection") == 0) && sdl->loginCertDeclined())
 	{
 		/* the user said no: the next try would only ask the same question again. The library
@@ -321,6 +329,9 @@ BOOL sdl_present_gateway_message(freerdp* instance, [[maybe_unused]] UINT32 type
 	const int rc = sdl_show_dialog(instance->context, title, message, flags);
 	free(title);
 	free(message);
+	get_context(instance->context)
+	    ->setNotAsked((rc == sdl::not_asked::NOT_ASKED) ? sdl::not_asked::Question::Gateway
+	                                                    : sdl::not_asked::Question::None);
 	return rc > 0;
 }
 
@@ -348,7 +359,7 @@ int sdl_logon_error_info(freerdp* instance, UINT32 data, UINT32 type)
 }
 
 static DWORD sdl_show_ceritifcate_dialog(rdpContext* context, const char* title,
-                                         const char* message)
+                                         const char* message, sdl::not_asked::Question question)
 {
 	if (!sdl_push_user_event(SDL_EVENT_USER_CERT_DIALOG, title, message))
 		return 0;
@@ -356,8 +367,12 @@ static DWORD sdl_show_ceritifcate_dialog(rdpContext* context, const char* title,
 	SDL_Event event = {};
 	if (!sdl_wait_for_result(context, SDL_EVENT_USER_CERT_RESULT, &event))
 		return 0;
-	get_context(context)->setLoginCertDeclined(event.user.code == 0);
-	return static_cast<DWORD>(event.user.code);
+	auto sdl = get_context(context);
+	const bool notAsked = event.user.code == sdl::not_asked::NOT_ASKED;
+	sdl->setNotAsked(notAsked ? question : sdl::not_asked::Question::None);
+	sdl->setLoginCertDeclined(event.user.code == 0);
+	/* anything but an answer that accepts is 0: no connection */
+	return (event.user.code > 0) ? static_cast<DWORD>(event.user.code) : 0;
 }
 
 static char* sdl_pem_cert(const char* pem)
@@ -452,7 +467,8 @@ DWORD sdl_verify_changed_certificate_ex(freerdp* instance, const char* host, UIN
 	               common_name, subject, issuer, new_fp_str, old_subject, old_issuer, old_fp_str,
 	               collission_str);
 
-	const DWORD rc = sdl_show_ceritifcate_dialog(instance->context, title, message);
+	const DWORD rc = sdl_show_ceritifcate_dialog(instance->context, title, message,
+	                                             sdl::not_asked::Question::ChangedCertificate);
 	free(title);
 	free(message);
 	free(new_fp_str);
@@ -494,7 +510,8 @@ DWORD sdl_verify_certificate_ex(freerdp* instance, const char* host, UINT16 port
 	    "Please look at the OpenSSL documentation on how to add a private CA to the store.\n",
 	    common_name, subject, issuer, fp_str);
 
-	const DWORD rc = sdl_show_ceritifcate_dialog(instance->context, title, message);
+	const DWORD rc = sdl_show_ceritifcate_dialog(instance->context, title, message,
+	                                             sdl::not_asked::Question::NewCertificate);
 	free(fp_str);
 	free(title);
 	free(message);
@@ -503,7 +520,6 @@ DWORD sdl_verify_certificate_ex(freerdp* instance, const char* host, UINT16 port
 
 BOOL sdl_cert_dialog_show(const char* title, const char* message)
 {
-	int buttonid = -1;
 	enum
 	{
 		BUTTONID_CERT_ACCEPT_PERMANENT = 23,
@@ -518,33 +534,25 @@ BOOL sdl_cert_dialog_show(const char* title, const char* message)
 
 	const SDL_MessageBoxData data = { SDL_MESSAGEBOX_WARNING, nullptr, title,  message,
 		                              ARRAYSIZE(buttons),     buttons, nullptr };
-	const int rc = SDL_ShowMessageBox(&data, &buttonid);
-
-	Sint32 value = -1;
-	if (rc < 0)
-		value = 0;
-	else
-	{
-		switch (buttonid)
-		{
-			case BUTTONID_CERT_ACCEPT_PERMANENT:
-				value = 1;
-				break;
-			case BUTTONID_CERT_ACCEPT_TEMPORARY:
-				value = 2;
-				break;
-			default:
-				value = 0;
-				break;
-		}
-	}
+	const Sint32 value = sdl::not_asked::ask(data,
+	                                         [](int button)
+	                                         {
+		                                         switch (button)
+		                                         {
+			                                         case BUTTONID_CERT_ACCEPT_PERMANENT:
+				                                         return 1;
+			                                         case BUTTONID_CERT_ACCEPT_TEMPORARY:
+				                                         return 2;
+			                                         default:
+				                                         return 0;
+		                                         }
+	                                         });
 
 	return sdl_push_user_event(SDL_EVENT_USER_CERT_RESULT, value);
 }
 
 BOOL sdl_message_dialog_show(const char* title, const char* message, Sint32 flags)
 {
-	int buttonid = -1;
 	enum
 	{
 		BUTTONID_SHOW_ACCEPT = 24,
@@ -559,23 +567,8 @@ BOOL sdl_message_dialog_show(const char* title, const char* message, Sint32 flag
 	const SDL_MessageBoxData data = {
 		SDL_MESSAGEBOX_WARNING, nullptr, title, message, button_cnt, buttons, nullptr
 	};
-	const int rc = SDL_ShowMessageBox(&data, &buttonid);
-
-	Sint32 value = -1;
-	if (rc < 0)
-		value = 0;
-	else
-	{
-		switch (buttonid)
-		{
-			case BUTTONID_SHOW_ACCEPT:
-				value = 1;
-				break;
-			default:
-				value = 0;
-				break;
-		}
-	}
+	const Sint32 value = sdl::not_asked::ask(data, [](int button)
+	                                         { return (button == BUTTONID_SHOW_ACCEPT) ? 1 : 0; });
 
 	return sdl_push_user_event(SDL_EVENT_USER_SHOW_RESULT, value);
 }

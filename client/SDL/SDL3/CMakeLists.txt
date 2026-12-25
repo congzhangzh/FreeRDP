@@ -373,6 +373,17 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   add_test(NAME TestSDLRefusedLogin COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLRefusedLogin)
   set_property(TARGET TestSDLRefusedLogin PROPERTY FOLDER "FreeRDP/Client/Test")
 
+  # a question that could not be shown is not a "no"; no window opens (the dummy video driver)
+  add_executable(TestSDLNotAsked test/TestSDLNotAsked.cpp)
+  if(NOT WITH_SDL_LINK_SHARED)
+    target_link_libraries(TestSDLNotAsked PRIVATE SDL3::SDL3-static)
+  else()
+    target_link_libraries(TestSDLNotAsked PRIVATE SDL3::SDL3)
+  endif()
+  set_target_properties(TestSDLNotAsked PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLNotAsked COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLNotAsked)
+  set_property(TARGET TestSDLNotAsked PROPERTY FOLDER "FreeRDP/Client/Test")
+
   # the exit code of a session that ended: /gfx-codec-strict's after an ERRINFO_SUCCESS
   add_executable(TestSDLTextFit test/TestSDLTextFit.cpp)
   set_target_properties(TestSDLTextFit PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")

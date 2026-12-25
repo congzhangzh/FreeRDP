@@ -38,6 +38,7 @@
 #include "sdl_pointer.hpp"
 #include "sdl_touch.hpp"
 #include "sdl_prefs.hpp"
+#include "sdl_not_asked.hpp"
 #include "sdl_refused_login.hpp"
 #include "sdl_session_end.hpp"
 #include "sdl_stall.hpp"
@@ -711,6 +712,7 @@ BOOL SdlContext::postConnect(freerdp* instance)
 
 	auto sdl = get_context(context);
 	sdl->setLoginCertDeclined(false);
+	sdl->setNotAsked(sdl::not_asked::Question::None);
 
 	// Retry was successful, discard dialog
 	sdl->getDialog().show(false);
@@ -1861,6 +1863,9 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 	WINPR_ASSERT(settings);
 
 	bool showError = false;
+	/* a question that could not be shown: the user reads that first, then the code's text */
+	const std::string notAskedText =
+	    sdl::not_asked::message(notAsked(), sdl::not_asked::zenityMissing(getenv("PATH")));
 	/* A stop the user asked for ends the client without an error dialog, whatever the connect
 	 * it cancelled failed with (the abort can turn into a connect or transport error), and the
 	 * event loop ends with it: a dialog would keep the process waiting for a click. */
@@ -1907,12 +1912,14 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 					           exit_code);
 				/* /control: the reason goes to the door, no dialog waits for a click */
 				if (!_control)
-					getDialog().showError(sdl::refused_login::message(
-					    exit_code,
-					    sdl::session_end::dialogText(
+					getDialog().showError(sdl::not_asked::withDetail(
+					    notAskedText,
+					    sdl::refused_login::message(
 					        exit_code,
-					        freerdp_settings_get_string(settings, FreeRDP_GfxCodecStrictReason),
-					        error_msg)));
+					        sdl::session_end::dialogText(
+					            exit_code,
+					            freerdp_settings_get_string(settings, FreeRDP_GfxCodecStrictReason),
+					            error_msg))));
 				else
 					showError = false;
 			}
@@ -1937,6 +1944,8 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 		if (transportEnd && (exit_code != sdl::error::SUCCESS) &&
 		    (exit_code != sdl::error::DISCONNECT_BY_USER) && (exit_code != sdl::error::LOGOFF))
 			reason = std::string(transportEnd) + (reason.empty() ? "" : ": " + reason);
+		if (!notAskedText.empty())
+			reason = notAskedText + (reason.empty() ? "" : " (" + reason + ")");
 		/* one line: the name, then what it means */
 		for (auto& c : reason)
 		{
@@ -2099,6 +2108,7 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 			if (client_auto_reconnect(instance))
 			{
 				setLoginCertDeclined(false);
+				setNotAsked(sdl::not_asked::Question::None);
 				// Retry was successful, discard dialog
 				getDialog().show(false);
 				/* no dialog window (an iPhone): its last word was "connecting again" */
@@ -3688,6 +3698,16 @@ void SdlContext::setLoginCertDeclined(bool declined)
 bool SdlContext::loginCertDeclined() const
 {
 	return _loginCertDeclined;
+}
+
+void SdlContext::setNotAsked(sdl::not_asked::Question question)
+{
+	_notAsked = question;
+}
+
+sdl::not_asked::Question SdlContext::notAsked() const
+{
+	return _notAsked;
 }
 
 bool SdlContext::askCertificate(const std::string& server, const std::string& sha256)

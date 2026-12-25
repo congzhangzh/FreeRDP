@@ -51,6 +51,7 @@
 #include "sdl_view_screen.hpp"
 #include "sdl_drawn_pointer.hpp"
 #include "sdl_key_row.hpp"
+#include "sdl_not_asked.hpp"
 #include "sdl_phone_mouse.hpp"
 #include "sdl_view_zoom.hpp"
 #include "sdl_wheel.hpp"
@@ -263,6 +264,10 @@ class SdlContext
 	 * connected. After a no the same question is not asked again by the next automatic try */
 	void setLoginCertDeclined(bool declined);
 	[[nodiscard]] bool loginCertDeclined() const;
+	/** RDP thread: the last question for the user could not be shown (nobody said no), forgotten
+	 * once connected. It is not asked again by the next automatic try, and the end says why */
+	void setNotAsked(sdl::not_asked::Question question);
+	[[nodiscard]] sdl::not_asked::Question notAsked() const;
 	[[nodiscard]] SDL_PixelFormat pixelFormat() const;
 
 	[[nodiscard]] const SdlWindow* getWindowForId(SDL_WindowID id) const;
@@ -541,6 +546,7 @@ class SdlContext
 	std::map<std::string, bool> _certAnswers;     /* server and SHA-256: the user's answer */
 	bool _certDeclined = false;                   /* the user pressed Cancel: no note afterwards */
 	std::atomic<bool> _loginCertDeclined = false; /* the user's last answer to a certificate */
+	std::atomic<sdl::not_asked::Question> _notAsked = sdl::not_asked::Question::None;
 	std::atomic<bool> _rdpThreadRunning = false;
 	/* set by requestStop(), from a signal handler too: never cleared */
 	mutable std::atomic<bool> _stopRequested = false;
