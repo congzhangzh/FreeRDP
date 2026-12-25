@@ -371,7 +371,9 @@ BOOL utils_reset_abort(rdpRdp* rdp)
 {
 	WINPR_ASSERT(rdp);
 
-	return ResetEvent(rdp->abortEvent);
+	const BOOL rc = ResetEvent(rdp->abortEvent);
+	freerdp_timer_wake(rdp->timer);
+	return rc;
 }
 
 HANDLE utils_get_abort_event(rdpRdp* rdp)

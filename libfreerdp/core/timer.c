@@ -202,10 +202,26 @@ static DWORD WINAPI timer_thread(LPVOID arg)
 	DWORD timeout = INFINITE;
 	HANDLE handles[2] = { utils_get_abort_event(timer->rdp), timer->event };
 
-	while (timer->running &&
-	       (WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, timeout) != WAIT_OBJECT_0))
+	while (timer->running)
 	{
+		/* An abort holds the timers, it does not end them: a client may connect again after it.
+		 * The abort event stays set, so only timer->event is waited for then: it is set when the
+		 * abort is taken back (freerdp_timer_wake()) and by freerdp_timer_free(). */
+		if (utils_abort_event_is_set(timer->rdp))
+			(void)WaitForSingleObject(timer->event, INFINITE);
+		else
+			(void)WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, timeout);
+
+		/* first this, then the look at the abort: one taken back in between is seen now, a later
+		 * one sets the event again */
 		(void)ResetEvent(timer->event);
+		if (!timer->running)
+			break;
+		if (utils_abort_event_is_set(timer->rdp))
+		{
+			timeout = 0; /* what fell due meanwhile runs right after it */
+			continue;
+		}
 		const uint64_t next = expire_and_reschedule(timer);
 		const uint64_t now = winpr_GetTickCount64NS();
 		if (next == UINT64_MAX)
@@ -228,6 +244,12 @@ static DWORD WINAPI timer_thread(LPVOID arg)
 	return 0;
 }
 #endif
+
+void freerdp_timer_wake(FreeRDPTimer* timer)
+{
+	if (timer && timer->event)
+		(void)SetEvent(timer->event);
+}
 
 void freerdp_timer_free(FreeRDPTimer* timer)
 {

@@ -35,6 +35,7 @@ if(BUILD_TESTING_INTERNAL)
     TestTcpKeepsCancel.c
     TestSignsOfLife.c
     TestKnock.c
+    TestTimerAbort.c
     TestClientChannelQueue.c
   )
   if(WITH_RDPEUDP)

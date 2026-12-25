@@ -32,6 +32,9 @@ WINPR_ATTR_MALLOC(freerdp_timer_free, 1)
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL FreeRDPTimer* freerdp_timer_new(rdpRdp* rdp);
 
+/** The abort was taken back: the timers go on. They stand still while it is set. */
+FREERDP_LOCAL void freerdp_timer_wake(FreeRDPTimer* timer);
+
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL bool freerdp_timer_poll(FreeRDPTimer* timer);
 
