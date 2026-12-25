@@ -667,6 +667,47 @@ fail:
 	return rc;
 }
 
+/* The server answers, each login fails after 15 s and blocks its caller, who looks at nothing
+ * meanwhile: that time counts, the limit is kept. sleeps: the device sleeps an hour in the middle
+ * of one of them, that hour does not count. */
+static BOOL test_login_blocks(BOOL sleeps)
+{
+	BOOL rc = FALSE;
+	World w;
+	if (!world_init(&w, TRUE, LIMIT_MS))
+		return FALSE;
+	const UINT64 begin = w.now;
+	UINT64 slept = 0;
+	client_lost_closed(w.lost, w.now);
+	while ((client_lost_state(w.lost) == CLIENT_LOST_GONE) &&
+	       (w.now - slept - begin < 2ull * LIMIT_MS))
+	{
+		w.now += STEP_MS;
+		if (client_lost_step(w.lost, w.now) & CLIENT_LOST_DO_KNOCK)
+			client_lost_knocked(w.lost, w.now, TRUE);
+		if (client_lost_step(w.lost, w.now) & CLIENT_LOST_DO_LOGIN)
+		{
+			w.logins++;
+			w.now += 15000;
+			if (sleeps && (w.logins == 3))
+			{
+				slept = 3600000;
+				w.now += slept;
+			}
+			client_lost_login(w.lost, w.now, CLIENT_LOGIN_FAILED);
+		}
+	}
+	const UINT64 tried = w.now - slept - begin;
+	CHECK(client_lost_state(w.lost) == CLIENT_LOST_ENDED);
+	/* the sleep in a login is known to the minute only */
+	CHECK((tried >= LIMIT_MS - (sleeps ? 60000 : 0)) && (tried <= LIMIT_MS + 20000));
+	CHECK((w.logins >= 20) && (w.logins <= 40));
+	rc = TRUE;
+fail:
+	client_lost_free(w.lost);
+	return rc;
+}
+
 /* Behind a gateway: no knocks, logins as often as before */
 static BOOL test_gateway(void)
 {
@@ -748,6 +789,8 @@ int TestClientLost(int argc, char* argv[])
 		return -1;
 	if (!test_died_asleep(FALSE) || !test_died_asleep(TRUE) || !test_stood_still(5500) ||
 	    !test_stood_still(30000))
+		return -1;
+	if (!test_login_blocks(FALSE) || !test_login_blocks(TRUE))
 		return -1;
 	/* the default, no limit, 3 tries of today: 1 + 1 + 2 + 4 + 8 + 2 * 15 s */
 	if (!test_limit(UINT32_MAX, LIMIT_MS) || !test_limit(0, 0) || !test_limit(3, 46000))

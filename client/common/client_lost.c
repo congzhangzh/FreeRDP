@@ -42,6 +42,9 @@
  * device slept, that time says nothing about the server. */
 #define TICK_MS 500
 #define ASLEEP_MS 5000
+/* A login may block whoever looks: up to so long between two looks is the login, only what is over
+ * it the device slept. */
+#define LOGIN_MS 60000
 /* the default of FreeRDP_AutoReconnectMaxRetries (freerdp_settings_new()) */
 #define DEFAULT_RETRIES 20
 #define DEFAULT_LIMIT_MS (10ull * 60ull * 1000ull)
@@ -117,11 +120,14 @@ static void end_knock(CLIENT_LOST* lost)
 /* The time in which nobody looked, because the device slept, is taken out of all that is counted */
 static void look(CLIENT_LOST* lost, UINT64 now)
 {
-	const UINT64 gap = (now > lost->lastLook) ? now - lost->lastLook : 0;
+	UINT64 gap = (now > lost->lastLook) ? now - lost->lastLook : 0;
 	lost->lastLook = now;
-	if ((gap <= ASLEEP_MS) || (!lost->waiting && (lost->state != CLIENT_LOST_GONE)))
+	if ((gap <= (lost->login ? LOGIN_MS : ASLEEP_MS)) ||
+	    (!lost->waiting && (lost->state != CLIENT_LOST_GONE)))
 		return;
 
+	if (lost->login)
+		gap -= LOGIN_MS;
 	lost->since += gap;
 	lost->lastLife += gap;
 	lost->waitingSince += gap;

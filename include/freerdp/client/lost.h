@@ -106,6 +106,8 @@ extern "C"
 	/** A knock ended by itself: the server answered, or it was refused */
 	FREERDP_API void client_lost_knocked(CLIENT_LOST* lost, UINT64 now, BOOL answered);
 
+	/** The login ended. It may have blocked the caller: nothing else needs to be called while it
+	 *  runs. */
 	FREERDP_API void client_lost_login(CLIENT_LOST* lost, UINT64 now, CLIENT_LOGIN_RESULT result);
 
 	/** The user pressed Stop. The caller ends a login that runs. */
