@@ -1,0 +1,49 @@
+# FreeRDP: A Remote Desktop Protocol Implementation
+# freerdp-session-hub: reach a computer by its name through a hub, over a sealed line
+#
+# Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#	 http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# A guest here: it needs nothing of FreeRDP, only ngtcp2 and OpenSSL, and builds alone as well
+# (cmake -S session-hub).
+cmake_minimum_required(VERSION 3.13)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(freerdp-session-hub LANGUAGES C)
+  include(CTest)
+  include(GNUInstallDirs)
+endif()
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "-DWITH_SESSION_HUB=ON: Linux only for now")
+endif()
+
+find_package(OpenSSL 3.5 REQUIRED)
+find_package(PkgConfig REQUIRED)
+# ..._get_expiry2 and its family: 1.23
+pkg_check_modules(HUB_NGTCP2 REQUIRED IMPORTED_TARGET libngtcp2_crypto_ossl libngtcp2>=1.23)
+
+add_library(session-hub-line STATIC hub_line.c hub_line.h hub_queue.c hub_queue.h)
+target_compile_features(session-hub-line PUBLIC c_std_11)
+target_link_libraries(session-hub-line PUBLIC PkgConfig::HUB_NGTCP2 OpenSSL::SSL OpenSSL::Crypto)
+
+add_executable(freerdp-session-hub freerdp-session-hub.c)
+target_link_libraries(freerdp-session-hub PRIVATE session-hub-line)
+install(TARGETS freerdp-session-hub DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT tools)
+
+if(BUILD_TESTING)
+  add_executable(TestHubLine test/TestHubLine.c)
+  target_link_libraries(TestHubLine PRIVATE session-hub-line)
+  add_test(NAME TestHubLine COMMAND TestHubLine)
+  set_tests_properties(TestHubLine PROPERTIES TIMEOUT 60)
+endif()

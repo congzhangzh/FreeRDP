@@ -1,0 +1,911 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * session hub: the sealed line between a device and the hub
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+#include "hub_line.h"
+#include "hub_queue.h"
+
+#define HUB_ALPN "\x0drdp-hub-line1"
+#define HUB_CID_LEN 8
+#define HUB_CIDS 16
+#define HUB_PKT 1452
+/* a session's packet in a packet of the line: type, length and flow; short header with the
+ * longest packet number, connection number and the seal (ngtcp2_pkt_datagram_framelen()) */
+#define HUB_FLOW_LEN 2
+#define HUB_FRAME_LEN (1 + 2 + HUB_FLOW_LEN)
+#define HUB_HEAD_LEN(cid) (1 + (cid) + 4 + 16)
+#define HUB_IDLE (30 * NGTCP2_SECONDS)
+#define HUB_KEEP_ALIVE (10 * NGTCP2_SECONDS)
+#define HUB_HANDSHAKE (5 * NGTCP2_SECONDS)
+#define HUB_RETRY_LIFE (5 * NGTCP2_SECONDS)
+#define HUB_TEXT_WINDOW (16 * 1024)
+
+struct hubTls
+{
+	SSL_CTX* ctx;
+	int server;
+	hubMay may;
+	void* user;
+};
+
+typedef struct hubText
+{
+	struct hubText* next;
+	size_t len;
+	uint64_t end; /* where it ends in the stream */
+	uint8_t data[];
+} hubText;
+
+struct hubLine
+{
+	hubCalls calls;
+	void* user;
+	const hubTls* tls;
+	ngtcp2_conn* conn;
+	ngtcp2_crypto_conn_ref ref;
+	ngtcp2_crypto_ossl_ctx* octx;
+	SSL* ssl;
+	struct sockaddr_storage local;
+	socklen_t localLen;
+	ngtcp2_cid cid[HUB_CIDS]; /* the numbers the other side may use for this line */
+	size_t cids;
+	uint8_t resetSecret[32];
+	char fingerprint[HUB_FINGERPRINT];
+	int open;
+	int ended;
+	hubQueue queue;
+	hubNumbers n;
+
+	int64_t sid;
+	hubText* out; /* until the other side has it: ngtcp2 points into it */
+	hubText* outTail;
+	uint64_t outEnd;
+	uint64_t outSent;
+	char in[HUB_TEXT_MAX];
+	size_t inLen;
+};
+
+/* ------------------------------------------------------------------------------------------ */
+/* keys                                                                                       */
+/* ------------------------------------------------------------------------------------------ */
+
+static int hub_fingerprint(const X509* cert, char out[HUB_FINGERPRINT])
+{
+	uint8_t* der = NULL;
+	const int len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(cert), &der);
+	if (len <= 0)
+		return -1;
+	uint8_t hash[EVP_MAX_MD_SIZE];
+	unsigned int n = 0;
+	const int ok = EVP_Digest(der, (size_t)len, hash, &n, EVP_sha256(), NULL);
+	OPENSSL_free(der);
+	if ((ok != 1) || (n != 32))
+		return -1;
+	for (size_t x = 0; x < n; x++)
+		(void)snprintf(&out[2 * x], 3, "%02x", hash[x]);
+	return 0;
+}
+
+int hub_key_read(const char* certFile, char fingerprint[HUB_FINGERPRINT])
+{
+	FILE* f = fopen(certFile, "r");
+	if (!f)
+		return -1;
+	X509* cert = PEM_read_X509(f, NULL, NULL, NULL);
+	(void)fclose(f);
+	const int rc = cert ? hub_fingerprint(cert, fingerprint) : -1;
+	X509_free(cert);
+	return rc;
+}
+
+static FILE* hub_new_file(const char* name, mode_t mode)
+{
+	const int fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode);
+	if (fd < 0)
+		return NULL;
+	FILE* f = fdopen(fd, "w");
+	if (!f)
+		(void)close(fd);
+	return f;
+}
+
+int hub_key_make(const char* keyFile, const char* certFile, char fingerprint[HUB_FINGERPRINT])
+{
+	int rc = -1;
+	int keyMade = 0;
+	FILE* fk = NULL;
+	FILE* fc = NULL;
+	X509* cert = NULL;
+	EVP_PKEY* key = EVP_EC_gen("P-256");
+	if (!key)
+		return -1;
+	cert = X509_new();
+	if (!cert)
+		goto out;
+	uint8_t serial[8];
+	if (RAND_bytes(serial, sizeof(serial)) != 1)
+		goto out;
+	serial[0] &= 0x7f;
+	BIGNUM* bn = BN_bin2bn(serial, sizeof(serial), NULL);
+	const int serialOk = bn && BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(cert));
+	BN_free(bn);
+	/* the certificate only wraps the key: the fingerprint of the key is what counts, so the name
+	 * says nothing about the device and the dates never end a line */
+	X509_NAME* name = X509_get_subject_name(cert);
+	if (!serialOk || (X509_set_version(cert, X509_VERSION_3) != 1) ||
+	    !ASN1_TIME_set_string(X509_getm_notBefore(cert), "20200101000000Z") ||
+	    !ASN1_TIME_set_string(X509_getm_notAfter(cert), "99991231235959Z") ||
+	    (X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const uint8_t*)"rdp session hub", -1,
+	                                -1, 0) != 1) ||
+	    (X509_set_issuer_name(cert, name) != 1) || (X509_set_pubkey(cert, key) != 1) ||
+	    (X509_sign(cert, key, EVP_sha256()) == 0) || (hub_fingerprint(cert, fingerprint) != 0))
+		goto out;
+
+	fk = hub_new_file(keyFile, 0600);
+	if (!fk)
+		goto out;
+	keyMade = 1;
+	fc = hub_new_file(certFile, 0644);
+	if (!fc)
+		goto out;
+	if ((PEM_write_PrivateKey(fk, key, NULL, NULL, 0, NULL, NULL) == 1) &&
+	    (PEM_write_X509(fc, cert) == 1))
+		rc = 0;
+out:
+	if (fk && (fclose(fk) != 0))
+		rc = -1;
+	if (fc && (fclose(fc) != 0))
+		rc = -1;
+	if ((rc != 0) && keyMade)
+	{
+		(void)unlink(keyFile);
+		if (fc)
+			(void)unlink(certFile);
+	}
+	X509_free(cert);
+	EVP_PKEY_free(key);
+	return rc;
+}
+
+/* In place of a chain of authorities: the fingerprint of the key must be on the list. That the
+ * other side really holds the key is proved by TLS itself (CertificateVerify). */
+static int hub_verify(X509_STORE_CTX* store, void* arg)
+{
+	const hubTls* tls = arg;
+	SSL* ssl = X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx());
+	const ngtcp2_crypto_conn_ref* ref = ssl ? SSL_get_app_data(ssl) : NULL;
+	const X509* cert = X509_STORE_CTX_get0_cert(store);
+	hubLine* line = ref ? ref->user_data : NULL;
+	char fingerprint[HUB_FINGERPRINT] = "";
+	if (!line || !cert || (hub_fingerprint(cert, fingerprint) != 0) ||
+	    !tls->may(tls->user, fingerprint))
+	{
+		X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_REJECTED);
+		return 0;
+	}
+	memcpy(line->fingerprint, fingerprint, sizeof(line->fingerprint));
+	X509_STORE_CTX_set_error(store, X509_V_OK);
+	return 1;
+}
+
+static int hub_alpn(SSL* ssl, const unsigned char** out, unsigned char* outLen,
+                    const unsigned char* in, unsigned int inLen, void* arg)
+{
+	(void)ssl;
+	(void)arg;
+	unsigned char* found = NULL;
+	if (SSL_select_next_proto(&found, outLen, (const unsigned char*)HUB_ALPN, sizeof(HUB_ALPN) - 1,
+	                          in, inLen) != OPENSSL_NPN_NEGOTIATED)
+		return SSL_TLSEXT_ERR_ALERT_FATAL;
+	*out = found;
+	return SSL_TLSEXT_ERR_OK;
+}
+
+hubTls* hub_tls_new(int server, const char* keyFile, const char* certFile, hubMay may, void* user)
+{
+	if (ngtcp2_crypto_ossl_init() != 0)
+		return NULL;
+	hubTls* tls = calloc(1, sizeof(hubTls));
+	if (!tls)
+		return NULL;
+	tls->server = server;
+	tls->may = may;
+	tls->user = user;
+	tls->ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
+	if (!tls->ctx || (SSL_CTX_set_min_proto_version(tls->ctx, TLS1_3_VERSION) != 1) ||
+	    (SSL_CTX_use_certificate_file(tls->ctx, certFile, SSL_FILETYPE_PEM) != 1) ||
+	    (SSL_CTX_use_PrivateKey_file(tls->ctx, keyFile, SSL_FILETYPE_PEM) != 1) ||
+	    (SSL_CTX_check_private_key(tls->ctx) != 1))
+	{
+		hub_tls_free(tls);
+		return NULL;
+	}
+	/* every line shows its key anew: a resumed one would skip that, and with it a removal */
+	SSL_CTX_set_session_cache_mode(tls->ctx, SSL_SESS_CACHE_OFF);
+	(void)SSL_CTX_set_options(tls->ctx, SSL_OP_NO_TICKET);
+	(void)SSL_CTX_set_num_tickets(tls->ctx, 0);
+	SSL_CTX_set_verify(tls->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+	SSL_CTX_set_cert_verify_callback(tls->ctx, hub_verify, tls);
+	if (server)
+		SSL_CTX_set_alpn_select_cb(tls->ctx, hub_alpn, NULL);
+	return tls;
+}
+
+void hub_tls_free(hubTls* tls)
+{
+	if (!tls)
+		return;
+	SSL_CTX_free(tls->ctx);
+	free(tls);
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* what ngtcp2 calls                                                                          */
+/* ------------------------------------------------------------------------------------------ */
+
+static ngtcp2_conn* hub_get_conn(ngtcp2_crypto_conn_ref* ref)
+{
+	return ((hubLine*)ref->user_data)->conn;
+}
+
+static void hub_cb_rand(uint8_t* dest, size_t len, const ngtcp2_rand_ctx* ctx)
+{
+	(void)ctx;
+	(void)RAND_bytes(dest, (int)len);
+}
+
+static int hub_cid_add(hubLine* line, const ngtcp2_cid* cid)
+{
+	if (line->cids >= HUB_CIDS)
+		return -1;
+	line->cid[line->cids++] = *cid;
+	return 0;
+}
+
+static int hub_cb_new_cid(ngtcp2_conn* conn, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token,
+                          size_t len, void* user)
+{
+	(void)conn;
+	hubLine* line = user;
+	if (RAND_bytes(cid->data, (int)len) != 1)
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+	cid->datalen = len;
+	if ((ngtcp2_crypto_generate_stateless_reset_token(token->data, line->resetSecret,
+	                                                  sizeof(line->resetSecret), cid) != 0) ||
+	    (hub_cid_add(line, cid) != 0))
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+	return 0;
+}
+
+static int hub_cb_remove_cid(ngtcp2_conn* conn, const ngtcp2_cid* cid, void* user)
+{
+	(void)conn;
+	hubLine* line = user;
+	for (size_t x = 0; x < line->cids; x++)
+	{
+		if (ngtcp2_cid_eq(&line->cid[x], cid))
+		{
+			line->cid[x] = line->cid[--line->cids];
+			break;
+		}
+	}
+	return 0;
+}
+
+static int hub_cb_handshake(ngtcp2_conn* conn, void* user)
+{
+	(void)conn;
+	((hubLine*)user)->open = 1;
+	return 0;
+}
+
+static int hub_cb_stream_open(ngtcp2_conn* conn, int64_t sid, void* user)
+{
+	(void)conn;
+	hubLine* line = user;
+	if (line->sid < 0)
+		line->sid = sid;
+	return 0;
+}
+
+static int hub_cb_stream(ngtcp2_conn* conn, uint32_t flags, int64_t sid, uint64_t offset,
+                         const uint8_t* data, size_t len, void* user, void* streamUser)
+{
+	(void)flags;
+	(void)offset;
+	(void)streamUser;
+	hubLine* line = user;
+	for (size_t x = 0; x < len; x++)
+	{
+		if (data[x] == '\n')
+		{
+			line->in[line->inLen] = '\0';
+			line->inLen = 0;
+			line->calls.text(line->user, line, line->in);
+		}
+		else if ((data[x] < 0x20) || (data[x] == 0x7f) || (line->inLen + 1 >= sizeof(line->in)))
+			return NGTCP2_ERR_CALLBACK_FAILURE; /* no text of ours */
+		else
+			line->in[line->inLen++] = (char)data[x];
+	}
+	if (ngtcp2_conn_extend_max_stream_offset(conn, sid, len) != 0)
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+	ngtcp2_conn_extend_max_offset(conn, len);
+	return 0;
+}
+
+static int hub_cb_acked(ngtcp2_conn* conn, int64_t sid, uint64_t offset, uint64_t len, void* user,
+                        void* streamUser)
+{
+	(void)conn;
+	(void)sid;
+	(void)streamUser;
+	hubLine* line = user;
+	while (line->out && (line->out->end <= offset + len))
+	{
+		hubText* t = line->out;
+		line->out = t->next;
+		if (!line->out)
+			line->outTail = NULL;
+		free(t);
+	}
+	return 0;
+}
+
+static int hub_cb_datagram(ngtcp2_conn* conn, uint32_t flags, const uint8_t* data, size_t len,
+                           void* user)
+{
+	(void)conn;
+	(void)flags;
+	hubLine* line = user;
+	if (len < HUB_FLOW_LEN)
+		return 0;
+	line->n.received++;
+	line->calls.packet(line->user, line, ((uint32_t)data[0] << 8) | data[1], &data[HUB_FLOW_LEN],
+	                   len - HUB_FLOW_LEN);
+	return 0;
+}
+
+static void hub_callbacks(ngtcp2_callbacks* cb, int server)
+{
+	memset(cb, 0, sizeof(*cb));
+	if (server)
+		cb->recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
+	else
+	{
+		cb->client_initial = ngtcp2_crypto_client_initial_cb;
+		cb->recv_retry = ngtcp2_crypto_recv_retry_cb;
+	}
+	cb->recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+	cb->encrypt = ngtcp2_crypto_encrypt_cb;
+	cb->decrypt = ngtcp2_crypto_decrypt_cb;
+	cb->hp_mask = ngtcp2_crypto_hp_mask_cb;
+	cb->update_key = ngtcp2_crypto_update_key_cb;
+	cb->delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+	cb->delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+	cb->get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+	cb->version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+	cb->rand = hub_cb_rand;
+	cb->get_new_connection_id2 = hub_cb_new_cid;
+	cb->remove_connection_id = hub_cb_remove_cid;
+	cb->handshake_completed = hub_cb_handshake;
+	cb->stream_open = hub_cb_stream_open;
+	cb->recv_stream_data = hub_cb_stream;
+	cb->acked_stream_data_offset = hub_cb_acked;
+	cb->recv_datagram = hub_cb_datagram;
+}
+
+/* the sizes to try on the road, the likely one first: two of our packets' heads in 1500 bytes fit,
+ * and the smallest one that still carries a session's first packet */
+static const uint16_t hub_probes[] = { 1350, HUB_PKT, 1252 };
+
+static void hub_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, uint64_t now)
+{
+	ngtcp2_settings_default(st);
+	st->initial_ts = now;
+	/* Cubic gives way at every lost packet; BBR has a floor: what really arrives */
+	st->cc_algo = NGTCP2_CC_ALGO_BBR;
+	st->handshake_timeout = HUB_HANDSHAKE;
+	st->max_tx_udp_payload_size = HUB_PKT;
+	st->pmtud_probes = hub_probes;
+	st->pmtud_probeslen = sizeof(hub_probes) / sizeof(hub_probes[0]);
+
+	ngtcp2_transport_params_default(tp);
+	tp->initial_max_stream_data_bidi_local = HUB_TEXT_WINDOW;
+	tp->initial_max_stream_data_bidi_remote = HUB_TEXT_WINDOW;
+	tp->initial_max_data = HUB_TEXT_WINDOW;
+	tp->max_idle_timeout = HUB_IDLE;
+	tp->max_datagram_frame_size = 65535;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* the line                                                                                   */
+/* ------------------------------------------------------------------------------------------ */
+
+static hubLine* hub_line_new(const hubTls* tls, const hubCalls* calls, const struct sockaddr* local,
+                             socklen_t localLen, uint64_t queueLimit)
+{
+	hubLine* line = calloc(1, sizeof(hubLine));
+	if (!line)
+		return NULL;
+	line->tls = tls;
+	line->calls = *calls;
+	line->user = calls->user;
+	line->sid = -1;
+	memcpy(&line->local, local, localLen);
+	line->localLen = localLen;
+	hub_queue_init(&line->queue, queueLimit);
+	if (RAND_bytes(line->resetSecret, sizeof(line->resetSecret)) != 1)
+	{
+		hub_line_free(line);
+		return NULL;
+	}
+	return line;
+}
+
+static int hub_line_tls(hubLine* line)
+{
+	line->ref.get_conn = hub_get_conn;
+	line->ref.user_data = line;
+	line->ssl = SSL_new(line->tls->ctx);
+	if (!line->ssl || (ngtcp2_crypto_ossl_ctx_new(&line->octx, line->ssl) != 0))
+		return -1;
+	SSL_set_app_data(line->ssl, &line->ref);
+	if (line->tls->server)
+	{
+		SSL_set_accept_state(line->ssl);
+		if (ngtcp2_crypto_ossl_configure_server_session(line->ssl) != 0)
+			return -1;
+	}
+	else
+	{
+		SSL_set_connect_state(line->ssl);
+		if ((SSL_set_alpn_protos(line->ssl, (const uint8_t*)HUB_ALPN, sizeof(HUB_ALPN) - 1) != 0) ||
+		    (ngtcp2_crypto_ossl_configure_client_session(line->ssl) != 0))
+			return -1;
+	}
+	ngtcp2_conn_set_tls_native_handle(line->conn, line->octx);
+	ngtcp2_conn_set_keep_alive_timeout(line->conn, HUB_KEEP_ALIVE);
+	return 0;
+}
+
+static ngtcp2_path hub_path(const struct sockaddr* local, socklen_t localLen,
+                            const struct sockaddr* remote, socklen_t remoteLen)
+{
+	ngtcp2_path path = { 0 };
+	path.local.addr = (ngtcp2_sockaddr*)local;
+	path.local.addrlen = localLen;
+	path.remote.addr = (ngtcp2_sockaddr*)remote;
+	path.remote.addrlen = remoteLen;
+	return path;
+}
+
+hubLine* hub_line_connect(const hubTls* tls, const hubCalls* calls, const struct sockaddr* local,
+                          socklen_t localLen, const struct sockaddr* remote, socklen_t remoteLen,
+                          uint64_t queueLimit, uint64_t now)
+{
+	hubLine* line = hub_line_new(tls, calls, local, localLen, queueLimit);
+	if (!line)
+		return NULL;
+	ngtcp2_cid dcid = { 0 };
+	ngtcp2_cid scid = { 0 };
+	dcid.datalen = 16;
+	scid.datalen = HUB_CID_LEN;
+	ngtcp2_callbacks cb;
+	ngtcp2_settings st;
+	ngtcp2_transport_params tp;
+	hub_callbacks(&cb, 0);
+	hub_settings(&st, &tp, now);
+	const ngtcp2_path path =
+	    hub_path((const struct sockaddr*)&line->local, localLen, remote, remoteLen);
+	if ((RAND_bytes(dcid.data, (int)dcid.datalen) != 1) ||
+	    (RAND_bytes(scid.data, (int)scid.datalen) != 1) || (hub_cid_add(line, &scid) != 0) ||
+	    (ngtcp2_conn_client_new(&line->conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb, &st,
+	                            &tp, NULL, line) != 0) ||
+	    (hub_line_tls(line) != 0))
+	{
+		hub_line_free(line);
+		return NULL;
+	}
+	return line;
+}
+
+/* QUIC's Retry: prove that you get what is sent to your address. One small packet, nothing kept. */
+static void hub_retry(const hubCalls* calls, const ngtcp2_pkt_hd* hd, const uint8_t* secret,
+                      size_t secretLen, const struct sockaddr* remote, socklen_t remoteLen,
+                      size_t cameIn, uint64_t now)
+{
+	ngtcp2_cid scid = { 0 };
+	scid.datalen = HUB_CID_LEN;
+	uint8_t token[NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN2];
+	uint8_t out[256];
+	if (RAND_bytes(scid.data, (int)scid.datalen) != 1)
+		return;
+	const ngtcp2_ssize tokenLen = ngtcp2_crypto_generate_retry_token2(
+	    token, secret, secretLen, hd->version, (const ngtcp2_sockaddr*)remote, remoteLen, &scid,
+	    &hd->dcid, now);
+	if (tokenLen < 0)
+		return;
+	const ngtcp2_ssize n = ngtcp2_crypto_write_retry(out, sizeof(out), hd->version, &hd->scid,
+	                                                 &scid, &hd->dcid, token, (size_t)tokenLen);
+	if ((n > 0) && ((size_t)n < cameIn))
+		calls->send(calls->user, NULL, remote, remoteLen, out, (size_t)n);
+}
+
+hubLine* hub_line_accept(const hubTls* tls, const hubCalls* calls, const uint8_t* secret,
+                         size_t secretLen, const struct sockaddr* local, socklen_t localLen,
+                         const struct sockaddr* remote, socklen_t remoteLen, const uint8_t* data,
+                         size_t len, uint64_t queueLimit, uint64_t now)
+{
+	ngtcp2_pkt_hd hd = { 0 };
+	/* another version, too short, not a first packet: no answer at all */
+	if ((ngtcp2_accept(&hd, data, len) != 0) || (hd.version != NGTCP2_PROTO_VER_V1))
+		return NULL;
+	ngtcp2_cid odcid = { 0 };
+	if ((hd.tokenlen == 0) ||
+	    (ngtcp2_crypto_verify_retry_token2(&odcid, hd.token, hd.tokenlen, secret, secretLen,
+	                                       hd.version, (const ngtcp2_sockaddr*)remote, remoteLen,
+	                                       &hd.dcid, HUB_RETRY_LIFE, now) != 0))
+	{
+		hub_retry(calls, &hd, secret, secretLen, remote, remoteLen, len, now);
+		return NULL;
+	}
+
+	hubLine* line = hub_line_new(tls, calls, local, localLen, queueLimit);
+	if (!line)
+		return NULL;
+	ngtcp2_cid scid = { 0 };
+	scid.datalen = HUB_CID_LEN;
+	ngtcp2_callbacks cb;
+	ngtcp2_settings st;
+	ngtcp2_transport_params tp;
+	hub_callbacks(&cb, 1);
+	hub_settings(&st, &tp, now);
+	st.token = hd.token;
+	st.tokenlen = hd.tokenlen;
+	st.token_type = NGTCP2_TOKEN_TYPE_RETRY;
+	tp.initial_max_streams_bidi = 1;
+	tp.original_dcid = odcid;
+	tp.original_dcid_present = 1;
+	tp.retry_scid = hd.dcid;
+	tp.retry_scid_present = 1;
+	const ngtcp2_path path =
+	    hub_path((const struct sockaddr*)&line->local, localLen, remote, remoteLen);
+	if ((RAND_bytes(scid.data, (int)scid.datalen) != 1) || (hub_cid_add(line, &scid) != 0) ||
+	    (hub_cid_add(line, &hd.dcid) != 0) ||
+	    (ngtcp2_conn_server_new(&line->conn, &hd.scid, &scid, &path, hd.version, &cb, &st, &tp,
+	                            NULL, line) != 0) ||
+	    (hub_line_tls(line) != 0))
+	{
+		hub_line_free(line);
+		return NULL;
+	}
+	return line;
+}
+
+int hub_line_owns(const hubLine* line, const uint8_t* data, size_t len)
+{
+	ngtcp2_version_cid vc;
+	if (ngtcp2_pkt_decode_version_cid(&vc, data, len, HUB_CID_LEN) != 0)
+		return 0;
+	for (size_t x = 0; x < line->cids; x++)
+	{
+		if ((line->cid[x].datalen == vc.dcidlen) &&
+		    (memcmp(line->cid[x].data, vc.dcid, vc.dcidlen) == 0))
+			return 1;
+	}
+	return 0;
+}
+
+static void hub_line_goodbye(hubLine* line, int error, uint64_t now)
+{
+	if (line->ended || !line->conn)
+		return;
+	line->ended = 1;
+	uint8_t buf[HUB_PKT];
+	ngtcp2_path_storage ps;
+	ngtcp2_pkt_info pi = { 0 };
+	ngtcp2_ccerr why;
+	ngtcp2_path_storage_zero(&ps);
+	ngtcp2_ccerr_default(&why);
+	if (error == NGTCP2_ERR_CRYPTO)
+		ngtcp2_ccerr_set_tls_alert(&why, ngtcp2_conn_get_tls_alert(line->conn), NULL, 0);
+	else if (error != 0)
+		ngtcp2_ccerr_set_liberr(&why, error, NULL, 0);
+	const ngtcp2_ssize n =
+	    ngtcp2_conn_write_connection_close(line->conn, &ps.path, &pi, buf, sizeof(buf), &why, now);
+	if (n > 0)
+		line->calls.send(line->user, line, (const struct sockaddr*)ps.path.remote.addr,
+		                 ps.path.remote.addrlen, buf, (size_t)n);
+}
+
+int hub_line_read(hubLine* line, const struct sockaddr* from, socklen_t fromLen,
+                  const uint8_t* data, size_t len, uint64_t now)
+{
+	if (line->ended)
+		return -1;
+	const ngtcp2_path path =
+	    hub_path((const struct sockaddr*)&line->local, line->localLen, from, fromLen);
+	ngtcp2_pkt_info pi = { 0 };
+	const int rc = ngtcp2_conn_read_pkt(line->conn, &path, &pi, data, len, now);
+	if (rc == 0)
+		return 0;
+	if ((rc == NGTCP2_ERR_DRAINING) || (rc == NGTCP2_ERR_CLOSING) || (rc == NGTCP2_ERR_DROP_CONN))
+		line->ended = 1;
+	else
+		hub_line_goodbye(line, rc, now);
+	return -1;
+}
+
+/* the largest session packet that fits into one packet of the line now */
+static size_t hub_line_room(const hubLine* line)
+{
+	const size_t whole = ngtcp2_conn_get_path_max_tx_udp_payload_size2(line->conn);
+	const size_t head = HUB_HEAD_LEN(ngtcp2_conn_get_dcid(line->conn)->datalen) + HUB_FRAME_LEN;
+	return whole > head ? whole - head : 0;
+}
+
+int hub_line_fits(const hubLine* line)
+{
+	return line->open && (hub_line_room(line) >= HUB_PACKET_MIN);
+}
+
+int hub_line_packet(hubLine* line, uint32_t flow, const uint8_t* data, size_t len, uint64_t now)
+{
+	if (line->ended || !line->open || (flow > 0xffff))
+		return -1;
+	/* asked by size: ngtcp2 would answer 0, the same as for its brake */
+	if (len > hub_line_room(line))
+	{
+		line->n.tooBig++;
+		return -1;
+	}
+	return hub_queue_push(&line->queue, flow, data, len, now);
+}
+
+int hub_line_text(hubLine* line, const char* text)
+{
+	const size_t len = strlen(text);
+	if (line->ended || (len + 1 >= HUB_TEXT_MAX))
+		return -1;
+	hubText* t = malloc(sizeof(hubText) + len + 1);
+	if (!t)
+		return -1;
+	memcpy(t->data, text, len);
+	t->data[len] = '\n';
+	t->len = len + 1;
+	t->next = NULL;
+	line->outEnd += t->len;
+	t->end = line->outEnd;
+	if (line->outTail)
+		line->outTail->next = t;
+	else
+		line->out = t;
+	line->outTail = t;
+	return 0;
+}
+
+/* the text not yet given to ngtcp2 */
+static size_t hub_line_text_left(hubLine* line, ngtcp2_vec* vec)
+{
+	if (!line->open || (line->outSent >= line->outEnd))
+		return 0;
+	if (line->sid < 0)
+	{
+		if (line->tls->server || (ngtcp2_conn_open_bidi_stream(line->conn, &line->sid, NULL) != 0))
+			return 0;
+	}
+	for (hubText* t = line->out; t; t = t->next)
+	{
+		if (line->outSent < t->end)
+		{
+			vec->len = (size_t)(t->end - line->outSent);
+			vec->base = &t->data[t->len - vec->len];
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int hub_line_flush(hubLine* line, uint64_t now)
+{
+	uint8_t buf[HUB_PKT];
+	ngtcp2_path_storage ps;
+	ngtcp2_pkt_info pi = { 0 };
+	const size_t quantum = ngtcp2_conn_get_send_quantum2(line->conn);
+	size_t sent = 0;
+	int textBlocked = 0;
+
+	ngtcp2_path_storage_zero(&ps);
+	while (sent < quantum)
+	{
+		ngtcp2_vec vec[2] = { 0 };
+		ngtcp2_ssize n = 0;
+		if (!textBlocked && (hub_line_text_left(line, &vec[0]) > 0))
+		{
+			ngtcp2_ssize took = -1;
+			n = ngtcp2_conn_writev_stream(line->conn, &ps.path, &pi, buf, sizeof(buf), &took,
+			                              NGTCP2_WRITE_STREAM_FLAG_NONE, line->sid, vec, 1, now);
+			if (took > 0)
+				line->outSent += (uint64_t)took;
+			if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED)
+			{
+				textBlocked = 1;
+				continue;
+			}
+		}
+		else
+		{
+			const hubPacket* p = line->open ? hub_queue_peek(&line->queue, now) : NULL;
+			if (p && (p->len > hub_line_room(line)))
+			{
+				line->n.tooBig++; /* the road got narrower while it waited */
+				hub_queue_pop(&line->queue);
+				continue;
+			}
+			if (p)
+			{
+				uint8_t flow[HUB_FLOW_LEN] = { (uint8_t)(p->flow >> 8), (uint8_t)p->flow };
+				int took = 0;
+				vec[0].base = flow;
+				vec[0].len = sizeof(flow);
+				vec[1].base = p->data;
+				vec[1].len = p->len;
+				n = ngtcp2_conn_writev_datagram(line->conn, &ps.path, &pi, buf, sizeof(buf), &took,
+				                                NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, vec, 2, now);
+				if (took)
+				{
+					const uint64_t waited = now > p->since ? now - p->since : 0;
+					line->n.waited += waited;
+					if (waited > line->n.waitedMax)
+						line->n.waitedMax = waited;
+					line->n.sent++;
+					hub_queue_pop(&line->queue);
+				}
+				else if (n == 0)
+				{
+					if (ngtcp2_conn_get_cwnd_left2(line->conn) == 0)
+						line->n.byWindow++;
+					else
+						line->n.byPacing++;
+				}
+			}
+			else
+			{
+				/* Nothing waits. Only a call without a message tells ngtcp2 so, and it must come
+				 * before the pacing is updated below: else BBR takes the desktop's quiet moments
+				 * for the speed of the road. */
+				n = ngtcp2_conn_writev_stream(line->conn, &ps.path, &pi, buf, sizeof(buf), NULL,
+				                              NGTCP2_WRITE_STREAM_FLAG_NONE, -1, NULL, 0, now);
+				if (n == 0)
+					line->n.quiet++;
+			}
+		}
+		if (n < 0)
+		{
+			hub_line_goodbye(line, (int)n, now);
+			return -1;
+		}
+		if (n == 0)
+			break;
+		line->calls.send(line->user, line, (const struct sockaddr*)ps.path.remote.addr,
+		                 ps.path.remote.addrlen, buf, (size_t)n);
+		sent += (size_t)n;
+	}
+	ngtcp2_conn_update_pkt_tx_time(line->conn, now);
+	return 0;
+}
+
+int hub_line_service(hubLine* line, uint64_t now)
+{
+	if (line->ended)
+		return -1;
+	if (ngtcp2_conn_get_expiry2(line->conn) <= now)
+	{
+		const int rc = ngtcp2_conn_handle_expiry(line->conn, now);
+		if (rc != 0)
+		{
+			if ((rc == NGTCP2_ERR_IDLE_CLOSE) || (rc == NGTCP2_ERR_HANDSHAKE_TIMEOUT))
+				line->ended = 1;
+			else
+				hub_line_goodbye(line, rc, now);
+			return -1;
+		}
+	}
+	return hub_line_flush(line, now);
+}
+
+uint64_t hub_line_due(const hubLine* line)
+{
+	return line->ended ? 0 : ngtcp2_conn_get_expiry2(line->conn);
+}
+
+int hub_line_open(const hubLine* line)
+{
+	return line->open && !line->ended;
+}
+
+const char* hub_line_fingerprint(const hubLine* line)
+{
+	return line->fingerprint;
+}
+
+void hub_line_numbers(const hubLine* line, hubNumbers* numbers)
+{
+	*numbers = line->n;
+	numbers->dropped = line->queue.dropped;
+	ngtcp2_conn_info info;
+	ngtcp2_conn_get_conn_info2(line->conn, &info);
+	numbers->window = info.cwnd;
+	numbers->inFlight = info.bytes_in_flight;
+	numbers->rtt = info.smoothed_rtt;
+	numbers->room = hub_line_room(line);
+}
+
+void hub_line_close(hubLine* line, uint64_t now)
+{
+	hub_line_goodbye(line, 0, now);
+}
+
+void hub_line_free(hubLine* line)
+{
+	if (!line)
+		return;
+	ngtcp2_conn_del(line->conn);
+	if (line->ssl)
+		SSL_set_app_data(line->ssl, NULL);
+	ngtcp2_crypto_ossl_ctx_del(line->octx);
+	SSL_free(line->ssl);
+	hub_queue_clear(&line->queue);
+	while (line->out)
+	{
+		hubText* t = line->out;
+		line->out = t->next;
+		free(t);
+	}
+	OPENSSL_cleanse(line->resetSecret, sizeof(line->resetSecret));
+	free(line);
+}
+
+void hub_line_set_user(hubLine* line, void* user)
+{
+	line->user = user;
+}
+
+void* hub_line_user(const hubLine* line)
+{
+	return line->user;
+}

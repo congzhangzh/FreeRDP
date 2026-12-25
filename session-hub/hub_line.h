@@ -1,0 +1,130 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * session hub: the sealed line between a device and the hub
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef FREERDP_SESSION_HUB_LINE_H
+#define FREERDP_SESSION_HUB_LINE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/socket.h>
+
+/* One line: a QUIC connection with TLS 1.3 in which BOTH sides show their key (standard client
+ * certificates). A key is known by its fingerprint, the SHA-256 of its public half. The sessions'
+ * packets travel in DATAGRAM frames, never in a stream: a lost one must not hold up the next.
+ * One stream carries short lines of text, the words between a device and the hub.
+ *
+ * The line opens no socket and reads no clock: packets go out through a call, the time (ns,
+ * monotonic) comes in with every call. So a test can run it in simulated time. */
+
+#define HUB_FINGERPRINT 65 /* hex and the end */
+#define HUB_TEXT_MAX 512   /* one line of text */
+/** what a session's QUIC sends in its very first packets: the line carries nothing before it
+ * can carry this whole */
+#define HUB_PACKET_MIN 1200
+
+typedef struct hubTls hubTls;
+typedef struct hubLine hubLine;
+
+/** @return nonzero if this key may open a line */
+typedef int (*hubMay)(void* user, const char* fingerprint);
+
+/** Key and certificate from two PEM files. */
+hubTls* hub_tls_new(int server, const char* keyFile, const char* certFile, hubMay may, void* user);
+void hub_tls_free(hubTls* tls);
+
+/** Makes a key and its certificate. The key file is readable by its owner only; neither file may
+ * exist already. */
+int hub_key_make(const char* keyFile, const char* certFile, char fingerprint[HUB_FINGERPRINT]);
+int hub_key_read(const char* certFile, char fingerprint[HUB_FINGERPRINT]);
+
+typedef struct
+{
+	void* user;
+	void (*send)(void* user, hubLine* line, const struct sockaddr* to, socklen_t toLen,
+	             const uint8_t* data, size_t len);
+	/** a session's packet arrived */
+	void (*packet)(void* user, hubLine* line, uint32_t flow, const uint8_t* data, size_t len);
+	/** a line of text arrived, without its end of line */
+	void (*text)(void* user, hubLine* line, const char* text);
+} hubCalls;
+
+typedef struct
+{
+	uint64_t sent;     /* packets handed to the road */
+	uint64_t received; /* packets that came out of it */
+	uint64_t dropped;  /* waited too long */
+	uint64_t tooBig;   /* larger than the road carries */
+	uint64_t byWindow; /* times the congestion window stopped a waiting packet */
+	uint64_t byPacing; /* times the pacing stopped one */
+	uint64_t waited;   /* ns, all packets together */
+	uint64_t waitedMax;
+	uint64_t quiet; /* times "nothing more to send" was told to the congestion control */
+	uint64_t window;
+	uint64_t inFlight;
+	uint64_t rtt;  /* ns, smoothed */
+	uint64_t room; /* the largest packet the line carries now */
+} hubNumbers;
+
+hubLine* hub_line_connect(const hubTls* tls, const hubCalls* calls, const struct sockaddr* local,
+                          socklen_t localLen, const struct sockaddr* remote, socklen_t remoteLen,
+                          uint64_t queueLimit, uint64_t now);
+
+/** The hub's side, for a first packet. A sender that has not yet proved its address gets one
+ * small answer (QUIC's Retry, smaller than what came in) and nothing is kept of it.
+ * @return a line, or NULL: nothing to keep. */
+hubLine* hub_line_accept(const hubTls* tls, const hubCalls* calls, const uint8_t* secret,
+                         size_t secretLen, const struct sockaddr* local, socklen_t localLen,
+                         const struct sockaddr* remote, socklen_t remoteLen, const uint8_t* data,
+                         size_t len, uint64_t queueLimit, uint64_t now);
+
+/** Is this packet for this line? By the number in the packet, not by the sender's address. */
+int hub_line_owns(const hubLine* line, const uint8_t* data, size_t len);
+
+/** @return 0; anything else: the line has ended, free it */
+int hub_line_read(hubLine* line, const struct sockaddr* from, socklen_t fromLen,
+                  const uint8_t* data, size_t len, uint64_t now);
+
+/** Queues a session's packet; hub_line_service() sends it. */
+int hub_line_packet(hubLine* line, uint32_t flow, const uint8_t* data, size_t len, uint64_t now);
+
+/** Queues a line of text (no end of line in it). */
+int hub_line_text(hubLine* line, const char* text);
+
+/** Sends what may go and does what is due. Call it after every read, packet and text, and when
+ * hub_line_due() is reached. @return as hub_line_read() */
+int hub_line_service(hubLine* line, uint64_t now);
+uint64_t hub_line_due(const hubLine* line);
+
+/** Both sides have shown their keys. A device can't tell yet whether the hub lets it in: that is
+ * said by the hub's first line of text. */
+int hub_line_open(const hubLine* line);
+
+/** Does the road carry a session's packets? It is asked by size, never guessed from a packet that
+ * did not go. */
+int hub_line_fits(const hubLine* line);
+
+const char* hub_line_fingerprint(const hubLine* line);
+void hub_line_numbers(const hubLine* line, hubNumbers* numbers);
+void hub_line_close(hubLine* line, uint64_t now);
+void hub_line_free(hubLine* line);
+
+void hub_line_set_user(hubLine* line, void* user);
+void* hub_line_user(const hubLine* line);
+
+#endif /* FREERDP_SESSION_HUB_LINE_H */

@@ -622,6 +622,10 @@ if(WITH_SERVER)
   add_subdirectory(server)
 endif()
 
+if(WITH_SESSION_HUB)
+  add_subdirectory(session-hub)
+endif()
+
 # must be after all targets have been added in libfreerdp and channel
 install(EXPORT FreeRDPTargets DESTINATION ${FREERDP_CMAKE_INSTALL_DIR})
 

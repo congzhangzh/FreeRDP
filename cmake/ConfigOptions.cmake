@@ -159,6 +159,10 @@ cmake_dependent_option(
   ON "WITH_RDPEUDP" OFF
 )
 option(WITH_QUIC "[experimental] RDP over QUIC on UDP (our own transport, /quic), needs OpenSSL 3.5+ and ngtcp2" OFF)
+option(WITH_SESSION_HUB
+       "[experimental] Build freerdp-session-hub, reach a computer by its name through a hub (Linux, needs OpenSSL 3.5+ and ngtcp2)"
+       OFF
+)
 option(WITH_FFMPEG "Enable FFMPEG for audio/video encoding/decoding" ON)
 cmake_dependent_option(WITH_DSP_FFMPEG "Use FFMPEG for audio encoding/decoding" ON "WITH_FFMPEG" OFF)
 cmake_dependent_option(WITH_VIDEO_FFMPEG "Use FFMPEG for video encoding/decoding" ON "WITH_FFMPEG" OFF)
