@@ -361,6 +361,13 @@ int shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
 	return status;
 }
 
+UINT32 shadow_subsystem_end_reason(rdpShadowSubsystem* subsystem)
+{
+	if (!subsystem || !subsystem->EndReason)
+		return ERRINFO_SUCCESS;
+	return subsystem->EndReason(subsystem);
+}
+
 BOOL shadow_monitors_normalize(MONITOR_DEF* monitors, UINT32 count)
 {
 	if (!monitors || (count == 0))

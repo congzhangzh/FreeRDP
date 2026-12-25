@@ -3104,6 +3104,9 @@ static BOOL kwin_clip_provide(rdpShadowSubsystem* subsystem, UINT32 request, con
 	return wayland_clipboard_provide(kwin->clipboard, request, data, size);
 }
 
+/* KWin closed the connection: how long until it left D-Bus as well, at most */
+#define KWIN_LEAVES_BUS_MS 500
+
 static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 {
 	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)arg;
@@ -3148,6 +3151,7 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 				         wl_display_get_error(kwin->display));
 			kwin->closed = TRUE;
 		}
+		session_end_bus_process(kwin->sessionEnd);
 		if (kwin->closed && !kwin->closedLogged)
 		{
 			/* KWin ended the cast (it is ending, or its user stopped the sharing): the server
@@ -3155,6 +3159,8 @@ static DWORD WINAPI kwin_shadow_subsystem_thread(LPVOID arg)
 			 * again against the user's choice */
 			WLog_WARN(TAG, "KWin closed the screen cast: the server ends");
 			kwin->closedLogged = TRUE;
+			/* its Wayland end can come before what it said on D-Bus */
+			session_end_bus_wait_gone(kwin->sessionEnd, KWIN_LEAVES_BUS_MS);
 			if (kwin->common.server)
 				(void)SetEvent(kwin->common.server->StopEvent);
 		}
@@ -3470,6 +3476,15 @@ static int kwin_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	return 1;
 }
 
+/* the server ends: its user logged off, or no reason (the client connects again) */
+WINPR_ATTR_NODISCARD
+static UINT32 kwin_shadow_end_reason(rdpShadowSubsystem* subsystem)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
+	WINPR_ASSERT(kwin);
+	return session_end_bus_is_logoff(kwin->sessionEnd) ? ERRINFO_LOGOFF_BY_USER : ERRINFO_SUCCESS;
+}
+
 WINPR_ATTR_NODISCARD
 static int kwin_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 {
@@ -3483,9 +3498,12 @@ static int kwin_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 		WLog_ERR(TAG, "Failed to create the clipboard thread");
 		return -1;
 	}
+	kwin->sessionEnd = session_end_bus_new(SESSION_END_KDE);
 	kwin->thread = CreateThread(nullptr, 0, kwin_shadow_subsystem_thread, kwin, 0, nullptr);
 	if (!kwin->thread)
 	{
+		session_end_bus_free(kwin->sessionEnd);
+		kwin->sessionEnd = nullptr;
 		WLog_ERR(TAG, "Failed to create thread");
 		return -1;
 	}
@@ -3510,6 +3528,8 @@ static int kwin_shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
 		(void)CloseHandle(kwin->thread);
 		kwin->thread = nullptr;
 	}
+	session_end_bus_free(kwin->sessionEnd);
+	kwin->sessionEnd = nullptr;
 	wayland_clipboard_thread_stop(kwin->clipboard);
 	return 1;
 }
@@ -4168,6 +4188,7 @@ static rdpShadowSubsystem* kwin_shadow_subsystem_new(void)
 	kwin->common.UnicodeKeyboardEvent = kwin_shadow_input_unicode_keyboard_event;
 	kwin->common.MouseEvent = kwin_shadow_input_mouse_event;
 	kwin->common.ExtendedMouseEvent = kwin_shadow_input_extended_mouse_event;
+	kwin->common.EndReason = kwin_shadow_end_reason;
 	kwin->common.ClientConnect = kwin_shadow_client_connect;
 	kwin->common.ClientDisconnect = kwin_shadow_client_disconnect;
 	kwin->common.ClientResize = kwin_shadow_client_resize;

@@ -5249,6 +5249,7 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 		{
 		}
 		(void)sd_bus_flush(mutter->bus);
+		session_end_bus_process(mutter->sessionEnd);
 		if (mutter->closed && !mutter->closedLogged)
 		{
 			/* The user stopped the sharing (GNOME's screen sharing indicator, or anything
@@ -5565,6 +5566,15 @@ static int mutter_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	return 1;
 }
 
+/* the server ends: its user logged off, or no reason (the client connects again) */
+WINPR_ATTR_NODISCARD
+static UINT32 mutter_shadow_end_reason(rdpShadowSubsystem* subsystem)
+{
+	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
+	WINPR_ASSERT(mutter);
+	return session_end_bus_is_logoff(mutter->sessionEnd) ? ERRINFO_LOGOFF_BY_USER : ERRINFO_SUCCESS;
+}
+
 WINPR_ATTR_NODISCARD
 static int mutter_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 {
@@ -5586,9 +5596,12 @@ static int mutter_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 		}
 	}
 
+	mutter->sessionEnd = session_end_bus_new(SESSION_END_GNOME);
 	mutter->thread = CreateThread(nullptr, 0, mutter_shadow_subsystem_thread, mutter, 0, nullptr);
 	if (!mutter->thread)
 	{
+		session_end_bus_free(mutter->sessionEnd);
+		mutter->sessionEnd = nullptr;
 		WLog_ERR(TAG, "Failed to create thread");
 		return -1;
 	}
@@ -5609,6 +5622,8 @@ static int mutter_shadow_subsystem_stop(rdpShadowSubsystem* subsystem)
 		(void)CloseHandle(mutter->thread);
 		mutter->thread = nullptr;
 	}
+	session_end_bus_free(mutter->sessionEnd);
+	mutter->sessionEnd = nullptr;
 
 	if (mutter->clipboardThread)
 	{
@@ -5992,6 +6007,7 @@ static rdpShadowSubsystem* mutter_shadow_subsystem_new(void)
 	mutter->common.UnicodeKeyboardEvent = mutter_shadow_input_unicode_keyboard_event;
 	mutter->common.MouseEvent = mutter_shadow_input_mouse_event;
 	mutter->common.ExtendedMouseEvent = mutter_shadow_input_extended_mouse_event;
+	mutter->common.EndReason = mutter_shadow_end_reason;
 	mutter->common.ClientConnect = mutter_shadow_client_connect;
 	mutter->common.ClientDisconnect = mutter_shadow_client_disconnect;
 	mutter->common.AudinServerReceiveSamples = mutter_shadow_microphone;

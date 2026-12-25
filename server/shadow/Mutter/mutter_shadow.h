@@ -23,6 +23,7 @@
 
 #include "shadow_pipewire_audio.h"
 #include "../shadow_lock.h"
+#include "../SessionEnd/session_end.h"
 #include <freerdp/codec/audio.h>
 
 #include <winpr/crt.h>
@@ -124,6 +125,7 @@ struct mutter_shadow_subsystem
 	BOOL shellGone;
 	BOOL monitorGone; /* the shared monitor left the layout */
 	BOOL closedLogged;
+	sessionEndBus* sessionEnd; /* did its user log off? nullptr: can't be told */
 
 	/* FREERDP_SHADOW_MUTTER_VIRTUAL=<w>x<h>: a monitor of its own for this server
 	 * (RecordVirtual), for a session started without one (a headless GNOME),

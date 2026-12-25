@@ -32,6 +32,7 @@
 
 #include "../PipeWire/shadow_pipewire_audio.h"
 #include "../shadow_lock.h"
+#include "../SessionEnd/session_end.h"
 
 typedef struct kwin_shadow_subsystem kwinShadowSubsystem;
 
@@ -203,6 +204,7 @@ struct kwin_shadow_subsystem
 	volatile LONG layoutsTaken; /* the client layouts the subsystem thread took */
 	BOOL closed; /* KWin closed the shared output's stream, or the connection broke */
 	BOOL closedLogged;
+	sessionEndBus* sessionEnd; /* did its user log off? nullptr: can't be told */
 
 	/* PipeWire: the frames */
 	struct pw_loop* loop;

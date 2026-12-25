@@ -42,6 +42,9 @@ extern "C"
 	WINPR_ATTR_NODISCARD int shadow_subsystem_start(rdpShadowSubsystem* subsystem);
 	int shadow_subsystem_stop(rdpShadowSubsystem* subsystem);
 
+	/** @brief Why the server ends (pfnShadowEndReason), ERRINFO_SUCCESS: no reason */
+	WINPR_ATTR_NODISCARD UINT32 shadow_subsystem_end_reason(rdpShadowSubsystem* subsystem);
+
 	/** @brief Restrict and order the subsystems tried, e.g. "Mutter,X11" */
 	WINPR_ATTR_NODISCARD BOOL shadow_subsystem_set_order(const char* names);
 

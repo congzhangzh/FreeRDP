@@ -42,7 +42,9 @@ foreach(protocol ${KWIN_PROTOCOLS})
 endforeach()
 
 # the clipboard is the Wayland module's (../Wayland), shared with the wlroots subsystem
-set(LIBS PkgConfig::WAYLAND_CLIENT PkgConfig::PIPEWIRE PkgConfig::SYSTEMD PkgConfig::LIBEI freerdp-shadow-pipewire freerdp-shadow-wayland)
+set(LIBS PkgConfig::WAYLAND_CLIENT PkgConfig::PIPEWIRE PkgConfig::SYSTEMD PkgConfig::LIBEI freerdp-shadow-pipewire freerdp-shadow-wayland
+    freerdp-shadow-session-end
+)
 
 find_package(PAM)
 if(PAM_FOUND)

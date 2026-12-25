@@ -111,6 +111,11 @@ extern "C"
 	 *  @since version 3.35.0 */
 	typedef BOOL (*pfnShadowPickScreens)(rdpShadowSubsystem* subsystem, UINT32 selected, BOOL all);
 
+	/** The server ends: the reason its clients are told (ERRINFO_*), which keeps them from
+	 *  connecting again. ERRINFO_SUCCESS: none, also when it can't be told. Not on the
+	 *  subsystem's thread, which still runs. @since version 3.36.0 */
+	typedef UINT32 (*pfnShadowEndReason)(rdpShadowSubsystem* subsystem);
+
 	typedef BOOL (*pfnShadowSynchronizeEvent)(rdpShadowSubsystem* subsystem,
 	                                          rdpShadowClient* client, UINT32 flags);
 	typedef BOOL (*pfnShadowKeyboardEvent)(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
@@ -496,6 +501,9 @@ extern "C"
 #else
 	    UINT32 reservedAV2BitDepth;
 #endif
+		/** why the server ends, for its clients (pfnShadowEndReason), set once it does
+		 *  @since version 3.36.0 */
+		LONG endReason;
 	};
 
 	struct rdp_shadow_surface
@@ -599,6 +607,8 @@ extern "C"
 		UINT32 LivePick;
 		/** optional, see pfnShadowPickScreens @since version 3.35.0 */
 		WINPR_ATTR_NODISCARD pfnShadowPickScreens PickScreens;
+		/** optional, see pfnShadowEndReason @since version 3.36.0 */
+		WINPR_ATTR_NODISCARD pfnShadowEndReason EndReason;
 	};
 
 /** a single screen @since version 3.35.0 */

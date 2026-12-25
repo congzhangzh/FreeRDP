@@ -828,6 +828,8 @@ static BOOL shadow_send_desktop_resize(rdpShadowClient* client)
 
 /* how long a refused client may take to read why, at most */
 #define SHADOW_REFUSED_LINGER_MS 3000
+/* the same when the server ends: it waits 1500 ms for its clients (SHADOW_STOP_CLIENTS_MS) */
+#define SHADOW_ENDED_LINGER_MS 1000
 
 static int shadow_socket_error(void)
 {
@@ -856,13 +858,14 @@ static BOOL shadow_socket_should_retry(void)
  * the reason (CONNECT_TRANSPORT_FAILED, not the refusal). So:
  * everything queued is flushed to the socket (TLS records included: the buffered BIO under them
  * may hold them back), then our side is half-closed (FIN after the data), then whatever the client
- * still sends is read and dropped until it closes, at most SHADOW_REFUSED_LINGER_MS. The usual
+ * still sends is read and dropped until it closes, at most SHADOW_REFUSED_LINGER_MS, or
+ * SHADOW_ENDED_LINGER_MS for a client of a server that ends with a reason. The usual
  * teardown follows. Runs on the client's own thread (PostConnect). */
-static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd);
+static void shadow_client_linger(freerdp_peer* peer, int socketfd, BOOL refused);
 
 /* A form the client named can't be sent (the owner: sent or refused, never lowered): said once at
  * WARN with the reason, then the client's own thread ends the connection with
- * ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED (shadow_client_send_refusal). Any thread. */
+ * ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED (shadow_client_send_end_reason). Any thread. */
 static void shadow_client_refuse(rdpShadowClient* client, const char* reason)
 {
 	WINPR_ASSERT(client);
@@ -877,36 +880,42 @@ static void shadow_client_refuse(rdpShadowClient* client, const char* reason)
 		WLog_WARN(TAG, "refusing a client: its thread could not be told");
 }
 
-/* the client's thread, at the end of a refused session: the reason code, then the disconnect
- * sequence, so the client says why instead of reconnecting */
-static void shadow_client_send_refusal(rdpShadowClient* client, freerdp_peer* peer)
+/* the client's thread, at the end of a session that is refused or whose server ends with a reason:
+ * the reason code, then the disconnect sequence, so the client says why instead of reconnecting */
+static void shadow_client_send_end_reason(rdpShadowClient* client, freerdp_peer* peer)
 {
 	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->server);
 	WINPR_ASSERT(peer);
-	if (!client->refusedReason[0] || !peer->connected)
+	const LONG ended = InterlockedCompareExchange(&client->server->endReason, 0, 0);
+	const BOOL refused = client->refusedReason[0] != '\0';
+	if ((!refused && (ended == 0)) || !peer->connected)
 		return;
-	freerdp_set_error_info(peer->context->rdp, ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED);
+	freerdp_set_error_info(peer->context->rdp, refused ? ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED
+	                                                   : WINPR_ASSERTING_INT_CAST(UINT32, ended));
 	WINPR_ASSERT(peer->Close);
 	if (!peer->Close(peer))
-		WLog_WARN(TAG, "failed to send the disconnect sequence to the refused client");
+		WLog_WARN(TAG, "failed to send the disconnect sequence to the client");
 	else
-		shadow_client_linger_refused(peer, client->sockfd);
+		shadow_client_linger(peer, client->sockfd, refused);
 }
 
-static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd)
+static void shadow_client_linger(freerdp_peer* peer, int socketfd, BOOL refused)
 {
 	WINPR_ASSERT(peer);
+	const UINT32 ms = refused ? SHADOW_REFUSED_LINGER_MS : SHADOW_ENDED_LINGER_MS;
+	const char* who = refused ? "refused client" : "server ends";
 	const UINT64 start = GetTickCount64();
-	const UINT64 deadline = start + SHADOW_REFUSED_LINGER_MS;
-	WLog_INFO(TAG, "refused client: lingering up to %d ms for it to read why (socket %d)",
-	          SHADOW_REFUSED_LINGER_MS, socketfd);
+	const UINT64 deadline = start + ms;
+	WLog_INFO(TAG, "%s: lingering up to %" PRIu32 " ms for the client to read why (socket %d)", who,
+	          ms, socketfd);
 
 	while (peer->IsWriteBlocked && peer->IsWriteBlocked(peer))
 	{
 		if (!peer->DrainOutputBuffer || (peer->DrainOutputBuffer(peer) < 0) ||
 		    (GetTickCount64() >= deadline))
 		{
-			WLog_WARN(TAG, "refused client: the reason could not be flushed to it");
+			WLog_WARN(TAG, "%s: the reason could not be flushed to it", who);
 			return;
 		}
 		Sleep(10);
@@ -916,7 +925,7 @@ static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd)
 	 * (freerdp_peer_context_new); shadow_client_accepted kept it */
 	if (socketfd < 0)
 	{
-		WLog_INFO(TAG, "refused client: no socket to linger on");
+		WLog_INFO(TAG, "%s: no socket to linger on", who);
 		return;
 	}
 #if defined(_WIN32)
@@ -926,7 +935,7 @@ static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd)
 #endif
 	if (shutdown(sock, SD_SEND) != 0)
 	{
-		WLog_INFO(TAG, "refused client: shutdown failed (error %d): it already went",
+		WLog_INFO(TAG, "%s: shutdown failed (error %d): it already went", who,
 		          shadow_socket_error());
 		return;
 	}
@@ -937,8 +946,8 @@ static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd)
 		const UINT64 now = GetTickCount64();
 		if (now >= deadline)
 		{
-			WLog_INFO(TAG, "refused client: still connected after %d ms (%" PRIuz " bytes dropped)",
-			          SHADOW_REFUSED_LINGER_MS, dropped);
+			WLog_INFO(TAG, "%s: still connected after %" PRIu32 " ms (%" PRIuz " bytes dropped)",
+			          who, ms, dropped);
 			break;
 		}
 		const UINT64 left = deadline - now;
@@ -955,7 +964,7 @@ static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd)
 		{
 			if (shadow_socket_should_retry())
 				continue;
-			WLog_INFO(TAG, "refused client: poll failed (error %d) after %" PRIu64 " ms",
+			WLog_INFO(TAG, "%s: poll failed (error %d) after %" PRIu64 " ms", who,
 			          shadow_socket_error(), GetTickCount64() - start);
 			break;
 		}
@@ -965,8 +974,7 @@ static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd)
 		const int got = (int)recv(sock, buffer, sizeof(buffer), 0);
 		if (got == 0)
 		{
-			WLog_INFO(TAG,
-			          "refused client: it closed after %" PRIu64 " ms (%" PRIuz " bytes dropped)",
+			WLog_INFO(TAG, "%s: it closed after %" PRIu64 " ms (%" PRIuz " bytes dropped)", who,
 			          GetTickCount64() - start, dropped);
 			break;
 		}
@@ -974,7 +982,7 @@ static void shadow_client_linger_refused(freerdp_peer* peer, int socketfd)
 		{
 			if (shadow_socket_should_retry())
 				continue;
-			WLog_INFO(TAG, "refused client: recv failed (error %d) after %" PRIu64 " ms",
+			WLog_INFO(TAG, "%s: recv failed (error %d) after %" PRIu64 " ms", who,
 			          shadow_socket_error(), GetTickCount64() - start);
 			break;
 		}
@@ -1088,7 +1096,7 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 			if (!peer->Close(peer))
 				WLog_WARN(TAG, "failed to send the disconnect sequence to the client");
 			else
-				shadow_client_linger_refused(peer, client->sockfd);
+				shadow_client_linger(peer, client->sockfd, TRUE);
 			return FALSE;
 		}
 	}
@@ -6128,7 +6136,7 @@ fail:
 		UpdateSubscriber = nullptr;
 	}
 
-	shadow_client_send_refusal(client, peer);
+	shadow_client_send_end_reason(client, peer);
 
 	/* however the client went, no key or button it held stays down on the shared desktop;
 	 * before the subsystem lets it go, which may take a while */

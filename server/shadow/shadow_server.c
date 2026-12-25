@@ -1628,8 +1628,20 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 		}
 	}
 
-	/* no new client, and a QUIC client is told at once (CONNECTION_CLOSE) */
-	listener->Close(listener);
+	/* The desktop's user logged off: the clients are told. Closing the listener ends every QUIC
+	 * connection, so that waits until they were told; nobody accepts a new client meanwhile. */
+	const UINT32 reason = shadow_subsystem_end_reason(server->subsystem);
+	if (reason != ERRINFO_SUCCESS)
+	{
+		WLog_INFO(TAG, "the server ends, its clients are told why: %s",
+		          freerdp_get_error_info_string(reason));
+		(void)InterlockedExchange(&server->endReason, WINPR_ASSERTING_INT_CAST(LONG, reason));
+	}
+	else
+	{
+		/* no new client, and a QUIC client is told at once (CONNECTION_CLOSE) */
+		listener->Close(listener);
+	}
 
 	/* Signal to the clients that server is being stopped and wait for them to disconnect, with
 	 * the subsystem they use still there. One that hangs (a connection that takes nothing more)
@@ -1642,6 +1654,8 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 	if (!gone)
 		WLog_WARN(TAG, "%" PRId32 " client(s) still there after %d ms, the sharing ends first",
 		          server->clientThreads, SHADOW_STOP_CLIENTS_MS);
+	if (reason != ERRINFO_SUCCESS)
+		listener->Close(listener);
 	shadow_subsystem_stop(server->subsystem);
 	if (!gone)
 		shadow_server_wait_clients(server, INFINITE);
