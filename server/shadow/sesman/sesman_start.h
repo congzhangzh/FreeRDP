@@ -24,6 +24,8 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+#include "sesman_brake.h"
+
 /* The shadow server runs in the user's own systemd manager, not as our child, so its end was not
  * seen: a server that could not start left the client waiting until the time was over. "systemd-run
  * --wait" stays as long as the unit runs and says how it ended. Its text tells apart:
@@ -71,8 +73,9 @@ void sesman_start_free(SesmanStart* start);
 typedef int (*SesmanStartConnect)(void* context);
 
 /* Starts the server with argv and waits up to seconds until connect gives its socket; -1 when the
- * time is over or, at once, when the server has ended before. reason says why. */
+ * time is over or, at once, when the server has ended before. reason says why. The brake says when
+ * a server may be started, and learns how that went. */
 int sesman_start_wait(char* const argv[], SesmanStartConnect connect, void* context, int seconds,
-                      char* reason, size_t size);
+                      SesmanBrake* brake, char* reason, size_t size);
 
 #endif /* FREERDP_SERVER_SHADOW_SESMAN_START_H */

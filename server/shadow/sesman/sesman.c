@@ -65,6 +65,7 @@
 #include <unistd.h>
 
 #include "sesman_bind.h"
+#include "sesman_brake.h"
 #include "sesman_env.h"
 #include "sesman_peer.h"
 #include "sesman_prestart.h"
@@ -96,7 +97,8 @@
 #define CR_TIMEOUT_S 10      /* to send it */
 #define SHADOW_TIMEOUT_S 120 /* for the shadow server to listen (GNOME may be starting) */
 #define GNOME_SESSION "/usr/bin/gnome-session"
-#define AUTOSTART_ROOT "/run/freerdp-sesman"
+#define RUN_DIR "/run/freerdp-sesman" /* ours, root's */
+#define AUTOSTART_ROOT RUN_DIR
 #define START_SESSION \
 	"systemctl --user mask --runtime --quiet gnome-software.service; exec " GNOME_SESSION
 #define USER_MAX 64
@@ -1115,7 +1117,12 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 
 	logmsg("starting the shadow server for %s", pw->pw_name);
 	char reason[256];
-	fd = sesman_start_wait(argv, connect_to_path, path, SHADOW_TIMEOUT_S, reason, sizeof(reason));
+	SesmanBrake brake;
+	(void)mkdir(RUN_DIR, 0755);
+	sesman_brake_open(&brake, RUN_DIR, pw->pw_uid);
+	fd = sesman_start_wait(argv, connect_to_path, path, SHADOW_TIMEOUT_S, &brake, reason,
+	                       sizeof(reason));
+	sesman_brake_close(&brake);
 	if (fd < 0)
 		logmsg("the shadow server of %s did not come up on %s: %s", pw->pw_name, path, reason);
 	return fd;

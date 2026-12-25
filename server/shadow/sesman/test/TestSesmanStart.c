@@ -61,7 +61,8 @@ static const Case cases[] = {
 	  "code=exited, status=255/EXCEPTION" },
 	{ "slow but good, 20 s", "printf '" UNIT "'; exec sleep 60", 20, 40, 1, 20, 21, NULL },
 	/* another connection started a server while ours ended */
-	{ "ended, a socket is there", "printf '" UNIT OVER "'", 0.001, 30, 1, 0, 1, NULL },
+	{ "ended, a socket is there", "printf '" UNIT "'; sleep 0.2; printf '" OVER "'", 0.1, 30, 1,
+	  0.1, 1, NULL },
 	/* the old unit is not gone yet: asked again, then up */
 	{ "started at the third try",
 	  "echo x >> \"$1\"; [ $(wc -l < \"$1\") -ge 3 ] || { printf '" THERE
@@ -85,7 +86,9 @@ static int run_case(const Case* c, const char* file)
 	char reason[256] = { 0 };
 	const double start = now();
 	double socket = (c->socket > 0) ? start + c->socket : 0;
-	const int fd = sesman_start_wait(argv, connect_from, &socket, c->limit, reason, sizeof(reason));
+	SesmanBrake brake = { .fd = -1 }; /* none here, see TestSesmanBrake */
+	const int fd =
+	    sesman_start_wait(argv, connect_from, &socket, c->limit, &brake, reason, sizeof(reason));
 	const double took = now() - start;
 
 	int ok = check("in or not", (fd >= 0) == c->in);

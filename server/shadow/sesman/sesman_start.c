@@ -166,7 +166,7 @@ static void sleep_ms(unsigned ms)
 }
 
 int sesman_start_wait(char* const argv[], SesmanStartConnect connect, void* context, int seconds,
-                      char* reason, size_t size)
+                      SesmanBrake* brake, char* reason, size_t size)
 {
 	SesmanStart start = { .out = -1, .state = SESMAN_START_NOT_STARTED };
 	const uint64_t end = now_ms() + ((uint64_t)seconds * 1000u);
@@ -181,6 +181,21 @@ int sesman_start_wait(char* const argv[], SesmanStartConnect connect, void* cont
 		if ((start.state == SESMAN_START_NOT_STARTED) &&
 		    ((tried == 0) || (now_ms() - tried >= TRY_AGAIN_MS)))
 		{
+			const SesmanBrakeState may = sesman_brake_state(brake);
+			/* also when it may start one: whoever had the lock before may have done it */
+			fd = connect(context);
+			if (fd >= 0)
+				break;
+			if (may == SESMAN_BRAKE_FAILED)
+			{
+				(void)snprintf(reason, size, "it ended at its start for another connection");
+				break;
+			}
+			if (may == SESMAN_BRAKE_WAIT)
+			{
+				sleep_ms(LOOK_MS);
+				continue;
+			}
 			sesman_start_free(&start);
 			tried = now_ms();
 			if (!sesman_start_run(&start, argv))
@@ -192,9 +207,14 @@ int sesman_start_wait(char* const argv[], SesmanStartConnect connect, void* cont
 		 * while ours ended */
 		fd = connect(context);
 		if (fd >= 0)
+		{
+			if (state == SESMAN_START_RUNS)
+				sesman_brake_result(brake, true);
 			break;
+		}
 		if (state == SESMAN_START_ENDED)
 		{
+			sesman_brake_result(brake, false);
 			sesman_start_reason(start.text, reason, size);
 			break;
 		}

@@ -79,6 +79,10 @@ come up on <socket>: code=exited, status=255/EXCEPTION`; the server's own words 
 user's journal, unit `freerdp-sesman-shadow`. The client gets none of them: it has not logged
 in yet.
 
+One connection per user starts a server at a time, and those that wait for it share its
+answer. After a start that failed this way, the next one for that user waits: 1 s, then 2, 4, 8,
+and 10 s at most, until one succeeds. A server that runs is reached without waiting.
+
 A session started this way has no seat, and polkit takes a session with no seat for a
 remote one: what a desktop on a seat may simply do asks for an administrator. GNOME
 Software refreshes and updates in the background, so it would bring password dialogs
