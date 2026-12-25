@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -136,6 +137,13 @@ void SdlContext::lostTick()
 {
 	if (!_lost)
 		return;
+	if (_lostRefused)
+	{
+		if (_lost->hideBox())
+			lostRedraw();
+		_lostShown.set();
+		return;
+	}
 	const bool took = _lost->takesInput();
 	if (!_lost->setState(_lostState))
 		return;
@@ -155,6 +163,12 @@ void SdlContext::lostTick()
 	}
 	else if (took && !takes && !_input.lostClosed())
 		WLog_Print(_log, WLOG_WARN, "lost: the lock keys could not be set");
+	/* what a new connection is told of the keyboard and the pointer was held back until now */
+	if (!takes && _lostNew.exchange(false))
+	{
+		_lostFocus = true;
+		_lostWake.set();
+	}
 	if (_panel)
 		_panel->setBlocked(takes);
 	if (std::exchange(_lostCursor, takes) != takes)
@@ -176,6 +190,18 @@ void SdlContext::lostRedraw()
 	}
 }
 
+void SdlContext::lostPress(Action action)
+{
+	{
+		/* the login that runs, never the connection it may just have made */
+		const std::scoped_lock lock(_lostLoginLock);
+		_lostAsked = action;
+		if (_lostLoginRuns && (action == Action::Stop))
+			std::ignore = freerdp_abort_connect_context(context());
+	}
+	_lostWake.set();
+}
+
 bool SdlContext::lostSettle(const sdl::lost::Result& result)
 {
 	switch (result.action)
@@ -184,8 +210,7 @@ bool SdlContext::lostSettle(const sdl::lost::Result& result)
 		case Action::Again:
 			WLog_Print(_log, WLOG_INFO, "lost: %s pressed",
 			           (result.action == Action::Stop) ? "Stop" : "Connect again");
-			_lostAsked = result.action;
-			_lostWake.set();
+			lostPress(result.action);
 			break;
 		case Action::Close:
 			WLog_Print(_log, WLOG_INFO, "lost: Close pressed");
@@ -271,10 +296,15 @@ static constexpr DWORD lostLookMs = 500;
 /* a picture may come in many pieces: not each is a look */
 static constexpr Uint64 lostSampleMs = 100;
 
+/* a new connection counts without a picture after this: a minimized window gets none */
+static constexpr Uint64 lostPictureMs = 5000;
+
 void SdlContext::lostBegin()
 {
 	_lostRules.reset();
+	_lostKnock.reset();
 	_lostKnown = false;
+	_lostLoginAt = 0;
 	_lostAsked = Action::None; /* pressed for the connection before */
 	lostRelease();
 	/* as without lines: who does not want to be connected again, and /control, which has nobody to
@@ -287,9 +317,14 @@ void SdlContext::lostBegin()
 #endif
 }
 
-HANDLE SdlContext::lostEvent() const
+DWORD SdlContext::lostEvents(HANDLE* handles, DWORD room) const
 {
-	return _lostWanted ? _lostWake.handle() : nullptr;
+	DWORD count = 0;
+	if (_lostWanted && (count < room))
+		handles[count++] = _lostWake.handle();
+	if (_lostKnock && (count < room))
+		handles[count++] = freerdp_knock_get_event(_lostKnock.get());
+	return count;
 }
 
 DWORD SdlContext::lostWait() const
@@ -297,7 +332,7 @@ DWORD SdlContext::lostWait() const
 	if (!_lostRules || (!_lostKnown && (client_lost_state(_lostRules.get()) == CLIENT_LOST_FINE)))
 		return INFINITE;
 	const DWORD wait = client_lost_wait(_lostRules.get(), SDL_GetTicks());
-	return _lostFront ? std::min(wait, lostLookMs) : wait;
+	return (_lostFront || (_lostLoginAt != 0)) ? std::min(wait, lostLookMs) : wait;
 }
 
 /* @return false when nothing can be said about the server */
@@ -322,116 +357,402 @@ void SdlContext::lostRelease()
 		WLog_Print(_log, WLOG_WARN, "lost: keys or buttons could not be let go of");
 }
 
-bool SdlContext::lostWatch()
+/* What happened since the last call, and what the rules ask for, but for a login: the caller's */
+UINT32 SdlContext::lostStep(Uint64 now)
 {
-	if (!_lostWanted)
-		return true;
-	_lostWake.clear();
-	const Uint64 now = SDL_GetTicks();
-	if (!_lostRules)
-	{
-		/* no desktop yet: a connection that fails now has its dialog */
-		if (!_lostUsable || !_lostPicture)
-			return true;
-		_lostRules.reset(client_lost_new(TRUE, client_lost_limit(context()->settings), now));
-		if (!_lostRules)
-			return true;
-		WLog_Print(_log, WLOG_DEBUG, "lost: the connection is watched");
-	}
 	auto* const rules = _lostRules.get();
-	const auto before = client_lost_state(rules);
-	if (!lostSample(now) && (before == CLIENT_LOST_FINE))
-		return true;
+	if (_lostKnock &&
+	    (WaitForSingleObject(freerdp_knock_get_event(_lostKnock.get()), 0) == WAIT_OBJECT_0))
+	{
+		const BOOL answered = freerdp_knock_answered(_lostKnock.get());
+		freerdp_knock_stop(_lostKnock.get());
+		if (answered)
+			_lostAnswered = now;
+		client_lost_knocked(rules, now, answered);
+	}
 	client_lost_front(rules, now, _lostFront);
-	if (lostAsked() == Action::Stop)
-		client_lost_stop(rules, now);
+	switch (lostAsked())
+	{
+		case Action::Stop:
+			client_lost_stop(rules, now);
+			break;
+		case Action::Again:
+			client_lost_again(rules, now);
+			break;
+		default:
+			break;
+	}
 
-	/* No new connection from here, so no knock for one: the old connection is asked in its place,
-	 * and wins or ends by itself. An answer that never comes also means no CLIENT_LOST_DO_LOGIN. */
 	const UINT32 todo = client_lost_step(rules, now);
-	if (((todo & (CLIENT_LOST_DO_ASK | CLIENT_LOST_DO_KNOCK)) != 0) &&
-	    !freerdp_ask_for_life(context()))
+	if (((todo & CLIENT_LOST_DO_ASK) != 0) && !freerdp_ask_for_life(context()))
 		WLog_Print(_log, WLOG_DEBUG, "lost: the server can't be asked");
+	if (((todo & CLIENT_LOST_DO_END_KNOCK) != 0) && _lostKnock)
+		freerdp_knock_stop(_lostKnock.get());
+	if ((todo & CLIENT_LOST_DO_KNOCK) != 0)
+	{
+		_lostAnswered = 0;
+		if (!_lostKnock)
+			_lostKnock.reset(freerdp_knock_new(context()->settings));
+		if (_lostKnock)
+			freerdp_knock_start(_lostKnock.get());
+		else
+			client_lost_knocked(rules, now, TRUE); /* a login will find out */
+	}
 	if ((todo & CLIENT_LOST_DO_RELEASE) != 0)
 		lostRelease();
+	return todo;
+}
 
-	const auto state = client_lost_state(rules);
-	if (state == before)
+/* The state, when it is another one than the last. @return false: no window can show it */
+bool SdlContext::lostSay()
+{
+	const auto state = client_lost_state(_lostRules.get());
+	if (state == _lostSaid)
 		return true;
+	const auto before = std::exchange(_lostSaid, state);
 	WLog_Print(_log, WLOG_INFO, "lost: %d after %d", static_cast<int>(state),
 	           static_cast<int>(before));
-	if (state == CLIENT_LOST_ENDED)
-		return lostStopped();
+	if (state != CLIENT_LOST_GONE)
+		_lostKnock.reset();
+	if ((state == CLIENT_LOST_BACK) && !_lostNew && (_lostAnswered != 0))
+		WLog_Print(_log, WLOG_INFO,
+		           "lost: the old connection was back %" PRIu64 " ms after the server",
+		           static_cast<uint64_t>(SDL_GetTicks() - _lostAnswered));
+	if (state != CLIENT_LOST_GONE)
+		_lostAnswered = 0;
 	if (!lostShow(state))
 	{
-		WLog_Print(_log, WLOG_WARN, "lost: no line can be shown, going on without");
-		lostRelease();
-		_lostRules.reset();
-		_lostWanted = false;
-		return true;
+		WLog_Print(_log, WLOG_WARN, "lost: no line can be shown");
+		return false;
 	}
 	if ((state != CLIENT_LOST_FINE) && (state != CLIENT_LOST_BACK))
 		_lostHeld = true;
 	return true;
 }
 
-bool SdlContext::lostClosed()
+SdlContext::LostNext SdlContext::lostWatch()
 {
-#if defined(SDL_CONTROL_TEST_HOOKS)
-	/* Stop pressed in the last moment: nobody hits it by hand */
-	if (_lostRules && std::getenv("FREERDP_SDL_LOST_STOP"))
-		_lostAsked = Action::Stop;
-#endif
-	if (!_lostRules || (lostAsked() != Action::Stop))
-		return false;
-	/* not seen by lostWatch() any more, and still a Stop: no new connection */
+	if (!_lostWanted)
+		return LostNext::Go;
+	_lostWake.clear();
+	if (_lostFocus.exchange(false))
+		freerdp_set_focus(context()->instance);
 	const Uint64 now = SDL_GetTicks();
-	client_lost_closed(_lostRules.get(), now);
-	client_lost_stop(_lostRules.get(), now);
-	WLog_Print(_log, WLOG_INFO, "lost: stopped as the connection ended");
-	return lostStopped();
+	if (!_lostRules)
+	{
+		/* no desktop yet: a connection that fails now has its dialog */
+		if (!_lostUsable || !_lostPicture)
+			return LostNext::Go;
+		_lostRules.reset(client_lost_new(freerdp_knock_possible(context()->settings),
+		                                 client_lost_limit(context()->settings), now));
+		if (!_lostRules)
+			return LostNext::Go;
+		_lostSaid = CLIENT_LOST_FINE;
+		WLog_Print(_log, WLOG_DEBUG, "lost: the connection is watched");
+	}
+	auto* const rules = _lostRules.get();
+	const bool known = lostSample(now);
+	if (_lostPicture)
+		client_lost_picture(rules);
+	if ((_lostLoginAt != 0) && (_lostPicture || (now - _lostLoginAt >= lostPictureMs)))
+	{
+		WLog_Print(
+		    _log, WLOG_INFO, "lost: connected again over %s, %s %" PRIu64 " ms after the login",
+		    context()->metrics ? context()->metrics->Transport : "?",
+		    _lostPicture ? "a picture" : "no picture", static_cast<uint64_t>(now - _lostLoginAt));
+		_lostLoginAt = 0;
+		_lostNew = true;
+		client_lost_login(rules, now, CLIENT_LOGIN_OK);
+	}
+	if (!known && (client_lost_state(rules) == CLIENT_LOST_FINE) && (_lostSaid == CLIENT_LOST_FINE))
+		return LostNext::Go;
+
+	const UINT32 todo = lostStep(now);
+	if (((todo & CLIENT_LOST_DO_LOGIN) != 0) || (client_lost_state(rules) == CLIENT_LOST_ENDED))
+		return lostReturn(todo);
+	if (!lostSay())
+	{
+		/* going on without lines: this connection ends by itself or comes back */
+		lostRelease();
+		_lostRules.reset();
+		_lostKnock.reset();
+		_lostWanted = false;
+	}
+	return LostNext::Go;
 }
 
-/* The user pressed Stop, or it was tried for long enough. Until the user decides: Connect again
- * (@return false), or Close, which ends the app */
-bool SdlContext::lostStopped()
+SdlContext::LostNext SdlContext::lostClosed()
 {
-	/* The old connection ends at once, and before Close can be pressed: a line that comes back must
-	 * not bring the old session back under "Could not connect again". The picture stays. */
-	if (!freerdp_disconnect_before_reconnect_context(context()))
+	if (!_lostRules || lostLeaving())
+		return LostNext::Plain;
+	auto* const rules = _lostRules.get();
+	const Uint64 now = SDL_GetTicks();
+#if defined(SDL_CONTROL_TEST_HOOKS)
+	/* Stop pressed in the last moment: nobody hits it by hand */
+	if (std::getenv("FREERDP_SDL_LOST_STOP"))
+		_lostAsked = Action::Stop;
+#endif
+	if (lostAsked() == Action::Stop)
 	{
-		if (freerdp_shall_disconnect_context(context()))
-			return true;
-		WLog_Print(_log, WLOG_WARN, "lost: the old connection did not end cleanly");
+		/* not seen by lostWatch() any more, and still a Stop: no new connection */
+		_lostLoginAt = 0;
+		client_lost_closed(rules, now);
+		client_lost_stop(rules, now);
+		WLog_Print(_log, WLOG_INFO, "lost: stopped as the connection ended");
 	}
-	if (!lostShow(CLIENT_LOST_ENDED))
+	else if (std::exchange(_lostLoginAt, 0) != 0)
 	{
-		/* nobody can be asked: it ends, as after the last try without lines */
-		WLog_Print(_log, WLOG_WARN, "lost: no line can be shown, the session ends");
-		std::ignore = freerdp_abort_connect_context(context());
-		return true;
+		/* the server took the login and refused the session, or the line broke again */
+		if (lostRefusal(now))
+			return lostEnd();
 	}
-	_lostHeld = true;
+	else
+	{
+		/* somebody wanted it, or it would end like this again */
+		if (!client_auto_reconnect_allowed(context()->instance))
+			return LostNext::Plain;
+		client_lost_closed(rules, now);
+	}
+	return lostReturn(0);
+}
 
-	const HANDLE events[] = { freerdp_abort_event(context()), _lostWake.handle() };
-	while (!freerdp_shall_disconnect_context(context()))
+/* The user closes the app, or it ends. Asked for beside the abort event: that is also set to end a
+ * login, and freerdp_reconnect() takes it back. */
+bool SdlContext::lostLeaving() const
+{
+	return _stopRequested || _joining;
+}
+
+/* A connection or a login ended with an abort: it is taken back, or a new one fails at once.
+ * @param cancelled the user ended the login, not the app
+ * @return false when the app is to end: an abort for that is never taken back */
+bool SdlContext::lostTakeBack(bool cancelled)
+{
+	if (freerdp_get_last_error(context()) == FREERDP_ERROR_CONNECT_CANCELLED)
 	{
-		if (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) == WAIT_FAILED)
-			return true;
-		_lostWake.clear();
-		if (lostAsked() == Action::Again)
+		if (!cancelled)
 			return false;
+		freerdp_set_last_error(context(), FREERDP_ERROR_SUCCESS);
 	}
-	return true;
+	std::ignore = ResetEvent(freerdp_abort_event(context()));
+	/* only now: each of them sets its mark first, then the event */
+	if (!lostLeaving())
+		return true;
+	std::ignore = freerdp_abort_connect_context(context());
+	return false;
+}
+
+/* A login failed. @return true when it must not be tried again */
+bool SdlContext::lostRefusal(Uint64 now)
+{
+	const auto error = freerdp_get_last_error(context());
+	WLog_Print(_log, WLOG_INFO, "lost: the login failed: %s", freerdp_get_last_error_name(error));
+	if (loginCertDeclined())
+	{
+		/* as Stop: no login by itself, Connect again asks again */
+		WLog_Print(_log, WLOG_INFO, "lost: the certificate was declined");
+		client_lost_login(_lostRules.get(), now, CLIENT_LOGIN_REFUSED);
+		return false;
+	}
+	const auto result = client_auto_reconnect_result(context()->instance);
+	/* the user said no, to the question for a password for example: as Stop too */
+	if ((result == CLIENT_LOGIN_REFUSED) && (error != FREERDP_ERROR_CONNECT_CANCELLED))
+		return true;
+	client_lost_login(_lostRules.get(), now, result);
+	return false;
+}
+
+/* freerdp_reconnect() takes back an abort twice, at its begin and when the old connection is down:
+ * a Stop, or the end of the app, from before that would be forgotten until the login has ended by
+ * itself. So it is said again until then, on SDL's timer thread: the window's may wait in join().
+ */
+Uint32 SdlContext::lostInsist(void* userdata, SDL_TimerID /* id */, Uint32 interval)
+{
+	auto* const sdl = static_cast<SdlContext*>(userdata);
+	const std::scoped_lock lock(sdl->_lostLoginLock);
+	if (!sdl->_lostLoginRuns)
+		return 0;
+	if (((sdl->_lostAsked == Action::Stop) || sdl->lostLeaving()) &&
+	    !freerdp_shall_disconnect_context(sdl->context()))
+		std::ignore = freerdp_abort_connect_context(sdl->context());
+	return interval;
+}
+
+#if defined(SDL_CONTROL_TEST_HOOKS)
+/* FREERDP_SDL_LOST_LOGIN="0,50,200c": Stop so many ms after the first, second... login began; c:
+ * the app is closed. Nobody hits these moments by hand. An odd interval closes */
+Uint32 SdlContext::lostTestLogin(void* userdata, SDL_TimerID /* id */, Uint32 interval)
+{
+	auto* const sdl = static_cast<SdlContext*>(userdata);
+	const bool closes = (interval % 2) != 0;
+	WLog_Print(sdl->_log, WLOG_INFO, "lost: test: %s during the login", closes ? "Close" : "Stop");
+	if (closes)
+		std::ignore = sdl->abortConnect();
+	else
+		sdl->lostPress(Action::Stop);
+	return 0;
+}
+
+static std::optional<Uint32> lostTestDue()
+{
+	static const char* todo = std::getenv("FREERDP_SDL_LOST_LOGIN");
+	char* rest = nullptr;
+	const auto ms = todo ? static_cast<Uint32>(std::strtoul(todo, &rest, 10)) : 0;
+	if (!todo || (rest == todo))
+		return {};
+	const bool closes = *rest == 'c';
+	rest += closes ? 1 : 0;
+	todo = (*rest == ',') ? rest + 1 : rest;
+	return (ms / 2 * 2) + (closes ? 1 : 0);
+}
+#endif
+
+SdlContext::LostLogin SdlContext::lostLogin()
+{
+	auto* const instance = context()->instance;
+	{
+		const std::scoped_lock lock(_lostLoginLock);
+		if (_lostAsked == Action::Stop)
+			return LostLogin::Failed; /* the next step takes it */
+		_lostLoginRuns = true;
+	}
+	_lostPicture = false;
+	_lostKnown = false;
+	setLoginCertDeclined(false);
+	/* the panel closes, the button is there again afterwards */
+	sessionChanged();
+	const Uint64 begin = SDL_GetTicks();
+	WLog_Print(_log, WLOG_INFO, "lost: logging in, %" PRIu64 " ms after the server answered",
+	           static_cast<uint64_t>((_lostAnswered != 0) ? begin - _lostAnswered : 0));
+	const auto insist = SDL_AddTimer(20, lostInsist, this);
+	if (insist == 0)
+		WLog_Print(_log, WLOG_WARN, "lost: Stop may have to wait for the login's end");
+#if defined(SDL_CONTROL_TEST_HOOKS)
+	if (const auto due = lostTestDue())
+	{
+		if (*due < 2)
+			std::ignore = lostTestLogin(this, 0, *due);
+		else
+			std::ignore = SDL_AddTimer(*due, lostTestLogin, this);
+	}
+#endif
+	const bool there = freerdp_reconnect(instance);
+	{
+		const std::scoped_lock lock(_lostLoginLock);
+		_lostLoginRuns = false;
+	}
+	std::ignore = SDL_RemoveTimer(insist);
+
+	const Uint64 now = SDL_GetTicks();
+	if (lostLeaving())
+	{
+		std::ignore = freerdp_abort_connect_context(context());
+		return LostLogin::There;
+	}
+	if (_lostAsked == Action::Stop)
+	{
+		std::ignore = lostAsked();
+		client_lost_stop(_lostRules.get(), now);
+		WLog_Print(_log, WLOG_INFO, "lost: the login was stopped after %" PRIu64 " ms",
+		           static_cast<uint64_t>(now - begin));
+		return LostLogin::Failed;
+	}
+	if (there)
+	{
+		_lostLoginAt = now;
+		return LostLogin::There;
+	}
+	return lostRefusal(now) ? LostLogin::Refused : LostLogin::Failed;
+}
+
+/* The line goes, the picture stays dark: a window says why. Drawn before the session ends, nothing
+ * is after that. */
+SdlContext::LostNext SdlContext::lostEnd()
+{
+	_lostShown.clear();
+	_lostRefused = true;
+	const HANDLE events[] = { _lostShown.handle(), freerdp_abort_event(context()) };
+	/* the server's own end of the connection may have set the abort: nothing is drawn then */
+	_lostReturning = true;
+	if (lostTakeBack(false) && sdl_push_user_event(SDL_EVENT_USER_LOST) &&
+	    (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 1000) != WAIT_OBJECT_0))
+		WLog_Print(_log, WLOG_WARN, "lost: the line may still be there");
+	_lostReturning = false;
+	return LostNext::Refused;
+}
+
+SdlContext::LostNext SdlContext::lostReturn(UINT32 todo)
+{
+	_lostReturning = true;
+	const auto next = lostConnect(todo);
+	_lostReturning = false;
+	return next;
+}
+
+/* There is no connection, or it is given up here: until there is a new one, or the end */
+SdlContext::LostNext SdlContext::lostConnect(UINT32 todo)
+{
+	auto* const rules = _lostRules.get();
+	if (!lostTakeBack(false))
+		return LostNext::Go;
+	while (true)
+	{
+		if ((todo & CLIENT_LOST_DO_LOGIN) != 0)
+		{
+			/* the old connection is closed first */
+			switch (lostLogin())
+			{
+				case LostLogin::There:
+					return LostNext::Go;
+				case LostLogin::Refused:
+					return lostEnd();
+				default:
+					break;
+			}
+			if (!lostTakeBack(true))
+				return LostNext::Go;
+		}
+
+		const bool ended = client_lost_state(rules) == CLIENT_LOST_ENDED;
+		if (ended && (_lostSaid != CLIENT_LOST_ENDED))
+		{
+			/* What is left of a connection ends at once, and before Close can be pressed: a line
+			 * that comes back must not bring a session back under "Could not connect again". The
+			 * picture stays. */
+			if (!freerdp_disconnect_before_reconnect_context(context()))
+				WLog_Print(_log, WLOG_WARN, "lost: the old connection did not end cleanly");
+			if (!lostTakeBack(false))
+				return LostNext::Go;
+		}
+		if (!lostSay())
+		{
+			if (!ended)
+				return LostNext::Plain;
+			/* nobody can be asked: it ends, as after the last try without lines */
+			std::ignore = freerdp_abort_connect_context(context());
+			return LostNext::Go;
+		}
+
+		HANDLE events[4] = { freerdp_abort_event(context()) };
+		const DWORD count = 1 + lostEvents(&events[1], ARRAYSIZE(events) - 1);
+		const DWORD status =
+		    WaitForMultipleObjects(count, events, FALSE, client_lost_wait(rules, SDL_GetTicks()));
+		if (status == WAIT_FAILED)
+			std::ignore = freerdp_abort_connect_context(context());
+		if (freerdp_shall_disconnect_context(context()))
+			return LostNext::Go;
+		_lostWake.clear();
+		todo = lostStep(SDL_GetTicks());
+	}
 }
 
 void SdlContext::lostOver()
 {
 	/* Nothing typed under a line may arrive in a later session: held until that one is there */
-	if (_lostRules && (client_lost_state(_lostRules.get()) != CLIENT_LOST_FINE) &&
-	    !lostShow(CLIENT_LOST_FINE))
+	if (_lostRules && (_lostSaid != CLIENT_LOST_FINE) && !lostShow(CLIENT_LOST_FINE))
 		WLog_Print(_log, WLOG_WARN, "lost: the line could not be taken away");
 	_lostRules.reset();
+	_lostKnock.reset();
 	_lostWanted = false;
 	_lostPicture = false;
 }

@@ -296,6 +296,26 @@ static int notUsable()
 	return 0;
 }
 
+/* A refused login: a window says why. The box goes, the picture stays dark, and what is typed or
+ * clicked there still goes nowhere */
+static int refused()
+{
+	Line line;
+	CHECK(!line.hideBox());
+	CHECK(line.setState(CLIENT_LOST_GONE) && line.visible() && (line.buttons().size() == 1));
+	line.layout(window(1280.0F), font(1.0F));
+	const auto stop = line.buttons()[0].rect;
+	CHECK(line.press(Line::leftButton, stop.x + 1.0F, stop.y + 1.0F).taken);
+	CHECK(line.hideBox() && !line.hideBox());
+	CHECK(!line.visible() && line.darker() && line.takesInput() && line.buttons().empty());
+	const auto up = line.release(Line::leftButton, stop.x + 1.0F, stop.y + 1.0F);
+	CHECK(up.taken && (up.action == Action::None));
+	CHECK(line.key(Key::Next, false, 0).taken);
+	CHECK(line.key(Key::Press, false, 5000).action == Action::None);
+	CHECK(line.setState(CLIENT_LOST_QUIET) && line.visible());
+	return 0;
+}
+
 /* the round button can't be pressed under a line, so it doesn't light up either */
 static int roundButton()
 {
@@ -348,7 +368,7 @@ int TestSDLLost(int argc, char* argv[])
 	(void)argc;
 	(void)argv;
 	for (const auto test : { words, places, mouse, stopByKeys, backTakesNothing, onePressOneThing,
-	                         notUsable, roundButton, heldModifiers })
+	                         notUsable, refused, roundButton, heldModifiers })
 	{
 		const int rc = test();
 		if (rc != 0)
@@ -356,6 +376,6 @@ int TestSDLLost(int argc, char* argv[])
 	}
 	(void)printf(
 	    "lost: words, places, mouse, Stop by keys, back takes nothing, one press, no font, "
-	    "round button, held modifiers\n");
+	    "refused, round button, held modifiers\n");
 	return 0;
 }

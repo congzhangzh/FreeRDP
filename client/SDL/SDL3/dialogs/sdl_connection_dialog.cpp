@@ -86,6 +86,17 @@ bool SDLConnectionDialog::showError(const char* fmt, ...)
 	return setTimer();
 }
 
+bool SDLConnectionDialog::showErrorStays(const char* fmt, ...)
+{
+	va_list ap = {};
+	va_start(ap, fmt);
+	auto rc = show(SdlConnectionDialogWrapper::MSG_ERROR, fmt, ap);
+	va_end(ap);
+	if (!rc)
+		return rc;
+	return setTimer(0);
+}
+
 /* how long a notice stays when nobody closes it */
 static const Uint32 noticeMS = 15000;
 
@@ -474,15 +485,18 @@ bool SDLConnectionDialog::setTimer(Uint32 timeoutMS)
 	std::scoped_lock lock(_mux);
 	resetTimer();
 
-	_timer = SDL_AddTimer(timeoutMS, &SDLConnectionDialog::timeout, this);
+	/* 0: running until its button is pressed */
+	if (timeoutMS > 0)
+		_timer = SDL_AddTimer(timeoutMS, &SDLConnectionDialog::timeout, this);
 	_running = true;
 	return true;
 }
 
 void SDLConnectionDialog::resetTimer()
 {
-	if (_running)
+	if (_running && (_timer != 0))
 		SDL_RemoveTimer(_timer);
+	_timer = 0;
 	_running = false;
 }
 

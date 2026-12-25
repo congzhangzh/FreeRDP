@@ -393,6 +393,7 @@ int SdlContext::join()
 {
 	/* We do not want to use freerdp_abort_connect_context here.
 	 * It would change the exit code and we do not want that. */
+	_joining = true;
 	HANDLE event = freerdp_abort_event(context());
 	if (!SetEvent(event))
 		return -1;
@@ -436,7 +437,7 @@ bool SdlContext::shallAbort(bool ignoreDialogs)
 		const sdl::stall::Step step("waiting for the session's lock");
 		lock.lock();
 	}
-	if (freerdp_shall_disconnect_context(context()))
+	if (freerdp_shall_disconnect_context(context()) && (!_lostReturning || lostLeaving()))
 	{
 		if (ignoreDialogs)
 			return true;
@@ -1920,14 +1921,21 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 					           exit_code);
 				/* /control: the reason goes to the door, no dialog waits for a click */
 				if (!_control)
-					getDialog().showError(sdl::not_asked::withDetail(
+				{
+					const auto text = sdl::not_asked::withDetail(
 					    notAskedText,
 					    sdl::refused_login::message(
 					        exit_code,
 					        sdl::session_end::dialogText(
 					            exit_code,
 					            freerdp_settings_get_string(settings, FreeRDP_GfxCodecStrictReason),
-					            error_msg))));
+					            error_msg)));
+					/* nobody may be there when a session that ran for hours ends like this */
+					if (_lostRefused)
+						getDialog().showErrorStays(text);
+					else
+						getDialog().showError(text);
+				}
 				else
 					showError = false;
 			}
@@ -2101,9 +2109,7 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 		if (tick && (nCount < ARRAYSIZE(handles)))
 			handles[nCount++] = tick;
 
-		const HANDLE lost = lostEvent();
-		if (lost && (nCount < ARRAYSIZE(handles)))
-			handles[nCount++] = lost;
+		nCount += lostEvents(&handles[nCount], static_cast<DWORD>(ARRAYSIZE(handles)) - nCount);
 
 		const DWORD status = WaitForMultipleObjects(nCount, handles, FALSE, lostWait());
 		_overlay.sessionTick(context());
@@ -2115,12 +2121,15 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 		}
 
 		const bool there = (status == WAIT_TIMEOUT) || freerdp_check_event_handles(context());
-		if (there ? !lostWatch() : !lostClosed())
+		const auto next = there ? lostWatch() : lostClosed();
+		if (next != LostNext::Go)
 		{
-			lostOver();
+			const bool plain = next == LostNext::Plain;
+			if (plain)
+				lostOver();
 			/* the line broke: the panel closes, the button is there again afterwards */
 			sessionChanged();
-			if (client_auto_reconnect(instance))
+			if (plain && client_auto_reconnect(instance))
 			{
 				setLoginCertDeclined(false);
 				setNotAsked(sdl::not_asked::Question::None);
@@ -2211,6 +2220,7 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 		free(msg);
 	}
 
+	_lostKnock.reset();
 	freerdp_disconnect(instance);
 
 	return exit_code;

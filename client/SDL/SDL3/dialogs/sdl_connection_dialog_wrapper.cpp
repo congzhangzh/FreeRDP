@@ -178,6 +178,11 @@ void SdlConnectionDialogWrapper::showError(const std::string& error)
 	show(MSG_ERROR, error);
 }
 
+void SdlConnectionDialogWrapper::showErrorStays(const std::string& error)
+{
+	show(MSG_ERROR_STAYS, error);
+}
+
 void SdlConnectionDialogWrapper::show(SdlConnectionDialogWrapper::MsgType type,
                                       const std::string& msg)
 {
@@ -236,6 +241,16 @@ void SdlConnectionDialogWrapper::handleShow()
 					{
 						WLog_Print(_log, WLOG_ERROR, "%s", arg.message().c_str());
 						told.emplace_back(arg.type(), arg.message());
+					}
+					break;
+				case SdlConnectionDialogWrapper::MSG_ERROR_STAYS:
+					if (_connection_dialog)
+						std::ignore =
+						    _connection_dialog->showErrorStays("%s", arg.message().c_str());
+					else
+					{
+						WLog_Print(_log, WLOG_ERROR, "%s", arg.message().c_str());
+						told.emplace_back(MSG_ERROR, arg.message());
 					}
 					break;
 				case SdlConnectionDialogWrapper::MSG_NOTICE:

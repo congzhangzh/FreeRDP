@@ -103,6 +103,7 @@ namespace sdl::lost
 		if (state == _state)
 			return false;
 		_state = state;
+		_hidden = false;
 		/* what was begun on the old buttons never ends on the new ones */
 		_armed = none;
 		_hover = none;
@@ -126,7 +127,19 @@ namespace sdl::lost
 
 	bool Line::visible() const
 	{
-		return _state != CLIENT_LOST_FINE;
+		return (_state != CLIENT_LOST_FINE) && !_hidden;
+	}
+
+	bool Line::hideBox()
+	{
+		if (!visible())
+			return false;
+		_hidden = true;
+		_armed = none;
+		_hover = none;
+		_chosen = none;
+		_buttons.clear();
+		return true;
 	}
 
 	bool Line::darker() const
@@ -136,7 +149,7 @@ namespace sdl::lost
 
 	bool Line::takesInput() const
 	{
-		return visible() && (_state != CLIENT_LOST_BACK);
+		return (_state != CLIENT_LOST_FINE) && (_state != CLIENT_LOST_BACK);
 	}
 
 	void Line::layout(const Frame& frame, const Measure& measure)

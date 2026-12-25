@@ -156,17 +156,20 @@ class SdlContext
 	/** The session's thread. A connection begins: whether it is watched, and from its first picture
 	 * on a silent server shows as a line */
 	void lostBegin();
-	/** The session's thread, for its wait: the event that ends it, how long it may take */
-	[[nodiscard]] HANDLE lostEvent() const;
+	/** The session's thread, for its wait: the events that end it, how long it may take */
+	[[nodiscard]] DWORD lostEvents(HANDLE* handles, DWORD room) const;
 	[[nodiscard]] DWORD lostWait() const;
-	/** The session's thread, after its wait, as long as the connection is there.
-	 * @return false when the user stopped it and pressed Connect again: the connection has been
-	 * ended here, a new one is to be made */
-	[[nodiscard]] bool lostWatch();
-	/** The session's thread: the connection ended by itself.
-	 * @return as lostWatch(): false, and a new one is to be made; true when the user had pressed
-	 * Stop and then Close */
-	[[nodiscard]] bool lostClosed();
+	enum class LostNext
+	{
+		Go,     /**< there is a connection, or the app ends: freerdp_shall_disconnect_context() */
+		Plain,  /**< there is none; what follows is the same as without lines */
+		Refused /**< a login that is never tried again: the session ends, a window says why */
+	};
+	/** The session's thread, after its wait, as long as the connection is there. When that is given
+	 * up, this returns with a new one, or when the user or the server ended it */
+	[[nodiscard]] LostNext lostWatch();
+	/** The session's thread: the connection ended by itself. As lostWatch() */
+	[[nodiscard]] LostNext lostClosed();
 	/** The session's thread: the connection is over, what follows is not the lines'. Input that is
 	 * held stays held until lostBegin() */
 	void lostOver();
@@ -580,6 +583,7 @@ class SdlContext
 	std::atomic<bool> _rdpThreadRunning = false;
 	/* set by requestStop(), from a signal handler too: never cleared */
 	mutable std::atomic<bool> _stopRequested = false;
+	std::atomic<bool> _joining = false; /**< the app ends: the session's thread is waited for */
 	SDL_PixelFormat _sdlPixelFormat = SDL_PIXELFORMAT_UNKNOWN;
 
 	CriticalSection _critical;
@@ -782,6 +786,14 @@ class SdlContext
 	SDL_TimerID _lostTimer = 0;          /**< only in test builds */
 	std::atomic<bool> _lostFront = true; /**< a window of the session has the keyboard */
 	WinPREvent _lostWake;                /**< there is news for lostWatch() */
+	std::mutex _lostLoginLock;           /**< of a Stop against the login it ends */
+	bool _lostLoginRuns = false;
+	/** An abort is not the app's end now: it is taken back, a new connection may follow */
+	std::atomic<bool> _lostReturning = false;
+	std::atomic<bool> _lostRefused = false;
+	WinPREvent _lostShown;                /**< the refusal's dark picture was drawn */
+	std::atomic<bool> _lostNew = false;   /**< it is a new connection that is shown as back */
+	std::atomic<bool> _lostFocus = false; /**< that one is to be told the keyboard's state */
 	/* the session thread's */
 	struct LostDeleter
 	{
@@ -791,6 +803,17 @@ class SdlContext
 		}
 	};
 	std::unique_ptr<CLIENT_LOST, LostDeleter> _lostRules; /**< none: nothing is watched */
+	struct KnockDeleter
+	{
+		void operator()(rdpKnock* knock) const
+		{
+			freerdp_knock_free(knock);
+		}
+	};
+	std::unique_ptr<rdpKnock, KnockDeleter> _lostKnock; /**< while the connection is lost */
+	CLIENT_LOST_STATE _lostSaid = CLIENT_LOST_FINE;
+	Uint64 _lostAnswered = 0; /**< when the server answered a knock, 0: not yet */
+	Uint64 _lostLoginAt = 0;  /**< of a login that worked and has shown no picture, 0: none */
 	bool _lostWanted = false;
 	bool _lostHeld = false;  /**< a line was shown since the input was let go of */
 	bool _lostKnown = false; /**< the connection gives signs of life that can be read */
@@ -798,7 +821,26 @@ class SdlContext
 	[[nodiscard]] bool lostSample(Uint64 now);
 	void lostRelease();
 	std::atomic<bool> _lostPicture = false; /**< this connection has shown one */
-	[[nodiscard]] bool lostStopped();
+	enum class LostLogin
+	{
+		There,
+		Refused,
+		Failed /**< or stopped */
+	};
+	[[nodiscard]] bool lostLeaving() const;
+	[[nodiscard]] bool lostTakeBack(bool cancelled);
+	[[nodiscard]] UINT32 lostStep(Uint64 now);
+	[[nodiscard]] bool lostSay();
+	[[nodiscard]] bool lostRefusal(Uint64 now);
+	[[nodiscard]] LostLogin lostLogin();
+	void lostPress(sdl::lost::Action action);
+	static Uint32 lostInsist(void* userdata, SDL_TimerID id, Uint32 interval);
+#if defined(SDL_CONTROL_TEST_HOOKS)
+	static Uint32 lostTestLogin(void* userdata, SDL_TimerID id, Uint32 interval);
+#endif
+	[[nodiscard]] LostNext lostReturn(UINT32 todo);
+	[[nodiscard]] LostNext lostConnect(UINT32 todo);
+	[[nodiscard]] LostNext lostEnd();
 	void lostCreate();
 	void lostWindows();
 	void lostRedraw();

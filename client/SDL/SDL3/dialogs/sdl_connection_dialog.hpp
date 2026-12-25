@@ -50,6 +50,9 @@ class SDLConnectionDialog : public SdlWidgetList
 	[[nodiscard]] bool showWarn(WINPR_FORMAT_ARG const char* fmt, ...);
 	WINPR_ATTR_FORMAT_ARG(2, 3)
 	[[nodiscard]] bool showError(WINPR_FORMAT_ARG const char* fmt, ...);
+	/** as showError(), until the user closes it */
+	WINPR_ATTR_FORMAT_ARG(2, 3)
+	[[nodiscard]] bool showErrorStays(WINPR_FORMAT_ARG const char* fmt, ...);
 	WINPR_ATTR_FORMAT_ARG(2, 3)
 	[[nodiscard]] bool showNotice(WINPR_FORMAT_ARG const char* fmt, ...);
 

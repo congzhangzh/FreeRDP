@@ -84,6 +84,9 @@ namespace sdl::lost
 		bool setState(CLIENT_LOST_STATE state);
 		[[nodiscard]] CLIENT_LOST_STATE state() const;
 		[[nodiscard]] bool visible() const;
+		/** Another window says what happened: the box is gone, the picture stays dark and nothing
+		 * is taken from it. @return true when it is to be drawn again */
+		bool hideBox();
 		/** the picture under the line is to be darker */
 		[[nodiscard]] bool darker() const;
 		/** All of keyboard, mouse and touch is held back, not only what is on the box */
@@ -124,6 +127,7 @@ namespace sdl::lost
 
 		bool _usable = true;
 		CLIENT_LOST_STATE _state = CLIENT_LOST_FINE;
+		bool _hidden = false;
 		Rect _box;
 		Rect _place;
 		float _lineHeight = 0.0F;
