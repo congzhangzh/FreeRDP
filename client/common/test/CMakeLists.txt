@@ -20,7 +20,7 @@ set(${MODULE_PREFIX}_TESTS
     TestClientCliprdrDownload.c
 )
 if(BUILD_TESTING_INTERNAL)
-  list(APPEND ${MODULE_PREFIX}_TESTS TestClientTouch.c)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestClientTouch.c TestClientPointerPlace.c)
 endif()
 
 set(FUZZERS TestFuzzClientRdpFile.c)

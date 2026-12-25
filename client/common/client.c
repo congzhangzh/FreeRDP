@@ -2529,6 +2529,26 @@ static bool button_pressed(const rdpClientContext* cctx)
 	return false;
 }
 
+/* The pointer's place goes out with 16 bits a coordinate. One beside the desktop is at its edge:
+ * cast, a place left of it or above it came out at the far right or bottom. */
+WINPR_ATTR_NODISCARD
+static INT32 pointer_coordinate(INT64 value)
+{
+	if (value < 0)
+		return 0;
+	if (value > UINT16_MAX)
+		return UINT16_MAX;
+	return (INT32)value;
+}
+
+static void pointer_place(rdpClientContext* cctx, BOOL relative, INT32 x, INT32 y)
+{
+	WINPR_ASSERT(cctx);
+
+	cctx->lastX = pointer_coordinate(relative ? (INT64)cctx->lastX + x : x);
+	cctx->lastY = pointer_coordinate(relative ? (INT64)cctx->lastY + y : y);
+}
+
 BOOL freerdp_client_send_button_event(rdpClientContext* cctx, BOOL relative, UINT16 mflags, INT32 x,
                                       INT32 y)
 {
@@ -2595,17 +2615,9 @@ BOOL freerdp_client_send_button_event(rdpClientContext* cctx, BOOL relative, UIN
 
 	if (!handled)
 	{
+		pointer_place(cctx, relative, x, y);
 		if (relative)
-		{
-			cctx->lastX += x;
-			cctx->lastY += y;
 			WLog_WARN(TAG, "Relative mouse input channel not available, sending absolute!");
-		}
-		else
-		{
-			cctx->lastX = x;
-			cctx->lastY = y;
-		}
 		return freerdp_input_send_mouse_event(cctx->context.input, mflags, (UINT16)cctx->lastX,
 		                                      (UINT16)cctx->lastY);
 	}
@@ -2662,17 +2674,9 @@ BOOL freerdp_client_send_extended_button_event(rdpClientContext* cctx, BOOL rela
 
 	if (!handled)
 	{
+		pointer_place(cctx, relative, x, y);
 		if (relative)
-		{
-			cctx->lastX += x;
-			cctx->lastY += y;
 			WLog_WARN(TAG, "Relative mouse input channel not available, sending absolute!");
-		}
-		else
-		{
-			cctx->lastX = x;
-			cctx->lastY = y;
-		}
 		freerdp_input_send_extended_mouse_event(cctx->context.input, mflags, (UINT16)cctx->lastX,
 		                                        (UINT16)cctx->lastY);
 	}
