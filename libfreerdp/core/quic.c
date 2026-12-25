@@ -88,6 +88,8 @@
 #define QUIC_STOOD_STILL (3ULL * NGTCP2_SECONDS)
 #define QUIC_KEEP_ALIVE (10ULL * NGTCP2_SECONDS) /* RDP sessions sit idle; keep NAT bindings */
 #define QUIC_CLOSE_LINGER_MS 2000 /* after Close(): wait this long for the last bytes' ACKs */
+/* but not when what was sent before has had no answer for this long: no ACK will come */
+#define QUIC_UNANSWERED (3ULL * NGTCP2_SECONDS)
 #define QUIC_WT_SIDE 4 /* WebTransport: our small streams (control, QPACK x2, the answer) */
 #define H3_STREAM_CREATION_ERROR 0x0103
 
@@ -188,6 +190,9 @@ struct rdp_quic_conn
 	UINT64 txEnd;
 	UINT64 rxPackets; /* from the peer, without those that ngtcp2 discarded */
 	BOOL ask;         /* a PING is wanted (quic_conn_ask) */
+	/* the I/O thread's: since when (ns) something sent waits for an answer and nothing has come
+	 * from the peer, 0: nothing waits. An idle connection is silent too, and nothing waits there */
+	UINT64 unanswered;
 
 	X509* cert;
 	STACK_OF(X509) * chain;
@@ -1738,6 +1743,8 @@ static BOOL quic_conn_read(quicEngine* e, rdpQuicConn* c, const struct sockaddr*
 		EnterCriticalSection(&c->lock);
 		memcpy(&c->remote, from, (size_t)fromLen); /* follows the client on migration */
 		c->remoteLen = fromLen;
+		if (c->rxPackets != info.pkt_recv)
+			c->unanswered = 0;
 		c->rxPackets = info.pkt_recv;
 		LeaveCriticalSection(&c->lock);
 		return TRUE;
@@ -2381,7 +2388,9 @@ static DWORD quic_engine_service(quicEngine* e)
 			{
 				if (c->closeDeadline == 0)
 					c->closeDeadline = GetTickCount64() + QUIC_CLOSE_LINGER_MS;
-				if (drained || (GetTickCount64() >= c->closeDeadline))
+				const BOOL silent =
+				    (c->unanswered != 0) && (now - c->unanswered >= QUIC_UNANSWERED);
+				if (drained || silent || (GetTickCount64() >= c->closeDeadline))
 				{
 					quic_conn_send_close(e, c, 0);
 					quic_conn_set_closed(c);
@@ -2398,6 +2407,13 @@ static DWORD quic_engine_service(quicEngine* e)
 				quic_conn_set_closed_why(c, "QUIC: sending failed");
 				continue;
 			}
+
+			ngtcp2_conn_info info = WINPR_C_ARRAY_INIT;
+			ngtcp2_conn_get_conn_info2(c->conn, &info);
+			if (info.bytes_in_flight == 0)
+				c->unanswered = 0;
+			else if (c->unanswered == 0)
+				c->unanswered = now;
 
 			if (e->server)
 			{

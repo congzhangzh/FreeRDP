@@ -285,6 +285,7 @@ typedef struct
 	SOCKET back;
 	volatile LONG cut;
 	volatile LONG junk; /* so many datagrams to the client that the server never sent */
+	volatile LONG drop; /* so many datagrams from the client get lost */
 	volatile LONG stop;
 } way;
 
@@ -351,7 +352,10 @@ static DWORD WINAPI way_thread(LPVOID arg)
 			{
 				client = from;
 				clientLen = len;
-				(void)send(w->back, (const char*)buf, n, 0);
+				if (InterlockedCompareExchange(&w->drop, 0, 0) > 0)
+					(void)InterlockedDecrement(&w->drop);
+				else
+					(void)send(w->back, (const char*)buf, n, 0);
 			}
 		}
 		if (FD_ISSET(w->back, &rset))
@@ -408,11 +412,99 @@ static BOOL quic_heard(rdpQuicConn* conn, const signs* before, signs* now)
 	return now->received > before->received;
 }
 
+/* The end of a connection on which nothing was said for longer than a silent server is waited for:
+ * the client writes its last words and closes. With the line away nobody confirms them, and the
+ * close must not wait for that. On a line that was only idle they arrive, the first datagram lost
+ * or not, and the server learns of the end at once. */
+static int quic_end(way* w, rdpQuicListener* listener, UINT16 front, BOOL away)
+{
+	int rc = -1;
+	static const BYTE hello[19] = { 3, 0, 0, 19 };
+	BYTE got[64] = WINPR_C_ARRAY_INIT;
+	BOOL refused = FALSE;
+	rdpQuicConn* server = nullptr;
+	rdpTransportLayer* layer = nullptr;
+	rdpTransportLayer* answer = nullptr;
+	signs s = WINPR_C_ARRAY_INIT;
+
+	rdpQuicConn* client = quic_client_connect(nullptr, "127.0.0.1", front, 10000, &refused);
+	TEST(client);
+	quic_conn_hold(client); /* ours, beside the layer's */
+	layer = quic_conn_new_layer(client, nullptr);
+	if (!layer)
+		quic_conn_unref(client);
+	TEST(layer);
+	TEST(layer->Write(layer->userContext, hello, sizeof(hello)) == (int)sizeof(hello));
+	TEST(WaitForSingleObject(quic_listener_get_event(listener), 10000) == WAIT_OBJECT_0);
+	server = quic_listener_accept(listener);
+	TEST(server);
+	answer = quic_conn_new_layer(server, nullptr);
+	TEST(answer);
+	server = nullptr; /* the layer's */
+	TEST(answer->Write(answer->userContext, hello, sizeof(hello)) == (int)sizeof(hello));
+	TEST(quic_quiet(client, &s));
+
+	if (away)
+	{
+		(void)InterlockedExchange(&w->cut, 1);
+		TEST(layer->Write(layer->userContext, hello, sizeof(hello)) == (int)sizeof(hello));
+	}
+	Sleep(3500);
+	if (!away)
+	{
+		(void)InterlockedExchange(&w->drop, 1);
+		TEST(layer->Write(layer->userContext, hello, sizeof(hello)) == (int)sizeof(hello));
+	}
+
+	const UINT64 t0 = GetTickCount64();
+	transport_layer_free(layer);
+	layer = nullptr;
+	const UINT64 closed = GetTickCount64() - t0;
+
+	size_t have = 0;
+	BOOL ended = FALSE;
+	while (!away && !ended && (GetTickCount64() - t0 < SOON_MS))
+	{
+		const int n = answer->Read(answer->userContext, &got[have], (int)(sizeof(got) - have));
+		if (n > 0)
+			have += (size_t)n;
+		else if (n == 0)
+			ended = TRUE;
+		else
+			(void)answer->Wait(answer->userContext, FALSE, 50);
+	}
+	const UINT64 known = GetTickCount64() - t0;
+	const LONG drop = InterlockedCompareExchange(&w->drop, 0, 0);
+	(void)InterlockedExchange(&w->cut, 0);
+	printf("QUIC: %s: closed after %" PRIu64 " ms", away ? "line away" : "idle line", closed);
+	if (!away)
+		printf(", the server has %" PRIuz " bytes and the end after %" PRIu64 " ms", have, known);
+	printf("\n");
+
+	if (away)
+		TEST(closed < 300);
+	else
+	{
+		TEST(drop == 0);
+		TEST(ended && (have == 2 * sizeof(hello)));
+		TEST((closed < 1500) && (known < 1500));
+	}
+	rc = 0;
+fail:
+	transport_layer_free(layer);
+	transport_layer_free(answer);
+	if (server)
+		quic_conn_unref(server);
+	if (client)
+		quic_conn_unref(client);
+	return rc;
+}
+
 static int run_quic(void)
 {
 	int rc = -1;
 	static const BYTE hello[19] = { 3, 0, 0, 19 };
-	way w = { INVALID_SOCKET, INVALID_SOCKET, 0, 0, 0 };
+	way w = { INVALID_SOCKET, INVALID_SOCKET, 0, 0, 0, 0 };
 	UINT16 front = 0;
 	UINT16 back = 0;
 	UINT16 port = 0;
@@ -518,6 +610,11 @@ static int run_quic(void)
 		TEST(settled && (e.acked == 2 * sizeof(hello)) && !e.waiting);
 	}
 	printf("QUIC: confirmed, asked, not fooled, away, back\n");
+	{
+		const int idle = quic_end(&w, listener, front, FALSE);
+		const int away = quic_end(&w, listener, front, TRUE);
+		TEST((idle == 0) && (away == 0));
+	}
 	rc = 0;
 fail:
 	transport_layer_free(layer);
