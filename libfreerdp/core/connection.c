@@ -759,6 +759,32 @@ static BOOL rdp_client_redirect_int(rdpRdp* rdp)
 	return status;
 }
 
+/* Servers that send the client on to each other would keep it logging in for ever. A broker sends
+ * it on once or twice; so many in a row, each sooner than so long after the one before, are a
+ * ring. */
+#define REDIRECTIONS_IN_ROW_MAX 10
+#define REDIRECTIONS_IN_ROW_MS 10000
+
+WINPR_ATTR_NODISCARD
+static BOOL rdp_client_redirect_allowed(rdpRdp* rdp)
+{
+	WINPR_ASSERT(rdp);
+	const UINT64 now = GetTickCount64();
+	if (now - rdp->redirectionLast >= REDIRECTIONS_IN_ROW_MS)
+		rdp->redirectionsInRow = 0;
+	rdp->redirectionLast = now;
+	if (rdp->redirectionsInRow < REDIRECTIONS_IN_ROW_MAX)
+	{
+		rdp->redirectionsInRow++;
+		return TRUE;
+	}
+	WLog_Print(rdp->log, WLOG_ERROR, "sent on to another server %d times in a row, giving up",
+	           REDIRECTIONS_IN_ROW_MAX);
+	rdp->redirectionsInRow = 0;
+	freerdp_set_last_error_if_not(rdp->context, FREERDP_ERROR_CONNECT_ENDED_BY_SERVER);
+	return FALSE;
+}
+
 BOOL rdp_client_redirect(rdpRdp* rdp)
 {
 	WINPR_ASSERT(rdp);
@@ -768,6 +794,8 @@ BOOL rdp_client_redirect(rdpRdp* rdp)
 		WLog_Print(rdp->log, WLOG_ERROR, "recursive redirection detected, aborting");
 		return FALSE;
 	}
+	if (!rdp_client_redirect_allowed(rdp))
+		return FALSE;
 	rdp->is_redirecting = TRUE;
 	const BOOL rc = rdp_client_redirect_int(rdp);
 	rdp->is_redirecting = FALSE;

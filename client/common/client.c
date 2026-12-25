@@ -1725,6 +1725,11 @@ CLIENT_LOGIN_RESULT client_auto_reconnect_result(freerdp* instance)
 		WLog_WARN(TAG, "Autoreconnect aborted: no safe encryption with this server");
 		return CLIENT_LOGIN_REFUSED;
 	}
+	if (err == FREERDP_ERROR_CONNECT_ENDED_BY_SERVER)
+	{
+		WLog_WARN(TAG, "Autoreconnect aborted: the server only sends the client on");
+		return CLIENT_LOGIN_REFUSED;
+	}
 	/* a line that breaks during the login ends with it, and a refusal nla.c has no name for */
 	if (err == FREERDP_ERROR_AUTHENTICATION_FAILED)
 		return CLIENT_LOGIN_AUTH_FAILED;
@@ -1888,6 +1893,11 @@ BOOL client_auto_reconnect_allowed(freerdp* instance)
 	if (err == FREERDP_ERROR_CONNECT_NO_SAFE_ENCRYPTION)
 	{
 		WLog_WARN(TAG, "Connection ended, not reconnecting: no safe encryption with this server");
+		return FALSE;
+	}
+	if (err == FREERDP_ERROR_CONNECT_ENDED_BY_SERVER)
+	{
+		WLog_WARN(TAG, "Connection ended, not reconnecting: the server only sends the client on");
 		return FALSE;
 	}
 	const rdpMetrics* metrics = instance->context->metrics;

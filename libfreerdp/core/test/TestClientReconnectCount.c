@@ -31,6 +31,7 @@
 #include <freerdp/crypto/privatekey.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/peer.h>
+#include <freerdp/redirection.h>
 
 #include "../rdp.h"
 #include "../transport.h"
@@ -52,9 +53,10 @@
 
 typedef enum
 {
-	CLOSES, /* the server ends the connection, as a program does that ends */
-	LEAVES, /* the same, and it doesn't wait for what the client still sends */
-	RESETS  /* the line breaks */
+	CLOSES,  /* the server ends the connection, as a program does that ends */
+	LEAVES,  /* the same, and it doesn't wait for what the client still sends */
+	RESETS,  /* the line breaks */
+	SENDS_ON /* to another server: here it is always the same one */
 } HOW;
 
 typedef struct
@@ -157,6 +159,21 @@ static void break_line(freerdp_peer* peer, SOCKET s)
 	(void)_setsockopt(s, SOL_SOCKET, SO_LINGER, (const char*)&hard, sizeof(hard));
 }
 
+/* the client keeps the address: with load balance information it is the one to use. It ends the
+ * line itself */
+WINPR_ATTR_NODISCARD
+static BOOL send_on(freerdp_peer* peer)
+{
+	const BYTE info[] = "Cookie: msts=1.2.3";
+	rdpRedirection* redirection = redirection_new();
+	const BOOL rc =
+	    redirection && redirection_set_flags(redirection, LB_LOAD_BALANCE_INFO) &&
+	    redirection_set_byte_option(redirection, LB_LOAD_BALANCE_INFO, info, sizeof(info) - 1) &&
+	    peer->SendServerRedirection(peer, redirection);
+	redirection_free(redirection);
+	return rc;
+}
+
 static void serve(SERVER* server, SOCKET s)
 {
 	freerdp_peer* peer = freerdp_peer_new(WINPR_ASSERTING_INT_CAST(int, s));
@@ -172,6 +189,7 @@ static void serve(SERVER* server, SOCKET s)
 	}
 
 	BOOL broken = FALSE;
+	BOOL sent = FALSE;
 	UINT64 end = 0;
 	size_t at = 0;
 	while (InterlockedCompareExchange(&server->stop, 0, 0) == 0)
@@ -183,7 +201,7 @@ static void serve(SERVER* server, SOCKET s)
 		(void)WaitForMultipleObjects(count, events, FALSE, 10);
 		if (!peer->CheckFileDescriptor(peer))
 			break;
-		if (!peer->activated)
+		if (!peer->activated || sent)
 			continue;
 		const UINT64 now = GetTickCount64();
 		if (end == 0)
@@ -198,7 +216,15 @@ static void serve(SERVER* server, SOCKET s)
 		{
 			const HOW how = server->ends[MIN(at, server->count - 1)].how;
 			server->endAt[at] = now;
-			if (how == CLOSES)
+			if (how == SENDS_ON)
+			{
+				/* the client leaves by itself */
+				sent = TRUE;
+				if (send_on(peer))
+					continue;
+				(void)fprintf(stderr, "the client can't be sent on\n");
+			}
+			else if (how == CLOSES)
 				close_quietly(s);
 			else if (how == RESETS)
 			{
@@ -356,7 +382,8 @@ static BOOL run_client(UINT16 port)
 	return rc;
 }
 
-/* After a session that lived the next login comes at once, after all others with a pause */
+/* After a session that lived, and when it is sent on, the client logs in at once, after all others
+ * with a pause */
 WINPR_ATTR_NODISCARD
 static BOOL test(const char* name, const END* ends, size_t count, LONG logins)
 {
@@ -385,8 +412,9 @@ static BOOL test(const char* name, const END* ends, size_t count, LONG logins)
 	for (LONG x = 1; x < shown; x++)
 	{
 		const UINT64 waited = server.loginAt[x] - server.endAt[x - 1];
-		const BOOL lived = ends[MIN((size_t)x - 1, count - 1)].after >= LIVES;
-		const BOOL ok = lived ? (waited < PAUSE) : (waited >= PAUSE);
+		const END* end = &ends[MIN((size_t)x - 1, count - 1)];
+		const BOOL quick = (end->how == SENDS_ON) || (end->after >= LIVES);
+		const BOOL ok = quick ? (waited < PAUSE) : (waited >= PAUSE);
 		(void)printf(" %" PRIu64 "%s", waited, ok ? "" : "(!)");
 		rc = rc && ok;
 	}
@@ -439,6 +467,13 @@ int TestClientReconnectCount(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char*
 	s_stop = later;
 	rc = test("stopped 50 ms before the third pause", resets, ARRAYSIZE(resets), 3) && rc;
 	s_stop = never;
+
+	/* a broker, another one, the server: it lives, is lost and comes back over the broker */
+	static const END chain[] = { { SENDS_ON, SHORT }, { SENDS_ON, SHORT }, { CLOSES, LIVES },
+		                         { SENDS_ON, SHORT }, { SENDS_ON, SHORT }, { CLOSES, SHORT } };
+	static const END ring[] = { { SENDS_ON, SHORT } };
+	rc = test("sent on twice, then a session", chain, ARRAYSIZE(chain), 8) && rc;
+	rc = test("sent on for ever", ring, ARRAYSIZE(ring), 11) && rc;
 
 	WSACleanup();
 	return rc ? 0 : -1;

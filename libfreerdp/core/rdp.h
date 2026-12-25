@@ -168,6 +168,8 @@ struct rdp_rdp
 	rdpSettings* originalSettings;
 	rdpSettings* remoteSettings;
 	UINT32 redirectionCount;
+	UINT32 redirectionsInRow; /* see rdp_client_redirect_allowed() */
+	UINT64 redirectionLast;
 	rdpTransport* transport;
 	rdpAutoDetect* autodetect;
 	rdpHeartbeat* heartbeat;
