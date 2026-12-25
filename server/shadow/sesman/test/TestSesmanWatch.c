@@ -33,8 +33,10 @@
 #define HANGS UNIT "exec sleep 60"
 
 #define UID 1000
+#define LOOKS 0.5 /* s, for the desktop of a server that has ended */
 
 static char dir[300]; /* of this case */
+static char why[256]; /* the last connection was refused */
 
 static int check(const char* what, int ok)
 {
@@ -108,13 +110,13 @@ static int connection(const char* script, SesmanUnitState (*look)(void*), int se
 	char text[1024];
 	(void)snprintf(text, sizeof(text), "%s", script);
 	char* argv[] = { "sh", "-c", text, "sh", dir, NULL };
-	char reason[256] = { 0 };
+	char* reason = why;
 	const SesmanStartWatch watch = { .desktop = desktop, .unit = look, .stop = stop };
 	const double start = now();
 	SesmanBrake brake;
 	sesman_brake_open(&brake, dir, UID);
-	const int fd = sesman_start_watch(argv, connect_file, NULL, &watch, seconds, &brake, reason,
-	                                  sizeof(reason));
+	const int fd =
+	    sesman_start_watch(argv, connect_file, NULL, &watch, seconds, &brake, reason, sizeof(why));
 	sesman_brake_close(&brake);
 	*took = now() - start;
 	(void)fprintf(stderr, "%s: %d after %.2f s: %s\n", strrchr(dir, '/') + 1, (fd >= 0) ? 0 : fd,
@@ -214,6 +216,32 @@ static int case_desktop_goes_server_first(void)
 	return ok & check("no delay", within(took, 0, 0.95) && (starts() == 2));
 }
 
+/* a desktop lets go of the bus a moment before its process ends: its server is over first */
+static int case_desktop_goes_after_server(void)
+{
+	double took = 0;
+	int ok = check("no desktop",
+	               connection(UNIT "(sleep 0.15; rm -f \"$1/desktop\") >/dev/null 2>&1 & " OVER,
+	                          unit, 20, &took) == SESMAN_START_NO_DESKTOP);
+	ok &= check("nothing to end", stopped == 0);
+	ok &= check("a new desktop", put("desktop"));
+	ok &= check("a server for it", connection(BAD, unit, 20, &took) == -1);
+	return ok & check("no delay", within(took, 0, 0.95) && (starts() == 2));
+}
+
+/* a server that cannot start, and its desktop stays: refused with the server's own reason, and it
+ * counts, once the desktop was looked at */
+static int case_desktop_stays(void)
+{
+	double took = 0;
+	int ok = check("not in", connection(BAD, unit, 20, &took) == -1);
+	ok &= check("after the look, and soon", within(took, LOOKS, 0.95));
+	ok &= check("its own reason", strcmp(why, "code=exited, status=255/EXCEPTION") == 0);
+	ok &= check("not in again", connection(BAD, unit, 20, &took) == -1);
+	return ok &
+	       check("it counted: a delay of 1 s", within(took, 1 + LOOKS - 0.1, 5) && (starts() == 2));
+}
+
 /* another connection holds the lock and starts a server for that desktop: this one sees it too */
 static int case_desktop_goes_waiting(void)
 {
@@ -277,6 +305,8 @@ int TestSesmanWatch(int argc, char* argv[])
 		          { "unknown", case_unknown },
 		          { "desktop-goes", case_desktop_goes },
 		          { "desktop-goes-server-first", case_desktop_goes_server_first },
+		          { "desktop-goes-after-server", case_desktop_goes_after_server },
+		          { "desktop-stays", case_desktop_stays },
 		          { "desktop-goes-waiting", case_desktop_goes_waiting },
 		          { "desktop-goes-old-server", case_desktop_goes_old_server },
 		          { "unit-text", case_unit_text } };

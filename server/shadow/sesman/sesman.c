@@ -1260,7 +1260,7 @@ static int desktop_connect(const Config* cfg, const char* peer, const struct pas
 {
 	/* the user's running desktop first; the choice only for a new one */
 	const Desktop chosen = user_desktop(cfg, pw);
-	for (int tries = 0; tries < 3; tries++)
+	for (int tries = 0; tries < 2; tries++)
 	{
 		pid_t pid = 0;
 		*desktop = chosen;
@@ -1299,8 +1299,8 @@ static int desktop_connect(const Config* cfg, const char* peer, const struct pas
 		const int shadow = shadow_connect(cfg, pw, *desktop, pid);
 		if (shadow != SESMAN_START_NO_DESKTOP)
 			return shadow;
-		logmsg("%s: the %s of %s has ended meanwhile: once more", peer, desktop_name(*desktop),
-		       pw->pw_name);
+		logmsg("%s: the %s of %s has ended meanwhile%s", peer, desktop_name(*desktop), pw->pw_name,
+		       (tries == 0) ? ": once more" : "");
 	}
 	return -1;
 }

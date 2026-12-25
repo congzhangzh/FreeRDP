@@ -106,7 +106,8 @@ typedef struct
 #define SESMAN_START_NO_DESKTOP (-2)
 
 /* sesman_start_wait() with a watch. SESMAN_START_NO_DESKTOP, at once, when the desktop is gone;
- * that is no failed start */
+ * that is no failed start. With a desktop to look at, a server that has ended is a failed start
+ * only when the desktop is still there 0.5 s later */
 int sesman_start_watch(char* const argv[], SesmanStartConnect connect, void* context,
                        const SesmanStartWatch* watch, int seconds, SesmanBrake* brake, char* reason,
                        size_t size);

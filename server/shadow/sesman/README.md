@@ -72,7 +72,8 @@ in it, or with `systemctl stop freerdp-sesman-gnome-<user>` (`freerdp-sesman-pla
 A desktop that is logged off needs a moment to end, and the user can be back before that (from
 another device, for one). The session manager then waits up to 5 seconds for its end and starts
 the next one. A shadow server started for the desktop that ends is given up at once and does
-not count as a failed start (see below).
+not count as a failed start (see below), also when it ends first: a desktop lets go of the bus a
+moment before it is gone, and is looked at for up to 0.5 s then.
 
 From the moment GNOME or KDE Plasma says that its session is over (GNOME up to 1.5 s before it
 goes), its shadow server takes no new login: its socket has another name (`….sock.away`) and it

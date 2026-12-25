@@ -40,6 +40,8 @@
 #define TRY_AGAIN_MS 1000 /* to start a server when the last one was not gone yet */
 #define UNIT_LOOK_MS 1000 /* for the server's unit */
 #define UNIT_SAID_MS 5000 /* for systemd-run to say that it started one */
+#define DESKTOP_GOES_MS 500 /* for the desktop, after its server */
+#define DESKTOP_LOOK_MS 50
 
 static uint64_t now_ms(void)
 {
@@ -190,6 +192,22 @@ static bool desktop_gone(const SesmanStartWatch* watch)
 	return watch && watch->desktop && !watch->desktop(watch->context);
 }
 
+/* The server for it is over: does the desktop end? It lets go of the bus, which ends a server that
+ * starts, a moment before its process is gone */
+static bool desktop_goes(const SesmanStartWatch* watch)
+{
+	if (!watch || !watch->desktop)
+		return false;
+	const uint64_t end = now_ms() + DESKTOP_GOES_MS;
+	while (!desktop_gone(watch))
+	{
+		if (now_ms() >= end)
+			return false;
+		sleep_ms(DESKTOP_LOOK_MS);
+	}
+	return true;
+}
+
 static bool unit_gone(const SesmanStartWatch* watch)
 {
 	return watch && watch->unit && (watch->unit(watch->context) == SESMAN_UNIT_GONE);
@@ -281,8 +299,8 @@ int sesman_start_watch(char* const argv[], SesmanStartConnect connect, void* con
 		}
 		if (state == SESMAN_START_ENDED)
 		{
-			/* a server whose desktop went is no server that cannot start */
-			if (desktop_gone(watch))
+			/* a server whose desktop went is no server that cannot start: before it counts */
+			if (desktop_goes(watch))
 			{
 				fd = SESMAN_START_NO_DESKTOP;
 				break;
