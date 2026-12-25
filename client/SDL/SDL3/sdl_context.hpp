@@ -824,6 +824,8 @@ class SdlContext
 	bool _lostHeld = false;  /**< a line was shown since the input was let go of */
 	bool _lostKnown = false; /**< the connection gives signs of life that can be read */
 	Uint64 _lostSampled = 0;
+	bool _lostNoAddress = false; /**< this computer lost the one the connection uses */
+	Uint64 _lostAddressAt = 0;   /**< when that was looked at */
 	[[nodiscard]] bool lostSample(Uint64 now);
 	void lostRelease();
 	std::atomic<bool> _lostPicture = false; /**< this connection has shown one */

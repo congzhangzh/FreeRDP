@@ -296,6 +296,8 @@ bool SdlContext::lostFinger(const SDL_TouchFingerEvent& ev, float x, float y)
 static constexpr DWORD lostLookMs = 500;
 /* a picture may come in many pieces: not each is a look */
 static constexpr Uint64 lostSampleMs = 100;
+/* the device's addresses: at each look, but not at each piece of a picture */
+static constexpr Uint64 lostAddressMs = 400;
 
 /* a new connection counts without a picture after this: a minimized window gets none */
 static constexpr Uint64 lostPictureMs = 5000;
@@ -305,6 +307,8 @@ void SdlContext::lostBegin()
 	_lostRules.reset();
 	_lostKnock.reset();
 	_lostKnown = false;
+	_lostNoAddress = false;
+	_lostAddressAt = 0;
 	_lostLoginAt = 0;
 	_lostAsked = Action::None; /* pressed for the connection before */
 	lostRelease();
@@ -362,8 +366,20 @@ void SdlContext::lostRelease()
 UINT32 SdlContext::lostStep(Uint64 now)
 {
 	auto* const rules = _lostRules.get();
-	if (_lostKnock &&
-	    (WaitForSingleObject(freerdp_knock_get_event(_lostKnock.get()), 0) == WAIT_OBJECT_0))
+	const bool knocked =
+	    _lostKnock &&
+	    (WaitForSingleObject(freerdp_knock_get_event(_lostKnock.get()), 0) == WAIT_OBJECT_0);
+	/* before the knock's answer is looked at: it may have come because the address is back */
+	if (knocked || (now - _lostAddressAt >= lostAddressMs))
+	{
+		_lostAddressAt = now;
+		const bool gone = freerdp_is_address_gone(context());
+		if (gone != std::exchange(_lostNoAddress, gone))
+			WLog_Print(_log, WLOG_INFO, "lost: this computer %s the connection's address",
+			           gone ? "no longer has" : "no longer misses");
+		client_lost_address(rules, now, !gone);
+	}
+	if (knocked)
 	{
 		const BOOL answered = freerdp_knock_answered(_lostKnock.get());
 		freerdp_knock_stop(_lostKnock.get());
@@ -648,6 +664,8 @@ SdlContext::LostLogin SdlContext::lostLogin()
 			std::ignore = SDL_AddTimer(*due, lostTestLogin, this);
 	}
 #endif
+	/* what was typed before the line must not arrive in the new session */
+	freerdp_drop_unsent(context());
 	const bool there = freerdp_reconnect(instance);
 	{
 		const std::scoped_lock lock(_lostLoginLock);
