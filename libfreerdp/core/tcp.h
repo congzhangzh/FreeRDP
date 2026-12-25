@@ -55,6 +55,10 @@
 #define BIO_C_SET_HANDLE 1109
 #define BIO_C_SET_REPLYING 1110
 #define BIO_C_GET_TCP_LAYER_SOCKET 1111 /* int*: of a freerdp_tcp_connect_layer() */
+/* int*: how reading from such a layer ended, 0: the other side closed it. Returns 1 once it has.
+ * The errno after a BIO_read() may be another's: TLS answers a reset with an alert, that fails too
+ */
+#define BIO_C_GET_READ_END 1112
 
 WINPR_ATTR_NODISCARD
 static inline long BIO_set_socket(BIO* b, SOCKET s, long c)
@@ -136,6 +140,11 @@ freerdp_tcp_connect_layer(rdpContext* context, const char* hostname, int port, D
 /* the socket of a layer made by freerdp_tcp_connect_layer(), -1 for any other layer */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL int freerdp_tcp_layer_get_socket(const rdpTransportLayer* layer);
+
+/** How reading from a freerdp_tcp_connect_layer() ended: 0 when the other side closed it, else the
+ * socket's error. @return FALSE while it has not */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL freerdp_tcp_layer_get_read_end(const rdpTransportLayer* layer, int* error);
 
 /** The peer's signs of life on a TCP connection. The system tells how long ago something came, not
  *  how often: a time later than the last one seen counts as one more. */

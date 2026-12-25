@@ -326,6 +326,8 @@ BOOL rdp_client_connect(rdpRdp* rdp)
 
 	/* a new connection: why the last one ended is told no more */
 	rdp->transportEnd[0] = '\0';
+	rdp->transportEnded = FALSE;
+	rdp->transportClosed = FALSE;
 
 	if (!rdp_client_reset_codecs(rdp->context))
 		return FALSE;
@@ -828,18 +830,27 @@ static BOOL rdp_client_reconnect_via_broker(rdpRdp* rdp, BOOL* viaBroker)
 #define TUNNEL_SILENT_MIN_MS 8000u
 #define TUNNEL_SILENT_MAX_MS 30000u
 
+BOOL rdp_tunnel_ended_connection(const rdpRdp* rdp, UINT64* silent)
+{
+	WINPR_ASSERT(rdp);
+	WINPR_ASSERT(silent);
+	*silent = multitransport_tunnel_silent_ms(rdp->multitransport);
+	if ((*silent < TUNNEL_SILENT_MIN_MS) || (*silent > TUNNEL_SILENT_MAX_MS))
+		*silent = 0;
+	return (*silent > 0) || multitransport_ended_connection(rdp->multitransport);
+}
+
 BOOL rdp_client_reconnect(rdpRdp* rdp)
 {
 	/* A connection ended by its UDP tunnel closes TCP cleanly, and the server starts tearing
 	 * the session down at once. Windows drops a reconnect that arrives during that teardown,
 	 * and the auto-reconnect then waits out its whole retry delay. */
-	const UINT64 silent = multitransport_tunnel_silent_ms(rdp->multitransport);
-	const BOOL tunnelDied = (silent >= TUNNEL_SILENT_MIN_MS) && (silent <= TUNNEL_SILENT_MAX_MS);
-	if (tunnelDied)
+	UINT64 silent = 0;
+	const BOOL tunnelEnded = rdp_tunnel_ended_connection(rdp, &silent);
+	if (silent > 0)
 		WLog_INFO(TAG,
 		          "the UDP tunnel heard nothing for %" PRIu64 " ms before the connection ended",
 		          silent);
-	const BOOL tunnelEnded = multitransport_ended_connection(rdp->multitransport) || tunnelDied;
 
 	if (!rdp_client_disconnect_and_clear(rdp))
 		return FALSE;

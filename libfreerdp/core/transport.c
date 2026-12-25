@@ -1594,6 +1594,14 @@ static int transport_io_error(void)
  * own reason first, in quic.c, and the first one stays) */
 static void transport_note_io_end(rdpTransport* transport, BOOL reading, int status, int err)
 {
+	int readEnd = 0;
+	const BOOL readEnded = transport->frontBio &&
+	                       (BIO_ctrl(transport->frontBio, BIO_C_GET_READ_END, 0, &readEnd) == 1);
+	if (reading && readEnded)
+	{
+		err = readEnd;
+		status = (readEnd == 0) ? 0 : -1;
+	}
 #if defined(_WIN32)
 	const BOOL reset = (err == WSAECONNRESET) || (err == WSAECONNABORTED);
 	const BOOL timedOut = (err == WSAETIMEDOUT);
@@ -1603,11 +1611,21 @@ static void transport_note_io_end(rdpTransport* transport, BOOL reading, int sta
 	const BOOL timedOut = (err == ETIMEDOUT);
 	const BOOL pipe = (err == EPIPE);
 #endif
+	BOOL end = reading && ((status == 0) || (err == 0));
+#if defined(__linux__)
+	/* The first error of a socket is EPIPE only if the orderly end was there before the reset,
+	 * else it is ECONNRESET. Nobody may read any more. */
+	if (!reading && pipe)
+		end = !readEnded || (readEnd == 0);
+#endif
+	/* elsewhere a write that fails with EPIPE says nothing yet: what is read after it does */
+	if (reading || !pipe || end)
+		transport_set_closed(transport, end && !reset && !timedOut);
 	if (reset)
 		transport_set_end_reason(transport, "TCP: the server reset the connection");
 	else if (timedOut)
 		transport_set_end_reason(transport, "TCP: the connection timed out");
-	else if (pipe || (reading && ((status == 0) || (err == 0))))
+	else if (pipe || end)
 		transport_set_end_reason(transport, "the server closed the connection");
 	else
 	{
@@ -1627,6 +1645,17 @@ void transport_set_end_reason(rdpTransport* transport, const char* why)
 		return;
 	(void)_snprintf(rdp->transportEnd, sizeof(rdp->transportEnd), "%s", why);
 	WLog_Print(transport->log, WLOG_INFO, "the connection ended: %s", rdp->transportEnd);
+}
+
+void transport_set_closed(rdpTransport* transport, BOOL closed)
+{
+	if (!transport || !transport->context || !transport->context->rdp)
+		return;
+	rdpRdp* rdp = transport->context->rdp;
+	if (rdp->transportEnded)
+		return;
+	rdp->transportEnded = TRUE;
+	rdp->transportClosed = closed;
 }
 
 static SSIZE_T transport_read_layer(rdpTransport* transport, BYTE* data, size_t bytes)
@@ -3100,6 +3129,10 @@ static long transport_layer_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
 		case BIO_C_GET_TCP_LAYER_SOCKET:
 			*((int*)arg2) = freerdp_tcp_layer_get_socket(layer);
 			status = 1;
+			break;
+
+		case BIO_C_GET_READ_END:
+			status = freerdp_tcp_layer_get_read_end(layer, arg2) ? 1 : 0;
 			break;
 
 		case BIO_C_WAIT_READ:

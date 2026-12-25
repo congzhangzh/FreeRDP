@@ -50,6 +50,11 @@ FREERDP_LOCAL BOOL rdp_client_disconnect_and_clear(rdpRdp* rdp);
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdp_client_reconnect(rdpRdp* rdp);
 
+/** The UDP tunnel ended the connection there was, not the server's wish.
+ * @param silent how long the tunnel had heard nothing, in ms, 0 when that is not why */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL rdp_tunnel_ended_connection(const rdpRdp* rdp, UINT64* silent);
+
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdp_client_redirect(rdpRdp* rdp);
 

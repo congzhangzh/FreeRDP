@@ -1157,6 +1157,15 @@ const char* freerdp_get_transport_end_reason(const rdpContext* context)
 	return context->rdp->transportEnd;
 }
 
+BOOL freerdp_is_closed_by_server(const rdpContext* context)
+{
+	if (!context || !context->rdp || !context->rdp->transportClosed)
+		return FALSE;
+	/* it closes TCP as well, and the next connection goes on without the tunnel */
+	UINT64 silent = 0;
+	return !rdp_tunnel_ended_connection(context->rdp, &silent);
+}
+
 const char* freerdp_get_last_error_string(UINT32 code)
 {
 	const char* string = nullptr;

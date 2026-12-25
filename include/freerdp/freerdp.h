@@ -854,6 +854,13 @@ owned by rdpRdp */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_transport_end_reason(const rdpContext* context);
 
+	/** @return TRUE when the connection ended because the server closed it, FALSE when its line
+	 * broke (a reset, a timeout, a server that was started again) or it has not ended. Valid
+	 * until the next connect.
+	 * @since version 3.36.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_is_closed_by_server(const rdpContext* context);
+
 #define freerdp_set_last_error(context, lastError) \
 	freerdp_set_last_error_ex((context), (lastError), __func__, __FILE__, __LINE__)
 

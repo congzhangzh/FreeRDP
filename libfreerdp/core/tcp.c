@@ -1489,8 +1489,24 @@ struct rdp_tcp_layer
 {
 	int sockfd;
 	HANDLE hEvent;
+	BOOL readEnded;
+	int readError; /* the first one, see freerdp_tcp_layer_get_read_end() */
 };
 typedef struct rdp_tcp_layer rdpTcpLayer;
+
+static void freerdp_tcp_layer_read_ended(rdpTcpLayer* tcpLayer, int error)
+{
+	WINPR_ASSERT(tcpLayer);
+	if (tcpLayer->readEnded)
+		return;
+	tcpLayer->readEnded = TRUE;
+	tcpLayer->readError = error;
+#if !defined(_WIN32)
+	/* reading fails like this when a reset comes after the orderly end */
+	if (error == EPIPE)
+		tcpLayer->readError = 0;
+#endif
+}
 
 static int freerdp_tcp_layer_read(void* userContext, void* data, int bytes)
 {
@@ -1509,9 +1525,19 @@ static int freerdp_tcp_layer_read(void* userContext, void* data, int bytes)
 
 	const int error = WSAGetLastError();
 
-	if ((error == WSAEWOULDBLOCK) || (error == WSAEINTR) || (error == WSAEINPROGRESS) ||
-	    (error == WSAEALREADY))
+	if (status == 0)
+		freerdp_tcp_layer_read_ended(tcpLayer, 0);
+	else if ((error == WSAEWOULDBLOCK) || (error == WSAEINTR) || (error == WSAEINPROGRESS) ||
+	         (error == WSAEALREADY))
 		errno = EAGAIN;
+	else
+	{
+#if defined(_WIN32)
+		freerdp_tcp_layer_read_ended(tcpLayer, error);
+#else
+		freerdp_tcp_layer_read_ended(tcpLayer, errno);
+#endif
+	}
 
 	return status;
 }
@@ -1613,6 +1639,18 @@ int freerdp_tcp_layer_get_socket(const rdpTransportLayer* layer)
 		return -1;
 	const rdpTcpLayer* tcpLayer = (const rdpTcpLayer*)layer->userContext;
 	return tcpLayer ? tcpLayer->sockfd : -1;
+}
+
+BOOL freerdp_tcp_layer_get_read_end(const rdpTransportLayer* layer, int* error)
+{
+	WINPR_ASSERT(error);
+	if (!layer || (layer->Read != freerdp_tcp_layer_read))
+		return FALSE;
+	const rdpTcpLayer* tcpLayer = (const rdpTcpLayer*)layer->userContext;
+	if (!tcpLayer || !tcpLayer->readEnded)
+		return FALSE;
+	*error = tcpLayer->readError;
+	return TRUE;
 }
 
 rdpTransportLayer* freerdp_tcp_connect_layer(rdpContext* context, const char* hostname, int port,

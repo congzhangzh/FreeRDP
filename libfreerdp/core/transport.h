@@ -68,6 +68,9 @@ FREERDP_LOCAL BOOL transport_connect_childsession(rdpTransport* transport);
 /** Say why the connection ended, in one line for people ("QUIC: nothing heard from the server
  * for 30 s"); the first reason after a connect stays. */
 FREERDP_LOCAL void transport_set_end_reason(rdpTransport* transport, const char* why);
+/** Say who ended the connection: the other side closed it, or (FALSE) the line broke; the first
+ * word after a connect stays, see freerdp_is_closed_by_server() */
+FREERDP_LOCAL void transport_set_closed(rdpTransport* transport, BOOL closed);
 
 /**! \brief Attach a socket to the transport layer
  *

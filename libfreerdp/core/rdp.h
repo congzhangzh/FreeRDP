@@ -151,6 +151,9 @@ struct rdp_rdp
 	/* why the transport ended (first word wins), kept across the transport's reset: see
 	 * freerdp_get_transport_end_reason() */
 	char transportEnd[192];
+	/* who ended it, see transport_set_closed(); the first word stays */
+	BOOL transportEnded;
+	BOOL transportClosed;
 	rdpNla* nla;
 	rdpAad* aad;
 	rdpMcs* mcs;

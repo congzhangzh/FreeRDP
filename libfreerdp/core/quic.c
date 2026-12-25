@@ -169,6 +169,7 @@ struct rdp_quic_conn
 	BOOL relayed;          /* server: came through a session manager's relay (udpother.h) */
 	UINT64 closeError;     /* the application error code our CONNECTION_CLOSE carries, 0 none */
 	UINT64 peerCloseError; /* the application error code the peer closed with, 0 none */
+	BOOL peerClosed;       /* the peer ended it; rxFin is set for a timeout or a restart too */
 	BOOL h3;               /* server: a browser over WebTransport, set before sid */
 	char why[160];         /* why it closed, for people; the first reason stays */
 	UINT64 firstTx;        /* client: when RDP first wrote on stream 0 (ns), 0: not yet */
@@ -761,6 +762,7 @@ static int quic_layer_read(void* userContext, void* data, int bytes)
 	rdpQuicConn* c = layer->conn;
 	int rc = 0;
 	BOOL wake = FALSE;
+	BOOL closed = FALSE;
 	char why[sizeof(c->why)] = WINPR_C_ARRAY_INIT;
 
 	EnterCriticalSection(&c->lock);
@@ -770,6 +772,7 @@ static int quic_layer_read(void* userContext, void* data, int bytes)
 		if (c->rxFin || c->closed)
 		{
 			rc = 0; /* end of the stream */
+			closed = c->peerClosed;
 			if (c->why[0] != '\0')
 				(void)_snprintf(why, sizeof(why), "%s", c->why);
 			else
@@ -802,7 +805,10 @@ static int quic_layer_read(void* userContext, void* data, int bytes)
 	LeaveCriticalSection(&c->lock);
 
 	if (why[0] != '\0')
+	{
+		transport_set_closed(layer->transport, closed);
 		transport_set_end_reason(layer->transport, why);
+	}
 	if (wake)
 		quic_conn_wake(c);
 	return rc;
@@ -1166,7 +1172,10 @@ static int quic_conn_rx_append(rdpQuicConn* c, const uint8_t* data, size_t datal
 		c->rxEnd += datalen;
 	}
 	if (fin)
+	{
 		c->rxFin = TRUE;
+		c->peerClosed = TRUE;
+	}
 	if ((datalen > 0) || fin)
 		c->rxAny = TRUE;
 	(void)SetEvent(c->readEvent);
@@ -1820,6 +1829,12 @@ static BOOL quic_conn_read(quicEngine* e, rdpQuicConn* c, const struct sockaddr*
 		{
 			EnterCriticalSection(&c->lock);
 			c->peerCloseError = cc->error_code;
+			LeaveCriticalSection(&c->lock);
+		}
+		if (!c->resetReceived)
+		{
+			EnterCriticalSection(&c->lock);
+			c->peerClosed = TRUE;
 			LeaveCriticalSection(&c->lock);
 		}
 		if (c->resetReceived)
