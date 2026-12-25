@@ -30,6 +30,9 @@
 #define QUIET_MS 3000
 /* without a sign of life for so long: lost */
 #define GONE_MS 10000
+/* Without the address the connection uses for so long: lost too. A renewed lease or a short gap
+ * of the Wi-Fi brings the same one back. */
+#define NO_ADDRESS_MS 1000
 /* a question to an idle server after so long */
 #define ASK_MS 4000
 /* "Connected again" stays so long */
@@ -77,6 +80,8 @@ struct client_lost
 	BOOL waiting;
 	BOOL asked; /* only a sign of life answers a question */
 	UINT64 waitingSince;
+	BOOL noAddress; /* the device lost the one it uses: it can't answer */
+	UINT64 noAddressSince;
 
 	/* connecting again */
 	BOOL knocking;
@@ -140,7 +145,7 @@ static void look(CLIENT_LOST* lost, UINT64 now)
 	UINT64 gap = (now > lost->lastLook) ? now - lost->lastLook : 0;
 	lost->lastLook = now;
 	if ((gap <= (lost->login ? LOGIN_MS : ASLEEP_MS)) ||
-	    (!lost->waiting && (lost->state != CLIENT_LOST_GONE)))
+	    (!lost->waiting && !lost->noAddress && (lost->state != CLIENT_LOST_GONE)))
 		return;
 
 	if (lost->login)
@@ -148,6 +153,7 @@ static void look(CLIENT_LOST* lost, UINT64 now)
 	lost->since += gap;
 	lost->lastLife += gap;
 	lost->waitingSince += gap;
+	lost->noAddressSince += gap;
 	if (lost->state == CLIENT_LOST_GONE)
 	{
 		if (!lost->login)
@@ -338,6 +344,19 @@ void client_lost_network_changed(CLIENT_LOST* lost, UINT64 now)
 	look_again(lost, now);
 }
 
+void client_lost_address(CLIENT_LOST* lost, UINT64 now, BOOL there)
+{
+	WINPR_ASSERT(lost);
+	look(lost, now);
+	const BOOL gone = !there && lost->connected;
+	if (gone == lost->noAddress)
+		return;
+	lost->noAddress = gone;
+	lost->noAddressSince = now;
+	if (there && lost->connected)
+		look_again(lost, now);
+}
+
 void client_lost_knocked(CLIENT_LOST* lost, UINT64 now, BOOL answered)
 {
 	WINPR_ASSERT(lost);
@@ -362,6 +381,7 @@ void client_lost_login(CLIENT_LOST* lost, UINT64 now, CLIENT_LOGIN_RESULT result
 		case CLIENT_LOGIN_OK:
 			lost->connected = TRUE;
 			lost->fresh = TRUE;
+			lost->noAddress = FALSE;
 			lost->waiting = FALSE;
 			lost->asked = FALSE;
 			lost->lastLife = now;
@@ -437,8 +457,9 @@ static void step_gone(CLIENT_LOST* lost, UINT64 now)
 	}
 	if (lost->answered)
 	{
-		/* the server is there: the old connection first, unless it is known to have ended */
-		if (lost->connected && (now - lost->answeredAt < OLD_FIRST_MS))
+		/* the server is there: the old connection first, unless it is known to have ended or
+		 * can't answer */
+		if (lost->connected && !lost->noAddress && (now - lost->answeredAt < OLD_FIRST_MS))
 		{
 			if (now >= lost->nextAsk)
 			{
@@ -501,6 +522,9 @@ UINT32 client_lost_step(CLIENT_LOST* lost, UINT64 now)
 		         (now - lost->waitingSince >= QUIET_MS))
 			set_state(lost, now, CLIENT_LOST_QUIET);
 	}
+	if (lost->connected && lost->noAddress && (lost->state != CLIENT_LOST_GONE) &&
+	    (now - lost->noAddressSince >= NO_ADDRESS_MS))
+		gone(lost, now);
 	if (lost->state == CLIENT_LOST_GONE)
 		step_gone(lost, now);
 
@@ -516,10 +540,12 @@ UINT32 client_lost_wait(const CLIENT_LOST* lost, UINT64 now)
 		return 0;
 	if ((lost->state == CLIENT_LOST_GONE) && lost->answered)
 	{
-		const UINT64 end = lost->connected ? lost->answeredAt + OLD_FIRST_MS : now;
+		const UINT64 end =
+		    (lost->connected && !lost->noAddress) ? lost->answeredAt + OLD_FIRST_MS : now;
 		return (end > now) ? (UINT32)MIN(end - now, TICK_MS) : 0;
 	}
-	if (lost->waiting || (lost->state == CLIENT_LOST_GONE) || (lost->state == CLIENT_LOST_BACK))
+	if (lost->waiting || (lost->state == CLIENT_LOST_GONE) || (lost->state == CLIENT_LOST_BACK) ||
+	    (lost->connected && lost->noAddress))
 		return TICK_MS;
 	if ((lost->state == CLIENT_LOST_ENDED) || !lost->front)
 		return INFINITE;

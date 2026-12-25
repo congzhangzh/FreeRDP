@@ -112,6 +112,13 @@ extern "C"
 	/** The system says that this device's network is another one now */
 	FREERDP_API void client_lost_network_changed(CLIENT_LOST* lost, UINT64 now);
 
+	/** Whether this device still has the network address that the connection uses
+	 *  (freerdp_is_address_gone()); whenever it is looked at. Without it for 1 s the connection is
+	 *  lost, and a login does not wait for the old connection, which can't answer. The same address
+	 *  back before that login: the old connection may go on.
+	 * @since version 3.36.0 */
+	FREERDP_API void client_lost_address(CLIENT_LOST* lost, UINT64 now, BOOL there);
+
 	/** A knock ended by itself: the server answered, or it was refused */
 	FREERDP_API void client_lost_knocked(CLIENT_LOST* lost, UINT64 now, BOOL answered);
 
