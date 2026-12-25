@@ -463,7 +463,11 @@ extern "C"
 		CLIENT_LOGIN_REFUSED, /**< trying again does not help, for example a changed password */
 		/** The authentication failed and nobody says why: a line that broke meanwhile, or a
 		 * refusal. Tried again, but never often: CLIENT_LOGIN_AUTH_FAILED_MAX */
-		CLIENT_LOGIN_AUTH_FAILED
+		CLIENT_LOGIN_AUTH_FAILED,
+		/** The server took the login and closed the connection soon after, without a reason
+		 * (freerdp_is_closed_by_server()). Counted together with CLIENT_LOGIN_AUTH_FAILED
+		 * @since version 3.36.0 */
+		CLIENT_LOGIN_CLOSED
 	} CLIENT_LOGIN_RESULT;
 
 /** So many CLIENT_LOGIN_AUTH_FAILED for one lost connection, counted together: more could lock the

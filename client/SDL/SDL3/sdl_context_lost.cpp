@@ -507,8 +507,9 @@ SdlContext::LostNext SdlContext::lostClosed()
 	}
 	else if (std::exchange(_lostLoginAt, 0) != 0)
 	{
-		/* the server took the login and refused the session, or the line broke again */
-		if (lostRefusal(now))
+		/* the server took the login and refused the session or just closed the connection, or the
+		 * line broke again */
+		if (lostRefusal(now, freerdp_is_closed_by_server(context())))
 			return lostEnd();
 	}
 	else
@@ -516,7 +517,10 @@ SdlContext::LostNext SdlContext::lostClosed()
 		/* somebody wanted it, or it would end like this again */
 		if (!client_auto_reconnect_allowed(context()->instance))
 			return LostNext::Plain;
-		client_lost_closed(rules, now);
+		if (freerdp_is_closed_by_server(context()))
+			client_lost_closed_by_server(rules, now);
+		else
+			client_lost_closed(rules, now);
 	}
 	return lostReturn(0);
 }
@@ -547,8 +551,10 @@ bool SdlContext::lostTakeBack(bool cancelled)
 	return false;
 }
 
-/* A login failed. @return true when it must not be tried again */
-bool SdlContext::lostRefusal(Uint64 now)
+/* A login failed.
+ * @param closed the server had taken it, and closed the connection before a picture
+ * @return true when it must not be tried again */
+bool SdlContext::lostRefusal(Uint64 now, bool closed)
 {
 	const auto error = freerdp_get_last_error(context());
 	WLog_Print(_log, WLOG_INFO, "lost: the login failed: %s", freerdp_get_last_error_name(error));
@@ -560,7 +566,10 @@ bool SdlContext::lostRefusal(Uint64 now)
 	    sdl::lost_refusal::verdict(notAsked(), loginCertDeclined(), error, [this]()
 	                               { return client_auto_reconnect_result(context()->instance); });
 	if (!verdict.ends)
-		client_lost_login(_lostRules.get(), now, verdict.result);
+	{
+		const bool silent = closed && (verdict.result == CLIENT_LOGIN_FAILED);
+		client_lost_login(_lostRules.get(), now, silent ? CLIENT_LOGIN_CLOSED : verdict.result);
+	}
 	return verdict.ends;
 }
 

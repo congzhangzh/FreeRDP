@@ -87,11 +87,13 @@ struct client_lost
 	size_t tries;
 	size_t failed;     /* logins, one after the other, at a server that answers */
 	UINT32 authFailed; /* CLIENT_LOGIN_AUTH_FAILED since the last picture */
+	UINT32 closed;     /* CLIENT_LOGIN_CLOSED since the last session that lived */
 	UINT64 interval;
 	UINT64 fastSince; /* the first minutes begin again when there is news */
 	UINT64 nextTry;
 
 	/* the last login that worked, 0: none, and since when the connection before was lost */
+	UINT64 bornAt; /* the first connection */
 	UINT64 loginAt;
 	UINT64 lostSince;
 };
@@ -184,6 +186,18 @@ static void gone_again(CLIENT_LOST* lost, UINT64 now)
 	lost->nextTry = now + next_after_failed(lost);
 }
 
+/* One more login that is not to be tried often. @return TRUE when it was the last: Connect again
+ * does not start the count over, each is one login then */
+static BOOL enough(CLIENT_LOST* lost, UINT64 now, UINT32* count)
+{
+	if (*count < CLIENT_LOGIN_AUTH_FAILED_MAX)
+		(*count)++;
+	if (lost->authFailed + lost->closed < CLIENT_LOGIN_AUTH_FAILED_MAX)
+		return FALSE;
+	set_state(lost, now, CLIENT_LOST_ENDED);
+	return TRUE;
+}
+
 static void alive(CLIENT_LOST* lost, UINT64 now)
 {
 	lost->lastLife = now;
@@ -221,6 +235,7 @@ CLIENT_LOST* client_lost_new(BOOL knocks, UINT64 limit, UINT64 now)
 	lost->front = TRUE;
 	lost->connected = TRUE;
 	lost->fresh = TRUE;
+	lost->bornAt = now;
 	lost->lastLife = now;
 	lost->lastLook = now;
 	set_state(lost, now, CLIENT_LOST_FINE);
@@ -276,12 +291,23 @@ void client_lost_closed(CLIENT_LOST* lost, UINT64 now)
 	lost->waiting = FALSE;
 	lost->asked = FALSE;
 	lost->todo &= ~(UINT32)CLIENT_LOST_DO_ASK;
+	if (now - MAX(lost->bornAt, lost->loginAt) >= LIVED_MS)
+		lost->closed = 0;
 	if (lost->state == CLIENT_LOST_GONE)
 		return;
 	if ((lost->loginAt > 0) && (now - lost->loginAt < LIVED_MS))
 		gone_again(lost, now);
 	else
 		gone(lost, now);
+}
+
+void client_lost_closed_by_server(CLIENT_LOST* lost, UINT64 now)
+{
+	WINPR_ASSERT(lost);
+	const BOOL connected = lost->connected;
+	client_lost_closed(lost, now);
+	if (connected && (now - MAX(lost->bornAt, lost->loginAt) < LIVED_MS))
+		(void)enough(lost, now, &lost->closed);
 }
 
 /* Both say: what was true a moment ago may not be any more. The connection there is comes first,
@@ -348,15 +374,10 @@ void client_lost_login(CLIENT_LOST* lost, UINT64 now, CLIENT_LOGIN_RESULT result
 			set_state(lost, now, CLIENT_LOST_ENDED);
 			break;
 		case CLIENT_LOGIN_AUTH_FAILED:
-			/* Connect again does not start the count over: each is one login then */
-			if (lost->authFailed < CLIENT_LOGIN_AUTH_FAILED_MAX)
-				lost->authFailed++;
-			if (lost->authFailed >= CLIENT_LOGIN_AUTH_FAILED_MAX)
-			{
-				set_state(lost, now, CLIENT_LOST_ENDED);
-				break;
-			}
-			lost->nextTry = now + next_after_failed(lost);
+		case CLIENT_LOGIN_CLOSED:
+			if (!enough(lost, now,
+			            (result == CLIENT_LOGIN_CLOSED) ? &lost->closed : &lost->authFailed))
+				lost->nextTry = now + next_after_failed(lost);
 			break;
 		default:
 			lost->nextTry = now + next_after_failed(lost);

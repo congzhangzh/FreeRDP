@@ -100,6 +100,12 @@ extern "C"
 	 *  after a login that counts as a login that failed: a pause, and the limit goes on. */
 	FREERDP_API void client_lost_closed(CLIENT_LOST* lost, UINT64 now);
 
+	/** As client_lost_closed(), and it was the server that closed it
+	 * (freerdp_is_closed_by_server()). Within 10 s after a login that counts as
+	 * CLIENT_LOGIN_CLOSED, picture or not: only a session that lived longer starts that count over.
+	 * @since version 3.36.0 */
+	FREERDP_API void client_lost_closed_by_server(CLIENT_LOST* lost, UINT64 now);
+
 	/** The app came to the front (a window of it has the focus) or left it */
 	FREERDP_API void client_lost_front(CLIENT_LOST* lost, UINT64 now, BOOL front);
 

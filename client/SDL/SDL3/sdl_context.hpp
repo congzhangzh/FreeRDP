@@ -834,7 +834,7 @@ class SdlContext
 	[[nodiscard]] bool lostTakeBack(bool cancelled);
 	[[nodiscard]] UINT32 lostStep(Uint64 now);
 	[[nodiscard]] bool lostSay();
-	[[nodiscard]] bool lostRefusal(Uint64 now);
+	[[nodiscard]] bool lostRefusal(Uint64 now, bool closed = false);
 	[[nodiscard]] LostLogin lostLogin();
 	void lostPress(sdl::lost::Action action);
 	static Uint32 lostInsist(void* userdata, SDL_TimerID id, Uint32 interval);
