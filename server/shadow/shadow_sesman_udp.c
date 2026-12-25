@@ -153,6 +153,13 @@ void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
 	WLog_INFO(TAG, "QUIC: serving it through the session manager's UDP port");
 }
 
+void shadow_sesman_udp_hold_quic(rdpShadowServer* server, BOOL hold)
+{
+	WINPR_ASSERT(server);
+	if (server->quicSesman && server->listener)
+		freerdp_listener_hold_quic(server->listener, hold);
+}
+
 BOOL shadow_sesman_udp_hooks(freerdp_peer* peer, rdpShadowClient* client,
                              psPeerUdpWriteUnblocked writeUnblocked)
 {

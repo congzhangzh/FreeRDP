@@ -162,11 +162,13 @@ extern "C"
 	 * success.
 	 * @param resetKey 32 bytes (QUIC_RESET_KEY_LEN, quic_cid.h) that this server and the one after
 	 * it share, copied: a client of a server that is gone is then told so (a stateless reset)
-	 * instead of waiting for its idle timeout; nullptr: it waits */
+	 * instead of waiting for its idle timeout; nullptr: it waits
+	 * @param hold while *hold is not 0 a new client is refused at once (CONNECTION_REFUSED), those
+	 * that are in go on; read by the engine's thread as long as the listener is there */
 	WINPR_ATTR_MALLOC(quic_listener_free, 1)
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings,
-	                                                       const BYTE* resetKey);
+	                                                       const BYTE* resetKey, LONG* hold);
 
 	/** @brief quic_listener_new_relay(): TRUE once the relay's other end closed; the listener gets
 	 * no datagrams any more, for good */

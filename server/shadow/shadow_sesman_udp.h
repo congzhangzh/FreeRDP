@@ -41,6 +41,10 @@ BOOL shadow_sesman_udp_accept(int sockfd, int* ctl, BOOL* controlOnly);
  *  the listener's thread. */
 void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl);
 
+/** hold: a new QUIC client is refused at once and goes on over TCP, through the session manager;
+ *  those that are in stay. Any thread. */
+void shadow_sesman_udp_hold_quic(rdpShadowServer* server, BOOL hold);
+
 /** /quic:sesman: the session manager that relayed QUIC ended (a restart) and this server did not:
  *  server->quicOpen is FALSE again, so QUIC is not offered and the next connection claims it.
  *  Runs on the listener's thread, whose events tell of it. */

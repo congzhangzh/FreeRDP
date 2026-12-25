@@ -55,6 +55,10 @@ extern "C"
 	/** @return TRUE only when the user logged off; FALSE also when it can't be told */
 	WINPR_ATTR_NODISCARD BOOL session_end_is_logoff(const SESSION_END* end, UINT64 now);
 
+	/** @return TRUE while the desktop is about to go: from its word on, for SESSION_END_FRESH_MS,
+	 *  and once it left. One that is still there after that time got stuck, or stays */
+	WINPR_ATTR_NODISCARD BOOL session_end_is_ending(const SESSION_END* end, UINT64 now);
+
 	typedef enum
 	{
 		SESSION_END_GNOME,
@@ -70,6 +74,18 @@ extern "C"
 	WINPR_ATTR_MALLOC(session_end_bus_free, 1)
 	WINPR_ATTR_NODISCARD
 	sessionEndBus* session_end_bus_new(SESSION_END_DESKTOP desktop);
+
+	/** ends: session_end_is_ending() changed. On a thread of its own, which nothing else holds up:
+	 *  not the desktop, when it does not answer a call, either */
+	typedef void (*sessionEndCallback)(void* context, BOOL ends);
+
+	/** once, right after session_end_bus_new(); until session_end_bus_free()
+	 *  @return FALSE if there is no such thread: then ends is never called */
+	WINPR_ATTR_NODISCARD
+	BOOL session_end_bus_watch(sessionEndBus* bus, sessionEndCallback ends, void* context);
+
+	/** @return session_end_is_ending() now; FALSE for nullptr */
+	WINPR_ATTR_NODISCARD BOOL session_end_bus_ends(sessionEndBus* bus);
 
 	/** take what came, at least once a second: the time it is taken is the time it counts from */
 	void session_end_bus_process(sessionEndBus* bus);

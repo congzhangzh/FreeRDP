@@ -74,6 +74,13 @@ another device, for one). The session manager then waits up to 5 seconds for its
 the next one. A shadow server started for the desktop that ends is given up at once and does
 not count as a failed start (see below).
 
+From the moment GNOME or KDE Plasma says that its session is over (GNOME up to 1.5 s before it
+goes), its shadow server takes no new login: its socket has another name (`….sock.away`) and it
+refuses new QUIC clients, which then come over TCP and wait here like the others. The clients that
+are in stay until the end. A desktop that is still there after 5 s did not end after all: the same
+server takes its name back, if that is free, and logins again (`the desktop is still there: logins
+again`).
+
 An update of the shadow server takes effect at the next connection: the session manager
 sees that the running program is gone from disk and restarts it. The desktop stays; a client
 connected to the old server is dropped and reconnects.

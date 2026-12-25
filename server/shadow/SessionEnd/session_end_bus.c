@@ -19,7 +19,10 @@
 
 #include <freerdp/config.h>
 
+#include <errno.h>
+#include <poll.h>
 #include <string.h>
+#include <time.h>
 
 #include <systemd/sd-bus.h>
 
@@ -27,8 +30,10 @@
 #include <winpr/crt.h>
 #include <winpr/synch.h>
 #include <winpr/sysinfo.h>
+#include <winpr/thread.h>
 
 #include <freerdp/log.h>
+#include <freerdp/types.h>
 
 #include "session_end.h"
 
@@ -50,6 +55,12 @@ struct session_end_bus
 	SESSION_END end;
 	CRITICAL_SECTION lock;
 	sd_bus* bus;
+
+	/* session_end_bus_watch() */
+	HANDLE thread;
+	HANDLE stop;
+	sessionEndCallback ends;
+	void* context;
 };
 
 /* GNOME: org.gnome.SessionManager.SessionOver */
@@ -160,10 +171,98 @@ sessionEndBus* session_end_bus_new(SESSION_END_DESKTOP desktop)
 	return bus;
 }
 
+/* how long the watch may sleep, in ms: until sd-bus wants to run or the word gets old */
+WINPR_ATTR_NODISCARD
+static UINT64 session_end_sleep(sessionEndBus* bus, UINT64 now)
+{
+	UINT64 ms = 1000;
+	uint64_t usec = UINT64_MAX;
+	if ((sd_bus_get_timeout(bus->bus, &usec) >= 0) && (usec != UINT64_MAX))
+	{
+		struct timespec ts = WINPR_C_ARRAY_INIT;
+		(void)clock_gettime(CLOCK_MONOTONIC, &ts);
+		const uint64_t at = (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+		ms = MIN(ms, (usec > at) ? (usec - at + 999) / 1000 : 0);
+	}
+	if (session_end_is_ending(&bus->end, now) && !bus->end.gone)
+		ms = MIN(ms, bus->end.overAt + SESSION_END_FRESH_MS + 1 - now);
+	return ms;
+}
+
+static DWORD WINAPI session_end_thread(LPVOID arg)
+{
+	sessionEndBus* bus = (sessionEndBus*)arg;
+	WINPR_ASSERT(bus);
+
+	BOOL told = FALSE;
+	while (1)
+	{
+		session_end_bus_process(bus);
+
+		EnterCriticalSection(&bus->lock);
+		const UINT64 now = GetTickCount64();
+		const BOOL open = sd_bus_is_open(bus->bus) > 0;
+		/* the user's bus went during the end: nothing says any more that the desktop stays */
+		const BOOL ends = session_end_is_ending(&bus->end, now) || (told && !open);
+		const int events = sd_bus_get_events(bus->bus);
+		const UINT64 ms = session_end_sleep(bus, now);
+		struct pollfd fds[2] = { { .fd = GetEventFileDescriptor(bus->stop), .events = POLLIN },
+			                     { .fd = open ? sd_bus_get_fd(bus->bus) : -1,
+			                       .events = (short)((events > 0) ? events : POLLIN) } };
+		LeaveCriticalSection(&bus->lock);
+
+		/* outside the lock: whoever is told may ask back */
+		if (ends != told)
+			bus->ends(bus->context, ends);
+		told = ends;
+
+		if ((poll(fds, ARRAYSIZE(fds), (int)ms) < 0) && (errno != EINTR))
+			break;
+		if (WaitForSingleObject(bus->stop, 0) == WAIT_OBJECT_0)
+			break;
+	}
+	ExitThread(0);
+	return 0;
+}
+
+BOOL session_end_bus_watch(sessionEndBus* bus, sessionEndCallback ends, void* context)
+{
+	WINPR_ASSERT(ends);
+	if (!bus || bus->thread)
+		return FALSE;
+	bus->ends = ends;
+	bus->context = context;
+	bus->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (bus->stop)
+		bus->thread = CreateThread(nullptr, 0, session_end_thread, bus, 0, nullptr);
+	if (!bus->thread)
+		WLog_WARN(TAG, "no thread for the end of the desktop: a login at that moment may still "
+		               "find this server");
+	return bus->thread != nullptr;
+}
+
+BOOL session_end_bus_ends(sessionEndBus* bus)
+{
+	if (!bus)
+		return FALSE;
+	EnterCriticalSection(&bus->lock);
+	const BOOL ends = session_end_is_ending(&bus->end, GetTickCount64());
+	LeaveCriticalSection(&bus->lock);
+	return ends;
+}
+
 void session_end_bus_free(sessionEndBus* bus)
 {
 	if (!bus)
 		return;
+	if (bus->thread)
+	{
+		(void)SetEvent(bus->stop);
+		(void)WaitForSingleObject(bus->thread, INFINITE);
+		(void)CloseHandle(bus->thread);
+	}
+	if (bus->stop)
+		(void)CloseHandle(bus->stop);
 	(void)sd_bus_flush_close_unref(bus->bus);
 	DeleteCriticalSection(&bus->lock);
 	free(bus);

@@ -42,6 +42,7 @@ struct rdp_listener
 	HANDLE events[MAX_LISTENER_HANDLES];
 	void* quic[LISTENER_QUIC_MAX]; /* rdpQuicListener* with WITH_QUIC: one per address */
 	size_t num_quic;
+	LONG holdQuic; /* freerdp_listener_hold_quic(): its QUIC listeners read it */
 };
 
 #endif /* FREERDP_LIB_CORE_LISTENER_H */

@@ -33,6 +33,7 @@
 #include <winpr/crt.h>
 #include <winpr/interlocked.h>
 #include <winpr/synch.h>
+#include <winpr/sysinfo.h>
 #include <winpr/thread.h>
 
 #include "../session_end.h"
@@ -229,6 +230,82 @@ static void test_gnome(void)
 	session_end_bus_free(bus);
 }
 
+/* what the server is told, without anyone calling session_end_bus_process() */
+static volatile LONG told = -1;
+
+static void on_ends(WINPR_ATTR_UNUSED void* context, BOOL ends)
+{
+	(void)InterlockedExchange(&told, ends ? 1 : 0);
+}
+
+static void expect_told(const char* name, LONG want, UINT32 from, UINT32 to)
+{
+	const UINT64 start = GetTickCount64();
+	while ((InterlockedCompareExchange(&told, 0, 0) != want) && (GetTickCount64() - start < to))
+		Sleep(5);
+	const UINT64 took = GetTickCount64() - start;
+	const LONG got = InterlockedCompareExchange(&told, 0, 0);
+	const BOOL ok = (got == want) && (took >= from) && (took <= to);
+	(void)printf("%s: %s: told %" PRId32 " after %" PRIu64 " ms\n", ok ? "ok" : "FAILED", name,
+	             (INT32)got, took);
+	if (!ok)
+		failed++;
+}
+
+static void test_word(SESSION_END_DESKTOP which, const char* name, const char* manager,
+                      const char* shell)
+{
+	take(shell);
+	take(manager);
+	(void)InterlockedExchange(&told, -1);
+	sessionEndBus* bus = session_end_bus_new(which);
+	if (!bus || !session_end_bus_watch(bus, on_ends, nullptr))
+	{
+		(void)printf("FAILED: %s: the end can't be watched\n", name);
+		failed++;
+		session_end_bus_free(bus);
+		return;
+	}
+	Sleep(200);
+	expect_told(name, -1, 0, 100);
+
+	/* a logout that gets stuck: the logins come back */
+	if (which == SESSION_END_GNOME)
+		say(GNOME_PATH, GNOME_MANAGER, "SessionOver");
+	else
+		leave(manager);
+	expect_told(name, 1, 0, 1000);
+	if (!session_end_bus_ends(bus))
+	{
+		(void)printf("FAILED: %s: the bus does not say that it ends\n", name);
+		failed++;
+	}
+	expect_told(name, 0, SESSION_END_FRESH_MS - 1000, SESSION_END_FRESH_MS + 2000);
+
+	/* one that goes through: they don't, also long after it */
+	if (which == SESSION_END_GNOME)
+		say(GNOME_PATH, GNOME_MANAGER, "SessionOver");
+	else
+	{
+		take(manager);
+		leave(manager);
+	}
+	expect_told(name, 1, 0, 1000);
+	leave(shell);
+	Sleep(SESSION_END_FRESH_MS + 500);
+	expect_told(name, 1, 0, 100);
+
+	/* the next desktop on the same bus */
+	take(shell);
+	expect_told(name, 0, 0, 1000);
+
+	/* the desktop's process goes without a word */
+	leave(shell);
+	expect_told(name, 1, 0, 1000);
+	leave(manager);
+	session_end_bus_free(bus);
+}
+
 int TestShadowSessionEndBus(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	char address[512] = WINPR_C_ARRAY_INIT;
@@ -274,6 +351,8 @@ int TestShadowSessionEndBus(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* 
 
 	test_kde();
 	test_gnome();
+	test_word(SESSION_END_GNOME, "GNOME's word", GNOME_MANAGER, GNOME_DESKTOP);
+	test_word(SESSION_END_KDE, "KDE's word", KDE_MANAGER, KDE_DESKTOP);
 	expect(nullptr, "the user's bus can't be watched", FALSE);
 	rc = (failed == 0) ? 0 : -1;
 

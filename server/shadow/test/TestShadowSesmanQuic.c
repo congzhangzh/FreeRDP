@@ -39,6 +39,7 @@
 #include <freerdp/settings.h>
 
 #include "../../../libfreerdp/core/listener.h"
+#include "../../../libfreerdp/core/listener_quic.h"
 #include "../../../libfreerdp/core/quic.h"
 #include "../../../libfreerdp/core/udplistener.h"
 #include "../sesman/sesman_udp.h"
@@ -453,6 +454,53 @@ static BOOL a_client_is_told_that_its_connection_is_gone(rdpShadowServer* server
 	return TRUE;
 }
 
+/* The server's desktop is about to end: a new QUIC client is refused at once and goes on over TCP,
+ * where the session manager lets it wait for the next desktop. Who is in stays in. */
+static BOOL a_client_is_refused_while_the_desktop_ends(rdpShadowServer* server, UINT16 port,
+                                                       const uint8_t* key)
+{
+	Sesman sesman;
+	TEST(sesman_start(&sesman, port, key, nullptr));
+	/* also a claim that comes while it ends */
+	freerdp_listener_hold_quic(server->listener, TRUE);
+	claim(server, &sesman);
+	TEST(server->quicOpen);
+	TEST(!client_connects(port));
+	freerdp_listener_hold_quic(server->listener, FALSE);
+
+	BOOL refused = FALSE;
+	rdpQuicConn* conn = quic_client_connect(nullptr, "127.0.0.1", port, 5000, &refused);
+	TEST(conn);
+	rdpTransportLayer* in = quic_conn_new_layer(conn, nullptr);
+	TEST(in);
+
+	freerdp_listener_hold_quic(server->listener, TRUE);
+	const UINT64 start = GetTickCount64();
+	const BOOL connected = client_connects(port);
+	const UINT64 took = GetTickCount64() - start;
+	printf("the desktop ends: a new QUIC client %s after %" PRIu64 " ms\n",
+	       connected ? "connects" : "does not connect", took);
+	TEST(!connected);
+	TEST(took < 1000);
+	for (int x = 0; x < 20; x++)
+	{
+		TEST(in->Write(in->userContext, "x", 1) == 1);
+		Sleep(10);
+	}
+	freerdp_listener_hold_quic(server->listener, FALSE);
+	TEST(client_connects(port));
+
+	transport_layer_free(in);
+	TEST(sesman_end(&sesman));
+	for (int x = 0; server->quicOpen && (x < 100); x++)
+	{
+		Sleep(20);
+		shadow_sesman_udp_check_quic(server);
+	}
+	TEST(!server->quicOpen);
+	return TRUE;
+}
+
 int TestShadowSesmanQuic(int argc, char* argv[])
 {
 	(void)argc;
@@ -479,6 +527,7 @@ int TestShadowSesmanQuic(int argc, char* argv[])
 	uint8_t key[SESMAN_UDP_KEY_LEN] = WINPR_C_ARRAY_INIT;
 	(void)winpr_RAND(key, sizeof(key));
 	if (quic_survives_restarts(server, port) &&
+	    a_client_is_refused_while_the_desktop_ends(server, port, key) &&
 	    a_client_is_told_that_its_connection_is_gone(server, port, key) &&
 	    a_client_is_told_that_its_connection_is_gone(server, port, nullptr))
 		rc = 0;

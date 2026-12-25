@@ -48,6 +48,10 @@ extern "C"
 	 * @return how many were freed */
 	FREERDP_LOCAL size_t freerdp_listener_drop_closed_quic_relays(freerdp_listener* instance);
 
+	/** @brief While held, a new QUIC client is refused (CONNECTION_REFUSED) and goes to TCP at
+	 * once; the connections there are go on. Also for the listeners opened later. Any thread. */
+	FREERDP_LOCAL void freerdp_listener_hold_quic(freerdp_listener* instance, BOOL hold);
+
 	/** @brief A QUIC client was sent the last thing it is told: our side of its stream ends, what
 	 * it still sends is dropped until it has closed, for ms at most (dropped: how many bytes).
 	 * Nothing can be written after it. Call it on the peer's own thread.

@@ -209,6 +209,7 @@ struct quic_engine
 	 * its own; relayClosed (written under lock) once its other end closed */
 	BOOL relay;
 	BOOL relayClosed;
+	LONG* hold; /* server, a relay's: not 0: a new client is refused (quic_listener_new_relay) */
 	UINT32 softErrors; /* client: socket errors carried through once the connection was up */
 	quicCc cc;         /* server: for the clients that name none; client: its own */
 	UINT64 lastMark;   /* client: when the I/O thread was last seen running (quic_client_mark) */
@@ -2094,12 +2095,39 @@ static BOOL quic_conn_init_tls(quicEngine* e, rdpQuicConn* c, const char* sni)
 	return TRUE;
 }
 
+/* The answer to a client's first packet while the server takes nobody: the client goes to TCP at
+ * once. Nothing is kept for it. */
+static void quic_engine_refuse(quicEngine* e, const struct sockaddr* from, int fromLen,
+                               const ngtcp2_pkt_hd* hd)
+{
+	if (quic_lose())
+		return;
+	static const char reason[] = "the server's desktop ends";
+	BYTE message[UDPOTHER_HEADER + QUIC_PKT];
+	const ngtcp2_ssize n = ngtcp2_crypto_write_connection_close(
+	    &message[UDPOTHER_HEADER], QUIC_PKT, hd->version, &hd->scid, &hd->dcid,
+	    NGTCP2_CONNECTION_REFUSED, (const uint8_t*)reason, sizeof(reason) - 1);
+	if ((n <= 0) || !udpother_encode(message, from, (size_t)fromLen))
+		return;
+	message[0] = UDPOTHER_ANSWER_ONLY; /* whoever sent this is no client of ours */
+	if (_send(e->sock, (const char*)message, WINPR_ASSERTING_INT_CAST(int, UDPOTHER_HEADER + n),
+	          MSG_NOSIGNAL) < 0)
+		WLog_DBG(TAG, "relay send of a refusal: error %d", WSAGetLastError());
+	else
+		WLog_INFO(TAG, "a new QUIC client is refused: %s", reason);
+}
+
 static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, int fromLen,
                                    const uint8_t* pkt, size_t len)
 {
 	ngtcp2_pkt_hd hd = WINPR_C_ARRAY_INIT;
 	if (ngtcp2_accept(&hd, pkt, len) != 0)
 		return;
+	if (e->hold && (InterlockedCompareExchange(e->hold, 0, 0) != 0))
+	{
+		quic_engine_refuse(e, from, fromLen, &hd);
+		return;
+	}
 	if (e->nconns >= QUIC_MAX_CONNS)
 	{
 		WLog_WARN(TAG, "%u QUIC connections: a new one is refused", QUIC_MAX_CONNS);
@@ -2988,13 +3016,15 @@ static rdpQuicListener* quic_listener_alloc(const rdpSettings* settings)
 	return listener;
 }
 
-rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings, const BYTE* resetKey)
+rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings, const BYTE* resetKey,
+                                         LONG* hold)
 {
 	rdpQuicListener* listener = quic_listener_alloc(settings);
 	if (!listener)
 		return nullptr;
 	quicEngine* e = listener->engine;
 	e->relay = TRUE;
+	e->hold = hold;
 	e->sock = (SOCKET)fd;
 	if (resetKey)
 	{

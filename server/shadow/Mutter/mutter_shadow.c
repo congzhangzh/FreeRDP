@@ -5081,7 +5081,11 @@ static void mutter_input_check(mutterShadowSubsystem* mutter, HANDLE* eiEvent)
 	    mutter->ei && (mutter->inputGone ||
 	                   (mutter->inputLostAt && !(mutter->pointerReady && mutter->keyboardReady) &&
 	                    (now - mutter->inputConnectAt > MUTTER_INPUT_RETRY_MAX_MS)));
-	const BOOL renew = mutter->ei && !gone && mutter->inputRenew;
+	/* A new connection is a call that waits for GNOME, up to MUTTER_INPUT_CALL_TIMEOUT_US: not
+	 * while it ends, this thread has to see that. One that stays there gets it afterwards; what
+	 * is connected goes on meanwhile. */
+	const BOOL ends = session_end_bus_ends(mutter->sessionEnd);
+	const BOOL renew = mutter->ei && !gone && mutter->inputRenew && !ends;
 	const BOOL ready =
 	    mutter->ei && !gone && !renew && mutter->pointerReady && mutter->keyboardReady;
 	LeaveCriticalSection(&mutter->eiLock);
@@ -5138,7 +5142,7 @@ static void mutter_input_check(mutterShadowSubsystem* mutter, HANDLE* eiEvent)
 		LeaveCriticalSection(&mutter->eiLock);
 	}
 
-	if (!mutter->ei && (now >= mutter->inputRetryAt))
+	if (!mutter->ei && !ends && (now >= mutter->inputRetryAt))
 	{
 		mutter->inputRetryDelay = MIN(MAX(2 * mutter->inputRetryDelay, MUTTER_INPUT_RETRY_MIN_MS),
 		                              MUTTER_INPUT_RETRY_MAX_MS);
@@ -5237,7 +5241,7 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 		/* input that is gone, also without a word on libei's fd (a client's thread found out) */
 		if (mutter->inputLostAt || mutter->inputGone)
 			timeout = MIN(timeout, 50);
-		if (mutter->inputRenew)
+		if (mutter->inputRenew && !session_end_bus_ends(mutter->sessionEnd))
 			timeout = 0;
 
 		const DWORD status =
@@ -5282,21 +5286,22 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 			shadow_subsystem_apply_pick(&mutter->common);
 
 		/* a Closed that follows the node's end (the user stopped the sharing)
-		 * wins over recording the monitor again */
+		 * wins over recording the monitor again; so does the desktop's end */
+		const BOOL ends = session_end_bus_ends(mutter->sessionEnd);
 		for (UINT32 i = 0; i < mutter->outputCount; i++)
 		{
 			mutterOutput* output = &mutter->outputs[i];
 			if (!output->used)
 				continue;
-			if (output->streamGone && !mutter->closed &&
+			if (output->streamGone && !mutter->closed && !ends &&
 			    (GetTickCount64() - output->streamGoneAt >= MUTTER_STREAM_GONE_GRACE_MS))
 				mutter_record_again(mutter, output);
-			if (output->reconnect && !mutter->closed)
+			if (output->reconnect && !mutter->closed && !ends)
 				mutter_reconnect(mutter, output);
 			if (!output->streamGone && !mutter->closed)
 				mutter_whole_frame_check(output);
 		}
-		if (mutter->layoutPending && !mutter->closed && mutter_layout_ready(mutter))
+		if (mutter->layoutPending && !mutter->closed && !ends && mutter_layout_ready(mutter))
 			mutter_apply_monitors_config(mutter);
 
 		if (mutter->ei)
@@ -5575,6 +5580,13 @@ static UINT32 mutter_shadow_end_reason(rdpShadowSubsystem* subsystem)
 	return session_end_bus_is_logoff(mutter->sessionEnd) ? ERRINFO_LOGOFF_BY_USER : ERRINFO_SUCCESS;
 }
 
+static void mutter_desktop_ends(void* context, BOOL ends)
+{
+	const mutterShadowSubsystem* mutter = (const mutterShadowSubsystem*)context;
+	WINPR_ASSERT(mutter);
+	shadow_server_desktop_ends(mutter->common.server, ends);
+}
+
 WINPR_ATTR_NODISCARD
 static int mutter_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 {
@@ -5597,6 +5609,7 @@ static int mutter_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 	}
 
 	mutter->sessionEnd = session_end_bus_new(SESSION_END_GNOME);
+	(void)session_end_bus_watch(mutter->sessionEnd, mutter_desktop_ends, mutter);
 	mutter->thread = CreateThread(nullptr, 0, mutter_shadow_subsystem_thread, mutter, 0, nullptr);
 	if (!mutter->thread)
 	{

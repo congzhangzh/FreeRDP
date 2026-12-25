@@ -504,6 +504,10 @@ extern "C"
 		/** why the server ends, for its clients (pfnShadowEndReason), set once it does
 		 *  @since version 3.36.0 */
 		LONG endReason;
+		/** the server's local socket: 0 there is none (any more), 1 it has its name, 2 it has
+		 *  another one while the desktop ends (shadow_server_desktop_ends()); under lock
+		 *  @since version 3.36.0 */
+		UINT32 socketState;
 	};
 
 	struct rdp_shadow_surface
@@ -832,6 +836,12 @@ extern "C"
 	 *  FreeRDP::Advanced::Stats channel gets nothing. @since version 3.34.0 */
 	FREERDP_API void shadow_subsystem_notice(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
 	                                         const char* text);
+
+	/** A subsystem's desktop said that it is about to end (ends), or is still there a while later:
+	 *  meanwhile a server behind the session manager takes no new login. The session manager finds
+	 *  none, waits for the end and hands the login to the next desktop. The clients that are in
+	 *  stay. Any thread. @since version 3.36.0 */
+	FREERDP_API void shadow_server_desktop_ends(rdpShadowServer* server, BOOL ends);
 
 	/** Waits until every client has taken the frame published last (at once when none is out);
 	 *  then the subsystem may write the surface again. @since version 3.34.0 */

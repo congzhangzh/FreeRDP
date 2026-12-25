@@ -2373,7 +2373,8 @@ static void kwin_input_check(kwinShadowSubsystem* kwin, HANDLE* eiEvent)
 	if (!kwin->ei && !kwin->inputLostAt)
 		kwin->inputLostAt = now;
 
-	if (!kwin->ei && (now >= kwin->inputRetryAt))
+	/* a call that waits for KWin, up to KWIN_INPUT_CALL_TIMEOUT_US: not while it ends */
+	if (!kwin->ei && !session_end_bus_ends(kwin->sessionEnd) && (now >= kwin->inputRetryAt))
 	{
 		kwin->inputRetryDelay =
 		    MIN(MAX(2 * kwin->inputRetryDelay, KWIN_INPUT_RETRY_MIN_MS), KWIN_INPUT_RETRY_MAX_MS);
@@ -3485,6 +3486,13 @@ static UINT32 kwin_shadow_end_reason(rdpShadowSubsystem* subsystem)
 	return session_end_bus_is_logoff(kwin->sessionEnd) ? ERRINFO_LOGOFF_BY_USER : ERRINFO_SUCCESS;
 }
 
+static void kwin_desktop_ends(void* context, BOOL ends)
+{
+	const kwinShadowSubsystem* kwin = (const kwinShadowSubsystem*)context;
+	WINPR_ASSERT(kwin);
+	shadow_server_desktop_ends(kwin->common.server, ends);
+}
+
 WINPR_ATTR_NODISCARD
 static int kwin_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 {
@@ -3499,6 +3507,7 @@ static int kwin_shadow_subsystem_start(rdpShadowSubsystem* subsystem)
 		return -1;
 	}
 	kwin->sessionEnd = session_end_bus_new(SESSION_END_KDE);
+	(void)session_end_bus_watch(kwin->sessionEnd, kwin_desktop_ends, kwin);
 	kwin->thread = CreateThread(nullptr, 0, kwin_shadow_subsystem_thread, kwin, 0, nullptr);
 	if (!kwin->thread)
 	{

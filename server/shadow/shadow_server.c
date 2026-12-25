@@ -1575,12 +1575,86 @@ static BOOL shadow_server_wait_clients(rdpShadowServer* server, DWORD ms)
 	return TRUE;
 }
 
+/* rdpShadowServer::socketState */
+#define SHADOW_SOCKET_GONE 0
+#define SHADOW_SOCKET_THERE 1
+#define SHADOW_SOCKET_AWAY 2
+
 /* a local socket (/ipc-socket) and no address to bind to */
 WINPR_ATTR_NODISCARD
 static BOOL shadow_server_is_local(const rdpShadowServer* server)
 {
 	return server->ipcSocket && (strncmp(bind_address, server->ipcSocket,
 	                                     strnlen(bind_address, sizeof(bind_address))) != 0);
+}
+
+/* the local socket's name while no login may find it */
+WINPR_ATTR_NODISCARD
+static char* shadow_server_away_path(const rdpShadowServer* server)
+{
+	char* path = nullptr;
+	size_t len = 0;
+	return (winpr_asprintf(&path, &len, "%s.away", server->ipcSocket) > 0) ? path : nullptr;
+}
+
+/* The socket keeps listening under another name, so that the very same one can come back: a second
+ * listener would leave the logins that already wait in the first one behind. */
+void shadow_server_desktop_ends(rdpShadowServer* server, BOOL ends)
+{
+	if (!server || !shadow_server_is_local(server))
+		return;
+	char* away = shadow_server_away_path(server);
+	if (!away)
+		return;
+
+	EnterCriticalSection(&server->lock);
+	if (server->socketState == (ends ? SHADOW_SOCKET_THERE : SHADOW_SOCKET_AWAY))
+	{
+		/* What a server that crashed left under the other name is replaced. The socket's own name
+		 * is taken back only when it is free: a socket there now is another server's. */
+		const BOOL moved =
+		    ends ? winpr_MoveFileEx(server->ipcSocket, away, MOVEFILE_REPLACE_EXISTING)
+		         : winpr_MoveFileEx(away, server->ipcSocket, 0);
+		if (moved)
+		{
+			server->socketState = ends ? SHADOW_SOCKET_AWAY : SHADOW_SOCKET_THERE;
+#if defined(WITH_SHADOW_SESMAN_UDP)
+			shadow_sesman_udp_hold_quic(server, ends);
+#endif
+			WLog_INFO(TAG, "%s",
+			          ends ? "the desktop is about to end: a login waits for the next one"
+			               : "the desktop is still there: logins again");
+		}
+		else if (ends)
+			WLog_WARN(TAG, "cannot rename %s (error %" PRIu32 "): a login may still come here",
+			          server->ipcSocket, GetLastError());
+		else
+			WLog_WARN(TAG,
+			          "the desktop is still there, but %s is not free (error %" PRIu32
+			          "): this server takes no login any more",
+			          server->ipcSocket, GetLastError());
+	}
+	LeaveCriticalSection(&server->lock);
+	free(away);
+}
+
+/* the server ends: its local socket goes for good, under the name it has now and no other */
+static void shadow_server_drop_socket(rdpShadowServer* server)
+{
+	if (!shadow_server_is_local(server))
+		return;
+	EnterCriticalSection(&server->lock);
+	if (server->socketState == SHADOW_SOCKET_THERE)
+		(void)winpr_DeleteFile(server->ipcSocket);
+	else if (server->socketState == SHADOW_SOCKET_AWAY)
+	{
+		char* away = shadow_server_away_path(server);
+		if (away)
+			(void)winpr_DeleteFile(away);
+		free(away);
+	}
+	server->socketState = SHADOW_SOCKET_GONE;
+	LeaveCriticalSection(&server->lock);
 }
 
 WINPR_ATTR_NODISCARD
@@ -1646,13 +1720,13 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 		(void)InterlockedExchange(&server->endReason, WINPR_ASSERTING_INT_CAST(LONG, reason));
 		/* its local socket goes at once: whoever looks for a server there (the session manager, for
 		 * a login that comes this soon) must not find one that ends */
-		if (shadow_server_is_local(server))
-			(void)winpr_DeleteFile(server->ipcSocket);
+		shadow_server_drop_socket(server);
 	}
 	else
 	{
 		/* no new client, and a QUIC client is told at once (CONNECTION_CLOSE) */
 		listener->Close(listener);
+		shadow_server_drop_socket(server);
 	}
 
 	/* Signal to the clients that server is being stopped and wait for them to disconnect, with
@@ -1944,6 +2018,7 @@ int shadow_server_start(rdpShadowServer* server)
 	else
 	{
 		status = server->listener->OpenLocal(server->listener, server->ipcSocket);
+		server->socketState = status ? SHADOW_SOCKET_THERE : SHADOW_SOCKET_GONE;
 
 		if (!status)
 		{

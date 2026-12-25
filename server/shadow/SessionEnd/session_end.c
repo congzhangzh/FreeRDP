@@ -54,6 +54,14 @@ void session_end_heard_gone(SESSION_END* end, UINT64 now)
 	end->goneAt = now;
 }
 
+BOOL session_end_is_ending(const SESSION_END* end, UINT64 now)
+{
+	WINPR_ASSERT(end);
+	if (end->gone)
+		return TRUE;
+	return end->over && (now >= end->overAt) && (now - end->overAt <= SESSION_END_FRESH_MS);
+}
+
 BOOL session_end_is_logoff(const SESSION_END* end, UINT64 now)
 {
 	WINPR_ASSERT(end);
