@@ -33,7 +33,17 @@ find_package(PkgConfig REQUIRED)
 # ..._get_expiry2 and its family: 1.23
 pkg_check_modules(HUB_NGTCP2 REQUIRED IMPORTED_TARGET libngtcp2_crypto_ossl libngtcp2>=1.23)
 
-add_library(session-hub-line STATIC hub_line.c hub_line.h hub_queue.c hub_queue.h)
+add_library(
+  session-hub-line STATIC
+  hub_line.c
+  hub_line.h
+  hub_pipe.c
+  hub_pipe.h
+  hub_queue.c
+  hub_queue.h
+  hub_seal.c
+  hub_seal.h
+)
 target_compile_features(session-hub-line PUBLIC c_std_11)
 target_link_libraries(session-hub-line PUBLIC PkgConfig::HUB_NGTCP2 OpenSSL::SSL OpenSSL::Crypto)
 

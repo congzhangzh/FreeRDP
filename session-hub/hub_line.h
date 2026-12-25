@@ -24,10 +24,13 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
+#include <openssl/types.h>
+
 /* One line: a QUIC connection with TLS 1.3 in which BOTH sides show their key (standard client
  * certificates). A key is known by its fingerprint, the SHA-256 of its public half. The sessions'
  * packets travel in DATAGRAM frames, never in a stream: a lost one must not hold up the next.
- * One stream carries short lines of text, the words between a device and the hub.
+ * One stream carries short lines of text, the words between a device and the hub. A TCP connection
+ * is a stream of its own, a pipe: there every byte counts, and it ends at the helper on each side.
  *
  * The line opens no socket and reads no clock: packets go out through a call, the time (ns,
  * monotonic) comes in with every call. So a test can run it in simulated time. */
@@ -37,6 +40,10 @@
 /** what a session's QUIC sends in its very first packets: the line carries nothing before it
  * can carry this whole */
 #define HUB_PACKET_MIN 1200
+#define HUB_PIPES 16 /* that the other side may open in one line at a time */
+/** What one pipe may send before the receiver says that it passed bytes on. It bounds what waits
+ * at the hub, and with a long road also the speed: this much per round trip. */
+#define HUB_PIPE_WINDOW (512 * 1024)
 
 typedef struct hubTls hubTls;
 typedef struct hubLine hubLine;
@@ -52,6 +59,7 @@ void hub_tls_free(hubTls* tls);
  * exist already. */
 int hub_key_make(const char* keyFile, const char* certFile, char fingerprint[HUB_FINGERPRINT]);
 int hub_key_read(const char* certFile, char fingerprint[HUB_FINGERPRINT]);
+int hub_fingerprint(const X509* cert, char out[HUB_FINGERPRINT]);
 
 typedef struct
 {
@@ -62,6 +70,13 @@ typedef struct
 	void (*packet)(void* user, hubLine* line, uint32_t flow, const uint8_t* data, size_t len);
 	/** a line of text arrived, without its end of line */
 	void (*text)(void* user, hubLine* line, const char* text);
+	/** Bytes of a pipe, in order; an unknown number is a new pipe. end: no more come. Say
+	 * hub_line_pipe_took() once they are passed on: until then the sender gets no new room. */
+	void (*pipe)(void* user, hubLine* line, int64_t pipe, const uint8_t* data, size_t len, int end);
+	/** So many bytes of hub_line_pipe_write() have left. */
+	void (*pipe_sent)(void* user, hubLine* line, int64_t pipe, size_t len);
+	/** The pipe is over: both sides said their end, or it broke. Its number is void now. */
+	void (*pipe_gone)(void* user, hubLine* line, int64_t pipe, int broken);
 } hubCalls;
 
 typedef struct
@@ -74,7 +89,10 @@ typedef struct
 	uint64_t byPacing; /* times the pacing stopped one */
 	uint64_t waited;   /* ns, all packets together */
 	uint64_t waitedMax;
-	uint64_t quiet; /* times "nothing more to send" was told to the congestion control */
+	uint64_t pipeOut; /* bytes of pipes */
+	uint64_t pipeIn;
+	uint64_t pileMax; /* the most that ever waited in one pipe */
+	uint64_t quiet;   /* times "nothing more to send" was told to the congestion control */
 	uint64_t window;
 	uint64_t inFlight;
 	uint64_t rtt;  /* ns, smoothed */
@@ -105,6 +123,18 @@ int hub_line_packet(hubLine* line, uint32_t flow, const uint8_t* data, size_t le
 
 /** Queues a line of text (no end of line in it). */
 int hub_line_text(hubLine* line, const char* text);
+
+/** @return the pipe's number, or -1 */
+int64_t hub_line_pipe_open(hubLine* line);
+
+/** Takes everything; how much waits is the caller's business (hub_line_pipe_waits()).
+ * @return 0, or -1: this pipe is over */
+int hub_line_pipe_write(hubLine* line, int64_t pipe, const uint8_t* data, size_t len, int end);
+size_t hub_line_pipe_waits(hubLine* line, int64_t pipe);
+void hub_line_pipe_took(hubLine* line, int64_t pipe, size_t len);
+
+/** Breaks it off, both directions. No pipe_gone follows. */
+void hub_line_pipe_end(hubLine* line, int64_t pipe);
 
 /** Sends what may go and does what is due. Call it after every read, packet and text, and when
  * hub_line_due() is reached. @return as hub_line_read() */

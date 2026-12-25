@@ -36,6 +36,7 @@
 #include <openssl/x509.h>
 
 #include "hub_line.h"
+#include "hub_pipe.h"
 #include "hub_queue.h"
 
 #define HUB_ALPN "\x0drdp-hub-line1"
@@ -51,7 +52,9 @@
 #define HUB_KEEP_ALIVE (10 * NGTCP2_SECONDS)
 #define HUB_HANDSHAKE (5 * NGTCP2_SECONDS)
 #define HUB_RETRY_LIFE (5 * NGTCP2_SECONDS)
-#define HUB_TEXT_WINDOW (16 * 1024)
+#define HUB_TEXT 0 /* QUIC's number of the first stream a device opens: the words */
+#define HUB_PARTS 8
+#define HUB_BROKEN 1 /* QUIC's error code for a connection that broke */
 
 struct hubTls
 {
@@ -60,14 +63,6 @@ struct hubTls
 	hubMay may;
 	void* user;
 };
-
-typedef struct hubText
-{
-	struct hubText* next;
-	size_t len;
-	uint64_t end; /* where it ends in the stream */
-	uint8_t data[];
-} hubText;
 
 struct hubLine
 {
@@ -89,11 +84,10 @@ struct hubLine
 	hubQueue queue;
 	hubNumbers n;
 
-	int64_t sid;
-	hubText* out; /* until the other side has it: ngtcp2 points into it */
-	hubText* outTail;
-	uint64_t outEnd;
-	uint64_t outSent;
+	hubPipe text;
+	hubPipe pipes[2 * HUB_PIPES]; /* opened here, and by the other side */
+	size_t turn;                  /* the pipe that may go next */
+	int pipesTurn;                /* pipes and packets take turns when both wait */
 	char in[HUB_TEXT_MAX];
 	size_t inLen;
 };
@@ -102,7 +96,7 @@ struct hubLine
 /* keys                                                                                       */
 /* ------------------------------------------------------------------------------------------ */
 
-static int hub_fingerprint(const X509* cert, char out[HUB_FINGERPRINT])
+int hub_fingerprint(const X509* cert, char out[HUB_FINGERPRINT])
 {
 	uint8_t* der = NULL;
 	const int len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(cert), &der);
@@ -332,22 +326,48 @@ static int hub_cb_handshake(ngtcp2_conn* conn, void* user)
 	return 0;
 }
 
+static hubPipe* hub_pipe_find(hubLine* line, int64_t id)
+{
+	for (size_t x = 0; (id > HUB_TEXT) && (x < 2 * HUB_PIPES); x++)
+	{
+		if (line->pipes[x].used && (line->pipes[x].id == id))
+			return &line->pipes[x];
+	}
+	return NULL;
+}
+
+static hubPipe* hub_pipe_place(hubLine* line, int64_t id)
+{
+	for (size_t x = 0; x < 2 * HUB_PIPES; x++)
+	{
+		if (!line->pipes[x].used)
+		{
+			line->pipes[x] = (hubPipe){ .used = 1, .id = id };
+			return &line->pipes[x];
+		}
+	}
+	return NULL;
+}
+
+/* its user forgets it now; the memory stays until QUIC has closed the stream */
+static void hub_pipe_gone(hubLine* line, hubPipe* pipe, int broken)
+{
+	if (pipe->dead)
+		return;
+	pipe->dead = 1;
+	line->calls.pipe_gone(line->user, line, pipe->id, broken);
+}
+
 static int hub_cb_stream_open(ngtcp2_conn* conn, int64_t sid, void* user)
 {
 	(void)conn;
-	hubLine* line = user;
-	if (line->sid < 0)
-		line->sid = sid;
+	if ((sid != HUB_TEXT) && !hub_pipe_place(user, sid))
+		return NGTCP2_ERR_CALLBACK_FAILURE;
 	return 0;
 }
 
-static int hub_cb_stream(ngtcp2_conn* conn, uint32_t flags, int64_t sid, uint64_t offset,
-                         const uint8_t* data, size_t len, void* user, void* streamUser)
+static int hub_text_in(hubLine* line, const uint8_t* data, size_t len)
 {
-	(void)flags;
-	(void)offset;
-	(void)streamUser;
-	hubLine* line = user;
 	for (size_t x = 0; x < len; x++)
 	{
 		if (data[x] == '\n')
@@ -357,13 +377,35 @@ static int hub_cb_stream(ngtcp2_conn* conn, uint32_t flags, int64_t sid, uint64_
 			line->calls.text(line->user, line, line->in);
 		}
 		else if ((data[x] < 0x20) || (data[x] == 0x7f) || (line->inLen + 1 >= sizeof(line->in)))
-			return NGTCP2_ERR_CALLBACK_FAILURE; /* no text of ours */
+			return -1; /* no text of ours */
 		else
 			line->in[line->inLen++] = (char)data[x];
 	}
-	if (ngtcp2_conn_extend_max_stream_offset(conn, sid, len) != 0)
-		return NGTCP2_ERR_CALLBACK_FAILURE;
+	return 0;
+}
+
+static int hub_cb_stream(ngtcp2_conn* conn, uint32_t flags, int64_t sid, uint64_t offset,
+                         const uint8_t* data, size_t len, void* user, void* streamUser)
+{
+	(void)offset;
+	(void)streamUser;
+	hubLine* line = user;
+	/* the limit of the whole line never holds anything up: one slow pipe must not stop the rest.
+	 * What may wait is limited pipe by pipe (hub_line_pipe_took()). */
 	ngtcp2_conn_extend_max_offset(conn, len);
+	if (sid == HUB_TEXT)
+	{
+		if ((hub_text_in(line, data, len) != 0) ||
+		    (ngtcp2_conn_extend_max_stream_offset(conn, sid, len) != 0))
+			return NGTCP2_ERR_CALLBACK_FAILURE;
+		return 0;
+	}
+	const hubPipe* pipe = hub_pipe_find(line, sid);
+	if (!pipe || pipe->dead)
+		return 0;
+	line->n.pipeIn += len;
+	line->calls.pipe(line->user, line, sid, data, len,
+	                 (flags & NGTCP2_STREAM_DATA_FLAG_FIN) ? 1 : 0);
 	return 0;
 }
 
@@ -371,18 +413,42 @@ static int hub_cb_acked(ngtcp2_conn* conn, int64_t sid, uint64_t offset, uint64_
                         void* streamUser)
 {
 	(void)conn;
-	(void)sid;
 	(void)streamUser;
 	hubLine* line = user;
-	while (line->out && (line->out->end <= offset + len))
-	{
-		hubText* t = line->out;
-		line->out = t->next;
-		if (!line->out)
-			line->outTail = NULL;
-		free(t);
-	}
+	hubPipe* pipe = sid == HUB_TEXT ? &line->text : hub_pipe_find(line, sid);
+	if (pipe)
+		hub_pipe_acked(pipe, offset + len);
 	return 0;
+}
+
+static int hub_cb_stream_close(ngtcp2_conn* conn, uint32_t flags, int64_t sid, uint64_t error,
+                               void* user, void* streamUser)
+{
+	(void)streamUser;
+	hubPipe* pipe = hub_pipe_find(user, sid);
+	if (!pipe)
+		return 0;
+	hub_pipe_gone(user, pipe, (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && error);
+	hub_pipe_clear(pipe);
+	if (!ngtcp2_conn_is_local_stream2(conn, sid))
+		ngtcp2_conn_extend_max_streams_bidi(conn, 1);
+	return 0;
+}
+
+/* a connection that broke on the other side is broken here too, both directions */
+static int hub_cb_stream_reset(ngtcp2_conn* conn, int64_t sid, uint64_t size, uint64_t error,
+                               void* user, void* streamUser)
+{
+	(void)size;
+	(void)error;
+	(void)streamUser;
+	if (sid == HUB_TEXT)
+		return NGTCP2_ERR_CALLBACK_FAILURE;
+	hubPipe* pipe = hub_pipe_find(user, sid);
+	if (pipe)
+		hub_pipe_gone(user, pipe, 1);
+	return ngtcp2_conn_shutdown_stream(conn, 0, sid, HUB_BROKEN) == 0 ? 0
+	                                                                  : NGTCP2_ERR_CALLBACK_FAILURE;
 }
 
 static int hub_cb_datagram(ngtcp2_conn* conn, uint32_t flags, const uint8_t* data, size_t len,
@@ -425,6 +491,8 @@ static void hub_callbacks(ngtcp2_callbacks* cb, int server)
 	cb->stream_open = hub_cb_stream_open;
 	cb->recv_stream_data = hub_cb_stream;
 	cb->acked_stream_data_offset = hub_cb_acked;
+	cb->stream_close = hub_cb_stream_close;
+	cb->stream_reset = hub_cb_stream_reset;
 	cb->recv_datagram = hub_cb_datagram;
 }
 
@@ -444,9 +512,10 @@ static void hub_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, uint6
 	st->pmtud_probeslen = sizeof(hub_probes) / sizeof(hub_probes[0]);
 
 	ngtcp2_transport_params_default(tp);
-	tp->initial_max_stream_data_bidi_local = HUB_TEXT_WINDOW;
-	tp->initial_max_stream_data_bidi_remote = HUB_TEXT_WINDOW;
-	tp->initial_max_data = HUB_TEXT_WINDOW;
+	tp->initial_max_stream_data_bidi_local = HUB_PIPE_WINDOW;
+	tp->initial_max_stream_data_bidi_remote = HUB_PIPE_WINDOW;
+	tp->initial_max_data = (uint64_t)HUB_PIPES * HUB_PIPE_WINDOW;
+	tp->initial_max_streams_bidi = HUB_PIPES;
 	tp->max_idle_timeout = HUB_IDLE;
 	tp->max_datagram_frame_size = 65535;
 }
@@ -464,7 +533,6 @@ static hubLine* hub_line_new(const hubTls* tls, const hubCalls* calls, const str
 	line->tls = tls;
 	line->calls = *calls;
 	line->user = calls->user;
-	line->sid = -1;
 	memcpy(&line->local, local, localLen);
 	line->localLen = localLen;
 	hub_queue_init(&line->queue, queueLimit);
@@ -597,7 +665,7 @@ hubLine* hub_line_accept(const hubTls* tls, const hubCalls* calls, const uint8_t
 	st.token = hd.token;
 	st.tokenlen = hd.tokenlen;
 	st.token_type = NGTCP2_TOKEN_TYPE_RETRY;
-	tp.initial_max_streams_bidi = 1;
+	tp.initial_max_streams_bidi = HUB_PIPES + 1; /* and the words */
 	tp.original_dcid = odcid;
 	tp.original_dcid_present = 1;
 	tp.retry_scid = hd.dcid;
@@ -698,46 +766,132 @@ int hub_line_packet(hubLine* line, uint32_t flow, const uint8_t* data, size_t le
 
 int hub_line_text(hubLine* line, const char* text)
 {
+	char out[HUB_TEXT_MAX];
 	const size_t len = strlen(text);
 	if (line->ended || (len + 1 >= HUB_TEXT_MAX))
 		return -1;
-	hubText* t = malloc(sizeof(hubText) + len + 1);
-	if (!t)
+	memcpy(out, text, len);
+	out[len] = '\n';
+	return hub_pipe_push(&line->text, (const uint8_t*)out, len + 1);
+}
+
+int64_t hub_line_pipe_open(hubLine* line)
+{
+	int64_t id = -1;
+	/* the first stream is the one for the words */
+	if (line->ended || !line->open || (!line->tls->server && !line->text.used) ||
+	    (ngtcp2_conn_open_bidi_stream(line->conn, &id, NULL) != 0))
 		return -1;
-	memcpy(t->data, text, len);
-	t->data[len] = '\n';
-	t->len = len + 1;
-	t->next = NULL;
-	line->outEnd += t->len;
-	t->end = line->outEnd;
-	if (line->outTail)
-		line->outTail->next = t;
-	else
-		line->out = t;
-	line->outTail = t;
+	if (!hub_pipe_place(line, id))
+	{
+		(void)ngtcp2_conn_shutdown_stream(line->conn, 0, id, HUB_BROKEN);
+		return -1;
+	}
+	return id;
+}
+
+int hub_line_pipe_write(hubLine* line, int64_t id, const uint8_t* data, size_t len, int end)
+{
+	hubPipe* pipe = hub_pipe_find(line, id);
+	if (line->ended || !pipe || pipe->dead || pipe->fin || (hub_pipe_push(pipe, data, len) != 0))
+		return -1;
+	pipe->fin = end;
+	if (hub_pipe_waits(pipe) > line->n.pileMax)
+		line->n.pileMax = hub_pipe_waits(pipe);
 	return 0;
 }
 
-/* the text not yet given to ngtcp2 */
-static size_t hub_line_text_left(hubLine* line, ngtcp2_vec* vec)
+size_t hub_line_pipe_waits(hubLine* line, int64_t id)
 {
-	if (!line->open || (line->outSent >= line->outEnd))
-		return 0;
-	if (line->sid < 0)
+	const hubPipe* pipe = hub_pipe_find(line, id);
+	return pipe ? hub_pipe_waits(pipe) : 0;
+}
+
+void hub_line_pipe_took(hubLine* line, int64_t id, size_t len)
+{
+	const hubPipe* pipe = hub_pipe_find(line, id);
+	if (pipe && !pipe->dead && !line->ended)
+		(void)ngtcp2_conn_extend_max_stream_offset(line->conn, id, len);
+}
+
+void hub_line_pipe_end(hubLine* line, int64_t id)
+{
+	hubPipe* pipe = hub_pipe_find(line, id);
+	if (!pipe || pipe->dead)
+		return;
+	pipe->dead = 1;
+	if (!line->ended)
+		(void)ngtcp2_conn_shutdown_stream(line->conn, 0, id, HUB_BROKEN);
+}
+
+/* the stream whose bytes may go now: the words first, then the pipes one after the other */
+static hubPipe* hub_line_ready(hubLine* line, int words)
+{
+	if (!line->open)
+		return NULL;
+	if (words)
 	{
-		if (line->tls->server || (ngtcp2_conn_open_bidi_stream(line->conn, &line->sid, NULL) != 0))
-			return 0;
-	}
-	for (hubText* t = line->out; t; t = t->next)
-	{
-		if (line->outSent < t->end)
+		if (!hub_pipe_ready(&line->text) || line->text.blocked)
+			return NULL;
+		if (!line->text.used && !line->tls->server)
 		{
-			vec->len = (size_t)(t->end - line->outSent);
-			vec->base = &t->data[t->len - vec->len];
-			return 1;
+			int64_t id = -1;
+			if (ngtcp2_conn_open_bidi_stream(line->conn, &id, NULL) != 0)
+				return NULL;
 		}
+		line->text.used = 1;
+		return &line->text;
 	}
-	return 0;
+	for (size_t x = 0; x < 2 * HUB_PIPES; x++)
+	{
+		hubPipe* pipe = &line->pipes[(line->turn + x) % (2 * HUB_PIPES)];
+		if (pipe->used && !pipe->blocked && hub_pipe_ready(pipe))
+			return pipe;
+	}
+	return NULL;
+}
+
+/* one packet with bytes of this stream. @return as ngtcp2; NGTCP2_ERR_STREAM_DATA_BLOCKED: try
+ * something else */
+static ngtcp2_ssize hub_line_pipe_flush(hubLine* line, hubPipe* pipe, ngtcp2_path_storage* ps,
+                                        ngtcp2_pkt_info* pi, uint8_t* buf, size_t size,
+                                        uint64_t now)
+{
+	hubBytes parts[HUB_PARTS] = { 0 };
+	ngtcp2_vec vec[HUB_PARTS] = { 0 };
+	int all = 0;
+	ngtcp2_ssize took = -1;
+	const size_t count = hub_pipe_next(pipe, parts, HUB_PARTS, &all);
+	size_t given = 0;
+	for (size_t x = 0; x < count; x++)
+	{
+		vec[x].base = (uint8_t*)parts[x].base;
+		vec[x].len = parts[x].len;
+		given += parts[x].len;
+	}
+	const uint32_t flags =
+	    all && pipe->fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
+	const ngtcp2_ssize n = ngtcp2_conn_writev_stream(line->conn, &ps->path, pi, buf, size, &took,
+	                                                 flags, pipe->id, vec, count, now);
+	if ((n == NGTCP2_ERR_STREAM_DATA_BLOCKED) || (n == NGTCP2_ERR_STREAM_SHUT_WR) ||
+	    (n == NGTCP2_ERR_STREAM_NOT_FOUND))
+	{
+		pipe->blocked = 1;
+		return NGTCP2_ERR_STREAM_DATA_BLOCKED;
+	}
+	if ((n < 0) || (took < 0))
+		return n;
+	hub_pipe_sent(pipe, (size_t)took);
+	if (flags && ((size_t)took == given))
+		pipe->finSent = 1;
+	if (pipe != &line->text)
+	{
+		line->n.pipeOut += (uint64_t)took;
+		line->turn = (size_t)(pipe - line->pipes) + 1;
+		if (took > 0)
+			line->calls.pipe_sent(line->user, line, pipe->id, (size_t)took);
+	}
+	return n;
 }
 
 static int hub_line_flush(hubLine* line, uint64_t now)
@@ -747,28 +901,28 @@ static int hub_line_flush(hubLine* line, uint64_t now)
 	ngtcp2_pkt_info pi = { 0 };
 	const size_t quantum = ngtcp2_conn_get_send_quantum2(line->conn);
 	size_t sent = 0;
-	int textBlocked = 0;
 
+	line->text.blocked = 0;
+	for (size_t x = 0; x < 2 * HUB_PIPES; x++)
+		line->pipes[x].blocked = 0;
 	ngtcp2_path_storage_zero(&ps);
 	while (sent < quantum)
 	{
 		ngtcp2_vec vec[2] = { 0 };
 		ngtcp2_ssize n = 0;
-		if (!textBlocked && (hub_line_text_left(line, &vec[0]) > 0))
+		hubPipe* pipe = hub_line_ready(line, 1);
+		if (!pipe && (line->pipesTurn || !hub_queue_peek(&line->queue, now)))
+			pipe = hub_line_ready(line, 0);
+		if (pipe)
 		{
-			ngtcp2_ssize took = -1;
-			n = ngtcp2_conn_writev_stream(line->conn, &ps.path, &pi, buf, sizeof(buf), &took,
-			                              NGTCP2_WRITE_STREAM_FLAG_NONE, line->sid, vec, 1, now);
-			if (took > 0)
-				line->outSent += (uint64_t)took;
+			n = hub_line_pipe_flush(line, pipe, &ps, &pi, buf, sizeof(buf), now);
 			if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED)
-			{
-				textBlocked = 1;
 				continue;
-			}
+			line->pipesTurn = 0;
 		}
 		else
 		{
+			line->pipesTurn = 1;
 			const hubPacket* p = line->open ? hub_queue_peek(&line->queue, now) : NULL;
 			if (p && (p->len > hub_line_room(line)))
 			{
@@ -890,12 +1044,9 @@ void hub_line_free(hubLine* line)
 	ngtcp2_crypto_ossl_ctx_del(line->octx);
 	SSL_free(line->ssl);
 	hub_queue_clear(&line->queue);
-	while (line->out)
-	{
-		hubText* t = line->out;
-		line->out = t->next;
-		free(t);
-	}
+	hub_pipe_clear(&line->text);
+	for (size_t x = 0; x < 2 * HUB_PIPES; x++)
+		hub_pipe_clear(&line->pipes[x]);
 	OPENSSL_cleanse(line->resetSecret, sizeof(line->resetSecret));
 	free(line);
 }

@@ -17,6 +17,10 @@
  * limitations under the License.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* memmem */
+#endif
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -27,6 +31,7 @@
 
 #include "../hub_line.h"
 #include "../hub_queue.h"
+#include "../hub_seal.h"
 
 #define MS 1000000ULL
 #define SEC (1000 * MS)
@@ -79,7 +84,58 @@ typedef struct
 	int clientEnded;
 	int serverEnded;
 	int serverMade;
+	/* pipes: what came out at each end */
+	int64_t pipe[2];
+	uint64_t pipeGot[2];
+	uint64_t pipeWrong[2]; /* bytes that are not the ones expected at this place */
+	uint64_t pipeSent[2];
+	int pipeEnd[2];
+	int pipeGone[2];
+	int pipeBroken[2];
+	int pipesSeen[2];
+	int lazy;      /* the client passes nothing on */
+	uint64_t held; /* what it holds */
 } road;
+
+static uint8_t pattern(uint64_t at)
+{
+	return (uint8_t)((at * 131) ^ (at >> 11));
+}
+
+static void road_pipe(void* user, hubLine* line, int64_t pipe, const uint8_t* data, size_t len,
+                      int end)
+{
+	road* r = user;
+	const int at = line == r->server;
+	if (r->pipe[at] != pipe)
+	{
+		r->pipe[at] = pipe;
+		r->pipeGot[at] = 0;
+		r->pipesSeen[at]++;
+	}
+	for (size_t x = 0; x < len; x++)
+		r->pipeWrong[at] += data[x] != pattern(r->pipeGot[at]++);
+	r->pipeEnd[at] += end;
+	if (r->lazy && !at)
+		r->held += len;
+	else
+		hub_line_pipe_took(line, pipe, len);
+}
+
+static void road_pipe_sent(void* user, hubLine* line, int64_t pipe, size_t len)
+{
+	road* r = user;
+	(void)pipe;
+	r->pipeSent[line == r->server] += len;
+}
+
+static void road_pipe_gone(void* user, hubLine* line, int64_t pipe, int broken)
+{
+	road* r = user;
+	(void)pipe;
+	r->pipeGone[line == r->server]++;
+	r->pipeBroken[line == r->server] += broken;
+}
 
 static void road_send(void* user, hubLine* line, const struct sockaddr* to, socklen_t toLen,
                       const uint8_t* data, size_t len)
@@ -143,7 +199,13 @@ static void road_text(void* user, hubLine* line, const char* text)
 
 static hubCalls road_calls(road* r)
 {
-	hubCalls c = { .user = r, .send = road_send, .packet = road_packet, .text = road_text };
+	hubCalls c = { .user = r,
+		           .send = road_send,
+		           .packet = road_packet,
+		           .text = road_text,
+		           .pipe = road_pipe,
+		           .pipe_sent = road_pipe_sent,
+		           .pipe_gone = road_pipe_gone };
 	return c;
 }
 
@@ -499,6 +561,286 @@ static int test_burst(const keys* k, unsigned loss, uint64_t* tookMs, hubNumbers
 	return 0;
 }
 
+static int road_open(road* r, const keys* k)
+{
+	CHECK(road_connect(r, k, k->device) == 0);
+	CHECK(hub_line_text(r->client, "hello 1 app") == 0);
+	road_run(r, r->now + SEC);
+	CHECK(hub_line_open(r->client) && hub_line_open(r->server));
+	return 0;
+}
+
+/* writes as a helper does: only while little waits. @return how much is written now */
+static uint64_t pipe_feed(hubLine* line, int64_t pipe, uint64_t at, uint64_t whole)
+{
+	uint8_t data[16384];
+	while ((at < whole) && (hub_line_pipe_waits(line, pipe) < 64 * 1024))
+	{
+		size_t n = sizeof(data);
+		if (n > whole - at)
+			n = (size_t)(whole - at);
+		for (size_t x = 0; x < n; x++)
+			data[x] = pattern(at + x);
+		if (hub_line_pipe_write(line, pipe, data, n, at + n == whole) != 0)
+			return whole + 1;
+		at += n;
+	}
+	return at;
+}
+
+/* every byte, in order, both ways, over a road that loses packets; then the ends */
+static int test_pipe(const keys* k, unsigned loss)
+{
+	/* more than the limit of the whole line: it must be given back too */
+	const uint64_t whole = (uint64_t)HUB_PIPES * HUB_PIPE_WINDOW + 1000000;
+	road r;
+	road_init(&r);
+	r.delay = 20 * MS;
+	r.bitsPerSec = 100000000;
+	r.buffer = 50 * MS;
+	CHECK(road_open(&r, k) == 0);
+	r.lossOutOf1000 = loss;
+	const int64_t pipe = hub_line_pipe_open(r.client);
+	CHECK(pipe > 0);
+	uint64_t there = pipe_feed(r.client, pipe, 0, whole);
+	uint64_t back = 0;
+	const uint64_t start = r.now;
+	while (((r.pipeGone[0] == 0) || (r.pipeGone[1] == 0)) && (r.now - start < 60 * SEC))
+	{
+		road_run(&r, r.now + MS);
+		there = pipe_feed(r.client, pipe, there, whole);
+		if (r.pipesSeen[1] > 0)
+			back = pipe_feed(r.server, r.pipe[1], back, whole);
+		CHECK((there <= whole) && (back <= whole));
+	}
+	(void)printf("     %llu KB each way, %u in 1000 lost: %llu ms\n",
+	             (unsigned long long)(whole / 1024), loss,
+	             (unsigned long long)((r.now - start) / MS));
+	for (int x = 0; x < 2; x++)
+	{
+		CHECK((r.pipeGot[x] == whole) && (r.pipeWrong[x] == 0) && (r.pipeSent[x] == whole));
+		CHECK((r.pipeEnd[x] == 1) && (r.pipeGone[x] == 1) && (r.pipeBroken[x] == 0));
+	}
+	/* its number is void now */
+	CHECK(hub_line_pipe_write(r.client, pipe, (const uint8_t*)"x", 1, 0) != 0);
+	road_clear(&r);
+	return 0;
+}
+
+/* One reader passes nothing on: its sender stops after one window. The other pipe, the words and
+ * the packets go on as if nothing were. When it reads again, the rest comes. */
+static int test_pipe_slow(const keys* k)
+{
+	const uint64_t whole = 4 * HUB_PIPE_WINDOW;
+	uint8_t data[HUB_PACKET_MIN] = { 0 };
+	road r;
+	road_init(&r);
+	r.bitsPerSec = 100000000;
+	r.buffer = 50 * MS;
+	CHECK(road_open(&r, k) == 0);
+	r.lazy = 1;
+	const int64_t pipe = hub_line_pipe_open(r.server);
+	CHECK(pipe > 0);
+	uint64_t at = 0;
+	for (int x = 0; x < 2000; x++)
+	{
+		at = pipe_feed(r.server, pipe, at, whole);
+		road_run(&r, r.now + MS);
+	}
+	CHECK(r.pipeGot[0] == HUB_PIPE_WINDOW);
+	CHECK(hub_line_pipe_waits(r.server, pipe) < 64 * 1024 + 16384);
+	hubNumbers n;
+	hub_line_numbers(r.server, &n);
+	CHECK((n.pileMax >= 64 * 1024) && (n.pileMax < 64 * 1024 + 16384));
+
+	const int64_t other = hub_line_pipe_open(r.client);
+	CHECK((other > 0) && (pipe_feed(r.client, other, 0, 50000) == 50000));
+	CHECK(hub_line_text(r.server, "still here") == 0);
+	CHECK(hub_line_packet(r.server, 5, data, sizeof(data), r.now) == 0);
+	road_run(&r, r.now + 100 * MS);
+	CHECK((r.pipe[1] == other) && (r.pipeGot[1] == 50000) && (r.pipeEnd[1] == 1));
+	CHECK((strcmp(r.text[0], "still here") == 0) && (r.packets[0] == 1));
+
+	r.lazy = 0;
+	hub_line_pipe_took(r.client, pipe, (size_t)r.held);
+	for (int x = 0; x < 2000; x++)
+	{
+		at = pipe_feed(r.server, pipe, at, whole);
+		road_run(&r, r.now + MS);
+	}
+	CHECK((r.pipeGot[0] == whole) && (r.pipeWrong[0] == 0) && (r.pipeEnd[0] == 1));
+	road_clear(&r);
+	return 0;
+}
+
+/* places: 16 at once, given back however a pipe ended; a break is told as one */
+static int test_pipe_places(const keys* k)
+{
+	road r;
+	road_init(&r);
+	CHECK(road_connect(&r, k, k->device) == 0);
+	CHECK(hub_line_pipe_open(r.client) < 0); /* not before the line is open */
+	road_clear(&r);
+	road_init(&r);
+	CHECK(road_open(&r, k) == 0);
+	for (int round = 0; round < 5; round++)
+	{
+		int64_t pipe[HUB_PIPES];
+		const int seen = r.pipesSeen[1];
+		for (int x = 0; x < HUB_PIPES; x++)
+		{
+			pipe[x] = hub_line_pipe_open(r.client);
+			CHECK(pipe[x] > 0);
+			CHECK(hub_line_pipe_write(r.client, pipe[x], (const uint8_t*)"\0", 1, 0) == 0);
+		}
+		CHECK(hub_line_pipe_open(r.client) < 0);
+		road_run(&r, r.now + 100 * MS);
+		CHECK(r.pipesSeen[1] == seen + HUB_PIPES);
+		const int broken = r.pipeBroken[1];
+		for (int x = 0; x < HUB_PIPES; x++)
+			hub_line_pipe_end(r.client, pipe[x]);
+		road_run(&r, r.now + SEC);
+		CHECK((r.pipeBroken[1] == broken + HUB_PIPES) && (r.pipeGone[0] == 0));
+	}
+	CHECK(!r.clientEnded && !r.serverEnded);
+	road_clear(&r);
+	return 0;
+}
+
+/* a session's packets don't wait behind a pipe that is always full */
+static int test_pipe_beside(const keys* k)
+{
+	const uint64_t whole = 1ULL << 40;
+	uint8_t data[HUB_PACKET_MIN] = { 0 };
+	road r;
+	road_init(&r);
+	r.delay = 5 * MS;
+	r.bitsPerSec = 50000000;
+	r.buffer = 50 * MS;
+	CHECK(road_open(&r, k) == 0);
+	const int64_t pipe = hub_line_pipe_open(r.server);
+	uint64_t at = 0;
+	for (int x = 0; x < 3000; x++)
+	{
+		at = pipe_feed(r.server, pipe, at, whole);
+		memcpy(data, &r.now, sizeof(r.now));
+		CHECK(hub_line_packet(r.server, 5, data, sizeof(data), r.now) == 0);
+		road_run(&r, r.now + MS);
+	}
+	road_run(&r, r.now + 100 * MS);
+	(void)printf("     beside a full pipe (50 Mbit/s): %llu of 3000 packets, the slowest took %llu "
+	             "ms, the pipe carried %llu KB\n",
+	             (unsigned long long)r.packets[0], (unsigned long long)(r.late / MS),
+	             (unsigned long long)(r.pipeGot[0] / 1024));
+	CHECK((r.packets[0] >= 2940) && (r.pipeGot[0] > 5000000) && (r.pipeWrong[0] == 0));
+	road_clear(&r);
+	return 0;
+}
+
+/* the second seal: two helpers, and everything the hub would see between them */
+typedef struct
+{
+	uint8_t wire[2][65536]; /* from the app's helper, from the computer's */
+	size_t wireLen[2];
+	uint8_t plain[2][256];
+	size_t plainLen[2];
+} sealed;
+
+typedef struct
+{
+	sealed* s;
+	int side;
+} sealSide;
+
+static void seal_wire(void* user, const uint8_t* data, size_t len)
+{
+	const sealSide* side = user;
+	if (side->s->wireLen[side->side] + len > sizeof(side->s->wire[0]))
+		abort();
+	memcpy(&side->s->wire[side->side][side->s->wireLen[side->side]], data, len);
+	side->s->wireLen[side->side] += len;
+}
+
+static void seal_plain(void* user, const uint8_t* data, size_t len)
+{
+	const sealSide* side = user;
+	if (side->s->plainLen[side->side] + len > sizeof(side->s->plain[0]))
+		abort();
+	memcpy(&side->s->plain[side->side][side->s->plainLen[side->side]], data, len);
+	side->s->plainLen[side->side] += len;
+}
+
+static int test_seal(const keys* k)
+{
+	static const char name[] = "Cookie: mstshash=somebody";
+	static sealed s;
+	sealSide side[2] = { { &s, 0 }, { &s, 1 } };
+	const hubSealCalls calls[2] = { { &side[0], seal_wire, seal_plain },
+		                            { &side[1], seal_wire, seal_plain } };
+	/* told: the right computer's key, another one's */
+	for (int right = 1; right >= 0; right--)
+	{
+		memset(&s, 0, sizeof(s));
+		hubSealTls* a =
+		    hub_seal_tls_new(0, k->key[1], k->crt[1], may_be, (void*)k->print[right ? 2 : 0]);
+		hubSealTls* b = hub_seal_tls_new(1, k->key[2], k->crt[2], may_be, (void*)k->print[1]);
+		CHECK(a && b);
+		hubSeal* app = hub_seal_new(a, &calls[0]);
+		hubSeal* pc = hub_seal_new(b, &calls[1]);
+		CHECK(app && pc && !hub_seal_open(app));
+		/* the app's bytes can't go before the other side is known */
+		CHECK(hub_seal_write(app, (const uint8_t*)name, sizeof(name)) != 0);
+		size_t done[2] = { 0, 0 };
+		int wrote = 0;
+		hubSealState state[2] = { HUB_SEAL_OK, HUB_SEAL_OK };
+		for (int round = 0; round < 8; round++)
+		{
+			for (int from = 0; from < 2; from++)
+			{
+				/* cut into small pieces: the line may do that */
+				while ((done[from] < s.wireLen[from]) && (state[!from] == HUB_SEAL_OK))
+				{
+					size_t n = s.wireLen[from] - done[from];
+					n = n > 97 ? 97 : n;
+					state[!from] = hub_seal_read(from ? app : pc, &s.wire[from][done[from]], n);
+					done[from] += n;
+				}
+			}
+			if (!wrote && hub_seal_open(app))
+			{
+				wrote = 1;
+				CHECK(hub_seal_write(app, (const uint8_t*)name, sizeof(name)) == 0);
+				hub_seal_end(app);
+			}
+		}
+		if (right)
+		{
+			CHECK(wrote && (s.plainLen[1] == sizeof(name)) &&
+			      (memcmp(s.plain[1], name, sizeof(name)) == 0));
+			CHECK((state[1] == HUB_SEAL_END) && (state[0] == HUB_SEAL_OK));
+			CHECK(strcmp(hub_seal_fingerprint(pc), k->print[1]) == 0);
+			CHECK(strcmp(hub_seal_fingerprint(app), k->print[2]) == 0);
+			CHECK(hub_seal_write(pc, (const uint8_t*)"back", 4) == 0);
+		}
+		else
+			CHECK(!wrote && (state[0] == HUB_SEAL_BROKEN) && (s.plainLen[1] == 0));
+		for (int from = 0; from < 2; from++)
+			CHECK(!memmem(s.wire[from], s.wireLen[from], "mstshash", 8) &&
+			      !memmem(s.wire[from], s.wireLen[from], "somebody", 8));
+		hub_seal_free(app);
+		/* bytes without a seal */
+		hubSeal* fresh = hub_seal_new(b, &calls[1]);
+		const size_t had = s.plainLen[1];
+		CHECK(hub_seal_read(fresh, (const uint8_t*)name, sizeof(name)) == HUB_SEAL_BROKEN);
+		CHECK((s.plainLen[1] == had) && !hub_seal_open(fresh));
+		hub_seal_free(fresh);
+		hub_seal_free(pc);
+		hub_seal_tls_free(a);
+		hub_seal_tls_free(b);
+	}
+	return 0;
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -518,6 +860,12 @@ int main(void)
 	RUN(test_stranger(&k));
 	RUN(test_keys(&k));
 	RUN(test_narrow(&k));
+	RUN(test_pipe(&k, 0));
+	RUN(test_pipe(&k, 10));
+	RUN(test_pipe_slow(&k));
+	RUN(test_pipe_places(&k));
+	RUN(test_pipe_beside(&k));
+	RUN(test_seal(&k));
 	for (unsigned loss = 0; loss <= 10; loss += 10)
 	{
 		uint64_t ms = 0;
