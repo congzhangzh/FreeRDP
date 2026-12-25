@@ -104,6 +104,8 @@ class SdlWindow
 	/** A window with no server monitor: hidden while the client follows the server */
 	void park(bool parked);
 	[[nodiscard]] bool parked() const;
+	/** It has shown a picture: updateSurface() shows that one again */
+	[[nodiscard]] bool shown() const;
 	/** Closed by the user, one window of a window per screen: hidden and parked until its screen
 	 * is brought back */
 	void setClosed(bool closed);

@@ -4182,6 +4182,12 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 			if (window->serverSource())
 				applyServerLayout();
 			break;
+		case SDL_EVENT_WINDOW_EXPOSED:
+			/* what covered the window may still show in it (X11 without a compositor), and the server
+			 * sends only what changes: what the window showed last, once more */
+			if (window->shown() && !window->parked())
+				window->updateSurface((window == overlayWindow()) ? &_overlay : nullptr);
+			break;
 		case SDL_EVENT_WINDOW_RESTORED:
 			/* SDL draws nothing into a hidden window on iOS and Android (an app in the
 			 * background), the repaint of a resize it got meanwhile included: its picture from

@@ -657,6 +657,11 @@ bool SdlWindow::parked() const
 	return _parked;
 }
 
+bool SdlWindow::shown() const
+{
+	return _presented;
+}
+
 void SdlWindow::setClosed(bool closed)
 {
 	_closed = closed;
