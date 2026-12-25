@@ -41,11 +41,14 @@
  * one that exited ends the connection once what it sent is passed on (RELAY_DRAIN_MS at most:
  * a process it started may hold its socket), and one that crashed and is writing its core dump
  * ends it at once, since it sends nothing more and its socket stays open until the dump is
- * done (up to 5 min). The client sees the connection end now and reconnects. */
+ * done (up to 5 min). The client sees the connection end now and reconnects.
+ *
+ * A server that ends its side has said why just before (see relay_finish). */
 #define RELAY_BUF (256u * 1024u)
 #define RELAY_STALL_MS 30000u
 #define RELAY_DRAIN_MS 1000u
-#define PEER_CHECK_MS 250u /* how often the shadow server's process is looked at */
+#define RELAY_FINISH_MS 1000u /* as long as the shadow server itself waits for a client */
+#define PEER_CHECK_MS 250u    /* how often the shadow server's process is looked at */
 
 /* one connection per process */
 static SesmanRelayLog logmsg;
@@ -96,6 +99,103 @@ static void relay_ended(const char* side, const char* what, int fd, int err)
 	if (err == 0)
 		(void)getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
 	logmsg("the %s ended the connection (%s: %s)", side, what, err ? strerror(err) : "closed");
+}
+
+static void buffer_sent(RelayBuffer* buf, size_t n, uint64_t now)
+{
+	buf->start += n;
+	buf->since = now;
+	if (buf->start == buf->end)
+	{
+		buf->start = 0;
+		buf->end = 0;
+		buf->since = 0;
+	}
+	else if (buf->end == RELAY_BUF)
+	{
+		memmove(buf->data, buf->data + buf->start, buf->end - buf->start);
+		buf->end -= buf->start;
+		buf->start = 0;
+	}
+}
+
+/* The shadow server ended its side: its last bytes say why, and the client must be able to read
+ * them. Closing its connection now would lose them: a client that writes before it reads gets an
+ * error and reads no more, and on a real network the reset a close sends overtakes what is still on
+ * its way. So the client gets all the server sent (rest, then what its socket still holds), then
+ * only the end of the stream, and what it still sends is dropped until it closes, all within
+ * RELAY_FINISH_MS. The server doesn't wait for that, its connection ends as soon as it is read. */
+static void relay_finish(int client, int shadow, RelayBuffer* rest)
+{
+	const uint64_t deadline = now_ms() + RELAY_FINISH_MS;
+	bool all = false;  /* nothing more to read from the server */
+	bool told = false; /* the client has the end of the stream */
+
+	for (;;)
+	{
+		while (!all && (rest->end < RELAY_BUF))
+		{
+			const ssize_t n = read(shadow, rest->data + rest->end, RELAY_BUF - rest->end);
+			if (n > 0)
+				rest->end += (size_t)n;
+			else if ((n == 0) || (errno != EINTR))
+			{
+				all = true;
+				(void)shutdown(shadow, SHUT_RDWR);
+			}
+		}
+
+		const bool waiting = rest->end > rest->start;
+		if (all && !waiting && !told)
+		{
+			if (shutdown(client, SHUT_WR) < 0)
+				return; /* it is gone */
+			told = true;
+		}
+
+		const uint64_t now = now_ms();
+		if (now >= deadline)
+		{
+			logmsg("the client is still there %u ms after the shadow server's end: closed",
+			       RELAY_FINISH_MS);
+			return;
+		}
+
+		struct pollfd p = { .fd = client, .events = POLLIN };
+		if (waiting)
+			p.events |= POLLOUT;
+		const int rc = poll(&p, 1, (int)(deadline - now));
+		if ((rc < 0) && (errno != EINTR))
+			return;
+		if (rc <= 0)
+			continue;
+
+		if (p.revents & POLLIN)
+		{
+			uint8_t dropped[4096];
+			const ssize_t n = read(client, dropped, sizeof(dropped));
+			if ((n == 0) || ((n < 0) && !again()))
+				return;
+		}
+		else if (p.revents & (POLLHUP | POLLERR | POLLNVAL))
+			return;
+
+		if (p.revents & POLLOUT)
+		{
+			const ssize_t n = write(client, rest->data + rest->start, rest->end - rest->start);
+			if ((n < 0) && !again())
+				return;
+			if (n > 0)
+				buffer_sent(rest, (size_t)n, now);
+		}
+	}
+}
+
+/* the shadow server's end is told to the client, a client's end ends the server's side at once */
+static void relay_side_ended(int x, const int fds[2], RelayBuffer in[2])
+{
+	if (x == 1)
+		relay_finish(fds[0], fds[1], &in[1]);
 }
 
 /* a: the client, b: the shadow server, its process peer (watched when watch; pidfd -1 without
@@ -158,6 +258,7 @@ static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
 			if ((p[x].revents & (POLLHUP | POLLERR)) && !(p[x].revents & POLLIN))
 			{
 				relay_ended(names[x], "gone", fds[x], 0);
+				relay_side_ended(x, fds, in);
 				return;
 			}
 
@@ -168,6 +269,7 @@ static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
 				if ((n == 0) || ((n < 0) && !again()))
 				{
 					relay_ended(names[x], "read", fds[x], (n < 0) ? errno : 0);
+					relay_side_ended(x, fds, in);
 					return;
 				}
 				if (n > 0)
@@ -185,25 +287,11 @@ static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
 				if ((n < 0) && !again())
 				{
 					relay_ended(names[x], "write", fds[x], errno);
+					relay_side_ended(x, fds, in);
 					return;
 				}
 				if (n > 0)
-				{
-					buf->start += (size_t)n;
-					buf->since = now;
-					if (buf->start == buf->end)
-					{
-						buf->start = 0;
-						buf->end = 0;
-						buf->since = 0;
-					}
-					else if (buf->end == RELAY_BUF)
-					{
-						memmove(buf->data, buf->data + buf->start, buf->end - buf->start);
-						buf->end -= buf->start;
-						buf->start = 0;
-					}
-				}
+					buffer_sent(buf, (size_t)n, now);
 			}
 		}
 
