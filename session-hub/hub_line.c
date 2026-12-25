@@ -1037,6 +1037,15 @@ void hub_line_numbers(const hubLine* line, hubNumbers* numbers)
 	numbers->room = hub_line_room(line);
 }
 
+int hub_line_refused(const hubLine* line)
+{
+	/* a TLS alert of the other side; ours for its key would not be found here */
+	const ngtcp2_ccerr* why = ngtcp2_conn_get_ccerr(line->conn);
+	return why && (why->type == NGTCP2_CCERR_TYPE_TRANSPORT) &&
+	       (why->error_code >= NGTCP2_CRYPTO_ERROR) &&
+	       (why->error_code < NGTCP2_CRYPTO_ERROR + 0x100);
+}
+
 void hub_line_close(hubLine* line, uint64_t now)
 {
 	hub_line_goodbye(line, 0, now);

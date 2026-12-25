@@ -152,6 +152,9 @@ int hub_line_open(const hubLine* line);
  * did not go. */
 int hub_line_fits(const hubLine* line);
 
+/** The other side did not take our key: that is how the line ended. */
+int hub_line_refused(const hubLine* line);
+
 const char* hub_line_fingerprint(const hubLine* line);
 void hub_line_numbers(const hubLine* line, hubNumbers* numbers);
 void hub_line_close(hubLine* line, uint64_t now);
