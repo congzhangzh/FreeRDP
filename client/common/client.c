@@ -1575,8 +1575,6 @@ static BOOL client_auto_reconnect_credentials_rejected(UINT32 error)
 		case FREERDP_ERROR_SERVER_INSUFFICIENT_PRIVILEGES:
 		case FREERDP_ERROR_SERVER_FRESH_CREDENTIALS_REQUIRED:
 			return TRUE;
-		/* not FREERDP_ERROR_AUTHENTICATION_FAILED: a line that breaks during the login ends with
-		 * it too */
 		default:
 			return FALSE;
 	}
@@ -1620,6 +1618,9 @@ CLIENT_LOGIN_RESULT client_auto_reconnect_result(freerdp* instance)
 		WLog_WARN(TAG, "Autoreconnect aborted: no safe encryption with this server");
 		return CLIENT_LOGIN_REFUSED;
 	}
+	/* a line that breaks during the login ends with it, and a refusal nla.c has no name for */
+	if (err == FREERDP_ERROR_AUTHENTICATION_FAILED)
+		return CLIENT_LOGIN_AUTH_FAILED;
 	return CLIENT_LOGIN_FAILED;
 }
 
@@ -1628,6 +1629,7 @@ static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 maxRe
 {
 	WINPR_ASSERT(instance);
 	WINPR_ASSERT(instance->context);
+	UINT32 authFailed = 0;
 	if (maxRetries > 0)
 		maxRetries = client_common_retry_max(instance->context->settings, "connection");
 
@@ -1657,8 +1659,15 @@ static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 maxRe
 		if (freerdp_reconnect(instance))
 			return TRUE;
 
-		if (client_auto_reconnect_result(instance) == CLIENT_LOGIN_REFUSED)
+		const CLIENT_LOGIN_RESULT result = client_auto_reconnect_result(instance);
+		if (result == CLIENT_LOGIN_REFUSED)
 			return FALSE;
+		if ((result == CLIENT_LOGIN_AUTH_FAILED) && (++authFailed >= CLIENT_LOGIN_AUTH_FAILED_MAX))
+		{
+			WLog_WARN(TAG, "Autoreconnect aborted: the authentication failed %" PRIu32 " times",
+			          authFailed);
+			return FALSE;
+		}
 
 		for (SSIZE_T x = 0; x < delay / 10; x++)
 			Sleep(10);

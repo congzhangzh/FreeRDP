@@ -25,7 +25,7 @@
 #include <freerdp/client.h>
 #include <freerdp/transport_io.h>
 
-#define TRIES 3
+#define TRIES 5
 
 /* what each login ends with: a last error, and what the server said before it */
 static UINT32 s_error = 0;
@@ -76,8 +76,8 @@ static rdpContext* client_new(BOOL enabled)
 	return context;
 }
 
-/* The line broke, and the login after it ends like this. Refused: one login, not one more. */
-static BOOL test_login(UINT32 error, UINT32 info, BOOL refused)
+/* The line broke, and each login after it ends like this. Refused: one, not one more. */
+static BOOL test_login(UINT32 error, UINT32 info, size_t logins, CLIENT_LOGIN_RESULT expected)
 {
 	BOOL rc = FALSE;
 	rdpContext* context = client_new(TRUE);
@@ -91,8 +91,7 @@ static BOOL test_login(UINT32 error, UINT32 info, BOOL refused)
 	    client_auto_reconnect(context->instance))
 		goto fail;
 	const CLIENT_LOGIN_RESULT result = client_auto_reconnect_result(context->instance);
-	rc = (s_logins == (refused ? 1 : TRIES)) &&
-	     (result == (refused ? CLIENT_LOGIN_REFUSED : CLIENT_LOGIN_FAILED));
+	rc = (s_logins == logins) && (result == expected);
 	if (!rc)
 		(void)fprintf(stderr, "%s, the server said %s: %" PRIuz " logins, result %d\n",
 		              freerdp_get_last_error_name(error), freerdp_get_error_info_name(info),
@@ -142,7 +141,8 @@ int TestClientLoginRefused(int argc, char* argv[])
 		                              FREERDP_ERROR_INSUFFICIENT_PRIVILEGES };
 	for (size_t x = 0; x < ARRAYSIZE(refused); x++)
 	{
-		if (!test_login(refused[x], 0, TRUE) || !test_end(0, refused[x], TRUE, FALSE))
+		if (!test_login(refused[x], 0, 1, CLIENT_LOGIN_REFUSED) ||
+		    !test_end(0, refused[x], TRUE, FALSE))
 			return -1;
 	}
 
@@ -152,26 +152,30 @@ int TestClientLoginRefused(int argc, char* argv[])
 		                           ERRINFO_SERVER_FRESH_CREDENTIALS_REQUIRED };
 	for (size_t x = 0; x < ARRAYSIZE(said); x++)
 	{
-		if (!test_login(MAKE_FREERDP_ERROR(ERRINFO, said[x]), said[x], TRUE) ||
-		    !test_login(FREERDP_ERROR_CONNECT_TRANSPORT_FAILED, said[x], TRUE) ||
+		if (!test_login(MAKE_FREERDP_ERROR(ERRINFO, said[x]), said[x], 1, CLIENT_LOGIN_REFUSED) ||
+		    !test_login(FREERDP_ERROR_CONNECT_TRANSPORT_FAILED, said[x], 1, CLIENT_LOGIN_REFUSED) ||
 		    !test_end(said[x], MAKE_FREERDP_ERROR(ERRINFO, said[x]), TRUE, FALSE))
 			return -1;
 	}
 
-	/* the network, or a server that is not ready: tried again. A line that breaks during the login
-	 * is an authentication that failed. */
+	/* the network, or a server that is not ready: tried again */
 	static const UINT32 failed[] = { FREERDP_ERROR_CONNECT_FAILED,
 		                             FREERDP_ERROR_CONNECT_TRANSPORT_FAILED,
 		                             FREERDP_ERROR_TLS_CONNECT_FAILED,
 		                             FREERDP_ERROR_DNS_NAME_NOT_FOUND,
 		                             FREERDP_ERROR_CONNECT_ACTIVATION_TIMEOUT,
-		                             FREERDP_ERROR_CONNECT_TARGET_BOOTING,
-		                             FREERDP_ERROR_AUTHENTICATION_FAILED };
+		                             FREERDP_ERROR_CONNECT_TARGET_BOOTING };
 	for (size_t x = 0; x < ARRAYSIZE(failed); x++)
 	{
-		if (!test_login(failed[x], 0, FALSE) || !test_end(0, failed[x], TRUE, TRUE))
+		if (!test_login(failed[x], 0, TRIES, CLIENT_LOGIN_FAILED) ||
+		    !test_end(0, failed[x], TRUE, TRUE))
 			return -1;
 	}
+
+	/* a line that broke during the login, or a refusal without a name: a few times */
+	if (!test_login(FREERDP_ERROR_AUTHENTICATION_FAILED, 0, 3, CLIENT_LOGIN_AUTH_FAILED) ||
+	    !test_end(0, FREERDP_ERROR_AUTHENTICATION_FAILED, TRUE, TRUE))
+		return -1;
 
 	/* the user, and what would only come again */
 	static const UINT32 useless[] = { FREERDP_ERROR_CONNECT_CANCELLED,
@@ -179,7 +183,8 @@ int TestClientLoginRefused(int argc, char* argv[])
 		                              FREERDP_ERROR_CONNECT_NO_SAFE_ENCRYPTION };
 	for (size_t x = 0; x < ARRAYSIZE(useless); x++)
 	{
-		if (!test_login(useless[x], 0, TRUE) || !test_end(0, useless[x], TRUE, FALSE))
+		if (!test_login(useless[x], 0, 1, CLIENT_LOGIN_REFUSED) ||
+		    !test_end(0, useless[x], TRUE, FALSE))
 			return -1;
 	}
 

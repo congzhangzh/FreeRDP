@@ -458,8 +458,15 @@ extern "C"
 	{
 		CLIENT_LOGIN_OK,
 		CLIENT_LOGIN_FAILED, /**< the network or the server: to be tried again */
-		CLIENT_LOGIN_REFUSED /**< trying again does not help, for example a changed password */
+		CLIENT_LOGIN_REFUSED, /**< trying again does not help, for example a changed password */
+		/** The authentication failed and nobody says why: a line that broke meanwhile, or a refusal.
+		 * Tried again, but never often: CLIENT_LOGIN_AUTH_FAILED_MAX */
+		CLIENT_LOGIN_AUTH_FAILED
 	} CLIENT_LOGIN_RESULT;
+
+/** So many CLIENT_LOGIN_AUTH_FAILED for one lost connection, counted together: more could lock the
+ *  account */
+#define CLIENT_LOGIN_AUTH_FAILED_MAX 3
 
 	/**
 	 * @brief Whether an ended connection may be followed by a new one without asking the user
@@ -481,8 +488,8 @@ extern "C"
 	 * without the user: that locks the account.
 	 *
 	 * @param instance The client instance, right after the attempt
-	 * @return CLIENT_LOGIN_FAILED or CLIENT_LOGIN_REFUSED, that one also when the user ended the
-	 * attempt
+	 * @return CLIENT_LOGIN_FAILED, CLIENT_LOGIN_AUTH_FAILED or CLIENT_LOGIN_REFUSED, that one also
+	 * when the user ended the attempt
 	 * @since version 3.35.0
 	 */
 	WINPR_ATTR_NODISCARD
