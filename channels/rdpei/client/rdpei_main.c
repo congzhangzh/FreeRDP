@@ -37,6 +37,7 @@
 
 #include <freerdp/addin.h>
 #include <freerdp/freerdp.h>
+#include <freerdp/input.h>
 #include <freerdp/client/channels.h>
 
 #include "rdpei_common.h"
@@ -86,6 +87,15 @@ typedef struct
 	UINT16 maxPenContacts;
 	RDPINPUT_PEN_CONTACT_POINT penContactPoints[MAX_PEN_CONTACTS];
 
+	/* What the server knows: the last that was written of each contact, by its contactId or
+	 * deviceId. Not in range (any more): it knows of none. */
+	RDPINPUT_CONTACT_DATA sent[MAX_CONTACTS];
+	RDPINPUT_PEN_CONTACT penSent[MAX_PEN_CONTACTS];
+	/* A frame was dropped because input was held (freerdp_input_hold()): what the server knows
+	 * is ended before anything else is sent */
+	BOOL dropped;
+	BOOL penDropped;
+
 	CRITICAL_SECTION lock;
 	rdpContext* rdpcontext;
 
@@ -103,6 +113,7 @@ typedef struct
  * @return 0 on success, otherwise a Win32 error code
  */
 static UINT rdpei_send_frame(RdpeiClientContext* context, RDPINPUT_TOUCH_FRAME* frame);
+static UINT rdpei_send_pen_frame(RdpeiClientContext* context, RDPINPUT_PEN_FRAME* frame);
 
 #ifdef WITH_DEBUG_RDPEI
 static const char* rdpei_eventid_string(UINT16 event)
@@ -128,6 +139,154 @@ static const char* rdpei_eventid_string(UINT16 event)
 	}
 }
 #endif
+
+static BOOL rdpei_is_held(const RDPEI_PLUGIN* rdpei)
+{
+	return rdpei->rdpcontext && rdpei->rdpcontext->input &&
+	       freerdp_input_is_held(rdpei->rdpcontext->input);
+}
+
+static BOOL rdpei_in_range(UINT32 contactFlags)
+{
+	return (contactFlags & (RDPINPUT_CONTACT_FLAG_INRANGE | RDPINPUT_CONTACT_FLAG_INCONTACT)) != 0;
+}
+
+/* the server accepts this from a contact it does not know: it touches, or it starts to hover */
+static BOOL rdpei_starts(UINT32 contactFlags)
+{
+	return ((contactFlags & RDPINPUT_CONTACT_FLAG_DOWN) != 0) ||
+	       (contactFlags == (RDPINPUT_CONTACT_FLAG_UPDATE | RDPINPUT_CONTACT_FLAG_INRANGE));
+}
+
+/* the end of a contact that the server knows with these flags */
+static UINT32 rdpei_cancel_flags(UINT32 contactFlags)
+{
+	if (contactFlags & RDPINPUT_CONTACT_FLAG_INCONTACT)
+		return RDPINPUT_CONTACT_FLAG_UP | RDPINPUT_CONTACT_FLAG_CANCELED;
+	return RDPINPUT_CONTACT_FLAG_UPDATE | RDPINPUT_CONTACT_FLAG_CANCELED;
+}
+
+/* these two: the frame was written */
+static void rdpei_note_sent(RDPEI_PLUGIN* rdpei, const RDPINPUT_TOUCH_FRAME* frame)
+{
+	for (UINT16 i = 0; i < frame->contactCount; i++)
+	{
+		if (frame->contacts[i].contactId < ARRAYSIZE(rdpei->sent))
+			rdpei->sent[frame->contacts[i].contactId] = frame->contacts[i];
+	}
+}
+
+static void rdpei_note_pen_sent(RDPEI_PLUGIN* rdpei, const RDPINPUT_PEN_FRAME* frame)
+{
+	for (UINT16 i = 0; i < frame->contactCount; i++)
+	{
+		RDPINPUT_PEN_CONTACT* place = nullptr;
+		for (size_t x = 0; x < ARRAYSIZE(rdpei->penSent); x++)
+		{
+			RDPINPUT_PEN_CONTACT* pen = &rdpei->penSent[x];
+			if (rdpei_in_range(pen->contactFlags) && (pen->deviceId == frame->contacts[i].deviceId))
+			{
+				place = pen;
+				break;
+			}
+			if (!place && !rdpei_in_range(pen->contactFlags))
+				place = pen;
+		}
+		if (place)
+			*place = frame->contacts[i];
+	}
+}
+
+/* Input is held: the contacts move on here, nothing is sent */
+static void rdpei_drop_frame(RDPEI_PLUGIN* rdpei)
+{
+	for (UINT16 i = 0; i < rdpei->maxTouchContacts; i++)
+	{
+		RDPINPUT_CONTACT_POINT* contactPoint = &rdpei->contactPoints[i];
+		if (contactPoint->active || contactPoint->dirty)
+			contactPoint->muted = TRUE;
+		contactPoint->dirty = FALSE;
+		if (contactPoint->data.contactFlags & RDPINPUT_CONTACT_FLAG_UP)
+		{
+			contactPoint->active = FALSE;
+			contactPoint->muted = FALSE;
+			contactPoint->externalId = 0;
+			contactPoint->contactId = 0;
+		}
+	}
+	rdpei->dropped = TRUE;
+}
+
+static void rdpei_drop_pen_frame(RDPEI_PLUGIN* rdpei)
+{
+	for (UINT16 i = 0; i < rdpei->maxPenContacts; i++)
+	{
+		RDPINPUT_PEN_CONTACT_POINT* contact = &rdpei->penContactPoints[i];
+		if (contact->active || contact->dirty)
+			contact->muted = TRUE;
+		contact->dirty = FALSE;
+		if (contact->data.contactFlags & RDPINPUT_CONTACT_FLAG_CANCELED)
+		{
+			contact->active = FALSE;
+			contact->muted = FALSE;
+			contact->externalId = 0;
+		}
+	}
+	rdpei->penDropped = TRUE;
+}
+
+/* Input was held and is not any more: every contact that the server knows is ended where it was
+ * last. Its finger may have been lifted since; if not, it counts again from its next touch. */
+static UINT rdpei_cancel_sent(RdpeiClientContext* context, RDPEI_PLUGIN* rdpei)
+{
+	RDPINPUT_TOUCH_FRAME frame = WINPR_C_ARRAY_INIT;
+	RDPINPUT_CONTACT_DATA contacts[MAX_CONTACTS] = WINPR_C_ARRAY_INIT;
+
+	frame.contacts = contacts;
+	for (size_t i = 0; i < ARRAYSIZE(rdpei->sent); i++)
+	{
+		if (!rdpei_in_range(rdpei->sent[i].contactFlags))
+			continue;
+		contacts[frame.contactCount] = rdpei->sent[i];
+		contacts[frame.contactCount].contactFlags = rdpei_cancel_flags(rdpei->sent[i].contactFlags);
+		frame.contactCount++;
+	}
+	const UINT error = (frame.contactCount > 0) ? rdpei_send_frame(context, &frame) : CHANNEL_RC_OK;
+	/* not written, for example because of SuspendInput: tried again with the next frame */
+	rdpei->dropped = FALSE;
+	for (size_t i = 0; i < ARRAYSIZE(rdpei->sent); i++)
+	{
+		if (rdpei_in_range(rdpei->sent[i].contactFlags))
+			rdpei->dropped = TRUE;
+	}
+	return error;
+}
+
+static UINT rdpei_cancel_pen_sent(RdpeiClientContext* context, RDPEI_PLUGIN* rdpei)
+{
+	RDPINPUT_PEN_FRAME frame = WINPR_C_ARRAY_INIT;
+	RDPINPUT_PEN_CONTACT contacts[MAX_PEN_CONTACTS] = WINPR_C_ARRAY_INIT;
+
+	frame.contacts = contacts;
+	for (size_t i = 0; i < ARRAYSIZE(rdpei->penSent); i++)
+	{
+		if (!rdpei_in_range(rdpei->penSent[i].contactFlags))
+			continue;
+		contacts[frame.contactCount] = rdpei->penSent[i];
+		contacts[frame.contactCount].contactFlags =
+		    rdpei_cancel_flags(rdpei->penSent[i].contactFlags);
+		frame.contactCount++;
+	}
+	const UINT error =
+	    (frame.contactCount > 0) ? rdpei_send_pen_frame(context, &frame) : CHANNEL_RC_OK;
+	rdpei->penDropped = FALSE;
+	for (size_t i = 0; i < ARRAYSIZE(rdpei->penSent); i++)
+	{
+		if (rdpei_in_range(rdpei->penSent[i].contactFlags))
+			rdpei->penDropped = TRUE;
+	}
+	return error;
+}
 
 static RDPINPUT_CONTACT_POINT* rdpei_contact(RDPEI_PLUGIN* rdpei, INT32 externalId, BOOL active)
 {
@@ -168,12 +327,29 @@ static UINT rdpei_add_frame(RdpeiClientContext* context)
 	RDPEI_PLUGIN* rdpei = (RDPEI_PLUGIN*)context->handle;
 	frame.contacts = contacts;
 
+	if (rdpei_is_held(rdpei))
+	{
+		rdpei_drop_frame(rdpei);
+		return CHANNEL_RC_OK;
+	}
+	if (rdpei->dropped)
+	{
+		const UINT error = rdpei_cancel_sent(context, rdpei);
+		if (error != CHANNEL_RC_OK)
+			return error;
+	}
+
 	for (UINT16 i = 0; i < rdpei->maxTouchContacts; i++)
 	{
 		RDPINPUT_CONTACT_POINT* contactPoint = &rdpei->contactPoints[i];
 		RDPINPUT_CONTACT_DATA* contact = &contactPoint->data;
 
-		if (contactPoint->dirty)
+		if (contactPoint->muted && contactPoint->dirty && rdpei_starts(contact->contactFlags))
+			contactPoint->muted = FALSE;
+
+		if (contactPoint->muted)
+			contactPoint->dirty = FALSE;
+		else if (contactPoint->dirty)
 		{
 			contacts[frame.contactCount] = *contact;
 			rdpei->contactPoints[i].dirty = FALSE;
@@ -194,6 +370,7 @@ static UINT rdpei_add_frame(RdpeiClientContext* context)
 		if (contact->contactFlags & RDPINPUT_CONTACT_FLAG_UP)
 		{
 			contactPoint->active = FALSE;
+			contactPoint->muted = FALSE;
 			contactPoint->externalId = 0;
 			contactPoint->contactId = 0;
 		}
@@ -389,6 +566,7 @@ static UINT rdpei_send_pen_frame(RdpeiClientContext* context, RDPINPUT_PEN_FRAME
 	if (error)
 		return error;
 
+	rdpei_note_pen_sent(rdpei, frame);
 	rdpei->previousPenFrameTime = rdpei->currentPenFrameTime;
 	return error;
 }
@@ -405,11 +583,28 @@ static UINT rdpei_add_pen_frame(RdpeiClientContext* context)
 
 	penFrame.contacts = penContacts;
 
+	if (rdpei_is_held(rdpei))
+	{
+		rdpei_drop_pen_frame(rdpei);
+		return CHANNEL_RC_OK;
+	}
+	if (rdpei->penDropped)
+	{
+		const UINT error = rdpei_cancel_pen_sent(context, rdpei);
+		if (error != CHANNEL_RC_OK)
+			return error;
+	}
+
 	for (UINT16 i = 0; i < rdpei->maxPenContacts; i++)
 	{
 		RDPINPUT_PEN_CONTACT_POINT* contact = &(rdpei->penContactPoints[i]);
 
-		if (contact->dirty)
+		if (contact->muted && contact->dirty && rdpei_starts(contact->data.contactFlags))
+			contact->muted = FALSE;
+
+		if (contact->muted)
+			contact->dirty = FALSE;
+		else if (contact->dirty)
 		{
 			penContacts[penFrame.contactCount++] = contact->data;
 			contact->dirty = FALSE;
@@ -429,6 +624,7 @@ static UINT rdpei_add_pen_frame(RdpeiClientContext* context)
 		{
 			contact->externalId = 0;
 			contact->active = FALSE;
+			contact->muted = FALSE;
 		}
 	}
 
@@ -755,6 +951,8 @@ static UINT rdpei_send_touch_event_pdu(GENERIC_CHANNEL_CALLBACK* callback,
 	Stream_SealLength(s);
 
 	status = rdpei_send_pdu(callback, s, EVENTID_TOUCH, Stream_Length(s));
+	if (status == CHANNEL_RC_OK)
+		rdpei_note_sent(rdpei, frame);
 fail:
 	Stream_Free(s, TRUE);
 	return status;
@@ -962,7 +1160,12 @@ static UINT rdpei_on_close(IWTSVirtualChannelCallback* pChannelCallback)
 			/* Lock here to ensure that no frame is being sent with this callback. */
 			EnterCriticalSection(&rdpei->lock);
 			if (rdpei->base.listener_callback->channel_callback == callback)
+			{
 				rdpei->base.listener_callback->channel_callback = nullptr;
+				/* the next channel's server knows of no contact */
+				memset(rdpei->sent, 0, sizeof(rdpei->sent));
+				memset(rdpei->penSent, 0, sizeof(rdpei->penSent));
+			}
 			LeaveCriticalSection(&rdpei->lock);
 		}
 	}

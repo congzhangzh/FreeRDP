@@ -62,6 +62,7 @@ typedef struct
 {
 	BOOL dirty;
 	BOOL active;
+	BOOL muted; /* down while input was held: not sent until it starts anew */
 	UINT32 contactId;
 	INT32 externalId;
 	RDPINPUT_CONTACT_DATA data;
@@ -71,6 +72,7 @@ typedef struct
 {
 	BOOL dirty;
 	BOOL active;
+	BOOL muted; /* as with a finger */
 	INT32 externalId;
 	RDPINPUT_PEN_CONTACT data;
 } RDPINPUT_PEN_CONTACT_POINT;
