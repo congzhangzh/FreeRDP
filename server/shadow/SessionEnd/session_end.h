@@ -80,8 +80,7 @@ extern "C"
 	typedef void (*sessionEndCallback)(void* context, BOOL ends);
 
 	/** once, right after session_end_bus_new(); until session_end_bus_free()
-	 *  @return FALSE if there is no such thread: then ends is never called */
-	WINPR_ATTR_NODISCARD
+	 *  @return FALSE if there is no such thread: then ends is never called, and the log says so */
 	BOOL session_end_bus_watch(sessionEndBus* bus, sessionEndCallback ends, void* context);
 
 	/** @return session_end_is_ending() now; FALSE for nullptr */
