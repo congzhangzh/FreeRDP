@@ -28,6 +28,7 @@
 #include <freerdp/input.h>
 
 #include "sdl_context.hpp"
+#include "sdl_lost_refusal.hpp"
 #include "sdl_utils.hpp"
 
 /* The part of SdlContext that shows what became of a lost connection (sdl_lost_model.hpp): one box
@@ -551,19 +552,16 @@ bool SdlContext::lostRefusal(Uint64 now)
 {
 	const auto error = freerdp_get_last_error(context());
 	WLog_Print(_log, WLOG_INFO, "lost: the login failed: %s", freerdp_get_last_error_name(error));
-	if (loginCertDeclined())
-	{
-		/* as Stop: no login by itself, Connect again asks again */
+	if (notAsked() != sdl::not_asked::Question::None)
+		WLog_Print(_log, WLOG_ERROR, "lost: a question for the user could not be shown");
+	else if (loginCertDeclined())
 		WLog_Print(_log, WLOG_INFO, "lost: the certificate was declined");
-		client_lost_login(_lostRules.get(), now, CLIENT_LOGIN_REFUSED);
-		return false;
-	}
-	const auto result = client_auto_reconnect_result(context()->instance);
-	/* the user said no, to the question for a password for example: as Stop too */
-	if ((result == CLIENT_LOGIN_REFUSED) && (error != FREERDP_ERROR_CONNECT_CANCELLED))
-		return true;
-	client_lost_login(_lostRules.get(), now, result);
-	return false;
+	const auto verdict =
+	    sdl::lost_refusal::verdict(notAsked(), loginCertDeclined(), error, [this]()
+	                               { return client_auto_reconnect_result(context()->instance); });
+	if (!verdict.ends)
+		client_lost_login(_lostRules.get(), now, verdict.result);
+	return verdict.ends;
 }
 
 /* freerdp_reconnect() takes back an abort twice, at its begin and when the old connection is down:
@@ -623,6 +621,7 @@ SdlContext::LostLogin SdlContext::lostLogin()
 	_lostPicture = false;
 	_lostKnown = false;
 	setLoginCertDeclined(false);
+	setNotAsked(sdl::not_asked::Question::None);
 	/* the panel closes, the button is there again afterwards */
 	sessionChanged();
 	const Uint64 begin = SDL_GetTicks();

@@ -376,6 +376,13 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   add_test(NAME TestSDLRefusedLogin COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLRefusedLogin)
   set_property(TARGET TestSDLRefusedLogin PROPERTY FOLDER "FreeRDP/Client/Test")
 
+  # a failed login of a lost connection: end, wait for the user or try again
+  add_executable(TestSDLLostRefusal test/TestSDLLostRefusal.cpp)
+  target_link_libraries(TestSDLLostRefusal PRIVATE SDL3::Headers freerdp-client freerdp winpr)
+  set_target_properties(TestSDLLostRefusal PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLLostRefusal COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLLostRefusal)
+  set_property(TARGET TestSDLLostRefusal PROPERTY FOLDER "FreeRDP/Client/Test")
+
   # a question that could not be shown is not a "no"; no window opens (the dummy video driver)
   add_executable(TestSDLNotAsked test/TestSDLNotAsked.cpp)
   if(NOT WITH_SDL_LINK_SHARED)
