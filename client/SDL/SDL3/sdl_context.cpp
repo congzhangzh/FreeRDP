@@ -710,6 +710,7 @@ BOOL SdlContext::postConnect(freerdp* instance)
 	WINPR_ASSERT(context);
 
 	auto sdl = get_context(context);
+	sdl->setLoginCertDeclined(false);
 
 	// Retry was successful, discard dialog
 	sdl->getDialog().show(false);
@@ -2097,6 +2098,7 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
 			sessionChanged();
 			if (client_auto_reconnect(instance))
 			{
+				setLoginCertDeclined(false);
 				// Retry was successful, discard dialog
 				getDialog().show(false);
 				/* no dialog window (an iPhone): its last word was "connecting again" */
@@ -3678,13 +3680,26 @@ void SdlContext::refuseCertificate(const std::string& why)
 	_certRefusal = why;
 }
 
+void SdlContext::setLoginCertDeclined(bool declined)
+{
+	_loginCertDeclined = declined;
+}
+
+bool SdlContext::loginCertDeclined() const
+{
+	return _loginCertDeclined;
+}
+
 bool SdlContext::askCertificate(const std::string& server, const std::string& sha256)
 {
 #if defined(SDL_PLATFORM_IOS)
 	const auto key = server + " " + sha256;
 	const auto known = _certAnswers.find(key);
 	if (known != _certAnswers.end())
+	{
+		setLoginCertDeclined(!known->second);
 		return known->second;
+	}
 
 	WLog_Print(getWLog(), WLOG_INFO,
 	           "the certificate of %s (SHA-256 %s) is new here: asking the user", server.c_str(),
@@ -3704,6 +3719,7 @@ bool SdlContext::askCertificate(const std::string& server, const std::string& sh
 	           trusted ? "trusts" : "does not trust", server.c_str());
 	_certAnswers[key] = trusted;
 	_certDeclined = !trusted;
+	setLoginCertDeclined(!trusted);
 	return trusted;
 #else
 	std::ignore = server;

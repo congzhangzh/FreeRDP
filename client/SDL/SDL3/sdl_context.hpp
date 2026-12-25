@@ -259,6 +259,10 @@ class SdlContext
 	 * connection: an answer holds when QUIC is followed by TCP.
 	 * @return true: trust and remember it */
 	[[nodiscard]] bool askCertificate(const std::string& server, const std::string& sha256);
+	/** RDP thread: the user's answer to the last question for a certificate, forgotten once
+	 * connected. After a no the same question is not asked again by the next automatic try */
+	void setLoginCertDeclined(bool declined);
+	[[nodiscard]] bool loginCertDeclined() const;
 	[[nodiscard]] SDL_PixelFormat pixelFormat() const;
 
 	[[nodiscard]] const SdlWindow* getWindowForId(SDL_WindowID id) const;
@@ -534,8 +538,9 @@ class SdlContext
 	int _exitCode = -1;
 	std::string _endReason;
 	std::string _certRefusal;
-	std::map<std::string, bool> _certAnswers; /* server and SHA-256: the user's answer */
-	bool _certDeclined = false;               /* the user pressed Cancel: no note afterwards */
+	std::map<std::string, bool> _certAnswers;     /* server and SHA-256: the user's answer */
+	bool _certDeclined = false;                   /* the user pressed Cancel: no note afterwards */
+	std::atomic<bool> _loginCertDeclined = false; /* the user's last answer to a certificate */
 	std::atomic<bool> _rdpThreadRunning = false;
 	/* set by requestStop(), from a signal handler too: never cleared */
 	mutable std::atomic<bool> _stopRequested = false;

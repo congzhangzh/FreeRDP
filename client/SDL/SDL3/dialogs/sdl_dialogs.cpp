@@ -235,6 +235,14 @@ SSIZE_T sdl_retry_dialog(freerdp* instance, const char* what, size_t current,
 	WINPR_ASSERT(what);
 
 	auto sdl = get_context(instance->context);
+	if ((strcmp(what, "connection") == 0) && sdl->loginCertDeclined())
+	{
+		/* the user said no: the next try would only ask the same question again. The library
+		 * reports a failed TLS connection there, which is tried again */
+		WLog_Print(sdl->getWLog(), WLOG_INFO, "the certificate was declined: not connecting again");
+		return -1;
+	}
+
 	auto settings = instance->context->settings;
 	const BOOL enabled = freerdp_settings_get_bool(settings, FreeRDP_AutoReconnectionEnabled);
 	const size_t delay = client_common_retry_delay(settings, what, current);
@@ -348,6 +356,7 @@ static DWORD sdl_show_ceritifcate_dialog(rdpContext* context, const char* title,
 	SDL_Event event = {};
 	if (!sdl_wait_for_result(context, SDL_EVENT_USER_CERT_RESULT, &event))
 		return 0;
+	get_context(context)->setLoginCertDeclined(event.user.code == 0);
 	return static_cast<DWORD>(event.user.code);
 }
 
