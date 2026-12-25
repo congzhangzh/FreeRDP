@@ -1415,9 +1415,13 @@ static SDL_Window* createDummy(SDL_DisplayID id)
 	const int h = 64;
 
 	auto props = SDL_CreateProperties();
+#if !defined(SDL_PLATFORM_EMSCRIPTEN)
+	/* In a browser a window's title is the title of the page's tab. No title at all, not an empty
+	 * one: SDL leaves the tab as it is then, an empty title would clear it. */
 	std::stringstream ss;
 	ss << "SdlWindow::query(" << id << ")";
 	SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, ss.str().c_str());
+#endif
 	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, x);
 	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, y);
 	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, w);
