@@ -1859,7 +1859,6 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 	rdpSettings* settings = context()->settings;
 	WINPR_ASSERT(settings);
 
-	_rdpThreadRunning = false;
 	bool showError = false;
 	/* A stop the user asked for ends the client without an error dialog, whatever the connect
 	 * it cancelled failed with (the abort can turn into a connect or transport error), and the
@@ -1971,6 +1970,9 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 	}
 
 	_exitCode = exit_code;
+	/* Only now, with the window that says why in the dialog's queue: the event loop ends as soon as
+	 * this is false and no dialog is there. */
+	_rdpThreadRunning = false;
 	std::ignore = sdl_push_user_event(SDL_EVENT_USER_QUIT);
 	SDL_CleanupTLS();
 }
