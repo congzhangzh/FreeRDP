@@ -2736,6 +2736,8 @@ static rdpQuicConn* quic_client_connect_int(const rdpSettings* settings, const c
 		          "the server %s",
 		          hostname, port, QUIC_ALPN_NAME, quic_cc_name(cc.code), cc.from, server);
 	}
+	else if (cancel && (WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0))
+		WLog_INFO(TAG, "QUIC: stopped while %s:%" PRIu16 " was asked", hostname, port);
 	else if (!*refused)
 		WLog_INFO(TAG, "QUIC: no answer from %s:%" PRIu16, hostname, port);
 	return c;
@@ -2744,8 +2746,9 @@ static rdpQuicConn* quic_client_connect_int(const rdpSettings* settings, const c
 rdpQuicConn* quic_client_connect(rdpContext* context, const char* hostname, UINT16 port,
                                  DWORD timeout, BOOL* refused)
 {
+	HANDLE cancel = (context && context->rdp) ? freerdp_abort_event(context) : nullptr;
 	return quic_client_connect_int(context ? context->settings : nullptr, hostname, port, timeout,
-	                               nullptr, refused);
+	                               cancel, refused);
 }
 
 BOOL quic_client_answers(const char* hostname, UINT16 port, DWORD timeout, HANDLE cancel)

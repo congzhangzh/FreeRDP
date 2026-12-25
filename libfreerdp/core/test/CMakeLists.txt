@@ -41,7 +41,7 @@ if(BUILD_TESTING_INTERNAL)
     list(APPEND TESTS TestServerTunnel.c TestUdpListener.c)
   endif()
   if(WITH_QUIC)
-    list(APPEND TESTS TestQuic.c TestQuicCid.c TestH3wt.c TestWtCerts.c)
+    list(APPEND TESTS TestQuic.c TestQuicStop.c TestQuicCid.c TestH3wt.c TestWtCerts.c)
   endif()
 endif()
 

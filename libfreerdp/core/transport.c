@@ -856,6 +856,13 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 		*fatal = TRUE;
 		return nullptr;
 	}
+	if (!conn && utils_abort_event_is_set(context->rdp))
+	{
+		/* stopped by the user, not silent: no TCP, and nothing is remembered about the host. The
+		 * error is the one who stopped it set, as with TCP */
+		*fatal = TRUE;
+		return nullptr;
+	}
 	if (!conn)
 	{
 		/* the user asked for QUIC: never a silent fallback. A server under a session manager

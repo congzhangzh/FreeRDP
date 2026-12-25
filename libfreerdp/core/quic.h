@@ -116,7 +116,8 @@ extern "C"
 	 * open stream 0. Blocks up to timeout ms. nullptr if nothing answered: the caller falls back to
 	 * TCP; nullptr with *refused set if the congestion control was refused (a name not known, or a
 	 * server that does not send with the one /quic-cc named): no TCP then. The certificate is NOT
-	 * verified here: the caller does that before any RDP byte. context may be nullptr (tests). */
+	 * verified here: the caller does that before any RDP byte. The context's abort event ends the
+	 * wait at once. context may be nullptr (tests). */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL rdpQuicConn* quic_client_connect(rdpContext* context, const char* hostname,
 	                                               UINT16 port, DWORD timeout, BOOL* refused);
