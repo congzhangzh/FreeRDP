@@ -166,6 +166,7 @@ struct rdp_quic_conn
 	BOOL queued; /* server: handed to the accept queue */
 	BOOL closed;
 	BOOL appClosed;
+	BOOL dropUnsent;       /* appClosed: at once, without the last bytes */
 	BOOL relayed;          /* server: came through a session manager's relay (udpother.h) */
 	UINT64 closeError;     /* the application error code our CONNECTION_CLOSE carries, 0 none */
 	UINT64 peerCloseError; /* the application error code the peer closed with, 0 none */
@@ -594,6 +595,27 @@ void quic_conn_ask(rdpQuicConn* conn)
 	conn->ask = TRUE;
 	LeaveCriticalSection(&conn->lock);
 	quic_conn_wake(conn);
+}
+
+BOOL quic_conn_get_own_address(rdpQuicConn* conn, struct sockaddr_storage* own)
+{
+	WINPR_ASSERT(conn);
+	WINPR_ASSERT(own);
+	EnterCriticalSection(&conn->lock);
+	/* a client's engine sets it before its connection is there, and never again */
+	const BOOL client = conn->engine && !conn->engine->server;
+	if (client)
+		*own = conn->engine->local;
+	LeaveCriticalSection(&conn->lock);
+	return client;
+}
+
+void quic_conn_drop_unsent(rdpQuicConn* conn)
+{
+	WINPR_ASSERT(conn);
+	EnterCriticalSection(&conn->lock);
+	conn->dropUnsent = TRUE;
+	LeaveCriticalSection(&conn->lock);
 }
 
 BOOL quic_conn_linger(rdpQuicConn* conn, UINT32 ms, size_t* dropped)
@@ -2409,7 +2431,7 @@ static DWORD quic_engine_service(quicEngine* e)
 		const int64_t sid = c->sid;
 		const BOOL appClosed = c->appClosed;
 		const BOOL closed = c->closed;
-		const BOOL drained = (c->txAcked == c->txEnd);
+		const BOOL drained = c->dropUnsent || (c->txAcked == c->txEnd);
 		const BOOL queued = c->queued;
 		const BOOL ask = c->ask && c->handshakeDone;
 		if (ask)

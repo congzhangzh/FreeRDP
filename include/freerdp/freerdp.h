@@ -917,19 +917,19 @@ owned by rdpRdp */
 	FREERDP_API BOOL freerdp_ask_for_life(rdpContext* context);
 
 	/** This computer no longer has the network address that the connection uses, for example after
-	 *  a change of the network. A TCP connection can't go on then, unless the same address comes
+	 *  a change of the network. The connection can't go on then, unless the same address comes
 	 *  back. Does not wait for the network. Only on the thread that runs the connection, and to be
 	 *  asked while the address is still there too.
-	 *  @return FALSE as well when nothing is known: over QUIC, behind a gateway or a proxy, to this
-	 *          computer itself, on all systems but Linux
+	 *  @return FALSE as well when nothing is known: behind a gateway or a proxy, to this computer
+	 *          itself, on all systems but Linux
 	 *  @since version 3.36.0 */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_is_address_gone(rdpContext* context);
 
 	/** For a connection that is given up although it may still live: what it has not sent yet, or
 	 *  the server has not confirmed, is thrown away when it is closed. Without this the system goes
-	 *  on trying, and keys typed long ago could arrive beside the next connection. Over TCP
-	 *  without a proxy; does nothing elsewhere. Only on the thread that runs the connection.
+	 *  on trying, and keys typed long ago could arrive beside the next connection. Does
+	 *  nothing behind a gateway or a proxy. Only on the thread that runs the connection.
 	 *  @since version 3.36.0 */
 	FREERDP_API void freerdp_drop_unsent(rdpContext* context);
 

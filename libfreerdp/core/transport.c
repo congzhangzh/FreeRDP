@@ -1095,7 +1095,11 @@ BOOL transport_is_address_gone(rdpTransport* transport)
 	WINPR_ASSERT(transport);
 #if defined(WITH_QUIC)
 	if (transport->quicConn)
-		return FALSE;
+	{
+		struct sockaddr_storage own = WINPR_C_ARRAY_INIT;
+		return quic_conn_get_own_address(transport->quicConn, &own) &&
+		       freerdp_tcp_is_own_address_gone((const struct sockaddr*)&own, &transport->tcpLife);
+	}
 #endif
 	return freerdp_tcp_is_address_gone(transport_get_tcp_socket(transport), &transport->tcpLife);
 }
@@ -1104,9 +1108,11 @@ void transport_drop_unsent(rdpTransport* transport)
 {
 	WINPR_ASSERT(transport);
 #if defined(WITH_QUIC)
-	/* a closed QUIC connection sends nothing again */
 	if (transport->quicConn)
+	{
+		quic_conn_drop_unsent(transport->quicConn);
 		return;
+	}
 #endif
 	freerdp_tcp_drop_unsent(transport_get_tcp_socket(transport));
 }

@@ -1842,26 +1842,37 @@ int freerdp_tcp_find_address(const struct ifaddrs* list, const struct sockaddr* 
 	return rc;
 }
 
-BOOL freerdp_tcp_is_address_gone(int sockfd, rdpTcpLife* life)
+BOOL freerdp_tcp_is_own_address_gone(const struct sockaddr* own, rdpTcpLife* life)
 {
+	WINPR_ASSERT(own);
 	WINPR_ASSERT(life);
-
-	struct sockaddr_storage own = WINPR_C_ARRAY_INIT;
-	socklen_t len = sizeof(own);
-	if ((sockfd < 0) || (getsockname(sockfd, (struct sockaddr*)&own, &len) != 0))
-		return FALSE;
 
 	struct ifaddrs* list = nullptr;
 	if (getifaddrs(&list) != 0)
 		return FALSE;
-	const int found = freerdp_tcp_find_address(list, (const struct sockaddr*)&own);
+	const int found = freerdp_tcp_find_address(list, own);
 	freeifaddrs(list);
 
 	if (found > 0)
 		life->addressSeen = TRUE;
 	return (found == 0) && life->addressSeen;
 }
+
+BOOL freerdp_tcp_is_address_gone(int sockfd, rdpTcpLife* life)
+{
+	struct sockaddr_storage own = WINPR_C_ARRAY_INIT;
+	socklen_t len = sizeof(own);
+	if ((sockfd < 0) || (getsockname(sockfd, (struct sockaddr*)&own, &len) != 0))
+		return FALSE;
+	return freerdp_tcp_is_own_address_gone((const struct sockaddr*)&own, life);
+}
 #else
+BOOL freerdp_tcp_is_own_address_gone(WINPR_ATTR_UNUSED const struct sockaddr* own,
+                                     WINPR_ATTR_UNUSED rdpTcpLife* life)
+{
+	return FALSE;
+}
+
 BOOL freerdp_tcp_is_address_gone(WINPR_ATTR_UNUSED int sockfd, WINPR_ATTR_UNUSED rdpTcpLife* life)
 {
 	return FALSE;

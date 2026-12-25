@@ -78,6 +78,15 @@ extern "C"
 	 * QUIC_KEEP_ALIVE. Its answer counts as received in quic_conn_get_life(). */
 	FREERDP_LOCAL void quic_conn_ask(rdpQuicConn* conn);
 
+	/** @brief client: the address of this computer that the connection uses, for its whole life:
+	 * its socket is never moved to another one
+	 * @return FALSE for a server's connection */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_conn_get_own_address(rdpQuicConn* conn, struct sockaddr_storage* own);
+
+	/** @brief the close sends nothing of stream 0 any more and does not wait for the peer */
+	FREERDP_LOCAL void quic_conn_drop_unsent(rdpQuicConn* conn);
+
 	/** @brief server: the last bytes were written: our side of stream 0 ends after them (FIN), what
 	 * the client still sends is dropped (dropped: how much), until the client has closed, for ms at
 	 * most. Its acknowledgement doesn't end the wait: a browser drops what its page has not read

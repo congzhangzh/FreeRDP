@@ -179,6 +179,10 @@ FREERDP_LOCAL BOOL freerdp_tcp_ask(const rdpSettings* settings, int sockfd, rdpT
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL freerdp_tcp_is_address_gone(int sockfd, rdpTcpLife* life);
 
+/** The same for another connection's own address, QUIC's */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL freerdp_tcp_is_own_address_gone(const struct sockaddr* own, rdpTcpLife* life);
+
 #if defined(__linux__)
 struct ifaddrs;
 /** @return 1 own is in the list, 0 it isn't, -1 that says nothing */
