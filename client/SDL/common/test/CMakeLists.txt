@@ -8,7 +8,7 @@ if(WITH_CLIENT_SDL3)
   list(APPEND ${MODULE_PREFIX}_TESTS TestSDLRailWindowStyle.cpp TestSDLWebClipOffers.cpp TestSDLWheel.cpp
        TestSDLOverlayModel.cpp TestSDLStatsJson.cpp TestSDLHiDpi.cpp TestSDLTopBar.cpp TestSDLGrab.cpp TestSDLPanel.cpp
        TestSDLPanelKey.cpp TestSDLLost.cpp
-       TestSDLQuicNotice.cpp TestSDLSlowLink.cpp TestSDLTouchGestures.cpp TestSDLShellModel.cpp TestSDLViewZoom.cpp TestSDLViewScreen.cpp
+       TestSDLQuicNotice.cpp TestSDLSlowLink.cpp TestSDLSlowLinkCut.cpp TestSDLTouchGestures.cpp TestSDLShellModel.cpp TestSDLViewZoom.cpp TestSDLViewScreen.cpp
        TestSDLDrawnPointer.cpp TestSDLKeyRow.cpp TestSDLPhoneMouse.cpp TestSDLClipFiles.cpp
        TestSDLScreensAnswer.cpp
   )

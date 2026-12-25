@@ -414,6 +414,10 @@ bool SdlContext::lostSay()
 	           static_cast<int>(before));
 	if (state != CLIENT_LOST_GONE)
 		_lostKnock.reset();
+	if (state == CLIENT_LOST_QUIET)
+		_slowLink.silence();
+	else if ((state == CLIENT_LOST_BACK) || (state == CLIENT_LOST_FINE))
+		_slowLink.heard(SDL_GetTicks());
 	if ((state == CLIENT_LOST_BACK) && !_lostNew && (_lostAnswered != 0))
 		WLog_Print(_log, WLOG_INFO,
 		           "lost: the old connection was back %" PRIu64 " ms after the server",

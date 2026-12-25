@@ -34,6 +34,11 @@ namespace sdl::slowlink
 	static constexpr uint64_t holdMs = 10000;
 	/** no report for longer than this (a server gives up on a probe after 10 s) is a break */
 	static constexpr uint64_t gapMs = 15000;
+	/** After a silence the average is slow because of the silence alone: slowness counts again once
+	 * the average was normal, at the latest this long after the server is heard again */
+	static constexpr uint64_t settleMs = 30000;
+	/** but a report from the first moments may have been sent before the silence */
+	static constexpr uint64_t staleMs = 5000;
 	/** the note stays that long */
 	static constexpr uint64_t noteMs = 10000;
 
@@ -61,6 +66,21 @@ namespace sdl::slowlink
 			*this = {};
 		}
 
+		/** Nothing is heard from the server, and the user was told */
+		void silence()
+		{
+			_silent = true;
+			_heard.reset();
+			_since.reset();
+		}
+
+		/** The server is heard again since nowMs, over the old connection or a new one */
+		void heard(uint64_t nowMs)
+		{
+			if (_silent && !_heard)
+				_heard = nowMs;
+		}
+
 		/** The server's report at nowMs. @return the round trip to tell the user, once */
 		[[nodiscard]] std::optional<uint32_t> report(uint32_t averageMs, uint32_t baseMs,
 		                                             uint64_t nowMs)
@@ -68,6 +88,8 @@ namespace sdl::slowlink
 			const bool gap = _last && (nowMs - *_last > gapMs);
 			_last = nowMs;
 			if (_said)
+				return std::nullopt;
+			if (_silent && !settled(averageMs, baseMs, nowMs))
 				return std::nullopt;
 			if (!slow(averageMs, baseMs))
 			{
@@ -83,8 +105,23 @@ namespace sdl::slowlink
 		}
 
 	  private:
+		/** @return true when what a silence did to the average is over */
+		[[nodiscard]] bool settled(uint32_t averageMs, uint32_t baseMs, uint64_t nowMs)
+		{
+			if (!_heard)
+				return false;
+			const auto passed = nowMs - *_heard;
+			if ((passed < staleMs) || (slow(averageMs, baseMs) && (passed < settleMs)))
+				return false;
+			_silent = false;
+			_heard.reset();
+			return true;
+		}
+
 		std::optional<uint64_t> _last;
 		std::optional<uint64_t> _since;
+		std::optional<uint64_t> _heard;
+		bool _silent = false;
 		bool _said = false;
 	};
 }
