@@ -64,5 +64,10 @@ bool SdlSelectableWidget::updateInternal()
 	if (!fill(colors))
 		return false;
 
-	return SdlWidget::updateInternal();
+	const auto fontcolor = _fontcolor;
+	if (_highlight)
+		_fontcolor = _highlightfontcolor;
+	const bool rc = SdlWidget::updateInternal();
+	_fontcolor = fontcolor;
+	return rc;
 }

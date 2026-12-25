@@ -41,6 +41,8 @@ class SdlSelectableWidget : public SdlWidget
 
   protected:
 	[[nodiscard]] bool updateInternal() override;
+	/* of the words on the highlight color */
+	SDL_Color _highlightfontcolor = { 0xd1, 0xcf, 0xcd, 0xff };
 	SDL_Color _highlightcolor = { 0xcd, 0xca, 0x35, 0x60 };
 	SDL_Color _mouseovercolor = { 0x66, 0xff, 0x66, 0x60 };
 

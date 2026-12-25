@@ -29,7 +29,9 @@ SdlButton::SdlButton(std::shared_ptr<SDL_Renderer>& renderer, const std::string&
 {
 	_backgroundcolor = { 0x69, 0x66, 0x63, 0xff };
 	_highlightcolor = { 0xcd, 0xca, 0x35, 0x60 };
-	_mouseovercolor = { 0x66, 0xff, 0x66, 0x60 };
+	/* only the button a key would press has a color of its own */
+	_mouseovercolor = { 0x20, 0x20, 0x20, 0x60 };
+	_highlightfontcolor = { 0x1c, 0x1b, 0x1a, 0xff };
 	_fontcolor = { 0xd1, 0xcf, 0xcd, 0xff };
 	std::ignore = update_text(label);
 	std::ignore = update();
