@@ -108,6 +108,10 @@
 #define ERRCONNECT_NO_SAFE_ENCRYPTION_STRING \
 	"No safe encryption with this server: it is very old, or somebody in between is interfering."
 
+#define ERRCONNECT_ENDED_BY_SERVER_STRING                                         \
+	"The server ended the connection before showing anything. Connect again. If " \
+	"it happens again, check the user name and password."
+
 /* Special codes */
 #define ERRCONNECT_SUCCESS_STRING "Success."
 #define ERRCONNECT_NONE_STRING ""
@@ -148,6 +152,7 @@ static const ERRINFO ERRCONNECT_CODES[] = {
 	ERRCONNECT_DEFINE(NTLM_BLOCKED, CAT_CONFIG),
 	ERRCONNECT_DEFINE(GFX_CODEC_STRICT, CAT_USE),
 	ERRCONNECT_DEFINE(NO_SAFE_ENCRYPTION, CAT_CONFIG),
+	ERRCONNECT_DEFINE(ENDED_BY_SERVER, CAT_SERVER),
 
 	ERRCONNECT_DEFINE(NONE, CAT_NONE)
 };

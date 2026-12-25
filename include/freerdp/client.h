@@ -124,6 +124,7 @@ extern "C"
 	 */
 	typedef struct rdp_client_oauth2 rdpClientOAuth2;
 	typedef struct rdp_client_rail_ipc rdpClientRailIpc;
+	typedef struct rdp_client_logins rdpClientLogins;
 
 	struct rdp_client_context
 	{
@@ -168,7 +169,8 @@ extern "C"
 #else
 	    UINT64 reserved4[1];
 #endif
-		UINT64 reserved[129 - 24]; /**< (offset 24) */
+		ALIGN64 rdpClientLogins* logins; /**< (offset 24) @since version 3.36.0 */
+		UINT64 reserved[129 - 25];       /**< (offset 25) */
 	};
 
 	typedef BOOL (*window_events_fkt_t)(freerdp* instance);
@@ -457,10 +459,10 @@ extern "C"
 	typedef enum
 	{
 		CLIENT_LOGIN_OK,
-		CLIENT_LOGIN_FAILED, /**< the network or the server: to be tried again */
+		CLIENT_LOGIN_FAILED,  /**< the network or the server: to be tried again */
 		CLIENT_LOGIN_REFUSED, /**< trying again does not help, for example a changed password */
-		/** The authentication failed and nobody says why: a line that broke meanwhile, or a refusal.
-		 * Tried again, but never often: CLIENT_LOGIN_AUTH_FAILED_MAX */
+		/** The authentication failed and nobody says why: a line that broke meanwhile, or a
+		 * refusal. Tried again, but never often: CLIENT_LOGIN_AUTH_FAILED_MAX */
 		CLIENT_LOGIN_AUTH_FAILED
 	} CLIENT_LOGIN_RESULT;
 

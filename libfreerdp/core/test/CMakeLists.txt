@@ -46,6 +46,10 @@ if(BUILD_TESTING_INTERNAL)
   if(WITH_RDPEUDP_SERVER)
     list(APPEND TESTS TestServerTunnel.c TestUdpListener.c)
   endif()
+  # makes its server's certificate with makecert
+  if(WITH_WINPR_TOOLS)
+    list(APPEND TESTS TestClientReconnectCount.c)
+  endif()
   if(WITH_QUIC)
     list(APPEND TESTS TestQuic.c TestQuicStop.c TestQuicCid.c TestH3wt.c TestWtCerts.c)
   endif()
@@ -97,15 +101,15 @@ endif()
 add_compile_definitions(TESTING_OUTPUT_DIRECTORY="${PROJECT_BINARY_DIR}")
 add_compile_definitions(TESTING_SRC_DIRECTORY="${PROJECT_SOURCE_DIR}")
 
-# TestCore optionally uses winpr-tools: TestUdpListener requires makecert to create a
-# certificate for its tunnel test; otherwise, that test is omitted.
+# TestCore optionally uses winpr-tools: TestUdpListener and TestClientReconnectCount require
+# makecert to create a certificate; otherwise, those tests are omitted.
 target_link_libraries(${MODULE_NAME} PRIVATE freerdp-client)
 if(WITH_QUIC AND BUILD_TESTING_INTERNAL)
   # TestQuic makes its own throwaway certificate with OpenSSL
   target_link_libraries(${MODULE_NAME} PRIVATE ${OPENSSL_LIBRARIES})
 endif()
-if(WITH_WINPR_TOOLS AND WITH_RDPEUDP_SERVER AND BUILD_TESTING_INTERNAL)
-  target_link_libraries(${MODULE_NAME} PRIVATE winpr-tools)
+if(WITH_WINPR_TOOLS AND BUILD_TESTING_INTERNAL)
+  target_link_libraries(${MODULE_NAME} PRIVATE winpr-tools ${OPENSSL_LIBRARIES})
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_WINPR_TOOLS)
 endif()
 set(CORE_FUZZER_LIBS freerdp-client ${OPENSSL_LIBRARIES})

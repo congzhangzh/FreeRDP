@@ -27,6 +27,7 @@
 #include <winpr/cast.h>
 #include <winpr/i18n.h>
 #include <winpr/pipe.h>
+#include <winpr/sysinfo.h>
 
 #include <freerdp/config.h>
 #include <freerdp/utils/signal.h>
@@ -113,6 +114,103 @@ typedef struct
 	window_events_fkt_t window_events;
 	bool running;
 } handle_window_events_t;
+
+/* A connection that ends sooner after its login counts as a login that failed: a server that takes
+ * each login and ends it would be asked for ever, without a pause */
+#define LOGIN_LIVED_MS 10000
+/* so many of them for a first connection whose line breaks */
+#define LOGINS_FIRST_MAX 9
+/* and so many that the server closed, for a session that was there before */
+#define LOGINS_CLOSED_MAX 3
+
+struct rdp_client_logins
+{
+	UINT64 since;   /* the login that is on, 0: none, or not active yet */
+	BOOL lived;     /* a session of LOGIN_LIVED_MS was there */
+	UINT32 failed;  /* logins since then that ended sooner */
+	UINT32 closed;  /* of these by the server */
+	UINT32 retries; /* freerdp::CurrentReconnectCount: each login sets that one back */
+};
+
+WINPR_ATTR_NODISCARD
+static rdpClientLogins* client_logins(const rdpContext* context)
+{
+	WINPR_ASSERT(context);
+	const freerdp* instance = context->instance;
+	if (!instance || !instance->pClientEntryPoints ||
+	    (instance->ContextSize < sizeof(rdpClientContext)))
+		return nullptr;
+	return ((const rdpClientContext*)context)->logins;
+}
+
+/* The connection there was has ended. @return FALSE when it ended too soon after its login, or
+ * before it was active: a login is there earlier, freerdp_connect() has returned by then */
+WINPR_ATTR_NODISCARD
+static BOOL client_logins_settle(rdpClientLogins* logins)
+{
+	WINPR_ASSERT(logins);
+	const UINT64 since = logins->since;
+	logins->since = 0;
+	if ((since == 0) || (GetTickCount64() - since < LOGIN_LIVED_MS))
+		return FALSE;
+	const rdpClientLogins fresh = { .lived = TRUE };
+	*logins = fresh;
+	return TRUE;
+}
+
+static void client_logins_state(void* context, const StateChangedEventArgs* e)
+{
+	WINPR_ASSERT(e);
+	rdpClientLogins* logins = client_logins(context);
+	if (!logins)
+		return;
+	if (e->newState == CONNECTION_STATE_ACTIVE)
+	{
+		if (logins->since == 0)
+			logins->since = GetTickCount64();
+	}
+	else if (e->newState == CONNECTION_STATE_INITIAL)
+	{
+		/* sent on to another server: not a login that failed */
+		const BOOL lived = client_logins_settle(logins);
+		WINPR_UNUSED(lived);
+	}
+}
+
+/* @param early set when the connection ended too soon after its login: a pause comes first
+ * @return FALSE when there is to be no other login */
+WINPR_ATTR_NODISCARD
+static BOOL client_logins_another(freerdp* instance, BOOL* early)
+{
+	WINPR_ASSERT(instance);
+	WINPR_ASSERT(early);
+	*early = FALSE;
+	rdpClientLogins* logins = client_logins(instance->context);
+	if (!logins || client_logins_settle(logins))
+		return TRUE;
+
+	*early = TRUE;
+	logins->failed++;
+	instance->CurrentReconnectCount = logins->retries;
+	const BOOL closed = freerdp_is_closed_by_server(instance->context);
+	if (closed)
+		logins->closed++;
+	if (logins->lived ? (logins->closed < LOGINS_CLOSED_MAX)
+	                  : (!closed && (logins->failed < LOGINS_FIRST_MAX)))
+		return TRUE;
+
+	WLog_WARN(TAG,
+	          "Not connecting again: %" PRIu32 " logins in a row ended within %d s, %" PRIu32
+	          " of them by the server",
+	          logins->failed, LOGIN_LIVED_MS / 1000, logins->closed);
+	if (closed)
+	{
+		/* more than the lost transport says */
+		freerdp_set_last_error(instance->context, FREERDP_ERROR_SUCCESS);
+		freerdp_set_last_error(instance->context, FREERDP_ERROR_CONNECT_ENDED_BY_SERVER);
+	}
+	return FALSE;
+}
 
 WINPR_ATTR_NODISCARD
 static BOOL requireRdpClientContext(const rdpContext* context)
@@ -207,6 +305,10 @@ static BOOL freerdp_client_common_new(freerdp* instance, rdpContext* context)
 		cctx->railIpc = rail_ipc_new();
 		if (!cctx->railIpc)
 			return FALSE;
+		cctx->logins = calloc(1, sizeof(rdpClientLogins));
+		if (!cctx->logins ||
+		    (PubSub_SubscribeStateChanged(context->pubSub, client_logins_state) < 0))
+			return FALSE;
 	}
 
 	const BOOL rc = IFCALLRESULT(TRUE, pEntryPoints->ClientNew, instance, context);
@@ -233,6 +335,11 @@ static void freerdp_client_common_free(freerdp* instance, rdpContext* context)
 		rail_ipc_free(cctx->railIpc);
 		freerdp_oauth2_free(cctx->oauth2);
 		cctx->oauth2 = nullptr;
+		/* a context that failed to be made has neither */
+		if (cctx->logins)
+			(void)PubSub_UnsubscribeStateChanged(context->pubSub, client_logins_state);
+		free(cctx->logins);
+		cctx->logins = nullptr;
 	}
 }
 
@@ -1624,8 +1731,27 @@ CLIENT_LOGIN_RESULT client_auto_reconnect_result(freerdp* instance)
 	return CLIENT_LOGIN_FAILED;
 }
 
+/* @return FALSE when somebody ended the pause, or the connection before it: freerdp_reconnect()
+ * would take that back */
 WINPR_ATTR_NODISCARD
-static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 maxRetries)
+static BOOL client_auto_reconnect_pause(const freerdp* instance, SSIZE_T delay)
+{
+	for (SSIZE_T x = 0; !freerdp_shall_disconnect_context(instance->context); x++)
+	{
+		if (x >= delay / 10)
+			return TRUE;
+		Sleep(10);
+	}
+
+	/* not the lost transport any more */
+	freerdp_set_last_error(instance->context, FREERDP_ERROR_SUCCESS);
+	freerdp_set_last_error(instance->context, FREERDP_ERROR_CONNECT_CANCELLED);
+	return FALSE;
+}
+
+/* @param early the pause comes before each login, not after a failed one */
+WINPR_ATTR_NODISCARD
+static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 maxRetries, BOOL early)
 {
 	WINPR_ASSERT(instance);
 	WINPR_ASSERT(instance->context);
@@ -1655,9 +1781,17 @@ static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 maxRe
 		if (delay < 0)
 			return FALSE;
 		instance->CurrentReconnectCount++;
+		if (early && !client_auto_reconnect_pause(instance, delay))
+			return FALSE;
 
+		const UINT32 retries = instance->CurrentReconnectCount;
 		if (freerdp_reconnect(instance))
+		{
+			rdpClientLogins* logins = client_logins(instance->context);
+			if (logins)
+				logins->retries = retries;
 			return TRUE;
+		}
 
 		const CLIENT_LOGIN_RESULT result = client_auto_reconnect_result(instance);
 		if (result == CLIENT_LOGIN_REFUSED)
@@ -1669,7 +1803,7 @@ static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 maxRe
 			return FALSE;
 		}
 
-		for (SSIZE_T x = 0; x < delay / 10; x++)
+		for (SSIZE_T x = 0; !early && (x < delay / 10); x++)
 			Sleep(10);
 	}
 
@@ -1771,6 +1905,9 @@ BOOL client_auto_reconnect_ex(freerdp* instance, window_events_fkt_t window_even
 
 	if (!client_auto_reconnect_allowed(instance))
 		return FALSE;
+	BOOL early = FALSE;
+	if (!client_logins_another(instance, &early))
+		return FALSE;
 
 	const UINT32 maxRetries =
 	    freerdp_settings_get_uint32(instance->context->settings, FreeRDP_AutoReconnectMaxRetries);
@@ -1781,7 +1918,7 @@ BOOL client_auto_reconnect_ex(freerdp* instance, window_events_fkt_t window_even
 	HANDLE thread = nullptr;
 	if (window_events)
 		thread = CreateThread(nullptr, 0, handle_window_events, &arg, 0, nullptr);
-	const BOOL rc = client_auto_reconnect_do(instance, retry, maxRetries);
+	const BOOL rc = client_auto_reconnect_do(instance, retry, maxRetries, early);
 	if (thread)
 	{
 		arg.running = FALSE;
@@ -1912,6 +2049,8 @@ static BOOL commonPreConnect(freerdp* instance)
 	WINPR_ASSERT(requireRdpClientContext(instance->context));
 
 	rdpClientContext* cctx = (rdpClientContext*)instance->context;
+	const rdpClientLogins fresh = WINPR_C_ARRAY_INIT;
+	*cctx->logins = fresh;
 
 	return IFCALLRESULT(TRUE, cctx->PreConnect, instance);
 }

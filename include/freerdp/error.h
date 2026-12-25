@@ -288,6 +288,8 @@ extern "C"
 #define ERRCONNECT_GFX_CODEC_STRICT 0x00000020 /**< @since version 3.35.0 */
 /* the other side offers the old RDP encryption only, and that is not allowed (/sec:rdp) */
 #define ERRCONNECT_NO_SAFE_ENCRYPTION 0x00000021 /**< @since version 3.35.0 */
+/* the server took the login and closed the connection soon after, without a reason */
+#define ERRCONNECT_ENDED_BY_SERVER 0x00000022 /**< @since version 3.36.0 */
 
 #define ERRCONNECT_SUCCESS ERRINFO_SUCCESS
 #define ERRCONNECT_NONE ERRINFO_NONE
@@ -385,6 +387,8 @@ extern "C"
 	MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_GFX_CODEC_STRICT)
 #define FREERDP_ERROR_CONNECT_NO_SAFE_ENCRYPTION \
 	MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_NO_SAFE_ENCRYPTION) /**< @since version 3.35.0 */
+#define FREERDP_ERROR_CONNECT_ENDED_BY_SERVER \
+	MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_ENDED_BY_SERVER) /**< @since version 3.36.0 */
 
 #ifdef __cplusplus
 }
