@@ -1575,6 +1575,14 @@ static BOOL shadow_server_wait_clients(rdpShadowServer* server, DWORD ms)
 	return TRUE;
 }
 
+/* a local socket (/ipc-socket) and no address to bind to */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_is_local(const rdpShadowServer* server)
+{
+	return server->ipcSocket && (strncmp(bind_address, server->ipcSocket,
+	                                     strnlen(bind_address, sizeof(bind_address))) != 0);
+}
+
 WINPR_ATTR_NODISCARD
 static DWORD WINAPI shadow_server_thread(LPVOID arg)
 {
@@ -1636,6 +1644,10 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 		WLog_INFO(TAG, "the server ends, its clients are told why: %s",
 		          freerdp_get_error_info_string(reason));
 		(void)InterlockedExchange(&server->endReason, WINPR_ASSERTING_INT_CAST(LONG, reason));
+		/* its local socket goes at once: whoever looks for a server there (the session manager, for
+		 * a login that comes this soon) must not find one that ends */
+		if (shadow_server_is_local(server))
+			(void)winpr_DeleteFile(server->ipcSocket);
 	}
 	else
 	{
@@ -1894,8 +1906,7 @@ int shadow_server_start(rdpShadowServer* server)
 	 * <local path>          ... bind local (IPC)
 	 * bind-socket,<address> ... bind TCP to specified interface
 	 */
-	ipc = server->ipcSocket && (strncmp(bind_address, server->ipcSocket,
-	                                    strnlen(bind_address, sizeof(bind_address))) != 0);
+	ipc = shadow_server_is_local(server);
 	if (!ipc)
 	{
 		size_t count = 0;
