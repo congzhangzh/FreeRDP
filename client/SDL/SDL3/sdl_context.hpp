@@ -520,6 +520,9 @@ class SdlContext
 	[[nodiscard]] int error_info_to_error(DWORD* pcode, char** msg, size_t* len) const;
 
 	void applyMonitorOffset(SDL_WindowID window, float& x, float& y) const;
+	/** The window's pixel (render coordinates) to the session's under it, as the picture is shown
+	 * now; beside the picture, in a black bar, the nearest one of the session */
+	void toDesktop(SDL_WindowID window, float& x, float& y) const;
 
 	void updateDisplayOffsets();
 	void updateMonitorDataFromOffsets();

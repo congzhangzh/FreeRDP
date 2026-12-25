@@ -2301,6 +2301,20 @@ void SdlContext::applyMonitorOffset(SDL_WindowID window, float& x, float& y) con
 	y -= static_cast<float>(w->offsetY());
 }
 
+void SdlContext::toDesktop(SDL_WindowID window, float& x, float& y) const
+{
+	removeScaling(window, x, y);
+	applyMonitorOffset(window, x, y);
+	const auto gdi = context()->gdi;
+	if (!gdi || (gdi->width <= 0) || (gdi->height <= 0))
+		return;
+	const auto in = sdl::view::inPart(
+	    { 0, 0, { static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height) } },
+	    { x, y });
+	x = in.x;
+	y = in.y;
+}
+
 void SdlContext::updateMonitorDataFromOffsets()
 {
 	/* _windows is keyed by window, _displays by display */
@@ -3038,16 +3052,8 @@ SDL_Point SdlContext::touchToSession(SDL_WindowID id, const SDL_FPoint& pos) con
 {
 	float x = pos.x;
 	float y = pos.y;
-	removeScaling(id, x, y);
-	applyMonitorOffset(id, x, y);
-	SDL_Point p{ static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)) };
-	const auto gdi = context()->gdi;
-	if (gdi && (gdi->width > 0) && (gdi->height > 0))
-	{
-		p.x = std::clamp(p.x, 0, static_cast<int>(gdi->width) - 1);
-		p.y = std::clamp(p.y, 0, static_cast<int>(gdi->height) - 1);
-	}
-	return p;
+	toDesktop(id, x, y);
+	return { static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)) };
 }
 
 void SdlContext::zoomView(SDL_WindowID id, const SDL_FPoint& from, const SDL_FPoint& to,
@@ -4095,9 +4101,8 @@ bool SdlContext::pointerMoved(const SDL_MouseMotionEvent& ev)
 		if (!redrawView())
 			return false;
 	}
-	removeScaling(ev.windowID, copy.motion.x, copy.motion.y);
+	toDesktop(ev.windowID, copy.motion.x, copy.motion.y);
 	removeScaling(ev.windowID, copy.motion.xrel, copy.motion.yrel, true);
-	applyMonitorOffset(copy.motion.windowID, copy.motion.x, copy.motion.y);
 
 	return SdlTouch::handleEvent(this, copy.motion);
 }
@@ -4398,8 +4403,7 @@ bool SdlContext::pointerPressed(const SDL_MouseButtonEvent& ev)
 		return true;
 	if (lostButton(copy.button) || topBarButton(copy.button))
 		return true;
-	removeScaling(ev.windowID, copy.button.x, copy.button.y);
-	applyMonitorOffset(copy.button.windowID, copy.button.x, copy.button.y);
+	toDesktop(ev.windowID, copy.button.x, copy.button.y);
 	return SdlTouch::handleEvent(this, copy.button);
 }
 
@@ -4454,8 +4458,7 @@ bool SdlContext::fingerMoved(const SDL_TouchFingerEvent& ev)
 		if (!SdlTouch::touchChannel(this))
 			return true;
 		removeScaling(ev.windowID, copy.tfinger.dx, copy.tfinger.dy, true);
-		removeScaling(ev.windowID, copy.tfinger.x, copy.tfinger.y);
-		applyMonitorOffset(copy.tfinger.windowID, copy.tfinger.x, copy.tfinger.y);
+		toDesktop(ev.windowID, copy.tfinger.x, copy.tfinger.y);
 		return SdlTouch::channel(this, copy.tfinger);
 	}
 	/* The gestures read the window's pixels: the session's move under the fingers while they
