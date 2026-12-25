@@ -105,6 +105,31 @@ extern "C"
 
 	FREERDP_API BOOL freerdp_input_send_synchronize_event(rdpInput* input, UINT32 flags);
 
+	/** Holds the person's input back, for a connection that may be lost: from now on all input
+	 *  functions answer TRUE and send nothing, here and in the channels for the mouse. What they
+	 *  are given is dropped, not kept. No setting, not saved anywhere, off unless it is set, and
+	 *  it stays over a reconnect.
+	 *
+	 *  TRUE never waits, any thread may call it: also while a send stands in a blocked write. That
+	 *  one input is before the hold then, and may still arrive.
+	 *
+	 *  FALSE first releases what the SERVER knows to be pressed, whatever the keyboard says now:
+	 *  mouse buttons, keys, the modifiers last. The library keeps that list itself, of all that
+	 *  went out through the functions here (not of unicode input). No other input comes between
+	 *  the releases and the end of the hold. This may wait for a send: call it when the server is
+	 *  there again. A new connection knows of no pressed key, nothing is released there.
+	 *  A TRUE that comes while FALSE still sends its releases wins: input stays held, and
+	 *  freerdp_input_is_held() says so.
+	 *
+	 *  The mouse over the advanced input channel releases its own buttons, before its next event.
+	 *  @return FALSE when a release could not be sent; input is not held any more then either
+	 *  @since version 3.35.0 */
+	FREERDP_API BOOL freerdp_input_hold(rdpInput* input, BOOL hold);
+
+	/** @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_input_is_held(const rdpInput* input);
+
 	FREERDP_API BOOL freerdp_input_send_keyboard_event(rdpInput* input, UINT16 flags, UINT8 code);
 
 	FREERDP_API BOOL freerdp_input_send_keyboard_event_ex(rdpInput* input, BOOL down, BOOL repeat,

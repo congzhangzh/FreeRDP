@@ -538,6 +538,7 @@ BOOL rdp_client_disconnect(rdpRdp* rdp)
 	 * taking it waits for that input. It is released again before anything is torn down. */
 	input_lock(rdp->input);
 	const BOOL left = rdp_client_transition_to_state(rdp, CONNECTION_STATE_INITIAL);
+	input_forget_pressed(rdp->input);
 	input_unlock(rdp->input);
 	if (!left)
 		return FALSE;

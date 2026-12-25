@@ -46,6 +46,18 @@ typedef struct
 	/* An input function takes this before it tests for an active session and keeps it until
 	 * its PDU is written. The disconnect takes it to leave the active state. See input_lock. */
 	CRITICAL_SECTION sendLock;
+
+	/* freerdp_input_hold(): 0 or the number of the hold, atomic, set without sendLock */
+	volatile LONG held;
+	volatile LONG holds; /* counted */
+
+	/* What the server knows to be pressed: noted when it was sent. With sendLock. */
+	BYTE keysDown[3 * 256]; /* the scancode, + 256 extended, + 512 extended1 */
+	UINT16 buttonsDown;     /* PTR_FLAGS_BUTTON1 to 3 */
+	UINT16 xButtonsDown;    /* PTR_XFLAGS_BUTTON1 and 2 */
+	UINT16 pointerX;
+	UINT16 pointerY;
+	BOOL pointerRelative; /* the last event was one */
 } rdp_input_internal;
 
 WINPR_ATTR_NODISCARD
@@ -61,6 +73,9 @@ static inline rdp_input_internal* input_cast(rdpInput* input)
 	cnv.pub = input;
 	return cnv.internal;
 }
+
+/* The session is over: the next one knows of no pressed key. The caller holds the input lock. */
+FREERDP_LOCAL void input_forget_pressed(rdpInput* input);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL input_recv(rdpInput* input, wStream* s);

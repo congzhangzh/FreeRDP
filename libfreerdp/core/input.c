@@ -21,6 +21,7 @@
 #include <freerdp/config.h>
 
 #include <winpr/crt.h>
+#include <winpr/interlocked.h>
 #include <winpr/assert.h>
 
 #include <freerdp/input.h>
@@ -1025,6 +1026,152 @@ static const char* boolstr(bool value)
 	return "false";
 }
 
+BOOL freerdp_input_is_held(const rdpInput* input)
+{
+	WINPR_ASSERT(input);
+	rdp_input_internal* in = input_cast(WINPR_CAST_CONST_PTR_AWAY(input, rdpInput*));
+	return InterlockedCompareExchange(&in->held, 0, 0) != 0;
+}
+
+static size_t key_index(UINT16 flags, UINT8 code)
+{
+	if (flags & KBD_FLAGS_EXTENDED1)
+		return 512ull + code;
+	return ((flags & KBD_FLAGS_EXTENDED) ? 256ull : 0ull) + code;
+}
+
+/* these three: sent just now, the caller holds the input lock */
+static void input_note_key(rdpInput* input, UINT16 flags, UINT8 code)
+{
+	input_cast(input)->keysDown[key_index(flags, code)] = (flags & KBD_FLAGS_RELEASE) ? 0 : 1;
+}
+
+static void note_buttons(UINT16* down, UINT16 flags, UINT16 all)
+{
+	if (flags & PTR_FLAGS_DOWN) /* PTR_XFLAGS_DOWN is the same */
+		*down |= (flags & all);
+	else
+		*down &= (UINT16) ~(flags & all);
+}
+
+static void input_note_pointer(rdpInput* input, UINT16 flags, BOOL extended, BOOL relative,
+                               UINT16 x, UINT16 y)
+{
+	rdp_input_internal* in = input_cast(input);
+	/* a wheel has its steps where the buttons are, and no place */
+	if (!extended && (flags & (PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL)))
+		return;
+	if (extended)
+		note_buttons(&in->xButtonsDown, flags, PTR_XFLAGS_BUTTON1 | PTR_XFLAGS_BUTTON2);
+	else
+		note_buttons(&in->buttonsDown, flags,
+		             PTR_FLAGS_BUTTON1 | PTR_FLAGS_BUTTON2 | PTR_FLAGS_BUTTON3);
+	in->pointerRelative = relative;
+	if (!relative)
+	{
+		in->pointerX = x;
+		in->pointerY = y;
+	}
+}
+
+void input_forget_pressed(rdpInput* input)
+{
+	rdp_input_internal* in = input_cast(input);
+	memset(in->keysDown, 0, sizeof(in->keysDown));
+	in->buttonsDown = 0;
+	in->xButtonsDown = 0;
+}
+
+static BOOL is_modifier(size_t index)
+{
+	switch (index)
+	{
+		case 0x1D:       /* control */
+		case 256 + 0x1D: /* right control */
+		case 0x2A:       /* shift */
+		case 0x36:       /* right shift */
+		case 0x38:       /* alt */
+		case 256 + 0x38: /* right alt */
+		case 256 + 0x5B: /* the Windows keys */
+		case 256 + 0x5C:
+			return TRUE;
+		default:
+			return FALSE;
+	}
+}
+
+/* The caller holds the input lock. Buttons, keys, then the modifiers they were pressed with. */
+static BOOL input_release_pressed(rdpInput* input)
+{
+	static const UINT16 buttons[] = { PTR_FLAGS_BUTTON1, PTR_FLAGS_BUTTON2, PTR_FLAGS_BUTTON3 };
+	static const UINT16 xButtons[] = { PTR_XFLAGS_BUTTON1, PTR_XFLAGS_BUTTON2 };
+	static const UINT16 sets[] = { 0, KBD_FLAGS_EXTENDED, KBD_FLAGS_EXTENDED1 };
+	rdp_input_internal* in = input_cast(input);
+	BOOL rc = TRUE;
+
+	for (size_t x = 0; x < ARRAYSIZE(buttons); x++)
+	{
+		if (!(in->buttonsDown & buttons[x]))
+			continue;
+		if (in->pointerRelative)
+			rc = IFCALLRESULT(TRUE, input->RelMouseEvent, input, buttons[x], 0, 0) && rc;
+		else
+			rc = IFCALLRESULT(TRUE, input->MouseEvent, input, buttons[x], in->pointerX,
+			                  in->pointerY) &&
+			     rc;
+	}
+	for (size_t x = 0; x < ARRAYSIZE(xButtons); x++)
+	{
+		if (in->xButtonsDown & xButtons[x])
+			rc = IFCALLRESULT(TRUE, input->ExtendedMouseEvent, input, xButtons[x], in->pointerX,
+			                  in->pointerY) &&
+			     rc;
+	}
+	for (int modifiers = 0; modifiers < 2; modifiers++)
+	{
+		for (size_t x = 0; x < ARRAYSIZE(in->keysDown); x++)
+		{
+			if (in->keysDown[x] && (is_modifier(x) == (modifiers != 0)))
+				rc = IFCALLRESULT(TRUE, input->KeyboardEvent, input,
+				                  sets[x / 256] | KBD_FLAGS_RELEASE, (UINT8)(x % 256)) &&
+				     rc;
+		}
+	}
+	input_forget_pressed(input);
+	return rc;
+}
+
+BOOL freerdp_input_hold(rdpInput* input, BOOL hold)
+{
+	if (!input || !input->context)
+		return FALSE;
+	rdp_input_internal* in = input_cast(input);
+
+	if (hold)
+	{
+		/* No lock: on a line that is dead a send may stand in a blocked write with it */
+		LONG number = InterlockedIncrement(&in->holds);
+		if (number == 0) /* it means: not held */
+			number = InterlockedIncrement(&in->holds);
+		(void)InterlockedExchange(&in->held, number);
+		return TRUE;
+	}
+
+	BOOL rc = TRUE;
+	input_lock(input);
+	const LONG number = InterlockedCompareExchange(&in->held, 0, 0);
+	if (number != 0)
+	{
+		if (freerdp_is_active_state(input->context))
+			rc = input_release_pressed(input);
+		/* After the releases and with the lock: no new input comes before them. Only this hold
+		 * ends: the line may have died again while a release was written, and be held anew. */
+		(void)InterlockedCompareExchange(&in->held, 0, number);
+	}
+	input_unlock(input);
+	return rc;
+}
+
 /* The caller holds the input lock: when the session is found active here, the disconnect does
  * not free its transport, fastpath and mcs before the caller releases that lock. */
 WINPR_ATTR_NODISCARD
@@ -1040,6 +1187,7 @@ static BOOL input_skip(const rdpInput* input, WINPR_FORMAT_ARG const char* fmt, 
 	WINPR_ASSERT(in);
 
 	const BOOL suspended = freerdp_settings_get_bool(context->settings, FreeRDP_SuspendInput);
+	const BOOL held = freerdp_input_is_held(input);
 	const BOOL connected = freerdp_is_active_state(context);
 	const DWORD loglevel = WLOG_DEBUG;
 
@@ -1052,11 +1200,11 @@ static BOOL input_skip(const rdpInput* input, WINPR_FORMAT_ARG const char* fmt, 
 		(void)vsnprintf(buffer, sizeof(buffer), fmt, args);
 		va_end(args);
 
-		WLog_Print(in->log, loglevel, "[connected=%s, suspended=%s] %s", boolstr(connected),
-		           boolstr(suspended), buffer);
+		WLog_Print(in->log, loglevel, "[connected=%s, suspended=%s, held=%s] %s",
+		           boolstr(connected), boolstr(suspended), boolstr(held), buffer);
 	}
 
-	return suspended || !connected;
+	return suspended || held || !connected;
 }
 
 BOOL freerdp_input_send_synchronize_event(rdpInput* input, UINT32 flags)
@@ -1095,6 +1243,8 @@ BOOL freerdp_input_send_keyboard_event(rdpInput* input, UINT16 flags, UINT8 code
 	input_update_last_event(input, FALSE, 0, 0);
 
 	const BOOL rc = IFCALLRESULT(TRUE, input->KeyboardEvent, input, flags, code);
+	if (rc)
+		input_note_key(input, flags, code);
 	input_unlock(input);
 	return rc;
 }
@@ -1151,6 +1301,8 @@ BOOL freerdp_input_send_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UIN
 	    x, y);
 
 	const BOOL rc = IFCALLRESULT(TRUE, input->MouseEvent, input, flags, x, y);
+	if (rc)
+		input_note_pointer(input, flags, FALSE, FALSE, x, y);
 	input_unlock(input);
 	return rc;
 }
@@ -1170,6 +1322,8 @@ BOOL freerdp_input_send_rel_mouse_event(rdpInput* input, UINT16 flags, INT16 xDe
 	}
 
 	const BOOL rc = IFCALLRESULT(TRUE, input->RelMouseEvent, input, flags, xDelta, yDelta);
+	if (rc)
+		input_note_pointer(input, flags, FALSE, TRUE, 0, 0);
 	input_unlock(input);
 	return rc;
 }
@@ -1208,6 +1362,8 @@ BOOL freerdp_input_send_extended_mouse_event(rdpInput* input, UINT16 flags, UINT
 	input_update_last_event(input, TRUE, x, y);
 
 	const BOOL rc = IFCALLRESULT(TRUE, input->ExtendedMouseEvent, input, flags, x, y);
+	if (rc)
+		input_note_pointer(input, flags, TRUE, FALSE, x, y);
 	input_unlock(input);
 	return rc;
 }
