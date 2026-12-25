@@ -54,7 +54,9 @@ extern "C"
 		CLIENT_LOST_DO_KNOCK = 0x02,
 		/** end the knock that runs, it got no answer. Comes before a new CLIENT_LOST_DO_KNOCK. */
 		CLIENT_LOST_DO_END_KNOCK = 0x04,
-		/** Close the old connection and connect again. The result goes to client_lost_login(). */
+		/** Close the old connection for good and connect again. The result goes to
+		 *  client_lost_login(). Comes 3 s after the server's first answer to a knock, for the old
+		 *  connection may answer too; at once when that has ended (client_lost_closed()). */
 		CLIENT_LOST_DO_LOGIN = 0x08,
 		/** tell the server that no key and no button is pressed: their release was not sent */
 		CLIENT_LOST_DO_RELEASE = 0x10
@@ -94,7 +96,8 @@ extern "C"
 	FREERDP_API void client_lost_sample(CLIENT_LOST* lost, UINT64 now, UINT64 received,
 	                                    UINT64 acked, BOOL waiting);
 
-	/** The connection ended, or the server says that it does not know it (any more) */
+	/** The connection ended, or the server says that it does not know it (any more). Within 10 s
+	 *  after a login that counts as a login that failed: a pause, and the limit goes on. */
 	FREERDP_API void client_lost_closed(CLIENT_LOST* lost, UINT64 now);
 
 	/** The app came to the front (a window of it has the focus) or left it */

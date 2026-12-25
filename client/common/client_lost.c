@@ -38,6 +38,12 @@
 #define KNOCK_MS 2000
 #define KNOCK_FAST_FOR_MS (3 * 60000)
 #define KNOCK_SLOWEST_MS 10000
+/* The server answers a knock: so long the old connection may still win, asked at once and then
+ * every OLD_ASK_MS. A session that goes on is better than a new one. */
+#define OLD_FIRST_MS 3000
+#define OLD_ASK_MS 1000
+/* a connection that ends sooner after its login counts as a login that failed */
+#define LIVED_MS 10000
 /* Looked at every TICK_MS while an answer is due. More than ASLEEP_MS between two looks: the
  * device slept, that time says nothing about the server. */
 #define TICK_MS 500
@@ -74,13 +80,19 @@ struct client_lost
 
 	/* connecting again */
 	BOOL knocking;
-	BOOL answered;
+	BOOL answered;     /* a knock; the login follows, see OLD_FIRST_MS */
+	UINT64 answeredAt; /* and when */
+	UINT64 nextAsk;    /* of the old connection, meanwhile */
 	BOOL login;
 	size_t tries;
 	size_t failed; /* logins, one after the other, at a server that answers */
 	UINT64 interval;
 	UINT64 fastSince; /* the first minutes begin again when there is news */
 	UINT64 nextTry;
+
+	/* the last login that worked, 0: none, and since when the connection before was lost */
+	UINT64 loginAt;
+	UINT64 lostSince;
 };
 
 static void set_state(CLIENT_LOST* lost, UINT64 now, CLIENT_LOST_STATE state)
@@ -148,6 +160,27 @@ static void gone(CLIENT_LOST* lost, UINT64 now)
 	lost->tries = 0;
 	try_now(lost, now);
 	lost->login = FALSE;
+}
+
+/* The pause after a login that failed. A server that answers a knock and then fails the login has
+ * something of each in its log: it is asked less and less often. */
+static UINT64 next_after_failed(CLIENT_LOST* lost)
+{
+	static const UINT64 delays[] = { 2000, 4000, 8000, 10000 };
+	if (!lost->knocks)
+		return lost->interval;
+	const size_t x = MIN(lost->failed, ARRAYSIZE(delays) - 1);
+	lost->failed++;
+	return delays[x];
+}
+
+/* The server took the login and ended the connection right after it: the pauses and the time of
+ * the limit go on, or it would be asked again and again without a pause, for ever */
+static void gone_again(CLIENT_LOST* lost, UINT64 now)
+{
+	set_state(lost, now, CLIENT_LOST_GONE);
+	lost->since = lost->lostSince;
+	lost->nextTry = now + next_after_failed(lost);
 }
 
 static void alive(CLIENT_LOST* lost, UINT64 now)
@@ -242,7 +275,11 @@ void client_lost_closed(CLIENT_LOST* lost, UINT64 now)
 	lost->waiting = FALSE;
 	lost->asked = FALSE;
 	lost->todo &= ~(UINT32)CLIENT_LOST_DO_ASK;
-	if (lost->state != CLIENT_LOST_GONE)
+	if (lost->state == CLIENT_LOST_GONE)
+		return;
+	if ((lost->loginAt > 0) && (now - lost->loginAt < LIVED_MS))
+		gone_again(lost, now);
+	else
 		gone(lost, now);
 }
 
@@ -282,18 +319,8 @@ void client_lost_knocked(CLIENT_LOST* lost, UINT64 now, BOOL answered)
 		return;
 	lost->knocking = FALSE;
 	lost->answered = answered;
-}
-
-/* The pause after a login that failed. A server that answers a knock and then fails the login has
- * something of each in its log: it is asked less and less often. */
-static UINT64 next_after_failed(CLIENT_LOST* lost)
-{
-	static const UINT64 delays[] = { 2000, 4000, 8000, 10000 };
-	if (!lost->knocks)
-		return lost->interval;
-	const size_t x = MIN(lost->failed, ARRAYSIZE(delays) - 1);
-	lost->failed++;
-	return delays[x];
+	lost->answeredAt = now;
+	lost->nextAsk = now;
 }
 
 void client_lost_login(CLIENT_LOST* lost, UINT64 now, CLIENT_LOGIN_RESULT result)
@@ -311,6 +338,8 @@ void client_lost_login(CLIENT_LOST* lost, UINT64 now, CLIENT_LOGIN_RESULT result
 			lost->waiting = FALSE;
 			lost->asked = FALSE;
 			lost->lastLife = now;
+			lost->loginAt = now;
+			lost->lostSince = lost->since;
 			set_state(lost, now, CLIENT_LOST_BACK);
 			lost->todo |= CLIENT_LOST_DO_RELEASE;
 			break;
@@ -367,9 +396,18 @@ static void step_gone(CLIENT_LOST* lost, UINT64 now)
 		client_lost_stop(lost, now);
 		return;
 	}
-	/* the server is there, and the old connection still says nothing */
 	if (lost->answered)
 	{
+		/* the server is there: the old connection first, unless it is known to have ended */
+		if (lost->connected && (now - lost->answeredAt < OLD_FIRST_MS))
+		{
+			if (now >= lost->nextAsk)
+			{
+				ask(lost, now);
+				lost->nextAsk = now + OLD_ASK_MS;
+			}
+			return;
+		}
 		lost->answered = FALSE;
 		lost->login = TRUE;
 	}
@@ -383,6 +421,7 @@ static void step_gone(CLIENT_LOST* lost, UINT64 now)
 		{
 			lost->knocking = TRUE;
 			lost->todo |= CLIENT_LOST_DO_KNOCK;
+			ask(lost, now); /* the old connection too, it may be the first to answer */
 		}
 		else
 			lost->login = TRUE;
@@ -436,6 +475,11 @@ UINT32 client_lost_wait(const CLIENT_LOST* lost, UINT64 now)
 	WINPR_ASSERT(lost);
 	if (lost->todo != 0)
 		return 0;
+	if ((lost->state == CLIENT_LOST_GONE) && lost->answered)
+	{
+		const UINT64 end = lost->connected ? lost->answeredAt + OLD_FIRST_MS : now;
+		return (end > now) ? (UINT32)MIN(end - now, TICK_MS) : 0;
+	}
 	if (lost->waiting || (lost->state == CLIENT_LOST_GONE) || (lost->state == CLIENT_LOST_BACK))
 		return TICK_MS;
 	if ((lost->state == CLIENT_LOST_ENDED) || !lost->front)

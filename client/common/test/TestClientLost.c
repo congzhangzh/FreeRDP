@@ -30,6 +30,8 @@
 #define STEP_MS 100
 #define RTT_MS 200
 #define LIMIT_MS 600000
+/* the old connection's, after the server's first answer */
+#define OLD_FIRST_MS 3000
 
 #define CHECK(x)                                                                                   \
 	do                                                                                             \
@@ -289,7 +291,8 @@ fail:
 }
 
 /* The network is away for so long, while the user types or only looks: lost after 10 s at the
- * latest, back within 2 s after the network. slow: the old connection doesn't answer in time. */
+ * latest, back within 2 s after the network. slow: the old connection doesn't answer in time, a
+ * login follows. */
 static BOOL test_away(UINT64 away, BOOL types, BOOL slow)
 {
 	BOOL rc = FALSE;
@@ -314,8 +317,9 @@ static BOOL test_away(UINT64 away, BOOL types, BOOL slow)
 	run(&w, 20000);
 	CHECK(w.backAt > 0);
 	/* a knock under way has to end first, a new one and the login take 4 round trips */
+	const UINT64 old = slow ? OLD_FIRST_MS : 0;
 	const UINT64 fast = slow ? 2000 + 4 * RTT_MS + 2 * STEP_MS : 2000;
-	CHECK(w.backAt <= again + ((away <= 180000) ? fast : w.maxKnockGap + 1000));
+	CHECK(w.backAt <= again + old + ((away <= 180000) ? fast : w.maxKnockGap + 1000));
 	CHECK(w.logins == (slow ? 1u : 0u));
 	CHECK(!w.twoKnocks && !w.overlap);
 	CHECK(w.releases == 1);
@@ -476,6 +480,7 @@ static BOOL test_race(void)
 	while (w.knocks == 0)
 		tick(&w);
 	client_lost_knocked(w.lost, w.now, TRUE);
+	w.now += OLD_FIRST_MS;
 	CHECK((client_lost_step(w.lost, w.now) & CLIENT_LOST_DO_LOGIN) != 0);
 	w.now += STEP_MS;
 	client_lost_sample(w.lost, w.now, w.rx + 1, w.acked + 1, FALSE);
@@ -483,6 +488,66 @@ static BOOL test_race(void)
 	CHECK(client_lost_step(w.lost, w.now) == 0);
 	client_lost_login(w.lost, w.now, CLIENT_LOGIN_OK);
 	CHECK(client_lost_state(w.lost) == CLIENT_LOST_BACK);
+	rc = TRUE;
+fail:
+	client_lost_free(w.lost);
+	return rc;
+}
+
+/* The server answers, the old connection not yet: it is asked at that moment and every second, and
+ * has 3 s. No knock and no login meanwhile. <late>: it answers so long after the server did, 0:
+ * never; <ends>: it ends then instead. */
+static BOOL test_old_first(UINT64 late, BOOL ends)
+{
+	BOOL rc = FALSE;
+	World w;
+	if (!world_init(&w, TRUE, LIMIT_MS))
+		return FALSE;
+	run(&w, 5000);
+	w.net = FALSE;
+	w.slow = TRUE;
+	(void)key(&w);
+	run(&w, 15000);
+	CHECK(w.goneAt && !w.logins);
+	w.net = TRUE;
+	while (!w.knock)
+		tick(&w);
+	const UINT32 knocks = w.knocks;
+	UINT32 asks = 0;
+	do
+	{
+		asks = w.asks;
+		tick(&w);
+	} while (w.knock);
+	const UINT64 answer = w.now;
+	CHECK((w.asks == asks + 1) && !w.logins);
+
+	if (late > 0)
+	{
+		while (w.now < answer + late - STEP_MS)
+			tick(&w);
+		CHECK(!w.logins && (client_lost_state(w.lost) == CLIENT_LOST_GONE));
+		if (ends)
+			client_lost_closed(w.lost, w.now);
+		else
+			w.slow = FALSE;
+		tick(&w);
+		CHECK(w.logins == (ends ? 1u : 0u));
+		CHECK((w.backAt == w.now) == !ends);
+	}
+	else
+	{
+		while (w.now < answer + OLD_FIRST_MS - STEP_MS)
+			tick(&w);
+		CHECK(!w.logins && (w.asks == asks + 3));
+		CHECK(client_lost_wait(w.lost, w.now) == STEP_MS);
+		tick(&w);
+		CHECK(w.logins == 1);
+	}
+	CHECK(w.knocks == knocks);
+	run(&w, 5000);
+	CHECK((client_lost_state(w.lost) == CLIENT_LOST_FINE) && (w.releases == 1) && !w.overlap);
+	CHECK((w.logins == ((ends || (late == 0)) ? 1u : 0u)) && (w.knocks == knocks));
 	rc = TRUE;
 fail:
 	client_lost_free(w.lost);
@@ -515,8 +580,8 @@ static BOOL test_network_changed(void)
 	w.knock = 0; /* it went out over the old network */
 	const UINT64 again = w.now;
 	client_lost_network_changed(w.lost, w.now);
-	run(&w, 2000);
-	CHECK(w.backAt && (w.backAt <= again + 2000) && !w.twoKnocks);
+	run(&w, OLD_FIRST_MS + 2000);
+	CHECK(w.backAt && (w.backAt <= again + OLD_FIRST_MS + 2000) && !w.twoKnocks);
 
 	/* and when that did not help, or the app comes to the front: every 2 s again */
 	for (int x = 0; x < 2; x++)
@@ -539,7 +604,7 @@ static BOOL test_network_changed(void)
 		run(&w, 60000);
 		CHECK((w.knocks >= 30) && (w.maxKnockGap == 2000));
 		w.net = TRUE;
-		run(&w, 5000);
+		run(&w, OLD_FIRST_MS + 5000);
 		CHECK(client_lost_state(w.lost) == CLIENT_LOST_FINE);
 	}
 	rc = TRUE;
@@ -763,6 +828,86 @@ static BOOL pause_of(CLIENT_LOST* lost, UINT64* now, UINT64 ms)
 	return TRUE;
 }
 
+/* The server takes each login and ends the connection <lived> ms later: the pauses grow as if the
+ * login had failed, and the 10 minutes go on. One that lived for 10 s was a good one. */
+static BOOL test_dropped(UINT64 lived)
+{
+	static const UINT64 pauses[] = { 2000, 4000, 8000, 10000 };
+	BOOL rc = FALSE;
+	World w;
+	if (!world_init(&w, TRUE, LIMIT_MS))
+		return FALSE;
+	client_lost_closed(w.lost, w.now);
+	const UINT64 start = w.now;
+	size_t logins = 0;
+	while ((client_lost_state(w.lost) != CLIENT_LOST_ENDED) && (logins < 200))
+	{
+		CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_OK));
+		CHECK(client_lost_state(w.lost) == CLIENT_LOST_BACK);
+		CHECK(client_lost_step(w.lost, w.now) == CLIENT_LOST_DO_RELEASE);
+		w.now += lived;
+		client_lost_closed(w.lost, w.now);
+		CHECK(client_lost_state(w.lost) == CLIENT_LOST_GONE);
+		if (lived < 10000)
+		{
+			/* the limit may come in a pause. In small steps: a jump is a sleep */
+			const UINT64 due = w.now + pauses[MIN(logins, ARRAYSIZE(pauses) - 1)];
+			while ((w.now + STEP_MS < due) && (client_lost_state(w.lost) == CLIENT_LOST_GONE))
+			{
+				w.now += STEP_MS;
+				CHECK(client_lost_step(w.lost, w.now) == 0);
+			}
+			if (client_lost_state(w.lost) == CLIENT_LOST_GONE)
+				w.now = due;
+		}
+		logins++;
+	}
+	/* a login takes 10 s here, the limit may come in one */
+	if (lived < 10000)
+		CHECK((logins > 20) && (w.now >= start + LIMIT_MS) && (w.now < start + LIMIT_MS + 21000));
+	else
+		CHECK(logins == 200);
+	rc = TRUE;
+fail:
+	client_lost_free(w.lost);
+	return rc;
+}
+
+/* A refused login is never tried again by itself: whatever happens, no knock and no login, or the
+ * account is locked in the end. Only the user can ask for it. */
+static BOOL test_refused_stays(BOOL knocks)
+{
+	BOOL rc = FALSE;
+	World w;
+	if (!world_init(&w, knocks, 0))
+		return FALSE;
+	w.refuse = TRUE;
+	client_lost_closed(w.lost, w.now);
+	run(&w, 5000);
+	CHECK((w.logins == 1) && (client_lost_state(w.lost) == CLIENT_LOST_ENDED));
+	forget(&w);
+	for (int x = 0; x < 100; x++)
+	{
+		client_lost_network_changed(w.lost, w.now);
+		client_lost_front(w.lost, w.now, FALSE);
+		run(&w, 5000);
+		client_lost_front(w.lost, w.now, TRUE);
+		client_lost_knocked(w.lost, w.now, TRUE);
+		client_lost_closed(w.lost, w.now);
+		w.now += 3600000; /* asleep */
+		run(&w, 5000);
+	}
+	CHECK(!w.knocks && !w.logins && !w.asks);
+	CHECK(client_lost_state(w.lost) == CLIENT_LOST_ENDED);
+	client_lost_again(w.lost, w.now);
+	run(&w, 5000);
+	CHECK(w.logins == 1);
+	rc = TRUE;
+fail:
+	client_lost_free(w.lost);
+	return rc;
+}
+
 /* The server answers, but the login fails: it is tried again after longer and longer pauses, which
  * start over after a good login and when this device's network is another one. Refused: never. */
 static BOOL test_login_fails(void)
@@ -786,6 +931,7 @@ static BOOL test_login_fails(void)
 		{
 			CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_OK));
 			CHECK(client_lost_step(w.lost, w.now) == CLIENT_LOST_DO_RELEASE);
+			w.now += 10000; /* sooner it would not be a good one: test_dropped() */
 		}
 		else if (round == 1)
 		{
@@ -867,6 +1013,13 @@ int TestClientLost(int argc, char* argv[])
 	if (!test_login_blocks(FALSE) || !test_login_blocks(TRUE))
 		return -1;
 	if (!test_login_fails())
+		return -1;
+	if (!test_old_first(0, FALSE) || !test_old_first(2000, FALSE) || !test_old_first(2900, FALSE) ||
+	    !test_old_first(1000, TRUE))
+		return -1;
+	if (!test_dropped(0) || !test_dropped(9900) || !test_dropped(10000))
+		return -1;
+	if (!test_refused_stays(TRUE) || !test_refused_stays(FALSE))
 		return -1;
 	/* the default, no limit, 3 tries of today: 1 + 1 + 2 + 4 + 8 + 2 * 15 s */
 	if (!test_limit(UINT32_MAX, LIMIT_MS) || !test_limit(0, 0) || !test_limit(3, 46000))
