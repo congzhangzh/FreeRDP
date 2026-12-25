@@ -42,6 +42,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowX11Wheel.c
     TestShadowQuality.c
     TestShadowLoginOrder.c
+    TestShadowEndReason.c
     TestShadowControlLevel.c
 )
 
