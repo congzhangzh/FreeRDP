@@ -728,6 +728,80 @@ fail:
 	return rc;
 }
 
+/* the knock that is due now is answered, the login after it ends with <result> */
+static BOOL knock_and_login(CLIENT_LOST* lost, UINT64* now, CLIENT_LOGIN_RESULT result)
+{
+	if (client_lost_step(lost, *now) != CLIENT_LOST_DO_KNOCK)
+		return FALSE;
+	client_lost_knocked(lost, *now, TRUE);
+	if (client_lost_step(lost, *now) != CLIENT_LOST_DO_LOGIN)
+		return FALSE;
+	/* no knock beside a login, however long it takes */
+	for (int x = 0; x < 100; x++)
+	{
+		*now += STEP_MS;
+		if (client_lost_step(lost, *now) != 0)
+			return FALSE;
+	}
+	client_lost_login(lost, *now, result);
+	return TRUE;
+}
+
+/* nothing is asked for in <ms>, up to its last moment */
+static BOOL pause_of(CLIENT_LOST* lost, UINT64* now, UINT64 ms)
+{
+	const UINT64 end = *now + ms;
+	while (*now + STEP_MS < end)
+	{
+		*now += STEP_MS;
+		if (client_lost_step(lost, *now) != 0)
+			return FALSE;
+	}
+	if (client_lost_step(lost, end - 1) != 0)
+		return FALSE;
+	*now = end;
+	return TRUE;
+}
+
+/* The server answers, but the login fails: it is tried again after longer and longer pauses, which
+ * start over after a good login and when this device's network is another one. Refused: never. */
+static BOOL test_login_fails(void)
+{
+	static const UINT64 pauses[] = { 2000, 4000, 8000, 10000, 10000 };
+	BOOL rc = FALSE;
+	World w;
+	if (!world_init(&w, TRUE, LIMIT_MS))
+		return FALSE;
+	for (int round = 0; round < 3; round++)
+	{
+		if (round != 2)
+			client_lost_closed(w.lost, w.now);
+		for (size_t x = 0; x < ARRAYSIZE(pauses); x++)
+		{
+			CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_FAILED));
+			CHECK(client_lost_state(w.lost) == CLIENT_LOST_GONE);
+			CHECK(pause_of(w.lost, &w.now, pauses[x]));
+		}
+		if (round == 0)
+		{
+			CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_OK));
+			CHECK(client_lost_step(w.lost, w.now) == CLIENT_LOST_DO_RELEASE);
+		}
+		else if (round == 1)
+		{
+			CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_FAILED));
+			client_lost_network_changed(w.lost, w.now);
+		}
+	}
+	CHECK(knock_and_login(w.lost, &w.now, CLIENT_LOGIN_REFUSED));
+	CHECK(client_lost_state(w.lost) == CLIENT_LOST_ENDED);
+	CHECK(pause_of(w.lost, &w.now, 60000));
+	rc = TRUE;
+fail:
+	client_lost_free(w.lost);
+	return rc;
+}
+
 static BOOL test_limit(UINT32 retries, UINT64 expected)
 {
 	rdpSettings* settings = freerdp_settings_new(0);
@@ -791,6 +865,8 @@ int TestClientLost(int argc, char* argv[])
 	    !test_stood_still(30000))
 		return -1;
 	if (!test_login_blocks(FALSE) || !test_login_blocks(TRUE))
+		return -1;
+	if (!test_login_fails())
 		return -1;
 	/* the default, no limit, 3 tries of today: 1 + 1 + 2 + 4 + 8 + 2 * 15 s */
 	if (!test_limit(UINT32_MAX, LIMIT_MS) || !test_limit(0, 0) || !test_limit(3, 46000))

@@ -77,6 +77,7 @@ struct client_lost
 	BOOL answered;
 	BOOL login;
 	size_t tries;
+	size_t failed; /* logins, one after the other, at a server that answers */
 	UINT64 interval;
 	UINT64 fastSince; /* the first minutes begin again when there is news */
 	UINT64 nextTry;
@@ -103,6 +104,7 @@ static void ask(CLIENT_LOST* lost, UINT64 now)
 
 static void try_now(CLIENT_LOST* lost, UINT64 now)
 {
+	lost->failed = 0;
 	lost->interval = KNOCK_MS;
 	lost->fastSince = now;
 	lost->nextTry = now;
@@ -282,6 +284,18 @@ void client_lost_knocked(CLIENT_LOST* lost, UINT64 now, BOOL answered)
 	lost->answered = answered;
 }
 
+/* The pause after a login that failed. A server that answers a knock and then fails the login has
+ * something of each in its log: it is asked less and less often. */
+static UINT64 next_after_failed(CLIENT_LOST* lost)
+{
+	static const UINT64 delays[] = { 2000, 4000, 8000, 10000 };
+	if (!lost->knocks)
+		return lost->interval;
+	const size_t x = MIN(lost->failed, ARRAYSIZE(delays) - 1);
+	lost->failed++;
+	return delays[x];
+}
+
 void client_lost_login(CLIENT_LOST* lost, UINT64 now, CLIENT_LOGIN_RESULT result)
 {
 	WINPR_ASSERT(lost);
@@ -304,7 +318,7 @@ void client_lost_login(CLIENT_LOST* lost, UINT64 now, CLIENT_LOGIN_RESULT result
 			set_state(lost, now, CLIENT_LOST_ENDED);
 			break;
 		default:
-			lost->nextTry = now + lost->interval;
+			lost->nextTry = now + next_after_failed(lost);
 			break;
 	}
 }
