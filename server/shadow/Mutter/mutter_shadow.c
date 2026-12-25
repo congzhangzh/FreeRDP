@@ -1716,6 +1716,8 @@ static void mutter_on_process(void* data)
 #define MUTTER_INPUT_SETTLE_MS 100
 /* a release GNOME has not confirmed for so long is not waited for any more */
 #define MUTTER_RELEASE_CONFIRM_MS 1000
+/* a client that connects waits so long for it: a GNOME that does not hang answers in a few ms */
+#define MUTTER_CONNECT_CONFIRM_MS 200
 
 static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter);
 #if defined(WITH_LIBEI_PING)
@@ -2994,6 +2996,37 @@ static BOOL mutter_buttons_held(const mutterShadowSubsystem* mutter)
 	return (mutter->pointerButtons != 0) || mutter_release_waits(&mutter->buttonRelease);
 }
 
+#if defined(WITH_LIBEI_PING)
+static void mutter_process_ei_events(mutterShadowSubsystem* mutter);
+
+/* under eiLock: a release GNOME has not confirmed, however old it is, unlike above, where a press
+ * waits for it: a GNOME that hangs has not taken it yet */
+static BOOL mutter_release_open(const mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+	return mutter->keyRelease.at || mutter->buttonRelease.at;
+}
+#endif
+
+/* under eiLock: why GNOME holds something of ours, or may; nullptr when it does not */
+static const char* mutter_input_may_hold(const mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	if (mutter->pointerButtons != 0)
+		return "a mouse button is down";
+	for (size_t i = 0; i < ARRAYSIZE(mutter->keysDown); i++)
+	{
+		if (mutter->keysDown[i] != 0)
+			return "a key is down";
+	}
+#if defined(WITH_LIBEI_PING)
+	return mutter_release_open(mutter) ? "GNOME has not confirmed a release" : nullptr;
+#else
+	return "this libei confirms no release";
+#endif
+}
+
 /* under eiLock: the subsystem thread closes the libei connection and makes a new one */
 static void mutter_input_renew(mutterShadowSubsystem* mutter)
 {
@@ -3003,6 +3036,52 @@ static void mutter_input_renew(mutterShadowSubsystem* mutter)
 	mutter->inputRenewUntil = GetTickCount64() + MUTTER_INPUT_RENEW_MS;
 	mutter->pointerReplaceUntil = 0;
 	mutter->pointerPressUntil = 0;
+}
+
+/* A client connects, and starts with no key or button down in GNOME. Only when something is or may
+ * be held that takes a new libei connection: the seat is without a pointer meanwhile. GNOME hides
+ * the pointer for that time and sends an empty shape, and later, as the shape is the same as
+ * before, only its position. The clients would see none until the shape changes.
+ * TRUE: the subsystem thread has work. */
+static BOOL mutter_input_client_connects(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	const UINT64 until = GetTickCount64() + MUTTER_CONNECT_CONFIRM_MS;
+	EnterCriticalSection(&mutter->eiLock);
+#if defined(WITH_LIBEI_PING)
+	/* Released a moment ago, by another client or by the server for one whose line died: the answer
+	 * comes at once. It is read here too, as in mutter_input_lock. No picture waits for this
+	 * client, it is not active yet. */
+	while (mutter->ei && !mutter->inputRenew && !mutter->inputGone && mutter_release_open(mutter) &&
+	       (GetTickCount64() < until))
+	{
+		mutter_process_ei_events(mutter);
+		LeaveCriticalSection(&mutter->eiLock);
+		Sleep(2);
+		EnterCriticalSection(&mutter->eiLock);
+	}
+#else
+	WINPR_UNUSED(until);
+#endif
+	const char* why = mutter->ei ? mutter_input_may_hold(mutter) : nullptr;
+	if (why)
+	{
+		const UINT64 now = GetTickCount64();
+		const UINT64 key = mutter->keyRelease.at;
+		const UINT64 button = mutter->buttonRelease.at;
+		WLog_DBG(TAG,
+		         "a client connects, the libei connection is renewed: %s (released and not "
+		         "confirmed, 0 for none: a key for %" PRIu64 " ms, a button for %" PRIu64 " ms)",
+		         why, key ? now - key : 0, button ? now - button : 0);
+		mutter_input_renew(mutter);
+	}
+	else
+		WLog_DBG(TAG, "a client connects, the libei connection stays: no key or button is known "
+		              "to be held");
+	const BOOL work = mutter->inputRenew || mutter->inputGone;
+	LeaveCriticalSection(&mutter->eiLock);
+	return work;
 }
 
 /* under eiLock: nothing is held any more, GNOME lets go of it with the connection */
@@ -3238,11 +3317,12 @@ static void mutter_key(mutterShadowSubsystem* mutter, uint32_t code, BOOL down)
 	ei_device_frame(mutter->keyboard, ei_now(mutter->ei));
 	if (down)
 		mutter->keysDown[index] |= bit;
-	else
+	else if (mutter->keysDown[index] & bit)
 	{
 		mutter->keysDown[index] &= (BYTE)~bit;
 		mutter_confirm_release(mutter, &mutter->keyRelease);
 	}
+	/* else it was not down, nothing can stay held: clients send such releases on each focus */
 	mutter->keysLate[index] &= (BYTE)~bit;
 
 	/* Mutter reports the new locks later, through libei: until then, follow the
@@ -3515,7 +3595,7 @@ static void mutter_pointer_button(mutterShadowSubsystem* mutter, uint32_t button
 	ei_device_frame(mutter->pointer, ei_now(mutter->ei));
 	if (down)
 		mutter->pointerButtons |= bit;
-	else
+	else if (mutter->pointerButtons & bit) /* as in mutter_key */
 	{
 		mutter->pointerButtons &= ~bit;
 		mutter_confirm_release(mutter, &mutter->buttonRelease);
@@ -5806,13 +5886,9 @@ static BOOL mutter_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShado
 	if (client->mayInteract)
 	{
 		mutter_wake_screen(mutter);
-		/* Whatever went wrong before: this client starts with no key or button down in GNOME,
-		 * so connecting again always helps. Before the client is active, so no input waits. */
-		EnterCriticalSection(&mutter->eiLock);
-		if (mutter->ei)
-			mutter_input_renew(mutter);
-		LeaveCriticalSection(&mutter->eiLock);
-		if (!MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_INPUT_GONE, nullptr,
+		/* before the client is active, so no input waits */
+		if (mutter_input_client_connects(mutter) &&
+		    !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_INPUT_GONE, nullptr,
 		                       nullptr))
 			WLog_WARN(TAG, "cannot wake the subsystem's thread");
 		/* A login with the session's own password unlocks it, on a real screen too. A session
