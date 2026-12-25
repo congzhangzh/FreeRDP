@@ -78,6 +78,14 @@ extern "C"
 	 * QUIC_KEEP_ALIVE. Its answer counts as received in quic_conn_get_life(). */
 	FREERDP_LOCAL void quic_conn_ask(rdpQuicConn* conn);
 
+	/** @brief server: the last bytes were written: our side of stream 0 ends after them (FIN), what
+	 * the client still sends is dropped (dropped: how much), until the client has closed, for ms at
+	 * most. Its acknowledgement doesn't end the wait: a browser drops what its page has not read
+	 * when our CONNECTION_CLOSE comes. Call it on the thread that reads.
+	 * @return TRUE if the client closed, FALSE if ms were over */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL quic_conn_linger(rdpQuicConn* conn, UINT32 ms, size_t* dropped);
+
 	/** @brief server: the client is a browser over WebTransport (ALPN h3, /quic-web). Its stream
 	 * carries RDP as a TCP connection would, with RDP's own TLS inside: the browser's FreeRDP does
 	 * not know it runs over QUIC. */

@@ -1092,6 +1092,20 @@ BOOL transport_ask_for_life(rdpTransport* transport)
 	                       &transport->tcpLife);
 }
 
+int transport_quic_linger(rdpTransport* transport, UINT32 ms, size_t* dropped)
+{
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(dropped);
+	*dropped = 0;
+#if defined(WITH_QUIC)
+	if (transport->quicConn)
+		return quic_conn_linger(transport->quicConn, ms, dropped) ? 1 : 0;
+#else
+	WINPR_UNUSED(ms);
+#endif
+	return -1;
+}
+
 BOOL transport_quic_is_relayed(rdpTransport* transport)
 {
 	WINPR_ASSERT(transport);

@@ -141,6 +141,10 @@ FREERDP_LOCAL void transport_refuse(rdpTransport* transport, WINPR_FORMAT_ARG co
 
 FREERDP_LOCAL BOOL transport_get_quic_tx(rdpTransport* transport, UINT64* total, UINT64* unacked);
 
+/** server: freerdp_peer_quic_linger() (listener_quic.h), -1 if the transport isn't QUIC */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL int transport_quic_linger(rdpTransport* transport, UINT32 ms, size_t* dropped);
+
 /** server: TRUE when the transport is a QUIC connection a session manager relayed */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_quic_is_relayed(rdpTransport* transport);

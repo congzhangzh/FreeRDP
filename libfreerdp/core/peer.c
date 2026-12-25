@@ -39,6 +39,7 @@
 
 #include "rdp.h"
 #include "peer.h"
+#include "listener_quic.h"
 #include "multitransport.h"
 #include "multitransport_internal.h"
 #if defined(WITH_QUIC)
@@ -1589,6 +1590,14 @@ freerdp_peer* freerdp_peer_new(int sockfd)
 	client->SetState = freerdp_peer_set_state;
 
 	return client;
+}
+
+int freerdp_peer_quic_linger(freerdp_peer* client, UINT32 ms, size_t* dropped)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->context);
+	WINPR_ASSERT(client->context->rdp);
+	return transport_quic_linger(client->context->rdp->transport, ms, dropped);
 }
 
 void freerdp_peer_free(freerdp_peer* client)

@@ -89,6 +89,11 @@ if(WITH_SHADOW_DRIVE)
   set(TEST_SHADOW_DRIVE_SRCS ../drive/shadow_drive_names.c ../drive/shadow_drive_fuse.c)
 endif()
 
+# the server's end over QUIC, through a relay that loses datagrams
+if(WITH_QUIC)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowEndLinger.c)
+endif()
+
 # QUIC through the session manager, over its restarts (sesman/sesman_udp.h; a static build)
 if(WITH_SHADOW_SESMAN_UDP AND WITH_QUIC)
   list(APPEND ${MODULE_PREFIX}_TESTS TestShadowSesmanQuic.c)

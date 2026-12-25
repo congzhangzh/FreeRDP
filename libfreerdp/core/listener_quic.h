@@ -24,6 +24,7 @@
 
 #include <freerdp/api.h>
 #include <freerdp/listener.h>
+#include <freerdp/peer.h>
 #include <freerdp/settings.h>
 
 #ifdef __cplusplus
@@ -46,6 +47,14 @@ extern "C"
 	 * those any more. Call it on the thread that runs the listener.
 	 * @return how many were freed */
 	FREERDP_LOCAL size_t freerdp_listener_drop_closed_quic_relays(freerdp_listener* instance);
+
+	/** @brief A QUIC client was sent the last thing it is told: our side of its stream ends, what
+	 * it still sends is dropped until it has closed, for ms at most (dropped: how many bytes).
+	 * Nothing can be written after it. Call it on the peer's own thread.
+	 * Exported for the servers of this source tree, no public header names it.
+	 * @return 1 if the client closed, 0 if ms were over, -1 if it is no QUIC client */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API int freerdp_peer_quic_linger(freerdp_peer* client, UINT32 ms, size_t* dropped);
 
 #ifdef __cplusplus
 }

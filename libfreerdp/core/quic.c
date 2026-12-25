@@ -193,6 +193,8 @@ struct rdp_quic_conn
 	/* the I/O thread's: since when (ns) something sent waits for an answer and nothing has come
 	 * from the peer, 0: nothing waits. An idle connection is silent too, and nothing waits there */
 	UINT64 unanswered;
+	BOOL txFin;     /* our side of stream 0 ends after txEnd (quic_conn_linger) */
+	BOOL txFinSent; /* written on the I/O thread only */
 
 	X509* cert;
 	STACK_OF(X509) * chain;
@@ -592,6 +594,43 @@ void quic_conn_ask(rdpQuicConn* conn)
 	quic_conn_wake(conn);
 }
 
+BOOL quic_conn_linger(rdpQuicConn* conn, UINT32 ms, size_t* dropped)
+{
+	WINPR_ASSERT(conn);
+	WINPR_ASSERT(dropped);
+
+	const UINT64 end = GetTickCount64() + ms;
+	*dropped = 0;
+
+	EnterCriticalSection(&conn->lock);
+	conn->txFin = TRUE;
+	LeaveCriticalSection(&conn->lock);
+	quic_conn_wake(conn);
+
+	for (;;)
+	{
+		EnterCriticalSection(&conn->lock);
+		const size_t n = conn->rxEnd - conn->rxStart;
+		conn->rxStart = conn->rxEnd = 0;
+		conn->credit += n;
+		const BOOL over = conn->closed || conn->rxFin;
+		if (!over)
+			(void)ResetEvent(conn->readEvent);
+		LeaveCriticalSection(&conn->lock);
+
+		*dropped += n;
+		if (n > 0)
+			quic_conn_wake(conn); /* the client may wait for room before it can go on */
+		if (over)
+			return TRUE;
+
+		const UINT64 now = GetTickCount64();
+		if (now >= end)
+			return FALSE;
+		(void)WaitForSingleObject(conn->readEvent, (DWORD)(end - now));
+	}
+}
+
 void quic_conn_unref(rdpQuicConn* conn)
 {
 	if (!conn)
@@ -783,7 +822,7 @@ static int quic_layer_write(void* userContext, const void* data, int bytes)
 	int rc = bytes;
 
 	EnterCriticalSection(&c->lock);
-	if (c->closed || c->appClosed)
+	if (c->closed || c->appClosed || c->txFin)
 	{
 		errno = EPIPE;
 		rc = -1;
@@ -1635,7 +1674,14 @@ static BOOL quic_conn_flush(quicEngine* e, rdpQuicConn* c, UINT64 ts)
 				off += k->len;
 			}
 		}
+		const BOOL fin = (side == SIZE_MAX) && (c->sid >= 0) && !c->blocked && c->txFin &&
+		                 !c->txFinSent && (c->txSent == c->txEnd);
 		LeaveCriticalSection(&c->lock);
+		if (fin)
+		{
+			sid = c->sid;
+			wflags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+		}
 
 		ngtcp2_ssize ndatalen = -1;
 		const ngtcp2_ssize n =
@@ -1647,6 +1693,8 @@ static BOOL quic_conn_flush(quicEngine* e, rdpQuicConn* c, UINT64 ts)
 			if (c->side[side].fin && (c->side[side].sent == c->side[side].len))
 				c->side[side].finSent = TRUE;
 		}
+		else if (fin && (ndatalen >= 0))
+			c->txFinSent = TRUE;
 		else if ((sid >= 0) && (ndatalen > 0))
 		{
 			EnterCriticalSection(&c->lock);
@@ -1675,7 +1723,8 @@ static BOOL quic_conn_flush(quicEngine* e, rdpQuicConn* c, UINT64 ts)
 				continue;
 			}
 			if ((sid >= 0) &&
-			    ((n == NGTCP2_ERR_STREAM_DATA_BLOCKED) || (n == NGTCP2_ERR_STREAM_SHUT_WR)))
+			    ((n == NGTCP2_ERR_STREAM_DATA_BLOCKED) || (n == NGTCP2_ERR_STREAM_SHUT_WR) ||
+			     (fin && (n == NGTCP2_ERR_STREAM_NOT_FOUND))))
 			{
 				c->blocked = TRUE;
 				continue;

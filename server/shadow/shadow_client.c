@@ -56,6 +56,7 @@
 
 #include "shadow.h"
 #include "shadow_layout.h"
+#include "../../libfreerdp/core/listener_quic.h"
 #include "shadow_rfx_dirty.h"
 #include "shadow_autodetect.h"
 #include "shadow_pacing.h"
@@ -860,7 +861,8 @@ static BOOL shadow_socket_should_retry(void)
  * may hold them back), then our side is half-closed (FIN after the data), then whatever the client
  * still sends is read and dropped until it closes, at most SHADOW_REFUSED_LINGER_MS, or
  * SHADOW_ENDED_LINGER_MS for a client of a server that ends with a reason. The usual
- * teardown follows. Runs on the client's own thread (PostConnect). */
+ * teardown follows. Over QUIC the same: our side of the stream ends, then the client closes
+ * (freerdp_peer_quic_linger). Runs on the client's own thread (PostConnect). */
 static void shadow_client_linger(freerdp_peer* peer, int socketfd, BOOL refused);
 
 /* A form the client named can't be sent (the owner: sent or refused, never lowered): said once at
@@ -925,7 +927,19 @@ static void shadow_client_linger(freerdp_peer* peer, int socketfd, BOOL refused)
 	 * (freerdp_peer_context_new); shadow_client_accepted kept it */
 	if (socketfd < 0)
 	{
-		WLog_INFO(TAG, "%s: no socket to linger on", who);
+		size_t quicDropped = 0;
+		const UINT64 now = GetTickCount64();
+		const UINT32 rest = (now < deadline) ? (UINT32)(deadline - now) : 0;
+		const int closed = freerdp_peer_quic_linger(peer, rest, &quicDropped);
+		if (closed < 0)
+			WLog_INFO(TAG, "%s: no socket to linger on", who);
+		else if (closed > 0)
+			WLog_INFO(TAG, "%s: it closed after %" PRIu64 " ms (QUIC, %" PRIuz " bytes dropped)",
+			          who, GetTickCount64() - start, quicDropped);
+		else
+			WLog_INFO(TAG,
+			          "%s: still connected after %" PRIu32 " ms (QUIC, %" PRIuz " bytes dropped)",
+			          who, ms, quicDropped);
 		return;
 	}
 #if defined(_WIN32)
