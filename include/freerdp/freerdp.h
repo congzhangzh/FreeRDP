@@ -909,6 +909,53 @@ owned by rdpRdp */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_ask_for_life(rdpContext* context);
 
+	/** A knock: is the server there? Asked beside a connection that is lost, before a login. It is
+	 *  a connection of its own, only up to the server's first answer, and is closed at once then: no
+	 *  login, no session, no look at the certificate, nothing is changed in a context or in the
+	 *  settings. It goes the ways the settings allow a login: QUIC, then TCP.
+	 *
+	 *  One knock at a time: a start ends the one before. No call here waits for the network or for
+	 *  the lookup of the server's name.
+	 *  @since version 3.35.0 */
+	typedef struct rdp_knock rdpKnock;
+
+	/** Ends the knock that runs too, without waiting for it. The event of freerdp_knock_get_event()
+	 *  must not be waited for or looked at any more after this.
+	 *  @since version 3.35.0 */
+	FREERDP_API void freerdp_knock_free(rdpKnock* knock);
+
+	/** @return FALSE where a knock tells nothing about the server: through a gateway or a proxy, or
+	 *          when the server is not simply at its name and port
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_knock_possible(const rdpSettings* settings);
+
+	/** Nothing is sent yet. The settings are not needed any more after it.
+	 *  @return nullptr also when freerdp_knock_possible() says FALSE
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_MALLOC(freerdp_knock_free, 1)
+	WINPR_ATTR_NODISCARD
+	FREERDP_API rdpKnock* freerdp_knock_new(const rdpSettings* settings);
+
+	/** Knocks. It ends by itself within about 2 s, longer only while a name is looked up.
+	 *  @since version 3.35.0 */
+	FREERDP_API void freerdp_knock_start(rdpKnock* knock);
+
+	/** Ends the knock that runs, if any: its answer does not come any more.
+	 *  @since version 3.35.0 */
+	FREERDP_API void freerdp_knock_stop(rdpKnock* knock);
+
+	/** @return an event that is set when the last knock ended by itself, until the next start or
+	 *          stop. It belongs to the knock and is gone with freerdp_knock_free().
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API HANDLE freerdp_knock_get_event(rdpKnock* knock);
+
+	/** @return TRUE when the server answered the last knock
+	 *  @since version 3.35.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_knock_answered(rdpKnock* knock);
+
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_nla_impersonate(rdpContext* context);
 

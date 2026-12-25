@@ -133,10 +133,11 @@ extern "C"
 	                                               UINT16 port, DWORD timeout, BOOL* refused);
 
 	/** @brief client: does QUIC answer at hostname:port? A handshake as above, closed at once.
-	 * Blocks up to timeout ms, or until the event cancel is set (FALSE then). */
+	 * Blocks up to timeout ms, or until the event cancel is set (FALSE then). often: it is asked
+	 * again and again, its results are for a debug log only. */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL BOOL quic_client_answers(const char* hostname, UINT16 port, DWORD timeout,
-	                                       HANDLE cancel);
+	                                       HANDLE cancel, BOOL often);
 
 	FREERDP_LOCAL void quic_listener_free(rdpQuicListener* listener);
 

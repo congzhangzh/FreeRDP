@@ -119,6 +119,8 @@ set(${MODULE_PREFIX}_SRCS
     rdp.c
     rdp.h
     tcp.c
+    knock.c
+    knock.h
     tcp.h
     proxy.c
     proxy.h

@@ -242,7 +242,7 @@ static DWORD WINAPI quic_check_thread(LPVOID arg)
 
 	const UINT64 began = GetTickCount64();
 	const BOOL answered =
-	    quic_client_answers(check->host, check->port, check->timeout, check->cancel);
+	    quic_client_answers(check->host, check->port, check->timeout, check->cancel, FALSE);
 	const UINT64 took = GetTickCount64() - began;
 	if (!answered && (WaitForSingleObject(check->cancel, 0) == WAIT_OBJECT_0))
 		return 0; /* stopped early: it says nothing */
