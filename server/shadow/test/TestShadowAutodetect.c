@@ -45,6 +45,11 @@ static UINT64 test_ns(void)
 #define shadow_client_autodetect_bandwidth test_autodetect_bandwidth
 #define shadow_client_autodetect_timeout test_autodetect_timeout
 #define shadow_client_autodetect_poll test_autodetect_poll
+#define shadow_client_autodetect_can_ask test_autodetect_can_ask
+#define shadow_client_autodetect_ask test_autodetect_ask
+#define shadow_client_autodetect_base_rtt_ms test_autodetect_base_rtt_ms
+#define shadow_input_answer test_input_answer
+#define shadow_input_no_answer test_input_no_answer
 #include "../shadow_autodetect.c"
 
 BOOL test_came_back(const rdpShadowClient* client)
@@ -63,6 +68,20 @@ BOOL test_came_back(const rdpShadowClient* client)
 			goto fail;                                            \
 		}                                                         \
 	} while (0)
+
+static UINT32 g_answered; /* the question whose answer came last */
+
+void test_input_answer(WINPR_ATTR_UNUSED rdpShadowClient* client, UINT32 number)
+{
+	g_answered = number;
+}
+
+static UINT32 g_unanswered; /* the question whose answer was given up last */
+
+void test_input_no_answer(WINPR_ATTR_UNUSED rdpShadowClient* client, UINT32 number)
+{
+	g_unanswered = number;
+}
 
 static UINT16 g_sequence;
 static size_t g_requests;
@@ -286,6 +305,76 @@ fail:
 	return rc;
 }
 
+/* the questions behind a held key: a few on the way, one place for the one with a number, and none
+ * of them is a sample */
+static BOOL test_questions(void)
+{
+	BOOL rc = FALSE;
+	BOOL sent = FALSE;
+	UINT16 way[SHADOW_AUTODETECT_QUESTIONS + 1] = WINPR_C_ARRAY_INIT;
+	rdpShadowClient* client = test_new();
+	CHECK(client);
+	rdpAutoDetect* autodetect = client->context.autodetect;
+	g_answered = 0;
+	CHECK(test_autodetect_can_ask(client));
+	CHECK(test_autodetect_base_rtt_ms(client) == 50);
+
+	for (size_t x = 0; x < SHADOW_AUTODETECT_QUESTIONS - 1; x++)
+	{
+		CHECK(test_autodetect_ask(client, 0, &sent) && sent);
+		way[x] = g_sequence;
+	}
+	CHECK(test_autodetect_ask(client, 0, &sent) && !sent);
+	CHECK(test_autodetect_ask(client, 7, &sent) && sent);
+	way[SHADOW_AUTODETECT_QUESTIONS - 1] = g_sequence;
+	CHECK(test_autodetect_ask(client, 8, &sent) && !sent);
+	CHECK(g_requests == SHADOW_AUTODETECT_QUESTIONS);
+
+	/* 900 ms: a sample would be seen in the average */
+	test_now += 900;
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, way[0]));
+	CHECK(g_answered == 0);
+	CHECK(test_autodetect_ask(client, 0, &sent) && !sent); /* the last place stays free */
+	CHECK(test_autodetect_ask(client, 9, &sent) && sent);
+	way[SHADOW_AUTODETECT_QUESTIONS] = g_sequence;
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP,
+	                                     way[SHADOW_AUTODETECT_QUESTIONS - 1]));
+	CHECK(g_answered == 7);
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP,
+	                                     way[SHADOW_AUTODETECT_QUESTIONS]));
+	CHECK(g_answered == 9);
+	CHECK(g_results == 0);
+	CHECK(test_autodetect_base_rtt_ms(client) == 50);
+
+	/* the regular request still measures, with a question behind it */
+	test_now += SHADOW_AUTODETECT_RTT_INTERVAL_MS;
+	CHECK(test_autodetect_poll(client));
+	const UINT16 regular = g_sequence;
+	CHECK(test_autodetect_ask(client, 0, &sent) && sent && (g_sequence != regular));
+	test_now += 50;
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, regular));
+	CHECK((g_results == 1) && (g_base == 50) && (g_average == 50));
+
+	/* lost ones don't keep their places for ever, and the asker hears of the one with a number */
+	CHECK(test_autodetect_ask(client, 0, &sent) && sent);
+	CHECK(test_autodetect_ask(client, 0, &sent) && sent);
+	CHECK(test_autodetect_ask(client, 0, &sent) && !sent);
+	CHECK(test_autodetect_ask(client, 10, &sent) && sent);
+	CHECK(g_unanswered == 0);
+	test_now += SHADOW_AUTODETECT_RTT_GIVEUP_MS;
+	CHECK(test_autodetect_ask(client, 0, &sent) && sent);
+	CHECK(g_unanswered == 10);
+
+	/* a client that does not measure is not asked */
+	CHECK(freerdp_settings_set_bool(client->context.settings, FreeRDP_NetworkAutoDetect, FALSE));
+	CHECK(!test_autodetect_can_ask(client));
+	CHECK(test_autodetect_ask(client, 0, &sent) && !sent);
+	rc = TRUE;
+fail:
+	test_free(client);
+	return rc;
+}
+
 /* the connect-time measurement's time */
 static BOOL test_connect_limit(BOOL rttAnswered)
 {
@@ -416,6 +505,8 @@ int TestShadowAutodetect(int argc, char* argv[])
 		return -2;
 	if (!test_no_answer())
 		return -3;
+	if (!test_questions())
+		return -7;
 	if (!test_connect_limit(FALSE) || !test_connect_limit(TRUE))
 		return -5;
 	/* 40 kbit/s: longer than the server waits */

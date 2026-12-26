@@ -33,6 +33,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowAbilities.c
     TestShadowScreens.c
     TestShadowPacing.c
+    TestShadowHeld.c
     TestShadowLarge.c
     TestShadowAutodetect.c
     TestShadowUsbDescriptor.c
@@ -91,9 +92,9 @@ if(WITH_SHADOW_DRIVE)
   set(TEST_SHADOW_DRIVE_SRCS ../drive/shadow_drive_names.c ../drive/shadow_drive_fuse.c)
 endif()
 
-# the server's end over QUIC, through a relay that loses datagrams
+# the server's end over QUIC, through a relay that loses datagrams; a held key on a line that hangs
 if(WITH_QUIC)
-  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowEndLinger.c)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowEndLinger.c TestShadowHeldLine.c)
 endif()
 
 # QUIC through the session manager, over its restarts (sesman/sesman_udp.h; a static build)
@@ -109,7 +110,7 @@ add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../
                               ../shadow_mcevent.c ../shadow_layout.c ../shadow_caps_order.c
                               ../shadow_link_rate.c ../shadow_encoder_info.c ../shadow_bind.c
                               ../shadow_abilities.c ../shadow_encode_floor.c ../shadow_screens.c
-                              ../shadow_udp_holder.c ../shadow_pacing.c ../shadow_large.c ../shadow_gfx_bytes.c
+                              ../shadow_udp_holder.c ../shadow_pacing.c ../shadow_held.c ../shadow_large.c ../shadow_gfx_bytes.c
                               ../shadow_quality.c ../shadow_cert_pair.c
                               ${TEST_SHADOW_HEVC_SRCS} ${TEST_SHADOW_DRIVE_SRCS}
                               ${TEST_SHADOW_AUDIN_SRCS} ${TEST_SHADOW_CLIPRDR_SRCS})

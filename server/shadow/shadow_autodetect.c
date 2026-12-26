@@ -29,6 +29,7 @@
 #include "shadow_autodetect.h"
 #include "shadow_client.h"
 #include "shadow_encoder.h"
+#include "shadow_input.h"
 
 #define TAG SERVER_TAG("shadow.autodetect")
 
@@ -66,6 +67,13 @@ typedef struct
 
 typedef struct
 {
+	UINT16 sequenceNumber;
+	UINT32 number; /* the asker's, 0: nobody waits for the answer */
+	UINT64 sentMs;
+} ShadowQuestion;
+
+typedef struct
+{
 	rdpShadowClient* client;
 	SHADOW_AUTODETECT_PHASE phase;
 	UINT16 sequenceNumber;
@@ -82,6 +90,10 @@ typedef struct
 	size_t markCount;
 	SHADOW_MARK_ANSWER answer; /* the last one's */
 	BOOL noAnswers; /* one got none in SHADOW_AUTODETECT_RTT_GIVEUP_MS, and none came since */
+
+	/* shadow_client_autodetect_ask(): beside all the others, in the order sent */
+	ShadowQuestion questions[SHADOW_AUTODETECT_QUESTIONS];
+	size_t questionCount;
 
 	UINT64 rttSamples;
 	UINT64 baseRttUs;
@@ -238,6 +250,18 @@ static BOOL shadow_autodetect_rtt_response(rdpAutoDetect* autodetect,
 		/* what was sent before it arrived too */
 		ad->markCount -= x + 1;
 		memmove(ad->marks, &ad->marks[x + 1], ad->markCount * sizeof(ad->marks[0]));
+		return TRUE;
+	}
+	for (size_t x = 0; x < ad->questionCount; x++)
+	{
+		if (sequenceNumber != ad->questions[x].sequenceNumber)
+			continue;
+		const UINT32 number = ad->questions[x].number;
+		ad->noAnswers = FALSE;
+		ad->questionCount -= x + 1;
+		memmove(ad->questions, &ad->questions[x + 1], ad->questionCount * sizeof(ad->questions[0]));
+		if (number != 0)
+			shadow_input_answer(ad->client, number);
 		return TRUE;
 	}
 	if (ad->behindPending && (sequenceNumber == ad->behindSequenceNumber))
@@ -513,6 +537,65 @@ BOOL shadow_client_autodetect_mark(rdpShadowClient* client, UINT32 bytes)
 	for (size_t x = 0; x + 1 < ad->markCount; x++)
 		mark->onWay += ad->marks[x].bytes;
 	return autodetect->RTTMeasureRequest(autodetect, RDP_TRANSPORT_TCP, mark->sequenceNumber);
+}
+
+WINPR_ATTR_NODISCARD
+static ShadowAutoDetect* shadow_autodetect_that_answers(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	rdpAutoDetect* autodetect = client->context.autodetect;
+	ShadowAutoDetect* ad = autodetect ? shadow_autodetect_get(autodetect) : nullptr;
+	if (!ad || (ad->phase != SHADOW_AUTODETECT_PHASE_CONTINUOUS) ||
+	    !shadow_autodetect_enabled(ad) || !autodetect->RTTMeasureRequest)
+		return nullptr;
+	/* the ones of the connect time, or later: it did answer once */
+	return ((ad->rttSamples > 0) && !ad->noAnswers) ? ad : nullptr;
+}
+
+BOOL shadow_client_autodetect_can_ask(rdpShadowClient* client)
+{
+	return shadow_autodetect_that_answers(client) != nullptr;
+}
+
+BOOL shadow_client_autodetect_ask(rdpShadowClient* client, UINT32 number, BOOL* sent)
+{
+	WINPR_ASSERT(sent);
+	*sent = FALSE;
+
+	ShadowAutoDetect* ad = shadow_autodetect_that_answers(client);
+	/* not while a resize reactivates the session, as shadow_client_autodetect_poll() */
+	if (!ad || (freerdp_get_state(&client->context) != CONNECTION_STATE_ACTIVE))
+		return TRUE;
+
+	const UINT64 now = GetTickCount64();
+	while ((ad->questionCount > 0) &&
+	       (now - ad->questions[0].sentMs >= SHADOW_AUTODETECT_RTT_GIVEUP_MS))
+	{
+		const UINT32 lost = ad->questions[0].number;
+		ad->questionCount--;
+		memmove(ad->questions, &ad->questions[1], ad->questionCount * sizeof(ad->questions[0]));
+		if (lost != 0)
+			shadow_input_no_answer(client, lost);
+	}
+	const size_t places = (number != 0) ? ARRAYSIZE(ad->questions) : ARRAYSIZE(ad->questions) - 1;
+	if (ad->questionCount >= places)
+		return TRUE;
+
+	ShadowQuestion* question = &ad->questions[ad->questionCount++];
+	question->sequenceNumber = ad->sequenceNumber++;
+	question->number = number;
+	question->sentMs = now;
+	*sent = TRUE;
+	rdpAutoDetect* autodetect = client->context.autodetect;
+	return autodetect->RTTMeasureRequest(autodetect, RDP_TRANSPORT_TCP, question->sequenceNumber);
+}
+
+UINT32 shadow_client_autodetect_base_rtt_ms(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	const ShadowAutoDetect* ad =
+	    client->context.autodetect ? shadow_autodetect_get(client->context.autodetect) : nullptr;
+	return (ad && (ad->rttSamples > 0)) ? shadow_autodetect_us_to_ms(ad->baseRttUs) : 0;
 }
 
 DWORD shadow_client_autodetect_timeout(rdpShadowClient* client)

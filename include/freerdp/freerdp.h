@@ -895,7 +895,8 @@ owned by rdpRdp */
 
 	/** The signs of life of the server on the connection there is. Two calls tell something
 	 *  together: a counter that moved means that the server was there in between. They begin
-	 *  anew with each connection. Only on the thread that runs the connection.
+	 *  anew with each connection. One thread asks for them, all the time: the one that runs the
+	 *  connection, or another one that ends before it does.
 	 *  @param received counts what came from the server
 	 *  @param acked counts what the server has confirmed
 	 *  @param waiting something was sent that the server has not confirmed yet

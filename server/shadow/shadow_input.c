@@ -19,8 +19,15 @@
 #include <winpr/assert.h>
 #include <freerdp/config.h>
 
+#include <winpr/synch.h>
+#include <winpr/sysinfo.h>
+#include <winpr/thread.h>
+
 #include <freerdp/log.h>
 #include "shadow.h"
+#include "shadow_autodetect.h"
+#include "shadow_held.h"
+#include "shadow_input.h"
 
 #define TAG SERVER_TAG("shadow.input")
 
@@ -28,6 +35,41 @@
 #define KEY_INDEX_EXTENDED 0x100
 #define KEY_INDEX_EXTENDED1 0x200
 #define KEY_INDEX_COUNT 0x400
+
+/* a question to the client this often while a key that repeats is down: with SHADOW_HELD_LIMIT_MS
+ * and SHADOW_HELD_LOOK_MS a key goes up 400 ms after the line hung, before GNOME repeats it */
+#define INPUT_WATCH_ASK_MS 50
+
+struct rdp_shadow_input_watch
+{
+	/* Held around a decision about a key and what the desktop is told of it, so that the watcher's
+	 * release and the client's own can't cross. rdpShadowServer::lock and the desktop's own lock
+	 * for its input are taken inside it. Never held while something is sent to the client. */
+	CRITICAL_SECTION lock;
+	shadowHeld held;
+	BOOL canAsk; /* the client answers questions, and the link's lowest round trip */
+	UINT32 rttMs;
+
+	UINT64 askedMs; /* the client thread's */
+	HANDLE thread;
+	HANDLE wake; /* a key went down */
+	HANDLE stop;
+};
+typedef struct rdp_shadow_input_watch shadowInputWatch;
+
+static void shadow_input_lock(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	if (client->inputWatch)
+		EnterCriticalSection(&client->inputWatch->lock);
+}
+
+static void shadow_input_unlock(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	if (client->inputWatch)
+		LeaveCriticalSection(&client->inputWatch->lock);
+}
 
 WINPR_ATTR_NODISCARD
 static size_t shadow_input_key_index(UINT16 flags, UINT8 code)
@@ -93,40 +135,240 @@ static BOOL shadow_input_key_release(rdpShadowClient* client, size_t index)
 	return held;
 }
 
-BOOL shadow_input_release_keys(rdpShadowClient* client)
+/* the key goes up on the desktop */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_input_release_key(rdpShadowClient* client, size_t index)
 {
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
 
+	if (!shadow_input_key_is_down(client, index))
+		return TRUE;
+	/* another client sharing the desktop still holds it: it stays down for that one */
+	if (shadow_input_key_release(client, index))
+		return TRUE;
+
+	UINT16 flags = KBD_FLAGS_RELEASE;
+	if (index & KEY_INDEX_EXTENDED)
+		flags |= KBD_FLAGS_EXTENDED;
+	if (index & KEY_INDEX_EXTENDED1)
+		flags |= KBD_FLAGS_EXTENDED1;
+	const UINT8 code = (UINT8)(index & 0xFF);
+
+	WLog_DBG(TAG, "releasing key 0x%02" PRIx8 " flags=0x%04" PRIx16 " the client left down", code,
+	         flags);
+	if (IFCALLRESULT(TRUE, subsystem->KeyboardEvent, subsystem, client, flags, code))
+		return TRUE;
+	WLog_WARN(TAG, "releasing key 0x%02" PRIx8 " flags=0x%04" PRIx16 " failed", code, flags);
+	return FALSE;
+}
+
+BOOL shadow_input_release_keys(rdpShadowClient* client)
+{
 	BOOL rc = TRUE;
+	shadow_input_lock(client);
 	for (size_t index = 0; index < KEY_INDEX_COUNT; index++)
 	{
-		if (!shadow_input_key_is_down(client, index))
-			continue;
-		/* another client sharing the desktop still holds it: it stays down for that one */
-		if (shadow_input_key_release(client, index))
-			continue;
-
-		UINT16 flags = KBD_FLAGS_RELEASE;
-		if (index & KEY_INDEX_EXTENDED)
-			flags |= KBD_FLAGS_EXTENDED;
-		if (index & KEY_INDEX_EXTENDED1)
-			flags |= KBD_FLAGS_EXTENDED1;
-		const UINT8 code = (UINT8)(index & 0xFF);
-
-		WLog_DBG(TAG, "releasing key 0x%02" PRIx8 " flags=0x%04" PRIx16 " the client left down",
-		         code, flags);
 		/* keep releasing the other keys, but report the failure */
-		if (!IFCALLRESULT(TRUE, subsystem->KeyboardEvent, subsystem, client, flags, code))
-		{
-			WLog_WARN(TAG, "releasing key 0x%02" PRIx8 " flags=0x%04" PRIx16 " failed", code,
-			          flags);
+		if (!shadow_input_release_key(client, index))
 			rc = FALSE;
-		}
 	}
+	if (client->inputWatch)
+		shadow_held_forget(&client->inputWatch->held);
+	shadow_input_unlock(client);
 	return rc;
+}
+
+/* the line hangs: the keys that repeat go up */
+static void shadow_input_let_go(rdpShadowClient* client, shadowHeld* held, UINT32 limitMs)
+{
+	size_t count = 0;
+	for (size_t key = shadow_held_next(held, 0); key < SHADOW_HELD_KEYS;
+	     key = shadow_held_next(held, key + 1))
+	{
+		/* a failure is logged there */
+		if (shadow_input_release_key(client, key))
+			count++;
+		shadow_held_let_go(held, key);
+	}
+	/* how many, never which ones */
+	if (count > 0)
+		WLog_INFO(TAG,
+		          "the client's line is silent for %" PRIu32 " ms: %" PRIuz
+		          " held key(s) released until it is back",
+		          limitMs, count);
+}
+
+static void shadow_input_watch_look(rdpShadowClient* client, shadowInputWatch* watch)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(watch);
+
+	shadowHeldSigns signs = WINPR_C_ARRAY_INIT;
+	const BOOL life =
+	    freerdp_get_life(&client->context, &signs.received, &signs.acked, &signs.waiting);
+	const UINT64 now = GetTickCount64();
+
+	EnterCriticalSection(&watch->lock);
+	signs.known = life && watch->canAsk;
+	signs.rttMs = watch->rttMs;
+	/* no input any more (the sharing was stopped, or the control is another one's): as before */
+	if ((watch->held.downCount > 0) && client->mayInteract &&
+	    shadow_held_look(&watch->held, now, &signs))
+		shadow_input_let_go(client, &watch->held, shadow_held_limit(signs.rttMs));
+	LeaveCriticalSection(&watch->lock);
+}
+
+static DWORD WINAPI shadow_input_watch_thread(LPVOID arg)
+{
+	rdpShadowClient* client = (rdpShadowClient*)arg;
+	WINPR_ASSERT(client);
+	shadowInputWatch* watch = client->inputWatch;
+	WINPR_ASSERT(watch);
+	HANDLE events[] = { watch->stop, watch->wake };
+
+	while (TRUE)
+	{
+		EnterCriticalSection(&watch->lock);
+		const BOOL down = watch->held.downCount > 0;
+		/* under the lock that a press sets it under: none is missed */
+		if (!down)
+			(void)ResetEvent(watch->wake);
+		LeaveCriticalSection(&watch->lock);
+
+		const DWORD status =
+		    down ? WaitForSingleObject(watch->stop, SHADOW_HELD_LOOK_MS)
+		         : WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE);
+		if ((status == WAIT_OBJECT_0) || (status == WAIT_FAILED))
+			break;
+		if (down)
+			shadow_input_watch_look(client, watch);
+	}
+
+	ExitThread(0);
+	return 0;
+}
+
+static void shadow_input_watch_free(shadowInputWatch* watch)
+{
+	if (!watch)
+		return;
+	if (watch->wake)
+		(void)CloseHandle(watch->wake);
+	if (watch->stop)
+		(void)CloseHandle(watch->stop);
+	DeleteCriticalSection(&watch->lock);
+	free(watch);
+}
+
+void shadow_input_watch_start(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(!client->inputWatch);
+
+	shadowInputWatch* watch = calloc(1, sizeof(shadowInputWatch));
+	if (!watch)
+		return;
+	if (!InitializeCriticalSectionAndSpinCount(&watch->lock, 4000))
+	{
+		free(watch);
+		return;
+	}
+	watch->wake = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	watch->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	/* the thread reads it; nobody else does yet: the client can't send input */
+	client->inputWatch = watch;
+	if (watch->wake && watch->stop)
+		watch->thread = CreateThread(nullptr, 0, shadow_input_watch_thread, client, 0, nullptr);
+	if (!watch->thread)
+	{
+		WLog_WARN(TAG, "the client's line is not watched: keys held while it hangs repeat");
+		client->inputWatch = nullptr;
+		shadow_input_watch_free(watch);
+	}
+}
+
+void shadow_input_watch_stop(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	shadowInputWatch* watch = client->inputWatch;
+	if (!watch)
+		return;
+	(void)SetEvent(watch->stop);
+	(void)WaitForSingleObject(watch->thread, INFINITE);
+	(void)CloseHandle(watch->thread);
+	client->inputWatch = nullptr;
+	shadow_input_watch_free(watch);
+}
+
+DWORD shadow_input_watch_timeout(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	shadowInputWatch* watch = client->inputWatch;
+	if (!watch)
+		return INFINITE;
+
+	EnterCriticalSection(&watch->lock);
+	const BOOL down = watch->held.downCount > 0;
+	LeaveCriticalSection(&watch->lock);
+	if (!down || !shadow_client_autodetect_can_ask(client))
+		return INFINITE;
+	const UINT64 now = GetTickCount64();
+	const UINT64 due = watch->askedMs + INPUT_WATCH_ASK_MS;
+	return (now >= due) ? 0 : (DWORD)(due - now);
+}
+
+BOOL shadow_input_watch_poll(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	shadowInputWatch* watch = client->inputWatch;
+	if (!watch)
+		return TRUE;
+
+	const BOOL canAsk = shadow_client_autodetect_can_ask(client);
+	const UINT32 rttMs = shadow_client_autodetect_base_rtt_ms(client);
+	const UINT64 now = GetTickCount64();
+
+	EnterCriticalSection(&watch->lock);
+	watch->canAsk = canAsk;
+	watch->rttMs = rttMs;
+	const BOOL due =
+	    canAsk && (watch->held.downCount > 0) && (now - watch->askedMs >= INPUT_WATCH_ASK_MS);
+	const UINT32 number = due ? shadow_held_ask(&watch->held) : 0;
+	LeaveCriticalSection(&watch->lock);
+	if (!due)
+		return TRUE;
+
+	watch->askedMs = now;
+	BOOL sent = FALSE;
+	const BOOL rc = shadow_client_autodetect_ask(client, number, &sent);
+	if ((number != 0) && !sent)
+		shadow_input_no_answer(client, number);
+	return rc;
+}
+
+void shadow_input_no_answer(rdpShadowClient* client, UINT32 number)
+{
+	WINPR_ASSERT(client);
+	shadowInputWatch* watch = client->inputWatch;
+	if (!watch)
+		return;
+	EnterCriticalSection(&watch->lock);
+	shadow_held_not_asked(&watch->held, number);
+	LeaveCriticalSection(&watch->lock);
+}
+
+void shadow_input_answer(rdpShadowClient* client, UINT32 number)
+{
+	WINPR_ASSERT(client);
+	shadowInputWatch* watch = client->inputWatch;
+	if (!watch)
+		return;
+	EnterCriticalSection(&watch->lock);
+	shadow_held_answer(&watch->held, number);
+	LeaveCriticalSection(&watch->lock);
 }
 
 #define BUTTON_COUNT 5
@@ -261,10 +503,28 @@ static BOOL shadow_input_keyboard_event(rdpInput* input, UINT16 flags, UINT8 cod
 	if (!client->mayInteract)
 		return TRUE;
 
-	const BOOL rc = IFCALLRESULT(TRUE, subsystem->KeyboardEvent, subsystem, client, flags, code);
-	if (rc)
-		shadow_input_key_mark(client, shadow_input_key_index(flags, code),
-		                      (flags & KBD_FLAGS_RELEASE) == 0);
+	const size_t index = shadow_input_key_index(flags, code);
+	const BOOL down = (flags & KBD_FLAGS_RELEASE) == 0;
+	shadowInputWatch* watch = client->inputWatch;
+
+	shadow_input_lock(client);
+	BOOL due = TRUE;
+	if (watch)
+	{
+		due = down ? shadow_held_press(&watch->held, index)
+		           : shadow_held_release(&watch->held, index);
+		if (watch->held.downCount > 0)
+			(void)SetEvent(watch->wake);
+	}
+	/* else the key is up on the desktop already, and stays so */
+	BOOL rc = TRUE;
+	if (due)
+	{
+		rc = IFCALLRESULT(TRUE, subsystem->KeyboardEvent, subsystem, client, flags, code);
+		if (rc)
+			shadow_input_key_mark(client, index, down);
+	}
+	shadow_input_unlock(client);
 	return rc;
 }
 

@@ -38,6 +38,31 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL BOOL shadow_input_release_buttons(rdpShadowClient* client);
 
+	/** @brief Starts to watch the client's line: while a key that repeats is down and the line
+	 *  hangs, the desktop would repeat it until the release arrives, so the server lets go of it
+	 *  (shadow_held.h). Without it (no memory, no thread) everything is as before. */
+	FREERDP_LOCAL void shadow_input_watch_start(rdpShadowClient* client);
+
+	/** @brief Ends it, before the connection is closed; the keys stay as they are */
+	FREERDP_LOCAL void shadow_input_watch_stop(rdpShadowClient* client);
+
+	/** @return the milliseconds until shadow_input_watch_poll() is due, INFINITE while no such key
+	 *  is down; client thread only */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL DWORD shadow_input_watch_timeout(rdpShadowClient* client);
+
+	/** @brief Sends the client a question when one is due, so that something is on its way: only
+	 *  then a silence says that the line hangs; client thread only
+	 *  @return FALSE when the connection failed */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL BOOL shadow_input_watch_poll(rdpShadowClient* client);
+
+	/** @brief The client answered the question with this number */
+	FREERDP_LOCAL void shadow_input_answer(rdpShadowClient* client, UINT32 number);
+
+	/** @brief The question with this number could not go, or its answer is given up */
+	FREERDP_LOCAL void shadow_input_no_answer(rdpShadowClient* client, UINT32 number);
+
 #ifdef __cplusplus
 }
 #endif

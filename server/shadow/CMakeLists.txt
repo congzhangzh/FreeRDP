@@ -56,6 +56,8 @@ set(SRCS
     shadow_udp_holder.h
     shadow_pacing.c
     shadow_pacing.h
+    shadow_held.c
+    shadow_held.h
     shadow_large.c
     shadow_large.h
     shadow_rfx_dirty.c

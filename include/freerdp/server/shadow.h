@@ -268,6 +268,10 @@ extern "C"
 		UINT32 screensAsked;
 		BOOL channelsHeld; /** no channel data during a resize reactivation, guarded by vcmLock
 		                    *  @since version 3.36.0 */
+		/** lets go of the keys this client holds when its line hangs (shadow_input.c), nullptr
+		 *  without that
+		 *  @since version 3.36.0 */
+		struct rdp_shadow_input_watch* inputWatch;
 	};
 
 	/** Whether a subsystem can share all monitors (rdpShadowSubsystem::allMonitors): its capture

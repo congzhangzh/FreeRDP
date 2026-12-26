@@ -69,6 +69,27 @@ extern "C"
 	/** sends a mark behind bytes of data; only when the state is SHADOW_MARK_READY */
 	WINPR_ATTR_NODISCARD BOOL shadow_client_autodetect_mark(rdpShadowClient* client, UINT32 bytes);
 
+	/** a question: an RTT Measure Request of its own beside the ones above, never a sample. Its
+	 *  answer says that the client read everything before it and that the server read everything
+	 *  the client sent before the answer.
+	 *  SHADOW_AUTODETECT_QUESTIONS at most are on the way; the last place is only for one with a
+	 *  number. */
+#define SHADOW_AUTODETECT_QUESTIONS 4
+
+	/** TRUE when the client answers questions, FALSE when nothing is known about that; client
+	 *  thread only */
+	WINPR_ATTR_NODISCARD BOOL shadow_client_autodetect_can_ask(rdpShadowClient* client);
+
+	/** sends a question unless enough of them are on the way; client thread only
+	 *  @param number for shadow_input_answer(), 0: nobody waits for this one's answer
+	 *  @param sent whether it was sent
+	 *  @return FALSE when the connection failed */
+	WINPR_ATTR_NODISCARD BOOL shadow_client_autodetect_ask(rdpShadowClient* client, UINT32 number,
+	                                                       BOOL* sent);
+
+	/** the link's lowest round trip in ms, 0 before the first measurement; client thread only */
+	WINPR_ATTR_NODISCARD UINT32 shadow_client_autodetect_base_rtt_ms(rdpShadowClient* client);
+
 #if defined(WITH_SHADOW_CAMERA)
 	/** the smoothed RTT in ms, 0 before the first measurement; any thread
 	 *  (server/shadow/camera paces its sample requests with it) */

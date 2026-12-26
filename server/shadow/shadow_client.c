@@ -5643,6 +5643,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 	if (!shadow_client_input_thread_start(&inputThread, client))
 		goto fail;
+	shadow_input_watch_start(client);
 
 	while (1)
 	{
@@ -5701,6 +5702,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		 * during the last encode goes now */
 		DWORD timeout = MIN(client->encoder->gfxHeld ? 100 : INFINITE,
 		                    shadow_client_autodetect_timeout(client));
+		timeout = MIN(timeout, shadow_input_watch_timeout(client));
 		/* With a UDP tunnel on offer the channel manager is checked every second: it moves
 		 * the channels to the tunnel once it has waited long enough for the client's answers
 		 * to their creation, and nothing signals that moment. */
@@ -5893,6 +5895,11 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		if (!shadow_client_autodetect_poll(client))
 		{
 			WLog_ERR(TAG, "Failed to send an RTT Measure Request");
+			goto fail;
+		}
+		if (!shadow_input_watch_poll(client))
+		{
+			WLog_ERR(TAG, "Failed to ask the client for a sign of life");
 			goto fail;
 		}
 
@@ -6134,6 +6141,8 @@ fail:
 
 	/* idle here: it reads the connection only while this thread encodes */
 	shadow_client_input_thread_stop(&inputThread);
+	/* no input comes any more, and it reads the connection's signs of life */
+	shadow_input_watch_stop(client);
 	shadow_client_frame_copy_free(&frameCopy);
 
 	/* The sound thread uses the channels: stop it first */
