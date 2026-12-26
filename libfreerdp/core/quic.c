@@ -2145,6 +2145,10 @@ static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, i
 	ngtcp2_pkt_hd hd = WINPR_C_ARRAY_INIT;
 	if (ngtcp2_accept(&hd, pkt, len) != 0)
 		return;
+	/* ngtcp2 takes version 2 too; we offer version 1 only, as everything beside us that reads a
+	 * packet's head expects */
+	if (hd.version != NGTCP2_PROTO_VER_V1)
+		return;
 	if (e->hold && (InterlockedCompareExchange(e->hold, 0, 0) != 0))
 	{
 		quic_engine_refuse(e, from, fromLen, &hd);
@@ -2382,7 +2386,7 @@ static void quic_engine_receive(quicEngine* e)
 		ngtcp2_version_cid vc = WINPR_C_ARRAY_INIT;
 		const int rv = ngtcp2_pkt_decode_version_cid(&vc, buf, (size_t)n, QUIC_SCID_LEN);
 		if (rv != 0)
-			continue; /* version negotiation is not offered: QUIC v1 only */
+			continue; /* version negotiation is not offered */
 
 		rdpQuicConn* c = quic_engine_find(e, vc.dcid, vc.dcidlen);
 		if (c)
