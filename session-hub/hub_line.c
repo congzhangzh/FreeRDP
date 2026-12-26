@@ -54,7 +54,6 @@
 #define HUB_RETRY_LIFE (5 * NGTCP2_SECONDS)
 #define HUB_TEXT 0 /* QUIC's number of the first stream a device opens: the words */
 #define HUB_PARTS 8
-#define HUB_BROKEN 1 /* QUIC's error code for a connection that broke */
 
 struct hubTls
 {
@@ -428,6 +427,12 @@ static int hub_cb_acked(ngtcp2_conn* conn, int64_t sid, uint64_t offset, uint64_
 	return 0;
 }
 
+/* QUIC's error code of a pipe is our word for it */
+static int hub_why(uint64_t error)
+{
+	return error == HUB_PIPE_UNTAKEN ? HUB_PIPE_UNTAKEN : HUB_PIPE_BROKEN;
+}
+
 static int hub_cb_stream_close(ngtcp2_conn* conn, uint32_t flags, int64_t sid, uint64_t error,
                                void* user, void* streamUser)
 {
@@ -435,7 +440,8 @@ static int hub_cb_stream_close(ngtcp2_conn* conn, uint32_t flags, int64_t sid, u
 	hubPipe* pipe = hub_pipe_find(user, sid);
 	if (!pipe)
 		return 0;
-	hub_pipe_gone(user, pipe, (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && error);
+	const int broken = (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && error;
+	hub_pipe_gone(user, pipe, broken ? hub_why(error) : 0);
 	hub_pipe_clear(pipe);
 	if (!ngtcp2_conn_is_local_stream2(conn, sid))
 		ngtcp2_conn_extend_max_streams_bidi(conn, 1);
@@ -447,15 +453,15 @@ static int hub_cb_stream_reset(ngtcp2_conn* conn, int64_t sid, uint64_t size, ui
                                void* user, void* streamUser)
 {
 	(void)size;
-	(void)error;
 	(void)streamUser;
 	if (sid == HUB_TEXT)
 		return NGTCP2_ERR_CALLBACK_FAILURE;
 	hubPipe* pipe = hub_pipe_find(user, sid);
 	if (pipe)
-		hub_pipe_gone(user, pipe, 1);
-	return ngtcp2_conn_shutdown_stream(conn, 0, sid, HUB_BROKEN) == 0 ? 0
-	                                                                  : NGTCP2_ERR_CALLBACK_FAILURE;
+		hub_pipe_gone(user, pipe, hub_why(error));
+	return ngtcp2_conn_shutdown_stream(conn, 0, sid, HUB_PIPE_BROKEN) == 0
+	           ? 0
+	           : NGTCP2_ERR_CALLBACK_FAILURE;
 }
 
 static int hub_cb_datagram(ngtcp2_conn* conn, uint32_t flags, const uint8_t* data, size_t len,
@@ -792,7 +798,7 @@ int64_t hub_line_pipe_open(hubLine* line)
 		return -1;
 	if (!hub_pipe_place(line, id))
 	{
-		(void)ngtcp2_conn_shutdown_stream(line->conn, 0, id, HUB_BROKEN);
+		(void)ngtcp2_conn_shutdown_stream(line->conn, 0, id, HUB_PIPE_BROKEN);
 		return -1;
 	}
 	return id;
@@ -822,14 +828,14 @@ void hub_line_pipe_took(hubLine* line, int64_t id, size_t len)
 		(void)ngtcp2_conn_extend_max_stream_offset(line->conn, id, len);
 }
 
-void hub_line_pipe_end(hubLine* line, int64_t id)
+void hub_line_pipe_end(hubLine* line, int64_t id, int why)
 {
 	hubPipe* pipe = hub_pipe_find(line, id);
 	if (!pipe || pipe->dead)
 		return;
 	pipe->dead = 1;
 	if (!line->ended)
-		(void)ngtcp2_conn_shutdown_stream(line->conn, 0, id, HUB_BROKEN);
+		(void)ngtcp2_conn_shutdown_stream(line->conn, 0, id, (uint64_t)why);
 }
 
 /* the stream whose bytes may go now: the words first, then the pipes one after the other */

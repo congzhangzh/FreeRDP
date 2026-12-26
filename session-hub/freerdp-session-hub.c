@@ -54,6 +54,7 @@
 
 #include <openssl/rand.h>
 
+#include "hub_limit.h"
 #include "hub_line.h"
 #include "hub_places.h"
 #include "hub_register.h"
@@ -102,6 +103,7 @@ typedef struct
 	int target;                 /* index of that computer's line, or -1 */
 	int told;                   /* the app knows that computer as ready */
 	int closed;                 /* a computer's: its desktop server is not there */
+	uint64_t waits;             /* an app's: it knows that it has to wait until then */
 	uint64_t since;
 	uint64_t heard;
 } member;
@@ -113,6 +115,7 @@ typedef struct
 	uint32_t appFlow;
 	int computer;
 	uint64_t last;
+	hubSeen seen;
 } hubFlow;
 
 typedef struct
@@ -141,7 +144,9 @@ typedef struct
 	int used;
 	int64_t pipe; /* -1: over, only the last bytes still go to the socket */
 	int sock;     /* -1: a computer's, before the caller has shown its key */
+	int silent;   /* an app's that has not sent a byte yet: only asking whether we are there */
 	int connecting;
+	int taken; /* a computer's: the desktop server took it, so a password can follow */
 	int greeted;
 	hubSeal* seal;
 	uint8_t* out; /* for the socket; at most pipeWindow: more the sender may not send */
@@ -175,6 +180,7 @@ typedef struct program
 	hubPair pairs[PAIRS];
 	int more;                 /* a line got room while another was served: serve them again */
 	int news;                 /* a computer came, went, or its desktop server did */
+	hubLimit limit;           /* new connections of each device */
 	hubFlow flows[FLOWS + 1]; /* the index is the number on the computer's line; 0 is not used */
 
 	/* a device */
@@ -203,6 +209,7 @@ typedef struct program
 	int doorOpen;
 	int doorFailed;  /* and that was said */
 	int ready;       /* the hub says that the computer can be reached */
+	uint64_t waits;  /* too many new connections: the next one then */
 	uint64_t heard;  /* the hub */
 	int serverThere; /* a computer's desktop server: 1 yes, 0 not known, -1 no */
 	int serverSaid;  /* what the hub was told last */
@@ -378,9 +385,9 @@ static void hub_pairs_end(program* p, int member)
 		if (!pair->used || ((pair->app != member) && (pair->computer != member)))
 			continue;
 		if ((pair->app != member) && (pair->appPipe >= 0))
-			hub_line_pipe_end(p->members[pair->app].line, pair->appPipe);
+			hub_line_pipe_end(p->members[pair->app].line, pair->appPipe, HUB_PIPE_BROKEN);
 		if ((pair->computer != member) && (pair->computerPipe >= 0))
-			hub_line_pipe_end(p->members[pair->computer].line, pair->computerPipe);
+			hub_line_pipe_end(p->members[pair->computer].line, pair->computerPipe, HUB_PIPE_BROKEN);
 		pair->used = 0;
 	}
 	p->more = 1;
@@ -630,6 +637,44 @@ static void hub_text(program* p, int x, const char* text)
 	(void)hub_line_text(m->line, answer);
 }
 
+/* how long a device has to wait for its next new connection; 0: it may come */
+static uint64_t hub_waits(const program* p, const member* m, uint64_t now)
+{
+	const uint64_t wait = hub_limit_wait(&p->limit, m->dev.fingerprint, now);
+	return m->waits > now + wait ? m->waits - now : wait;
+}
+
+/* No more new connections for now: its helper hears it once for each wait. An app that lost its
+ * session asks over QUIC whether the server is there, and that is a connection too. With one try
+ * left its question would take it and the login after it be refused, again and again: so the wait
+ * is over when there are two. */
+static void hub_wait(program* p, int x, uint64_t wait, uint64_t now)
+{
+	member* m = &p->members[x];
+	char text[32];
+	if (now < m->waits)
+		return;
+	wait += HUB_TRY_TIME;
+	const unsigned long long seconds = (wait + SEC - 1) / SEC;
+	m->waits = now + wait;
+	say("%s made too many new connections: the next one in %llu s", m->dev.name, seconds);
+	(void)snprintf(text, sizeof(text), "wait %llu", seconds);
+	(void)hub_line_text(m->line, text);
+}
+
+/* may this packet go to the computer? A new connection in it is counted */
+static int hub_may_pass(program* p, int x, hubSeen* seen, const uint8_t* data, size_t len,
+                        uint64_t now)
+{
+	const uint64_t wait = hub_waits(p, &p->members[x], now);
+	const int rc = hub_seen_packet(seen, data, len, wait == 0);
+	if (rc > 0)
+		hub_limit_count(&p->limit, p->members[x].dev.fingerprint, now);
+	else if ((rc < 0) && (wait > 0))
+		hub_wait(p, x, wait, now);
+	return rc >= 0;
+}
+
 static void hub_packet(program* p, int x, uint32_t flow, const uint8_t* data, size_t len)
 {
 	const uint64_t now = hub_now();
@@ -644,6 +689,7 @@ static void hub_packet(program* p, int x, uint32_t flow, const uint8_t* data, si
 		if (!f->used || (f->computer != x)) /* only what an app of its own asked for */
 			return;
 		f->last = now;
+		hub_seen_server(&f->seen, data, len);
 		(void)hub_line_packet(p->members[f->app].line, f->appFlow, data, len, now);
 		return;
 	}
@@ -659,6 +705,8 @@ static void hub_packet(program* p, int x, uint32_t flow, const uint8_t* data, si
 		hubFlow* f = &p->flows[y];
 		if (f->used && (f->app == x) && (f->appFlow == flow) && (f->computer == m->target))
 		{
+			if (!hub_may_pass(p, x, &f->seen, data, len, now))
+				return;
 			f->last = now;
 			(void)hub_line_packet(p->members[f->computer].line, (uint32_t)y, data, len, now);
 			return;
@@ -674,10 +722,12 @@ static void hub_packet(program* p, int x, uint32_t flow, const uint8_t* data, si
 	}
 	/* one app keeps a few places, however often it asks: a new one takes its own oldest */
 	const int y = count >= DEVICE_FLOWS ? oldest : free_;
-	if (!y)
+	hubSeen seen = { 0 };
+	if (!y || !hub_may_pass(p, x, &seen, data, len, now))
 		return;
-	p->flows[y] =
-	    (hubFlow){ .used = 1, .app = x, .appFlow = flow, .computer = m->target, .last = now };
+	p->flows[y] = (hubFlow){
+		.used = 1, .app = x, .appFlow = flow, .computer = m->target, .last = now, .seen = seen
+	};
 	(void)hub_line_packet(p->members[m->target].line, (uint32_t)y, data, len, now);
 }
 
@@ -702,6 +752,14 @@ static void hub_pipe(program* p, int x, int64_t pipe, const uint8_t* data, size_
 		/* only an app asks, and only for the computer it named */
 		if (m->hello && (m->dev.kind == HUB_APP) && (m->target < 0))
 			hub_target(p, m);
+		const uint64_t now = hub_now();
+		const uint64_t wait = hub_waits(p, m, now);
+		if (m->hello && (m->dev.kind == HUB_APP) && (m->target >= 0) && (wait > 0))
+		{
+			hub_wait(p, x, wait, now);
+			hub_line_pipe_end(m->line, pipe, HUB_PIPE_BROKEN);
+			return;
+		}
 		for (int y = 0; m->hello && (m->dev.kind == HUB_APP) && (m->target >= 0) && (y < PAIRS);
 		     y++)
 		{
@@ -714,11 +772,14 @@ static void hub_pipe(program* p, int x, int64_t pipe, const uint8_t* data, size_
 			*pair = (hubPair){
 				.used = 1, .app = x, .appPipe = pipe, .computer = m->target, .computerPipe = other
 			};
+			/* counted at once, so that many together can't slip through; hub_pipe_gone() gives it
+			 * back when the desktop server did not take it */
+			hub_limit_count(&p->limit, m->dev.fingerprint, now);
 			break;
 		}
 		if (!pair)
 		{
-			hub_line_pipe_end(m->line, pipe);
+			hub_line_pipe_end(m->line, pipe, HUB_PIPE_BROKEN);
 			return;
 		}
 	}
@@ -727,8 +788,8 @@ static void hub_pipe(program* p, int x, int64_t pipe, const uint8_t* data, size_
 	const int64_t otherPipe = fromApp ? pair->computerPipe : pair->appPipe;
 	if (hub_line_pipe_write(other, otherPipe, data, len, end) != 0)
 	{
-		hub_line_pipe_end(other, otherPipe);
-		hub_line_pipe_end(m->line, pipe);
+		hub_line_pipe_end(other, otherPipe, HUB_PIPE_BROKEN);
+		hub_line_pipe_end(m->line, pipe, HUB_PIPE_BROKEN);
 		pair->used = 0;
 	}
 	p->more = 1;
@@ -754,13 +815,17 @@ static void hub_pipe_gone(program* p, int x, int64_t pipe, int broken)
 	if (!pair)
 		return;
 	const int isApp = pair->app == x;
+	/* The computer's helper is believed: it is its own computer that this protects. */
+	if (!isApp && (broken == HUB_PIPE_UNTAKEN))
+		hub_limit_back(&p->limit, p->members[pair->app].dev.fingerprint);
 	if (isApp)
 		pair->appPipe = -1;
 	else
 		pair->computerPipe = -1;
 	const int64_t otherPipe = isApp ? pair->computerPipe : pair->appPipe;
 	if (broken && (otherPipe >= 0))
-		hub_line_pipe_end(p->members[isApp ? pair->computer : pair->app].line, otherPipe);
+		hub_line_pipe_end(p->members[isApp ? pair->computer : pair->app].line, otherPipe,
+		                  HUB_PIPE_BROKEN);
 	if (broken || (otherPipe < 0))
 		pair->used = 0;
 	p->more = 1;
@@ -820,6 +885,7 @@ static void once_text(program* p, const char* text)
 
 static void device_text(program* p, const char* text)
 {
+	unsigned wait = 0;
 	/* service() ends the line: here it is still in use */
 	p->removed = strcmp(text, "removed") == 0;
 	p->full = strcmp(text, "full") == 0;
@@ -842,6 +908,14 @@ static void device_text(program* p, const char* text)
 			(void)snprintf(ask, sizeof(ask), "connect %s", p->target);
 			(void)hub_line_text(p->line, ask);
 		}
+	}
+	else if (sscanf(text, "wait %u", &wait) == 1)
+	{
+		wait = wait < 1 ? 1 : wait > 3600 ? 3600 : wait;
+		p->waits = hub_now() + wait * SEC;
+		say("Too many new connections from this device in a short time. Wait %u second%s, then "
+		    "connect again. Open desktops stay open.",
+		    wait, wait == 1 ? "" : "s");
 	}
 	else
 	{
@@ -981,7 +1055,9 @@ static void tcp_free(deviceTcp* t)
 static void tcp_break(deviceTcp* t)
 {
 	if (t->p->line && (t->pipe >= 0))
-		hub_line_pipe_end(t->p->line, t->pipe);
+		hub_line_pipe_end(t->p->line, t->pipe,
+		                  (t->p->role == HUB_COMPUTER) && !t->taken ? HUB_PIPE_UNTAKEN
+		                                                            : HUB_PIPE_BROKEN);
 	if (t->sock >= 0)
 	{
 		/* a break is told as a break, not as a proper end */
@@ -1063,6 +1139,14 @@ static void tcp_plain(void* user, const uint8_t* data, size_t len)
 		t->p->pileMax = t->outLen;
 }
 
+static int tcp_seal(deviceTcp* t)
+{
+	const hubSealCalls calls = { .user = t, .sealed = tcp_sealed, .plain = tcp_plain };
+	t->seal = hub_seal_new(t->p->seal, &calls);
+	return t->seal ? 0 : -1;
+}
+
+/* pipe: -1: an app's that has not sent anything yet */
 static deviceTcp* tcp_new(program* p, int sock, int64_t pipe)
 {
 	for (size_t x = 0; x < HUB_PIPES; x++)
@@ -1071,9 +1155,8 @@ static deviceTcp* tcp_new(program* p, int sock, int64_t pipe)
 		if (t->used)
 			continue;
 		*t = (deviceTcp){ .p = p, .used = 1, .pipe = pipe, .sock = sock, .since = hub_now() };
-		const hubSealCalls calls = { .user = t, .sealed = tcp_sealed, .plain = tcp_plain };
-		t->seal = hub_seal_new(p->seal, &calls);
-		if (t->seal)
+		t->silent = pipe < 0;
+		if (t->silent || (tcp_seal(t) == 0))
 			return t;
 		tcp_free(t);
 		break;
@@ -1118,7 +1201,10 @@ static int tcp_connect(deviceTcp* t)
 	    (tcp_own_address(s, hub_seal_fingerprint(t->seal)) != 0))
 		return -1;
 	if (connect(s, (const struct sockaddr*)to, t->p->serverLen) == 0)
+	{
+		t->taken = 1;
 		return 0;
+	}
 	t->connecting = errno == EINPROGRESS;
 	return t->connecting ? 0 : -1;
 }
@@ -1200,7 +1286,7 @@ static void device_pipe(program* p, int64_t pipe, const uint8_t* data, size_t le
 		t = tcp_new(p, -1, pipe);
 	if (!t)
 	{
-		hub_line_pipe_end(p->line, pipe);
+		hub_line_pipe_end(p->line, pipe, HUB_PIPE_UNTAKEN);
 		return;
 	}
 	t->owed += len;
@@ -1252,19 +1338,34 @@ static void tcp_accept(program* p)
 	const int one = 1;
 	(void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 	(void)port_shared(s, 1); /* or the door could not open again while this one lives */
-	const int64_t pipe = p->line && p->welcome ? hub_line_pipe_open(p->line) : -1;
-	if (pipe < 0)
+	if (!tcp_new(p, s, -1))
 		(void)close(s);
-	else if (!tcp_new(p, s, pipe))
-	{
-		hub_line_pipe_end(p->line, pipe);
-		(void)close(s);
-	}
+}
+
+/* The app sends the first byte. One that closes without it only asked whether the server is there:
+ * that stays on this computer and is no new connection. */
+static void tcp_first(deviceTcp* t)
+{
+	program* p = t->p;
+	uint8_t byte = 0;
+	const ssize_t n = recv(t->sock, &byte, sizeof(byte), MSG_PEEK);
+	if ((n < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)))
+		return;
+	if (n > 0)
+		t->pipe = p->line && p->welcome ? hub_line_pipe_open(p->line) : -1;
+	t->silent = 0;
+	if ((t->pipe < 0) || (tcp_seal(t) != 0))
+		tcp_break(t);
 }
 
 /* the socket has something, or takes something */
 static void tcp_serve(deviceTcp* t)
 {
+	if (t->silent)
+	{
+		tcp_first(t);
+		return;
+	}
 	if (t->connecting)
 	{
 		int error = 0;
@@ -1277,6 +1378,7 @@ static void tcp_serve(deviceTcp* t)
 			return;
 		}
 		t->connecting = 0;
+		t->taken = 1;
 	}
 	for (int x = 0; (x < 4) && t->greeted && !t->endOut && (t->pipe >= 0) &&
 	                (hub_line_pipe_waits(t->p->line, t->pipe) < TCP_WAIT);
@@ -1286,6 +1388,8 @@ static void tcp_serve(deviceTcp* t)
 		const ssize_t n = recv(t->sock, data, sizeof(data), 0);
 		if ((n < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)))
 			break;
+		if ((n <= 0) && (t->p->role == HUB_COMPUTER))
+			server_doubt(t->p); /* the session ended, or the whole server */
 		if (n == 0)
 		{
 			hub_seal_end(t->seal);
@@ -1309,6 +1413,8 @@ static short tcp_events(const deviceTcp* t)
 {
 	if (!t->used || (t->sock < 0))
 		return 0;
+	if (t->silent)
+		return POLLIN;
 	if (t->connecting)
 		return POLLOUT;
 	short events = t->outLen > 0 ? POLLOUT : 0;
@@ -1629,7 +1735,9 @@ static uint64_t service(program* p, const hubCalls* calls)
 		device_line_end(p, now);
 		return p->again;
 	}
-	door_set(p, p->welcome && p->ready && (now - p->heard < QUIET));
+	door_set(p, p->welcome && p->ready && (now >= p->waits) && (now - p->heard < QUIET));
+	if ((p->waits > now) && (p->waits < due))
+		due = p->waits;
 	if (hub_line_open(p->line) && !p->opened)
 		p->opened = now;
 	if (p->opened && !p->unfit && (now - p->opened > FIT_TIME) && !hub_line_fits(p->line))

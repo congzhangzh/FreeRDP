@@ -699,7 +699,7 @@ static int test_pipe_places(const keys* k)
 		CHECK(r.pipesSeen[1] == seen + HUB_PIPES);
 		const int broken = r.pipeBroken[1];
 		for (int x = 0; x < HUB_PIPES; x++)
-			hub_line_pipe_end(r.client, pipe[x]);
+			hub_line_pipe_end(r.client, pipe[x], HUB_PIPE_BROKEN);
 		road_run(&r, r.now + SEC);
 		CHECK((r.pipeBroken[1] == broken + HUB_PIPES) && (r.pipeGone[0] == 0));
 	}

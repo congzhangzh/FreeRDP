@@ -78,7 +78,8 @@ typedef struct
 	void (*pipe)(void* user, hubLine* line, int64_t pipe, const uint8_t* data, size_t len, int end);
 	/** So many bytes of hub_line_pipe_write() have left. */
 	void (*pipe_sent)(void* user, hubLine* line, int64_t pipe, size_t len);
-	/** The pipe is over: both sides said their end, or it broke. Its number is void now. */
+	/** The pipe is over: both sides said their end, or it broke (HUB_PIPE_BROKEN, or
+	 * HUB_PIPE_UNTAKEN as the other side said it). Its number is void now. */
 	void (*pipe_gone)(void* user, hubLine* line, int64_t pipe, int broken);
 } hubCalls;
 
@@ -136,8 +137,12 @@ int hub_line_pipe_write(hubLine* line, int64_t pipe, const uint8_t* data, size_t
 size_t hub_line_pipe_waits(hubLine* line, int64_t pipe);
 void hub_line_pipe_took(hubLine* line, int64_t pipe, size_t len);
 
-/** Breaks it off, both directions. No pipe_gone follows. */
-void hub_line_pipe_end(hubLine* line, int64_t pipe);
+#define HUB_PIPE_BROKEN 1
+#define HUB_PIPE_UNTAKEN 2 /* it never reached a desktop server */
+
+/** Breaks it off, both directions. No pipe_gone follows.
+ * @param why HUB_PIPE_BROKEN or HUB_PIPE_UNTAKEN, for the other side's pipe_gone */
+void hub_line_pipe_end(hubLine* line, int64_t pipe, int why);
 
 /** Sends what may go and does what is due. Call it after every read, packet and text, and when
  * hub_line_due() is reached. @return as hub_line_read() */
