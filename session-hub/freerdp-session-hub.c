@@ -1049,12 +1049,17 @@ static int tcp_greeted(deviceTcp* t)
 		memcpy(p->known, key, sizeof(p->known));
 		FILE* f = fopen(p->knownFile, "a");
 		const int wrote = f && (fprintf(f, "%s %s\n", p->target, key) > 0);
-		if (!f || (fclose(f) != 0) || !wrote)
-			say("%s can't be written: the computer's key is not remembered", p->knownFile);
+		const int kept = f && (fclose(f) == 0) && wrote;
 		say("first connection to %s. Its key is %s. Compare it with the one that 'join' printed on "
-		    "%s: if they differ, stop, somebody stands between you and it. From now on this key is "
-		    "remembered and another one refused.",
+		    "%s: if they differ, stop, somebody stands between you and it.",
 		    p->target, key, p->target);
+		if (kept)
+			say("From now on this key is remembered and another one refused.");
+		else
+			say("This key is NOT remembered: %s can't be written. Another one is refused only "
+			    "until this program ends. At its next start it takes the first key it sees again, "
+			    "so compare the key then too.",
+			    p->knownFile);
 	}
 	/* two connections may have come first at once */
 	return strcmp(p->known, key) == 0 ? 0 : -1;
