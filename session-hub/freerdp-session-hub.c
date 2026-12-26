@@ -46,6 +46,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -54,6 +55,7 @@
 #include <openssl/rand.h>
 
 #include "hub_line.h"
+#include "hub_places.h"
 #include "hub_register.h"
 #include "hub_seal.h"
 
@@ -83,10 +85,14 @@
 #define FIT_TIME (3 * SEC)
 #define BATCH 64
 
+_Static_assert(HUB_WAITING < LINES, "places must stay for the devices on the list");
+
 typedef struct
 {
 	hubLine* line;
-	int hello; /* it said who it is, and it is true */
+	struct sockaddr_storage from; /* when it came */
+	int words;                    /* before its hello: the first is answered, a second ends it */
+	int hello;                    /* it said who it is, and it is true */
 	hubDevice dev;
 	char want[HUB_FINGERPRINT]; /* the computer an app asked for: it may come (back) later */
 	int target;                 /* index of that computer's line, or -1 */
@@ -551,7 +557,9 @@ static void hub_text(program* p, int x, const char* text)
 	member* m = &p->members[x];
 	if (!m->hello)
 	{
-		hub_first(p, x, text);
+		/* here the line is still in use: service() ends it */
+		if (m->words++ == 0)
+			hub_first(p, x, text);
 		return;
 	}
 	if ((m->dev.kind != HUB_APP) || (strncmp(text, "connect ", 8) != 0))
@@ -973,7 +981,11 @@ static int tcp_socket(int family)
 
 /* An address made of the calling device's key: the desktop server can as a rule tell devices apart.
  * Two may share one, and somebody could make keys until one fits: a limit or a removal must go by
- * the whole key. Never 127.0.0.1: for that caller the server switches the old encryption off. */
+ * the whole key. Never 127.0.0.1: for that caller the server switches the old encryption off.
+ *
+ * Only TCP has it so far. Over QUIC and UDP every device still comes from 127.0.0.1, so nothing in
+ * the server may count by address, wrong passwords least of all: it would count all devices as one
+ * and shut out all of them together. */
 static int tcp_own_address(int s, const char* fingerprint)
 {
 	unsigned number = 0;
@@ -1029,7 +1041,7 @@ static int known_read(program* p)
 	{
 		char name[HUB_NAME_MAX + 1] = "";
 		char key[HUB_FINGERPRINT] = "";
-		if ((sscanf(line, "%32s %64s", name, key) == 2) && (strcmp(name, p->target) == 0) &&
+		if ((sscanf(line, "%32s %64s", name, key) == 2) && (strcasecmp(name, p->target) == 0) &&
 		    (strlen(key) == HUB_FINGERPRINT - 1))
 			memcpy(p->known, key, sizeof(p->known));
 	}
@@ -1289,6 +1301,22 @@ static void on_pipe_gone(void* user, hubLine* line, int64_t pipe, int broken)
 		hub_pipe_gone(p, hub_index(p, line), pipe, broken);
 }
 
+/* may one more line come from there? */
+static int hub_room(const program* p, const struct sockaddr* from)
+{
+	hubWaiting waiting = { 0 };
+	for (int x = 0; x < LINES; x++)
+	{
+		const member* m = &p->members[x];
+		if (!m->line || m->hello)
+			continue;
+		const int listed = hub_line_open(m->line) &&
+		                   hub_devices_key(&p->devices, hub_line_fingerprint(m->line)) != NULL;
+		hub_waiting_add(&waiting, (const struct sockaddr*)&m->from, listed, from);
+	}
+	return hub_waiting_room(&waiting);
+}
+
 static void hub_road(program* p, const hubCalls* calls, const struct sockaddr_storage* from,
                      socklen_t fromLen, const uint8_t* data, size_t len, uint64_t now)
 {
@@ -1309,14 +1337,15 @@ static void hub_road(program* p, const hubCalls* calls, const struct sockaddr_st
 			hub_drop(p, x, "gone");
 		return;
 	}
-	if (empty < 0)
+	if ((empty < 0) || !hub_room(p, (const struct sockaddr*)from))
 		return;
 	hubLine* line = hub_line_accept(
 	    p->tls, calls, p->secret, sizeof(p->secret), (const struct sockaddr*)&p->local, p->localLen,
 	    (const struct sockaddr*)from, fromLen, data, len, p->queueLimit, now);
 	if (!line)
 		return;
-	p->members[empty] = (member){ .line = line, .target = -1, .since = now, .heard = now };
+	p->members[empty] =
+	    (member){ .line = line, .from = *from, .target = -1, .since = now, .heard = now };
 	if (hub_line_read(line, (const struct sockaddr*)from, fromLen, data, len, now) != 0)
 		hub_drop(p, empty, "gone");
 }
@@ -1390,7 +1419,7 @@ static uint64_t service(program* p, const hubCalls* calls)
 				continue;
 			if (hub_line_service(m->line, now) != 0)
 				hub_drop(p, x, "gone");
-			else if (!m->hello && (now - m->since > GUEST_TIME))
+			else if (!m->hello && ((m->words > 1) || (now - m->since > GUEST_TIME)))
 			{
 				hub_line_close(m->line, now);
 				hub_drop(p, x, "gone");

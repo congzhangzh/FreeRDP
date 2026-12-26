@@ -39,6 +39,8 @@ add_library(
   hub_line.h
   hub_pipe.c
   hub_pipe.h
+  hub_places.c
+  hub_places.h
   hub_queue.c
   hub_queue.h
   hub_register.c
@@ -62,4 +64,8 @@ if(BUILD_TESTING)
   target_link_libraries(TestHubRegister PRIVATE session-hub-line)
   add_test(NAME TestHubRegister COMMAND TestHubRegister)
   set_tests_properties(TestHubRegister PROPERTIES TIMEOUT 60)
+  add_executable(TestHubPlaces test/TestHubPlaces.c)
+  target_link_libraries(TestHubPlaces PRIVATE session-hub-line)
+  add_test(NAME TestHubPlaces COMMAND TestHubPlaces)
+  set_tests_properties(TestHubPlaces PROPERTIES TIMEOUT 60)
 endif()
