@@ -49,7 +49,7 @@
 #define HUB_FRAME_LEN (1 + 2 + HUB_FLOW_LEN)
 #define HUB_HEAD_LEN(cid) (1 + (cid) + 4 + 16)
 #define HUB_IDLE (30 * NGTCP2_SECONDS)
-#define HUB_KEEP_ALIVE (10 * NGTCP2_SECONDS)
+#define HUB_KEEP_ALIVE (3 * NGTCP2_SECONDS)
 #define HUB_HANDSHAKE (5 * NGTCP2_SECONDS)
 #define HUB_RETRY_LIFE (5 * NGTCP2_SECONDS)
 #define HUB_TEXT 0 /* QUIC's number of the first stream a device opens: the words */

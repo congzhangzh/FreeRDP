@@ -74,10 +74,14 @@
 #define AGAIN (2 * SEC)
 #define AGAIN_REFUSED (30 * SEC)
 #define AGAIN_FULL (10 * SEC)
-/* A line that lives speaks every 10 s (HUB_KEEP_ALIVE): one that is silent longer than this may
+#define SERVER_ASK (2 * SEC) /* how often an absent desktop server is asked for */
+/* A line that lives speaks every 3 s (HUB_KEEP_ALIVE): one that is silent longer than this may
  * give its place to a new one. Never one that is in use: its device would come back and throw out
  * the next. */
 #define SILENT (15 * SEC)
+/* Nobody is reached over a line that is silent for so long, though it may come back: sooner than an
+ * app gives its session up and asks whether the server is there (10 s) */
+#define QUIET (7 * SEC)
 #define APP_LINES 4 /* of one app: a desktop each */
 #define GUESTS 4    /* lines at a time whose key is not on the list: they may only hand in a code */
 #define GUEST_TIME (5 * SEC)
@@ -96,6 +100,8 @@ typedef struct
 	hubDevice dev;
 	char want[HUB_FINGERPRINT]; /* the computer an app asked for: it may come (back) later */
 	int target;                 /* index of that computer's line, or -1 */
+	int told;                   /* the app knows that computer as ready */
+	int closed;                 /* a computer's: its desktop server is not there */
 	uint64_t since;
 	uint64_t heard;
 } member;
@@ -168,6 +174,7 @@ typedef struct program
 	member members[LINES];
 	hubPair pairs[PAIRS];
 	int more;                 /* a line got room while another was served: serve them again */
+	int news;                 /* a computer came, went, or its desktop server did */
 	hubFlow flows[FLOWS + 1]; /* the index is the number on the computer's line; 0 is not used */
 
 	/* a device */
@@ -193,6 +200,14 @@ typedef struct program
 	deviceFlow mine[DEVICE_FLOWS];
 	uint32_t next;
 	int door; /* where the app's TCP connections arrive */
+	int doorOpen;
+	int doorFailed;  /* and that was said */
+	int ready;       /* the hub says that the computer can be reached */
+	uint64_t heard;  /* the hub */
+	int serverThere; /* a computer's desktop server: 1 yes, 0 not known, -1 no */
+	int serverSaid;  /* what the hub was told last */
+	int serverAsk;   /* the connection that asks it, or -1 */
+	uint64_t serverAsked;
 	hubSealTls* seal;
 	deviceTcp tcp[HUB_PIPES];
 	size_t pileMax;
@@ -388,6 +403,8 @@ static void hub_drop(program* p, int x, const char* why)
 		if (p->members[y].target == x)
 			p->members[y].target = -1;
 	}
+	if (m->dev.kind == HUB_COMPUTER)
+		p->news = 1;
 	hub_line_free(m->line);
 	memset(m, 0, sizeof(*m));
 	m->target = -1;
@@ -400,6 +417,31 @@ static void hub_target(const program* p, member* m)
 	{
 		if (p->members[y].hello && (strcmp(p->members[y].dev.fingerprint, m->want) == 0))
 			m->target = y;
+	}
+}
+
+static const char* hub_reached(const program* p, member* m)
+{
+	const member* computer = m->target >= 0 ? &p->members[m->target] : NULL;
+	m->told = computer && !computer->closed && (hub_now() - computer->heard < QUIET);
+	return m->told ? "ready" : "off";
+}
+
+/* tells the apps when their computer can be reached, and when it can't any more */
+static void hub_tell(program* p)
+{
+	p->news = 0;
+	for (int x = 0; x < LINES; x++)
+	{
+		member* m = &p->members[x];
+		if (!m->hello || !m->want[0])
+			continue;
+		const int before = m->told;
+		if (m->target < 0)
+			hub_target(p, m);
+		const char* word = hub_reached(p, m);
+		if (m->told != before)
+			(void)hub_line_text(m->line, word);
 	}
 }
 
@@ -548,6 +590,8 @@ static void hub_first(program* p, int x, const char* text)
 	}
 	m->dev = *dev;
 	m->hello = 1;
+	if (dev->kind == HUB_COMPUTER)
+		p->news = 1;
 	say("%s (%s) is here", dev->name, hub_kind_word(dev->kind));
 	(void)hub_line_text(m->line, "welcome");
 }
@@ -562,6 +606,14 @@ static void hub_text(program* p, int x, const char* text)
 			hub_first(p, x, text);
 		return;
 	}
+	const int closed = strcmp(text, "closed") == 0;
+	if ((m->dev.kind == HUB_COMPUTER) && (closed || (strcmp(text, "open") == 0)))
+	{
+		if (m->closed != closed)
+			p->news = 1;
+		m->closed = closed;
+		return;
+	}
 	if ((m->dev.kind != HUB_APP) || (strncmp(text, "connect ", 8) != 0))
 	{
 		(void)hub_line_text(m->line, "refused");
@@ -572,7 +624,8 @@ static void hub_text(program* p, int x, const char* text)
 		computer = NULL;
 	(void)snprintf(m->want, sizeof(m->want), "%s", computer ? computer->fingerprint : "");
 	hub_target(p, m);
-	const char* answer = m->target >= 0 ? "ready" : computer ? "off" : "unknown";
+	const char* reached = hub_reached(p, m);
+	const char* answer = computer ? reached : "unknown";
 	say("%s asks for a computer: %s", m->dev.name, answer);
 	(void)hub_line_text(m->line, answer);
 }
@@ -781,6 +834,8 @@ static void device_text(program* p, const char* text)
 	{
 		p->welcome = p->wasIn = 1;
 		say("the hub knows this device");
+		if (p->serverThere < 0)
+			(void)hub_line_text(p->line, "closed");
 		if (p->role == HUB_APP)
 		{
 			char ask[HUB_TEXT_MAX];
@@ -789,7 +844,63 @@ static void device_text(program* p, const char* text)
 		}
 	}
 	else
+	{
+		p->ready = strcmp(text, "ready") == 0;
 		say("the hub says: %s", text);
+	}
+}
+
+/* Somebody could not reach the desktop server: is it there at all? One that has UDP closed is, so
+ * TCP is asked, and not more often than SERVER_ASK. */
+static void server_doubt(program* p)
+{
+	if (p->serverThere > 0)
+		p->serverThere = 0;
+}
+
+static void server_is(program* p, int there)
+{
+	if (p->serverAsk >= 0)
+		(void)close(p->serverAsk);
+	p->serverAsk = -1;
+	if (p->serverThere == there)
+		return;
+	const int before = p->serverSaid;
+	p->serverThere = p->serverSaid = there;
+	if (before == there)
+		return;
+	say("the desktop server %s", there > 0 ? "is there" : "doesn't answer: the apps are told");
+	if (p->line && p->welcome)
+		(void)hub_line_text(p->line, there > 0 ? "open" : "closed");
+}
+
+/* A connection without a byte, as the app itself asks */
+static void server_ask(program* p, uint64_t now)
+{
+	if (p->serverAsk >= 0)
+	{
+		if (now - p->serverAsked >= SERVER_ASK)
+			server_is(p, -1);
+		return;
+	}
+	if ((p->serverThere > 0) || ((p->serverAsked > 0) && (now - p->serverAsked < SERVER_ASK)))
+		return;
+	p->serverAsked = now;
+	p->serverAsk = socket(p->server.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (p->serverAsk < 0)
+		return;
+	if (connect(p->serverAsk, (const struct sockaddr*)&p->server, p->serverLen) == 0)
+		server_is(p, 1);
+	else if (errno != EINPROGRESS)
+		server_is(p, -1);
+}
+
+static void server_answers(program* p)
+{
+	int error = 0;
+	socklen_t len = sizeof(error);
+	const int rc = getsockopt(p->serverAsk, SOL_SOCKET, SO_ERROR, &error, &len);
+	server_is(p, (rc == 0) && (error == 0) ? 1 : -1);
 }
 
 static void device_packet(program* p, uint32_t number, const uint8_t* data, size_t len)
@@ -1126,6 +1237,13 @@ static void device_pipe_gone(program* p, int64_t pipe, int broken)
 	}
 }
 
+/* With it our port can be shared with connections that are still open there, ours or those of a
+ * helper that ended just now. Without it nobody gets a port that is bound but doesn't listen. */
+static int port_shared(int s, int shared)
+{
+	return setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &shared, sizeof(shared));
+}
+
 static void tcp_accept(program* p)
 {
 	const int s = accept4(p->door, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -1133,6 +1251,7 @@ static void tcp_accept(program* p)
 		return;
 	const int one = 1;
 	(void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	(void)port_shared(s, 1); /* or the door could not open again while this one lives */
 	const int64_t pipe = p->line && p->welcome ? hub_line_pipe_open(p->line) : -1;
 	if (pipe < 0)
 		(void)close(s);
@@ -1153,6 +1272,7 @@ static void tcp_serve(deviceTcp* t)
 		if ((getsockopt(t->sock, SOL_SOCKET, SO_ERROR, &error, &len) != 0) || (error != 0))
 		{
 			say("the desktop server doesn't answer: %s", strerror(error));
+			server_doubt(t->p);
 			tcp_break(t);
 			return;
 		}
@@ -1196,6 +1316,29 @@ static short tcp_events(const deviceTcp* t)
 	    (hub_line_pipe_waits(t->p->line, t->pipe) < TCP_WAIT))
 		events |= POLLIN;
 	return events;
+}
+
+/* An app that lost its session asks whether the server is there by connecting to it, and logs in
+ * when somebody takes the connection. So this door is open only while the computer can be reached.
+ * The port stays taken meanwhile, or another program here could get the app's password: it is
+ * shared only from just before listen() until shutdown(), and a port that listens is safe. */
+static void door_set(program* p, int open)
+{
+	if ((p->door < 0) || (p->doorOpen == open))
+		return;
+	const int rc = port_shared(p->door, open) != 0 ? -1
+	               : open                          ? listen(p->door, 8)
+	                                               : shutdown(p->door, SHUT_RDWR);
+	if (rc != 0)
+	{
+		if (!p->doorFailed)
+			say("the app's TCP port: %s", strerror(errno));
+		(void)port_shared(p->door, 0);
+		p->doorFailed = 1;
+		return;
+	}
+	p->doorFailed = 0;
+	p->doorOpen = open;
 }
 
 static void device_line_end(program* p, uint64_t now)
@@ -1242,6 +1385,8 @@ static void device_line_end(program* p, uint64_t now)
 	}
 	hub_line_free(p->line);
 	p->line = NULL;
+	p->ready = 0;
+	door_set(p, 0);
 	p->again = now + again;
 }
 
@@ -1369,10 +1514,13 @@ static void read_road(program* p, const hubCalls* calls)
 		if (p->role == HUB_NONE)
 			hub_road(p, calls, &from, fromLen, data, (size_t)n, now);
 		else if (p->line && same_address(&from, &p->hubAddr) &&
-		         hub_line_owns(p->line, data, (size_t)n) &&
-		         (hub_line_read(p->line, (const struct sockaddr*)&from, fromLen, data, (size_t)n,
-		                        now) != 0))
-			device_line_end(p, now);
+		         hub_line_owns(p->line, data, (size_t)n))
+		{
+			p->heard = now;
+			if (hub_line_read(p->line, (const struct sockaddr*)&from, fromLen, data, (size_t)n,
+			                  now) != 0)
+				device_line_end(p, now);
+		}
 	}
 }
 
@@ -1389,6 +1537,8 @@ static void read_inside(program* p, deviceFlow* f)
 		{
 			if ((errno == EAGAIN) || (errno == EWOULDBLOCK))
 				return;
+			if (f && (errno == ECONNREFUSED))
+				server_doubt(p);
 			continue;
 		}
 		const uint64_t now = hub_now();
@@ -1411,7 +1561,12 @@ static uint64_t service(program* p, const hubCalls* calls)
 	if (p->role == HUB_NONE)
 	{
 		if (now >= p->look)
+		{
 			hub_look(p, now);
+			p->news = 1; /* silence is no event */
+		}
+		if (p->news)
+			hub_tell(p);
 		for (int x = 0; x < LINES; x++)
 		{
 			member* m = &p->members[x];
@@ -1435,6 +1590,8 @@ static uint64_t service(program* p, const hubCalls* calls)
 		return p->more ? now : due;
 	}
 
+	if ((p->role == HUB_COMPUTER) && !p->once)
+		server_ask(p, now);
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 	{
 		if (p->mine[x].used && (now > p->mine[x].last) && (now - p->mine[x].last > FLOW_IDLE))
@@ -1472,6 +1629,7 @@ static uint64_t service(program* p, const hubCalls* calls)
 		device_line_end(p, now);
 		return p->again;
 	}
+	door_set(p, p->welcome && p->ready && (now - p->heard < QUIET));
 	if (hub_line_open(p->line) && !p->opened)
 		p->opened = now;
 	if (p->opened && !p->unfit && (now - p->opened > FIT_TIME) && !hub_line_fits(p->line))
@@ -1507,9 +1665,9 @@ static void run(program* p)
 			(void)fprintf(stderr, "No hub answers there.\n");
 			break;
 		}
-		struct pollfd fds[3 + DEVICE_FLOWS + HUB_PIPES];
-		deviceFlow* whose[3 + DEVICE_FLOWS + HUB_PIPES] = { NULL };
-		deviceTcp* tcp[3 + DEVICE_FLOWS + HUB_PIPES] = { NULL };
+		struct pollfd fds[4 + DEVICE_FLOWS + HUB_PIPES];
+		deviceFlow* whose[4 + DEVICE_FLOWS + HUB_PIPES] = { NULL };
+		deviceTcp* tcp[4 + DEVICE_FLOWS + HUB_PIPES] = { NULL };
 		nfds_t n = 0;
 		fds[n++] = (struct pollfd){ .fd = p->road, .events = POLLIN };
 		if (p->role == HUB_APP)
@@ -1522,10 +1680,16 @@ static void run(program* p)
 			fds[n++] = (struct pollfd){ .fd = p->mine[x].sock, .events = POLLIN };
 		}
 		nfds_t door = 0;
-		if (p->role == HUB_APP)
+		if (p->doorOpen)
 		{
 			door = n;
 			fds[n++] = (struct pollfd){ .fd = p->door, .events = POLLIN };
+		}
+		nfds_t ask = 0;
+		if (p->serverAsk >= 0)
+		{
+			ask = n;
+			fds[n++] = (struct pollfd){ .fd = p->serverAsk, .events = POLLOUT };
 		}
 		for (size_t x = 0; (p->role != HUB_NONE) && (x < HUB_PIPES); x++)
 		{
@@ -1549,6 +1713,8 @@ static void run(program* p)
 				tcp_serve(tcp[x]);
 			else if (door && (x == door))
 				tcp_accept(p);
+			else if (ask && (x == ask))
+				server_answers(p);
 			else
 				read_inside(p, whose[x]);
 		}
@@ -1686,7 +1852,7 @@ int main(int argc, char* argv[])
 	char crt[512];
 	p.queueLimit = 20 * MS;
 	p.pipeWindow = HUB_PIPE_WINDOW;
-	p.road = p.inside = p.door = -1;
+	p.road = p.inside = p.door = p.serverAsk = -1;
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 		p.mine[x].sock = -1;
 	for (size_t x = 0; x < HUB_PIPES; x++)
@@ -1851,12 +2017,10 @@ int main(int argc, char* argv[])
 			perror("the app's port");
 			return 1;
 		}
-		const int one = 1;
 		p.door = tcp_socket(AF_INET);
-		if ((p.door < 0) ||
-		    (setsockopt(p.door, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0) ||
+		if ((p.door < 0) || (port_shared(p.door, 1) != 0) ||
 		    (bind(p.door, (const struct sockaddr*)&inside, insideLen) != 0) ||
-		    (listen(p.door, 8) != 0))
+		    (port_shared(p.door, 0) != 0))
 		{
 			perror("the app's TCP port");
 			return 1;
@@ -1881,6 +2045,8 @@ int main(int argc, char* argv[])
 	}
 	if (p.door >= 0)
 		(void)close(p.door);
+	if (p.serverAsk >= 0)
+		(void)close(p.serverAsk);
 	hub_seal_tls_free(p.seal);
 	if (p.line)
 		hub_line_close(p.line, now);
