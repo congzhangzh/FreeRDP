@@ -69,6 +69,14 @@ so the next connection finds the same desktop. It ends when the user logs out
 in it, or with `systemctl stop freerdp-sesman-gnome-<user>` (`freerdp-sesman-plasma-<user>`,
 `freerdp-sesman-sway-<user>`).
 
+Without a graphics card Mesa's llvmpipe draws the desktop. For a headless GNOME the session manager
+sets `LP_NUM_THREADS=0`: llvmpipe then draws in GNOME Shell's own thread and not in one per CPU,
+because those can write into memory that is freed already and crash GNOME Shell. Programs started
+in that desktop get the variable too. A value the user has set (`/etc/environment`,
+`~/.config/environment.d`, their login shell) stays, e.g. `LP_NUM_THREADS=8`. The first lines of
+`journalctl -u freerdp-sesman-gnome-<user>` say which one it is. With a graphics card it changes
+nothing.
+
 A desktop that is logged off needs a moment to end, and the user can be back before that (from
 another device, for one). The session manager then waits up to 5 seconds for its end and starts
 the next one. A shadow server started for the desktop that ends is given up at once and does

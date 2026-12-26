@@ -24,6 +24,7 @@ add_executable(
                  ../shadow_bind.c ../shadow_bind.h sesman_prestart.c sesman_prestart.h sesman_brake.c
                  sesman_brake.h sesman_start.c
                  sesman_start.h sesman_process.c sesman_process.h sesman_relay.c sesman_relay.h
+                 sesman_llvmpipe.h
 )
 # --udp: FreeRDP's UDP listener in the session manager, relaying each tunnel to the user's
 # shadow server (WITH_SHADOW_SESMAN_UDP, set in ../CMakeLists.txt: a static build only)

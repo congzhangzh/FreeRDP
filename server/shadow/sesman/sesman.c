@@ -67,6 +67,7 @@
 #include "sesman_bind.h"
 #include "sesman_brake.h"
 #include "sesman_env.h"
+#include "sesman_llvmpipe.h"
 #include "sesman_peer.h"
 #include "sesman_prestart.h"
 #include "sesman_process.h"
@@ -104,8 +105,10 @@
 #define GNOME_SESSION "/usr/bin/gnome-session"
 #define RUN_DIR "/run/freerdp-sesman" /* ours, root's */
 #define AUTOSTART_ROOT RUN_DIR
-#define START_SESSION \
+#define START_SESSION     \
+	SESMAN_LLVMPIPE_SHELL \
 	"systemctl --user mask --runtime --quiet gnome-software.service; exec " GNOME_SESSION
+#define START_SHELL SESMAN_LLVMPIPE_SHELL "exec gnome-shell --headless"
 #define USER_MAX 64
 #ifndef SESMAN_SHADOW
 #define SESMAN_SHADOW "freerdp-shadow-cli"
@@ -702,9 +705,9 @@ static bool start_headless(const Config* cfg, const struct passwd* pw)
 		                   "--setenv=XDG_SESSION_DESKTOP=gnome",
 		                   "--setenv=DESKTOP_SESSION=gnome",
 		                   "--setenv=XDG_CONFIG_DIRS=" AUTOSTART_ROOT "/xdg:/etc/xdg",
-		                   session ? "/bin/sh" : "gnome-shell",
-		                   session ? "-c" : "--headless",
-		                   session ? START_SESSION : NULL,
+		                   "/bin/sh",
+		                   "-c",
+		                   session ? START_SESSION : START_SHELL,
 		                   NULL };
 	char* startPipewire[] = {
 		"systemctl",           machine, "--user", "start", "pipewire.socket", "pipewire.service",
