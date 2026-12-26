@@ -2953,6 +2953,46 @@ static void mutter_log_ei_device(const char* what, struct ei_device* dev)
  * seat's devices: neither a release nor another press on the new device brings it up. Closing the
  * libei connection does, GNOME then releases what all of its devices hold. */
 
+/* Under eiLock: an event waits outside ei_dispatch: what was sent last could not be sent, and libei
+ * closed the connection within that call. Nothing else of libei's tells. (While the events are
+ * processed others may wait too.) */
+WINPR_ATTR_NODISCARD
+static BOOL mutter_ei_closed(const mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	struct ei_event* e = ei_peek_event(mutter->ei);
+	const BOOL closed = (e != nullptr);
+	ei_event_unref(e);
+	return closed;
+}
+
+/* Under eiLock: GNOME is asked to say when it has the releases sent so far. Not over a connection
+ * that just closed: libei's other calls do nothing then, its ei_ping() reads a null pointer. While
+ * other events wait it is not asked yet, mutter_process_ei_events() does it after them. */
+static void mutter_ask_releases(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+#if defined(WITH_LIBEI_PING)
+	mutterRelease* releases[] = { &mutter->keyRelease, &mutter->buttonRelease };
+	for (size_t i = 0; i < ARRAYSIZE(releases); i++)
+	{
+		if (!releases[i]->ask)
+			continue;
+		if (!mutter->ei || mutter->inputGone || mutter_ei_closed(mutter))
+			return;
+		struct ei_ping* ping = ei_new_ping(mutter->ei);
+		if (!ping)
+			return;
+		releases[i]->ask = FALSE;
+		releases[i]->ping = ei_ping_get_id(ping);
+		ei_ping(ping);
+		ei_ping_unref(ping);
+	}
+#endif
+}
+
 /* under eiLock: GNOME gets a release, and is asked to say when it has it */
 static void mutter_confirm_release(mutterShadowSubsystem* mutter, mutterRelease* release)
 {
@@ -2960,14 +3000,9 @@ static void mutter_confirm_release(mutterShadowSubsystem* mutter, mutterRelease*
 	WINPR_ASSERT(release);
 
 	release->at = GetTickCount64();
-#if defined(WITH_LIBEI_PING)
-	struct ei_ping* ping = ei_new_ping(mutter->ei);
-	if (!ping)
-		return;
-	release->ping = ei_ping_get_id(ping);
-	ei_ping(ping);
-	ei_ping_unref(ping);
-#endif
+	release->ping = 0; /* an older answer says nothing about this release */
+	release->ask = TRUE;
+	mutter_ask_releases(mutter);
 }
 
 static BOOL mutter_release_waits(const mutterRelease* release)
@@ -3093,8 +3128,8 @@ static void mutter_input_forget_held(mutterShadowSubsystem* mutter)
 	ZeroMemory(mutter->keysLate, sizeof(mutter->keysLate));
 	mutter->pointerButtons = 0;
 	mutter->buttonsLate = 0;
-	mutter->keyRelease.at = 0;
-	mutter->buttonRelease.at = 0;
+	ZeroMemory(&mutter->keyRelease, sizeof(mutter->keyRelease));
+	ZeroMemory(&mutter->buttonRelease, sizeof(mutter->buttonRelease));
 }
 
 static BOOL mutter_key_is_modifier(uint32_t code)
@@ -3292,6 +3327,7 @@ static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 		}
 		ei_event_unref(e);
 	}
+	mutter_ask_releases(mutter);
 }
 
 /* under eiLock */
@@ -3417,16 +3453,10 @@ static void mutter_input_unlock(mutterShadowSubsystem* mutter)
 {
 	WINPR_ASSERT(mutter);
 
-	/* an event outside ei_dispatch: libei just closed the connection. Nothing on its fd tells
-	 * the subsystem thread, which may sleep for a second */
-	BOOL gone = FALSE;
-	if (mutter->ei && !mutter->inputGone)
-	{
-		struct ei_event* e = ei_peek_event(mutter->ei);
-		gone = (e != nullptr);
-		ei_event_unref(e);
-		mutter->inputGone = gone;
-	}
+	/* nothing on libei's fd tells the subsystem thread, which may sleep for a second */
+	const BOOL gone = mutter->ei && !mutter->inputGone && mutter_ei_closed(mutter);
+	if (gone)
+		mutter->inputGone = TRUE;
 	LeaveCriticalSection(&mutter->eiLock);
 	if (gone && !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_INPUT_GONE,
 	                               nullptr, nullptr))

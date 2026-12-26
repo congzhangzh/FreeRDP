@@ -44,6 +44,7 @@ typedef struct
 {
 	UINT64 at;
 	uint64_t ping;
+	BOOL ask; /* GNOME is still to be asked */
 } mutterRelease;
 typedef struct mutter_output mutterOutput;
 

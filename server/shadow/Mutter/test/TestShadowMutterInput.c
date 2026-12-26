@@ -74,6 +74,11 @@ static size_t sentCount = 0;
 static int pointerMoves = 0;
 static int emptyScrolls = 0;
 static int realScrolls = 0;
+/* GNOME hangs up: the next key or button cannot be sent, and libei closes the connection */
+static BOOL hangsUp = FALSE;
+static int closedConnection = 0;
+static int pingsAfterEnd = 0; /* libei reads a null pointer then */
+static int pings = 0;
 
 static void tell(int connection, enum ei_event_type type, struct ei_device* device, UINT64 delay,
                  uint64_t ping)
@@ -183,9 +188,11 @@ struct ei_event* ei_get_event(struct ei* ei)
 	return next_event(ei);
 }
 
-struct ei_event* ei_peek_event(WINPR_ATTR_UNUSED struct ei* ei)
+/* it stays in the queue, whoever looks at it (ei_event_unref) */
+static struct ei_event peeked;
+struct ei_event* ei_peek_event(struct ei* ei)
 {
-	return nullptr;
+	return next_event(ei) ? &peeked : nullptr;
 }
 
 struct ei_event* ei_event_unref(struct ei_event* event)
@@ -234,6 +241,12 @@ uint64_t ei_ping_get_id(struct ei_ping* ping)
 
 void ei_ping(struct ei_ping* ping)
 {
+	pings++;
+	if (connections == closedConnection)
+	{
+		pingsAfterEnd++;
+		return;
+	}
 	tell(connections, EI_EVENT_PONG, nullptr, 5, ping->id);
 }
 
@@ -268,13 +281,30 @@ struct ei_device* ei_device_unref(WINPR_ATTR_UNUSED struct ei_device* device)
 	return nullptr;
 }
 
+/* as libei's: nothing goes out, and the end is in the queue before the call returns */
+static BOOL is_closed(const struct ei_device* device)
+{
+	if (device->connection == closedConnection)
+		return TRUE;
+	if (!hangsUp)
+		return FALSE;
+	hangsUp = FALSE;
+	closedConnection = device->connection;
+	tell(device->connection, EI_EVENT_DISCONNECT, nullptr, 0, 0);
+	return TRUE;
+}
+
 void ei_device_button_button(struct ei_device* device, uint32_t button, bool is_press)
 {
+	if (is_closed(device))
+		return;
 	note(device, button, is_press);
 }
 
 void ei_device_keyboard_key(struct ei_device* device, uint32_t keycode, bool is_press)
 {
+	if (is_closed(device))
+		return;
 	note(device, keycode, is_press);
 }
 
@@ -665,6 +695,40 @@ static void test_wake(void)
 	stop();
 }
 
+/* GNOME ends the connection just as a key or a button goes up */
+static void test_hangs_up(BOOL key)
+{
+	if (!start())
+	{
+		check("start", FALSE);
+		return;
+	}
+	pingsAfterEnd = pings = 0;
+	if (key)
+		ctrl(TRUE);
+	else
+		button(TRUE);
+	const int first = connections;
+	EnterCriticalSection(&gnomeLock);
+	hangsUp = TRUE;
+	LeaveCriticalSection(&gnomeLock);
+	if (key)
+		ctrl(FALSE);
+	else
+		button(FALSE);
+	check("GNOME is not asked over a connection that closed", pingsAfterEnd == 0);
+	for (int i = 0; (i < 400) && ((connections == first) || !ready()); i++)
+		Sleep(5);
+	check("the input is connected again", (connections > first) && ready() && nothing_held());
+	ctrl(TRUE);
+	ctrl(FALSE);
+	check("and works, with a question for the release", pings == 1);
+	for (int i = 0; (i < 40) && !nothing_held(); i++)
+		Sleep(5);
+	check("which GNOME answers", nothing_held() && (pingsAfterEnd == 0));
+	stop();
+}
+
 int TestShadowMutterInput(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	busFd = eventfd(0, EFD_CLOEXEC);
@@ -681,6 +745,12 @@ int TestShadowMutterInput(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* ar
 	test_refused();
 	(void)printf("GNOME pauses the devices\n");
 	test_paused();
+#if defined(WITH_LIBEI_PING)
+	(void)printf("GNOME hangs up as a key goes up\n");
+	test_hangs_up(TRUE);
+	(void)printf("GNOME hangs up as a button goes up\n");
+	test_hangs_up(FALSE);
+#endif
 
 	DeleteCriticalSection(&gnomeLock);
 	close(busFd);
