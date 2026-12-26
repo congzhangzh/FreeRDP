@@ -120,6 +120,18 @@ else()
   set(WITH_SHADOW_SESMAN_UDP OFF)
 endif()
 
+# the line of a client behind the session manager (sesman/sesman_life.h), read with libfreerdp's
+# own freerdp_tcp_get_life(): only a static build links it
+if(WITH_SHADOW_SESMAN AND NOT BUILD_SHARED_LIBS)
+  set(WITH_SHADOW_SESMAN_LIFE ON)
+  list(APPEND SRCS shadow_sesman_life.c shadow_sesman_life.h sesman/sesman_life.c sesman/sesman_life.h)
+else()
+  set(WITH_SHADOW_SESMAN_LIFE OFF)
+endif()
+if(WITH_SHADOW_SESMAN_UDP OR WITH_SHADOW_SESMAN_LIFE)
+  list(APPEND SRCS sesman/sesman_fd.c sesman/sesman_fd.h)
+endif()
+
 if(WITH_RDTK)
   if(NOT FREERDP_UNIFIED_BUILD)
     find_package(rdtk 0 REQUIRED)
@@ -193,6 +205,9 @@ endif()
 
 if(WITH_SHADOW_SESMAN_UDP)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_SESMAN_UDP)
+endif()
+if(WITH_SHADOW_SESMAN_LIFE)
+  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_SESMAN_LIFE)
 endif()
 if(WITH_RDTK)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_RDTK)

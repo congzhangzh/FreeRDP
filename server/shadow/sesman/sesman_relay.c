@@ -28,6 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "sesman_life.h"
 #include "sesman_peer.h"
 #include "sesman_relay.h"
 
@@ -60,6 +61,13 @@ typedef struct
 	size_t end;
 	uint64_t since; /* when the oldest waiting bytes came or last moved, 0 when none wait */
 } RelayBuffer;
+
+typedef struct
+{
+	int fd; /* our end of the pair, -1 without one or once it was answered */
+	uid_t uid;
+	bool given;
+} RelayLife;
 
 static uint64_t now_ms(void)
 {
@@ -198,9 +206,23 @@ static void relay_side_ended(int x, const int fds[2], RelayBuffer in[2])
 		relay_finish(fds[0], fds[1], &in[1]);
 }
 
+/* The shadow server asks for the client's socket, or lets go of the pair without: once, and it
+ * needs no other try. Whether it was given. */
+static bool relay_life_answer(RelayLife* life, int client)
+{
+	const SesmanLifeAnswer answer = sesman_life_answer(life->fd, client, life->uid);
+	(void)close(life->fd);
+	life->fd = -1;
+	if (answer == SESMAN_LIFE_CLOSED)
+		logmsg("the shadow server did not ask for the client's line");
+	else if (answer == SESMAN_LIFE_REFUSED)
+		logmsg("the shadow server did not get the client's line: not its question, or no TCP");
+	return answer == SESMAN_LIFE_GIVEN;
+}
+
 /* a: the client, b: the shadow server, its process peer (watched when watch; pidfd -1 without
  * one) */
-static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
+static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd, RelayLife* life)
 {
 	/* in[x] holds what fds[x] sent, for fds[1 - x]; one connection per process */
 	static RelayBuffer in[2];
@@ -211,7 +233,10 @@ static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
 
 	for (;;)
 	{
-		struct pollfd p[3] = { { .fd = a }, { .fd = b }, { .fd = pidfd, .events = POLLIN } };
+		struct pollfd p[4] = { { .fd = a },
+			                   { .fd = b },
+			                   { .fd = pidfd, .events = POLLIN },
+			                   { .fd = life->fd, .events = POLLIN } };
 		for (int x = 0; x < 2; x++)
 		{
 			if (in[x].end < RELAY_BUF)
@@ -220,9 +245,12 @@ static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
 				p[x].events |= POLLOUT;
 		}
 
-		const int rc = poll(p, 3, (int)PEER_CHECK_MS);
+		const int rc = poll(p, 4, (int)PEER_CHECK_MS);
 		if ((rc < 0) && (errno != EINTR))
 			return;
+
+		if ((rc > 0) && (life->fd >= 0) && (p[3].revents != 0))
+			life->given = relay_life_answer(life, a);
 
 		const uint64_t now = now_ms();
 		if (watch && (exited == 0) &&
@@ -307,16 +335,29 @@ static void relay_loop(int a, int b, pid_t peer, bool watch, int pidfd)
 	}
 }
 
+void sesman_relay_life(int client, int shadow, pid_t peer, int fd, uid_t uid, SesmanRelayLog log)
+{
+	RelayLife life = { .fd = fd, .uid = uid, .given = false };
+
+	logmsg = log;
+	if (set_nonblocking(client) && set_nonblocking(shadow))
+	{
+		/* nobody to watch: a server in a PID namespace we cannot see, a /proc that hides it */
+		const bool watch = (peer > 0) && (sesman_peer_state(NULL, peer) != SESMAN_PEER_GONE);
+		const int pidfd = watch ? pidfd_of(peer) : -1;
+		relay_loop(client, shadow, peer, watch, pidfd, &life);
+		if (pidfd >= 0)
+			close(pidfd);
+	}
+	if (life.fd >= 0)
+		close(life.fd);
+	/* the shadow server holds the client's socket too (one that writes its core dump, for
+	 * minutes): the caller's close() alone would not end the connection */
+	if (life.given)
+		(void)shutdown(client, SHUT_RDWR);
+}
+
 void sesman_relay(int client, int shadow, pid_t peer, SesmanRelayLog log)
 {
-	logmsg = log;
-	if (!set_nonblocking(client) || !set_nonblocking(shadow))
-		return;
-
-	/* nobody to watch: a server in a PID namespace we cannot see, a /proc that hides it */
-	const bool watch = (peer > 0) && (sesman_peer_state(NULL, peer) != SESMAN_PEER_GONE);
-	const int pidfd = watch ? pidfd_of(peer) : -1;
-	relay_loop(client, shadow, peer, watch, pidfd);
-	if (pidfd >= 0)
-		close(pidfd);
+	sesman_relay_life(client, shadow, peer, -1, 0, log);
 }

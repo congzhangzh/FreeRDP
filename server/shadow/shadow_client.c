@@ -43,6 +43,9 @@
 #include <unistd.h>
 #include "shadow_sesman_udp.h"
 #endif
+#if defined(WITH_SHADOW_SESMAN_LIFE)
+#include "shadow_sesman_life.h"
+#endif
 
 #include <winpr/winsock.h>
 #if !defined(_WIN32)
@@ -475,6 +478,9 @@ static void shadow_client_context_free(freerdp_peer* peer, rdpContext* context)
 		(void)close(client->sesmanUdpCtl); /* the session manager drops its relay */
 #endif
 	client->sesmanUdpCtl = -1;
+#if defined(WITH_SHADOW_SESMAN_LIFE)
+	shadow_sesman_life_free(client); /* a connection that ended before its loop */
+#endif
 
 	/* Clear queued messages and free resource */
 	MessageQueue_Free(client->MsgQueue);
@@ -1401,6 +1407,9 @@ static BOOL shadow_client_activate(freerdp_peer* peer)
 	shadow_client_hold_channels(client, FALSE);
 	client->activated = TRUE;
 	client->inLobby = !(client->mayView);
+#if defined(WITH_SHADOW_SESMAN_LIFE)
+	shadow_sesman_life_ask(client);
+#endif
 
 	if (shadow_encoder_reset(client->encoder) < 0)
 	{
@@ -5608,6 +5617,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	peer->Logon = shadow_client_logon;
 	shadow_input_register_callbacks(peer->context->input);
 
+#if defined(WITH_SHADOW_SESMAN_LIFE)
+	shadow_sesman_life_take(client);
+#endif
 	rc = peer->Initialize(peer);
 	if (!rc)
 		goto out;
@@ -6143,6 +6155,9 @@ fail:
 	shadow_client_input_thread_stop(&inputThread);
 	/* no input comes any more, and it reads the connection's signs of life */
 	shadow_input_watch_stop(client);
+#if defined(WITH_SHADOW_SESMAN_LIFE)
+	shadow_sesman_life_free(client);
+#endif
 	shadow_client_frame_copy_free(&frameCopy);
 
 	/* The sound thread uses the channels: stop it first */

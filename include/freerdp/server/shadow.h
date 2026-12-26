@@ -272,6 +272,10 @@ extern "C"
 		 *  without that
 		 *  @since version 3.36.0 */
 		struct rdp_shadow_input_watch* inputWatch;
+		/** the signs of life of the client behind the session manager (shadow_sesman_life.c),
+		 *  nullptr without one
+		 *  @since version 3.36.0 */
+		struct rdp_shadow_sesman_life* sesmanLife;
 	};
 
 	/** Whether a subsystem can share all monitors (rdpShadowSubsystem::allMonitors): its capture

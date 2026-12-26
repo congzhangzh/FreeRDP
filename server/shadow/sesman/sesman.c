@@ -67,6 +67,7 @@
 #include "sesman_bind.h"
 #include "sesman_brake.h"
 #include "sesman_env.h"
+#include "sesman_life.h"
 #include "sesman_llvmpipe.h"
 #include "sesman_peer.h"
 #include "sesman_prestart.h"
@@ -1371,8 +1372,10 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 	(void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
 	logmsg("%s: %s -> the shadow server of their %s session", peer, pw.pw_name,
 	       desktop_name(desktop));
-	if (write_full(shadow, cr, len))
-		sesman_relay(client, shadow, peer_pid(shadow), logmsg);
+	int life = -1;
+	if (sesman_life_is_tcp(client) ? sesman_life_offer(shadow, cr, len, &life)
+	                               : write_full(shadow, cr, len))
+		sesman_relay_life(client, shadow, peer_pid(shadow), life, pw.pw_uid, logmsg);
 	close(shadow);
 	logmsg("%s: %s: closed", peer, pw.pw_name);
 }

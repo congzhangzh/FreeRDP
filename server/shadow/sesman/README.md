@@ -24,6 +24,10 @@ cookie, `Cookie: mstshash=<user>`. The session manager reads that packet and not
    `/run/user/<uid>/freerdp-sesman-shadow.sock`;
 4. hands it the packet, drops to the user and copies the bytes both ways.
 
+Once the client has logged in, the shadow server may ask for a second descriptor of the client's TCP
+socket. It only looks at it, to see whether the client's line is alive while a key is held down
+(`sesman_life.h`). An older shadow server doesn't ask, and an older session manager doesn't offer it.
+
 TLS and the login (PAM, the session's owner only) happen in the shadow server:
 the session manager never sees a password, and every client works (nothing is
 redirected).

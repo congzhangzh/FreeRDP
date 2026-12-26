@@ -28,6 +28,9 @@
 #include "shadow_autodetect.h"
 #include "shadow_held.h"
 #include "shadow_input.h"
+#if defined(WITH_SHADOW_SESMAN_LIFE)
+#include "shadow_sesman_life.h"
+#endif
 
 #define TAG SERVER_TAG("shadow.input")
 
@@ -207,8 +210,12 @@ static void shadow_input_watch_look(rdpShadowClient* client, shadowInputWatch* w
 	WINPR_ASSERT(watch);
 
 	shadowHeldSigns signs = WINPR_C_ARRAY_INIT;
-	const BOOL life =
-	    freerdp_get_life(&client->context, &signs.received, &signs.acked, &signs.waiting);
+	BOOL life = freerdp_get_life(&client->context, &signs.received, &signs.acked, &signs.waiting);
+#if defined(WITH_SHADOW_SESMAN_LIFE)
+	/* behind the session manager the connection is a Unix socket and says nothing */
+	if (!life)
+		life = shadow_sesman_life_get(client, &signs.received, &signs.acked, &signs.waiting);
+#endif
 	const UINT64 now = GetTickCount64();
 
 	EnterCriticalSection(&watch->lock);

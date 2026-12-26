@@ -30,4 +30,9 @@ typedef void (*SesmanRelayLog)(const char* fmt, ...);
  * buffers are static. */
 void sesman_relay(int client, int shadow, pid_t peer, SesmanRelayLog log);
 
+/* The same, and once the shadow server asks for it on life (sesman_life.h; -1: nothing was
+ * offered), it gets a descriptor of the client's socket, when it runs as uid. The client's
+ * connection is then shut down before this returns. Closes life. */
+void sesman_relay_life(int client, int shadow, pid_t peer, int life, uid_t uid, SesmanRelayLog log);
+
 #endif
