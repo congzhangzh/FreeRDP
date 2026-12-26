@@ -633,12 +633,17 @@ static int mutter_on_stream_added(sd_bus_message* msg, void* data,
 }
 
 WINPR_ATTR_NODISCARD
-static int mutter_on_closed(WINPR_ATTR_UNUSED sd_bus_message* msg, void* data,
-                            WINPR_ATTR_UNUSED sd_bus_error* err)
+static int mutter_on_closed(sd_bus_message* msg, void* data, WINPR_ATTR_UNUSED sd_bus_error* err)
 {
 	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)data;
 	WINPR_ASSERT(mutter);
 
+	const char* sender = sd_bus_message_get_sender(msg);
+	if (sender && !mutter->closed)
+	{
+		(void)_snprintf(mutter->closedBy, sizeof(mutter->closedBy), "%s", sender);
+		mutter->closedAt = GetTickCount64();
+	}
 	mutter->closed = TRUE;
 	return 0;
 }
@@ -5298,7 +5303,12 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 				WLog_WARN(TAG, "the GNOME session stopped the sharing (its user did, or GNOME "
 				               "Shell is ending): the server ends");
 			mutter->closedLogged = TRUE;
-			if (mutter->common.server)
+			/* GNOME's own word: mutter_shadow_end_reason() finds out whether its user meant it */
+			mutter->sharingClosed =
+			    !mutter->shellGone && !mutter->monitorGone && (mutter->closedBy[0] != '\0');
+			if (mutter->common.server && mutter->sharingClosed)
+				shadow_server_sharing_closed(mutter->common.server);
+			else if (mutter->common.server)
 				(void)SetEvent(mutter->common.server->StopEvent);
 		}
 
@@ -5601,12 +5611,36 @@ static int mutter_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	return 1;
 }
 
-/* the server ends: its user logged off, or no reason (the client connects again) */
+/* the server ends: its user logged off or stopped the sharing, or no reason (the client connects
+ * again) */
 WINPR_ATTR_NODISCARD
 static UINT32 mutter_shadow_end_reason(rdpShadowSubsystem* subsystem)
 {
 	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
 	WINPR_ASSERT(mutter);
+	if (session_end_bus_is_logoff(mutter->sessionEnd))
+		return ERRINFO_LOGOFF_BY_USER;
+	/* a server that is stopped asks GNOME nothing, not even when the sharing is closed just then:
+	 * its clients still wait for this answer with their sessions running */
+	if (!mutter->sharingClosed || (InterlockedCompareExchange(&mutter->common.server->endReason, 0,
+	                                                          0) != SHADOW_END_REASON_PENDING))
+		return ERRINFO_SUCCESS;
+
+	const SHARING_END end = { .gnome = mutter->closedBy,
+		                      .closedAt = mutter->closedAt,
+		                      .session = mutter->sessionEnd };
+	const char* doubt = sharing_end_doubt(&end);
+	const UINT64 took = GetTickCount64() - mutter->closedAt;
+	if (!doubt)
+	{
+		WLog_INFO(TAG, "the user stopped the sharing (sure after %" PRIu64 " ms)", took);
+		return ERRINFO_RPC_INITIATED_DISCONNECT_BY_USER;
+	}
+	WLog_INFO(TAG,
+	          "not sure that the user stopped the sharing (%s, after %" PRIu64
+	          " ms): the clients may connect again",
+	          doubt, took);
+	/* its word may have come meanwhile */
 	return session_end_bus_is_logoff(mutter->sessionEnd) ? ERRINFO_LOGOFF_BY_USER : ERRINFO_SUCCESS;
 }
 

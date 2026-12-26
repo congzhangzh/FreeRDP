@@ -21,6 +21,9 @@
 
 #include <freerdp/server/shadow.h>
 
+/** rdpShadowServer::endReason while the subsystem looks for the reason */
+#define SHADOW_END_REASON_PENDING (-1)
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -28,6 +31,11 @@ extern "C"
 
 	WINPR_ATTR_NODISCARD BOOL shadow_client_accepted(freerdp_listener* listener,
 	                                                 freerdp_peer* peer);
+
+	/** Nothing that any client sends reaches the desktop any more, and no sound goes out; before
+	 *  shadow_client_boardcast_quit(), which each client's thread sees after the frame it encodes
+	 */
+	void shadow_client_end_sessions(rdpShadowServer* server);
 
 	/** Tells the client's user something the session does not show (ASTATS_PDU_NOTICE, area
 	 *  ASTATS_NOTICE_*): now when its FreeRDP::Advanced::Stats channel is open, else when it

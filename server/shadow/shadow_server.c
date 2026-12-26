@@ -1638,6 +1638,14 @@ void shadow_server_desktop_ends(rdpShadowServer* server, BOOL ends)
 	free(away);
 }
 
+void shadow_server_sharing_closed(rdpShadowServer* server)
+{
+	if (!server)
+		return;
+	(void)InterlockedExchange(&server->sharingClosed, 1);
+	(void)SetEvent(server->StopEvent);
+}
+
 /* the server ends: its local socket goes for good, under the name it has now and no other */
 static void shadow_server_drop_socket(rdpShadowServer* server)
 {
@@ -1710,6 +1718,23 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 		}
 	}
 
+	/* The desktop closed the sharing, and why may take a few seconds to find out. Nobody sees or
+	 * types anything meanwhile: the clients' sessions end now, only their connections wait for the
+	 * reason. A login finds no server and waits for the next one, which can't start before this
+	 * one is gone (they are the same unit of the user's systemd). */
+	const BOOL closed = InterlockedCompareExchange(&server->sharingClosed, 0, 0) != 0;
+	if (closed)
+	{
+		(void)InterlockedExchange(&server->endReason, SHADOW_END_REASON_PENDING);
+		shadow_client_end_sessions(server);
+		const int ended = shadow_client_boardcast_quit(server, 0);
+		shadow_server_drop_socket(server);
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		shadow_sesman_udp_hold_quic(server, TRUE);
+#endif
+		WLog_INFO(TAG, "the desktop closed the sharing: %d session(s) end", ended);
+	}
+
 	/* The desktop's user logged off: the clients are told. Closing the listener ends every QUIC
 	 * connection, so that waits until they were told; nobody accepts a new client meanwhile. */
 	const UINT32 reason = shadow_subsystem_end_reason(server->subsystem);
@@ -1727,13 +1752,14 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 		/* no new client, and a QUIC client is told at once (CONNECTION_CLOSE) */
 		listener->Close(listener);
 		shadow_server_drop_socket(server);
+		(void)InterlockedExchange(&server->endReason, 0);
 	}
 
 	/* Signal to the clients that server is being stopped and wait for them to disconnect, with
 	 * the subsystem they use still there. One that hangs (a connection that takes nothing more)
 	 * does not keep the subsystem from ending: it locks an unlocked screen again and gives the
 	 * desktop its monitors back. */
-	const int clients = shadow_client_boardcast_quit(server, 0);
+	const int clients = closed ? 0 : shadow_client_boardcast_quit(server, 0);
 	if (clients > 0)
 		WLog_INFO(TAG, "the server stops: %d client(s) told to go", clients);
 	const BOOL gone = shadow_server_wait_clients(server, SHADOW_STOP_CLIENTS_MS);

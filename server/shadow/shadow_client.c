@@ -831,6 +831,8 @@ static BOOL shadow_send_desktop_resize(rdpShadowClient* client)
 #define SHADOW_REFUSED_LINGER_MS 3000
 /* the same when the server ends: it waits 1500 ms for its clients (SHADOW_STOP_CLIENTS_MS) */
 #define SHADOW_ENDED_LINGER_MS 1000
+/* for a reason that is still looked for: more than any subsystem takes */
+#define SHADOW_END_REASON_WAIT_MS 5000
 
 static int shadow_socket_error(void)
 {
@@ -882,6 +884,24 @@ static void shadow_client_refuse(rdpShadowClient* client, const char* reason)
 		WLog_WARN(TAG, "refusing a client: its thread could not be told");
 }
 
+/* The server ends: the reason, waited for while it is looked for (shadow_server_sharing_closed()).
+ * The session is over by now, nothing is read from the client or sent to it meanwhile. */
+WINPR_ATTR_NODISCARD
+static LONG shadow_client_wait_end_reason(rdpShadowServer* server)
+{
+	WINPR_ASSERT(server);
+	const UINT64 start = GetTickCount64();
+	LONG reason = 0;
+	while ((reason = InterlockedCompareExchange(&server->endReason, 0, 0)) ==
+	       SHADOW_END_REASON_PENDING)
+	{
+		if (GetTickCount64() - start >= SHADOW_END_REASON_WAIT_MS)
+			return 0;
+		Sleep(10);
+	}
+	return reason;
+}
+
 /* the client's thread, at the end of a session that is refused or whose server ends with a reason:
  * the reason code, then the disconnect sequence, so the client says why instead of reconnecting */
 static void shadow_client_send_end_reason(rdpShadowClient* client, freerdp_peer* peer)
@@ -889,9 +909,11 @@ static void shadow_client_send_end_reason(rdpShadowClient* client, freerdp_peer*
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
 	WINPR_ASSERT(peer);
-	const LONG ended = InterlockedCompareExchange(&client->server->endReason, 0, 0);
 	const BOOL refused = client->refusedReason[0] != '\0';
-	if ((!refused && (ended == 0)) || !peer->connected)
+	if (!peer->connected)
+		return;
+	const LONG ended = refused ? 0 : shadow_client_wait_end_reason(client->server);
+	if (!refused && (ended == 0))
 		return;
 	freerdp_set_error_info(peer->context->rdp, refused ? ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED
 	                                                   : WINPR_ASSERTING_INT_CAST(UINT32, ended));
@@ -6370,6 +6392,27 @@ int shadow_client_boardcast_msg(rdpShadowServer* server, void* context, UINT32 t
 	/* Release the reference for this function */
 	shadow_msg_out_release(&message);
 	return count;
+}
+
+void shadow_client_end_sessions(rdpShadowServer* server)
+{
+	WINPR_ASSERT(server);
+	WINPR_ASSERT(server->clients);
+
+	/* first: a client that asks for control from now on gets none, nor does one just accepted */
+	server->mayInteract = FALSE;
+
+	ArrayList_Lock(server->clients);
+	for (size_t index = 0; index < ArrayList_Count(server->clients); index++)
+	{
+		rdpShadowClient* client = (rdpShadowClient*)ArrayList_GetItem(server->clients, index);
+		/* a client's thread that encodes a frame ends after it: until then its input thread still
+		 * reads and its sound still goes out */
+		client->mayInteract = FALSE;
+		if (!MessageQueue_PostQuit(client->SoundQueue, 0))
+			WLog_WARN(TAG, "the sound of a client ends only with its session");
+	}
+	ArrayList_Unlock(server->clients);
 }
 
 int shadow_client_boardcast_quit(rdpShadowServer* server, int nExitCode)

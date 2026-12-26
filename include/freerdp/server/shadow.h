@@ -113,7 +113,8 @@ extern "C"
 
 	/** The server ends: the reason its clients are told (ERRINFO_*), which keeps them from
 	 *  connecting again. ERRINFO_SUCCESS: none, also when it can't be told. Not on the
-	 *  subsystem's thread, which still runs. @since version 3.36.0 */
+	 *  subsystem's thread, which still runs. The clients' sessions still run and wait for the
+	 *  answer, except after shadow_server_sharing_closed(). @since version 3.36.0 */
 	typedef UINT32 (*pfnShadowEndReason)(rdpShadowSubsystem* subsystem);
 
 	typedef BOOL (*pfnShadowSynchronizeEvent)(rdpShadowSubsystem* subsystem,
@@ -501,13 +502,17 @@ extern "C"
 #else
 	    UINT32 reservedAV2BitDepth;
 #endif
-		/** why the server ends, for its clients (pfnShadowEndReason), set once it does
+		/** why the server ends, for its clients (pfnShadowEndReason), set once it does; -1 while
+		 *  that is not known yet and they wait for it
 		 *  @since version 3.36.0 */
 		LONG endReason;
 		/** the server's local socket: 0 there is none (any more), 1 it has its name, 2 it has
 		 *  another one while the desktop ends (shadow_server_desktop_ends()); under lock
 		 *  @since version 3.36.0 */
 		UINT32 socketState;
+		/** the desktop closed the sharing (shadow_server_sharing_closed())
+		 *  @since version 3.36.0 */
+		LONG sharingClosed;
 	};
 
 	struct rdp_shadow_surface
@@ -842,6 +847,12 @@ extern "C"
 	 *  none, waits for the end and hands the login to the next desktop. The clients that are in
 	 *  stay. Any thread. @since version 3.36.0 */
 	FREERDP_API void shadow_server_desktop_ends(rdpShadowServer* server, BOOL ends);
+
+	/** A subsystem's desktop closed the sharing, so the server ends. The sessions of its clients
+	 *  end at once; only then the subsystem is asked for the reason (pfnShadowEndReason), which
+	 *  may take a few seconds here, and the clients are told. Any thread.
+	 *  @since version 3.36.0 */
+	FREERDP_API void shadow_server_sharing_closed(rdpShadowServer* server);
 
 	/** Waits until every client has taken the frame published last (at once when none is out);
 	 *  then the subsystem may write the surface again. @since version 3.34.0 */

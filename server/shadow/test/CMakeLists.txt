@@ -43,6 +43,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowQuality.c
     TestShadowLoginOrder.c
     TestShadowEndReason.c
+    TestShadowEndPending.c
     TestShadowEndSocket.c
     TestShadowControlLevel.c
 )

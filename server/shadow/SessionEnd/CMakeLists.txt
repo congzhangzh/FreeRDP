@@ -18,7 +18,8 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
 
-add_library(freerdp-shadow-session-end STATIC session_end.h session_end.c session_end_bus.c)
+add_library(freerdp-shadow-session-end STATIC session_end.h session_end.c session_end_bus.c sharing_end.h
+                                              sharing_end.c)
 set_target_properties(freerdp-shadow-session-end PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(freerdp-shadow-session-end PRIVATE PkgConfig::SYSTEMD)
 target_include_directories(freerdp-shadow-session-end INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
