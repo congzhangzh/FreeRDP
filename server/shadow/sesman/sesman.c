@@ -66,6 +66,7 @@
 
 #include "sesman_bind.h"
 #include "sesman_brake.h"
+#include "sesman_door.h"
 #include "sesman_env.h"
 #include "sesman_life.h"
 #include "sesman_llvmpipe.h"
@@ -80,6 +81,13 @@
 #if defined(WITH_SESMAN_QUIC)
 #include "sesman_key.h"
 #include "sesman_quic.h"
+#endif
+/* a server that waits for a login without a desktop (sesman_door.h) */
+#if defined(WITH_SHADOW_SESMAN_UDP) && defined(WITH_SESMAN_QUIC)
+#define WITH_SESMAN_DOOR
+#include <sys/eventfd.h>
+#include "sesman_door_cert.h"
+#include "sesman_door_rules.h"
 #endif
 
 #if defined(WITH_SHADOW_SESMAN_UDP)
@@ -1093,6 +1101,119 @@ static void watch_stop(void* context)
 	(void)sesman_process_output(argv, COMMAND_MS, text, sizeof(text));
 }
 
+/* What a server is told about the desktop it is for, in its environment or, when it waits at the
+ * door, on its control socket. 0; -1: cannot be told; SESMAN_START_NO_DESKTOP: it has ended */
+static int desktop_facts(const Config* cfg, Desktop desktop, ShadowWatch* watch,
+                         SesmanDoorDesktop* facts)
+{
+	const struct passwd* pw = watch->pw;
+	*facts = (SesmanDoorDesktop){ .kind = (desktop == DESKTOP_PLASMA) ? SESMAN_DOOR_PLASMA
+		                                  : (desktop == DESKTOP_SWAY) ? SESMAN_DOOR_SWAY
+		                                                              : SESMAN_DOOR_GNOME };
+	/* a headless GNOME of ours has no monitor: the shadow server adds its own,
+	 * which also lets the clients draw the cursor */
+	if ((desktop == DESKTOP_GNOME) && headless_is_ours(pw))
+		snprintf(facts->size, sizeof(facts->size), "%s", cfg->headlessSize);
+	/* KDE Plasma, sway: the KWin and wlroots subsystems find the compositor on its Wayland
+	 * socket (wlroots finds sway's IPC socket in the same runtime directory). A headless one of
+	 * ours follows the clients (its outputs are the server's); one the user started is mirrored,
+	 * its outputs as they are (FREERDP_SHADOW_HEADLESS unset) */
+	facts->headless = ((desktop == DESKTOP_PLASMA) && unit_is_active(PLASMA_UNIT, pw)) ||
+	                  ((desktop == DESKTOP_SWAY) && unit_is_active(SWAY_UNIT, pw));
+	if ((desktop != DESKTOP_PLASMA) && (desktop != DESKTOP_SWAY))
+		return 0;
+
+	const uint64_t end = sesman_brake_now() + DESKTOP_END_MS;
+	while (!wayland_socket(pw, facts->wayland, sizeof(facts->wayland)))
+	{
+		/* it starts, or was logged off */
+		if (!watch_desktop(watch))
+			return SESMAN_START_NO_DESKTOP;
+		if (sesman_brake_now() >= end)
+		{
+			logmsg("the %s of %s has no Wayland socket", desktop_name(desktop), pw->pw_name);
+			return -1;
+		}
+		(void)usleep(DESKTOP_LOOK_MS * 1000);
+	}
+	return 0;
+}
+
+/* The command that starts a user's shadow server in the user's systemd manager */
+typedef struct
+{
+	char ipc[160];
+	char virtualMonitor[64];
+	char headless[48];
+	char wayland[96];
+	char usbEnv[160];
+	char env[SESMAN_ENV_MAX][SESMAN_ENV_LEN];
+	char* argv[32 + 16 + SESMAN_ENV_MAX];
+} ShadowCommand;
+
+/* facts NULL: a server that waits at the door, its desktop is told later */
+static void shadow_command(const Config* cfg, char* machine, const char* path,
+                           const SesmanDoorDesktop* facts, ShadowCommand* command)
+{
+	char** argv = command->argv;
+	const int max = (int)(sizeof(command->argv) / sizeof(command->argv[0]));
+	int argc = 0;
+
+	/* its log goes to the journal: WinPR's journald appender when it has one,
+	 * else lines on stdout, which a pipe would buffer in blocks (stdbuf) */
+	argv[argc++] = "systemd-run";
+	argv[argc++] = machine;
+	argv[argc++] = "--user";
+	argv[argc++] = "--wait"; /* its end is seen, see sesman_start.h */
+	argv[argc++] = "--collect";
+	argv[argc++] = "--unit=" SHADOW_UNIT;
+	argv[argc++] = "--setenv=WLOG_APPENDER=journald";
+	/* USB from clients: the shadow server asks us to plug devices in (sesman_usb.h) */
+	(void)snprintf(command->usbEnv, sizeof(command->usbEnv),
+	               "--setenv=" SHADOW_USB_HELPER_ENV "=%s", cfg->usb ? cfg->usbSocket : "");
+	argv[argc++] = command->usbEnv;
+	if (facts)
+	{
+		(void)snprintf(command->virtualMonitor, sizeof(command->virtualMonitor),
+		               "--setenv=FREERDP_SHADOW_MUTTER_VIRTUAL=%s", facts->size);
+		argv[argc++] = command->virtualMonitor;
+		(void)snprintf(command->headless, sizeof(command->headless),
+		               "--setenv=FREERDP_SHADOW_HEADLESS=%s", facts->headless ? "1" : "");
+		argv[argc++] = command->headless;
+		if (facts->wayland[0])
+		{
+			(void)snprintf(command->wayland, sizeof(command->wayland),
+			               "--setenv=WAYLAND_DISPLAY=%s", facts->wayland);
+			argv[argc++] = command->wayland;
+		}
+	}
+	/* The encoders' settings of the shadow servers (shadow_server_encoder_defaults()): a
+	 * systemd-run unit starts from the user manager's environment, not from ours, so an admin's
+	 * Environment= on this service reaches them only this way. */
+	const size_t envCount = sesman_shadow_env(environ, command->env, SESMAN_ENV_MAX, env_dropped);
+	/* systemd-run's own options, before the command */
+	for (size_t x = 0; x < envCount; x++)
+		argv[argc++] = command->env[x];
+	argv[argc++] = "stdbuf";
+	argv[argc++] = "-oL";
+	argv[argc++] = "-eL";
+	argv[argc++] = (char*)cfg->shadow;
+	(void)snprintf(command->ipc, sizeof(command->ipc), "/ipc-socket:%s", path);
+	argv[argc++] = command->ipc;
+	argv[argc++] = "/sec:tls";
+	if (cfg->udp)
+		argv[argc++] = "/multitransport";
+	if (cfg->quic[0])
+		argv[argc++] = (char*)cfg->quic;
+	if (cfg->quicAddress[0])
+		argv[argc++] = (char*)cfg->quicAddress;
+	if (!facts)
+		argv[argc++] = "/sesman-door";
+	for (int x = 0; (x < cfg->shadowArgCount) && (argc < max - 1); x++)
+		argv[argc++] = cfg->shadowArgs[x];
+	argv[argc] = NULL;
+}
+
 /* The socket of the user's shadow server, which is started when there is none; pid is the desktop's
  * compositor. -1: no server; SESMAN_START_NO_DESKTOP: that desktop has ended meanwhile */
 static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop desktop, pid_t pid)
@@ -1132,85 +1253,12 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 			logmsg("could not stop the old shadow server of %s", pw->pw_name);
 	}
 
-	char ipc[160];
-	char virtualMonitor[64];
-	snprintf(ipc, sizeof(ipc), "/ipc-socket:%s", path);
-	/* a headless GNOME of ours has no monitor: the shadow server adds its own,
-	 * which also lets the clients draw the cursor */
-	snprintf(virtualMonitor, sizeof(virtualMonitor), "--setenv=FREERDP_SHADOW_MUTTER_VIRTUAL=%s",
-	         ((desktop == DESKTOP_GNOME) && headless_is_ours(pw)) ? cfg->headlessSize : "");
-	/* KDE Plasma, sway: the KWin and wlroots subsystems find the compositor on its Wayland
-	 * socket (wlroots finds sway's IPC socket in the same runtime directory). A headless one of
-	 * ours follows the clients (its outputs are the server's); one the user started is mirrored,
-	 * its outputs as they are (FREERDP_SHADOW_HEADLESS unset) */
-	char headless[48] = { 0 };
-	const bool ours = ((desktop == DESKTOP_PLASMA) && unit_is_active(PLASMA_UNIT, pw)) ||
-	                  ((desktop == DESKTOP_SWAY) && unit_is_active(SWAY_UNIT, pw));
-	snprintf(headless, sizeof(headless), "--setenv=FREERDP_SHADOW_HEADLESS=%s", ours ? "1" : "");
-	char wayland[96] = { 0 };
-	if ((desktop == DESKTOP_PLASMA) || (desktop == DESKTOP_SWAY))
-	{
-		char socketName[64];
-		const uint64_t end = sesman_brake_now() + DESKTOP_END_MS;
-		while (!wayland_socket(pw, socketName, sizeof(socketName)))
-		{
-			/* it starts, or was logged off */
-			if (!watch_desktop(&watch))
-				return SESMAN_START_NO_DESKTOP;
-			if (sesman_brake_now() >= end)
-			{
-				logmsg("the %s of %s has no Wayland socket", desktop_name(desktop), pw->pw_name);
-				return -1;
-			}
-			(void)usleep(DESKTOP_LOOK_MS * 1000);
-		}
-		snprintf(wayland, sizeof(wayland), "--setenv=WAYLAND_DISPLAY=%s", socketName);
-	}
-
-	/* its log goes to the journal: WinPR's journald appender when it has one,
-	 * else lines on stdout, which a pipe would buffer in blocks (stdbuf) */
-	/* The encoders' settings of the shadow servers (shadow_server_encoder_defaults()): a
-	 * systemd-run unit starts from the user manager's environment, not from ours, so an admin's
-	 * Environment= on this service reaches them only this way. */
-	char env[SESMAN_ENV_MAX][SESMAN_ENV_LEN];
-	const size_t envCount = sesman_shadow_env(environ, env, SESMAN_ENV_MAX, env_dropped);
-
-	/* USB from clients: the shadow server asks us to plug devices in (sesman_usb.h) */
-	char usbEnv[160];
-	(void)snprintf(usbEnv, sizeof(usbEnv), "--setenv=" SHADOW_USB_HELPER_ENV "=%s",
-	               cfg->usb ? cfg->usbSocket : "");
-	char* argv[32 + 16 + SESMAN_ENV_MAX] = { "systemd-run",
-		                                     machine,
-		                                     "--user",
-		                                     "--wait", /* its end is seen, see sesman_start.h */
-		                                     "--collect",
-		                                     "--unit=" SHADOW_UNIT,
-		                                     "--setenv=WLOG_APPENDER=journald",
-		                                     usbEnv,
-		                                     virtualMonitor };
-	int argc = 9;
-	argv[argc++] = headless;
-	if (wayland[0])
-		argv[argc++] = wayland;
-	/* systemd-run's own options, before the command */
-	for (size_t x = 0; x < envCount; x++)
-		argv[argc++] = env[x];
-	argv[argc++] = "stdbuf";
-	argv[argc++] = "-oL";
-	argv[argc++] = "-eL";
-	argv[argc++] = (char*)cfg->shadow;
-	argv[argc++] = ipc;
-	argv[argc++] = "/sec:tls";
-	if (cfg->udp)
-		argv[argc++] = "/multitransport";
-	if (cfg->quic[0])
-		argv[argc++] = (char*)cfg->quic;
-	if (cfg->quicAddress[0])
-		argv[argc++] = (char*)cfg->quicAddress;
-	for (int x = 0; (x < cfg->shadowArgCount) && (argc < (int)(sizeof(argv) / sizeof(argv[0])) - 1);
-	     x++)
-		argv[argc++] = cfg->shadowArgs[x];
-	argv[argc] = NULL;
+	SesmanDoorDesktop facts;
+	const int told = desktop_facts(cfg, desktop, &watch, &facts);
+	if (told != 0)
+		return told;
+	ShadowCommand command;
+	shadow_command(cfg, machine, path, &facts, &command);
 
 	logmsg("starting the shadow server for %s", pw->pw_name);
 	char reason[256];
@@ -1220,8 +1268,8 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	const SesmanStartWatch look = {
 		.desktop = watch_desktop, .unit = watch_unit, .stop = watch_stop, .context = &watch
 	};
-	fd = sesman_start_watch(argv, connect_to_path, path, &look, SHADOW_TIMEOUT_S, &brake, reason,
-	                        sizeof(reason));
+	fd = sesman_start_watch(command.argv, connect_to_path, path, &look, SHADOW_TIMEOUT_S, &brake,
+	                        reason, sizeof(reason));
 	sesman_brake_close(&brake);
 	if (fd < 0)
 		logmsg("the shadow server of %s did not come up on %s: %s", pw->pw_name, path, reason);
@@ -1256,50 +1304,57 @@ static void keep_alive(int fd)
 	(void)setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ackMs, sizeof(ackMs));
 }
 
-/* The user's desktop, started when there is none, and its shadow server: the server's socket, or
- * -1. A desktop that is logged off still runs for a moment, and a client can be back that soon: the
- * next one is started once it is gone. */
-static int desktop_connect(const Config* cfg, const char* peer, const struct passwd* pw,
-                           Desktop* desktop)
+/* The user's desktop, started when there is none, and its compositor's process; false: none. A
+ * desktop that is logged off still runs for a moment, and a client can be back that soon: the next
+ * one is started once it is gone. */
+static bool desktop_ready(const Config* cfg, const char* peer, const struct passwd* pw,
+                          Desktop* desktop, pid_t* pid)
 {
 	/* the user's running desktop first; the choice only for a new one */
 	const Desktop chosen = user_desktop(cfg, pw);
+	*pid = 0;
+	*desktop = chosen;
+	if (find_desktop(pw, desktop, pid))
+	{
+		/* one the user started (a local login) is shared as it is: mirrored */
+		if ((*desktop == DESKTOP_PLASMA) && !unit_is_active(PLASMA_UNIT, pw))
+			logmsg("%s: %s runs a KDE Plasma of their own: sharing it mirrored, its monitors as "
+			       "they are",
+			       peer, pw->pw_name);
+		else if ((*desktop == DESKTOP_SWAY) && !unit_is_active(SWAY_UNIT, pw))
+			logmsg("%s: %s runs a sway of their own: sharing it mirrored, its monitors as they "
+			       "are",
+			       peer, pw->pw_name);
+	}
+	else
+	{
+		if (!in_group(pw, cfg->headlessGroup))
+		{
+			logmsg("%s: %s has no %s session: refused", peer, pw->pw_name, desktop_name(chosen));
+			return false;
+		}
+		const bool started = (chosen == DESKTOP_PLASMA) ? start_plasma(cfg, pw)
+		                     : (chosen == DESKTOP_SWAY) ? start_sway(cfg, pw)
+		                                                : start_headless(cfg, pw);
+		if (!started)
+			return false;
+		*pid = sesman_process_find(NULL, pw->pw_uid, desktop_program(chosen));
+	}
+	if (*desktop != chosen)
+		logmsg("%s: %s chose %s, but runs %s: sharing it", peer, pw->pw_name, desktop_word(chosen),
+		       desktop_name(*desktop));
+	return true;
+}
+
+/* that desktop and its shadow server: the server's socket, or -1 */
+static int desktop_connect(const Config* cfg, const char* peer, const struct passwd* pw,
+                           Desktop* desktop)
+{
 	for (int tries = 0; tries < 2; tries++)
 	{
 		pid_t pid = 0;
-		*desktop = chosen;
-		if (find_desktop(pw, desktop, &pid))
-		{
-			/* one the user started (a local login) is shared as it is: mirrored */
-			if ((*desktop == DESKTOP_PLASMA) && !unit_is_active(PLASMA_UNIT, pw))
-				logmsg(
-				    "%s: %s runs a KDE Plasma of their own: sharing it mirrored, its monitors as "
-				    "they are",
-				    peer, pw->pw_name);
-			else if ((*desktop == DESKTOP_SWAY) && !unit_is_active(SWAY_UNIT, pw))
-				logmsg("%s: %s runs a sway of their own: sharing it mirrored, its monitors as they "
-				       "are",
-				       peer, pw->pw_name);
-		}
-		else
-		{
-			if (!in_group(pw, cfg->headlessGroup))
-			{
-				logmsg("%s: %s has no %s session: refused", peer, pw->pw_name,
-				       desktop_name(chosen));
-				return -1;
-			}
-			const bool started = (chosen == DESKTOP_PLASMA) ? start_plasma(cfg, pw)
-			                     : (chosen == DESKTOP_SWAY) ? start_sway(cfg, pw)
-			                                                : start_headless(cfg, pw);
-			if (!started)
-				return -1;
-			pid = sesman_process_find(NULL, pw->pw_uid, desktop_program(chosen));
-		}
-		if (*desktop != chosen)
-			logmsg("%s: %s chose %s, but runs %s: sharing it", peer, pw->pw_name,
-			       desktop_word(chosen), desktop_name(*desktop));
-
+		if (!desktop_ready(cfg, peer, pw, desktop, &pid))
+			return -1;
 		const int shadow = shadow_connect(cfg, pw, *desktop, pid);
 		if (shadow != SESMAN_START_NO_DESKTOP)
 			return shadow;
