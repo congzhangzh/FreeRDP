@@ -156,6 +156,7 @@ typedef struct
 	int used;
 	int64_t pipe; /* -1: over, only the last bytes still go to the socket */
 	int sock;     /* -1: a computer's, before the caller has shown its key */
+	int asks;     /* an app's own: only to see the computer's key */
 	int silent;   /* an app's that has not sent a byte yet: only asking whether we are there */
 	int connecting;
 	int taken; /* a computer's: the desktop server took it, so a password can follow */
@@ -229,13 +230,20 @@ typedef struct program
 	uint32_t next;
 	int door; /* where the app's TCP connections arrive */
 	int doorOpen;
-	int doorFailed;  /* and that was said */
-	int ready;       /* the hub says that the computer can be reached */
-	uint64_t waits;  /* too many new connections: the next one then */
-	uint64_t heard;  /* the hub */
-	int serverThere; /* a computer's desktop server: 1 yes, 0 not known, -1 no */
-	int serverSaid;  /* what the hub was told last */
-	int serverAsk;   /* the connection that asks it, or -1 */
+	int doorFailed; /* and that was said */
+	int hubReady;   /* the hub says that the computer can be reached */
+	int ready;      /* and it has shown its key: before that nothing of the app goes out */
+	int proved;     /* it has, on this line */
+	int proven;     /* it has, since this helper started: an app may be using our port */
+	int otherKey;   /* it showed another one */
+	int asking;     /* the user is asked whether `shown` is the right one */
+	char shown[HUB_FINGERPRINT];
+	uint64_t keyAgain; /* when to ask it again, if no answer came */
+	uint64_t waits;    /* too many new connections: the next one then */
+	uint64_t heard;    /* the hub */
+	int serverThere;   /* a computer's desktop server: 1 yes, 0 not known, -1 no */
+	int serverSaid;    /* what the hub was told last */
+	int serverAsk;     /* the connection that asks it, or -1 */
 	uint64_t serverAsked;
 	hubSealTls* seal;
 	deviceTcp tcp[HUB_PIPES];
@@ -1040,7 +1048,7 @@ static void device_from(program* p, const char* text)
 	const struct sockaddr_in* to = (const struct sockaddr_in*)&p->server;
 	const struct in_addr own = own_address(dev.fingerprint);
 	if ((to->sin_family == AF_INET) && ((ntohl(to->sin_addr.s_addr) >> 24) == 127))
-		say("%s comes to the desktop server from %s", LABEL(&dev),
+		say("%s: its address at the desktop server is %s", LABEL(&dev),
 		    inet_ntop(AF_INET, &own, address, sizeof(address)));
 }
 
@@ -1223,8 +1231,10 @@ static void device_text(program* p, const char* text)
 	}
 	else
 	{
-		p->ready = p->id[0] && (strcmp(text, "ready") == 0);
-		say("the hub says: %s", text);
+		p->hubReady = p->id[0] && (strcmp(text, "ready") == 0);
+		p->ready = p->hubReady && p->proved;
+		if (!p->hubReady || p->ready) /* else once it has shown its key: key_shown() */
+			say("the hub says: %s", text);
 		if (strcmp(text, "unknown") == 0)
 			unknown_words(p, p->id[0] ? p->id : p->target);
 	}
@@ -1328,7 +1338,7 @@ static void device_from_app(program* p, const struct sockaddr_storage* from, soc
                             const uint8_t* data, size_t len, uint64_t now)
 {
 	deviceFlow* f = NULL;
-	if (!p->line || !p->welcome || !p->id[0])
+	if (!p->line || !p->welcome || !p->id[0] || !p->proved)
 		return;
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 	{
@@ -1452,19 +1462,21 @@ static void tcp_plain(void* user, const uint8_t* data, size_t len)
 static int tcp_seal(deviceTcp* t)
 {
 	const hubSealCalls calls = { .user = t, .sealed = tcp_sealed, .plain = tcp_plain };
-	t->seal = hub_seal_new(t->p->seal, &calls);
+	t->seal = t->asks ? hub_seal_ask(t->p->seal, &calls) : hub_seal_new(t->p->seal, &calls);
 	return t->seal ? 0 : -1;
 }
 
-/* pipe: -1: an app's that has not sent anything yet */
-static deviceTcp* tcp_new(program* p, int sock, int64_t pipe)
+/* pipe: -1: an app's that has not sent anything yet. asks: only for the computer's key */
+static deviceTcp* tcp_new(program* p, int sock, int64_t pipe, int asks)
 {
 	for (size_t x = 0; x < HUB_PIPES; x++)
 	{
 		deviceTcp* t = &p->tcp[x];
 		if (t->used)
 			continue;
-		*t = (deviceTcp){ .p = p, .used = 1, .pipe = pipe, .sock = sock, .since = hub_now() };
+		*t = (deviceTcp){
+			.p = p, .used = 1, .pipe = pipe, .sock = sock, .asks = asks, .since = hub_now()
+		};
 		t->silent = pipe < 0;
 		if (t->silent || (tcp_seal(t) == 0))
 			return t;
@@ -1504,9 +1516,10 @@ static int tcp_connect(deviceTcp* t)
 /* the app's side: is it the computer it was the first time? */
 static int may_computer(void* user, const char* fingerprint)
 {
-	const program* p = user;
+	program* p = user;
 	if ((p->known[0] == '\0') || (strcmp(p->known, fingerprint) == 0))
 		return 1;
+	p->otherKey = 1;
 	say("STOP: %s shows another key than the first time. Nothing was sent. If it was set up anew, "
 	    "take its line out of %s/known; if not, somebody stands between you and it.",
 	    LABEL(p), p->folder);
@@ -1520,30 +1533,105 @@ static int may_caller(void* user, const char* fingerprint)
 	return fingerprint[0] != '\0';
 }
 
+static void key_refused(program* p, const char* why)
+{
+	(void)fprintf(stderr, "%s\n", why);
+	p->asking = 0;
+	p->result = 1;
+	stop = 1;
+}
+
+/* The computer has shown its key, before anything of the app went out. A key that nobody here knows
+ * yet is the user's to judge; with nobody at a keyboard it is a no. */
+static void key_shown(program* p, const char* key)
+{
+	if (p->known[0])
+	{
+		p->proved = p->proven = 1;
+		p->ready = p->hubReady;
+		if (p->ready)
+			say("the hub says: ready");
+		return;
+	}
+	memcpy(p->shown, key, sizeof(p->shown));
+	say("first connection to %s: the user is asked about its key", LABEL(p));
+	(void)fprintf(stderr,
+	              "First connection to %s. Its key is\n%s\nIs this the key that 'hub join' printed "
+	              "on that computer? If not, somebody stands between you and it. [y/N] ",
+	              LABEL(p), key);
+	if (isatty(STDIN_FILENO))
+		p->asking = 1;
+	else
+		key_refused(p,
+		            "\nNobody is at a keyboard to answer, so it is a no. Nothing was sent to it. "
+		            "Run this in a terminal.");
+}
+
+static void key_answer(program* p)
+{
+	char answer[16] = "";
+	if (!fgets(answer, sizeof(answer), stdin))
+		(void)fprintf(stderr, "\n");
+	p->asking = 0;
+	if ((strcasecmp(answer, "y\n") != 0) && (strcasecmp(answer, "yes\n") != 0))
+	{
+		key_refused(p, "Not connected. Nothing was sent to it.");
+		return;
+	}
+	memcpy(p->known, p->shown, sizeof(p->known));
+	if (hub_known_key_add(p->folder, p->id, p->known) == 0)
+		(void)fprintf(stderr, "This key is remembered, and another one refused.\n");
+	else
+		(void)fprintf(stderr,
+		              "This key is NOT remembered: %s/known can't be written. You will be asked "
+		              "again the next time.\n",
+		              p->folder);
+	(void)fprintf(stderr, "The app's window may now ask about a certificate. That is the desktop "
+	                      "server's own: its thumbprint is not this key.\n");
+	p->keyAgain = 0; /* the computer shows it once more, now as a known one */
+}
+
+/* Before the app may send anything, over TCP, QUIC or UDP: has the computer the key we know? */
+static void key_ask(program* p, uint64_t now)
+{
+	if (p->otherKey)
+	{
+		p->otherKey = 0;
+		p->keyAgain = now + AGAIN_REFUSED;
+		/* Later the helper stays: it holds the port that a running app sends its password to. */
+		if (!p->proven)
+		{
+			p->result = 1;
+			stop = 1;
+			return;
+		}
+	}
+	if (!p->hubReady || p->proved || p->asking || (now < p->keyAgain) || (now < p->waits))
+		return;
+	for (size_t x = 0; x < HUB_PIPES; x++)
+	{
+		if (p->tcp[x].used && p->tcp[x].asks && !p->tcp[x].greeted)
+			return;
+	}
+	p->keyAgain = now + AGAIN;
+	const int64_t pipe = hub_line_pipe_open(p->line);
+	if ((pipe >= 0) && !tcp_new(p, -1, pipe, 1))
+		hub_line_pipe_end(p->line, pipe, HUB_PIPE_BROKEN);
+}
+
 /* both have shown their keys. @return 0, or -1: not with this one */
 static int tcp_greeted(deviceTcp* t)
 {
 	program* p = t->p;
 	const char* key = hub_seal_fingerprint(t->seal);
 	t->greeted = 1;
-	if (p->role == HUB_COMPUTER)
-		return tcp_connect(t);
-	if (p->known[0] == '\0')
+	if (p->role == HUB_COMPUTER) /* one that only asked for the key has it now: it ends here */
+		return hub_seal_asked(t->seal) ? -1 : tcp_connect(t);
+	if (t->asks)
 	{
-		memcpy(p->known, key, sizeof(p->known));
-		const int kept = hub_known_key_add(p->folder, p->id, key) == 0;
-		say("first connection to %s. Its key is %s. Compare it with the one that 'join' printed on "
-		    "%s: if they differ, stop, somebody stands between you and it.",
-		    LABEL(p), key, LABEL(p));
-		if (kept)
-			say("From now on this key is remembered and another one refused.");
-		else
-			say("This key is NOT remembered: %s/known can't be written. Another one is refused "
-			    "only until this program ends. At its next start it takes the first key it sees "
-			    "again, so compare the key then too.",
-			    p->folder);
+		key_shown(p, key);
+		return 0; /* the computer's helper ends it, so that the hub doesn't count it */
 	}
-	/* two connections may have come first at once */
 	return strcmp(p->known, key) == 0 ? 0 : -1;
 }
 
@@ -1556,7 +1644,7 @@ static void device_pipe(program* p, int64_t pipe, const uint8_t* data, size_t le
 			t = &p->tcp[x];
 	}
 	if (!t && (p->role == HUB_COMPUTER))
-		t = tcp_new(p, -1, pipe);
+		t = tcp_new(p, -1, pipe, 0);
 	if (!t)
 	{
 		hub_line_pipe_end(p->line, pipe, HUB_PIPE_UNTAKEN);
@@ -1611,7 +1699,7 @@ static void tcp_accept(program* p)
 	const int one = 1;
 	(void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 	(void)port_shared(s, 1); /* or the door could not open again while this one lives */
-	if (!tcp_new(p, s, -1))
+	if (!tcp_new(p, s, -1, 0))
 		(void)close(s);
 }
 
@@ -1767,7 +1855,7 @@ static void device_line_end(program* p, uint64_t now)
 	}
 	hub_line_free(p->line);
 	p->line = NULL;
-	p->ready = 0;
+	p->ready = p->hubReady = p->proved = 0;
 	door_set(p, 0);
 	p->again = now + again;
 }
@@ -2036,7 +2124,7 @@ static uint64_t service(program* p, const hubCalls* calls)
 	}
 	for (size_t x = 0; x < HUB_PIPES; x++)
 	{
-		if (p->tcp[x].used && !p->tcp[x].greeted && (now > p->tcp[x].since) &&
+		if (p->tcp[x].used && (!p->tcp[x].greeted || p->tcp[x].asks) && (now > p->tcp[x].since) &&
 		    (now - p->tcp[x].since > TCP_SETUP))
 			tcp_break(&p->tcp[x]);
 	}
@@ -2061,6 +2149,8 @@ static uint64_t service(program* p, const hubCalls* calls)
 		                             : p->role == HUB_APP ? "hello 1 app"
 		                                                  : "hello 1 computer");
 	}
+	if (p->role == HUB_APP)
+		key_ask(p, now);
 	const int over = hub_line_service(p->line, now) != 0;
 	if (over || p->removed || p->full)
 	{
@@ -2124,6 +2214,12 @@ static void run(program* p)
 			whose[n] = &p->mine[x];
 			fds[n++] = (struct pollfd){ .fd = p->mine[x].sock, .events = POLLIN };
 		}
+		nfds_t answer = 0;
+		if (p->asking)
+		{
+			answer = n;
+			fds[n++] = (struct pollfd){ .fd = STDIN_FILENO, .events = POLLIN };
+		}
 		nfds_t door = 0;
 		if (p->doorOpen)
 		{
@@ -2156,6 +2252,8 @@ static void run(program* p)
 				continue;
 			if (tcp[x])
 				tcp_serve(tcp[x]);
+			else if (answer && (x == answer))
+				key_answer(p);
 			else if (door && (x == door))
 				tcp_accept(p);
 			else if (ask && (x == ask))

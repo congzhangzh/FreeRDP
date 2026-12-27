@@ -495,8 +495,8 @@ static int test_keys(const keys* k)
 /* A text is printed as it comes: only printable ASCII is one, anything else ends the line */
 static int test_text(const keys* k)
 {
-	static const char* const bad[] = { "a\033[2Jb", "a\177b", "a\233 2Jb", "a\302\233 2Jb", "a\rb",
-		                               "caf\303\251" };
+	static const char* const bad[] = { "a\033[2Jb",     "a\177b", "a\233 2Jb",
+		                               "a\302\233 2Jb", "a\rb",   "caf\303\251" };
 	for (size_t x = 0; x < sizeof(bad) / sizeof(bad[0]); x++)
 	{
 		road r;
@@ -863,6 +863,46 @@ static int test_seal(const keys* k)
 	return 0;
 }
 
+/* only for the key: the app sees it, the computer knows that nothing follows */
+static int test_seal_ask(const keys* k)
+{
+	for (int ask = 0; ask < 2; ask++)
+	{
+		static sealed s;
+		memset(&s, 0, sizeof(s));
+		sealSide side[2] = { { &s, 0 }, { &s, 1 } };
+		const hubSealCalls calls[2] = { { &side[0], seal_wire, seal_plain },
+			                            { &side[1], seal_wire, seal_plain } };
+		hubSealTls* a = hub_seal_tls_new(0, k->key[1], k->crt[1], may_be, (void*)k->print[2]);
+		hubSealTls* b = hub_seal_tls_new(1, k->key[2], k->crt[2], may_be, (void*)k->print[1]);
+		CHECK(a && b);
+		hubSeal* app = ask ? hub_seal_ask(a, &calls[0]) : hub_seal_new(a, &calls[0]);
+		hubSeal* pc = hub_seal_new(b, &calls[1]);
+		CHECK(app && pc && !hub_seal_asked(pc));
+		size_t done[2] = { 0, 0 };
+		for (int round = 0; round < 8; round++)
+		{
+			for (int from = 0; from < 2; from++)
+			{
+				const size_t n = s.wireLen[from] - done[from];
+				if (n > 0)
+					CHECK(hub_seal_read(from ? app : pc, &s.wire[from][done[from]], n) ==
+					      HUB_SEAL_OK);
+				done[from] += n;
+			}
+		}
+		CHECK(hub_seal_open(app) && hub_seal_open(pc) && (hub_seal_asked(pc) == ask));
+		CHECK(strcmp(hub_seal_fingerprint(app), k->print[2]) == 0);
+		CHECK(strcmp(hub_seal_fingerprint(pc), k->print[1]) == 0);
+		CHECK((s.plainLen[0] == 0) && (s.plainLen[1] == 0));
+		hub_seal_free(app);
+		hub_seal_free(pc);
+		hub_seal_tls_free(a);
+		hub_seal_tls_free(b);
+	}
+	return 0;
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -890,6 +930,7 @@ int main(void)
 	RUN(test_pipe_places(&k));
 	RUN(test_pipe_beside(&k));
 	RUN(test_seal(&k));
+	RUN(test_seal_ask(&k));
 	for (unsigned loss = 0; loss <= 10; loss += 10)
 	{
 		uint64_t ms = 0;

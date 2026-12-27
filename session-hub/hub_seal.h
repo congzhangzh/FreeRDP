@@ -49,6 +49,12 @@ void hub_seal_tls_free(hubSealTls* tls);
 
 /** The app's side speaks first: its first bytes go out in here. */
 hubSeal* hub_seal_new(const hubSealTls* tls, const hubSealCalls* calls);
+
+/** The same, but only to see the other side's key: it ends there and carries nothing. */
+hubSeal* hub_seal_ask(const hubSealTls* tls, const hubSealCalls* calls);
+
+/** The caller only wants to see our key. Known once the seal is open. */
+int hub_seal_asked(const hubSeal* seal);
 void hub_seal_free(hubSeal* seal);
 
 hubSealState hub_seal_read(hubSeal* seal, const uint8_t* data, size_t len);

@@ -27,6 +27,8 @@
 
 /* not the line's own name: what one of the two handshakes says is worth nothing in the other */
 #define SEAL_ALPN "\x0drdp-hub-seal1"
+/* a connection that only asks for the key; the handshake protects this word too */
+#define ASK_ALPN "\x0drdp-hub-key/1"
 
 struct hubSealTls
 {
@@ -71,8 +73,9 @@ static int seal_alpn(SSL* ssl, const unsigned char** out, unsigned char* outLen,
 	(void)ssl;
 	(void)arg;
 	unsigned char* found = NULL;
-	if (SSL_select_next_proto(&found, outLen, (const unsigned char*)SEAL_ALPN,
-	                          sizeof(SEAL_ALPN) - 1, in, inLen) != OPENSSL_NPN_NEGOTIATED)
+	static const unsigned char ours[] = SEAL_ALPN ASK_ALPN;
+	if (SSL_select_next_proto(&found, outLen, ours, sizeof(ours) - 1, in, inLen) !=
+	    OPENSSL_NPN_NEGOTIATED)
 		return SSL_TLSEXT_ERR_ALERT_FATAL;
 	*out = found;
 	return SSL_TLSEXT_ERR_OK;
@@ -139,7 +142,7 @@ static int seal_result(hubSeal* seal, int rc)
 	return -1;
 }
 
-hubSeal* hub_seal_new(const hubSealTls* tls, const hubSealCalls* calls)
+static hubSeal* seal_start(const hubSealTls* tls, const hubSealCalls* calls, int ask)
 {
 	hubSeal* seal = calloc(1, sizeof(hubSeal));
 	if (!seal)
@@ -148,7 +151,9 @@ hubSeal* hub_seal_new(const hubSealTls* tls, const hubSealCalls* calls)
 	seal->ssl = SSL_new(tls->ctx);
 	seal->in = BIO_new(BIO_s_mem());
 	seal->out = BIO_new(BIO_s_mem());
-	if (!seal->ssl || !seal->in || !seal->out)
+	if (!seal->ssl || !seal->in || !seal->out ||
+	    (ask &&
+	     (SSL_set_alpn_protos(seal->ssl, (const uint8_t*)ASK_ALPN, sizeof(ASK_ALPN) - 1) != 0)))
 	{
 		BIO_free(seal->in);
 		BIO_free(seal->out);
@@ -168,6 +173,24 @@ hubSeal* hub_seal_new(const hubSealTls* tls, const hubSealCalls* calls)
 		seal_out(seal);
 	}
 	return seal;
+}
+
+hubSeal* hub_seal_new(const hubSealTls* tls, const hubSealCalls* calls)
+{
+	return seal_start(tls, calls, 0);
+}
+
+hubSeal* hub_seal_ask(const hubSealTls* tls, const hubSealCalls* calls)
+{
+	return seal_start(tls, calls, 1);
+}
+
+int hub_seal_asked(const hubSeal* seal)
+{
+	const unsigned char* word = NULL;
+	unsigned int len = 0;
+	SSL_get0_alpn_selected(seal->ssl, &word, &len);
+	return (len == sizeof(ASK_ALPN) - 2) && (memcmp(word, &ASK_ALPN[1], len) == 0);
 }
 
 void hub_seal_free(hubSeal* seal)
