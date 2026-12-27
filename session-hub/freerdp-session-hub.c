@@ -67,6 +67,7 @@
 #define FLOWS 256      /* at the hub */
 #define DEVICE_FLOWS 8 /* of one app, and at a computer */
 #define PAIRS 256      /* pipes joined at the hub */
+#define NAMED 16
 #define TCP_CHUNK 16384
 /* A helper stops reading its TCP connection while this much waits for the line: more would only
  * make every picture and key older. */
@@ -208,6 +209,9 @@ typedef struct program
 	struct sockaddr_storage server;
 	socklen_t serverLen;
 	deviceFlow mine[DEVICE_FLOWS];
+	char from[FLOWS + 1][HUB_FINGERPRINT]; /* a computer's: which device each flow comes from */
+	char named[NAMED][HUB_FINGERPRINT];    /* whose address stands in the log, the last ones */
+	size_t nameds;
 	uint32_t next;
 	int door; /* where the app's TCP connections arrive */
 	int doorOpen;
@@ -755,6 +759,16 @@ static int hub_may_pass(program* p, int x, hubSeen* seen, const uint8_t* data, s
 	return rc >= 0;
 }
 
+/* The computer's helper hears which device a flow comes from (0: a pipe) before anything of it: it
+ * gives each device an address of its own at the desktop server. Words go before packets. */
+static int hub_from(const program* p, int computer, int flow, const hubDevice* dev)
+{
+	char text[HUB_TEXT_MAX];
+	(void)snprintf(text, sizeof(text), "from %d %s %s %s", flow, dev->fingerprint, dev->id,
+	               or_none(dev->name));
+	return hub_line_text(p->members[computer].line, text);
+}
+
 static void hub_packet(program* p, int x, uint32_t flow, const uint8_t* data, size_t len)
 {
 	const uint64_t now = hub_now();
@@ -797,13 +811,16 @@ static void hub_packet(program* p, int x, uint32_t flow, const uint8_t* data, si
 			if (!oldest || (f->last < p->flows[oldest].last))
 				oldest = y;
 		}
-		if (!f->used && !free_)
+		/* the one unused for the longest time: should a word be late, no other device's packet goes
+		 * out under the last one's address */
+		if (!f->used && (!free_ || (f->last < p->flows[free_].last)))
 			free_ = y;
 	}
 	/* one app keeps a few places, however often it asks: a new one takes its own oldest */
 	const int y = count >= DEVICE_FLOWS ? oldest : free_;
 	hubSeen seen = { 0 };
-	if (!y || !hub_may_pass(p, x, &seen, data, len, now))
+	if (!y || !hub_may_pass(p, x, &seen, data, len, now) ||
+	    (hub_from(p, m->target, y, &m->dev) != 0))
 		return;
 	p->flows[y] = (hubFlow){
 		.used = 1, .app = x, .appFlow = flow, .computer = m->target, .last = now, .seen = seen
@@ -855,6 +872,7 @@ static void hub_pipe(program* p, int x, int64_t pipe, const uint8_t* data, size_
 			/* counted at once, so that many together can't slip through; hub_pipe_gone() gives it
 			 * back when the desktop server did not take it */
 			hub_limit_count(&p->limit, m->dev.fingerprint, now);
+			(void)hub_from(p, m->target, 0, &m->dev); /* for the log: the seal shows the key */
 			break;
 		}
 		if (!pair)
@@ -935,6 +953,63 @@ static deviceFlow* device_place(program* p)
 	}
 	device_flow_end(oldest);
 	return oldest;
+}
+
+/* An address made of the calling device's key: the desktop server can as a rule tell devices apart,
+ * over TCP, QUIC and UDP alike. Two may share one, and somebody could make keys until one fits: a
+ * limit or a removal must go by the whole key. Never 127.0.0.1: for that caller the server switches
+ * the old encryption off. */
+static struct in_addr own_address(const char* fingerprint)
+{
+	unsigned number = 0;
+	(void)sscanf(fingerprint, "%4x", &number);
+	return (
+	    struct in_addr){ htonl(0x7f4d0000U | (number & 0xff00U) | (1 + (number & 0xffU) % 254)) };
+}
+
+/* only for a desktop server on this computer: to another one these addresses lead nowhere */
+static int own_address_take(const program* p, int s, const char* fingerprint)
+{
+	const struct sockaddr_in* to = (const struct sockaddr_in*)&p->server;
+	if ((to->sin_family != AF_INET) || ((ntohl(to->sin_addr.s_addr) >> 24) != 127))
+		return 0;
+	const struct sockaddr_in from = { .sin_family = AF_INET, .sin_addr = own_address(fingerprint) };
+	return bind(s, (const struct sockaddr*)&from, sizeof(from));
+}
+
+/* "from <flow> <key> <ID> <name>": a computer's helper hears who is coming. Over TCP the seal shows
+ * the key itself; for packets it is the hub's word, as it is for who may come at all. */
+static void device_from(program* p, const char* text)
+{
+	unsigned flow = 0;
+	hubDevice dev = { 0 };
+	char id[16];
+	if ((sscanf(text, "from %u %64s %15s %32s", &flow, dev.fingerprint, id, dev.name) != 4) ||
+	    (flow > FLOWS) || (strlen(dev.fingerprint) != HUB_FINGERPRINT - 1) ||
+	    (hub_id_read(id, dev.id) != 0))
+		return;
+	if (strcmp(dev.name, "-") == 0)
+		dev.name[0] = '\0';
+	for (size_t x = 0; (flow > 0) && (x < DEVICE_FLOWS); x++)
+	{
+		deviceFlow* f = &p->mine[x];
+		if (f->used && (f->number == flow) && (strcmp(p->from[flow], dev.fingerprint) != 0))
+			device_flow_end(f);
+	}
+	if (flow > 0)
+		memcpy(p->from[flow], dev.fingerprint, sizeof(p->from[flow]));
+	for (size_t x = 0; x < NAMED; x++)
+	{
+		if (strcmp(p->named[x], dev.fingerprint) == 0)
+			return;
+	}
+	memcpy(p->named[p->nameds++ % NAMED], dev.fingerprint, sizeof(dev.fingerprint));
+	char address[INET_ADDRSTRLEN] = "";
+	const struct sockaddr_in* to = (const struct sockaddr_in*)&p->server;
+	const struct in_addr own = own_address(dev.fingerprint);
+	if ((to->sin_family == AF_INET) && ((ntohl(to->sin_addr.s_addr) >> 24) == 127))
+		say("%s comes to the desktop server from %s", LABEL(&dev),
+		    inet_ntop(AF_INET, &own, address, sizeof(address)));
 }
 
 /* "482913007 office" or "482913007 -". @return 0, or -1: it isn't that */
@@ -1103,6 +1178,8 @@ static void device_text(program* p, const char* text)
 	}
 	else if ((p->role == HUB_APP) && (sscanf(text, "found %15s %32s", id, name) == 2))
 		device_found(p, id, name);
+	else if ((p->role == HUB_COMPUTER) && (strncmp(text, "from ", 5) == 0))
+		device_from(p, text);
 	else if (sscanf(text, "wait %u", &wait) == 1)
 	{
 		wait = wait < 1 ? 1 : wait > 3600 ? 3600 : wait;
@@ -1192,11 +1269,15 @@ static void device_packet(program* p, uint32_t number, const uint8_t* data, size
 	}
 	if (!f)
 	{
-		/* always to the one desktop server named at the start, whatever the hub asks for */
+		/* always to the one desktop server named at the start, whatever the hub asks for, and from
+		 * the device's own address: nothing goes out before the hub has said whose it is */
+		if ((number > FLOWS) || !p->from[number][0])
+			return;
 		const int s = udp_socket(p->server.ss_family);
 		if (s < 0)
 			return;
-		if (connect(s, (const struct sockaddr*)&p->server, p->serverLen) != 0)
+		if ((own_address_take(p, s, p->from[number]) != 0) ||
+		    (connect(s, (const struct sockaddr*)&p->server, p->serverLen) != 0))
 		{
 			(void)close(s);
 			return;
@@ -1369,23 +1450,6 @@ static int tcp_socket(int family)
 	return s;
 }
 
-/* An address made of the calling device's key: the desktop server can as a rule tell devices apart.
- * Two may share one, and somebody could make keys until one fits: a limit or a removal must go by
- * the whole key. Never 127.0.0.1: for that caller the server switches the old encryption off.
- *
- * Only TCP has it so far. Over QUIC and UDP every device still comes from 127.0.0.1, so nothing in
- * the server may count by address, wrong passwords least of all: it would count all devices as one
- * and shut out all of them together. */
-static int tcp_own_address(int s, const char* fingerprint)
-{
-	unsigned number = 0;
-	if (sscanf(fingerprint, "%4x", &number) != 1)
-		return -1;
-	struct sockaddr_in from = { .sin_family = AF_INET };
-	from.sin_addr.s_addr = htonl(0x7f4d0000U | (number & 0xff00U) | (1 + (number & 0xffU) % 254));
-	return bind(s, (const struct sockaddr*)&from, sizeof(from));
-}
-
 static int tcp_connect(deviceTcp* t)
 {
 	const struct sockaddr_in* to = (const struct sockaddr_in*)&t->p->server;
@@ -1393,8 +1457,7 @@ static int tcp_connect(deviceTcp* t)
 	if (s < 0)
 		return -1;
 	t->sock = s;
-	if ((to->sin_family == AF_INET) && ((ntohl(to->sin_addr.s_addr) >> 24) == 127) &&
-	    (tcp_own_address(s, hub_seal_fingerprint(t->seal)) != 0))
+	if (own_address_take(t->p, s, hub_seal_fingerprint(t->seal)) != 0)
 		return -1;
 	if (connect(s, (const struct sockaddr*)to, t->p->serverLen) == 0)
 	{
@@ -2357,7 +2420,7 @@ int main(int argc, char* argv[])
 		    IN6_IS_ADDR_LOOPBACK(&six->sin6_addr))
 		{
 			/* there every caller is ::1, which the desktop server takes for somebody at the
-			 * computer itself; see tcp_own_address() */
+			 * computer itself; see own_address() */
 			(void)fprintf(stderr, "name the desktop server as 127.0.0.1, not ::1\n");
 			return 1;
 		}
