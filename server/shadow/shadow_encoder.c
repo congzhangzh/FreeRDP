@@ -378,7 +378,7 @@ fail:
 
 #if defined(WITH_GFX_AV1)
 /* the AV1 forms an encoder is made for: the chroma and the bit depth */
-#define SHADOW_AV1_CODECS                                                              \
+#define SHADOW_AV1_CODECS                                                             \
 	(FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444 | FREERDP_CODEC_AV1_I420_10BIT | \
 	 FREERDP_CODEC_AV1_I444_10BIT)
 
@@ -399,7 +399,8 @@ static int shadow_encoder_init_av1(rdpShadowEncoder* encoder, UINT32 codecs)
 	if (!encoder->av1)
 		goto fail;
 
-	if (!freerdp_av1_context_set_option(encoder->av1, FREERDP_AV1_CONTEXT_OPTION_PROFILE, profile) ||
+	if (!freerdp_av1_context_set_option(encoder->av1, FREERDP_AV1_CONTEXT_OPTION_PROFILE,
+	                                    profile) ||
 	    !freerdp_av1_context_set_option(encoder->av1, FREERDP_AV1_CONTEXT_OPTION_BIT_DEPTH,
 	                                    bitDepth))
 		goto fail;
@@ -650,12 +651,14 @@ fail:
 WINPR_ATTR_NODISCARD
 static int shadow_encoder_init(rdpShadowEncoder* encoder)
 {
-	encoder->width = encoder->outputWidth ? encoder->outputWidth : encoder->server->screen->width;
-	encoder->height =
-	    encoder->outputHeight ? encoder->outputHeight : encoder->server->screen->height;
+	/* no screen: a server that waits for a login (shadow_door.h). The size comes with the reset
+	 * when the client is activated, the desktop is open then */
+	const rdpShadowScreen* screen = encoder->server->screen;
+	encoder->width = encoder->outputWidth ? encoder->outputWidth : (screen ? screen->width : 0);
+	encoder->height = encoder->outputHeight ? encoder->outputHeight : (screen ? screen->height : 0);
 	encoder->maxTileWidth = 64;
 	encoder->maxTileHeight = 64;
-	if (shadow_encoder_init_grid(encoder) < 0)
+	if ((encoder->width > 0) && (encoder->height > 0) && (shadow_encoder_init_grid(encoder) < 0))
 		return -1;
 
 	if (!encoder->bs)
