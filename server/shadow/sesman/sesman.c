@@ -1599,6 +1599,38 @@ typedef struct
 static UdpSlot g_udpSlots[UDP_RELAYS_MAX];
 static bool g_quicRelay; /* --quic with --udp: a shadow server may claim QUIC (rc 2) */
 
+#if defined(WITH_SESMAN_DOOR)
+/* The server at the door (sesman_door.h), in the parent; the functions are further down. At most
+ * one: QUIC's packets do not say whom they are for, so it is the server of the user who served QUIC
+ * last. Its child holds it (door_child), and with it the user's systemd manager: nothing is
+ * switched on for good, and all of it ends with this session manager. */
+typedef struct
+{
+	SesmanDoor door;      /* whose server waits, and the start of its desktop */
+	UdpSlot* slot;        /* its control socket, NULL: no server waits */
+	pid_t stuck;          /* a child that did not end in time (a home that does not answer) */
+	pid_t holder;         /* the child that holds it, or only looks whether there may be one */
+	int hold;             /* to that child, -1: none */
+	uint64_t begun;       /* when that child was started */
+	bool claimed;         /* its server serves QUIC */
+	bool over;            /* its control socket was closed */
+	bool asked;           /* its server wants the desktop */
+	int64_t askedBy;      /* the user that came from, named by the kernel */
+	pid_t starter;        /* the child that starts the desktop */
+	bool opened;          /* a desktop was started for it */
+	unsigned failed;      /* servers in a row that did not serve */
+	uint64_t next;        /* the next look */
+	uint64_t desktopEnds; /* until then a desktop that is still there may be about to end */
+	SesmanDoorWhy why;
+	bool expected; /* when the server that serves QUIC ends, another one comes by itself */
+	int ended;     /* an eventfd: a server that served QUIC has ended */
+} SesmanDoorKeeper;
+
+static SesmanDoorKeeper g_door = {
+	.door = { .user = -1 }, .hold = -1, .why = SESMAN_DOOR_NOBODY, .ended = -1
+};
+#endif
+
 static UdpSlot* udp_free_slot(void)
 {
 	for (size_t x = 0; x < UDP_RELAYS_MAX; x++)
@@ -1622,6 +1654,11 @@ static void udp_slots_close_in_child(void)
 	for (size_t x = 0; x < UDP_RELAYS_MAX; x++)
 		if (g_udpSlots[x].fd >= 0)
 			close(g_udpSlots[x].fd);
+#if defined(WITH_SESMAN_DOOR)
+	/* its other end tells the child that holds a server that this session manager is gone */
+	if (g_door.hold >= 0)
+		close(g_door.hold);
+#endif
 }
 
 #if defined(WITH_SESMAN_QUIC)
@@ -1648,6 +1685,10 @@ static void quic_reset_wait_update(void)
 				wait = QUIC_RESET_WAIT_MS;
 		}
 	}
+#if defined(WITH_SESMAN_DOOR)
+	if (g_door.expected)
+		wait = QUIC_RESET_WAIT_MS;
+#endif
 	sesman_quic_reset_wait(wait);
 }
 #endif
@@ -1710,6 +1751,31 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 			quic_reset_wait_update();
 		}
 #endif
+#if defined(WITH_SESMAN_DOOR)
+		/* the one at the door may claim it for a TCP client that came before its own socket */
+		if (relayed && g_door.slot && ((g_door.slot == slot) || (g_door.door.user == uid)))
+			g_door.claimed = true;
+		else if (relayed)
+		{
+			/* whether one comes after this one ends */
+			g_door.failed = 0;
+			g_door.next = 0;
+		}
+#endif
+		return;
+	}
+	if (rc == 3)
+	{
+#if defined(WITH_SESMAN_DOOR)
+		if (g_door.slot == slot)
+		{
+			g_door.asked = true;
+			g_door.askedBy = uid;
+			return;
+		}
+#endif
+		logmsg("%s: asks for a desktop, but does not wait at the door: refused", slot->peer);
+		(void)sesman_door_answer(slot->fd, NULL);
 		return;
 	}
 	if (rc == 1)
@@ -1737,6 +1803,10 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 	if (rc < 0)
 		logmsg("%s: a malformed UDP offer: its control socket is closed", slot->peer);
 	udp_slot_close(udp, slot);
+#if defined(WITH_SESMAN_DOOR)
+	if (g_door.slot == slot)
+		g_door.over = true;
+#endif
 }
 #endif
 
@@ -1752,6 +1822,26 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 static uint64_t g_prestartNext;
 static pid_t g_prestartPid;      /* the try's child; 0: none */
 static unsigned g_prestartTries; /* tries since a server last served QUIC */
+
+/* until the shadow server closes a control-only connection: it claimed QUIC, or (older) refused the
+ * preamble */
+static void wait_closed(int shadow)
+{
+	const uint64_t end = now_ms() + PRESTART_WAIT_MS;
+	while (now_ms() < end)
+	{
+		struct pollfd p = { .fd = shadow, .events = POLLIN };
+		const int rc = poll(&p, 1, 1000);
+		if ((rc < 0) && (errno != EINTR))
+			break;
+		if ((rc > 0) && p.revents)
+		{
+			char buf[64];
+			if (read(shadow, buf, sizeof(buf)) <= 0)
+				break;
+		}
+	}
+}
 
 /* the child: the user's shadow server, reached (or started) as for a client, gets the
  * control-only preamble; it claims QUIC on the control socket and closes the connection */
@@ -1770,23 +1860,7 @@ static void prestart_child(const Config* cfg, const struct passwd* pw, Desktop d
 	if (!sent)
 		logmsg("pre-start %s: could not hand its shadow server the control socket", pw->pw_name);
 	else
-	{
-		/* until it closes the connection: it claimed QUIC, or (older) refused the preamble */
-		const uint64_t end = now_ms() + PRESTART_WAIT_MS;
-		while (now_ms() < end)
-		{
-			struct pollfd p = { .fd = shadow, .events = POLLIN };
-			const int rc = poll(&p, 1, 1000);
-			if ((rc < 0) && (errno != EINTR))
-				break;
-			if ((rc > 0) && p.revents)
-			{
-				char buf[64];
-				if (read(shadow, buf, sizeof(buf)) <= 0)
-					break;
-			}
-		}
-	}
+		wait_closed(shadow);
 	close(shadow);
 }
 
@@ -2062,6 +2136,527 @@ static void listeners_close(Listeners* ls)
 	}
 }
 
+static SesmanUsb* g_usb;
+
+#if defined(WITH_SESMAN_DOOR)
+/* ---------------------------------------------------------------------- */
+/* --quic with --udp: a server at the door                                 */
+/* ---------------------------------------------------------------------- */
+
+/* After a boot or a logout no server serves QUIC, and only a TCP connection started a desktop. Now
+ * the session manager starts the server of the user who served QUIC last without a desktop: it
+ * checks a login, asks for the desktop, and goes on as that desktop's server (sesman_door.h). */
+#define DOOR_END_MS 10000u    /* for the last desktop and its server to be gone */
+#define DOOR_SOON_MS 250u     /* until the next look meanwhile */
+#define DOOR_START_S 60       /* for the server to listen */
+#define DOOR_CLAIM_MS 100000u /* from the look to its QUIC claim */
+#define DOOR_LIVED_MS 60000u  /* a server that waited this long is no failed start */
+
+/* a child, as the user: whether the certificate can be read */
+static bool door_certificate(const struct passwd* pw)
+{
+	const pid_t pid = fork();
+	if (pid < 0)
+		return false;
+	if (pid == 0)
+	{
+		if ((initgroups(pw->pw_name, pw->pw_gid) < 0) ||
+		    (setresgid(pw->pw_gid, pw->pw_gid, pw->pw_gid) < 0) ||
+		    (setresuid(pw->pw_uid, pw->pw_uid, pw->pw_uid) < 0))
+			_exit(1);
+		_exit(sesman_door_cert_usable(pw->pw_dir) ? 0 : 1);
+	}
+	int status = 0;
+	while (waitpid(pid, &status, 0) < 0)
+	{
+		if (errno != EINTR)
+			return false;
+	}
+	return WIFEXITED(status) && (WEXITSTATUS(status) == 0);
+}
+
+/* a child: whether somebody else than pw can be meant by a client that comes over QUIC */
+static bool door_others(const Config* cfg, const struct passwd* pw)
+{
+	const struct group* gr = cfg->headlessGroup ? getgrnam(cfg->headlessGroup) : NULL;
+	if (!gr)
+		return true;
+	const gid_t gid = gr->gr_gid;
+	for (char** m = gr->gr_mem; m && *m; m++)
+	{
+		if (strcmp(*m, pw->pw_name) != 0)
+			return true;
+	}
+	bool others = false;
+	setpwent();
+	for (const struct passwd* other = getpwent(); other && !others; other = getpwent())
+	{
+		if (other->pw_uid != pw->pw_uid)
+			others = (other->pw_gid == gid) || sesman_door_cert_possible(other->pw_dir);
+	}
+	endpwent();
+	return others;
+}
+
+/* a child: may a server wait for pw, as far as it does not depend on what runs now? */
+static SesmanDoorWhy door_why(const Config* cfg, const struct passwd* pw)
+{
+	const SesmanDoorFacts facts = { .quic = true,
+		                            .last = (int64_t)pw->pw_uid,
+		                            .member = in_group(pw, cfg->headlessGroup),
+		                            .others = door_others(cfg, pw),
+		                            .certificate = door_certificate(pw) };
+	return sesman_door_why(&facts);
+}
+
+static bool door_say(int hold, SesmanDoorWhy why)
+{
+	const uint8_t word = (uint8_t)why;
+	return send(hold, &word, sizeof(word), MSG_NOSIGNAL) == (ssize_t)sizeof(word);
+}
+
+/* The child that holds a server at the door: says whether there may be one, starts it, gives it the
+ * control socket, and stays as long as it waits. ctl -1: only says it. */
+static void door_child(const Config* cfg, const struct passwd* pw, int ctl, int hold)
+{
+	SesmanDoorWhy why = door_why(cfg, pw);
+	if (!door_say(hold, why) || (ctl < 0) || (why != SESMAN_DOOR_OPEN))
+		return;
+
+	char path[128];
+	char machine[USER_MAX + 16];
+	(void)snprintf(path, sizeof(path), "/run/user/%u/" SOCKET_NAME, (unsigned)pw->pw_uid);
+	(void)snprintf(machine, sizeof(machine), "--machine=%s@.host", pw->pw_name);
+
+	/* the last desktop's server is about to go */
+	const uint64_t gone = now_ms() + DOOR_END_MS;
+	for (int fd = connect_unix(path); fd >= 0; fd = connect_unix(path))
+	{
+		close(fd);
+		if (now_ms() >= gone)
+		{
+			logmsg("QUIC: another server of %s runs: none waits for a login", pw->pw_name);
+			return;
+		}
+		(void)usleep(DOOR_SOON_MS * 1000u);
+	}
+
+	ShadowCommand command;
+	shadow_command(cfg, machine, path, NULL, &command);
+	logmsg("QUIC: starting a server for %s that waits for a login, without a desktop", pw->pw_name);
+	char reason[256];
+	SesmanStart start;
+	SesmanBrake brake;
+	(void)mkdir(RUN_DIR, 0755);
+	sesman_brake_open(&brake, RUN_DIR, pw->pw_uid);
+	const int server = sesman_start_hold(command.argv, connect_to_path, path, DOOR_START_S, &brake,
+	                                     &start, reason, sizeof(reason));
+	sesman_brake_close(&brake);
+	if (server < 0)
+	{
+		logmsg("QUIC: no server waits for a login of %s: %s", pw->pw_name, reason);
+		return;
+	}
+	const bool sent = sesman_udp_send_door_preamble(server, ctl);
+	close(ctl);
+	if (sent)
+		wait_closed(server);
+	close(server);
+
+	bool stop = !sent;
+	uint64_t look = now_ms() + SESMAN_DOOR_LOOK_MS;
+	while (!stop && (sesman_start_state(&start, 0) == SESMAN_START_RUNS))
+	{
+		const uint64_t now = now_ms();
+		if (now >= look)
+		{
+			look = now + SESMAN_DOOR_LOOK_MS;
+			why = door_why(cfg, pw);
+			if (why != SESMAN_DOOR_OPEN)
+			{
+				(void)door_say(hold, why);
+				stop = true;
+				break;
+			}
+		}
+		/* without its pipe, systemd-run's end is seen a little later */
+		struct pollfd p[2] = { { .fd = hold, .events = POLLIN },
+			                   { .fd = start.out, .events = POLLIN } };
+		const uint64_t left = look - now;
+		(void)poll(p, (start.out >= 0) ? 2 : 1,
+		           ((start.out >= 0) || (left < 1000u)) ? (int)left : 1000);
+		if (p[0].revents)
+		{
+			/* a word: its desktop is there, and with it all that this child was for; no more than
+			 * an end: the session manager is gone */
+			uint8_t word = 0;
+			stop = recv(hold, &word, sizeof(word), 0) <= 0;
+			break;
+		}
+	}
+	if (stop && (sesman_start_state(&start, 0) == SESMAN_START_RUNS))
+	{
+		/* at once, not when systemd ends the user's manager */
+		char* argv[] = { "systemctl", machine, "--user", "stop", SHADOW_UNIT ".service", NULL };
+		if (!run(argv))
+			logmsg("could not stop the server of %s that waits for a login", pw->pw_name);
+	}
+	sesman_start_free(&start);
+}
+
+/* The child that starts the desktop for a client that logged in at the door: the same way as for
+ * one that comes over TCP, then the answer */
+static void door_desktop_child(const Config* cfg, const struct passwd* pw, int ctl)
+{
+	SesmanDoorDesktop facts;
+	bool there = false;
+	const SesmanDoorWhy why = door_why(cfg, pw);
+	if (why != SESMAN_DOOR_OPEN)
+		logmsg("QUIC: %s logged in, but no desktop is started: %s", pw->pw_name,
+		       sesman_door_why_text(why));
+	for (int tries = 0; (why == SESMAN_DOOR_OPEN) && !there && (tries < 2); tries++)
+	{
+		Desktop desktop = DESKTOP_UNKNOWN;
+		pid_t pid = 0;
+		if (!desktop_ready(cfg, "QUIC", pw, &desktop, &pid))
+			break;
+		ShadowWatch watch = { .pw = pw, .program = desktop_program(desktop), .pid = pid };
+		const int told = desktop_facts(cfg, desktop, &watch, &facts);
+		there = told == 0;
+		if (told != SESMAN_START_NO_DESKTOP)
+			break;
+	}
+	if (there && !sesman_door_answer(ctl, &facts))
+	{
+		logmsg("QUIC: the server of %s cannot be told about the desktop", pw->pw_name);
+		there = false;
+	}
+	if (!there)
+		(void)sesman_door_answer(ctl, NULL);
+}
+
+/* what a child of the parent's does first */
+static void door_in_child(Listeners* ls, freerdp_udp_listener* udp)
+{
+	listeners_close(ls);
+	sesman_usb_close_after_fork(g_usb);
+	udp_slots_close_in_child();
+	freerdp_udp_listener_close_after_fork(udp);
+	signal(SIGCHLD, SIG_DFL);
+}
+
+/* on the UDP listener's thread */
+static void door_other_ended(void* custom)
+{
+	const uint64_t one = 1;
+	const int fd = *(const int*)custom;
+	const ssize_t rc = write(fd, &one, sizeof(one));
+	(void)rc; /* it can only be full: then it is readable already */
+}
+
+static void door_init(freerdp_udp_listener* udp)
+{
+	g_door.ended = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (g_door.ended < 0)
+		logmsg("QUIC: eventfd: %s: a server for the next login comes later", strerror(errno));
+	else
+		freerdp_udp_listener_set_other_ended(udp, door_other_ended, &g_door.ended);
+}
+
+/* whether a server can wait, once none serves QUIC and no desktop runs */
+static void door_decided(freerdp_udp_listener* udp, SesmanDoorWhy why)
+{
+	SesmanDoorKeeper* d = &g_door;
+	if (d->why != why)
+		logmsg("QUIC: %s%s",
+		       (why == SESMAN_DOOR_OPEN) ? "after a restart or a logout: "
+		                                 : "no server waits for a login: ",
+		       sesman_door_why_text(why));
+	d->why = why;
+	/* a client's first packet waits for the next server only when that comes at once */
+	const bool expected = (why == SESMAN_DOOR_OPEN) && (d->failed == 0);
+	if (expected != d->expected)
+	{
+		d->expected = expected;
+		quic_reset_wait_update();
+	}
+	freerdp_udp_listener_keep_other(udp, expected);
+}
+
+/* the child that holds a server, or looks, has something to say or has ended */
+static void door_hold_read(freerdp_udp_listener* udp)
+{
+	SesmanDoorKeeper* d = &g_door;
+	while (d->hold >= 0)
+	{
+		uint8_t word = 0;
+		const ssize_t rc = recv(d->hold, &word, sizeof(word), MSG_DONTWAIT);
+		if (rc > 0)
+			door_decided(udp, (SesmanDoorWhy)word);
+		else if ((rc < 0) && (errno == EINTR))
+			continue;
+		else if ((rc < 0) && (errno == EAGAIN))
+			break;
+		else
+		{
+			close(d->hold);
+			d->hold = -1;
+			d->holder = 0;
+			/* 0: a server came or ended meanwhile, looked at now */
+			if (!d->slot && (d->next != 0))
+				d->next = now_ms() + SESMAN_DOOR_LOOK_MS;
+		}
+	}
+}
+
+/* the server at the door closed its control socket: it has its desktop, or it is gone */
+static void door_over(freerdp_udp_listener* udp)
+{
+	SesmanDoorKeeper* d = &g_door;
+	const uint64_t now = now_ms();
+	door_hold_read(udp); /* it may have said why */
+	if (d->hold >= 0)
+	{
+		/* the desktop keeps the user's manager up from here on */
+		const uint8_t word = 0;
+		(void)send(d->hold, &word, sizeof(word), MSG_DONTWAIT | MSG_NOSIGNAL);
+		close(d->hold);
+	}
+	d->hold = -1;
+	d->holder = 0;
+
+	const bool good = d->claimed && (d->opened || (now - d->begun >= DOOR_LIVED_MS));
+	if (d->why != SESMAN_DOOR_OPEN)
+	{
+		d->failed = 0;
+		d->next = now + SESMAN_DOOR_LOOK_MS;
+	}
+	else
+	{
+		d->failed = good ? 0 : (d->failed + 1);
+		d->next = good ? now : (now + sesman_door_wait(d->why, d->failed));
+	}
+	d->slot = NULL;
+	d->door = (SesmanDoor){ .user = -1 };
+	d->starter = 0;
+	d->over = d->asked = d->claimed = d->opened = false;
+	door_decided(udp, d->why);
+}
+
+/* a client logged in at the door */
+static void door_asked(const Config* cfg, freerdp_udp_listener* udp, Listeners* ls)
+{
+	SesmanDoorKeeper* d = &g_door;
+	d->asked = false;
+	/* children are reaped by the kernel (SIGCHLD ignored): one that ended has answered */
+	if (d->door.starting && ((d->starter <= 0) || (kill(d->starter, 0) != 0)))
+		d->door.starting = false;
+	if (!sesman_door_start(&d->door, d->askedBy, now_ms()))
+	{
+		if (!d->door.starting)
+		{
+			logmsg("%s: asks for a desktop that is not its user's: refused", d->slot->peer);
+			(void)sesman_door_answer(d->slot->fd, NULL);
+		}
+		return; /* else the one that starts is answered */
+	}
+
+	struct passwd pw;
+	char buffer[4096];
+	struct passwd* found = NULL;
+	pid_t pid = -1;
+	if ((getpwuid_r((uid_t)d->door.user, &pw, buffer, sizeof(buffer), &found) == 0) && found)
+	{
+		logmsg("QUIC: %s logged in: their desktop is started when none runs", pw.pw_name);
+		const int ctl = fcntl(d->slot->fd, F_DUPFD_CLOEXEC, 0);
+		pid = (ctl >= 0) ? fork() : -1;
+		if (pid == 0)
+		{
+			door_in_child(ls, udp);
+			door_desktop_child(cfg, &pw, ctl);
+			_exit(0);
+		}
+		if (ctl >= 0)
+			close(ctl);
+	}
+	if (pid < 0)
+	{
+		logmsg("QUIC: no desktop is started for a login: %s", strerror(errno));
+		(void)sesman_door_answer(d->slot->fd, NULL);
+		d->door.starting = false;
+		return;
+	}
+	d->starter = pid;
+	d->opened = true;
+}
+
+/* a server that waits (serve), or only the look whether one may */
+static void door_begin(const Config* cfg, freerdp_udp_listener* udp, Listeners* ls,
+                       const struct passwd* pw, bool serve)
+{
+	SesmanDoorKeeper* d = &g_door;
+	int hold[2] = { -1, -1 };
+	int ctl[2] = { -1, -1 };
+	UdpSlot* slot = serve ? udp_free_slot() : NULL;
+	d->next = now_ms() + SESMAN_DOOR_RETRY_MS;
+	if ((serve && !slot) || (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, hold) != 0))
+		return;
+	if (serve)
+	{
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ctl) != 0)
+		{
+			close(hold[0]);
+			close(hold[1]);
+			return;
+		}
+		(void)sesman_udp_name_senders(ctl[0]); /* else no key, and no desktop */
+	}
+	const pid_t pid = fork();
+	if (pid == 0)
+	{
+		door_in_child(ls, udp);
+		close(hold[0]);
+		if (ctl[0] >= 0)
+			close(ctl[0]);
+		door_child(cfg, pw, ctl[1], hold[1]);
+		_exit(0);
+	}
+	close(hold[1]);
+	if (ctl[1] >= 0)
+		close(ctl[1]);
+	if (pid < 0)
+	{
+		logmsg("fork: %s", strerror(errno));
+		close(hold[0]);
+		if (ctl[0] >= 0)
+			close(ctl[0]);
+		return;
+	}
+	d->holder = pid;
+	d->hold = hold[0];
+	d->begun = now_ms();
+	if (!serve)
+		return;
+	d->slot = slot;
+	d->door = (SesmanDoor){ .user = (int64_t)pw->pw_uid };
+	slot->fd = ctl[0];
+	slot->relayed = false;
+	(void)snprintf(slot->peer, sizeof(slot->peer), "the server of %s that waits for a login",
+	               pw->pw_name);
+}
+
+/* the child that looks or starts a server takes too long */
+static bool door_is_late(const SesmanDoorKeeper* d, uint64_t now)
+{
+	return (d->slot ? !d->claimed : (d->hold >= 0)) && (now - d->begun >= DOOR_CLAIM_MS);
+}
+
+/* the parent, after each poll() */
+static void door_tick(const Config* cfg, freerdp_udp_listener* udp, Listeners* ls)
+{
+	SesmanDoorKeeper* d = &g_door;
+	if (!g_quicRelay || !udp)
+		return;
+
+	uint64_t count = 0;
+	if ((d->ended >= 0) && (read(d->ended, &count, sizeof(count)) == (ssize_t)sizeof(count)))
+	{
+		d->desktopEnds = now_ms() + DOOR_END_MS;
+		if (d->failed == 0)
+			d->next = 0;
+	}
+	door_hold_read(udp);
+	if (d->over)
+		door_over(udp);
+	const uint64_t now = now_ms();
+	if (d->slot)
+	{
+		if (d->asked)
+			door_asked(cfg, udp, ls);
+		if (sesman_door_late(&d->door, now))
+		{
+			logmsg("QUIC: the desktop did not start within %u s", SESMAN_DOOR_START_MS / 1000u);
+			if (d->starter > 0)
+				(void)kill(d->starter, SIGTERM);
+			d->starter = 0;
+			d->door.starting = false;
+			(void)sesman_door_answer(d->slot->fd, NULL);
+		}
+	}
+	if (door_is_late(d, now))
+	{
+		/* the child stops its server when it finds this end closed */
+		logmsg("QUIC: no server waits for a login after %u s: given up", DOOR_CLAIM_MS / 1000u);
+		d->stuck = d->holder;
+		if (d->hold >= 0)
+			close(d->hold);
+		d->hold = -1;
+		if (d->slot)
+			udp_slot_close(udp, d->slot);
+		door_over(udp);
+		return;
+	}
+	if (d->slot || (d->hold >= 0) || (now < d->next))
+		return;
+	if ((d->stuck > 0) && (kill(d->stuck, 0) == 0))
+	{
+		d->next = now + SESMAN_DOOR_LOOK_MS;
+		return;
+	}
+	d->stuck = 0;
+
+	const int64_t last = sesman_key_last();
+	struct passwd pw;
+	char buffer[4096];
+	struct passwd* found = NULL;
+	if ((last < 0) || (getpwuid_r((uid_t)last, &pw, buffer, sizeof(buffer), &found) != 0) || !found)
+	{
+		d->next = now + SESMAN_DOOR_LOOK_MS;
+		door_decided(udp, SESMAN_DOOR_NOBODY);
+		return;
+	}
+	const bool served = freerdp_udp_listener_has_other(udp);
+	/* a listed user's desktop that runs goes first (--prestart-file) */
+	if (!served && (g_prestartPid > 0) && (kill(g_prestartPid, 0) == 0))
+	{
+		d->next = now + DOOR_SOON_MS;
+		return;
+	}
+	Desktop desktop = DESKTOP_UNKNOWN;
+	pid_t pid = 0;
+	if (!served && running_desktop(&pw, &desktop, &pid))
+	{
+		if (now < d->desktopEnds)
+			d->next = now + DOOR_SOON_MS;
+		else
+		{
+			/* nobody says when it ends */
+			d->next = now + SESMAN_DOOR_RETRY_MS;
+			door_decided(udp, SESMAN_DOOR_DESKTOP);
+		}
+		return;
+	}
+	door_begin(cfg, udp, ls, &pw, !served);
+}
+
+/* the ms poll() may sleep before door_tick() has work, -1: none */
+static int door_timeout(freerdp_udp_listener* udp)
+{
+	const SesmanDoorKeeper* d = &g_door;
+	if (!g_quicRelay || !udp)
+		return -1;
+	uint64_t at = d->next;
+	if (d->slot && d->door.starting)
+		at = d->door.started + SESMAN_DOOR_START_MS;
+	else if (d->slot ? !d->claimed : (d->hold >= 0))
+		at = d->begun + DOOR_CLAIM_MS;
+	else if (d->slot)
+		return -1;
+	const uint64_t now = now_ms();
+	return (at > now) ? (int)(at - now) : 0;
+}
+#endif
+
 #if defined(WITH_SESMAN_QUIC)
 /* ---------------------------------------------------------------------- */
 /* --quic: the port's answer until a user's shadow server holds it         */
@@ -2248,8 +2843,6 @@ static void quic_door_read(int fd)
 /* ---------------------------------------------------------------------- */
 /* USB from clients (sesman_usb.h)                                         */
 /* ---------------------------------------------------------------------- */
-
-static SesmanUsb* g_usb;
 
 /* Only a shadow server we started asks: the installed program, in the unit we start in the
  * user's manager. Read as root: /proc/<pid>/exe of another user. */
@@ -2703,6 +3296,9 @@ int main(int argc, char** argv)
 			quic_key_init();
 			g_prestartFile = cfg.prestartFile;
 			quic_reset_wait_update();
+#if defined(WITH_SESMAN_DOOR)
+			door_init(udp);
+#endif
 #endif
 		}
 		ls.udp = udp;
@@ -2782,7 +3378,7 @@ int main(int argc, char** argv)
 	{
 		/* the listeners, and with --udp the connections' control sockets */
 		struct pollfd
-		    fds[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX + SESMAN_USB_CONNS_MAX + 1];
+		    fds[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX + SESMAN_USB_CONNS_MAX + 1 + 2];
 		size_t slotOf[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX + SESMAN_USB_CONNS_MAX + 1];
 		nfds_t n = 0;
 		for (size_t x = 0; x < ls.count; x++)
@@ -2823,6 +3419,14 @@ int main(int argc, char** argv)
 				fds[n++] = (struct pollfd){ .fd = usbFds[x], .events = POLLIN };
 			}
 		}
+		const nfds_t usbEnd = n;
+#if defined(WITH_SESMAN_DOOR)
+		/* both are read in door_tick() */
+		if (g_door.ended >= 0)
+			fds[n++] = (struct pollfd){ .fd = g_door.ended, .events = POLLIN };
+		if (g_door.hold >= 0)
+			fds[n++] = (struct pollfd){ .fd = g_door.hold, .events = POLLIN };
+#endif
 		const bool waits = listeners_waiting(&ls);
 		const uint64_t now = now_ms();
 		int timeout = !waits ? -1 : (now >= nextTry) ? 0 : (int)(nextTry - now);
@@ -2835,6 +3439,11 @@ int main(int argc, char** argv)
 		const int prestartTimeout = prestart_timeout(&cfg);
 		if ((prestartTimeout >= 0) && ((timeout < 0) || (prestartTimeout < timeout)))
 			timeout = prestartTimeout;
+#endif
+#if defined(WITH_SESMAN_DOOR)
+		const int waitingTimeout = door_timeout(udp);
+		if ((waitingTimeout >= 0) && ((timeout < 0) || (waitingTimeout < timeout)))
+			timeout = waitingTimeout;
 #endif
 		if (poll(fds, n, timeout) < 0)
 		{
@@ -2852,7 +3461,7 @@ int main(int argc, char** argv)
 			if (fds[x].revents)
 				udp_slot_ready(udp, &g_udpSlots[slotOf[x]]);
 #endif
-		for (nfds_t x = doors; x < n; x++)
+		for (nfds_t x = doors; x < usbEnd; x++)
 			if (fds[x].revents)
 				sesman_usb_ready(g_usb, fds[x].fd);
 #if defined(WITH_SESMAN_QUIC)
@@ -2903,6 +3512,9 @@ int main(int argc, char** argv)
 				}
 			}
 		}
+#endif
+#if defined(WITH_SESMAN_DOOR)
+		door_tick(&cfg, udp, &ls);
 #endif
 		for (nfds_t k = 0; k < listening; k++)
 		{
