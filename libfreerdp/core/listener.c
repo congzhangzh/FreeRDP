@@ -446,7 +446,7 @@ BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
 		WLog_ERR(TAG, "QUIC: at most %" PRIuz " listeners", ARRAYSIZE(listener->quic));
 		return FALSE;
 	}
-	rdpQuicListener* quic = quic_listener_new_relay(fd, settings, resetKey, &listener->holdQuic);
+	rdpQuicListener* quic = quic_listener_new_relay(fd, settings, resetKey, &listener->quicGate);
 	if (!quic)
 		return FALSE;
 	listener->quic[listener->num_quic++] = quic;
@@ -460,12 +460,40 @@ BOOL freerdp_listener_open_quic_relay(freerdp_listener* instance, int fd,
 #endif
 }
 
+#if defined(WITH_QUIC)
+static void listener_quic_gate(rdpListener* listener, LONG flag, BOOL on)
+{
+	LONG was = 0;
+	do
+	{
+		was = InterlockedCompareExchange(&listener->quicGate, 0, 0);
+	} while (InterlockedCompareExchange(&listener->quicGate, on ? (was | flag) : (was & ~flag),
+	                                    was) != was);
+}
+#endif
+
 void freerdp_listener_hold_quic(freerdp_listener* instance, BOOL hold)
 {
 	WINPR_ASSERT(instance);
 	rdpListener* listener = (rdpListener*)instance->listener;
 	WINPR_ASSERT(listener);
-	(void)InterlockedExchange(&listener->holdQuic, hold ? 1 : 0);
+#if defined(WITH_QUIC)
+	listener_quic_gate(listener, QUIC_GATE_HOLD, hold);
+#else
+	WINPR_UNUSED(hold);
+#endif
+}
+
+void freerdp_listener_door_quic(freerdp_listener* instance, BOOL door)
+{
+	WINPR_ASSERT(instance);
+	rdpListener* listener = (rdpListener*)instance->listener;
+	WINPR_ASSERT(listener);
+#if defined(WITH_QUIC)
+	listener_quic_gate(listener, QUIC_GATE_DOOR, door);
+#else
+	WINPR_UNUSED(door);
+#endif
 }
 
 size_t freerdp_listener_drop_closed_quic_relays(freerdp_listener* instance)
@@ -537,7 +565,7 @@ static BOOL freerdp_listener_open_quic_shared(rdpListener* listener, const char*
 	/* the UDP listener owns pair[1] now; an empty message on pair[0], then its close, end the relay
 	 * (the engine's when it is freed) */
 	rdpQuicListener* quic =
-	    quic_listener_new_relay(pair[0], settings, nullptr, &listener->holdQuic);
+	    quic_listener_new_relay(pair[0], settings, nullptr, &listener->quicGate);
 	if (!quic)
 	{
 		if (_send((SOCKET)pair[0], "", 0, MSG_NOSIGNAL) < 0)

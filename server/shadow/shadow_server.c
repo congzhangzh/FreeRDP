@@ -51,6 +51,7 @@
 #include "shadow.h"
 #if defined(WITH_SHADOW_SESMAN_UDP)
 #include "shadow_sesman_udp.h"
+#include "../../libfreerdp/core/listener_quic.h"
 #include "shadow_door.h"
 #endif
 #include "shadow_cert_files.h"
@@ -1712,6 +1713,8 @@ static BOOL shadow_server_open_desktop(rdpShadowServer* server, const SesmanDoor
 #endif
 	if (shadow_subsystem_start(server->subsystem) < 0)
 		return FALSE;
+	/* from here on it takes clients as every server does */
+	freerdp_listener_door_quic(server->listener, FALSE);
 	WLog_INFO(TAG, "the desktop is open after %" PRIu64 " ms", GetTickCount64() - start);
 	return TRUE;
 }

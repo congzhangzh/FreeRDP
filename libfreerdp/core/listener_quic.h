@@ -52,6 +52,11 @@ extern "C"
 	 * once; the connections there are go on. Also for the listeners opened later. Any thread. */
 	FREERDP_LOCAL void freerdp_listener_hold_quic(freerdp_listener* instance, BOOL hold);
 
+	/** @brief A server that waits for a login without a desktop: a new QUIC client first proves its
+	 * address (a Retry, RFC 9000 8.1.2) and only QUIC_DOOR_CONNS connections are taken, the next is
+	 * refused at once. Also for the listeners opened later: set it before those. Any thread. */
+	FREERDP_LOCAL void freerdp_listener_door_quic(freerdp_listener* instance, BOOL door);
+
 	/** @brief A QUIC client was sent the last thing it is told: our side of its stream ends, what
 	 * it still sends is dropped until it has closed, for ms at most (dropped: how many bytes).
 	 * Nothing can be written after it. Call it on the peer's own thread.

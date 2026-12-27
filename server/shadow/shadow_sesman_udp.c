@@ -152,6 +152,9 @@ void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
 		               "serves it): TCP and RDP-UDP only, tried again with the next connection");
 		return;
 	}
+	/* before the first client: at the door each proves its address, and only a few are taken */
+	freerdp_listener_door_quic(server->listener,
+	                           server->door && !shadow_door_is_open(server->door));
 	/* closing pair[0] ends the relay in the session manager, so another server may claim it */
 	const BOOL opened = freerdp_listener_open_quic_relay(server->listener, pair[0],
 	                                                     server->settings, keyed ? key : nullptr);

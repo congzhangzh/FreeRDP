@@ -87,6 +87,7 @@
  * process stood still */
 #define QUIC_STOOD_STILL (3ULL * NGTCP2_SECONDS)
 #define QUIC_KEEP_ALIVE (10ULL * NGTCP2_SECONDS) /* RDP sessions sit idle; keep NAT bindings */
+#define QUIC_RETRY_VALID (10ULL * NGTCP2_SECONDS) /* a client comes back with the token by then */
 #define QUIC_CLOSE_LINGER_MS 2000 /* after Close(): wait this long for the last bytes' ACKs */
 /* but not when what was sent before has had no answer for this long: no ACK will come */
 #define QUIC_UNANSWERED (3ULL * NGTCP2_SECONDS)
@@ -210,7 +211,8 @@ struct quic_engine
 	 * its own; relayClosed (written under lock) once its other end closed */
 	BOOL relay;
 	BOOL relayClosed;
-	LONG* hold; /* server, a relay's: not 0: a new client is refused (quic_listener_new_relay) */
+	LONG* gate; /* server, a relay's: QUIC_GATE_*, whom it takes (quic_listener_new_relay) */
+	uint8_t retrySecret[32]; /* server: what a Retry's token is made with; this engine only */
 	UINT32 softErrors; /* client: socket errors carried through once the connection was up */
 	quicCc cc;         /* server: for the clients that name none; client: its own */
 	UINT64 lastMark;   /* client: when the I/O thread was last seen running (quic_client_mark) */
@@ -2117,18 +2119,17 @@ static BOOL quic_conn_init_tls(quicEngine* e, rdpQuicConn* c, const char* sni)
 	return TRUE;
 }
 
-/* The answer to a client's first packet while the server takes nobody: the client goes to TCP at
+/* The answer to the first packet of a client the server does not take: the client goes to TCP at
  * once. Nothing is kept for it. */
 static void quic_engine_refuse(quicEngine* e, const struct sockaddr* from, int fromLen,
-                               const ngtcp2_pkt_hd* hd)
+                               const ngtcp2_pkt_hd* hd, uint64_t code, const char* reason)
 {
 	if (quic_lose())
 		return;
-	static const char reason[] = "the server's desktop ends";
 	BYTE message[UDPOTHER_HEADER + QUIC_PKT];
 	const ngtcp2_ssize n = ngtcp2_crypto_write_connection_close(
-	    &message[UDPOTHER_HEADER], QUIC_PKT, hd->version, &hd->scid, &hd->dcid,
-	    NGTCP2_CONNECTION_REFUSED, (const uint8_t*)reason, sizeof(reason) - 1);
+	    &message[UDPOTHER_HEADER], QUIC_PKT, hd->version, &hd->scid, &hd->dcid, code,
+	    (const uint8_t*)reason, strlen(reason));
 	if ((n <= 0) || !udpother_encode(message, from, (size_t)fromLen))
 		return;
 	message[0] = UDPOTHER_ANSWER_ONLY; /* whoever sent this is no client of ours */
@@ -2137,6 +2138,47 @@ static void quic_engine_refuse(quicEngine* e, const struct sockaddr* from, int f
 		WLog_DBG(TAG, "relay send of a refusal: error %d", WSAGetLastError());
 	else
 		WLog_INFO(TAG, "a new QUIC client is refused: %s", reason);
+}
+
+static BOOL quic_is_retry_token(const ngtcp2_pkt_hd* hd)
+{
+	return hd->token && (hd->tokenlen > 0) && (hd->token[0] == NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY2);
+}
+
+/* At the door a client proves its address first (RFC 9000 8.1.2): its first packet is answered with
+ * a token that names the address, smaller than the question, and nothing is kept until the client
+ * comes again with it. Its next packets go to the ID we name here, so that ID says again which
+ * congestion control the client named in its own (quic_cid_cc). */
+static void quic_engine_send_retry(quicEngine* e, const struct sockaddr* from, int fromLen,
+                                   const ngtcp2_pkt_hd* hd)
+{
+	if (quic_lose())
+		return;
+	ngtcp2_cid scid = WINPR_C_ARRAY_INIT;
+	scid.datalen = QUIC_SCID_LEN;
+	if (RAND_bytes(scid.data, QUIC_SCID_LEN) != 1)
+		return;
+	scid.data[0] = QUIC_SCID_FIRST;
+	const int asked = quic_cid_cc(hd->dcid.data, hd->dcid.datalen);
+	if (asked >= 0)
+		quic_cid_set_cc(&scid, (BYTE)asked);
+
+	uint8_t token[NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN2] = WINPR_C_ARRAY_INIT;
+	const ngtcp2_ssize tokenlen = ngtcp2_crypto_generate_retry_token2(
+	    token, e->retrySecret, sizeof(e->retrySecret), hd->version, (const ngtcp2_sockaddr*)from,
+	    WINPR_ASSERTING_INT_CAST(ngtcp2_socklen, fromLen), &scid, &hd->dcid, quic_now());
+	if (tokenlen <= 0)
+		return;
+	BYTE message[UDPOTHER_HEADER + QUIC_PKT];
+	const ngtcp2_ssize n = ngtcp2_crypto_write_retry(
+	    &message[UDPOTHER_HEADER], QUIC_PKT, hd->version, &hd->scid, &scid, &hd->dcid, token,
+	    WINPR_ASSERTING_INT_CAST(size_t, tokenlen));
+	if ((n <= 0) || !udpother_encode(message, from, (size_t)fromLen))
+		return;
+	message[0] = UDPOTHER_ANSWER_ONLY; /* whoever sent this is no client of ours yet */
+	if (_send(e->sock, (const char*)message, WINPR_ASSERTING_INT_CAST(int, UDPOTHER_HEADER + n),
+	          MSG_NOSIGNAL) < 0)
+		WLog_DBG(TAG, "relay send of a retry: error %d", WSAGetLastError());
 }
 
 static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, int fromLen,
@@ -2149,9 +2191,37 @@ static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, i
 	 * packet's head expects */
 	if (hd.version != NGTCP2_PROTO_VER_V1)
 		return;
-	if (e->hold && (InterlockedCompareExchange(e->hold, 0, 0) != 0))
+	const LONG gate = e->gate ? InterlockedCompareExchange(e->gate, 0, 0) : 0;
+	if ((gate & QUIC_GATE_HOLD) != 0)
 	{
-		quic_engine_refuse(e, from, fromLen, &hd);
+		quic_engine_refuse(e, from, fromLen, &hd, NGTCP2_CONNECTION_REFUSED,
+		                   "the server's desktop ends");
+		return;
+	}
+	/* also when the desktop opened between a client's Retry and its answer */
+	const BOOL proven = e->gate && quic_is_retry_token(&hd);
+	ngtcp2_cid odcid = hd.dcid;
+	if (proven)
+	{
+		if (ngtcp2_crypto_verify_retry_token2(
+		        &odcid, hd.token, hd.tokenlen, e->retrySecret, sizeof(e->retrySecret), hd.version,
+		        (const ngtcp2_sockaddr*)from, WINPR_ASSERTING_INT_CAST(ngtcp2_socklen, fromLen),
+		        &hd.dcid, QUIC_RETRY_VALID, quic_now()) != 0)
+		{
+			quic_engine_refuse(e, from, fromLen, &hd, NGTCP2_INVALID_TOKEN,
+			                   "the token is not valid here");
+			return;
+		}
+	}
+	else if ((gate & QUIC_GATE_DOOR) != 0)
+	{
+		quic_engine_send_retry(e, from, fromLen, &hd);
+		return;
+	}
+	if (((gate & QUIC_GATE_DOOR) != 0) && (e->nconns >= QUIC_DOOR_CONNS))
+	{
+		quic_engine_refuse(e, from, fromLen, &hd, NGTCP2_CONNECTION_REFUSED,
+		                   "too many clients wait for a login");
 		return;
 	}
 	if (e->nconns >= QUIC_MAX_CONNS)
@@ -2214,8 +2284,16 @@ static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, i
 		tp.initial_max_stream_data_uni = 64u * 1024u;
 		tp.max_datagram_frame_size = 65535;
 	}
-	tp.original_dcid = hd.dcid;
+	tp.original_dcid = odcid;
 	tp.original_dcid_present = 1;
+	if (proven)
+	{
+		tp.retry_scid = hd.dcid;
+		tp.retry_scid_present = 1;
+		st.token = hd.token;
+		st.tokenlen = hd.tokenlen;
+		st.token_type = NGTCP2_TOKEN_TYPE_RETRY;
+	}
 	/* the first connection ID's token; the later ones carry theirs (quic_cb_new_cid) */
 	if (ngtcp2_crypto_generate_stateless_reset_token(tp.stateless_reset_token, e->resetSecret,
 	                                                 sizeof(e->resetSecret), &scid) != 0)
@@ -2693,6 +2771,7 @@ static void quic_engine_free(quicEngine* e)
 	sk_X509_pop_free(e->chain, X509_free);
 	free(e->wtOrigins);
 	OPENSSL_cleanse(e->resetSecret, sizeof(e->resetSecret));
+	OPENSSL_cleanse(e->retrySecret, sizeof(e->retrySecret));
 	DeleteCriticalSection(&e->lock);
 	free(e);
 }
@@ -2716,6 +2795,7 @@ static quicEngine* quic_engine_new(BOOL server)
 	e->sockEvent = WSACreateEvent();
 	if (!e->wakeEvent || !e->stopEvent || !e->acceptEvent || !e->sockEvent ||
 	    (RAND_bytes(e->resetSecret, sizeof(e->resetSecret)) != 1) ||
+	    (RAND_bytes(e->retrySecret, sizeof(e->retrySecret)) != 1) ||
 	    (ngtcp2_crypto_ossl_init() != 0))
 	{
 		quic_engine_free(e);
@@ -3043,14 +3123,14 @@ static rdpQuicListener* quic_listener_alloc(const rdpSettings* settings)
 }
 
 rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings, const BYTE* resetKey,
-                                         LONG* hold)
+                                         LONG* gate)
 {
 	rdpQuicListener* listener = quic_listener_alloc(settings);
 	if (!listener)
 		return nullptr;
 	quicEngine* e = listener->engine;
 	e->relay = TRUE;
-	e->hold = hold;
+	e->gate = gate;
 	e->sock = (SOCKET)fd;
 	if (resetKey)
 	{
