@@ -94,12 +94,22 @@
 
 _Static_assert(HUB_WAITING < LINES, "places must stay for the devices on the list");
 
+/* Which of this computer's addresses a packet came to: the answer leaves from there. A computer
+ * with two networks would else answer from the one it prefers, and the other side drops that. */
+typedef struct
+{
+	int family; /* 0: not known, the system chooses */
+	struct in_pktinfo v4;
+	struct in6_pktinfo v6; /* on an IPv6 socket, for IPv4 too */
+} ownPlace;
+
 typedef struct
 {
 	hubLine* line;
 	struct sockaddr_storage from; /* when it came */
-	int words;                    /* before its hello: the first is answered, a second ends it */
-	int hello;                    /* it said who it is, and it is true */
+	ownPlace place;
+	int words; /* before its hello: the first is answered, a second ends it */
+	int hello; /* it said who it is, and it is true */
 	hubDevice dev;
 	char want[HUB_FINGERPRINT]; /* the computer an app asked for: it may come (back) later */
 	int target;                 /* index of that computer's line, or -1 */
@@ -187,6 +197,10 @@ typedef struct program
 
 	/* a device */
 	char hub[HUB_FINGERPRINT];
+	const char* ours; /* how the user starts our hub commands: they are printed ready to paste */
+	ownPlace place;   /* of the packet that is being read */
+	const char* hubHost;
+	const char* hubPort;
 	struct sockaddr_storage hubAddr;
 	socklen_t hubAddrLen;
 	hubLine* line;
@@ -299,6 +313,24 @@ static int address(const char* host, const char* port, struct sockaddr_storage* 
 	return 0;
 }
 
+/* Where the hub is now. A name is asked again for each new line, the address of a hub at home
+ * changes; the road stays IPv4 or IPv6 as it began. Asking takes time, so never while a line is up.
+ * @return 0, or -1: the name leads nowhere, the last address stays */
+static int hub_address(program* p)
+{
+	const struct addrinfo hints = { .ai_family = p->hubAddr.ss_family,
+		                            .ai_socktype = SOCK_DGRAM,
+		                            .ai_flags = AI_NUMERICSERV };
+	struct addrinfo* found = NULL;
+	if (getaddrinfo(p->hubHost, p->hubPort, &hints, &found) != 0)
+		return -1;
+	memset(&p->hubAddr, 0, sizeof(p->hubAddr));
+	memcpy(&p->hubAddr, found->ai_addr, found->ai_addrlen);
+	p->hubAddrLen = found->ai_addrlen;
+	freeaddrinfo(found);
+	return 0;
+}
+
 static int udp_socket(int family)
 {
 	const int s = socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -315,9 +347,9 @@ static void whole_packets(int s, int family)
 {
 	const int v4 = IP_PMTUDISC_PROBE;
 	const int v6 = IPV6_PMTUDISC_PROBE;
-	if (family == AF_INET)
-		(void)setsockopt(s, IPPROTO_IP, IP_MTU_DISCOVER, &v4, sizeof(v4));
-	else
+	/* an IPv6 socket on :: carries IPv4 too */
+	(void)setsockopt(s, IPPROTO_IP, IP_MTU_DISCOVER, &v4, sizeof(v4));
+	if (family == AF_INET6)
 		(void)setsockopt(s, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &v6, sizeof(v6));
 }
 
@@ -1023,18 +1055,18 @@ static int device_named(program* p, const char* id, const char* name)
 }
 
 /* no such computer: said to the user the way they asked */
-static void unknown_words(const char* what)
+static void unknown_words(const program* p, const char* what)
 {
 	char id[HUB_ID];
 	if (hub_id_read(what, id) == 0)
 		(void)fprintf(stderr,
 		              "This hub knows no computer with the ID %.3s %.3s %.3s. Check the digits, or "
-		              "look at the list (hub list).\n",
-		              id, &id[3], &id[6]);
+		              "look at the list: %s list\n",
+		              id, &id[3], &id[6], p->ours);
 	else
 		(void)fprintf(stderr,
-		              "This hub knows no computer called '%s'. To see its computers: hub list.\n",
-		              what);
+		              "This hub knows no computer called '%s'. To see its computers: %s list\n",
+		              what, p->ours);
 }
 
 /* A name that led to another ID the last time is said before anything goes there: the app itself
@@ -1100,11 +1132,12 @@ static void once_text(program* p, const char* text)
 		if (rc == HUB_JOINED_BARE)
 			(void)printf("%s\n", hub_join_words(HUB_JOINED_BARE));
 		if ((p->result == 0) && joins)
-			(void)printf(p->name[0] ? "The others see this name. Another one: hub name <new name>\n"
-			                        : "To give it a name: hub name <new name>\n");
+			(void)printf("%s: %s name <new name>\n",
+			             p->name[0] ? "The others see this name. Another one" : "To give it a name",
+			             p->ours);
 	}
 	else if (found && (strcmp(text, "unknown") == 0))
-		unknown_words(p->target);
+		unknown_words(p, p->target);
 	else if ((strcmp(text, "left") == 0) || ((strcmp(text, "end") == 0) && (!found || p->id[0])))
 		p->result = 0;
 	else
@@ -1193,7 +1226,7 @@ static void device_text(program* p, const char* text)
 		p->ready = p->id[0] && (strcmp(text, "ready") == 0);
 		say("the hub says: %s", text);
 		if (strcmp(text, "unknown") == 0)
-			unknown_words(p->id[0] ? p->id : p->target);
+			unknown_words(p, p->id[0] ? p->id : p->target);
 	}
 }
 
@@ -1687,6 +1720,10 @@ static void door_set(program* p, int open)
 	p->doorOpen = open;
 }
 
+#define NOT_KNOWN                                                                                  \
+	"This hub no longer knows this device. Ask whoever runs the hub for a new code, then run: %s " \
+	"join <hub> <code>"
+
 static void device_line_end(program* p, uint64_t now)
 {
 	if (!p->line)
@@ -1698,15 +1735,14 @@ static void device_line_end(program* p, uint64_t now)
 	const uint64_t again = refused ? AGAIN_REFUSED : p->full ? AGAIN_FULL : AGAIN;
 	if (p->once && refused)
 	{
-		(void)fprintf(
-		    stderr, "%s\n",
-		    strncmp(p->once, "join ", 5) == 0
-		        ? "The hub has no open code: ask for a new one (hub invite)."
-		        : "The hub doesn't know this device (any more): join it with a new code.");
+		if (strncmp(p->once, "join ", 5) == 0)
+			(void)fprintf(stderr, "The hub has no open code: ask for a new one (hub invite).\n");
+		else
+			(void)fprintf(stderr, NOT_KNOWN "\n", p->ours);
 		stop = 1;
 	}
 	else if (refused)
-		say("the hub doesn't know this device (any more): join it with a new code");
+		say(NOT_KNOWN, p->ours);
 	if (p->full && (p->role == HUB_COMPUTER))
 		say("this computer is connected to the hub already, by another helper with its key");
 	else if (p->full)
@@ -1740,12 +1776,66 @@ static void device_line_end(program* p, uint64_t now)
 /* both                                                                                       */
 /* ------------------------------------------------------------------------------------------ */
 
+static ssize_t road_receive(program* p, uint8_t* data, size_t size, struct sockaddr_storage* from,
+                            socklen_t* fromLen)
+{
+	_Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+	struct iovec part = { .iov_base = data, .iov_len = size };
+	struct msghdr m = { .msg_name = from,
+		                .msg_namelen = sizeof(*from),
+		                .msg_iov = &part,
+		                .msg_iovlen = 1,
+		                .msg_control = control,
+		                .msg_controllen = sizeof(control) };
+	const ssize_t n = recvmsg(p->road, &m, 0);
+	if (n < 0)
+		return n;
+	*fromLen = m.msg_namelen;
+	p->place.family = 0;
+	for (struct cmsghdr* c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+	{
+		if ((c->cmsg_level == IPPROTO_IP) && (c->cmsg_type == IP_PKTINFO))
+		{
+			p->place.family = AF_INET;
+			memcpy(&p->place.v4, CMSG_DATA(c), sizeof(p->place.v4));
+			p->place.v4.ipi_ifindex = 0; /* the way there is the system's choice */
+		}
+		else if ((c->cmsg_level == IPPROTO_IPV6) && (c->cmsg_type == IPV6_PKTINFO))
+		{
+			p->place.family = AF_INET6;
+			memcpy(&p->place.v6, CMSG_DATA(c), sizeof(p->place.v6));
+			if (!IN6_IS_ADDR_LINKLOCAL(&p->place.v6.ipi6_addr))
+				p->place.v6.ipi6_ifindex = 0;
+		}
+	}
+	return n;
+}
+
 static void on_send(void* user, hubLine* line, const struct sockaddr* to, socklen_t toLen,
                     const uint8_t* data, size_t len)
 {
-	(void)line;
+	program* p = user;
+	const int x = p->role == HUB_NONE ? hub_index(p, line) : -1;
+	const ownPlace* own = x >= 0 ? &p->members[x].place : &p->place;
+	_Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(struct in6_pktinfo))] = { 0 };
+	struct iovec part = { .iov_base = (void*)data, .iov_len = len };
+	struct msghdr m = {
+		.msg_name = (void*)to, .msg_namelen = toLen, .msg_iov = &part, .msg_iovlen = 1
+	};
+	if ((p->role == HUB_NONE) && (own->family != 0))
+	{
+		const int four = own->family == AF_INET;
+		const size_t size = four ? sizeof(own->v4) : sizeof(own->v6);
+		m.msg_control = control;
+		m.msg_controllen = CMSG_SPACE(size);
+		struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+		c->cmsg_level = four ? IPPROTO_IP : IPPROTO_IPV6;
+		c->cmsg_type = four ? IP_PKTINFO : IPV6_PKTINFO;
+		c->cmsg_len = CMSG_LEN(size);
+		memcpy(CMSG_DATA(c), four ? (const void*)&own->v4 : (const void*)&own->v6, size);
+	}
 	/* a packet the network doesn't take is a lost packet: QUIC deals with it */
-	(void)sendto(((program*)user)->road, data, len, 0, to, toLen);
+	(void)sendmsg(p->road, &m, 0);
 }
 
 static void on_packet(void* user, hubLine* line, uint32_t flow, const uint8_t* data, size_t len)
@@ -1824,6 +1914,7 @@ static void hub_road(program* p, const hubCalls* calls, const struct sockaddr_st
 		if (!hub_line_owns(m->line, data, len))
 			continue;
 		m->heard = now;
+		m->place = p->place;
 		if (hub_line_read(m->line, (const struct sockaddr*)from, fromLen, data, len, now) != 0)
 			hub_drop(p, x, "gone");
 		return;
@@ -1835,8 +1926,9 @@ static void hub_road(program* p, const hubCalls* calls, const struct sockaddr_st
 	    (const struct sockaddr*)from, fromLen, data, len, p->queueLimit, now);
 	if (!line)
 		return;
-	p->members[empty] =
-	    (member){ .line = line, .from = *from, .target = -1, .since = now, .heard = now };
+	p->members[empty] = (member){
+		.line = line, .from = *from, .place = p->place, .target = -1, .since = now, .heard = now
+	};
 	if (hub_line_read(line, (const struct sockaddr*)from, fromLen, data, len, now) != 0)
 		hub_drop(p, empty, "gone");
 }
@@ -1847,9 +1939,8 @@ static void read_road(program* p, const hubCalls* calls)
 	for (int x = 0; x < BATCH; x++)
 	{
 		struct sockaddr_storage from;
-		socklen_t fromLen = sizeof(from);
-		const ssize_t n =
-		    recvfrom(p->road, data, sizeof(data), 0, (struct sockaddr*)&from, &fromLen);
+		socklen_t fromLen = 0;
+		const ssize_t n = road_receive(p, data, sizeof(data), &from, &fromLen);
 		if (n < 0)
 		{
 			if ((errno == EAGAIN) || (errno == EWOULDBLOCK))
@@ -1953,6 +2044,9 @@ static uint64_t service(program* p, const hubCalls* calls)
 	{
 		if (now < p->again)
 			return p->again < due ? p->again : due;
+		if (p->again > 0)
+			(void)hub_address(p);
+		now = hub_now();
 		p->welcome = p->unfit = p->removed = p->full = 0;
 		p->opened = 0;
 		p->line = hub_line_connect(p->tls, calls, (const struct sockaddr*)&p->local, p->localLen,
@@ -2010,7 +2104,10 @@ static void run(program* p)
 			break;
 		if (p->once && (hub_now() - start > ONCE_TIME))
 		{
-			(void)fprintf(stderr, "No hub answers there.\n");
+			(void)fprintf(stderr,
+			              "The hub at %s does not answer. Check your network: this version needs "
+			              "UDP. If others can reach the hub, ask whoever runs it.\n",
+			              p->hubHost);
 			break;
 		}
 		struct pollfd fds[4 + DEVICE_FLOWS + HUB_PIPES];
@@ -2102,7 +2199,10 @@ static int hub_read(program* p, const char* folder)
 	(void)snprintf(file, sizeof(file), "%s/hub", folder);
 	if (read_word(file, p->hub, sizeof(p->hub)) == 0)
 		return 0;
-	(void)fprintf(stderr, "This device has not joined a hub yet (no %s).\n", file);
+	(void)fprintf(stderr,
+	              "This device has not joined a hub yet. Ask whoever runs the hub for a code, then "
+	              "run: %s join <hub> <code>\n",
+	              p->ours);
 	return -1;
 }
 
@@ -2210,8 +2310,15 @@ static int find_done(const program* p)
 		}
 		name_keep(p);
 	}
+	else if (strcmp(p->state, "closed") == 0)
+		(void)fprintf(stderr,
+		              "%s is connected to the hub, but its desktop server does not answer. On that "
+		              "computer, run: uvx rdp-kit-server doctor\n",
+		              LABEL(p));
+	else
+		(void)fprintf(stderr, "%s is not connected to the hub. Is it switched on?\n", LABEL(p));
 	(void)printf("%s %s %s\n", p->id, or_none(p->name), p->state);
-	return 0;
+	return strcmp(p->state, "on") == 0 ? 0 : -1;
 }
 
 /* `join` and `leave` have been answered with yes: keep or forget the hub's fingerprint, and the ID
@@ -2276,28 +2383,30 @@ static int everybody(const char* folder)
 
 static int usage(void)
 {
-	(void)fprintf(stderr,
-	              "freerdp-session-hub key <folder>\n"
-	              "    makes this device's key and prints its fingerprint\n"
-	              "freerdp-session-hub hub <folder> <address> <port>\n"
-	              "    the folder holds the hub's key and its register\n"
-	              "freerdp-session-hub invite <folder> <app|computer>\n"
-	              "    prints a code: it lets one device in, within 10 minutes\n"
-	              "freerdp-session-hub devices <folder>\n"
-	              "freerdp-session-hub remove <folder> <ID or name>\n"
-	              "freerdp-session-hub join <folder> <hub> <port> <app|computer> [name] <code>\n"
-	              "    without a name it takes this computer's host name; - is no name\n"
-	              "freerdp-session-hub name <folder> <hub> <port> <new name, or ->\n"
-	              "freerdp-session-hub leave <folder> <hub> <port>\n"
-	              "freerdp-session-hub list <folder> <hub> <port>\n"
-	              "    which computers can be reached\n"
-	              "freerdp-session-hub find <folder> <hub> <port> <ID or name>\n"
-	              "    prints ID, name and on, off or closed (its desktop server doesn't answer)\n"
-	              "freerdp-session-hub app <folder> <hub> <port> <ID or name> <local port>\n"
-	              "freerdp-session-hub computer <folder> <hub> <port> <desktop server> <port>\n"
-	              "    the folder holds the device's key and 'hub': the hub's fingerprint\n"
-	              "In front: --queue-ms <n> (a packet waits no longer, 20), --pipe-kb <n> (what a "
-	              "TCP connection sends ahead, 512) and --numbers (a line a second)\n");
+	(void)fprintf(
+	    stderr, "freerdp-session-hub key <folder>\n"
+	            "    makes this device's key and prints its fingerprint\n"
+	            "freerdp-session-hub hub <folder> <address> <port>\n"
+	            "    the folder holds the hub's key and its register\n"
+	            "freerdp-session-hub invite <folder> <app|computer>\n"
+	            "    prints a code: it lets one device in, within 10 minutes\n"
+	            "freerdp-session-hub devices <folder>\n"
+	            "freerdp-session-hub remove <folder> <ID or name>\n"
+	            "freerdp-session-hub join <folder> <hub> <port> <app|computer> [name] <code>\n"
+	            "    without a name it takes this computer's host name; - is no name\n"
+	            "freerdp-session-hub name <folder> <hub> <port> <new name, or ->\n"
+	            "freerdp-session-hub leave <folder> <hub> <port>\n"
+	            "freerdp-session-hub list <folder> <hub> <port>\n"
+	            "    which computers can be reached\n"
+	            "freerdp-session-hub find <folder> <hub> <port> <ID or name>\n"
+	            "    prints ID, name and on, off or closed (its desktop server doesn't answer);\n"
+	            "    only on is a yes\n"
+	            "freerdp-session-hub app <folder> <hub> <port> <ID or name> <local port>\n"
+	            "freerdp-session-hub computer <folder> <hub> <port> <desktop server> <port>\n"
+	            "    the folder holds the device's key and 'hub': the hub's fingerprint\n"
+	            "In front: --queue-ms <n> (a packet waits no longer, 20), --pipe-kb <n> (what a "
+	            "TCP connection sends ahead, 512), --numbers (a line a second) and --ours <words> "
+	            "(how the user starts these commands: 'hub')\n");
 	return 2;
 }
 
@@ -2306,6 +2415,7 @@ int main(int argc, char* argv[])
 	static program p;
 	char key[512];
 	char crt[512];
+	p.ours = "hub";
 	p.queueLimit = 20 * MS;
 	p.pipeWindow = HUB_PIPE_WINDOW;
 	p.road = p.inside = p.door = p.serverAsk = -1;
@@ -2322,6 +2432,8 @@ int main(int argc, char* argv[])
 	{
 		if (strcmp(argv[a], "--numbers") == 0)
 			p.numbers = 1;
+		else if ((strcmp(argv[a], "--ours") == 0) && (a + 1 < argc))
+			p.ours = argv[++a];
 		else if ((strcmp(argv[a], "--queue-ms") == 0) && (a + 1 < argc))
 		{
 			char* end = NULL;
@@ -2388,8 +2500,9 @@ int main(int argc, char* argv[])
 		const int joins = strcmp(what, "join") == 0;
 		p.role = HUB_APP;
 		p.result = 1;
-		if ((address(argv[a + 2], argv[a + 3], &p.hubAddr, &p.hubAddrLen) != 0) ||
-		    (joins && (hub_kind(argv[a + 4]) == HUB_NONE)))
+		p.hubHost = argv[a + 2];
+		p.hubPort = argv[a + 3];
+		if (joins && (hub_kind(argv[a + 4]) == HUB_NONE))
 			return usage();
 		if (joins ? join_prepare(&p, dir, &argv[a + 4], argc - a - 4, word) != 0
 		          : hub_read(&p, dir) != 0)
@@ -2403,8 +2516,8 @@ int main(int argc, char* argv[])
 		p.role = strcmp(what, "app") == 0 ? HUB_APP : HUB_COMPUTER;
 		if (hub_read(&p, dir) != 0)
 			return 1;
-		if (address(argv[a + 2], argv[a + 3], &p.hubAddr, &p.hubAddrLen) != 0)
-			return usage();
+		p.hubHost = argv[a + 2];
+		p.hubPort = argv[a + 3];
 		if (p.role == HUB_APP)
 		{
 			p.target = argv[a + 4];
@@ -2428,6 +2541,12 @@ int main(int argc, char* argv[])
 	else
 		return usage();
 
+	if (p.hubHost && (hub_address(&p) != 0))
+	{
+		(void)fprintf(stderr, "No address was found for the hub '%s', port %s.\n", p.hubHost,
+		              p.hubPort);
+		return 1;
+	}
 	if (RAND_bytes(p.secret, sizeof(p.secret)) != 1)
 		return 1;
 	p.tls =
@@ -2454,6 +2573,15 @@ int main(int argc, char* argv[])
 	whole_packets(p.road, family);
 	if (p.role == HUB_NONE)
 	{
+		const int on = 1;
+		const int off = 0;
+		if (family == AF_INET)
+			(void)setsockopt(p.road, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
+		else
+		{
+			(void)setsockopt(p.road, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+			(void)setsockopt(p.road, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
+		}
 		if (bind(p.road, (const struct sockaddr*)&p.local, p.localLen) != 0)
 		{
 			perror("the hub's port");
