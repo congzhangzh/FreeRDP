@@ -160,6 +160,18 @@ static udpListenerRoute* udplistener_candidate_accept(udpListenerOther* other,
 	return route;
 }
 
+/* Caller holds the lock. What was kept may be from a socket that is closed since: its number may be
+ * another file's by now */
+static BOOL udplistener_socket_is_open(const freerdp_udp_listener* listener, SOCKET sockfd)
+{
+	for (size_t x = 0; x < listener->socketCount; x++)
+	{
+		if (listener->sockets[x].sockfd == sockfd)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /* Caller holds the lock. otherAnswer's word to a sender of whom nothing is kept */
 static void udplistener_other_answer(freerdp_udp_listener* listener, const udpListenerRoute* to,
                                      const BYTE* data, size_t length)
@@ -172,12 +184,8 @@ static void udplistener_other_answer(freerdp_udp_listener* listener, const udpLi
 	        : 0;
 	if ((n == 0) || (n > sizeof(out)))
 		return;
-	/* what was kept may be from a socket that is closed since */
-	for (size_t x = 0; x < listener->socketCount; x++)
-	{
-		if (listener->sockets[x].sockfd == to->sockfd)
-			udplistener_other_send(to->sockfd, &to->addr, to->addrlen, &to->local, out, n);
-	}
+	if (udplistener_socket_is_open(listener, to->sockfd))
+		udplistener_other_send(to->sockfd, &to->addr, to->addrlen, &to->local, out, n);
 }
 
 /* Caller holds the lock. FALSE: not kept, the sender needs an answer */
@@ -379,13 +387,7 @@ BOOL udplistener_other_forward(freerdp_udp_listener* listener)
 			else if (candidate)
 				route = udplistener_candidate_accept(other, candidate);
 		}
-		BOOL open = FALSE;
-		for (size_t x = 0; route && (x < listener->socketCount); x++)
-		{
-			if (listener->sockets[x].sockfd == route->sockfd)
-				open = TRUE;
-		}
-		if (open)
+		if (route && udplistener_socket_is_open(listener, route->sockfd))
 			udplistener_other_send(route->sockfd, &to, tolen, &route->local,
 			                       &message[UDPOTHER_HEADER], length - UDPOTHER_HEADER);
 		else
@@ -441,6 +443,8 @@ BOOL freerdp_udp_listener_set_other(freerdp_udp_listener* listener, int fd)
 		for (size_t x = 0; x < listener->other.keptCount; x++)
 		{
 			const udpListenerKept* kept = &listener->other.kept[x];
+			if (!udplistener_socket_is_open(listener, kept->from.sockfd))
+				continue;
 			udpListenerRoute* route =
 			    udplistener_route_add(&listener->other, &kept->from.addr, kept->from.addrlen);
 			if (!route)

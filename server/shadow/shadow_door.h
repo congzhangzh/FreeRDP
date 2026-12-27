@@ -102,6 +102,11 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	BOOL shadow_door_is_open(rdpShadowDoor* door);
 
+	/** Whether a client with this authStatus may go on: at the door only one whose login was
+	 *  checked here and is good (0 or more), whatever the connection's security says. */
+	WINPR_ATTR_NODISCARD
+	BOOL shadow_door_lets_in(rdpShadowDoor* door, int authStatus);
+
 	/** After a good login: asks for the desktop, unless somebody did, and waits up to ms.
 	 *  stop: the server's StopEvent */
 	WINPR_ATTR_NODISCARD

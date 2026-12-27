@@ -150,6 +150,19 @@ static BOOL run(freerdp_udp_listener* listener, SOCKET clients[], size_t count)
 		TEST(gets(pair[0], 20));
 	}
 
+	/* an address that went away meanwhile: its client's packet is dropped, the others are not */
+	TEST(ends(listener, pair[0]));
+	TEST(come(clients[4], 40));
+	TEST(come(clients[5], 41));
+	EnterCriticalSection(&listener->lock);
+	listener->other.kept[0].from.sockfd = INVALID_SOCKET;
+	LeaveCriticalSection(&listener->lock);
+	TEST(freerdp_udp_socket_pair(pair));
+	TEST(freerdp_udp_listener_set_other(listener, pair[1]));
+	TEST(told(pair[0], 1));
+	TEST(gets(pair[0], 41));
+	TEST(quiet((SOCKET)pair[0]));
+
 	/* it learns when that ends */
 	freerdp_udp_listener_keep_other(listener, FALSE);
 	TEST(told(pair[0], 0));

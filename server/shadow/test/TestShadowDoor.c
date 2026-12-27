@@ -149,8 +149,14 @@ static BOOL test_limits(void)
 	TEST(!shadow_door_has_room(door, 17));
 	TEST(shadow_door_login_by(door, 5000) == 125000);
 
+	/* only after a login that was checked: -1 is a wrong password, and also no check at all */
+	TEST(shadow_door_lets_in(door, 0));
+	TEST(shadow_door_lets_in(door, 1));
+	TEST(!shadow_door_lets_in(door, -1));
+
 	/* a server with its desktop has its own limits */
 	shadow_door_opened(door, TRUE);
+	TEST(shadow_door_lets_in(door, -1));
 	TEST(shadow_door_has_room(door, 16));
 	TEST(shadow_door_login_by(door, 5000) == 0);
 	shadow_door_free(door);

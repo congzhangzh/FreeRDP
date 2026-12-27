@@ -1154,6 +1154,7 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 			return FALSE;
 	}
 
+	BOOL refused = FALSE;
 	if (server->authentication && !(freerdp_settings_get_bool(settings, FreeRDP_NlaSecurity) ||
 	                                freerdp_settings_get_bool(settings, FreeRDP_ExtSecurity)))
 	{
@@ -1161,20 +1162,25 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 		{
 			authStatus = subsystem->Authenticate(subsystem, client, Username, Domain, Password);
 		}
-
-		if (authStatus < 0)
-		{
-			WLog_ERR(TAG, "client authentication failure: %d", authStatus);
-			/* Say why before the connection goes, or the client takes it for a network
-			 * failure and keeps reconnecting with the same wrong password. */
-			freerdp_set_error_info(peer->context->rdp, ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES);
-			WINPR_ASSERT(peer->Close);
-			if (!peer->Close(peer))
-				WLog_WARN(TAG, "failed to send the disconnect sequence to the client");
-			else
-				shadow_client_linger(peer, client->sockfd, TRUE);
-			return FALSE;
-		}
+		refused = authStatus < 0;
+	}
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	/* a desktop is started only for a login that was checked here */
+	if (server->door && !shadow_door_lets_in(server->door, authStatus))
+		refused = TRUE;
+#endif
+	if (refused)
+	{
+		WLog_ERR(TAG, "client authentication failure: %d", authStatus);
+		/* Say why before the connection goes, or the client takes it for a network
+		 * failure and keeps reconnecting with the same wrong password. */
+		freerdp_set_error_info(peer->context->rdp, ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES);
+		WINPR_ASSERT(peer->Close);
+		if (!peer->Close(peer))
+			WLog_WARN(TAG, "failed to send the disconnect sequence to the client");
+		else
+			shadow_client_linger(peer, client->sockfd, TRUE);
+		return FALSE;
 	}
 
 #if defined(WITH_SHADOW_SESMAN_UDP)

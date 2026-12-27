@@ -258,6 +258,11 @@ BOOL shadow_door_is_open(rdpShadowDoor* door)
 	return open;
 }
 
+BOOL shadow_door_lets_in(rdpShadowDoor* door, int authStatus)
+{
+	return shadow_door_is_open(door) || (authStatus >= 0);
+}
+
 BOOL shadow_door_has_room(rdpShadowDoor* door, size_t clients)
 {
 	return shadow_door_is_open(door) || (clients < SHADOW_DOOR_CLIENTS_MAX);
