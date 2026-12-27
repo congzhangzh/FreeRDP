@@ -1697,10 +1697,8 @@ static BOOL rdp_server_quic_cookie_is_owner(rdpRdp* rdp)
 		return TRUE; /* no owner to compare with: the login decides */
 	if (!nego_cookie_names_other_user(cookie, owner->pw_name))
 		return TRUE;
-	WLog_INFO(TAG,
-	          "a QUIC connection for another user (cookie '%s'), not this server's owner: "
-	          "closed before any credentials, the client connects over TCP",
-	          cookie);
+	WLog_INFO(TAG, "a QUIC connection for another user, not this server's owner: closed before any "
+	               "credentials, the client connects over TCP");
 	transport_quic_close_use_tcp(rdp->transport);
 	return FALSE;
 #else

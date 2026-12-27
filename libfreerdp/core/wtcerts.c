@@ -252,6 +252,19 @@ static BOOL CALLBACK wtcerts_once(WINPR_ATTR_UNUSED PINIT_ONCE once, WINPR_ATTR_
 }
 
 static BOOL wtcerts_ensure_locked(const char* dir, INT64 now, wtCertChain* chain);
+static BOOL wtcerts_read(const char* dir, INT64 now, BOOL drop, wtCertChain* chain);
+
+BOOL wtcerts_look(const char* dir, INT64 now, wtCertChain* chain)
+{
+	WINPR_ASSERT(chain);
+	wtcerts_free(chain);
+	if (!dir || !*dir || !InitOnceExecuteOnce(&wtcertsOnce, wtcerts_once, nullptr, nullptr))
+		return FALSE;
+	EnterCriticalSection(&wtcertsLock);
+	(void)wtcerts_read(dir, now, FALSE, chain);
+	LeaveCriticalSection(&wtcertsLock);
+	return wtcerts_current(chain, now) != nullptr;
+}
 
 BOOL wtcerts_ensure(const char* dir, INT64 now, wtCertChain* chain)
 {
@@ -281,12 +294,11 @@ size_t freerdp_webtransport_hashes(const char* dir, BYTE (*hashes)[32], size_t m
 	return n;
 }
 
-static BOOL wtcerts_ensure_locked(const char* dir, INT64 now, wtCertChain* chain)
+/* the folder's certificates that have not ended, by their start; drop: the files of those that have
+ * are deleted. TRUE when there was one that has ended */
+static BOOL wtcerts_read(const char* dir, INT64 now, BOOL drop, wtCertChain* chain)
 {
-	if (!dir || !*dir || !wtcerts_folder(dir))
-		return FALSE;
-
-	BOOL changed = FALSE;
+	BOOL ended = FALSE;
 	char* pattern = GetCombinedPath(dir, WTCERTS_PATTERN);
 	WIN32_FIND_DATAA fd = WINPR_C_ARRAY_INIT;
 	HANDLE h = pattern ? FindFirstFileA(pattern, &fd) : INVALID_HANDLE_VALUE;
@@ -303,8 +315,8 @@ static BOOL wtcerts_ensure_locked(const char* dir, INT64 now, wtCertChain* chain
 				WLog_WARN(TAG, "WebTransport certificates: %s is not one of ours, not used", path);
 			else if (c.notAfter <= now)
 			{
-				changed = TRUE; /* it ended: no page needs it any more */
-				if (!winpr_DeleteFile(path))
+				ended = TRUE; /* no page needs it any more */
+				if (drop && !winpr_DeleteFile(path))
 					WLog_WARN(TAG, "WebTransport certificates: %s ended but stays", path);
 				wtcerts_clear(&c);
 			}
@@ -317,6 +329,15 @@ static BOOL wtcerts_ensure_locked(const char* dir, INT64 now, wtCertChain* chain
 		FindClose(h);
 	}
 	qsort(chain->c, chain->n, sizeof(chain->c[0]), wtcerts_order);
+	return ended;
+}
+
+static BOOL wtcerts_ensure_locked(const char* dir, INT64 now, wtCertChain* chain)
+{
+	if (!dir || !*dir || !wtcerts_folder(dir))
+		return FALSE;
+
+	BOOL changed = wtcerts_read(dir, now, TRUE, chain);
 
 	/* a year ahead: the next starts a day before the last ends; none left, one from now */
 	while ((chain->n < WTCERTS_MAX) &&

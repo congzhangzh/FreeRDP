@@ -245,6 +245,12 @@ struct quic_engine
 	char* wtOrigins; /* server: the pages allowed WebTransport (/quic-web); nullptr: none, no h3 */
 };
 
+/* a server that waits for a login without a desktop (freerdp_listener_door_quic) */
+static BOOL quic_engine_at_door(const quicEngine* e)
+{
+	return e->gate && ((InterlockedCompareExchange(e->gate, 0, 0) & QUIC_GATE_DOOR) != 0);
+}
+
 struct rdp_quic_listener
 {
 	quicEngine* engine;
@@ -1939,6 +1945,7 @@ static CRITICAL_SECTION quicWtLock;
 static wtCertChain quicWtChain;   /* the folder's chain, or this process's one certificate */
 static char* quicWtDir = nullptr; /* the folder; nullptr: one certificate per process */
 static UINT64 quicWtCheckAt = 0;  /* GetTickCount64() of the next look at the folder */
+static BOOL quicWtLooked = FALSE; /* the chain was only read (quic_wt_refresh) */
 
 #define QUIC_WT_CHECK_MS (3600ULL * 1000) /* the folder is looked at hourly */
 #define QUIC_WT_MARGIN_S (24LL * 3600)    /* a certificate with less left is replaced */
@@ -1981,12 +1988,24 @@ static void quic_wt_log(INT64 now)
 		          hex);
 }
 
-/* under quicWtLock: the chain fresh enough for a handshake now */
-static BOOL quic_wt_refresh(void)
+/* under quicWtLock: the chain fresh enough for a handshake now. look: a server at the door makes
+ * nothing in the user's folder, it shows what is there; without a certificate there a browser waits
+ * until the desktop is open */
+static BOOL quic_wt_refresh(BOOL look)
 {
 	const INT64 now = (INT64)time(nullptr);
 	const wtCert* cur = wtcerts_current(&quicWtChain, now);
-	if (cur && (GetTickCount64() < quicWtCheckAt) && (cur->notAfter > now + QUIC_WT_MARGIN_S))
+	if (look && quicWtDir)
+	{
+		if (!cur)
+		{
+			(void)wtcerts_look(quicWtDir, now, &quicWtChain);
+			quicWtLooked = TRUE;
+		}
+		return wtcerts_current(&quicWtChain, now) != nullptr;
+	}
+	if (cur && !quicWtLooked && (GetTickCount64() < quicWtCheckAt) &&
+	    (cur->notAfter > now + QUIC_WT_MARGIN_S))
 		return TRUE;
 
 	BOOL changed = FALSE;
@@ -2024,13 +2043,14 @@ static BOOL quic_wt_refresh(void)
 		}
 	}
 	quicWtCheckAt = GetTickCount64() + QUIC_WT_CHECK_MS;
+	quicWtLooked = FALSE;
 	if (changed)
 		quic_wt_log(now);
 	return wtcerts_current(&quicWtChain, now) != nullptr;
 }
 
 /* the certificate a browser gets now (new references); dir: the folder, once per process */
-static BOOL quic_wt_cert_get(const char* dir, X509** cert, EVP_PKEY** key)
+static BOOL quic_wt_cert_get(const char* dir, BOOL look, X509** cert, EVP_PKEY** key)
 {
 	if (!InitOnceExecuteOnce(&quicWtOnce, quic_wt_once, nullptr, nullptr))
 		return FALSE;
@@ -2039,7 +2059,7 @@ static BOOL quic_wt_cert_get(const char* dir, X509** cert, EVP_PKEY** key)
 	if (dir && dir[0] && !quicWtDir && (quicWtChain.n == 0))
 		quicWtDir = _strdup(dir);
 	const wtCert* c =
-	    quic_wt_refresh() ? wtcerts_current(&quicWtChain, (INT64)time(nullptr)) : nullptr;
+	    quic_wt_refresh(look) ? wtcerts_current(&quicWtChain, (INT64)time(nullptr)) : nullptr;
 	if (c && (X509_up_ref(c->cert) == 1))
 	{
 		if (EVP_PKEY_up_ref(c->key) == 1)
@@ -2056,8 +2076,9 @@ static BOOL quic_wt_cert_get(const char* dir, X509** cert, EVP_PKEY** key)
 }
 
 /* a client that offers h3 and not rdp-quic/1 is a browser: it gets the ECDSA certificate */
-static int quic_client_hello(SSL* ssl, int* al, WINPR_ATTR_UNUSED void* arg)
+static int quic_client_hello(SSL* ssl, int* al, void* arg)
 {
+	const quicEngine* e = arg;
 	const unsigned char* ext = nullptr;
 	size_t n = 0;
 	if (!SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext,
@@ -2073,7 +2094,7 @@ static int quic_client_hello(SSL* ssl, int* al, WINPR_ATTR_UNUSED void* arg)
 
 	X509* cert = nullptr;
 	EVP_PKEY* key = nullptr;
-	const BOOL ok = quic_wt_cert_get(nullptr, &cert, &key);
+	const BOOL ok = quic_wt_cert_get(nullptr, quic_engine_at_door(e), &cert, &key);
 	if (ok)
 		SSL_certs_clear(ssl);
 	const BOOL used =
@@ -3047,8 +3068,11 @@ static BOOL quic_engine_server_tls(quicEngine* e, const rdpSettings* settings)
 		/* made or loaded now, so the list is in the log from the start */
 		X509* wc = nullptr;
 		EVP_PKEY* wk = nullptr;
+		const BOOL look = quic_engine_at_door(e);
 		if (!quic_wt_cert_get(
-		        freerdp_settings_get_string(settings, FreeRDP_QuicWebTransportCertDir), &wc, &wk))
+		        freerdp_settings_get_string(settings, FreeRDP_QuicWebTransportCertDir), look, &wc,
+		        &wk) &&
+		    !look)
 		{
 			WLog_ERR(TAG, "WebTransport: no certificate for the browsers");
 			return FALSE;
@@ -3093,7 +3117,7 @@ static BOOL quic_engine_server_tls(quicEngine* e, const rdpSettings* settings)
 }
 
 /* a server engine with its TLS and congestion control, no socket yet */
-static rdpQuicListener* quic_listener_alloc(const rdpSettings* settings)
+static rdpQuicListener* quic_listener_alloc(const rdpSettings* settings, LONG* gate)
 {
 	WINPR_ASSERT(settings);
 
@@ -3101,6 +3125,8 @@ static rdpQuicListener* quic_listener_alloc(const rdpSettings* settings)
 	if (!listener)
 		return nullptr;
 	quicEngine* e = listener->engine = quic_engine_new(TRUE);
+	if (e)
+		e->gate = gate;
 	const char* origins = freerdp_settings_get_string(settings, FreeRDP_QuicWebTransportOrigins);
 	if (e && origins && (origins[0] != '\0'))
 	{
@@ -3125,12 +3151,11 @@ static rdpQuicListener* quic_listener_alloc(const rdpSettings* settings)
 rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings, const BYTE* resetKey,
                                          LONG* gate)
 {
-	rdpQuicListener* listener = quic_listener_alloc(settings);
+	rdpQuicListener* listener = quic_listener_alloc(settings, gate);
 	if (!listener)
 		return nullptr;
 	quicEngine* e = listener->engine;
 	e->relay = TRUE;
-	e->gate = gate;
 	e->sock = (SOCKET)fd;
 	if (resetKey)
 	{
@@ -3157,7 +3182,7 @@ rdpQuicListener* quic_listener_new_relay(int fd, const rdpSettings* settings, co
 rdpQuicListener* quic_listener_new(const char* bind_address, UINT16 port,
                                    const rdpSettings* settings)
 {
-	rdpQuicListener* listener = quic_listener_alloc(settings);
+	rdpQuicListener* listener = quic_listener_alloc(settings, nullptr);
 	if (!listener)
 		return nullptr;
 	quicEngine* e = listener->engine;

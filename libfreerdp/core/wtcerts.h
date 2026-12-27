@@ -74,6 +74,11 @@ extern "C"
 	WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL wtcerts_ensure(const char* dir, INT64 now,
 	                                                       wtCertChain* chain);
 
+	/** The same, only read: no folder, file or list is made, written or deleted. The chain has what
+	 * the folder has and has not ended; FALSE when none of it is valid now. */
+	WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL wtcerts_look(const char* dir, INT64 now,
+	                                                     wtCertChain* chain);
+
 	/** The certificate to show now: the newest one already valid; nullptr when none is. */
 	WINPR_ATTR_NODISCARD FREERDP_LOCAL const wtCert* wtcerts_current(const wtCertChain* chain,
 	                                                                 INT64 now);
