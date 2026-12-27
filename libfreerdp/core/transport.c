@@ -888,7 +888,8 @@ static rdpTransportLayer* transport_connect_quic(rdpTransport* transport, const 
 		{
 			transport_refuse(transport,
 			                 "QUIC only: no answer from %s:%" PRIu32 " over UDP in %.1f s (is UDP "
-			                 "%" PRIu32 " open/forwarded?)",
+			                 "%" PRIu32 " open/forwarded?) If this computer was just set up, "
+			                 "connect once with Transport \"Auto\".",
 			                 hostname, qport, took, qport);
 			*fatal = TRUE;
 			return nullptr;

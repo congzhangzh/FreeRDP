@@ -1390,7 +1390,7 @@ static int run_modes(UINT16 port)
 	char autoNoAnswer[96] = WINPR_C_ARRAY_INIT;
 	char autoSkipped[96] = WINPR_C_ARRAY_INIT;
 	char legacyNoAnswer[96] = WINPR_C_ARRAY_INIT;
-	char openForwarded[64] = WINPR_C_ARRAY_INIT;
+	char openForwarded[160] = WINPR_C_ARRAY_INIT;
 	SOCKET tcp = tcp_listen(port);
 	SOCKET silentUdp = INVALID_SOCKET;
 	SOCKET silentTcp = INVALID_SOCKET;
@@ -1403,7 +1403,9 @@ static int run_modes(UINT16 port)
 	(void)_snprintf(quicName, sizeof(quicName), "QUIC (UDP 127.0.0.1:%" PRIu16, port);
 	(void)_snprintf(noAnswer, sizeof(noAnswer),
 	                "QUIC only: no answer from 127.0.0.1:%" PRIu16 " over UDP in 1.", silent);
-	(void)_snprintf(openForwarded, sizeof(openForwarded), " s (is UDP %" PRIu16 " open/forwarded?)",
+	(void)_snprintf(openForwarded, sizeof(openForwarded),
+	                " s (is UDP %" PRIu16 " open/forwarded?) If this computer was just set up, "
+	                "connect once with Transport \"Auto\".",
 	                silent);
 	(void)_snprintf(autoNoAnswer, sizeof(autoNoAnswer),
 	                "TCP (auto: QUIC got no answer at 127.0.0.1:%" PRIu16 " in 1.", silent);
