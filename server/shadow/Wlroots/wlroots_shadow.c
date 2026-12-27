@@ -2241,7 +2241,7 @@ static void wlroots_send_config(wlrootsShadowSubsystem* wlr)
 WINPR_ATTR_NODISCARD
 static BOOL wlroots_headless_session(void)
 {
-	const char* env = getenv(WLROOTS_HEADLESS_ENV);
+	const char* env = shadow_subsystem_env(WLROOTS_HEADLESS_ENV);
 	return env && (strcmp(env, "1") == 0);
 }
 
@@ -3610,7 +3610,7 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 	wlr->headless = wlroots_headless_session();
 
 	/* WAYLAND_DISPLAY in XDG_RUNTIME_DIR: the session's compositor */
-	wlr->display = wl_display_connect(nullptr);
+	wlr->display = wl_display_connect(shadow_subsystem_env("WAYLAND_DISPLAY"));
 	if (!wlr->display)
 	{
 		WLog_INFO(TAG, "no Wayland display to connect to: not a wlroots session");
@@ -4242,7 +4242,7 @@ static UINT32 wlroots_shadow_enum_monitors(MONITOR_DEF* monitors, UINT32 maxMoni
 	if (!monitors || (maxMonitors < 1))
 		return 0;
 
-	struct wl_display* display = wl_display_connect(nullptr);
+	struct wl_display* display = wl_display_connect(shadow_subsystem_env("WAYLAND_DISPLAY"));
 	if (!display)
 		return 0;
 

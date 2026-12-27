@@ -27,6 +27,7 @@
 #include "../../libfreerdp/core/udplistener.h"
 #include "../../libfreerdp/core/listener_quic.h"
 #include "sesman/sesman_udp.h"
+#include "shadow_door.h"
 #include "shadow_sesman_udp.h"
 
 #define TAG SERVER_TAG("shadow.udp")
@@ -36,19 +37,22 @@
  * once. So the wait is short and ends at the first byte either way. */
 #define PREAMBLE_WAIT_MS 2000
 
-BOOL shadow_sesman_udp_accept(int sockfd, int* ctl, BOOL* controlOnly)
+BOOL shadow_sesman_udp_accept(const rdpShadowServer* server, int sockfd, int* ctl,
+                              BOOL* controlOnly)
 {
+	WINPR_ASSERT(server);
 	WINPR_ASSERT(ctl);
 	WINPR_ASSERT(controlOnly);
 	int rc = sesman_udp_read_preamble(sockfd, PREAMBLE_WAIT_MS, ctl);
-	if (rc == 3)
+	const BOOL waits = server->door && !shadow_door_is_open(server->door);
+	if (((rc == 2) && waits) || ((rc == 3) && !waits))
 	{
-		/* for a server that waits without a desktop: this one has its desktop */
+		/* 3 is for a server without a desktop, 2 for one that has it */
 		(void)close(*ctl);
 		*ctl = -1;
 		rc = -1;
 	}
-	*controlOnly = (rc == 2);
+	*controlOnly = (rc >= 2);
 	if (rc < 0)
 	{
 		WLog_WARN(TAG, "a broken session manager preamble: connection dropped");
@@ -56,6 +60,8 @@ BOOL shadow_sesman_udp_accept(int sockfd, int* ctl, BOOL* controlOnly)
 	}
 	if (rc == 1)
 		WLog_DBG(TAG, "the session manager relays this connection's UDP");
+	else if (rc == 3)
+		WLog_DBG(TAG, "the session manager is at the door");
 	else if (rc == 2)
 		WLog_INFO(TAG, "the session manager pre-started this server (--prestart-file): it claims "
 		               "QUIC now, before any client, and closes this control-only connection");

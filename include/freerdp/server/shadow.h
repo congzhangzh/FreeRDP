@@ -280,6 +280,9 @@ extern "C"
 		 *  nullptr without one
 		 *  @since version 3.36.0 */
 		struct rdp_shadow_sesman_life* sesmanLife;
+		/** at a server without a desktop: when the client has to be logged in (GetTickCount64()),
+		 *  0: no limit @since version 3.36.0 */
+		UINT64 loginBy;
 	};
 
 	/** Whether a subsystem can share all monitors (rdpShadowSubsystem::allMonitors): its capture
@@ -525,6 +528,9 @@ extern "C"
 		/** the desktop closed the sharing (shadow_server_sharing_closed())
 		 *  @since version 3.36.0 */
 		LONG sharingClosed;
+		/** /sesman-door: this server waits for a login without a desktop (shadow_door.h),
+		 *  nullptr for every other @since version 3.36.0 */
+		struct rdp_shadow_door* door;
 	};
 
 	struct rdp_shadow_surface
@@ -769,6 +775,20 @@ extern "C"
 	 *  @since version 3.34.0 */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL shadow_monitors_normalize(MONITOR_DEF* monitors, UINT32 count);
+
+	/** What a subsystem has to know of its desktop, a variable of the environment by its name. A
+	 *  server that ran before its desktop was told it instead (shadow_subsystem_set_env()): an
+	 *  environment can't be changed safely while threads run.
+	 *  @return nullptr when it is not set or empty
+	 *  @since version 3.36.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API const char* shadow_subsystem_env(const char* name);
+
+	/** Tells it, from now on in place of the environment's. Before the subsystem is made, on the
+	 *  thread that makes it. value: "" for not set
+	 *  @since version 3.36.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL shadow_subsystem_set_env(const char* name, const char* value);
 
 	FREERDP_API void shadow_server_free(rdpShadowServer* server);
 

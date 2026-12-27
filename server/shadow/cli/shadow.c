@@ -253,6 +253,12 @@ int main(int argc, char** argv)
 		{ "multitransport", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 		  "[experimental] Offer clients the UDP multitransport tunnel" },
 #endif
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		{ "sesman-door", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
+		  "The session manager's: start without a desktop, take QUIC clients and check their "
+		  "login, then ask the session manager for the desktop. Needs /ipc-socket and "
+		  "/quic:sesman" },
+#endif
 #if defined(WITH_QUIC)
 		{ "quic", COMMAND_LINE_VALUE_OPTIONAL, "[<port>|sesman]", nullptr, nullptr, -1, nullptr,
 		  "[experimental] Also serve RDP over QUIC, our own transport (clients ask with /quic), "

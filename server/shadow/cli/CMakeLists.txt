@@ -29,6 +29,10 @@ if(WITH_SHADOW_CAMERA_MAC)
 endif()
 
 target_link_libraries(${MODULE_NAME} PRIVATE ${LIBS})
+# --sesman-door (../shadow_door.h)
+if(WITH_SHADOW_SESMAN_UDP)
+  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_SESMAN_UDP)
+endif()
 
 installwithrpath(TARGETS ${MODULE_NAME} DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT server)
 generate_and_install_freerdp_man_from_template(${MODULE_NAME} "1" "${FREERDP_API_VERSION}")

@@ -47,6 +47,44 @@ static size_t g_CandidateCount = 0;
 static size_t g_Order[SHADOW_SUBSYSTEM_MAX] = WINPR_C_ARRAY_INIT;
 static size_t g_OrderCount = 0;
 
+/* What shadow_subsystem_set_env() was told */
+static struct
+{
+	char name[40];
+	char value[80];
+} g_Env[4] = WINPR_C_ARRAY_INIT;
+
+const char* shadow_subsystem_env(const char* name)
+{
+	WINPR_ASSERT(name);
+	for (size_t x = 0; x < ARRAYSIZE(g_Env); x++)
+	{
+		if (strcmp(g_Env[x].name, name) == 0)
+			return g_Env[x].value[0] ? g_Env[x].value : nullptr;
+	}
+	// NOLINTNEXTLINE(concurrency-mt-unsafe)
+	const char* value = getenv(name);
+	return (value && value[0]) ? value : nullptr;
+}
+
+BOOL shadow_subsystem_set_env(const char* name, const char* value)
+{
+	WINPR_ASSERT(name);
+	WINPR_ASSERT(value);
+	if (!name[0] || (strlen(name) >= sizeof(g_Env[0].name)) ||
+	    (strlen(value) >= sizeof(g_Env[0].value)))
+		return FALSE;
+	for (size_t x = 0; x < ARRAYSIZE(g_Env); x++)
+	{
+		if (g_Env[x].name[0] && (strcmp(g_Env[x].name, name) != 0))
+			continue;
+		(void)_snprintf(g_Env[x].name, sizeof(g_Env[x].name), "%s", name);
+		(void)_snprintf(g_Env[x].value, sizeof(g_Env[x].value), "%s", value);
+		return TRUE;
+	}
+	return FALSE;
+}
+
 /* The subsystem in use: set by shadow_subsystem_set_entry or picked from the candidates */
 static pfnShadowSubsystemEntry pSubsystemEntry = nullptr;
 

@@ -1689,7 +1689,7 @@ static const struct zkde_screencast_stream_unstable_v1_listener kwin_stream_list
 WINPR_ATTR_NODISCARD
 static BOOL kwin_headless_session(void)
 {
-	const char* env = getenv(KWIN_HEADLESS_ENV);
+	const char* env = shadow_subsystem_env(KWIN_HEADLESS_ENV);
 	return env && (strcmp(env, "1") == 0);
 }
 
@@ -3264,7 +3264,7 @@ static int kwin_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		return -1;
 
 	/* WAYLAND_DISPLAY in XDG_RUNTIME_DIR: the session's compositor */
-	kwin->display = wl_display_connect(nullptr);
+	kwin->display = wl_display_connect(shadow_subsystem_env("WAYLAND_DISPLAY"));
 	if (!kwin->display)
 	{
 		WLog_INFO(TAG, "no Wayland display to connect to: not a KDE Plasma session");
@@ -4250,7 +4250,7 @@ static UINT32 kwin_shadow_enum_monitors(MONITOR_DEF* monitors, UINT32 maxMonitor
 	if (!monitors || (maxMonitors < 1))
 		return 0;
 
-	struct wl_display* display = wl_display_connect(nullptr);
+	struct wl_display* display = wl_display_connect(shadow_subsystem_env("WAYLAND_DISPLAY"));
 	if (!display)
 		return 0;
 	BOOL screencast = FALSE;

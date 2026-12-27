@@ -51,6 +51,7 @@
 #include "shadow.h"
 #if defined(WITH_SHADOW_SESMAN_UDP)
 #include "shadow_sesman_udp.h"
+#include "shadow_door.h"
 #endif
 #include "shadow_cert_files.h"
 #include "shadow_cert_pair.h"
@@ -1089,6 +1090,18 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 		}
 #endif
 
+#if defined(WITH_SHADOW_SESMAN_UDP)
+		CommandLineSwitchCase(arg, "sesman-door")
+		{
+			if (arg->Value && !server->door)
+			{
+				server->door = shadow_door_new();
+				if (!server->door)
+					return fail_at(arg, COMMAND_LINE_ERROR);
+			}
+		}
+#endif
+
 #if defined(WITH_QUIC)
 		CommandLineSwitchCase(arg, "quic")
 		{
@@ -1509,7 +1522,9 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 	{
 		UINT32 numMonitors = 0;
 		MONITOR_DEF monitors[16] = WINPR_C_ARRAY_INIT;
-		numMonitors = shadow_enum_monitors(monitors, 16);
+		/* no desktop yet: nothing to count, the subsystem decides when it is there */
+		numMonitors = server->door ? ARRAYSIZE(monitors)
+		                           : shadow_enum_monitors(monitors, ARRAYSIZE(monitors));
 
 		if ((arg->Flags & COMMAND_LINE_VALUE_PRESENT) && (_stricmp(arg->Value, "all") == 0))
 			server->monitorsChoice = SHADOW_MONITORS_CHOICE_ALL;
@@ -1665,6 +1680,95 @@ static void shadow_server_drop_socket(rdpShadowServer* server)
 	LeaveCriticalSection(&server->lock);
 }
 
+/* the desktop's half of the start: what is shared, and how */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_make_screen(rdpShadowServer* server);
+
+#if defined(WITH_SHADOW_SESMAN_UDP)
+/* The session manager's desktop is there: what a server that starts beside its desktop does before
+ * its first client. On the server's thread: nobody is accepted meanwhile, and the clients that are
+ * here wait after their login, or are not logged in yet and use the door's subsystem. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_open_desktop(rdpShadowServer* server, const SesmanDoorDesktop* desktop)
+{
+	const UINT64 start = GetTickCount64();
+	if (!shadow_subsystem_set_env("FREERDP_SHADOW_MUTTER_VIRTUAL", desktop->size) ||
+	    !shadow_subsystem_set_env("FREERDP_SHADOW_HEADLESS", desktop->headless ? "1" : "") ||
+	    !shadow_subsystem_set_env("WAYLAND_DISPLAY", desktop->wayland))
+		return FALSE;
+
+	server->subsystem = shadow_subsystem_new();
+	if (!server->subsystem)
+	{
+		server->subsystem = shadow_door_subsystem(server->door);
+		return FALSE;
+	}
+	if ((shadow_subsystem_init(server->subsystem, server) < 0) ||
+	    !shadow_server_make_screen(server))
+		return FALSE;
+#if defined(WITH_SHADOW_CAMERA)
+	if (!shadow_camera_server_start(server))
+		return FALSE;
+#endif
+	if (shadow_subsystem_start(server->subsystem) < 0)
+		return FALSE;
+	WLog_INFO(TAG, "the desktop is open after %" PRIu64 " ms", GetTickCount64() - start);
+	return TRUE;
+}
+
+/* TRUE when the desktop is open, FALSE when the server ends */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_at_the_door(rdpShadowServer* server)
+{
+	freerdp_listener* listener = server->listener;
+	rdpShadowDoor* door = server->door;
+	BOOL opened = FALSE;
+	while (TRUE)
+	{
+		HANDLE events[MAXIMUM_WAIT_OBJECTS] = WINPR_C_ARRAY_INIT;
+		DWORD nCount = 0;
+		events[nCount++] = server->StopEvent;
+		HANDLE told = shadow_door_event(door);
+		if (told)
+			events[nCount++] = told;
+		const DWORD count =
+		    listener->GetEventHandles(listener, &events[nCount], ARRAYSIZE(events) - nCount);
+		if (count == 0)
+			break;
+		nCount += count;
+
+		/* the session manager may never come: looked at now and then */
+		const DWORD status = WaitForMultipleObjects(nCount, events, FALSE, told ? INFINITE : 1000);
+		if ((status == WAIT_FAILED) || (status == WAIT_OBJECT_0))
+			break;
+
+		SesmanDoorDesktop desktop;
+		const SHADOW_DOOR_NEWS news = shadow_door_check(door, GetTickCount64(), &desktop);
+		if (news == SHADOW_DOOR_OVER)
+		{
+			WLog_INFO(TAG, "no session manager at the door: this server ends");
+			break;
+		}
+		if (news == SHADOW_DOOR_GO)
+		{
+			opened = shadow_server_open_desktop(server, &desktop);
+			if (!opened)
+				WLog_ERR(TAG, "the desktop could not be opened: this server ends");
+			break;
+		}
+
+		if (!listener->CheckFileDescriptor(listener))
+		{
+			WLog_ERR(TAG, "Failed to check FreeRDP file descriptor");
+			break;
+		}
+		shadow_sesman_udp_check_quic(server);
+	}
+	shadow_door_opened(door, opened);
+	return opened;
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 static DWORD WINAPI shadow_server_thread(LPVOID arg)
 {
@@ -1674,6 +1778,11 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 	freerdp_listener* listener = server->listener;
 	if (shadow_subsystem_start(server->subsystem) < 0)
 		running = FALSE;
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	/* without a desktop: the same loop, until the session manager says that it is there */
+	if (running && server->door)
+		running = shadow_server_at_the_door(server);
+#endif
 
 	while (running)
 	{
@@ -1939,21 +2048,8 @@ static void shadow_server_hevc_open_chroma(rdpShadowServer* server)
 }
 #endif
 
-int shadow_server_start(rdpShadowServer* server)
+static BOOL shadow_server_make_screen(rdpShadowServer* server)
 {
-	BOOL ipc = 0;
-	BOOL status = 0;
-	WSADATA wsaData;
-
-	if (!server)
-		return -1;
-
-	if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
-		return -1;
-
-#ifndef _WIN32
-	(void)signal(SIGPIPE, SIG_IGN);
-#endif
 #if defined(WITH_GFX_AZURE)
 	shadow_server_hevc_open_chroma(server);
 #endif
@@ -1969,7 +2065,7 @@ int shadow_server_start(rdpShadowServer* server)
 	if (!server->screen)
 	{
 		WLog_ERR(TAG, "screen_new failed");
-		return -1;
+		return FALSE;
 	}
 
 	server->capture = shadow_capture_new(server);
@@ -1977,8 +2073,29 @@ int shadow_server_start(rdpShadowServer* server)
 	if (!server->capture)
 	{
 		WLog_ERR(TAG, "capture_new failed");
-		return -1;
+		return FALSE;
 	}
+	return TRUE;
+}
+
+int shadow_server_start(rdpShadowServer* server)
+{
+	BOOL ipc = 0;
+	BOOL status = 0;
+	WSADATA wsaData;
+
+	if (!server)
+		return -1;
+
+	if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
+		return -1;
+
+#ifndef _WIN32
+	(void)signal(SIGPIPE, SIG_IGN);
+#endif
+	/* without a desktop (/sesman-door) there is nothing to share yet */
+	if (!server->door && !shadow_server_make_screen(server))
+		return -1;
 
 	/* a socket that cannot open costs the counters, not the session: a session manager's
 	 * servers share one configuration file, and a fixed path there opens for one of them only */
@@ -2060,7 +2177,7 @@ int shadow_server_start(rdpShadowServer* server)
 
 #if defined(WITH_SHADOW_CAMERA)
 	/* before the first client: the camera shows its still from the start */
-	if (!shadow_camera_server_start(server))
+	if (!server->door && !shadow_camera_server_start(server))
 		return -1;
 #endif
 
@@ -2118,7 +2235,8 @@ static int shadow_server_init_config_path(rdpShadowServer* server)
 
 		if (configHome)
 		{
-			if (!winpr_PathFileExists(configHome) && !winpr_PathMakePath(configHome, nullptr))
+			if (!server->door && !winpr_PathFileExists(configHome) &&
+			    !winpr_PathMakePath(configHome, nullptr))
 			{
 				WLog_ERR(TAG, "Failed to create directory '%s'", configHome);
 				free(configHome);
@@ -2172,13 +2290,18 @@ out_fail:
  * belong together: with any others no client could connect securely, and nobody would know why.
  * Neither there: the first start, both are made. */
 WINPR_ATTR_NODISCARD
-static BOOL shadow_server_certificate_pair(const char* folder)
+static BOOL shadow_server_certificate_pair(const char* folder, WINPR_ATTR_UNUSED BOOL door)
 {
 	SHADOW_CERT_PAIR pair = WINPR_C_ARRAY_INIT;
 #if defined(WITH_WINPR_TOOLS)
 	const SHADOW_CERT_PAIR_MAKER maker = { .make = shadow_server_make_certificate,
 		                                   .waitMs = SHADOW_CERT_WAIT_MS };
-	shadow_cert_pair_ensure(folder, &maker, &pair);
+	/* at the door none is made: a new one would be a new question for every client that knows the
+	 * user's, which a home that is not open yet only hides */
+	if (door)
+		shadow_cert_pair_check(folder, &pair);
+	else
+		shadow_cert_pair_ensure(folder, &maker, &pair);
 #else
 	shadow_cert_pair_check(folder, &pair);
 #endif
@@ -2272,7 +2395,8 @@ static BOOL shadow_server_init_certificate(rdpShadowServer* server)
 
 	WINPR_ASSERT(server);
 
-	if (!winpr_PathFileExists(server->ConfigPath) &&
+	/* at the door nothing is made in the user's home: it may not be the real one yet */
+	if (!server->door && !winpr_PathFileExists(server->ConfigPath) &&
 	    !winpr_PathMakePath(server->ConfigPath, nullptr))
 	{
 		WLog_ERR(TAG, "Failed to create directory '%s'", server->ConfigPath);
@@ -2282,7 +2406,7 @@ static BOOL shadow_server_init_certificate(rdpShadowServer* server)
 	if (!(filepath = GetCombinedPath(server->ConfigPath, "shadow")))
 		return FALSE;
 
-	if (!winpr_PathFileExists(filepath) && !winpr_PathMakePath(filepath, nullptr))
+	if (!server->door && !winpr_PathFileExists(filepath) && !winpr_PathMakePath(filepath, nullptr))
 	{
 		if (!winpr_PathMakePath(filepath, nullptr))
 		{
@@ -2301,7 +2425,7 @@ static BOOL shadow_server_init_certificate(rdpShadowServer* server)
 	if (!server->CertificateFile || !server->PrivateKeyFile)
 		goto out_fail;
 
-	if (!shadow_server_certificate_pair(filepath))
+	if (!shadow_server_certificate_pair(filepath, server->door != nullptr))
 		goto out_fail;
 
 	(void)shadow_server_cert_private(server->PrivateKeyFile, FALSE);
@@ -2319,6 +2443,17 @@ static BOOL shadow_server_check_peer_restrictions(freerdp_listener* listener)
 
 	rdpShadowServer* server = (rdpShadowServer*)listener->info;
 	WINPR_ASSERT(server);
+
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	if (server->door &&
+	    !shadow_door_has_room(server->door,
+	                          WINPR_ASSERTING_INT_CAST(size_t, ArrayList_Count(server->clients))))
+	{
+		WLog_WARN(TAG, "%d clients wait at the door already: a new one is refused",
+		          SHADOW_DOOR_CLIENTS_MAX);
+		return FALSE;
+	}
+#endif
 
 	if (server->maxClientsConnected > 0)
 	{
@@ -2389,7 +2524,19 @@ int shadow_server_init(rdpShadowServer* server)
 	server->listener->PeerAccepted = shadow_client_accepted;
 	server->clipboard = shadow_clipboard_new(server);
 
-	server->subsystem = shadow_subsystem_new();
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	if (server->door)
+	{
+		if (!server->authentication || !server->quicSesman || !shadow_server_is_local(server))
+		{
+			WLog_ERR(TAG, "/sesman-door needs /ipc-socket, /quic:sesman and the login");
+			goto fail;
+		}
+		server->subsystem = shadow_door_subsystem(server->door);
+	}
+	else
+#endif
+		server->subsystem = shadow_subsystem_new();
 
 	if (!server->subsystem)
 		goto fail;
@@ -2412,6 +2559,13 @@ int shadow_server_uninit(rdpShadowServer* server)
 		return -1;
 
 	shadow_server_stop(server);
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	/* the door's subsystem is the door's */
+	if (server->door && (server->subsystem == shadow_door_subsystem(server->door)))
+		server->subsystem = nullptr;
+	shadow_door_free(server->door);
+	server->door = nullptr;
+#endif
 	shadow_subsystem_uninit(server->subsystem);
 	shadow_subsystem_free(server->subsystem);
 	server->subsystem = nullptr;

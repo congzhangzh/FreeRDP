@@ -108,8 +108,7 @@ static BOOL mutter_virtual_size(UINT32* width, UINT32* height)
 	*width = 0;
 	*height = 0;
 
-	// NOLINTNEXTLINE(concurrency-mt-unsafe)
-	const char* env = getenv(MUTTER_VIRTUAL_ENV);
+	const char* env = shadow_subsystem_env(MUTTER_VIRTUAL_ENV);
 	if (!env)
 		return FALSE;
 

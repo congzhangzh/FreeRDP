@@ -117,7 +117,7 @@ endif()
 if(WITH_SHADOW_SESMAN AND WITH_RDPEUDP_SERVER AND NOT BUILD_SHARED_LIBS)
   set(WITH_SHADOW_SESMAN_UDP ON)
   list(APPEND SRCS shadow_sesman_udp.c shadow_sesman_udp.h sesman/sesman_udp.c sesman/sesman_udp.h
-              sesman/sesman_door.c sesman/sesman_door.h)
+              sesman/sesman_door.c sesman/sesman_door.h shadow_door.c shadow_door.h)
 else()
   set(WITH_SHADOW_SESMAN_UDP OFF)
 endif()

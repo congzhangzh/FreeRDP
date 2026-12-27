@@ -42,6 +42,7 @@
 #if defined(WITH_SHADOW_SESMAN_UDP)
 #include <unistd.h>
 #include "shadow_sesman_udp.h"
+#include "shadow_door.h"
 #endif
 #if defined(WITH_SHADOW_SESMAN_LIFE)
 #include "shadow_sesman_life.h"
@@ -745,7 +746,7 @@ static BOOL shadow_client_capabilities(freerdp_peer* peer)
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
 
-	subsystem = client->server->subsystem;
+	subsystem = client->subsystem;
 	WINPR_ASSERT(subsystem);
 
 	IFCALLRET(subsystem->ClientCapabilities, ret, subsystem, client);
@@ -1061,6 +1062,40 @@ static BOOL shadow_client_send_reconnect_cookie(rdpShadowClient* client)
 	return context->update->SaveSessionInfo(context, INFO_TYPE_LOGON_EXTENDED_INF, &info);
 }
 
+#if defined(WITH_SHADOW_SESMAN_UDP)
+/* Logged in at a server without a desktop: it starts now, and the connection stays. FALSE when
+ * there will be none: the client is told. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_wait_desktop(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	rdpShadowServer* server = client->server;
+	freerdp_peer* peer = client->context.peer;
+	const UINT64 start = GetTickCount64();
+
+	const SHADOW_DOOR_ANSWER answer =
+	    shadow_door_wait(server->door, server->StopEvent, SHADOW_DOOR_DESKTOP_MS);
+	if (answer == SHADOW_DOOR_OPEN)
+	{
+		client->subsystem = server->subsystem;
+		WLog_INFO(TAG, "%s has its desktop %" PRIu64 " ms after the login", peer->hostname,
+		          GetTickCount64() - start);
+		return TRUE;
+	}
+
+	WLog_ERR(TAG, "no desktop for %s after %" PRIu64 " ms: %s", peer->hostname,
+	         GetTickCount64() - start,
+	         (answer == SHADOW_DOOR_ENDS) ? "the server ends" : "it did not start");
+	freerdp_set_error_info(peer->context->rdp, ERRINFO_SERVER_DENIED_CONNECTION);
+	WINPR_ASSERT(peer->Close);
+	if (!peer->Close(peer))
+		WLog_WARN(TAG, "failed to send the disconnect sequence to the client");
+	else
+		shadow_client_linger(peer, client->sockfd, TRUE);
+	return FALSE;
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_post_connect(freerdp_peer* peer)
 {
@@ -1081,7 +1116,7 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 	server = client->server;
 	WINPR_ASSERT(server);
 
-	subsystem = server->subsystem;
+	subsystem = client->subsystem;
 	WINPR_ASSERT(subsystem);
 
 	if (freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth) == 24)
@@ -1140,9 +1175,19 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 				shadow_client_linger(peer, client->sockfd, TRUE);
 			return FALSE;
 		}
-		if (subsystem->ClientLoggedIn)
-			subsystem->ClientLoggedIn(subsystem, client);
 	}
+
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	if (server->door)
+	{
+		client->loginBy = 0;
+		if (!shadow_client_wait_desktop(client))
+			return FALSE;
+		subsystem = client->subsystem;
+	}
+#endif
+	if ((authStatus >= 0) && subsystem->ClientLoggedIn)
+		subsystem->ClientLoggedIn(subsystem, client);
 
 	/* Not before the authentication check: the channels start threads and queue PDUs */
 	if (shadow_client_channels_post_connect(client) != CHANNEL_RC_OK)
@@ -5603,7 +5648,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 	server = client->server;
 	WINPR_ASSERT(server);
-	subsystem = server->subsystem;
+	subsystem = client->subsystem;
 	context = (rdpContext*)client;
 	peer = context->peer;
 	WINPR_ASSERT(peer);
@@ -5670,7 +5715,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		 * and before activation there is nothing to send anyway. */
 		if (!UpdateSubscriber && client->activated)
 		{
-			UpdateSubscriber = shadow_multiclient_get_subscriber(subsystem->updateEvent);
+			/* the desktop's: at a server that had none, another one than before the login */
+			UpdateSubscriber = shadow_multiclient_get_subscriber(client->subsystem->updateEvent);
 
 			if (!UpdateSubscriber)
 				goto fail;
@@ -5741,6 +5787,16 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			timeout = MIN(timeout, SHADOW_LARGE_TURN_MS);
 		if (inputThread.updatePending)
 			timeout = 0;
+		if (client->loginBy != 0)
+		{
+			const UINT64 now = GetTickCount64();
+			if (now >= client->loginBy)
+			{
+				WLog_INFO(TAG, "%s did not log in in time: its connection ends", peer->hostname);
+				goto fail;
+			}
+			timeout = MIN(timeout, (DWORD)MIN(client->loginBy - now, 1000));
+		}
 		status = WaitForMultipleObjects(nCount, events, FALSE, timeout);
 
 		if (status == WAIT_FAILED)
@@ -6206,6 +6262,7 @@ fail:
 	if (!shadow_input_release_buttons(client))
 		WLog_WARN(TAG, "not every mouse button the client held could be released");
 
+	subsystem = client->subsystem;
 	if (peer->connected && subsystem->ClientDisconnect)
 	{
 		subsystem->ClientDisconnect(subsystem, client);
@@ -6251,15 +6308,18 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	 * connection (no socket) comes straight from the client */
 	BOOL controlOnly = FALSE;
 	if (server->ipcSocket && (sockfd >= 0) &&
-	    !shadow_sesman_udp_accept(sockfd, &sesmanUdpCtl, &controlOnly))
+	    !shadow_sesman_udp_accept(server, sockfd, &sesmanUdpCtl, &controlOnly))
 		return FALSE;
 	/* before the connection offers its tunnel: one answer at a time on its control socket */
 	shadow_sesman_udp_claim_quic(server, sesmanUdpCtl);
 	if (controlOnly)
 	{
 		/* a pre-start: QUIC was all it came for (the listener drops the connection and logs
-		 * that the accept did not go on) */
-		(void)close(sesmanUdpCtl);
+		 * that the accept did not go on); a server without a desktop keeps the control socket */
+		if (server->door)
+			shadow_door_take(server->door, sesmanUdpCtl, server->quicOpen);
+		else
+			(void)close(sesmanUdpCtl);
 		return FALSE;
 	}
 #endif
@@ -6277,6 +6337,10 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	WINPR_ASSERT(client);
 	client->sockfd = sockfd;
 	client->sesmanUdpCtl = sesmanUdpCtl;
+#if defined(WITH_SHADOW_SESMAN_UDP)
+	if (server->door)
+		client->loginBy = shadow_door_login_by(server->door, GetTickCount64());
+#endif
 	if (client->encoder)
 		(void)_snprintf(client->encoder->peer, sizeof(client->encoder->peer), "%s", peerName);
 
