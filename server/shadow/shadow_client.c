@@ -1140,6 +1140,8 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 				shadow_client_linger(peer, client->sockfd, TRUE);
 			return FALSE;
 		}
+		if (subsystem->ClientLoggedIn)
+			subsystem->ClientLoggedIn(subsystem, client);
 	}
 
 	/* Not before the authentication check: the channels start threads and queue PDUs */

@@ -97,6 +97,7 @@ set(SRCS
     shadow_mcevent.h
     shadow_config.c
     shadow_config.h
+    shadow_login.c
     shadow_server.c
     shadow.h
 )
@@ -186,6 +187,16 @@ if(WITH_SHADOW_DRIVE)
 endif()
 
 addtargetwithresourcefile(${MODULE_NAME} "FALSE" "${FREERDP_VERSION}" SRCS)
+
+# the login of the session's own user (shadow_login.c)
+if(UNIX)
+  find_package(PAM)
+  if(PAM_FOUND)
+    set_property(SOURCE shadow_login.c APPEND PROPERTY COMPILE_DEFINITIONS WITH_PAM)
+    target_include_directories(${MODULE_NAME} SYSTEM PRIVATE ${PAM_INCLUDE_DIR})
+    target_link_libraries(${MODULE_NAME} PRIVATE ${PAM_LIBRARY})
+  endif()
+endif()
 
 if(WITH_SHADOW_USB)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_USB)

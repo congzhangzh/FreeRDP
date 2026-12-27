@@ -13,7 +13,8 @@ if(LIBEI_VERSION VERSION_GREATER_EQUAL "1.4")
   add_compile_definitions(WITH_LIBEI_PING)
 endif()
 
-set(LIBS PkgConfig::SYSTEMD PkgConfig::PIPEWIRE PkgConfig::LIBEI freerdp-shadow-pipewire freerdp-shadow-session-end)
+set(LIBS PkgConfig::SYSTEMD PkgConfig::PIPEWIRE PkgConfig::LIBEI freerdp-shadow-pipewire freerdp-shadow-session-end
+         freerdp-shadow)
 
 find_package(PAM)
 if(PAM_FOUND)

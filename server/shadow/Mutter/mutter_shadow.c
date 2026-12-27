@@ -37,7 +37,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <pwd.h>
 #include <stdarg.h>
 #include <string.h>
 #include <time.h>
@@ -69,10 +68,6 @@
 #include <freerdp/codec/region.h>
 #include <freerdp/constants.h>
 #include <freerdp/log.h>
-
-#ifdef WITH_PAM
-#include <security/pam_appl.h>
-#endif
 
 #include "mutter_shadow.h"
 #include "../shadow_client.h"
@@ -3740,132 +3735,27 @@ static BOOL mutter_shadow_input_extended_mouse_event(rdpShadowSubsystem* subsyst
 /* login                                                                     */
 /* ------------------------------------------------------------------------ */
 
-#ifdef WITH_PAM
-typedef struct
+/* the session's own user with their account's password: this client may unlock it */
+static void mutter_shadow_client_logged_in(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
 {
-	const char* user;
-	const char* password;
-} MUTTER_SHADOW_PAM_DATA;
+	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
+	WINPR_ASSERT(mutter);
 
-WINPR_ATTR_NODISCARD
-static int mutter_shadow_pam_conv(int num_msg, const struct pam_message** msg,
-                                  struct pam_response** resp, void* appdata_ptr)
-{
-	const MUTTER_SHADOW_PAM_DATA* data = (const MUTTER_SHADOW_PAM_DATA*)appdata_ptr;
-
-	if ((num_msg <= 0) || !msg || !resp || !data)
-		return PAM_CONV_ERR;
-
-	struct pam_response* response = calloc((size_t)num_msg, sizeof(struct pam_response));
-	if (!response)
-		return PAM_BUF_ERR;
-
-	for (int index = 0; index < num_msg; index++)
+	void* older = nullptr;
+	do
 	{
-		const char* answer = nullptr;
-		switch (msg[index]->msg_style)
-		{
-			case PAM_PROMPT_ECHO_ON:
-				answer = data->user;
-				break;
-			case PAM_PROMPT_ECHO_OFF:
-				answer = data->password;
-				break;
-			default:
-				continue;
-		}
-
-		response[index].resp = _strdup(answer);
-		if (!response[index].resp)
-		{
-			for (int x = 0; x < index; x++)
-				free(response[x].resp);
-			free(response);
-			return PAM_BUF_ERR;
-		}
-	}
-
-	*resp = response;
-	return PAM_SUCCESS;
+		older = mutter->pamClient;
+	} while (InterlockedCompareExchangePointer(&mutter->pamClient, client, older) != older);
 }
 
-/* The session shared belongs to the user running the server: only that user
- * may log in, with the password of their account. */
+#ifdef WITH_PAM
 WINPR_ATTR_NODISCARD
-static int mutter_shadow_pam_authenticate(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
+static int mutter_shadow_pam_authenticate(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
+                                          WINPR_ATTR_UNUSED rdpShadowClient* client,
                                           const char* user, WINPR_ATTR_UNUSED const char* domain,
                                           const char* password)
 {
-	if (!user || !password)
-		return -1;
-
-	struct passwd pbuffer = WINPR_C_ARRAY_INIT;
-	struct passwd* owner = nullptr;
-
-	/* -1 means no fixed limit: the usual size */
-	long buflen = sysconf(_SC_GETPW_R_SIZE_MAX);
-	if (buflen <= 0)
-		buflen = 16384;
-	char* buf = calloc((size_t)buflen, sizeof(char));
-	if (!buf)
-	{
-		WLog_ERR(TAG, "login as '%s' refused: no memory for the session's account", user);
-		return -1;
-	}
-	const int rc = getpwuid_r(getuid(), &pbuffer, buf, (size_t)buflen, &owner);
-	if (rc != 0)
-	{
-		char msg[128] = WINPR_C_ARRAY_INIT;
-		WLog_ERR(TAG, "login as '%s' refused: the session's account: %s", user,
-		         winpr_strerror(rc, msg, sizeof(msg)));
-		free(buf);
-		return -1;
-	}
-	if (!owner || !owner->pw_name || (strcmp(owner->pw_name, user) != 0))
-	{
-		WLog_ERR(TAG, "login as '%s' refused: this session belongs to '%s'", user,
-		         (owner && owner->pw_name) ? owner->pw_name : "?");
-		free(buf);
-		return -1;
-	}
-
-	MUTTER_SHADOW_PAM_DATA data = { .user = user, .password = password };
-	const struct pam_conv conv = { .conv = mutter_shadow_pam_conv, .appdata_ptr = &data };
-	pam_handle_t* handle = nullptr;
-
-	/* a service of our own if the system has one, else the console login's */
-	const char* service =
-	    winpr_PathFileExists("/etc/pam.d/freerdp-shadow") ? "freerdp-shadow" : "login";
-	int status = pam_start(service, user, &conv, &handle);
-	if (status != PAM_SUCCESS)
-	{
-		WLog_ERR(TAG, "pam_start(%s) failure: %s", service, pam_strerror(handle, status));
-		free(buf);
-		return -1;
-	}
-
-	status = pam_authenticate(handle, 0);
-	if (status == PAM_SUCCESS)
-		status = pam_acct_mgmt(handle, 0);
-	if (status != PAM_SUCCESS)
-		WLog_ERR(TAG, "login as '%s' failed: %s", user, pam_strerror(handle, status));
-
-	pam_end(handle, status);
-	free(buf);
-	if (status != PAM_SUCCESS)
-		return -1;
-
-	/* the session's own user with their account's password: this client may unlock it */
-	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
-	if (mutter)
-	{
-		void* older = nullptr;
-		do
-		{
-			older = mutter->pamClient;
-		} while (InterlockedCompareExchangePointer(&mutter->pamClient, client, older) != older);
-	}
-	return 1;
+	return shadow_login_check(user, password);
 }
 #endif
 
@@ -6091,6 +5981,7 @@ static rdpShadowSubsystem* mutter_shadow_subsystem_new(void)
 #ifdef WITH_PAM
 	mutter->common.Authenticate = mutter_shadow_pam_authenticate;
 #endif
+	mutter->common.ClientLoggedIn = mutter_shadow_client_logged_in;
 	return &mutter->common;
 }
 

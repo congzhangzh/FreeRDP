@@ -117,6 +117,10 @@ extern "C"
 	 *  answer, except after shadow_server_sharing_closed(). @since version 3.36.0 */
 	typedef UINT32 (*pfnShadowEndReason)(rdpShadowSubsystem* subsystem);
 
+	/** The client logged in as the session's own user (shadow_login_check()), here or while this
+	 *  server had no desktop yet. Optional. @since version 3.36.0 */
+	typedef void (*pfnShadowClientLoggedIn)(rdpShadowSubsystem* subsystem, rdpShadowClient* client);
+
 	typedef BOOL (*pfnShadowSynchronizeEvent)(rdpShadowSubsystem* subsystem,
 	                                          rdpShadowClient* client, UINT32 flags);
 	typedef BOOL (*pfnShadowKeyboardEvent)(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
@@ -626,6 +630,8 @@ extern "C"
 		WINPR_ATTR_NODISCARD pfnShadowPickScreens PickScreens;
 		/** optional, see pfnShadowEndReason @since version 3.36.0 */
 		WINPR_ATTR_NODISCARD pfnShadowEndReason EndReason;
+		/** optional, see pfnShadowClientLoggedIn @since version 3.36.0 */
+		pfnShadowClientLoggedIn ClientLoggedIn;
 	};
 
 /** a single screen @since version 3.35.0 */
@@ -855,6 +861,14 @@ extern "C"
 	 *  none, waits for the end and hands the login to the next desktop. The clients that are in
 	 *  stay. Any thread. @since version 3.36.0 */
 	FREERDP_API void shadow_server_desktop_ends(rdpShadowServer* server, BOOL ends);
+
+	/** Checks the password of the account this server runs as, with PAM (the service
+	 *  "freerdp-shadow" when the system has one, else "login"). Any other user is refused, and
+	 *  so is everyone in a build without PAM.
+	 *  @return 1 when it is right, -1 when it is not
+	 *  @since version 3.36.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API int shadow_login_check(const char* user, const char* password);
 
 	/** A subsystem's desktop closed the sharing, so the server ends. The sessions of its clients
 	 *  end at once; only then the subsystem is asked for the reason (pfnShadowEndReason), which

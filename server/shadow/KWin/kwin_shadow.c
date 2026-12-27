@@ -2676,6 +2676,19 @@ static BOOL kwin_shadow_input_extended_mouse_event(rdpShadowSubsystem* subsystem
 /* login                                                                     */
 /* ------------------------------------------------------------------------ */
 
+/* the session's own user with their account's password: this client may unlock it */
+static void kwin_shadow_client_logged_in(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
+{
+	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
+	WINPR_ASSERT(kwin);
+
+	void* older = nullptr;
+	do
+	{
+		older = kwin->pamClient;
+	} while (InterlockedCompareExchangePointer(&kwin->pamClient, client, older) != older);
+}
+
 #ifdef WITH_PAM
 typedef struct
 {
@@ -2728,9 +2741,9 @@ static int kwin_shadow_pam_conv(int num_msg, const struct pam_message** msg,
 /* The session shared belongs to the user running the server: only that user may log in, with
  * the password of their account (as mutter_shadow_pam_authenticate) */
 WINPR_ATTR_NODISCARD
-static int kwin_shadow_pam_authenticate(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
-                                        const char* user, WINPR_ATTR_UNUSED const char* domain,
-                                        const char* password)
+static int kwin_shadow_pam_authenticate(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
+                                        WINPR_ATTR_UNUSED rdpShadowClient* client, const char* user,
+                                        WINPR_ATTR_UNUSED const char* domain, const char* password)
 {
 	if (!user || !password)
 		return -1;
@@ -2790,17 +2803,6 @@ static int kwin_shadow_pam_authenticate(rdpShadowSubsystem* subsystem, rdpShadow
 	free(buf);
 	if (status != PAM_SUCCESS)
 		return -1;
-
-	/* the session's own user with their account's password: this client may unlock it */
-	kwinShadowSubsystem* kwin = (kwinShadowSubsystem*)subsystem;
-	if (kwin)
-	{
-		void* older = nullptr;
-		do
-		{
-			older = kwin->pamClient;
-		} while (InterlockedCompareExchangePointer(&kwin->pamClient, client, older) != older);
-	}
 	return 1;
 }
 #endif
@@ -4213,6 +4215,7 @@ static rdpShadowSubsystem* kwin_shadow_subsystem_new(void)
 #ifdef WITH_PAM
 	kwin->common.Authenticate = kwin_shadow_pam_authenticate;
 #endif
+	kwin->common.ClientLoggedIn = kwin_shadow_client_logged_in;
 	return &kwin->common;
 }
 
