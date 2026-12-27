@@ -158,9 +158,10 @@ address it could not bind and why.
 QUIC, our own transport (clients ask with `/quic`). Without a port it is the TCP port (`--port`):
 one number for TCP, RDP's UDP and QUIC, so forwarding TCP and UDP of that one port is enough, and a
 client's bare `/quic` dials the connection's own port. The QUIC connection reaches the shadow
-server, which checks the login as it does over TCP. The session manager starts that server for a
-TCP connection, so a client's first connection is TCP (`/quic` falls back to it), the next ones
-may be QUIC.
+server, which checks the login as it does over TCP. Without `--udp` the session manager starts that
+server only for a TCP connection, so a client's first connection is TCP, the next ones may be QUIC.
+With `--udp`, a QUIC connection can start the desktop too, see [A QUIC connection starts the
+desktop](#a-quic-connection-starts-the-desktop).
 
 With `--udp` (one port, the default way): the session manager's UDP listener owns the port and
 tells the two protocols apart by each new sender's first datagram: an RDP-UDP SYN (snSourceAck
@@ -203,6 +204,49 @@ the same saved entry when QUIC uses the TCP port), and a certificate first accep
 saved only once the user is logged on. Older clients know neither: on a machine with several
 users, a client older than these releases that asks for QUIC may be asked about a changed
 certificate, or fail to log on; it connects without `/quic`.
+
+### A QUIC connection starts the desktop
+
+With `--udp` and `--quic`: after a boot or a logout, the session manager starts the shadow server of
+the user who served QUIC last (`quic-last-user`), as that user and **without a desktop**
+(`/sesman-door`). That server waits "at the door": it serves QUIC with the user's own certificate,
+checks the login, and only then asks the session manager for the desktop, on the control socket it
+got at its start (`sesman_door.h`). The session manager starts the desktop the same way as for a TCP
+connection and says that it is there; the same server opens it, and from then on it is a server like
+every other. The client stays connected meanwhile: no second connection, no second login. A client
+that comes over TCP while a server waits gets that server too.
+
+**What this changes on the computer: with `--quic`, the user's own background services
+(`systemctl --user`) run from boot and go on after a logout, because the waiting server belongs to
+them.** Nothing is switched on for good: no linger, no enabled unit. A child of this service holds
+the server and the user's systemd manager, and both end with this service. Without `--quic` nothing
+of this runs.
+
+No server waits, and a client's first connection is TCP as before, when
+
+- no user's server has served QUIC on this computer yet: the very first connection to a new computer
+  is TCP. "QUIC only" then says that it got no answer;
+- somebody else can be meant: another member of `--headless-group`, or another account with a
+  certificate of the shadow server. QUIC's packets do not say whom they are for, and a client from
+  before 2026-12-12 would take the first user's certificate for a changed one;
+- the user is not in `--headless-group`, or their certificate cannot be read (a home that is not
+  open before the login). The waiting server never makes a certificate, and changes no file.
+
+The log says which (`no server waits for a login: ...`), without a user's name. It is looked at again
+every 5 minutes; a server that does not come up is tried again after 10 s, then 20, up to 5 minutes.
+While the next server is on its way, the first packet of a new client is kept for it (16 packets, one
+for each address, 4 s), so a client that comes back right after a logout stays on QUIC. After an
+update of the program, the waiting server ends by itself while nobody is connected, and the new one
+is started; with somebody connected it stays.
+
+Security notes, for a server that waits:
+
+- The desktop starts only after a good login, never for a name or a connection. Whoever connects
+  has proved their address first (QUIC's Retry, RFC 9000 8.1.2).
+- The number of connections that wait, their time to the login and the time for the desktop to start
+  are limited. One connection more is refused at once and goes to TCP.
+- The session manager takes the question for a desktop only from the server it started, and the
+  kernel names the user it comes from. It starts that user's desktop and no other.
 
 **Pre-start** (`--prestart-file <path>`, default `/etc/freerdp/sesman/prestart`): so that a
 client's first connection after a boot, or after an install restarted the shadow server, is QUIC
