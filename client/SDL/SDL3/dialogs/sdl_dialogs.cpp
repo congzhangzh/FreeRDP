@@ -417,6 +417,13 @@ static char* sdl_pem_cert(const char* pem)
 	return str;
 }
 
+static std::string asked_about(const freerdp* instance, const char* host, UINT16 port)
+{
+	const char* title =
+	    freerdp_settings_get_string(instance->context->settings, FreeRDP_WindowTitle);
+	return sdl::cert_name::server(title, host, port);
+}
+
 DWORD sdl_verify_changed_certificate_ex(freerdp* instance, const char* host, UINT16 port,
                                         const char* common_name, const char* subject,
                                         const char* issuer, const char* new_fingerprint,
@@ -480,6 +487,7 @@ DWORD sdl_verify_changed_certificate_ex(freerdp* instance, const char* host, UIN
 	char* message = nullptr;
 	size_t mlen = 0;
 	winpr_asprintf(&message, &mlen,
+	               "Server:      %s\n\n"
 	               "New Certificate details:\n"
 	               "Common Name: %s\n"
 	               "Subject:     %s\n"
@@ -491,9 +499,10 @@ DWORD sdl_verify_changed_certificate_ex(freerdp* instance, const char* host, UIN
 	               "%s\n"
 	               "%s\n"
 	               "%s",
-	               line(common_name).c_str(), line(subject).c_str(), line(issuer).c_str(),
-	               new_fp_str, line(old_subject).c_str(), line(old_issuer).c_str(), old_fp_str,
-	               collission_str, what_it_means);
+	               asked_about(instance, host, port).c_str(), line(common_name).c_str(),
+	               line(subject).c_str(), line(issuer).c_str(), new_fp_str,
+	               line(old_subject).c_str(), line(old_issuer).c_str(), old_fp_str, collission_str,
+	               what_it_means);
 
 	const DWORD rc = sdl_show_ceritifcate_dialog(instance->context, title, message,
 	                                             sdl::not_asked::Question::ChangedCertificate);
@@ -530,6 +539,7 @@ DWORD sdl_verify_certificate_ex(freerdp* instance, const char* host, UINT16 port
 	size_t mlen = 0;
 	winpr_asprintf(
 	    &message, &mlen,
+	    "Server:      %s\n\n"
 	    "Common Name: %s\n"
 	    "Subject:     %s\n"
 	    "Issuer:      %s\n"
@@ -537,7 +547,8 @@ DWORD sdl_verify_certificate_ex(freerdp* instance, const char* host, UINT16 port
 	    "The above X.509 certificate could not be verified, possibly because you do not have\n"
 	    "the CA certificate in your certificate store, or the certificate has expired.\n"
 	    "Please look at the OpenSSL documentation on how to add a private CA to the store.\n",
-	    line(common_name).c_str(), line(subject).c_str(), line(issuer).c_str(), fp_str);
+	    asked_about(instance, host, port).c_str(), line(common_name).c_str(), line(subject).c_str(),
+	    line(issuer).c_str(), fp_str);
 
 	const DWORD rc = sdl_show_ceritifcate_dialog(instance->context, title, message,
 	                                             sdl::not_asked::Question::NewCertificate);

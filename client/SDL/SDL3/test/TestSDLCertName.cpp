@@ -83,6 +83,14 @@ int main()
 	check(cut.size() <= 7 + (3 * 46), "wide letters count twice");
 	check(cut.find("?") == std::string::npos, "and none is cut in two");
 
+	using sdl::cert_name::server;
+	check(server(nullptr, "server.example.com", 3389) == "server.example.com:3389",
+	      "the question names the server");
+	check(server("", "192.0.2.7", 3388) == "192.0.2.7:3388", "an empty title is none");
+	check(server("office (482 913 007)", "482-913-007", 14321) == "office (482 913 007)",
+	      "a computer behind a hub: its name and ID");
+	check(server("a\nb", "h", 1) == "a?b", "a title is one line too");
+
 	(void)fprintf(stderr, "%d failed\n", s_failed);
 	return s_failed ? 1 : 0;
 }

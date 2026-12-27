@@ -115,4 +115,13 @@ namespace sdl::cert_name
 		}
 		return start + gap + end;
 	}
+
+	/** Which server the question is about, as the user knows it: the title they gave the connection
+	 *  (a hub's computer: its name and ID), else the address */
+	[[nodiscard]] inline std::string server(const char* title, const char* host, std::uint16_t port)
+	{
+		if (title && (*title != '\0'))
+			return line(title);
+		return line(host) + ":" + std::to_string(port);
+	}
 } // namespace sdl::cert_name
