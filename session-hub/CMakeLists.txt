@@ -35,6 +35,10 @@ pkg_check_modules(HUB_NGTCP2 REQUIRED IMPORTED_TARGET libngtcp2_crypto_ossl libn
 
 add_library(
   session-hub-line STATIC
+  hub_file.c
+  hub_file.h
+  hub_known.c
+  hub_known.h
   hub_limit.c
   hub_limit.h
   hub_line.c
@@ -58,6 +62,10 @@ target_link_libraries(freerdp-session-hub PRIVATE session-hub-line)
 install(TARGETS freerdp-session-hub DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT tools)
 
 if(BUILD_TESTING)
+  add_executable(TestHubKnown test/TestHubKnown.c)
+  target_link_libraries(TestHubKnown PRIVATE session-hub-line)
+  add_test(NAME TestHubKnown COMMAND TestHubKnown)
+  set_tests_properties(TestHubKnown PROPERTIES TIMEOUT 60)
   add_executable(TestHubLimit test/TestHubLimit.c)
   target_link_libraries(TestHubLimit PRIVATE session-hub-line)
   add_test(NAME TestHubLimit COMMAND TestHubLimit)

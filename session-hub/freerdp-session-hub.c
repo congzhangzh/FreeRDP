@@ -57,6 +57,7 @@
 #include "hub_limit.h"
 #include "hub_line.h"
 #include "hub_places.h"
+#include "hub_known.h"
 #include "hub_register.h"
 #include "hub_seal.h"
 
@@ -162,6 +163,7 @@ typedef struct
 typedef struct program
 {
 	int role; /* HUB_NONE: the hub */
+	const char* folder;
 	int numbers;
 	uint64_t queueLimit;
 	size_t pipeWindow;
@@ -172,7 +174,6 @@ typedef struct program
 
 	/* the hub */
 	uint8_t secret[32];
-	const char* folder;
 	hubDevices devices;
 	struct stat seen; /* the file the list was read from */
 	uint64_t look;    /* when to look at it again */
@@ -196,7 +197,10 @@ typedef struct program
 	int full;
 	int wasIn; /* the hub has let this helper in before */
 	int unfit;
-	const char* target;
+	const char* target; /* the computer an app wants, as the user named it: ID or name */
+	char id[HUB_ID];    /* what the hub said it is: from then on it is asked for by this */
+	char name[HUB_NAME_MAX + 1];
+	char state[8];    /* the answer to `find` */
 	const char* once; /* one word for the hub, one answer, and out */
 	int result;
 	char key[HUB_FINGERPRINT]; /* this device's own */
@@ -218,7 +222,6 @@ typedef struct program
 	hubSealTls* seal;
 	deviceTcp tcp[HUB_PIPES];
 	size_t pileMax;
-	char knownFile[512];
 	char known[HUB_FINGERPRINT]; /* the computer's key as seen the first time */
 } program;
 
@@ -251,6 +254,14 @@ __attribute__((format(printf, 1, 2))) static void say(const char* format, ...)
 	(void)vprintf(format, ap);
 	va_end(ap);
 	(void)printf("\n");
+}
+
+/* for a line of text, valid until the end of the block */
+#define LABEL(d) hub_label((d)->id, (d)->name, (char[HUB_LABEL_MAX]){ 0 })
+
+static const char* or_none(const char* name)
+{
+	return name[0] ? name : "-";
 }
 
 static int same_address(const struct sockaddr_storage* a, const struct sockaddr_storage* b)
@@ -366,7 +377,7 @@ static void hub_numbers(const member* m)
 	    "pacing-stops %llu waited-mean-us %llu waited-max-us %llu window %llu in-flight %llu "
 	    "rtt-us "
 	    "%llu room %llu pipes-out %llu pipes-in %llu pile-max %llu",
-	    m->hello ? m->dev.name : "?", (unsigned long long)n.sent, (unsigned long long)n.received,
+	    m->hello ? LABEL(&m->dev) : "?", (unsigned long long)n.sent, (unsigned long long)n.received,
 	    (unsigned long long)n.dropped, (unsigned long long)n.tooBig, (unsigned long long)n.byWindow,
 	    (unsigned long long)n.byPacing,
 	    (unsigned long long)(n.sent > 0 ? n.waited / n.sent / 1000 : 0),
@@ -400,7 +411,7 @@ static void hub_drop(program* p, int x, const char* why)
 		return;
 	if (m->hello)
 	{
-		say("%s: %s", m->dev.name, why);
+		say("%s: %s", LABEL(&m->dev), why);
 		hub_numbers(m);
 	}
 	hub_flow_end(p, x);
@@ -469,7 +480,7 @@ static void hub_look(program* p, uint64_t now)
 	p->seen = st;
 	if (hub_devices_read(p->folder, &devices) != 0)
 	{
-		say("%s: a line in it is not 'fingerprint kind name': the list stays as it was", name);
+		say("%s: a line in it is not 'fingerprint kind ID name': the list stays as it was", name);
 		return;
 	}
 	p->devices = devices;
@@ -491,14 +502,15 @@ static void hub_look(program* p, uint64_t now)
 	}
 }
 
-static int hub_online(const program* p, const hubDevice* dev)
+/* that computer's line, or NULL */
+static const member* hub_line_of(const program* p, const hubDevice* dev)
 {
 	for (int x = 0; x < LINES; x++)
 	{
 		if (p->members[x].hello && (strcmp(p->members[x].dev.fingerprint, dev->fingerprint) == 0))
-			return 1;
+			return &p->members[x];
 	}
-	return 0;
+	return NULL;
 }
 
 static void hub_list(const program* p, hubLine* line)
@@ -509,34 +521,87 @@ static void hub_list(const program* p, hubLine* line)
 		char text[HUB_TEXT_MAX];
 		if (dev->kind != HUB_COMPUTER)
 			continue;
-		(void)snprintf(text, sizeof(text), "computer %s %s", dev->name,
-		               hub_online(p, dev) ? "on" : "off");
+		(void)snprintf(text, sizeof(text), "computer %s %s %s", dev->id, or_none(dev->name),
+		               hub_line_of(p, dev) ? "on" : "off");
 		(void)hub_line_text(line, text);
 	}
 	(void)hub_line_text(line, "end");
 }
 
+/* only a computer is found: an app's ID is as unknown as one that nobody has */
+static const hubDevice* hub_computer(const program* p, const char* text)
+{
+	const hubDevice* dev = hub_devices_find(&p->devices, text);
+	return dev && (dev->kind == HUB_COMPUTER) ? dev : NULL;
+}
+
+static void hub_find(const program* p, hubLine* line, const char* what)
+{
+	const hubDevice* dev = hub_computer(p, what);
+	char text[HUB_TEXT_MAX] = "unknown";
+	if (dev)
+	{
+		const member* m = hub_line_of(p, dev);
+		const int on = m && (hub_now() - m->heard < QUIET);
+		(void)snprintf(text, sizeof(text), "computer %s %s %s", dev->id, or_none(dev->name),
+		               !on         ? "off"
+		               : m->closed ? "closed"
+		                           : "on");
+	}
+	(void)hub_line_text(line, text);
+	if (dev)
+		(void)hub_line_text(line, "end");
+}
+
 static void hub_joins(program* p, hubLine* line, const char* text)
 {
+	hubDevice dev = { 0 };
 	char kind[16];
-	char name[HUB_NAME_MAX + 1] = "";
+	char origin[8];
 	char secret[HUB_SECRET_MAX] = "";
 	char answer[HUB_TEXT_MAX];
 	hubJoin rc = HUB_CODE_UNKNOWN;
-	if ((sscanf(text, "join 1 %15s %32s %32s", kind, name, secret) == 3) &&
-	    (hub_kind(kind) != HUB_NONE))
-		rc = hub_join(p->folder, hub_line_fingerprint(line), hub_kind(kind), name, secret,
-		              time(NULL));
-	OPENSSL_cleanse(secret, sizeof(secret));
-	(void)snprintf(answer, sizeof(answer), "join %d %s", (int)rc, name);
-	(void)hub_line_text(line, answer);
-	if (rc == HUB_JOINED)
+	(void)snprintf(dev.fingerprint, sizeof(dev.fingerprint), "%s", hub_line_fingerprint(line));
+	if (sscanf(text, "join 1 %15s %32s %7s %32s", kind, dev.name, origin, secret) == 4)
 	{
-		say("%s has joined (%s)", name, kind);
+		if (strcmp(dev.name, "-") == 0)
+			dev.name[0] = '\0';
+		dev.kind = hub_kind(kind);
+		if (dev.kind != HUB_NONE)
+			rc = hub_join(p->folder, &dev, strcmp(origin, "host") == 0, secret, time(NULL));
+	}
+	OPENSSL_cleanse(secret, sizeof(secret));
+	if ((rc == HUB_JOINED) || (rc == HUB_JOINED_BARE))
+	{
+		(void)snprintf(answer, sizeof(answer), "join %d %s %s", (int)rc, dev.id, or_none(dev.name));
+		say("%s has joined (%s)", LABEL(&dev), hub_kind_word(dev.kind));
 		p->look = 0;
 	}
 	else
+	{
+		(void)snprintf(answer, sizeof(answer), "join %d", (int)rc);
 		say("a device wanted to join: %s", hub_join_words(rc));
+	}
+	(void)hub_line_text(line, answer);
+}
+
+/* a device wants another name, or none */
+static void hub_names(program* p, hubLine* line, const hubDevice* dev, const char* text)
+{
+	hubDevice now = *dev;
+	char answer[HUB_TEXT_MAX];
+	const char* name = strcmp(text, "-") == 0 ? "" : text;
+	const hubJoin rc = hub_rename(p->folder, dev->fingerprint, name);
+	if (rc == HUB_JOINED)
+	{
+		(void)snprintf(now.name, sizeof(now.name), "%s", name);
+		(void)snprintf(answer, sizeof(answer), "name %d %s %s", (int)rc, now.id, or_none(now.name));
+		say("%s is now %s", LABEL(dev), LABEL(&now));
+		p->look = 0;
+	}
+	else
+		(void)snprintf(answer, sizeof(answer), "name %d", (int)rc);
+	(void)hub_line_text(line, answer);
 }
 
 /* the first word of a line */
@@ -561,9 +626,19 @@ static void hub_first(program* p, int x, const char* text)
 		hub_list(p, m->line);
 		return;
 	}
+	if ((dev->kind == HUB_APP) && (strncmp(text, "find ", 5) == 0))
+	{
+		hub_find(p, m->line, &text[5]);
+		return;
+	}
+	if (strncmp(text, "name ", 5) == 0)
+	{
+		hub_names(p, m->line, dev, &text[5]);
+		return;
+	}
 	if (strcmp(text, "leave") == 0)
 	{
-		(void)hub_line_text(m->line, hub_remove(p->folder, dev->name) == 0 ? "left" : "refused");
+		(void)hub_line_text(m->line, hub_remove(p->folder, dev->id) == 0 ? "left" : "refused");
 		p->look = 0;
 		return;
 	}
@@ -588,7 +663,7 @@ static void hub_first(program* p, int x, const char* text)
 		const uint64_t now = hub_now();
 		if (now - p->members[oldest].heard < SILENT)
 		{
-			say("%s: all its lines are in use, one more is refused", dev->name);
+			say("%s: all its lines are in use, one more is refused", LABEL(dev));
 			(void)hub_line_text(m->line, "full");
 			return;
 		}
@@ -599,7 +674,7 @@ static void hub_first(program* p, int x, const char* text)
 	m->hello = 1;
 	if (dev->kind == HUB_COMPUTER)
 		p->news = 1;
-	say("%s (%s) is here", dev->name, hub_kind_word(dev->kind));
+	say("%s, %s, is here", LABEL(dev), hub_kind_word(dev->kind));
 	(void)hub_line_text(m->line, "welcome");
 }
 
@@ -626,14 +701,19 @@ static void hub_text(program* p, int x, const char* text)
 		(void)hub_line_text(m->line, "refused");
 		return;
 	}
-	const hubDevice* computer = hub_devices_name(&p->devices, &text[8]);
-	if (computer && (computer->kind != HUB_COMPUTER))
-		computer = NULL;
+	const hubDevice* computer = hub_computer(p, &text[8]);
 	(void)snprintf(m->want, sizeof(m->want), "%s", computer ? computer->fingerprint : "");
 	hub_target(p, m);
 	const char* reached = hub_reached(p, m);
 	const char* answer = computer ? reached : "unknown";
-	say("%s asks for a computer: %s", m->dev.name, answer);
+	say("%s asks for a computer: %s", LABEL(&m->dev), answer);
+	if (computer)
+	{
+		/* first which one it is: the app may stop there */
+		char found[HUB_TEXT_MAX];
+		(void)snprintf(found, sizeof(found), "found %s %s", computer->id, or_none(computer->name));
+		(void)hub_line_text(m->line, found);
+	}
 	(void)hub_line_text(m->line, answer);
 }
 
@@ -657,7 +737,7 @@ static void hub_wait(program* p, int x, uint64_t wait, uint64_t now)
 	wait += HUB_TRY_TIME;
 	const unsigned long long seconds = (wait + SEC - 1) / SEC;
 	m->waits = now + wait;
-	say("%s made too many new connections: the next one in %llu s", m->dev.name, seconds);
+	say("%s made too many new connections: the next one in %llu s", LABEL(&m->dev), seconds);
 	(void)snprintf(text, sizeof(text), "wait %llu", seconds);
 	(void)hub_line_text(m->line, text);
 }
@@ -857,35 +937,143 @@ static deviceFlow* device_place(program* p)
 	return oldest;
 }
 
-/* the answer to `join`, `list` or `leave` */
+/* "482913007 office" or "482913007 -". @return 0, or -1: it isn't that */
+static int device_named(program* p, const char* id, const char* name)
+{
+	(void)snprintf(p->name, sizeof(p->name), "%s", strcmp(name, "-") == 0 ? "" : name);
+	if ((hub_id_read(id, p->id) == 0) && (!p->name[0] || hub_name_ok(p->name)))
+		return 0;
+	p->id[0] = '\0';
+	return -1;
+}
+
+/* no such computer: said to the user the way they asked */
+static void unknown_words(const char* what)
+{
+	char id[HUB_ID];
+	if (hub_id_read(what, id) == 0)
+		(void)fprintf(stderr,
+		              "This hub knows no computer with the ID %.3s %.3s %.3s. Check the digits, or "
+		              "look at the list (hub list).\n",
+		              id, &id[3], &id[6]);
+	else
+		(void)fprintf(stderr,
+		              "This hub knows no computer called '%s'. To see its computers: hub list.\n",
+		              what);
+}
+
+/* A name that led to another ID the last time is said before anything goes there: the app itself
+ * would only ask its ordinary first question.
+ * @return 0: as last time, or never used; 1: another one, and that was said; -1: can't be read */
+static int name_moved(const program* p)
+{
+	char id[HUB_ID];
+	char last[HUB_ID];
+	if (hub_id_read(p->target, id) == 0)
+		return 0;
+	if (hub_known_name(p->folder, p->target, last) != 0)
+	{
+		(void)fprintf(stderr, "%s/names: can't be read\n", p->folder);
+		return -1;
+	}
+	if (!last[0] || (strcmp(last, p->id) == 0))
+		return 0;
+	(void)fprintf(stderr,
+	              "%s is another computer than last time: %.3s %.3s %.3s before, %.3s %.3s %.3s "
+	              "now. If you didn't set it up again, ask whoever runs the hub.\n",
+	              p->target, last, &last[3], &last[6], p->id, &p->id[3], &p->id[6]);
+	return 1;
+}
+
+/* what a name leads to is remembered; an ID needs no memory */
+static void name_keep(const program* p)
+{
+	char id[HUB_ID];
+	if ((hub_id_read(p->target, id) != 0) && (hub_known_name_set(p->folder, p->target, p->id) != 0))
+		(void)fprintf(stderr,
+		              "%s/names can't be written: if '%s' is another computer the next time, "
+		              "nobody will tell you.\n",
+		              p->folder, p->target);
+}
+
+/* the answer to a command of one word */
 static void once_text(program* p, const char* text)
 {
+	char id[16] = "";
 	char name[HUB_NAME_MAX + 1] = "";
-	char state[8] = "";
 	int rc = HUB_FAILED;
-	if (sscanf(text, "computer %32s %7s", name, state) == 2)
+	const int found = strncmp(p->once, "find ", 5) == 0;
+	const int joins = strncmp(p->once, "join ", 5) == 0;
+	if (sscanf(text, "computer %15s %32s %7s", id, name, p->state) == 3)
 	{
-		(void)printf("%-32s %s\n", name, state);
+		if ((device_named(p, id, name) == 0) && !found)
+			(void)printf("%.3s %.3s %.3s  %-32s %s\n", p->id, &p->id[3], &p->id[6], name, p->state);
 		return;
 	}
-	if (sscanf(text, "join %d %32s", &rc, name) >= 1)
+	if (sscanf(text, joins ? "join %d %15s %32s" : "name %d %15s %32s", &rc, id, name) >= 1)
 	{
-		p->result = rc == HUB_JOINED ? 0 : 1;
-		if (rc == HUB_JOINED)
-			(void)printf("joined as %s\nkey %s\n", name, p->key);
+		const int in = (rc == HUB_JOINED) || (rc == HUB_JOINED_BARE);
+		p->result = in && (device_named(p, id, name) == 0) ? 0 : 1;
+		if ((p->result == 0) && joins)
+			(void)printf("joined as %s\nkey %s\n", LABEL(p), p->key);
+		else if (p->result == 0)
+			(void)printf("this device is now %s\n", LABEL(p));
+		else if (!joins && (rc == HUB_NAME_TAKEN))
+			(void)fprintf(stderr, "Another device of this hub has this name already.\n");
 		else
 			(void)fprintf(stderr, "%s\n", hub_join_words((hubJoin)rc));
+		if (rc == HUB_JOINED_BARE)
+			(void)printf("%s\n", hub_join_words(HUB_JOINED_BARE));
+		if ((p->result == 0) && joins)
+			(void)printf(p->name[0] ? "The others see this name. Another one: hub name <new name>\n"
+			                        : "To give it a name: hub name <new name>\n");
 	}
-	else if ((strcmp(text, "end") == 0) || (strcmp(text, "left") == 0))
+	else if (found && (strcmp(text, "unknown") == 0))
+		unknown_words(p->target);
+	else if ((strcmp(text, "left") == 0) || ((strcmp(text, "end") == 0) && (!found || p->id[0])))
 		p->result = 0;
 	else
 		(void)fprintf(stderr, "The hub refused this.\n");
 	stop = 1;
 }
 
+/* The hub says which computer it is, before it says whether it is there. Only an app that goes on
+ * from here has an ID, and nothing is sent to a computer without one. */
+static void device_found(program* p, const char* id, const char* name)
+{
+	char before[HUB_ID];
+	memcpy(before, p->id, sizeof(before));
+	int rc = device_named(p, id, name);
+	if ((rc != 0) || (before[0] && (strcmp(before, p->id) != 0)))
+	{
+		(void)fprintf(stderr, "STOP: the hub names another computer than the one asked for.\n");
+		rc = -1;
+	}
+	else if (!before[0])
+	{
+		rc = name_moved(p);
+		if (rc > 0)
+			(void)fprintf(stderr, "Nothing was sent. To connect all the same, use its ID.\n");
+		if (rc == 0)
+			name_keep(p);
+		if ((rc == 0) && (hub_known_key(p->folder, p->id, p->known) != 0))
+		{
+			(void)fprintf(stderr, "%s/known: can't be read\n", p->folder);
+			rc = -1;
+		}
+	}
+	if (rc == 0)
+		return;
+	p->id[0] = '\0';
+	p->result = 1;
+	stop = 1;
+}
+
 static void device_text(program* p, const char* text)
 {
 	unsigned wait = 0;
+	char id[16];
+	char name[HUB_NAME_MAX + 1];
 	/* service() ends the line: here it is still in use */
 	p->removed = strcmp(text, "removed") == 0;
 	p->full = strcmp(text, "full") == 0;
@@ -905,10 +1093,16 @@ static void device_text(program* p, const char* text)
 		if (p->role == HUB_APP)
 		{
 			char ask[HUB_TEXT_MAX];
-			(void)snprintf(ask, sizeof(ask), "connect %s", p->target);
+			char typed[HUB_ID];
+			(void)snprintf(ask, sizeof(ask), "connect %s",
+			               p->id[0]                             ? p->id
+			               : hub_id_read(p->target, typed) == 0 ? typed
+			                                                    : p->target);
 			(void)hub_line_text(p->line, ask);
 		}
 	}
+	else if ((p->role == HUB_APP) && (sscanf(text, "found %15s %32s", id, name) == 2))
+		device_found(p, id, name);
 	else if (sscanf(text, "wait %u", &wait) == 1)
 	{
 		wait = wait < 1 ? 1 : wait > 3600 ? 3600 : wait;
@@ -919,8 +1113,10 @@ static void device_text(program* p, const char* text)
 	}
 	else
 	{
-		p->ready = strcmp(text, "ready") == 0;
+		p->ready = p->id[0] && (strcmp(text, "ready") == 0);
 		say("the hub says: %s", text);
+		if (strcmp(text, "unknown") == 0)
+			unknown_words(p->id[0] ? p->id : p->target);
 	}
 }
 
@@ -1018,7 +1214,7 @@ static void device_from_app(program* p, const struct sockaddr_storage* from, soc
                             const uint8_t* data, size_t len, uint64_t now)
 {
 	deviceFlow* f = NULL;
-	if (!p->line || !p->welcome)
+	if (!p->line || !p->welcome || !p->id[0])
 		return;
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 	{
@@ -1216,8 +1412,8 @@ static int may_computer(void* user, const char* fingerprint)
 	if ((p->known[0] == '\0') || (strcmp(p->known, fingerprint) == 0))
 		return 1;
 	say("STOP: %s shows another key than the first time. Nothing was sent. If it was set up anew, "
-	    "take its line out of %s; if not, somebody stands between you and it.",
-	    p->target, p->knownFile);
+	    "take its line out of %s/known; if not, somebody stands between you and it.",
+	    LABEL(p), p->folder);
 	return 0;
 }
 
@@ -1226,23 +1422,6 @@ static int may_caller(void* user, const char* fingerprint)
 {
 	(void)user;
 	return fingerprint[0] != '\0';
-}
-
-static int known_read(program* p)
-{
-	FILE* f = fopen(p->knownFile, "r");
-	if (!f)
-		return errno == ENOENT ? 0 : -1;
-	char line[256];
-	while (fgets(line, sizeof(line), f))
-	{
-		char name[HUB_NAME_MAX + 1] = "";
-		char key[HUB_FINGERPRINT] = "";
-		if ((sscanf(line, "%32s %64s", name, key) == 2) && (strcasecmp(name, p->target) == 0) &&
-		    (strlen(key) == HUB_FINGERPRINT - 1))
-			memcpy(p->known, key, sizeof(p->known));
-	}
-	return fclose(f);
 }
 
 /* both have shown their keys. @return 0, or -1: not with this one */
@@ -1256,19 +1435,17 @@ static int tcp_greeted(deviceTcp* t)
 	if (p->known[0] == '\0')
 	{
 		memcpy(p->known, key, sizeof(p->known));
-		FILE* f = fopen(p->knownFile, "a");
-		const int wrote = f && (fprintf(f, "%s %s\n", p->target, key) > 0);
-		const int kept = f && (fclose(f) == 0) && wrote;
+		const int kept = hub_known_key_add(p->folder, p->id, key) == 0;
 		say("first connection to %s. Its key is %s. Compare it with the one that 'join' printed on "
 		    "%s: if they differ, stop, somebody stands between you and it.",
-		    p->target, key, p->target);
+		    LABEL(p), key, LABEL(p));
 		if (kept)
 			say("From now on this key is remembered and another one refused.");
 		else
-			say("This key is NOT remembered: %s can't be written. Another one is refused only "
-			    "until this program ends. At its next start it takes the first key it sees again, "
-			    "so compare the key then too.",
-			    p->knownFile);
+			say("This key is NOT remembered: %s/known can't be written. Another one is refused "
+			    "only until this program ends. At its next start it takes the first key it sees "
+			    "again, so compare the key then too.",
+			    p->folder);
 	}
 	/* two connections may have come first at once */
 	return strcmp(p->known, key) == 0 ? 0 : -1;
@@ -1352,7 +1529,7 @@ static void tcp_first(deviceTcp* t)
 	if ((n < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)))
 		return;
 	if (n > 0)
-		t->pipe = p->line && p->welcome ? hub_line_pipe_open(p->line) : -1;
+		t->pipe = p->line && p->welcome && p->id[0] ? hub_line_pipe_open(p->line) : -1;
 	t->silent = 0;
 	if ((t->pipe < 0) || (tcp_seal(t) != 0))
 		tcp_break(t);
@@ -1866,22 +2043,50 @@ static int hub_read(program* p, const char* folder)
 	return -1;
 }
 
-/* what: kind, name, code. Makes the device's key if it has none. */
-static int join_prepare(program* p, const char* folder, char* const* what, char word[HUB_TEXT_MAX])
+/* the name this computer has already, without its domain; "-" when it is no good name here */
+static void host_name(char name[HUB_NAME_MAX + 1])
+{
+	char host[256] = "";
+	(void)gethostname(host, sizeof(host) - 1);
+	host[strcspn(host, ".")] = '\0';
+	if (hub_name_ok(host))
+		(void)snprintf(name, HUB_NAME_MAX + 1, "%.32s", host);
+	else
+	{
+		(void)snprintf(name, HUB_NAME_MAX + 1, "-");
+		(void)fprintf(stderr, "'%s', this computer's host name, is no good name in a hub.\n", host);
+	}
+}
+
+/* what: kind, the name if one was given (- for none), code. Makes the device's key if it has none.
+ */
+static int join_prepare(program* p, const char* folder, char* const* what, int count,
+                        char word[HUB_TEXT_MAX])
 {
 	char key[512];
 	char crt[512];
 	char secret[HUB_SECRET_MAX];
-	if ((hub_kind(what[0]) == HUB_NONE) || !hub_name_ok(what[1]))
-	{
-		(void)fprintf(stderr, "%s\n", hub_join_words(HUB_NAME_BAD));
+	char name[HUB_NAME_MAX + 1] = "-";
+	const char* code = what[count - 1];
+	const int host = count == 2;
+	if (hub_kind(what[0]) == HUB_NONE)
 		return -1;
+	if (!host && (strcmp(what[1], "-") != 0))
+	{
+		if (!hub_name_ok(what[1]))
+		{
+			(void)fprintf(stderr, "%s\n", hub_join_words(HUB_NAME_BAD));
+			return -1;
+		}
+		(void)snprintf(name, sizeof(name), "%s", what[1]);
 	}
-	if (hub_code_split(what[2], secret, p->hub) != 0)
+	if (hub_code_split(code, secret, p->hub) != 0)
 	{
 		(void)fprintf(stderr, "This is not a whole code: paste all of it.\n");
 		return -1;
 	}
+	if (host)
+		host_name(name);
 	(void)snprintf(key, sizeof(key), "%s/line.key", folder);
 	(void)snprintf(crt, sizeof(crt), "%s/line.crt", folder);
 	if ((hub_key_read(crt, p->key) != 0) && (hub_key_make(key, crt, p->key) != 0))
@@ -1889,12 +2094,65 @@ static int join_prepare(program* p, const char* folder, char* const* what, char 
 		(void)fprintf(stderr, "%s: no key could be made there\n", folder);
 		return -1;
 	}
-	(void)snprintf(word, HUB_TEXT_MAX, "join 1 %s %s %s", what[0], what[1], secret);
+	(void)snprintf(word, HUB_TEXT_MAX, "join 1 %s %s %s %s", what[0], name, host ? "host" : "typed",
+	               secret);
 	OPENSSL_cleanse(secret, sizeof(secret));
 	return 0;
 }
 
-/* `join` and `leave` have been answered with yes: keep or forget the hub's fingerprint */
+/* `list`, `leave`, `name` and `find`: the word for the hub, or NULL: that was no good */
+static const char* once_word(program* p, const char* what, const char* text,
+                             char word[HUB_TEXT_MAX])
+{
+	char id[HUB_ID];
+	const int finds = strcmp(what, "find") == 0;
+	if (!text)
+		return what;
+	if (finds && (hub_id_read(text, id) == 0))
+	{
+		p->target = text;
+		(void)snprintf(word, HUB_TEXT_MAX, "find %s", id);
+		return word;
+	}
+	if (!hub_name_ok(text) && (finds || (strcmp(text, "-") != 0)))
+	{
+		if (finds)
+			(void)fprintf(stderr, "'%s' is no ID, which has nine digits, and no name.\n", text);
+		else
+			(void)fprintf(stderr, "%s\n", hub_join_words(HUB_NAME_BAD));
+		return NULL;
+	}
+	p->target = text;
+	(void)snprintf(word, HUB_TEXT_MAX, "%s %s", what, text);
+	return word;
+}
+
+/* The computer is there. Does the name lead to another one than last time, the user decides; with
+ * nobody at a keyboard it is a no. */
+static int find_done(const program* p)
+{
+	if (strcmp(p->state, "on") == 0)
+	{
+		const int moved = name_moved(p);
+		if (moved < 0)
+			return -1;
+		if (moved > 0)
+		{
+			char answer[16] = "";
+			(void)fprintf(stderr, "Connect all the same? [y/N] ");
+			if (!isatty(STDIN_FILENO) || !fgets(answer, sizeof(answer), stdin))
+				(void)fprintf(stderr, "\n");
+			if ((strcasecmp(answer, "y\n") != 0) && (strcasecmp(answer, "yes\n") != 0))
+				return -1;
+		}
+		name_keep(p);
+	}
+	(void)printf("%s %s %s\n", p->id, or_none(p->name), p->state);
+	return 0;
+}
+
+/* `join` and `leave` have been answered with yes: keep or forget the hub's fingerprint, and the ID
+ * it gave this device */
 static int once_done(const program* p, const char* folder)
 {
 	char file[512];
@@ -1906,7 +2164,7 @@ static int once_done(const program* p, const char* folder)
 	FILE* f = fopen(file, "we");
 	if (!f)
 		return -1;
-	const int wrote = fprintf(f, "%s\n", p->hub) > 0;
+	const int wrote = fprintf(f, "%s\n%s\n", p->hub, p->id) > 0;
 	return (fclose(f) == 0) && wrote ? 0 : -1;
 }
 
@@ -1922,13 +2180,35 @@ static int invite(const char* folder, hubKind kind)
 	return 0;
 }
 
-static int removes(const char* folder, const char* name)
+static int removes(const char* folder, const char* what)
 {
-	const int rc = hub_remove(folder, name);
-	if (rc != 0)
-		(void)fprintf(stderr, rc > 0 ? "No device is called '%s'.\n" : "%s: not removed\n",
-		              rc > 0 ? name : folder);
+	char id[HUB_ID];
+	const int rc = hub_remove(folder, what);
+	if (rc < 0)
+		(void)fprintf(stderr, "%s: not removed\n", folder);
+	else if ((rc > 0) && (hub_id_read(what, id) == 0))
+		(void)fprintf(stderr, "No device has the ID %.3s %.3s %.3s.\n", id, &id[3], &id[6]);
+	else if (rc > 0)
+		(void)fprintf(stderr, "No device is called '%s'.\n", what);
 	return rc == 0 ? 0 : 1;
+}
+
+/* at the hub itself: everybody, apps too, or one without a name could not be found to remove it */
+static int everybody(const char* folder)
+{
+	static hubDevices devices;
+	if (hub_devices_read(folder, &devices) != 0)
+	{
+		(void)fprintf(stderr, "%s/devices: can't be read\n", folder);
+		return 1;
+	}
+	for (size_t x = 0; x < devices.count; x++)
+	{
+		const hubDevice* d = &devices.list[x];
+		(void)printf("%.3s %.3s %.3s  %-32s %s\n", d->id, &d->id[3], &d->id[6], or_none(d->name),
+		             hub_kind_word(d->kind));
+	}
+	return 0;
 }
 
 static int usage(void)
@@ -1940,12 +2220,17 @@ static int usage(void)
 	              "    the folder holds the hub's key and its register\n"
 	              "freerdp-session-hub invite <folder> <app|computer>\n"
 	              "    prints a code: it lets one device in, within 10 minutes\n"
-	              "freerdp-session-hub remove <folder> <name>\n"
-	              "freerdp-session-hub join <folder> <hub> <port> <app|computer> <name> <code>\n"
+	              "freerdp-session-hub devices <folder>\n"
+	              "freerdp-session-hub remove <folder> <ID or name>\n"
+	              "freerdp-session-hub join <folder> <hub> <port> <app|computer> [name] <code>\n"
+	              "    without a name it takes this computer's host name; - is no name\n"
+	              "freerdp-session-hub name <folder> <hub> <port> <new name, or ->\n"
 	              "freerdp-session-hub leave <folder> <hub> <port>\n"
 	              "freerdp-session-hub list <folder> <hub> <port>\n"
 	              "    which computers can be reached\n"
-	              "freerdp-session-hub app <folder> <hub> <port> <computer> <local port>\n"
+	              "freerdp-session-hub find <folder> <hub> <port> <ID or name>\n"
+	              "    prints ID, name and on, off or closed (its desktop server doesn't answer)\n"
+	              "freerdp-session-hub app <folder> <hub> <port> <ID or name> <local port>\n"
 	              "freerdp-session-hub computer <folder> <hub> <port> <desktop server> <port>\n"
 	              "    the folder holds the device's key and 'hub': the hub's fingerprint\n"
 	              "In front: --queue-ms <n> (a packet waits no longer, 20), --pipe-kb <n> (what a "
@@ -1997,6 +2282,7 @@ int main(int argc, char* argv[])
 		return usage();
 	const char* what = argv[a];
 	const char* dir = argv[a + 1];
+	p.folder = dir;
 	(void)snprintf(key, sizeof(key), "%s/line.key", dir);
 	(void)snprintf(crt, sizeof(crt), "%s/line.crt", dir);
 	if ((strcmp(what, "key") == 0) && (argc - a == 2))
@@ -2015,31 +2301,38 @@ int main(int argc, char* argv[])
 		return invite(dir, hub_kind(argv[a + 2]));
 	if ((strcmp(what, "remove") == 0) && (argc - a == 3))
 		return removes(dir, argv[a + 2]);
+	if ((strcmp(what, "devices") == 0) && (argc - a == 2))
+		return everybody(dir);
 
-	char word[HUB_TEXT_MAX];
+	char word[HUB_TEXT_MAX] = "";
 	struct sockaddr_storage inside = { 0 };
 	socklen_t insideLen = 0;
 	if ((strcmp(what, "hub") == 0) && (argc - a == 4))
 	{
-		p.folder = dir;
 		if (hub_devices_read(dir, &p.devices) != 0)
 		{
-			(void)fprintf(stderr, "%s/devices: a line in it is not 'fingerprint kind name'\n", dir);
+			(void)fprintf(stderr, "%s/devices: a line in it is not 'fingerprint kind ID name'\n",
+			              dir);
 			return 1;
 		}
 		if (address(argv[a + 2], argv[a + 3], &p.local, &p.localLen) != 0)
 			return usage();
 	}
-	else if (((strcmp(what, "join") == 0) && (argc - a == 7)) ||
-	         (((strcmp(what, "leave") == 0) || (strcmp(what, "list") == 0)) && (argc - a == 4)))
+	else if (((strcmp(what, "join") == 0) && ((argc - a == 6) || (argc - a == 7))) ||
+	         (((strcmp(what, "leave") == 0) || (strcmp(what, "list") == 0)) && (argc - a == 4)) ||
+	         (((strcmp(what, "name") == 0) || (strcmp(what, "find") == 0)) && (argc - a == 5)))
 	{
 		const int joins = strcmp(what, "join") == 0;
 		p.role = HUB_APP;
 		p.result = 1;
-		p.once = joins ? word : what;
-		if (address(argv[a + 2], argv[a + 3], &p.hubAddr, &p.hubAddrLen) != 0)
+		if ((address(argv[a + 2], argv[a + 3], &p.hubAddr, &p.hubAddrLen) != 0) ||
+		    (joins && (hub_kind(argv[a + 4]) == HUB_NONE)))
 			return usage();
-		if (joins ? join_prepare(&p, dir, &argv[a + 4], word) != 0 : hub_read(&p, dir) != 0)
+		if (joins ? join_prepare(&p, dir, &argv[a + 4], argc - a - 4, word) != 0
+		          : hub_read(&p, dir) != 0)
+			return 1;
+		p.once = joins ? word : once_word(&p, what, argc - a == 5 ? argv[a + 4] : NULL, word);
+		if (!p.once)
 			return 1;
 	}
 	else if (((strcmp(what, "app") == 0) || (strcmp(what, "computer") == 0)) && (argc - a == 6))
@@ -2052,7 +2345,8 @@ int main(int argc, char* argv[])
 		if (p.role == HUB_APP)
 		{
 			p.target = argv[a + 4];
-			if (!hub_name_ok(p.target) ||
+			char id[HUB_ID];
+			if ((!hub_name_ok(p.target) && (hub_id_read(p.target, id) != 0)) ||
 			    (address("127.0.0.1", argv[a + 5], &inside, &insideLen) != 0))
 				return usage();
 		}
@@ -2083,12 +2377,10 @@ int main(int argc, char* argv[])
 	if ((p.role != HUB_NONE) && !p.once)
 	{
 		const int isApp = p.role == HUB_APP;
-		const int len = snprintf(p.knownFile, sizeof(p.knownFile), "%s/known", argv[a + 1]);
 		p.seal = hub_seal_tls_new(!isApp, key, crt, isApp ? may_computer : may_caller, &p);
-		if (!p.seal || (len < 0) || ((size_t)len >= sizeof(p.knownFile)) ||
-		    (isApp && (known_read(&p) != 0)))
+		if (!p.seal)
 		{
-			(void)fprintf(stderr, "%s: can't be read\n", p.knownFile);
+			(void)fprintf(stderr, "%s, %s: no key that can be used\n", key, crt);
 			return 1;
 		}
 	}
@@ -2177,6 +2469,8 @@ int main(int argc, char* argv[])
 		say("%s: ended", what);
 		return p.result;
 	}
+	if ((p.result == 0) && (strncmp(p.once, "find ", 5) == 0))
+		return find_done(&p) == 0 ? 0 : 1;
 	const int kept = p.result == 0 ? once_done(&p, dir) : 0;
 	OPENSSL_cleanse(word, sizeof(word));
 	if (kept != 0)

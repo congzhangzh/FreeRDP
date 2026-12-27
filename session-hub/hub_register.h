@@ -25,20 +25,26 @@
 
 #include "hub_line.h"
 
-/* Two files in the hub's folder, for its own account only:
+/* Three files in the hub's folder, for its own account only:
  *
- *   devices   fingerprint, app or computer, name
+ *   devices   fingerprint, app or computer, ID, name or -
+ *   ids       every ID ever given, and the fingerprint it belongs to; `remove` takes none out
  *   codes     SHA-256 of the code's secret, app or computer, until when (unix time), open or used
  *
  * The running hub and the commands `invite` and `remove` work on the same files, one at a time (a
  * lock), and each change replaces the file as a whole. So the hub needs no second door for its
  * commands: it looks whether the file has changed.
  *
+ * The hub gives every device an ID of nine digits, bound to its key: it works always and is never
+ * given to another key. The name is for people: a device may have none, or change it.
+ *
  * A code is the secret and the hub's fingerprint: a new device knows the right hub before it says
  * the secret, and the secret goes to that hub only. */
 
 #define HUB_DEVICES 256
 #define HUB_NAME_MAX 32
+#define HUB_ID 10                         /* nine digits and the end */
+#define HUB_LABEL_MAX (HUB_NAME_MAX + 16) /* office (482 913 007) */
 #define HUB_CODES 64
 #define HUB_CODE_TIME (10 * 60)
 #define HUB_CODE_KEPT (24 * 60 * 60) /* so long the hub can still say "used" or "too old" */
@@ -56,7 +62,8 @@ typedef struct
 {
 	char fingerprint[HUB_FINGERPRINT];
 	hubKind kind;
-	char name[HUB_NAME_MAX + 1];
+	char id[HUB_ID];
+	char name[HUB_NAME_MAX + 1]; /* empty: none */
 } hubDevice;
 
 typedef struct
@@ -75,7 +82,8 @@ typedef enum
 	HUB_NAME_BAD,
 	HUB_NAME_TAKEN, /* the code stays good: ask again with another name */
 	HUB_FULL,
-	HUB_FAILED /* a file can't be read or written */
+	HUB_JOINED_BARE, /* its host name is taken here: it is in, by its ID only */
+	HUB_FAILED       /* a file can't be read or written */
 } hubJoin;
 
 /** What the device's user reads. */
@@ -83,13 +91,20 @@ const char* hub_join_words(hubJoin answer);
 
 const char* hub_kind_word(hubKind kind);
 hubKind hub_kind(const char* word);
+/** A name has at least one letter: so it never looks like an ID. */
 int hub_name_ok(const char* name);
+/** An ID as people type it: with spaces, with hyphens or without. @return 0, or -1: this is none */
+int hub_id_read(const char* text, char id[HUB_ID]);
+/** How people read a device: "office (482 913 007)", or its ID alone. @return out */
+const char* hub_label(const char* id, const char* name, char out[HUB_LABEL_MAX]);
 
 /** A missing file is an empty list. @return 0, or -1: it can't be read, or a line in it is wrong */
 int hub_devices_read(const char* folder, hubDevices* devices);
 const hubDevice* hub_devices_key(const hubDevices* devices, const char* fingerprint);
 /** Large and small letters are the same name. */
 const hubDevice* hub_devices_name(const hubDevices* devices, const char* name);
+/** By its ID or its name. */
+const hubDevice* hub_devices_find(const hubDevices* devices, const char* text);
 
 /** Makes a code for one device of this kind, good for HUB_CODE_TIME. */
 int hub_invite(const char* folder, hubKind kind, time_t now, char code[HUB_CODE_MAX]);
@@ -99,11 +114,16 @@ int hub_code_split(const char* code, char secret[HUB_SECRET_MAX],
 /** Is there a code for which an unknown key must be listened to? */
 int hub_invited(const char* folder, time_t now);
 
-/** A key that is on the list already joins again under its old name (name is filled in), with
- * whatever code: its first answer may have been lost. */
-hubJoin hub_join(const char* folder, const char* fingerprint, hubKind kind,
-                 char name[HUB_NAME_MAX + 1], const char* secret, time_t now);
-/** @return 0; 1: no such name; -1: a file can't be read or written */
-int hub_remove(const char* folder, const char* name);
+/** A key that is on the list already joins again as it was, with whatever code: its first answer
+ * may have been lost.
+ * @param dev in: fingerprint, kind and the wanted name, or none; out: as it stands on the list
+ * @param host the name is only the device's host name: when it is taken the device joins without */
+hubJoin hub_join(const char* folder, hubDevice* dev, int host, const char* secret, time_t now);
+/** Another name for this device, or none.
+ * @return HUB_JOINED, HUB_NAME_BAD, HUB_NAME_TAKEN or HUB_FAILED (also: it is not on the list) */
+hubJoin hub_rename(const char* folder, const char* fingerprint, const char* name);
+/** @param text its ID or its name. @return 0; 1: no such device; -1: a file can't be read or
+ * written */
+int hub_remove(const char* folder, const char* text);
 
 #endif /* FREERDP_SESSION_HUB_REGISTER_H */

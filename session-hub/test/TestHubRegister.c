@@ -53,11 +53,31 @@ static hubJoin join(unsigned k, hubKind kind, const char* name, const char* code
 {
 	char secret[HUB_SECRET_MAX] = "";
 	char hub[HUB_FINGERPRINT];
-	char mine[HUB_NAME_MAX + 1];
-	(void)snprintf(mine, sizeof(mine), "%s", name);
-	return hub_code_split(code, secret, hub) == 0
-	           ? hub_join(folder, key(k), kind, mine, secret, now)
-	           : HUB_FAILED;
+	hubDevice dev = { .kind = kind };
+	(void)snprintf(dev.fingerprint, sizeof(dev.fingerprint), "%s", key(k));
+	(void)snprintf(dev.name, sizeof(dev.name), "%s", name);
+	return hub_code_split(code, secret, hub) == 0 ? hub_join(folder, &dev, 0, secret, now)
+	                                              : HUB_FAILED;
+}
+
+/* with a fresh code, and with its host name; @return the ID it has now, or "" */
+static const char* joins(unsigned k, const char* host, hubJoin want)
+{
+	static char out[4][HUB_ID];
+	static unsigned turn = 0;
+	char code[HUB_CODE_MAX];
+	char secret[HUB_SECRET_MAX];
+	char hub[HUB_FINGERPRINT];
+	hubDevice dev = { .kind = HUB_COMPUTER };
+	turn = (turn + 1) % 4;
+	out[turn][0] = '\0';
+	(void)snprintf(dev.fingerprint, sizeof(dev.fingerprint), "%s", key(k));
+	(void)snprintf(dev.name, sizeof(dev.name), "%s", host);
+	if ((hub_invite(folder, HUB_COMPUTER, NOW, code) == 0) &&
+	    (hub_code_split(code, secret, hub) == 0) &&
+	    (hub_join(folder, &dev, 1, secret, NOW) == want))
+		memcpy(out[turn], dev.id, sizeof(dev.id));
+	return out[turn];
 }
 
 static void path(char* out, size_t size, const char* name)
@@ -159,6 +179,80 @@ static int test_files(void)
 	return 0;
 }
 
+static int test_id(void)
+{
+	char id[HUB_ID];
+	char label[HUB_LABEL_MAX];
+	const char* const good[] = { "482913007", "482 913 007", "482-913-007", " 48 2913-007 " };
+	const char* const bad[] = { "",           "48291300", "4829130071", "082913007", "482.913.007",
+		                        "482913007x", "office",   "- -" };
+	for (size_t x = 0; x < sizeof(good) / sizeof(good[0]); x++)
+		CHECK((hub_id_read(good[x], id) == 0) && (strcmp(id, "482913007") == 0));
+	for (size_t x = 0; x < sizeof(bad) / sizeof(bad[0]); x++)
+		CHECK(hub_id_read(bad[x], id) != 0);
+	CHECK(strcmp(hub_label("482913007", "office", label), "office (482 913 007)") == 0);
+	CHECK(strcmp(hub_label("482913007", "", label), "482 913 007") == 0);
+	/* a name never looks like an ID */
+	CHECK(!hub_name_ok("482913007") && !hub_name_ok("482-913-007") && !hub_name_ok("1"));
+	CHECK(hub_name_ok("482913007a") && hub_name_ok("pc-1"));
+	return 0;
+}
+
+/* two computers with one host name both get in; an ID stays with its key and goes to no other */
+static int test_ids(void)
+{
+	hubDevices d;
+	char first[HUB_ID];
+	char second[HUB_ID];
+	char id[HUB_ID];
+	(void)snprintf(first, sizeof(first), "%s", joins(20, "debian", HUB_JOINED));
+	(void)snprintf(second, sizeof(second), "%s", joins(21, "Debian", HUB_JOINED_BARE));
+	CHECK((hub_id_read(first, id) == 0) && (hub_id_read(second, id) == 0));
+	CHECK(strcmp(first, second) != 0);
+	CHECK(hub_devices_read(folder, &d) == 0);
+	CHECK(hub_devices_find(&d, first) == hub_devices_find(&d, "DEBIAN"));
+	const hubDevice* bare = hub_devices_find(&d, second);
+	CHECK(bare && (bare->name[0] == '\0') && !hub_devices_name(&d, ""));
+
+	/* another name, none, and the refusals; the ID stays */
+	CHECK(hub_rename(folder, key(21), "debian") == HUB_NAME_TAKEN);
+	CHECK(hub_rename(folder, key(21), "12345") == HUB_NAME_BAD);
+	CHECK(hub_rename(folder, key(21), "attic") == HUB_JOINED);
+	CHECK(hub_rename(folder, key(21), "Attic") == HUB_JOINED);
+	CHECK(hub_rename(folder, key(20), "") == HUB_JOINED);
+	CHECK(hub_rename(folder, key(99), "nobody") == HUB_FAILED);
+	CHECK(hub_devices_read(folder, &d) == 0);
+	CHECK(!hub_devices_find(&d, "debian") && !hub_devices_find(&d, first)->name[0]);
+	CHECK(strcmp(hub_devices_find(&d, "attic")->id, second) == 0);
+
+	/* removed by its ID as typed; joined again it has the same one; a new key has a new one */
+	(void)snprintf(id, sizeof(id), "%s", first);
+	char typed[HUB_LABEL_MAX];
+	CHECK(hub_remove(folder, hub_label(first, "", typed)) == 0);
+	CHECK(hub_remove(folder, first) == 1);
+	const char* other = joins(22, "debian", HUB_JOINED);
+	CHECK(other[0] && (strcmp(other, first) != 0) && (strcmp(other, second) != 0));
+	CHECK(strcmp(joins(20, "cellar", HUB_JOINED), id) == 0);
+
+	/* every ID given stands in the file once */
+	char file[128];
+	char line[256];
+	int lines = 0;
+	int mine = 0;
+	path(file, sizeof(file), "ids");
+	FILE* f = fopen(file, "r");
+	CHECK(f);
+	while (fgets(line, sizeof(line), f))
+	{
+		lines++;
+		mine += strstr(line, id) != NULL;
+	}
+	(void)fclose(f);
+	CHECK((mine == 1) && (lines >= 3) && (mode("ids") == 0600));
+	CHECK((hub_remove(folder, "attic") == 0) && (hub_remove(folder, "cellar") == 0));
+	return 0;
+}
+
 /* the places: the last one is given, the next is refused in words, a known device stays */
 static int test_full(void)
 {
@@ -169,7 +263,7 @@ static int test_full(void)
 	FILE* f = fopen(file, "w");
 	CHECK(f);
 	for (unsigned x = 0; x < HUB_DEVICES - 1; x++)
-		(void)fprintf(f, "%s app a%u\n", key(1000 + x), x);
+		(void)fprintf(f, "%s app %u a%u\n", key(1000 + x), 100000000 + x, x);
 	CHECK(fclose(f) == 0);
 	CHECK(hub_invite(folder, HUB_APP, NOW, code) == 0);
 	CHECK(join(5, HUB_APP, "last", code, NOW) == HUB_JOINED);
@@ -217,8 +311,10 @@ int main(void)
 	RUN(test_words());
 	RUN(test_remove());
 	RUN(test_files());
+	RUN(test_id());
+	RUN(test_ids());
 	RUN(test_full());
-	const char* const files[] = { "line.key", "line.crt", "devices", "codes", "lock" };
+	const char* const files[] = { "line.key", "line.crt", "devices", "ids", "codes", "lock" };
 	for (size_t x = 0; x < sizeof(files) / sizeof(files[0]); x++)
 	{
 		path(key_, sizeof(key_), files[x]);

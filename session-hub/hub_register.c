@@ -22,20 +22,20 @@
 #endif
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/file.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
+#include "hub_file.h"
 #include "hub_register.h"
+
+#define HUB_LETTERS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 typedef struct
 {
@@ -69,12 +69,14 @@ const char* hub_join_words(hubJoin answer)
 			       "each need their own (hub invite app, hub invite computer).";
 		case HUB_NAME_BAD:
 			return "A name has 1 to 32 letters, digits, - _ or . and begins with a letter, a digit "
-			       "or _.";
+			       "or _. At least one of them is a letter.";
 		case HUB_NAME_TAKEN:
 			return "Another device of this hub has this name already. Choose another; the code is "
 			       "still good.";
 		case HUB_FULL:
 			return "The hub's list is full.";
+		case HUB_JOINED_BARE:
+			return "Joined without a name: another device of this hub has this host name already.";
 		default:
 			return "The hub could not write its list. Its owner finds the reason in its folder.";
 	}
@@ -96,7 +98,31 @@ int hub_name_ok(const char* name)
 {
 	const size_t n = strlen(name);
 	return (n > 0) && (n <= HUB_NAME_MAX) && (name[0] != '-') && (name[0] != '.') &&
-	       (strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") == n);
+	       (strspn(name, HUB_LETTERS "0123456789-_.") == n) && (strcspn(name, HUB_LETTERS) < n);
+}
+
+int hub_id_read(const char* text, char id[HUB_ID])
+{
+	size_t n = 0;
+	for (; *text; text++)
+	{
+		if ((*text == ' ') || (*text == '-'))
+			continue;
+		if ((*text < '0') || (*text > '9') || (n >= HUB_ID - 1))
+			return -1;
+		id[n++] = *text;
+	}
+	id[n] = '\0';
+	return (n == HUB_ID - 1) && (id[0] != '0') ? 0 : -1;
+}
+
+const char* hub_label(const char* id, const char* name, char out[HUB_LABEL_MAX])
+{
+	if (name[0])
+		(void)snprintf(out, HUB_LABEL_MAX, "%.32s (%.3s %.3s %.3s)", name, id, &id[3], &id[6]);
+	else
+		(void)snprintf(out, HUB_LABEL_MAX, "%.3s %.3s %.3s", id, &id[3], &id[6]);
+	return out;
 }
 
 static int hub_hex(const char* text, size_t len)
@@ -104,57 +130,11 @@ static int hub_hex(const char* text, size_t len)
 	return (strlen(text) == len) && (strspn(text, "0123456789abcdef") == len);
 }
 
-static int hub_file(char* out, size_t size, const char* folder, const char* name)
-{
-	const int len = snprintf(out, size, "%s/%s", folder, name);
-	return (len > 0) && ((size_t)len < size) ? 0 : -1;
-}
-
 /* ---- the files ---- */
-
-static int hub_lock(const char* folder)
-{
-	char name[512];
-	if (hub_file(name, sizeof(name), folder, "lock") != 0)
-		return -1;
-	const int fd = open(name, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-	if ((fd >= 0) && (flock(fd, LOCK_EX) != 0))
-	{
-		(void)close(fd);
-		return -1;
-	}
-	return fd;
-}
-
-/* a new file takes the old one's name only when all of it is on the disk */
-static FILE* hub_write_begin(const char* folder, const char* what, char* name, size_t size)
-{
-	if (hub_file(name, size, folder, what) != 0)
-		return NULL;
-	(void)unlink(name);
-	const int fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-	FILE* f = fd >= 0 ? fdopen(fd, "w") : NULL;
-	if (!f && (fd >= 0))
-		(void)close(fd);
-	return f;
-}
-
-static int hub_write_end(FILE* f, const char* from, const char* folder, const char* what)
-{
-	char to[512];
-	int bad = (fflush(f) != 0) || ferror(f) || (fsync(fileno(f)) != 0);
-	bad |= fclose(f) != 0;
-	if (bad || (hub_file(to, sizeof(to), folder, what) != 0) || (rename(from, to) != 0))
-	{
-		(void)unlink(from);
-		return -1;
-	}
-	return 0;
-}
 
 int hub_devices_read(const char* folder, hubDevices* devices)
 {
-	char name[512];
+	char name[HUB_FILE_MAX];
 	devices->count = 0;
 	if (hub_file(name, sizeof(name), folder, "devices") != 0)
 		return -1;
@@ -172,8 +152,13 @@ int hub_devices_read(const char* folder, hubDevices* devices)
 		if (bad)
 			break;
 		hubDevice* d = &devices->list[devices->count];
-		bad = (sscanf(text, "%64s %15s %32s", d->fingerprint, kind, d->name) != 3) ||
-		      !hub_hex(d->fingerprint, HUB_FINGERPRINT - 1) || !hub_name_ok(d->name);
+		char id[16];
+		bad = (sscanf(text, "%64s %15s %15s %32s", d->fingerprint, kind, id, d->name) != 4) ||
+		      !hub_hex(d->fingerprint, HUB_FINGERPRINT - 1) || (hub_id_read(id, d->id) != 0);
+		if (strcmp(d->name, "-") == 0)
+			d->name[0] = '\0';
+		else
+			bad |= !hub_name_ok(d->name);
 		d->kind = bad ? HUB_NONE : hub_kind(kind);
 		bad |= d->kind == HUB_NONE;
 		devices->count += !bad;
@@ -185,20 +170,23 @@ int hub_devices_read(const char* folder, hubDevices* devices)
 
 static int hub_devices_write(const char* folder, const hubDevices* devices)
 {
-	char name[512];
+	char name[HUB_FILE_MAX];
 	FILE* f = hub_write_begin(folder, "devices.new", name, sizeof(name));
 	if (!f)
 		return -1;
 	for (size_t x = 0; x < devices->count; x++)
-		(void)fprintf(f, "%s %s %s\n", devices->list[x].fingerprint,
-		              hub_kind_word(devices->list[x].kind), devices->list[x].name);
+	{
+		const hubDevice* d = &devices->list[x];
+		(void)fprintf(f, "%s %s %s %s\n", d->fingerprint, hub_kind_word(d->kind), d->id,
+		              d->name[0] ? d->name : "-");
+	}
 	return hub_write_end(f, name, folder, "devices");
 }
 
 /* those of the last day; older ones are forgotten */
 static int hub_codes_read(const char* folder, hubCodes* codes, time_t now)
 {
-	char name[512];
+	char name[HUB_FILE_MAX];
 	codes->count = 0;
 	if (hub_file(name, sizeof(name), folder, "codes") != 0)
 		return -1;
@@ -227,7 +215,7 @@ static int hub_codes_read(const char* folder, hubCodes* codes, time_t now)
 
 static int hub_codes_write(const char* folder, const hubCodes* codes)
 {
-	char name[512];
+	char name[HUB_FILE_MAX];
 	FILE* f = hub_write_begin(folder, "codes.new", name, sizeof(name));
 	if (!f)
 		return -1;
@@ -253,13 +241,103 @@ const hubDevice* hub_devices_name(const hubDevices* devices, const char* name)
 {
 	for (size_t x = 0; x < devices->count; x++)
 	{
-		if (strcasecmp(devices->list[x].name, name) == 0)
+		if (name[0] && (strcasecmp(devices->list[x].name, name) == 0))
 			return &devices->list[x];
 	}
 	return NULL;
 }
 
-int hub_remove(const char* folder, const char* name)
+const hubDevice* hub_devices_find(const hubDevices* devices, const char* text)
+{
+	char id[HUB_ID];
+	if (hub_id_read(text, id) != 0)
+		return hub_devices_name(devices, text);
+	for (size_t x = 0; x < devices->count; x++)
+	{
+		if (strcmp(devices->list[x].id, id) == 0)
+			return &devices->list[x];
+	}
+	return NULL;
+}
+
+/* ---- the IDs ---- */
+
+/* One look through the file of all IDs ever given. id: is it given? fingerprint: which is its?
+ * @return 1: found (and id filled in); 0: no; -1: the file can't be read */
+static int hub_ids_look(const char* folder, char id[HUB_ID], const char* fingerprint, FILE* copy)
+{
+	char name[HUB_FILE_MAX];
+	char text[256];
+	int rc = 0;
+	if (hub_file(name, sizeof(name), folder, "ids") != 0)
+		return -1;
+	FILE* f = fopen(name, "re");
+	if (!f)
+		return errno == ENOENT ? 0 : -1;
+	while ((rc == 0) && fgets(text, sizeof(text), f))
+	{
+		char given[HUB_ID];
+		char word[16];
+		char key[HUB_FINGERPRINT];
+		if ((sscanf(text, "%15s %64s", word, key) != 2) || (hub_id_read(word, given) != 0) ||
+		    !hub_hex(key, HUB_FINGERPRINT - 1))
+			rc = -1;
+		else if (copy)
+			(void)fprintf(copy, "%s %s\n", given, key);
+		else if (fingerprint ? strcmp(key, fingerprint) == 0 : strcmp(given, id) == 0)
+		{
+			memcpy(id, given, sizeof(given));
+			rc = 1;
+		}
+	}
+	if (ferror(f))
+		rc = -1;
+	(void)fclose(f);
+	return rc;
+}
+
+/* nine digits at random, the first not 0, each number as likely as the others */
+static int hub_id_random(char id[HUB_ID])
+{
+	const uint32_t all = 900000000U;
+	uint32_t number = 0;
+	do
+	{
+		if (RAND_bytes((uint8_t*)&number, sizeof(number)) != 1)
+			return -1;
+	} while (number >= UINT32_MAX - UINT32_MAX % all);
+	(void)snprintf(id, HUB_ID, "%u", 100000000U + number % all);
+	return 0;
+}
+
+/* the ID of this key: the one it had before, or a new one that nobody ever had */
+static int hub_id_give(const char* folder, const char* fingerprint, char id[HUB_ID])
+{
+	char name[HUB_FILE_MAX];
+	int rc = hub_ids_look(folder, id, fingerprint, NULL);
+	if (rc != 0)
+		return rc > 0 ? 0 : -1;
+	do
+	{
+		if (hub_id_random(id) != 0)
+			return -1;
+		rc = hub_ids_look(folder, id, NULL, NULL);
+	} while (rc > 0);
+	if (rc != 0)
+		return -1;
+	FILE* f = hub_write_begin(folder, "ids.new", name, sizeof(name));
+	if (!f)
+		return -1;
+	rc = hub_ids_look(folder, id, NULL, f);
+	(void)fprintf(f, "%s %s\n", id, fingerprint);
+	if (rc == 0)
+		return hub_write_end(f, name, folder, "ids");
+	(void)fclose(f);
+	(void)unlink(name);
+	return -1;
+}
+
+int hub_remove(const char* folder, const char* text)
 {
 	hubDevices devices;
 	int rc = -1;
@@ -268,7 +346,7 @@ int hub_remove(const char* folder, const char* name)
 		return -1;
 	if (hub_devices_read(folder, &devices) == 0)
 	{
-		const hubDevice* found = hub_devices_name(&devices, name);
+		const hubDevice* found = hub_devices_find(&devices, text);
 		rc = found ? 0 : 1;
 		if (found)
 		{
@@ -277,6 +355,32 @@ int hub_remove(const char* folder, const char* name)
 			memmove(&devices.list[at], &devices.list[at + 1],
 			        (devices.count - at) * sizeof(devices.list[0]));
 			rc = hub_devices_write(folder, &devices);
+		}
+	}
+	(void)close(lock);
+	return rc;
+}
+
+hubJoin hub_rename(const char* folder, const char* fingerprint, const char* name)
+{
+	hubDevices devices;
+	hubJoin rc = HUB_FAILED;
+	if (name[0] && !hub_name_ok(name))
+		return HUB_NAME_BAD;
+	const int lock = hub_lock(folder);
+	if (lock < 0)
+		return HUB_FAILED;
+	if (hub_devices_read(folder, &devices) == 0)
+	{
+		const hubDevice* mine = hub_devices_key(&devices, fingerprint);
+		const hubDevice* other = hub_devices_name(&devices, name);
+		if (mine && other && (other != mine))
+			rc = HUB_NAME_TAKEN;
+		else if (mine)
+		{
+			hubDevice* d = &devices.list[mine - devices.list];
+			(void)snprintf(d->name, sizeof(d->name), "%s", name);
+			rc = hub_devices_write(folder, &devices) == 0 ? HUB_JOINED : HUB_FAILED;
 		}
 	}
 	(void)close(lock);
@@ -299,7 +403,7 @@ static int hub_code_hash(const char* secret, char out[65])
 
 int hub_invite(const char* folder, hubKind kind, time_t now, char code[HUB_CODE_MAX])
 {
-	char crt[512];
+	char crt[HUB_FILE_MAX];
 	char fingerprint[HUB_FINGERPRINT];
 	char secret[HUB_SECRET_MAX];
 	uint8_t bytes[(HUB_SECRET_MAX - 1) / 2];
@@ -345,20 +449,21 @@ int hub_invited(const char* folder, time_t now)
 	return (hub_codes_read(folder, &codes, now) == 0) && (codes.count > 0);
 }
 
-static hubJoin hub_join_locked(const char* folder, const char* fingerprint, hubKind kind,
-                               char name[HUB_NAME_MAX + 1], const char* secret, time_t now)
+static hubJoin hub_join_locked(const char* folder, hubDevice* dev, int host, const char* secret,
+                               time_t now)
 {
 	hubDevices devices;
 	hubCodes codes;
 	char hash[65];
 	hubCode* code = NULL;
+	hubJoin rc = HUB_JOINED;
 	if ((hub_devices_read(folder, &devices) != 0) || (hub_codes_read(folder, &codes, now) != 0) ||
 	    (hub_code_hash(secret, hash) != 0))
 		return HUB_FAILED;
-	const hubDevice* old = hub_devices_key(&devices, fingerprint);
-	if (old && (old->kind == kind))
+	const hubDevice* old = hub_devices_key(&devices, dev->fingerprint);
+	if (old && (old->kind == dev->kind))
 	{
-		memcpy(name, old->name, sizeof(old->name));
+		*dev = *old;
 		return HUB_JOINED;
 	}
 	for (size_t x = 0; x < codes.count; x++)
@@ -372,33 +477,36 @@ static hubJoin hub_join_locked(const char* folder, const char* fingerprint, hubK
 		return HUB_CODE_USED;
 	if (code->until <= (long long)now)
 		return HUB_CODE_OLD;
-	if (old || (code->kind != kind))
+	if (old || (code->kind != dev->kind))
 		return HUB_CODE_KIND;
-	if (!hub_name_ok(name))
+	if (dev->name[0] && !hub_name_ok(dev->name))
 		return HUB_NAME_BAD;
-	if (hub_devices_name(&devices, name))
-		return HUB_NAME_TAKEN;
+	if (hub_devices_name(&devices, dev->name))
+	{
+		if (!host)
+			return HUB_NAME_TAKEN;
+		dev->name[0] = '\0';
+		rc = HUB_JOINED_BARE;
+	}
 	if (devices.count >= HUB_DEVICES)
 		return HUB_FULL;
-	/* used up first: a hub that dies in between lets nobody in twice */
+	/* The ID first: one that is given but not used is no harm, its key gets it the next time. Then
+	 * the code is used up: a hub that dies in between lets nobody in twice. */
+	if (hub_id_give(folder, dev->fingerprint, dev->id) != 0)
+		return HUB_FAILED;
 	code->used = 1;
 	if (hub_codes_write(folder, &codes) != 0)
 		return HUB_FAILED;
-	hubDevice* d = &devices.list[devices.count++];
-	memset(d, 0, sizeof(*d));
-	d->kind = kind;
-	(void)snprintf(d->fingerprint, sizeof(d->fingerprint), "%s", fingerprint);
-	(void)snprintf(d->name, sizeof(d->name), "%s", name);
-	return hub_devices_write(folder, &devices) == 0 ? HUB_JOINED : HUB_FAILED;
+	devices.list[devices.count++] = *dev;
+	return hub_devices_write(folder, &devices) == 0 ? rc : HUB_FAILED;
 }
 
-hubJoin hub_join(const char* folder, const char* fingerprint, hubKind kind,
-                 char name[HUB_NAME_MAX + 1], const char* secret, time_t now)
+hubJoin hub_join(const char* folder, hubDevice* dev, int host, const char* secret, time_t now)
 {
 	const int lock = hub_lock(folder);
 	if (lock < 0)
 		return HUB_FAILED;
-	const hubJoin rc = hub_join_locked(folder, fingerprint, kind, name, secret, now);
+	const hubJoin rc = hub_join_locked(folder, dev, host, secret, now);
 	(void)close(lock);
 	return rc;
 }
