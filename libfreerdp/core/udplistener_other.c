@@ -407,6 +407,8 @@ void udplistener_other_end(freerdp_udp_listener* listener)
 	other->routeCount = 0;
 	other->candidateCount = 0;
 	udplistener_other_not_ending(other);
+	const FreeRDP_UdpOtherEndedFn ended = listener->otherEnded;
+	void* custom = listener->otherEndedCustom;
 	LeaveCriticalSection(&listener->lock);
 	if (sockfd == INVALID_SOCKET)
 		return;
@@ -415,6 +417,18 @@ void udplistener_other_end(freerdp_udp_listener* listener)
 		WLog_DBG(TAG, "the other protocol's end of the relay has already closed");
 	closesocket(sockfd);
 	WLog_INFO(TAG, "the relay for RDP over QUIC on this port ended");
+	if (ended)
+		ended(custom);
+}
+
+void freerdp_udp_listener_set_other_ended(freerdp_udp_listener* listener,
+                                          FreeRDP_UdpOtherEndedFn ended, void* custom)
+{
+	WINPR_ASSERT(listener);
+	EnterCriticalSection(&listener->lock);
+	listener->otherEnded = ended;
+	listener->otherEndedCustom = custom;
+	LeaveCriticalSection(&listener->lock);
 }
 
 BOOL freerdp_udp_listener_set_other(freerdp_udp_listener* listener, int fd)

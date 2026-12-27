@@ -236,6 +236,8 @@ struct rdp_udp_listener
 	udpListenerOther other;
 	FreeRDP_UdpOtherAnswerFn otherAnswer;
 	void* otherAnswerCustom;
+	FreeRDP_UdpOtherEndedFn otherEnded;
+	void* otherEndedCustom;
 
 	HANDLE thread;
 	HANDLE wake;

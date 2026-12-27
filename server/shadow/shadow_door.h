@@ -37,6 +37,8 @@
 #define SHADOW_DOOR_LOGIN_MS 120000
 /** From the login to the desktop */
 #define SHADOW_DOOR_DESKTOP_MS 120000
+/** How often a server without a client looks whether an update has replaced its program */
+#define SHADOW_DOOR_LOOK_MS 60000
 /** The session manager comes within this time after the start, or the server ends */
 #define SHADOW_DOOR_SESMAN_MS 30000
 
@@ -85,6 +87,10 @@ extern "C"
 	/** Never waits. now: GetTickCount64() */
 	WINPR_ATTR_NODISCARD
 	SHADOW_DOOR_NEWS shadow_door_check(rdpShadowDoor* door, UINT64 now, SesmanDoorDesktop* desktop);
+
+	/** Whether an update has replaced this server's program on disk. exe: "/proc/self/exe" */
+	WINPR_ATTR_NODISCARD
+	BOOL shadow_door_is_replaced(const char* exe);
 
 	/** The desktop is open, or (FALSE) will never be: whoever waits goes on */
 	void shadow_door_opened(rdpShadowDoor* door, BOOL opened);

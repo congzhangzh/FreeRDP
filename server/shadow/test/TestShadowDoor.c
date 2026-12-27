@@ -3,6 +3,7 @@
 
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -217,6 +218,24 @@ static BOOL test_ends(HANDLE stop)
 	return TRUE;
 }
 
+/* the kernel's word for a program that was replaced on disk, here as the links' targets */
+static BOOL test_replaced(void)
+{
+	char dir[] = "/tmp/TestShadowDoor.XXXXXX";
+	char path[64] = WINPR_C_ARRAY_INIT;
+	TEST(mkdtemp(dir));
+	(void)snprintf(path, sizeof(path), "%s/exe", dir);
+	TEST(!shadow_door_is_replaced(path));
+	TEST(symlink("/usr/bin/freerdp-shadow-cli", path) == 0);
+	TEST(!shadow_door_is_replaced(path));
+	TEST(unlink(path) == 0);
+	TEST(symlink("/usr/bin/freerdp-shadow-cli (deleted)", path) == 0);
+	TEST(shadow_door_is_replaced(path));
+	TEST((unlink(path) == 0) && (rmdir(dir) == 0));
+	TEST(!shadow_door_is_replaced("/proc/self/exe"));
+	return TRUE;
+}
+
 /* what the desktop's subsystem reads */
 static BOOL test_env(void)
 {
@@ -238,7 +257,8 @@ int TestShadowDoor(int argc, char* argv[])
 	HANDLE stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	if (!stop)
 		return -1;
-	const BOOL rc = test_desktop(stop) && test_limits() && test_ends(stop) && test_env();
+	const BOOL rc =
+	    test_desktop(stop) && test_limits() && test_ends(stop) && test_env() && test_replaced();
 	(void)CloseHandle(stop);
 	return rc ? 0 : -1;
 }

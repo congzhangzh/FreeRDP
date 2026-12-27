@@ -1741,7 +1741,8 @@ static BOOL shadow_server_at_the_door(rdpShadowServer* server)
 		nCount += count;
 
 		/* the session manager may never come: looked at now and then */
-		const DWORD status = WaitForMultipleObjects(nCount, events, FALSE, told ? INFINITE : 1000);
+		const DWORD status =
+		    WaitForMultipleObjects(nCount, events, FALSE, told ? SHADOW_DOOR_LOOK_MS : 1000);
 		if ((status == WAIT_FAILED) || (status == WAIT_OBJECT_0))
 			break;
 
@@ -1750,6 +1751,14 @@ static BOOL shadow_server_at_the_door(rdpShadowServer* server)
 		if (news == SHADOW_DOOR_OVER)
 		{
 			WLog_INFO(TAG, "no session manager at the door: this server ends");
+			break;
+		}
+		/* clients come on this thread only: none is lost */
+		if (told && (status == WAIT_TIMEOUT) && (ArrayList_Count(server->clients) == 0) &&
+		    shadow_door_is_replaced("/proc/self/exe"))
+		{
+			WLog_INFO(TAG, "an update replaced this program and nobody is connected: this server "
+			               "ends, the session manager starts the new one");
 			break;
 		}
 		if (news == SHADOW_DOOR_GO)

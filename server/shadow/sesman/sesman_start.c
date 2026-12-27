@@ -335,3 +335,62 @@ int sesman_start_watch(char* const argv[], SesmanStartConnect connect, void* con
 	sesman_start_free(&start);
 	return fd;
 }
+
+int sesman_start_hold(char* const argv[], SesmanStartConnect connect, void* context, int seconds,
+                      SesmanBrake* brake, SesmanStart* start, char* reason, size_t size)
+{
+	const uint64_t end = now_ms() + ((uint64_t)seconds * 1000u);
+	uint64_t tried = 0;
+	*start = (SesmanStart){ .out = -1, .state = SESMAN_START_NOT_STARTED };
+
+	(void)snprintf(reason, size, "not started");
+	while (now_ms() < end)
+	{
+		if (start->state == SESMAN_START_NOT_STARTED)
+		{
+			const SesmanBrakeState may = sesman_brake_state(brake);
+			/* before ours is started: whose socket this is, it is not ours */
+			const int other = connect(context);
+			if (other >= 0)
+			{
+				close(other);
+				(void)snprintf(reason, size, "another connection has started one");
+				break;
+			}
+			if (may == SESMAN_BRAKE_FAILED)
+			{
+				(void)snprintf(reason, size, "it ended at its start for another connection");
+				break;
+			}
+			if ((may == SESMAN_BRAKE_WAIT) || ((tried != 0) && (now_ms() - tried < TRY_AGAIN_MS)))
+			{
+				sleep_ms(LOOK_MS);
+				continue;
+			}
+			sesman_start_free(start);
+			tried = now_ms();
+			if (!sesman_start_run(start, argv))
+				(void)snprintf(reason, size, "cannot run %s: %s", argv[0], strerror(errno));
+		}
+
+		const SesmanStartState state = sesman_start_state(start, LOOK_MS);
+		if (state == SESMAN_START_RUNS)
+		{
+			(void)snprintf(reason, size, "no answer within %d s", seconds);
+			const int fd = connect(context);
+			if (fd >= 0)
+			{
+				sesman_brake_result(brake, true);
+				return fd;
+			}
+			continue;
+		}
+		if (start->text[0])
+			sesman_start_reason(start->text, reason, size);
+		/* over, or not held any more */
+		if (state != SESMAN_START_NOT_STARTED)
+			break;
+	}
+	sesman_start_free(start);
+	return -1;
+}

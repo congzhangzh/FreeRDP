@@ -112,4 +112,12 @@ int sesman_start_watch(char* const argv[], SesmanStartConnect connect, void* con
                        const SesmanStartWatch* watch, int seconds, SesmanBrake* brake, char* reason,
                        size_t size);
 
+/* Starts a server that nobody asked for yet (sesman_door.h) and gives its socket with start still
+ * running: its systemd-run keeps the user's systemd manager up. The caller ends start.
+ * -1, with nothing of start left: no server, or another connection starts or has started one,
+ * which goes first. A server that ends at its start does not count for the brake: a client that
+ * comes right after it is not to wait or be refused for it. */
+int sesman_start_hold(char* const argv[], SesmanStartConnect connect, void* context, int seconds,
+                      SesmanBrake* brake, SesmanStart* start, char* reason, size_t size);
+
 #endif /* FREERDP_SERVER_SHADOW_SESMAN_START_H */

@@ -326,6 +326,15 @@ FREERDP_LOCAL void freerdp_udp_listener_set_other_answer(freerdp_udp_listener* l
  * first. Turn it on only when a next server is to be expected. Thread-safe. */
 FREERDP_LOCAL void freerdp_udp_listener_keep_other(freerdp_udp_listener* listener, BOOL keep);
 
+/** Runs on the relay thread, without the listener's lock, each time a relay for the other protocol
+ *  has ended: another may be set from then on. Must not block. */
+typedef void (*FreeRDP_UdpOtherEndedFn)(void* custom);
+
+/** Sets it, before the first freerdp_udp_listener_set_other(); \b nullptr: none. */
+FREERDP_LOCAL void freerdp_udp_listener_set_other_ended(freerdp_udp_listener* listener,
+                                                        FreeRDP_UdpOtherEndedFn ended,
+                                                        void* custom);
+
 /** Terminates the relay for cookieHash (e.g., on connection end). The relay thread
  *  closes the socket shortly after, and only then are the cookie hash and the relay's
  *  place among the 256 free again: freerdp_udp_listener_add_relay() can fail until then.

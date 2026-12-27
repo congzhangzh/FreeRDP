@@ -19,6 +19,8 @@
 
 #include <freerdp/config.h>
 
+#include <limits.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <winpr/assert.h>
@@ -247,6 +249,15 @@ void shadow_door_opened(rdpShadowDoor* door, BOOL opened)
 	door_close_ctl(door);
 	door_set_state(door, opened ? DOOR_OPEN : DOOR_ENDS);
 	LeaveCriticalSection(&door->lock);
+}
+
+BOOL shadow_door_is_replaced(const char* exe)
+{
+	static const char gone[] = " (deleted)"; /* the kernel's word, proc(5) */
+	char path[PATH_MAX + sizeof(gone)] = WINPR_C_ARRAY_INIT;
+	const ssize_t n = readlink(exe, path, sizeof(path) - 1);
+	return (n >= (ssize_t)sizeof(gone)) &&
+	       (strcmp(&path[n - (ssize_t)sizeof(gone) + 1], gone) == 0);
 }
 
 BOOL shadow_door_is_open(rdpShadowDoor* door)

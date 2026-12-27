@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include <winpr/crt.h>
+#include <winpr/interlocked.h>
 #include <winpr/synch.h>
 #include <winpr/sysinfo.h>
 #include <winpr/winsock.h>
@@ -105,6 +106,14 @@ static BOOL ends(freerdp_udp_listener* listener, int fd)
 	return FALSE;
 }
 
+static LONG g_ended = 0;
+
+static void other_ended(void* custom)
+{
+	LONG* count = custom;
+	(void)InterlockedIncrement(count);
+}
+
 static BOOL run(freerdp_udp_listener* listener, SOCKET clients[], size_t count)
 {
 	int pair[2] = { -1, -1 };
@@ -193,7 +202,13 @@ static BOOL run(freerdp_udp_listener* listener, SOCKET clients[], size_t count)
 	TEST(freerdp_udp_listener_set_other(listener, pair[1]));
 	TEST(told(pair[0], 1));
 	TEST(quiet((SOCKET)pair[0]));
-	return ends(listener, pair[0]);
+	TEST(ends(listener, pair[0]));
+
+	/* told of each of the four relays' end */
+	for (int x = 0; (InterlockedCompareExchange(&g_ended, 0, 0) < 4) && (x < 200); x++)
+		Sleep(5);
+	TEST(InterlockedCompareExchange(&g_ended, 0, 0) == 4);
+	return TRUE;
 }
 
 int TestUdpKept(int argc, char* argv[])
@@ -231,6 +246,7 @@ int TestUdpKept(int argc, char* argv[])
 	    !freerdp_udp_listener_start(listener))
 		goto out;
 	freerdp_udp_listener_set_other_answer(listener, answer_no, nullptr);
+	freerdp_udp_listener_set_other_ended(listener, other_ended, &g_ended);
 	if (run(listener, clients, ARRAYSIZE(clients)))
 		rc = 0;
 out:
