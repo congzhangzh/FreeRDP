@@ -22,6 +22,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowStatsIpc.c
     TestShadowPipeline.c
     TestShadowMonitors.c
+    TestShadowMultitransportDefault.c
     TestShadowLayout.c
     TestShadowLockOwner.c
     TestShadowMonitorList.c

@@ -2620,7 +2620,10 @@ rdpShadowServer* shadow_server_new(void)
 	 * server settings leave it off by default, and a session manager starts the shadow server
 	 * without /gfx, so its clients got bitmaps only */
 	if (!server->settings ||
-	    !freerdp_settings_set_bool(server->settings, FreeRDP_SupportGraphicsPipeline, TRUE))
+	    !freerdp_settings_set_bool(server->settings, FreeRDP_SupportGraphicsPipeline, TRUE) ||
+	    /* No UDP unless /multitransport: libfreerdp's settings offer it by default, and a client
+	     * that is invited to a tunnel nobody listens for waits 3 s for it, at every connection */
+	    !freerdp_settings_set_uint32(server->settings, FreeRDP_MultitransportFlags, 0))
 	{
 		freerdp_settings_free(server->settings);
 		free(server);
