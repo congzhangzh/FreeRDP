@@ -2304,10 +2304,28 @@ static void door_child(const Config* cfg, const struct passwd* pw, int ctl, int 
 	sesman_start_free(&start);
 }
 
+static int g_doorCtl = -1; /* door_desktop_child()'s only */
+
+/* SIGALRM: the desktop takes too long; only what a signal handler may call */
+static void door_desktop_late(int sig)
+{
+	static const char words[] = "sesman: QUIC: the desktop did not start in time\n";
+	(void)sig;
+	(void)sesman_door_answer(g_doorCtl, NULL);
+	const ssize_t rc = write(STDERR_FILENO, words, sizeof(words) - 1);
+	(void)rc;
+	_exit(1);
+}
+
 /* The child that starts the desktop for a client that logged in at the door: the same way as for
- * one that comes over TCP, then the answer */
+ * one that comes over TCP, then the answer. It keeps its time itself: the parent, root, never
+ * sends a signal to a process number that may be somebody else's by then. */
 static void door_desktop_child(const Config* cfg, const struct passwd* pw, int ctl)
 {
+	g_doorCtl = ctl;
+	(void)signal(SIGALRM, door_desktop_late);
+	(void)alarm(SESMAN_DOOR_START_MS / 1000u);
+
 	SesmanDoorDesktop facts;
 	bool there = false;
 	const SesmanDoorWhy why = door_why(cfg, pw);
@@ -2326,6 +2344,7 @@ static void door_desktop_child(const Config* cfg, const struct passwd* pw, int c
 		if (told != SESMAN_START_NO_DESKTOP)
 			break;
 	}
+	(void)alarm(0); /* one answer */
 	if (there && !sesman_door_answer(ctl, &facts))
 	{
 		logmsg("QUIC: the server of %s cannot be told about the desktop", pw->pw_name);
@@ -2443,13 +2462,19 @@ static void door_over(freerdp_udp_listener* udp)
 	door_decided(udp, d->why);
 }
 
+/* the child that starts a desktop has answered: children are reaped by the kernel (SIGCHLD
+ * ignored), one that ended is gone */
+static bool door_starter_gone(const SesmanDoorKeeper* d)
+{
+	return (d->starter <= 0) || (kill(d->starter, 0) != 0);
+}
+
 /* a client logged in at the door */
 static void door_asked(const Config* cfg, freerdp_udp_listener* udp, Listeners* ls)
 {
 	SesmanDoorKeeper* d = &g_door;
 	d->asked = false;
-	/* children are reaped by the kernel (SIGCHLD ignored): one that ended has answered */
-	if (d->door.starting && ((d->starter <= 0) || (kill(d->starter, 0) != 0)))
+	if (d->door.starting && door_starter_gone(d))
 		d->door.starting = false;
 	if (!sesman_door_start(&d->door, d->askedBy, now_ms()))
 	{
@@ -2575,12 +2600,11 @@ static void door_tick(const Config* cfg, freerdp_udp_listener* udp, Listeners* l
 			door_asked(cfg, udp, ls);
 		if (sesman_door_late(&d->door, now))
 		{
-			logmsg("QUIC: the desktop did not start within %u s", SESMAN_DOOR_START_MS / 1000u);
-			if (d->starter > 0)
-				(void)kill(d->starter, SIGTERM);
-			d->starter = 0;
-			d->door.starting = false;
-			(void)sesman_door_answer(d->slot->fd, NULL);
+			/* it has answered, or its own alarm is about to end it: then looked at once more */
+			if (door_starter_gone(d))
+				d->door.starting = false;
+			else
+				d->door.started = now;
 		}
 	}
 	if (door_is_late(d, now))
