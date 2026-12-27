@@ -175,6 +175,18 @@ typedef struct
 	UINT64 seen; /* GetTickCount64() of its last datagram */
 } udpListenerRoute;
 
+/* freerdp_udp_listener_keep_other(): a client waits 5 s for QUIC's answer, then it goes to TCP */
+#define UDPLISTENER_KEPT 16
+#define UDPLISTENER_KEPT_MS 4000
+#define UDPLISTENER_KEPT_SIZE 1500
+
+typedef struct
+{
+	udpListenerRoute from; /* seen: when it came */
+	size_t length;
+	BYTE data[UDPLISTENER_KEPT_SIZE];
+} udpListenerKept;
+
 /* The relay for the datagrams that are no RDP-UDP (udpother.h); one per listener, served by the
  * relay thread. Everything but ending is under the listener's lock. */
 typedef struct
@@ -185,6 +197,9 @@ typedef struct
 	size_t routeCount;
 	udpListenerRoute candidates[UDPLISTENER_CANDIDATES]; /* a route once QUIC's server answers */
 	size_t candidateCount;
+	BOOL keep;
+	udpListenerKept kept[UDPLISTENER_KEPT]; /* oldest first */
+	size_t keptCount;
 } udpListenerOther;
 
 #if defined(_WIN32)
@@ -341,6 +356,10 @@ FREERDP_LOCAL void udplistener_other_receive(freerdp_udp_listener* listener,
  *  @return FALSE when the relay ended (udplistener_other_end() next) */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL udplistener_other_forward(freerdp_udp_listener* listener);
+
+/** Answers the first packets kept too long. Caller holds the lock.
+ *  @return ms until the next one is due, INFINITE when none is kept */
+FREERDP_LOCAL DWORD udplistener_other_kept_check(freerdp_udp_listener* listener);
 
 /** Ends the other relay: closes its socket and forgets its routes. */
 FREERDP_LOCAL void udplistener_other_end(freerdp_udp_listener* listener);

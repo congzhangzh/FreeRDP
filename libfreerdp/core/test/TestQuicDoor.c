@@ -46,6 +46,7 @@ typedef struct
 	LONG firsts;  /* the clients' Initial packets without a token */
 	LONG retries; /* the server's Retry packets */
 	LONG largest; /* of those, in bytes */
+	LONG back;    /* first packets the server gave back (UDPOTHER_KEEP) */
 	HANDLE thread;
 } Relay;
 
@@ -91,6 +92,11 @@ static DWORD WINAPI relay_thread(LPVOID arg)
 			const int n = _recv(r->relay, (char*)m, sizeof(m), 0);
 			if (n <= UDPOTHER_HEADER)
 				continue;
+			if (m[0] == UDPOTHER_KEEP)
+			{
+				(void)InterlockedIncrement(&r->back);
+				continue;
+			}
 			m[0] = UDPOTHER_VERSION;
 			/* the long header form, version 1, packet type 3: a Retry (RFC 9000 17.2.5) */
 			if ((m[UDPOTHER_HEADER] & 0xF0) == 0xF0)
@@ -181,6 +187,14 @@ static BOOL turned_away(const Relay* r)
 	return TRUE;
 }
 
+static DWORD WINAPI open_gate_thread(LPVOID arg)
+{
+	LONG* gate = arg;
+	Sleep(300);
+	(void)InterlockedExchange(gate, 0);
+	return 0;
+}
+
 static BOOL run(rdpQuicListener* listener, Relay* r, LONG* gate)
 {
 	rdpQuicConn* conns[QUIC_DOOR_CONNS + 1] = WINPR_C_ARRAY_INIT;
@@ -243,6 +257,21 @@ static BOOL run(rdpQuicListener* listener, Relay* r, LONG* gate)
 
 	for (size_t x = 0; x < ARRAYSIZE(conns); x++)
 		quic_conn_close(conns[x]);
+	TEST(count_becomes(listener, 0));
+
+	/* held, and the relay says it keeps first packets: the server gives them back and refuses
+	 * nobody. The client asks again by itself and is in once clients are taken */
+	const BYTE keeps[UDPOTHER_HEADER] = { UDPOTHER_KEEPS, 1 };
+	TEST(_send(r->relay, (const char*)keeps, sizeof(keeps), 0) == sizeof(keeps));
+	(void)InterlockedExchange(gate, QUIC_GATE_HOLD);
+	HANDLE opens = CreateThread(nullptr, 0, open_gate_thread, gate, 0, nullptr);
+	TEST(opens);
+	conns[0] = come(r, nullptr, nullptr);
+	(void)WaitForSingleObject(opens, INFINITE);
+	(void)CloseHandle(opens);
+	TEST(conns[0]);
+	TEST(InterlockedExchange(&r->back, 0) > 0);
+	quic_conn_close(conns[0]);
 	return count_becomes(listener, 0);
 }
 

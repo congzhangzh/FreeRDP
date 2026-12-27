@@ -291,7 +291,8 @@ FREERDP_LOCAL BOOL freerdp_udp_listener_add_relay(freerdp_udp_listener* listener
 /** @brief Answers a sender's datagram when no other relay is set: a QUIC Initial (e.g. refuses QUIC
  *  at once, so the client goes to TCP without waiting), or what may be a packet of a QUIC
  * connection that is gone. Runs on the listener's thread with its lock held: must not block or call
- * listener functions, and is never called once freerdp_udp_listener_set_other() took a relay.
+ * listener functions. Once freerdp_udp_listener_set_other() took a relay it is called for kept
+ * first packets only (freerdp_udp_listener_keep_other()).
  *  @return the answer's length in out (at most size), 0 for none */
 typedef size_t (*FreeRDP_UdpOtherAnswerFn)(void* custom, const struct sockaddr* from,
                                            const BYTE* data, size_t length, BYTE* out, size_t size);
@@ -317,6 +318,13 @@ FREERDP_LOCAL BOOL freerdp_udp_listener_has_other(freerdp_udp_listener* listener
 FREERDP_LOCAL void freerdp_udp_listener_set_other_answer(freerdp_udp_listener* listener,
                                                          FreeRDP_UdpOtherAnswerFn answer,
                                                          void* custom);
+
+/** Whether the first packets of new QUIC clients are kept while no other relay is set, or while the
+ *  relay's server gives them back: they go to the next relay, in the order they came. At most
+ *  UDPLISTENER_KEPT, one per address, UDPLISTENER_KEPT_MS each; the ones too many, too long here,
+ * or here when this is turned off, get freerdp_udp_listener_set_other_answer()'s answer. Off at
+ * first. Turn it on only when a next server is to be expected. Thread-safe. */
+FREERDP_LOCAL void freerdp_udp_listener_keep_other(freerdp_udp_listener* listener, BOOL keep);
 
 /** Terminates the relay for cookieHash (e.g., on connection end). The relay thread
  *  closes the socket shortly after, and only then are the cookie hash and the relay's

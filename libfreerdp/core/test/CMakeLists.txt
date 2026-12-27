@@ -46,7 +46,7 @@ if(BUILD_TESTING_INTERNAL)
     list(APPEND TESTS TestRdpUdp.c TestClientStaticBridge.c)
   endif()
   if(WITH_RDPEUDP_SERVER)
-    list(APPEND TESTS TestServerTunnel.c TestUdpListener.c)
+    list(APPEND TESTS TestServerTunnel.c TestUdpListener.c TestUdpKept.c)
   endif()
   # makes its server's certificate with makecert
   if(WITH_WINPR_TOOLS)

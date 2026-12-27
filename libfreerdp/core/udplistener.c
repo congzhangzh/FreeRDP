@@ -279,6 +279,7 @@ BOOL freerdp_udp_listener_check(freerdp_udp_listener* listener)
 			                     &local, listener->buffer, WINPR_ASSERTING_INT_CAST(size_t, rc));
 		}
 	}
+	(void)udplistener_other_kept_check(listener);
 	LeaveCriticalSection(&listener->lock);
 	return TRUE;
 }
@@ -327,9 +328,10 @@ static DWORD WINAPI udplistener_thread(LPVOID arg)
 		udplistener_close_retired(listener);
 		for (size_t x = 0; x < listener->socketCount; x++)
 			events[count++] = listener->sockets[x].event;
+		const DWORD due = udplistener_other_kept_check(listener);
 		LeaveCriticalSection(&listener->lock);
 
-		if (WaitForMultipleObjects(count, events, FALSE, INFINITE) == WAIT_FAILED)
+		if (WaitForMultipleObjects(count, events, FALSE, due) == WAIT_FAILED)
 		{
 			WLog_ERR(TAG, "UDP listener stopping: wait failed, new clients will use TCP");
 			break;

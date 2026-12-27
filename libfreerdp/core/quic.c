@@ -230,6 +230,7 @@ struct quic_engine
 	 * then are resets worth sending. */
 	uint8_t resetSecret[QUIC_RESET_KEY_LEN];
 	BOOL resetKeyed;
+	BOOL relayKeeps; /* the relay takes a first packet back (UDPOTHER_KEEPS); the I/O thread only */
 	quicResetLimit resetLimit; /* the I/O thread only */
 
 	CRITICAL_SECTION lock; /* conns, ready */
@@ -2161,6 +2162,20 @@ static void quic_engine_refuse(quicEngine* e, const struct sockaddr* from, int f
 		WLog_INFO(TAG, "a new QUIC client is refused: %s", reason);
 }
 
+/* The client waits for the next server: the relay keeps its first packet until that one is there.
+ * FALSE when this relay keeps none (an older session manager, or no next server to expect). */
+static BOOL quic_engine_give_back(quicEngine* e, const struct sockaddr* from, int fromLen,
+                                  const uint8_t* pkt, size_t len)
+{
+	BYTE message[UDPOTHER_HEADER + QUIC_PKT];
+	if (!e->relayKeeps || (len > QUIC_PKT) || !udpother_encode(message, from, (size_t)fromLen))
+		return FALSE;
+	message[0] = UDPOTHER_KEEP;
+	memcpy(&message[UDPOTHER_HEADER], pkt, len);
+	return _send(e->sock, (const char*)message,
+	             WINPR_ASSERTING_INT_CAST(int, UDPOTHER_HEADER + len), MSG_NOSIGNAL) >= 0;
+}
+
 static BOOL quic_is_retry_token(const ngtcp2_pkt_hd* hd)
 {
 	return hd->token && (hd->tokenlen > 0) && (hd->token[0] == NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY2);
@@ -2215,8 +2230,9 @@ static void quic_engine_accept_new(quicEngine* e, const struct sockaddr* from, i
 	const LONG gate = e->gate ? InterlockedCompareExchange(e->gate, 0, 0) : 0;
 	if ((gate & QUIC_GATE_HOLD) != 0)
 	{
-		quic_engine_refuse(e, from, fromLen, &hd, NGTCP2_CONNECTION_REFUSED,
-		                   "the server's desktop ends");
+		if (!quic_engine_give_back(e, from, fromLen, pkt, len))
+			quic_engine_refuse(e, from, fromLen, &hd, NGTCP2_CONNECTION_REFUSED,
+			                   "the server's desktop ends");
 		return;
 	}
 	/* also when the desktop opened between a client's Retry and its answer */
@@ -2434,6 +2450,8 @@ static void quic_engine_receive(quicEngine* e)
 			}
 			if (n < 0)
 				return;
+			if ((n == UDPOTHER_HEADER) && (buf[0] == UDPOTHER_KEEPS))
+				e->relayKeeps = (buf[1] == 1);
 			size_t len = 0;
 			if (((size_t)n <= UDPOTHER_HEADER) || !udpother_decode(buf, (size_t)n, &from, &len))
 				continue;

@@ -160,6 +160,111 @@ static udpListenerRoute* udplistener_candidate_accept(udpListenerOther* other,
 	return route;
 }
 
+/* Caller holds the lock. otherAnswer's word to a sender of whom nothing is kept */
+static void udplistener_other_answer(freerdp_udp_listener* listener, const udpListenerRoute* to,
+                                     const BYTE* data, size_t length)
+{
+	BYTE out[UDPLISTENER_ANSWER_MAX];
+	const size_t n =
+	    listener->otherAnswer
+	        ? listener->otherAnswer(listener->otherAnswerCustom, (const struct sockaddr*)&to->addr,
+	                                data, length, out, sizeof(out))
+	        : 0;
+	if ((n == 0) || (n > sizeof(out)))
+		return;
+	/* what was kept may be from a socket that is closed since */
+	for (size_t x = 0; x < listener->socketCount; x++)
+	{
+		if (listener->sockets[x].sockfd == to->sockfd)
+			udplistener_other_send(to->sockfd, &to->addr, to->addrlen, &to->local, out, n);
+	}
+}
+
+/* Caller holds the lock. FALSE: not kept, the sender needs an answer */
+static BOOL udplistener_other_keep(udpListenerOther* other, const udpListenerRoute* from,
+                                   const BYTE* data, size_t length)
+{
+	if (!other->keep || !udpother_is_quic_initial(data, length) || (length > UDPLISTENER_KEPT_SIZE))
+		return FALSE;
+	for (size_t x = 0; x < other->keptCount; x++)
+	{
+		/* sent once more, or the second packet of a long first message: one is enough to be heard
+		 */
+		if (udpsocket_address_equal(&other->kept[x].from.addr, (const struct sockaddr*)&from->addr,
+		                            from->addrlen))
+			return TRUE;
+	}
+	if (other->keptCount >= UDPLISTENER_KEPT)
+		return FALSE;
+	udpListenerKept* kept = &other->kept[other->keptCount++];
+	kept->from = *from;
+	kept->from.seen = GetTickCount64();
+	kept->length = length;
+	memcpy(kept->data, data, length);
+	return TRUE;
+}
+
+DWORD udplistener_other_kept_check(freerdp_udp_listener* listener)
+{
+	WINPR_ASSERT(listener);
+	udpListenerOther* other = &listener->other;
+	const UINT64 now = GetTickCount64();
+	size_t over = 0;
+	while ((over < other->keptCount) &&
+	       (!other->keep || (now - other->kept[over].from.seen >= UDPLISTENER_KEPT_MS)))
+	{
+		const udpListenerKept* kept = &other->kept[over++];
+		udplistener_other_answer(listener, &kept->from, kept->data, kept->length);
+	}
+	other->keptCount -= over;
+	memmove(other->kept, &other->kept[over], other->keptCount * sizeof(other->kept[0]));
+	if (other->keptCount == 0)
+		return INFINITE;
+	return (DWORD)(UDPLISTENER_KEPT_MS - (now - other->kept[0].from.seen));
+}
+
+/* Caller holds the lock. A sender's datagram to the relay */
+static void udplistener_other_hand_on(freerdp_udp_listener* listener, const udpListenerRoute* from,
+                                      const BYTE* data, size_t length)
+{
+	udpListenerOther* other = &listener->other;
+	BYTE message[UDPOTHER_HEADER + UDPFLOW_MAX_DATAGRAM];
+	if ((length > UDPFLOW_MAX_DATAGRAM) ||
+	    !udpother_encode(message, (const struct sockaddr*)&from->addr, from->addrlen))
+		return;
+	memcpy(&message[UDPOTHER_HEADER], data, length);
+	if (_send(other->sockfd, (const char*)message,
+	          WINPR_ASSERTING_INT_CAST(int, UDPOTHER_HEADER + length),
+	          MSG_DONTWAIT | MSG_NOSIGNAL) >= 0)
+		return;
+	/* full: dropped, the protocol resends; gone: the relay thread ends it */
+	if (udpsocket_peer_closed() && (InterlockedCompareExchange(&other->ending, 1, 0) == 0))
+		udplistener_wake_relays(listener);
+}
+
+/* Caller holds the lock. Tells the relay's server whether it may give first packets back */
+static void udplistener_other_tell_keep(udpListenerOther* other)
+{
+	const BYTE message[UDPOTHER_HEADER] = { UDPOTHER_KEEPS, other->keep ? 1 : 0 };
+	if (_send(other->sockfd, (const char*)message, sizeof(message), MSG_DONTWAIT | MSG_NOSIGNAL) <
+	    0)
+		WLog_DBG(TAG, "the other protocol's relay was not told about first packets (error %d)",
+		         WSAGetLastError());
+}
+
+void freerdp_udp_listener_keep_other(freerdp_udp_listener* listener, BOOL keep)
+{
+	WINPR_ASSERT(listener);
+	EnterCriticalSection(&listener->lock);
+	udpListenerOther* other = &listener->other;
+	const BOOL changed = other->keep != keep;
+	other->keep = keep;
+	(void)udplistener_other_kept_check(listener);
+	if (changed && (other->sockfd != INVALID_SOCKET))
+		udplistener_other_tell_keep(other);
+	LeaveCriticalSection(&listener->lock);
+}
+
 void udplistener_other_receive(freerdp_udp_listener* listener, const udpListenerSocket* sock,
                                const struct sockaddr_storage* addr, size_t addrlen,
                                const udpLocalAddress* local, const BYTE* data, size_t length)
@@ -192,14 +297,12 @@ void udplistener_other_receive(freerdp_udp_listener* listener, const udpListener
 		}
 		if (!open)
 		{
-			BYTE out[UDPLISTENER_ANSWER_MAX];
-			const size_t n = listener->otherAnswer
-			                     ? listener->otherAnswer(listener->otherAnswerCustom,
-			                                             (const struct sockaddr*)addr, data, length,
-			                                             out, sizeof(out))
-			                     : 0;
-			if ((n > 0) && (n <= sizeof(out)))
-				udplistener_other_send(sock->sockfd, addr, addrlen, local, out, n);
+			udpListenerRoute from = { .addrlen = addrlen, .sockfd = sock->sockfd, .local = *local };
+			if (addrlen > sizeof(from.addr))
+				return;
+			memcpy(&from.addr, addr, addrlen);
+			if (!udplistener_other_keep(other, &from, data, length))
+				udplistener_other_answer(listener, &from, data, length);
 			return;
 		}
 		route = udplistener_route_add(other, addr, addrlen);
@@ -213,18 +316,7 @@ void udplistener_other_receive(freerdp_udp_listener* listener, const udpListener
 	route->local = *local;
 	route->seen = GetTickCount64();
 
-	BYTE message[UDPOTHER_HEADER + UDPFLOW_MAX_DATAGRAM];
-	if ((length > UDPFLOW_MAX_DATAGRAM) ||
-	    !udpother_encode(message, (const struct sockaddr*)addr, addrlen))
-		return;
-	memcpy(&message[UDPOTHER_HEADER], data, length);
-	if (_send(other->sockfd, (const char*)message,
-	          WINPR_ASSERTING_INT_CAST(int, UDPOTHER_HEADER + length),
-	          MSG_DONTWAIT | MSG_NOSIGNAL) >= 0)
-		return;
-	/* full: dropped, the protocol resends; gone: the relay thread ends it */
-	if (udpsocket_peer_closed() && (InterlockedCompareExchange(&other->ending, 1, 0) == 0))
-		udplistener_wake_relays(listener);
+	udplistener_other_hand_on(listener, route, data, length);
 }
 
 BOOL udplistener_other_forward(freerdp_udp_listener* listener)
@@ -257,7 +349,8 @@ BOOL udplistener_other_forward(freerdp_udp_listener* listener)
 		struct sockaddr_storage to = WINPR_C_ARRAY_INIT;
 		size_t tolen = 0;
 		const BOOL answerOnly = (message[0] == UDPOTHER_ANSWER_ONLY);
-		if (answerOnly)
+		const BOOL giveBack = (message[0] == UDPOTHER_KEEP);
+		if (answerOnly || giveBack)
 			message[0] = UDPOTHER_VERSION;
 		if ((length <= UDPOTHER_HEADER) || (length > sizeof(message) - 1) ||
 		    !udpother_decode(message, length, &to, &tolen))
@@ -269,6 +362,15 @@ BOOL udplistener_other_forward(freerdp_udp_listener* listener)
 		/* only to a client that sent to this relay, from where it sent to */
 		EnterCriticalSection(&listener->lock);
 		const udpListenerRoute* route = udplistener_route_find(other, &to, tolen);
+		if (giveBack)
+		{
+			const BYTE* first = &message[UDPOTHER_HEADER];
+			if (route && !udplistener_other_keep(other, route, first, length - UDPOTHER_HEADER))
+				udplistener_other_answer(listener, route, first, length - UDPOTHER_HEADER);
+			LeaveCriticalSection(&listener->lock);
+			(void)SetEvent(listener->wake); /* the listener's thread watches its time */
+			continue;
+		}
 		if (!route)
 		{
 			udpListenerRoute* candidate = udplistener_candidate_find(other, &to, tolen);
@@ -333,6 +435,21 @@ BOOL freerdp_udp_listener_set_other(freerdp_udp_listener* listener, int fd)
 		listener->other.routeCount = 0;
 		listener->other.candidateCount = 0;
 		udplistener_other_not_ending(&listener->other);
+		if (listener->other.keep)
+			udplistener_other_tell_keep(&listener->other);
+		(void)udplistener_other_kept_check(listener);
+		for (size_t x = 0; x < listener->other.keptCount; x++)
+		{
+			const udpListenerKept* kept = &listener->other.kept[x];
+			udpListenerRoute* route =
+			    udplistener_route_add(&listener->other, &kept->from.addr, kept->from.addrlen);
+			if (!route)
+				break;
+			*route = kept->from;
+			route->seen = GetTickCount64();
+			udplistener_other_hand_on(listener, route, kept->data, kept->length);
+		}
+		listener->other.keptCount = 0;
 	}
 	LeaveCriticalSection(&listener->lock);
 	if (!taken)

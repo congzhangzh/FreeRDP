@@ -49,7 +49,13 @@
  * to. Both ends are on one computer; the listener sends only to clients that sent it QUIC. A
  * message with UDPOTHER_ANSWER_ONLY, from the server only, does not make its receiver a client: a
  * stateless reset (quic_cid.h) goes to whoever sent a packet of a connection that is gone, and
- * strangers who get one must not take the places of clients. */
+ * strangers who get one must not take the places of clients.
+ *
+ * While nobody serves QUIC, the listener may keep the first packets of new clients for the next
+ * server (freerdp_udp_listener_keep_other()). It tells a server so, UDPOTHER_KEEPS; a server that
+ * takes nobody new because its desktop ends then gives a client's first packet back,
+ * UDPOTHER_KEEP, and refuses it only when the listener keeps none. Each side drops a message it
+ * does not know. */
 
 #include <string.h>
 
@@ -61,6 +67,10 @@
 #define UDPOTHER_VERSION 1
 /** in place of UDPOTHER_VERSION: a listener that does not know it drops the message */
 #define UDPOTHER_ANSWER_ONLY 2
+/** from the listener, the header alone: [1] is 1 when it keeps first packets, 0 when not */
+#define UDPOTHER_KEEPS 3
+/** from the server: the first packet of the client the header names, for the next server */
+#define UDPOTHER_KEEP 4
 #define UDPOTHER_HEADER 24
 
 /** the smallest datagram that carries a client's first QUIC packet (RFC 9000 14.1) */
