@@ -29,7 +29,8 @@ add_executable(
 # --udp: FreeRDP's UDP listener in the session manager, relaying each tunnel to the user's
 # shadow server (WITH_SHADOW_SESMAN_UDP, set in ../CMakeLists.txt: a static build only)
 if(WITH_SHADOW_SESMAN_UDP)
-  target_sources(${MODULE_NAME} PRIVATE sesman_udp.c sesman_udp.h sesman_door.c sesman_door.h)
+  target_sources(${MODULE_NAME} PRIVATE sesman_udp.c sesman_udp.h sesman_door.c sesman_door.h sesman_door_rules.c
+                                         sesman_door_rules.h)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_SESMAN_UDP)
   target_link_libraries(${MODULE_NAME} PRIVATE freerdp winpr)
 endif()
