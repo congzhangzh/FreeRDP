@@ -73,6 +73,9 @@ extern "C"
  *  shadow server claims and closes the connection. A shadow server that knows only version 1
  *  refuses it as broken, and nothing else changes. */
 #define SESMAN_UDP_VERSION_CONTROL_ONLY 2
+/** The version byte for a server that waits without a desktop (sesman_door.h): control-only too,
+ *  but it keeps the control socket, on which it asks for the desktop later. */
+#define SESMAN_UDP_VERSION_DOOR 3
 #define SESMAN_UDP_HASH_LEN 32
 /** the key in the answer to a QUIC claim */
 #define SESMAN_UDP_KEY_LEN 32
@@ -89,11 +92,15 @@ extern "C"
 	/** The same, control-only (SESMAN_UDP_VERSION_CONTROL_ONLY): nothing follows it. */
 	bool sesman_udp_send_control_preamble(int stream, int ctl);
 
+	/** The same for a server that waits without a desktop (SESMAN_UDP_VERSION_DOOR). */
+	bool sesman_udp_send_door_preamble(int stream, int ctl);
+
 	/** The shadow server, on a connection it just accepted on its Unix socket: whether it starts
 	 *  with a preamble, waiting at most timeoutMs for its first byte. Reads the preamble and
 	 *  nothing more.
 	 *  @return 1 and *ctl when there is one, 2 and *ctl for a control-only one (nothing follows:
-	 *  claim QUIC and close), 0 when the connection starts with something else
+	 *  claim QUIC and close), 3 and *ctl for one that is kept (claim QUIC, wait for a login, ask
+	 *  for the desktop there), 0 when the connection starts with something else
 	 *  (RDP from a session manager without UDP, left unread) or with nothing in time, -1 when
 	 *  the preamble is broken (the connection must be dropped) */
 	int sesman_udp_read_preamble(int stream, int timeoutMs, int* ctl);
@@ -117,7 +124,8 @@ extern "C"
 
 	/** The session manager: reads one offer from a control socket that is readable.
 	 *  @return 1 with the hash and *fd (close-on-exec, the caller's now); 2 with *fd for a QUIC
-	 *  claim (hash untouched); 0 when the other end closed; -1 when the message was neither a
+	 *  claim (hash untouched); 3 without a descriptor when a waiting server asks for the desktop
+	 *  (sesman_door_ask); 0 when the other end closed; -1 when the message was neither that nor a
 	 *  32-byte hash nor "QUIC" with one message socket (any descriptor that came with it is
 	 *  closed already)
 	 *  @param uid may be NULL; the user whose process sent it, from the kernel, or -1 when it did

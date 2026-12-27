@@ -40,7 +40,14 @@ BOOL shadow_sesman_udp_accept(int sockfd, int* ctl, BOOL* controlOnly)
 {
 	WINPR_ASSERT(ctl);
 	WINPR_ASSERT(controlOnly);
-	const int rc = sesman_udp_read_preamble(sockfd, PREAMBLE_WAIT_MS, ctl);
+	int rc = sesman_udp_read_preamble(sockfd, PREAMBLE_WAIT_MS, ctl);
+	if (rc == 3)
+	{
+		/* for a server that waits without a desktop: this one has its desktop */
+		(void)close(*ctl);
+		*ctl = -1;
+		rc = -1;
+	}
 	*controlOnly = (rc == 2);
 	if (rc < 0)
 	{

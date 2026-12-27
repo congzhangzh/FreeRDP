@@ -27,6 +27,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "sesman_door.h"
 #include "sesman_fd.h"
 #include "sesman_udp.h"
 
@@ -39,12 +40,22 @@ bool sesman_udp_send_preamble(int stream, int ctl)
 	return sesman_fd_send(stream, preamble, sizeof(preamble), ctl);
 }
 
-bool sesman_udp_send_control_preamble(int stream, int ctl)
+static bool sesman_udp_send_version(int stream, int ctl, uint8_t version)
 {
 	uint8_t control[SESMAN_UDP_PREAMBLE_LEN];
 	memcpy(control, preamble, sizeof(control));
-	control[SESMAN_UDP_PREAMBLE_LEN - 1] = SESMAN_UDP_VERSION_CONTROL_ONLY;
+	control[SESMAN_UDP_PREAMBLE_LEN - 1] = version;
 	return sesman_fd_send(stream, control, sizeof(control), ctl);
+}
+
+bool sesman_udp_send_control_preamble(int stream, int ctl)
+{
+	return sesman_udp_send_version(stream, ctl, SESMAN_UDP_VERSION_CONTROL_ONLY);
+}
+
+bool sesman_udp_send_door_preamble(int stream, int ctl)
+{
+	return sesman_udp_send_version(stream, ctl, SESMAN_UDP_VERSION_DOOR);
 }
 
 int sesman_udp_read_preamble(int stream, int timeoutMs, int* ctl)
@@ -78,15 +89,15 @@ int sesman_udp_read_preamble(int stream, int timeoutMs, int* ctl)
 	}
 	const uint8_t version = got[SESMAN_UDP_PREAMBLE_LEN - 1];
 	if ((have != sizeof(got)) || (memcmp(got, preamble, sizeof(got) - 1) != 0) ||
-	    ((version != SESMAN_UDP_VERSION) && (version != SESMAN_UDP_VERSION_CONTROL_ONLY)) ||
-	    (fds != 1) || (flags & MSG_CTRUNC))
+	    (version < SESMAN_UDP_VERSION) || (version > SESMAN_UDP_VERSION_DOOR) || (fds != 1) ||
+	    (flags & MSG_CTRUNC))
 	{
 		if (fd >= 0)
 			(void)close(fd);
 		return -1;
 	}
 	*ctl = fd;
-	return (version == SESMAN_UDP_VERSION_CONTROL_ONLY) ? 2 : 1;
+	return version;
 }
 
 /* one message with fd, then the session manager's answer: how many bytes came, 0 for none */
@@ -147,6 +158,9 @@ int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd, i
 		*fd = -1;
 		return 0;
 	}
+	if ((rc == SESMAN_DOOR_ASK_LEN) && (fds == 0) && ((flags & (MSG_TRUNC | MSG_CTRUNC)) == 0) &&
+	    (memcmp(got, SESMAN_DOOR_ASK, SESMAN_DOOR_ASK_LEN) == 0))
+		return 3;
 	int type = 0;
 	socklen_t typeLen = sizeof(type);
 	const bool message = (*fd >= 0) &&
