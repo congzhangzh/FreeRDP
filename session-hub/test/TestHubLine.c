@@ -492,6 +492,27 @@ static int test_keys(const keys* k)
 	return 0;
 }
 
+/* A text is printed as it comes: only printable ASCII is one, anything else ends the line */
+static int test_text(const keys* k)
+{
+	static const char* const bad[] = { "a\033[2Jb", "a\177b", "a\233 2Jb", "a\302\233 2Jb", "a\rb",
+		                               "caf\303\251" };
+	for (size_t x = 0; x < sizeof(bad) / sizeof(bad[0]); x++)
+	{
+		road r;
+		road_init(&r);
+		CHECK(road_connect(&r, k, k->device) == 0);
+		CHECK(hub_line_text(r.client, "hello 1 app ~") == 0);
+		road_run(&r, r.now + SEC);
+		CHECK((strcmp(r.text[1], "hello 1 app ~") == 0) && !r.clientEnded);
+		CHECK(hub_line_text(r.server, bad[x]) == 0);
+		road_run(&r, r.now + SEC);
+		CHECK((r.text[0][0] == '\0') && r.clientEnded);
+		road_clear(&r);
+	}
+	return 0;
+}
+
 /* a road too narrow for a session's first packet is said by its size, not guessed */
 static int test_narrow(const keys* k)
 {
@@ -860,6 +881,7 @@ int main(void)
 	RUN(test_opens(&k));
 	RUN(test_stranger(&k));
 	RUN(test_keys(&k));
+	RUN(test_text(&k));
 	RUN(test_narrow(&k));
 	RUN(test_pipe(&k, 0));
 	RUN(test_pipe(&k, 10));

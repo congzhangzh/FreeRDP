@@ -382,8 +382,8 @@ static int hub_text_in(hubLine* line, const uint8_t* data, size_t len)
 			line->inLen = 0;
 			line->calls.text(line->user, line, line->in);
 		}
-		else if ((data[x] < 0x20) || (data[x] == 0x7f) || (line->inLen + 1 >= sizeof(line->in)))
-			return -1; /* no text of ours */
+		else if ((data[x] < 0x20) || (data[x] > 0x7e) || (line->inLen + 1 >= sizeof(line->in)))
+			return -1; /* no text of ours: those are printable ASCII, and shown as they come */
 		else
 			line->in[line->inLen++] = (char)data[x];
 	}
