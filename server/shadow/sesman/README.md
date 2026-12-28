@@ -55,6 +55,11 @@ unit `freerdp-sesman-plasma-<user>`. KWin casts its output only while it composi
 OpenGL: KWin 6.8 and newer render in software through `/dev/udmabuf` (the user must be able
 to open it), older ones need a DRM render node.
 
+The word `soul` starts [Soul](https://github.com/congzhangzh/soul-desktop), a small wlroots desktop in Python:
+the user's own `~/.local/bin/soul desktop`, run as the user in the unit `freerdp-sesman-soul-<user>`. It is
+known by its process (`soul-desktop`) and its Wayland socket (`wayland-soul`), so a Soul nested in it for
+debugging is never taken for it.
+
 A Plasma or sway the user started themselves (a local login) is shared as it is, mirrored: its
 monitors as they are, never resized, no output added (the shadow server is started without
 `FREERDP_SHADOW_HEADLESS`, which the session manager sets only for its own headless sessions,

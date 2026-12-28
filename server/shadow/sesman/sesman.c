@@ -128,8 +128,11 @@
 #define GNOME_UNIT "freerdp-sesman-gnome"
 #define PLASMA_UNIT "freerdp-sesman-plasma"
 #define SWAY_UNIT "freerdp-sesman-sway"
-/* each user's choice of desktop for the sessions started here, one word: gnome, plasma (kde) or
- * sway; read as the user, in the user's home */
+#define SOUL_UNIT "freerdp-sesman-soul"
+/* the one Wayland socket of a Soul desktop: a Soul nested in it for debugging has another */
+#define SOUL_SOCKET "wayland-soul"
+/* each user's choice of desktop for the sessions started here, one word: gnome, plasma (kde),
+ * sway or soul; read as the user, in the user's home */
 #define DESKTOP_FILE ".config/freerdp/sesman/desktop"
 #define DESKTOP_WORD_MAX 32
 #define DESKTOP_READ_MS 2000 /* a file that blocks (a FIFO, a stuck mount) is no choice */
@@ -139,6 +142,7 @@ typedef enum
 	DESKTOP_GNOME,
 	DESKTOP_PLASMA,
 	DESKTOP_SWAY,
+	DESKTOP_SOUL,
 	DESKTOP_UNKNOWN
 } Desktop;
 
@@ -385,6 +389,8 @@ static const char* desktop_word(Desktop desktop)
 			return "plasma";
 		case DESKTOP_SWAY:
 			return "sway";
+		case DESKTOP_SOUL:
+			return "soul";
 		default:
 			return "?";
 	}
@@ -401,6 +407,8 @@ static const char* desktop_name(Desktop desktop)
 			return "KDE Plasma";
 		case DESKTOP_SWAY:
 			return "sway";
+		case DESKTOP_SOUL:
+			return "Soul";
 		default:
 			return "?";
 	}
@@ -417,6 +425,8 @@ static const char* desktop_program(Desktop desktop)
 			return "kwin_wayland";
 		case DESKTOP_SWAY:
 			return "sway";
+		case DESKTOP_SOUL:
+			return "soul-desktop";
 		default:
 			return "?";
 	}
@@ -430,6 +440,8 @@ static Desktop desktop_parse(const char* word)
 		return DESKTOP_PLASMA;
 	if (strcmp(word, "sway") == 0)
 		return DESKTOP_SWAY;
+	if (strcmp(word, "soul") == 0)
+		return DESKTOP_SOUL;
 	return DESKTOP_UNKNOWN;
 }
 
@@ -536,7 +548,8 @@ static Desktop user_desktop(const Config* cfg, const struct passwd* pw)
 	const Desktop desktop = desktop_parse(word);
 	if (desktop == DESKTOP_UNKNOWN)
 	{
-		logmsg("~%s/" DESKTOP_FILE " says \"%s\", which isn't gnome, plasma or sway: starting %s",
+		logmsg("~%s/" DESKTOP_FILE
+		       " says \"%s\", which isn't gnome, plasma, sway or soul: starting %s",
 		       pw->pw_name, word, desktop_word(cfg->headlessDesktop));
 		return cfg->headlessDesktop;
 	}
@@ -587,7 +600,7 @@ static bool mutter_ready(const struct passwd* pw, int seconds)
 /* A desktop of the user's that runs now, and its compositor's process */
 static bool running_desktop(const struct passwd* pw, Desktop* desktop, pid_t* pid)
 {
-	static const Desktop desktops[] = { DESKTOP_GNOME, DESKTOP_PLASMA, DESKTOP_SWAY };
+	static const Desktop desktops[] = { DESKTOP_GNOME, DESKTOP_PLASMA, DESKTOP_SWAY, DESKTOP_SOUL };
 	for (size_t x = 0; x < sizeof(desktops) / sizeof(desktops[0]); x++)
 	{
 		*pid = sesman_process_find(NULL, pw->pw_uid, desktop_program(desktops[x]));
@@ -606,10 +619,12 @@ static bool desktop_unit_there(const struct passwd* pw)
 	char gnome[USER_MAX + 32];
 	char plasma[USER_MAX + 32];
 	char sway[USER_MAX + 32];
+	char soul[USER_MAX + 32];
 	(void)snprintf(gnome, sizeof(gnome), GNOME_UNIT "-%s.service", pw->pw_name);
 	(void)snprintf(plasma, sizeof(plasma), PLASMA_UNIT "-%s.service", pw->pw_name);
 	(void)snprintf(sway, sizeof(sway), SWAY_UNIT "-%s.service", pw->pw_name);
-	char* argv[] = { "systemctl", "is-active", gnome, plasma, sway, NULL };
+	(void)snprintf(soul, sizeof(soul), SOUL_UNIT "-%s.service", pw->pw_name);
+	char* argv[] = { "systemctl", "is-active", gnome, plasma, sway, soul, NULL };
 	char text[256];
 	if (!sesman_process_output(argv, COMMAND_MS, text, sizeof(text)))
 		return false;
@@ -744,7 +759,7 @@ static int connect_unix(const char* path);
 /* The Wayland socket of the user's compositor (KWin, sway): the one in the user's runtime
  * directory that answers. A Plasma or sway of ours is the user's only compositor (handle() shares
  * no other), and both take the first free wayland-<n>. */
-static bool wayland_socket(const struct passwd* pw, char* name, size_t size)
+static bool wayland_socket(const struct passwd* pw, Desktop desktop, char* name, size_t size)
 {
 	char dir[64];
 	snprintf(dir, sizeof(dir), "/run/user/%u", (unsigned)pw->pw_uid);
@@ -756,6 +771,8 @@ static bool wayland_socket(const struct passwd* pw, char* name, size_t size)
 	{
 		if ((strncmp(e->d_name, "wayland-", 8) != 0) || strchr(e->d_name, '.') ||
 		    (strlen(e->d_name) >= size))
+			continue;
+		if ((desktop == DESKTOP_SOUL) && (strcmp(e->d_name, SOUL_SOCKET) != 0))
 			continue;
 		char path[128];
 		snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
@@ -863,7 +880,7 @@ static bool start_plasma(const Config* cfg, const struct passwd* pw)
 
 	char socketName[64];
 	const time_t end = time(NULL) + SHADOW_TIMEOUT_S;
-	while (!wayland_socket(pw, socketName, sizeof(socketName)))
+	while (!wayland_socket(pw, DESKTOP_PLASMA, socketName, sizeof(socketName)))
 	{
 		if ((time(NULL) >= end) || !unit_is_active(PLASMA_UNIT, pw))
 		{
@@ -878,19 +895,31 @@ static bool start_plasma(const Config* cfg, const struct passwd* pw)
 	return true;
 }
 
-/* A headless sway, as start_plasma() a Plasma: a system unit with a PAM session (a session with no
- * seat), wlroots' headless backend with its pixman renderer (no GPU, no device; the shadow
- * server's capture is in memory anyway) and no input devices but the server's virtual ones. Its
- * output starts at wlroots' default size; the shadow server sizes it to the client's. The user's
- * own sway configuration applies, else the system's. */
-static bool start_sway(const Config* cfg, const struct passwd* pw)
+/* A headless wlroots desktop, sway or Soul, as start_plasma() a Plasma: a system unit with a PAM
+ * session (a session with no seat), wlroots' headless backend with its pixman renderer (no GPU, no
+ * device; the shadow server's capture is in memory anyway) and no input devices but the server's
+ * virtual ones. Its output starts at wlroots' default size; the shadow server sizes it to the
+ * client's. The user's own sway configuration applies, else the system's. Soul is the user's own
+ * program, in ~/.local/bin, and runs as the user. */
+static bool start_wlroots(const Config* cfg, const struct passwd* pw, Desktop desktop)
 {
+	const bool isSoul = (desktop == DESKTOP_SOUL);
+	const char* prefix = isSoul ? SOUL_UNIT : SWAY_UNIT;
+	const char* name = desktop_name(desktop);
+	char program[PATH_MAX] = "sway";
+	char current[64];
+	char session[64];
+	if (isSoul)
+		snprintf(program, sizeof(program), "%s/.local/bin/soul", pw->pw_dir);
+	snprintf(current, sizeof(current), "--setenv=XDG_CURRENT_DESKTOP=%s",
+	         isSoul ? "Soul:wlroots" : "sway");
+	snprintf(session, sizeof(session), "--setenv=XDG_SESSION_DESKTOP=%s", desktop_word(desktop));
 	char unit[USER_MAX + 32];
 	char uid[32];
 	char runtime[64];
 	char bus[96];
 	char machine[USER_MAX + 16];
-	snprintf(unit, sizeof(unit), "--unit=" SWAY_UNIT "-%s", pw->pw_name);
+	snprintf(unit, sizeof(unit), "--unit=%s-%s", prefix, pw->pw_name);
 	snprintf(uid, sizeof(uid), "--uid=%u", (unsigned)pw->pw_uid);
 	snprintf(runtime, sizeof(runtime), "--setenv=XDG_RUNTIME_DIR=/run/user/%u",
 	         (unsigned)pw->pw_uid);
@@ -898,32 +927,34 @@ static bool start_sway(const Config* cfg, const struct passwd* pw)
 	         (unsigned)pw->pw_uid);
 	snprintf(machine, sizeof(machine), "--machine=%s@.host", pw->pw_name);
 
-	logmsg("%s has no sway session: starting a headless one (%s)", pw->pw_name, cfg->headlessSize);
-	char* startSway[] = { "systemd-run",
-		                  "--quiet",
-		                  "--collect",
-		                  unit,
-		                  uid,
-		                  "--property=PAMName=login",
-		                  "--setenv=XDG_SESSION_TYPE=wayland",
-		                  "--setenv=XDG_SESSION_CLASS=user",
-		                  runtime,
-		                  bus,
-		                  "--setenv=XDG_CURRENT_DESKTOP=sway",
-		                  "--setenv=XDG_SESSION_DESKTOP=sway",
-		                  "--setenv=WLR_BACKENDS=headless",
-		                  "--setenv=WLR_RENDERER=pixman",
-		                  "--setenv=WLR_LIBINPUT_NO_DEVICES=1",
-		                  "--setenv=WLR_HEADLESS_OUTPUTS=1",
-		                  "sway",
-		                  NULL };
+	logmsg("%s has no %s session: starting a headless one (%s)", pw->pw_name, name,
+	       cfg->headlessSize);
+	char* startDesktop[] = { "systemd-run",
+		                     "--quiet",
+		                     "--collect",
+		                     unit,
+		                     uid,
+		                     "--property=PAMName=login",
+		                     "--setenv=XDG_SESSION_TYPE=wayland",
+		                     "--setenv=XDG_SESSION_CLASS=user",
+		                     runtime,
+		                     bus,
+		                     current,
+		                     session,
+		                     "--setenv=WLR_BACKENDS=headless",
+		                     "--setenv=WLR_RENDERER=pixman",
+		                     "--setenv=WLR_LIBINPUT_NO_DEVICES=1",
+		                     "--setenv=WLR_HEADLESS_OUTPUTS=1",
+		                     program,
+		                     isSoul ? "desktop" : NULL,
+		                     NULL };
 	char* startPipewire[] = {
 		"systemctl",           machine, "--user", "start", "pipewire.socket", "pipewire.service",
 		"wireplumber.service", NULL
 	};
-	if (!run(startSway))
+	if (!run(startDesktop))
 	{
-		logmsg("cannot start sway for %s", pw->pw_name);
+		logmsg("cannot start %s for %s", name, pw->pw_name);
 		return false;
 	}
 	if (!run(startPipewire))
@@ -931,19 +962,17 @@ static bool start_sway(const Config* cfg, const struct passwd* pw)
 
 	char socketName[64];
 	const time_t end = time(NULL) + SHADOW_TIMEOUT_S;
-	while (!wayland_socket(pw, socketName, sizeof(socketName)))
+	while (!wayland_socket(pw, desktop, socketName, sizeof(socketName)))
 	{
-		if ((time(NULL) >= end) || !unit_is_active(SWAY_UNIT, pw))
+		if ((time(NULL) >= end) || !unit_is_active(prefix, pw))
 		{
-			logmsg(
-			    "sway of %s did not come up (it needs 1.12 or newer; see: journalctl -u " SWAY_UNIT
-			    "-%s)",
-			    pw->pw_name, pw->pw_name);
+			logmsg("%s of %s did not come up (it needs %s; see: journalctl -u %s-%s)", name,
+			       pw->pw_name, isSoul ? program : "1.12 or newer", prefix, pw->pw_name);
 			return false;
 		}
 		sleep(1);
 	}
-	logmsg("headless sway of %s is up (%s)", pw->pw_name, socketName);
+	logmsg("headless %s of %s is up (%s)", name, pw->pw_name, socketName);
 	return true;
 }
 
@@ -1108,8 +1137,9 @@ static int desktop_facts(const Config* cfg, Desktop desktop, ShadowWatch* watch,
 {
 	const struct passwd* pw = watch->pw;
 	*facts = (SesmanDoorDesktop){ .kind = (desktop == DESKTOP_PLASMA) ? SESMAN_DOOR_PLASMA
-		                                  : (desktop == DESKTOP_SWAY) ? SESMAN_DOOR_SWAY
-		                                                              : SESMAN_DOOR_GNOME };
+		                                  : ((desktop == DESKTOP_SWAY) || (desktop == DESKTOP_SOUL))
+		                                      ? SESMAN_DOOR_SWAY /* wlroots, both */
+		                                      : SESMAN_DOOR_GNOME };
 	/* a headless GNOME of ours has no monitor: the shadow server adds its own,
 	 * which also lets the clients draw the cursor */
 	if ((desktop == DESKTOP_GNOME) && headless_is_ours(pw))
@@ -1119,12 +1149,14 @@ static int desktop_facts(const Config* cfg, Desktop desktop, ShadowWatch* watch,
 	 * ours follows the clients (its outputs are the server's); one the user started is mirrored,
 	 * its outputs as they are (FREERDP_SHADOW_HEADLESS unset) */
 	facts->headless = ((desktop == DESKTOP_PLASMA) && unit_is_active(PLASMA_UNIT, pw)) ||
-	                  ((desktop == DESKTOP_SWAY) && unit_is_active(SWAY_UNIT, pw));
-	if ((desktop != DESKTOP_PLASMA) && (desktop != DESKTOP_SWAY))
+	                  ((desktop == DESKTOP_SWAY) && unit_is_active(SWAY_UNIT, pw)) ||
+	                  /* never on a monitor: also one the user started follows the clients */
+	                  (desktop == DESKTOP_SOUL);
+	if (desktop == DESKTOP_GNOME)
 		return 0;
 
 	const uint64_t end = sesman_brake_now() + DESKTOP_END_MS;
-	while (!wayland_socket(pw, facts->wayland, sizeof(facts->wayland)))
+	while (!wayland_socket(pw, desktop, facts->wayland, sizeof(facts->wayland)))
 	{
 		/* it starts, or was logged off */
 		if (!watch_desktop(watch))
@@ -1334,8 +1366,9 @@ static bool desktop_ready(const Config* cfg, const char* peer, const struct pass
 			return false;
 		}
 		const bool started = (chosen == DESKTOP_PLASMA) ? start_plasma(cfg, pw)
-		                     : (chosen == DESKTOP_SWAY) ? start_sway(cfg, pw)
-		                                                : start_headless(cfg, pw);
+		                     : ((chosen == DESKTOP_SWAY) || (chosen == DESKTOP_SOUL))
+		                         ? start_wlroots(cfg, pw, chosen)
+		                         : start_headless(cfg, pw);
 		if (!started)
 			return false;
 		*pid = sesman_process_find(NULL, pw->pw_uid, desktop_program(chosen));
@@ -3031,7 +3064,8 @@ static void usage(const char* self)
 	    "  --headless-group <group> its users get a headless desktop when they have none\n"
 	    "  --headless-desktop <word> that desktop, unless a user chose another in\n"
 	    "                           ~/" DESKTOP_FILE ": gnome (the default),\n"
-	    "                           plasma (kde; KWin 6.8 or newer) or sway (1.12 or newer)\n"
+	    "                           plasma (kde; KWin 6.8 or newer), sway (1.12 or newer) or\n"
+	    "                           soul (~/.local/bin/soul)\n"
 	    "  --headless-size <WxH>    that desktop's monitor (1920x1080)\n"
 	    "  --tcp-congestion <cc>    the clients' TCP congestion control: bbr, cubic or system\n"
 	    "                           (the kernel's, the default); one without its module: the\n"
@@ -3129,7 +3163,7 @@ int main(int argc, char** argv)
 				cfg.headlessDesktop = desktop_parse(optarg);
 				if (cfg.headlessDesktop == DESKTOP_UNKNOWN)
 				{
-					logmsg("--headless-desktop '%s': gnome, plasma (kde) or sway", optarg);
+					logmsg("--headless-desktop '%s': gnome, plasma (kde), sway or soul", optarg);
 					return 2;
 				}
 				break;
