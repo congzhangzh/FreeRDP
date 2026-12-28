@@ -787,10 +787,12 @@ static bool start_headless(const Config* cfg, const struct passwd* pw)
 }
 
 static int connect_unix(const char* path);
+static pid_t peer_pid(int fd);
 
-/* The Wayland socket of the user's compositor (KWin, sway): the one in the user's runtime
- * directory that answers. A Plasma or sway of ours is the user's only compositor (handle() shares
- * no other), and both take the first free wayland-<n>. */
+/* The Wayland socket of the user's compositor (KWin, sway, Soul): the one in the user's runtime
+ * directory that answers. sway and Soul can run beside another desktop: sway takes the first free
+ * wayland-<n>, so its process has to be the one behind it; Soul's has a name of its own. A Plasma
+ * is alone, and KWin's wrapper makes its socket. */
 static bool wayland_socket(const struct passwd* pw, Desktop desktop, char* name, size_t size)
 {
 	char dir[64];
@@ -811,7 +813,12 @@ static bool wayland_socket(const struct passwd* pw, Desktop desktop, char* name,
 		const int fd = connect_unix(path);
 		if (fd < 0)
 			continue;
+		const bool theirs =
+		    (desktop != DESKTOP_SWAY) ||
+		    sesman_process_is(NULL, peer_pid(fd), pw->pw_uid, desktop_program(desktop));
 		close(fd);
+		if (!theirs)
+			continue;
 		strcpy(name, e->d_name);
 		found = true;
 	}
