@@ -122,9 +122,8 @@
 #ifndef SESMAN_SHADOW
 #define SESMAN_SHADOW "freerdp-shadow-cli"
 #endif
-#define SOCKET_NAME "freerdp-sesman-shadow.sock"
 /* --quic without a port: the TCP one (--port), where a client's bare /quic goes */
-#define SHADOW_UNIT "freerdp-sesman-shadow"
+#define SHADOW_UNIT "freerdp-sesman-shadow" /* and the desktop's name: desktop_shadow() */
 #define GNOME_UNIT "freerdp-sesman-gnome"
 #define PLASMA_UNIT "freerdp-sesman-plasma"
 #define SWAY_UNIT "freerdp-sesman-sway"
@@ -432,6 +431,30 @@ static const char* desktop_program(Desktop desktop)
 	}
 }
 
+/* its shadow server's unit in the user's manager; <this>.sock is its socket. One for each desktop:
+ * a user may run several side by side */
+static const char* desktop_shadow(Desktop desktop)
+{
+	switch (desktop)
+	{
+		case DESKTOP_PLASMA:
+			return SHADOW_UNIT "-plasma";
+		case DESKTOP_SWAY:
+			return SHADOW_UNIT "-sway";
+		case DESKTOP_SOUL:
+			return SHADOW_UNIT "-soul";
+		case DESKTOP_GNOME:
+		default:
+			return SHADOW_UNIT "-gnome";
+	}
+}
+
+static void shadow_socket(const struct passwd* pw, Desktop desktop, char* path, size_t size)
+{
+	(void)snprintf(path, size, "/run/user/%u/%s.sock", (unsigned)pw->pw_uid,
+	               desktop_shadow(desktop));
+}
+
 static Desktop desktop_parse(const char* word)
 {
 	if (strcmp(word, "gnome") == 0)
@@ -539,9 +562,12 @@ static bool desktop_file_word(const struct passwd* pw, char* word, size_t size)
 	return true;
 }
 
-/* The desktop the user chose for the sessions started here, or --headless-desktop */
-static Desktop user_desktop(const Config* cfg, const struct passwd* pw)
+/* The desktop the user chose for the sessions started here, or --headless-desktop. *only: the user
+ * named one that runs beside any other (sway, Soul: they take nothing of the user's session), so no
+ * other desktop is shared in its place */
+static Desktop user_desktop(const Config* cfg, const struct passwd* pw, bool* only)
 {
+	*only = false;
 	char word[DESKTOP_WORD_MAX] = { 0 };
 	if (!desktop_file_word(pw, word, sizeof(word)))
 		return cfg->headlessDesktop;
@@ -553,6 +579,7 @@ static Desktop user_desktop(const Config* cfg, const struct passwd* pw)
 		       pw->pw_name, word, desktop_word(cfg->headlessDesktop));
 		return cfg->headlessDesktop;
 	}
+	*only = (desktop == DESKTOP_SWAY) || (desktop == DESKTOP_SOUL);
 	return desktop;
 }
 
@@ -597,11 +624,14 @@ static bool mutter_ready(const struct passwd* pw, int seconds)
 	return false;
 }
 
-/* A desktop of the user's that runs now, and its compositor's process */
-static bool running_desktop(const struct passwd* pw, Desktop* desktop, pid_t* pid)
+/* A desktop of the user's that runs now, and its compositor's process: *desktop, the one the user
+ * chose, before the others, or only that one */
+static bool running_desktop(const struct passwd* pw, bool only, Desktop* desktop, pid_t* pid)
 {
-	static const Desktop desktops[] = { DESKTOP_GNOME, DESKTOP_PLASMA, DESKTOP_SWAY, DESKTOP_SOUL };
-	for (size_t x = 0; x < sizeof(desktops) / sizeof(desktops[0]); x++)
+	const Desktop desktops[] = { *desktop, DESKTOP_GNOME, DESKTOP_PLASMA, DESKTOP_SWAY,
+		                         DESKTOP_SOUL };
+	const size_t count = only ? 1 : sizeof(desktops) / sizeof(desktops[0]);
+	for (size_t x = 0; x < count; x++)
 	{
 		*pid = sesman_process_find(NULL, pw->pw_uid, desktop_program(desktops[x]));
 		if (*pid > 0)
@@ -643,13 +673,15 @@ static bool desktop_unit_there(const struct passwd* pw)
 /* The desktop to share, true, or none: one is to be started. The unit of a desktop that was logged
  * off outlives its compositor for a moment, and the next one cannot start before it is gone; that
  * of a desktop another connection starts is there before its compositor. Both are waited for. */
-static bool find_desktop(const struct passwd* pw, Desktop* desktop, pid_t* pid)
+static bool find_desktop(const struct passwd* pw, bool only, Desktop* desktop, pid_t* pid)
 {
 	const uint64_t end = sesman_brake_now() + DESKTOP_END_MS;
 	bool waits = false;
-	while (!running_desktop(pw, desktop, pid))
+	const char* unit = (*desktop == DESKTOP_SOUL) ? SOUL_UNIT : SWAY_UNIT;
+	while (!running_desktop(pw, only, desktop, pid))
 	{
-		if (!desktop_unit_there(pw) || (sesman_brake_now() >= end))
+		if (!(only ? unit_is_active(unit, pw) : desktop_unit_there(pw)) ||
+		    (sesman_brake_now() >= end))
 			return false;
 		if (!waits)
 			logmsg("%s: a desktop of theirs ends or starts: waiting for it", pw->pw_name);
@@ -1065,7 +1097,7 @@ static bool peer_gone_within(pid_t pid, unsigned ms)
 	return sesman_peer_state(NULL, pid) == SESMAN_PEER_GONE;
 }
 
-static bool stop_crashed(const struct passwd* pw, const char* machine, pid_t pid)
+static bool stop_crashed(const struct passwd* pw, const char* machine, const char* unit, pid_t pid)
 {
 	logmsg("the shadow server of %s (pid %d) crashed and is writing a core dump: waiting up to "
 	       "%d s for it",
@@ -1079,11 +1111,11 @@ static bool stop_crashed(const struct passwd* pw, const char* machine, pid_t pid
 
 	logmsg("the core dump of the shadow server of %s (pid %d, unit %s) took over %d s: killing "
 	       "the unit (SIGKILL), so no core of it is kept",
-	       pw->pw_name, (int)pid, SHADOW_UNIT ".service", DUMP_GRACE_S);
+	       pw->pw_name, (int)pid, unit, DUMP_GRACE_S);
 	char* killUnit[] = { "systemctl",        (char*)machine, "--user", "kill",
-		                 "--signal=SIGKILL", SHADOW_UNIT,    NULL };
+		                 "--signal=SIGKILL", (char*)unit,    NULL };
 	if (!run(killUnit))
-		logmsg("could not kill the unit %s of %s", SHADOW_UNIT ".service", pw->pw_name);
+		logmsg("could not kill the unit %s of %s", unit, pw->pw_name);
 	if (peer_gone_within(pid, 5000u))
 		return true;
 	logmsg("the shadow server of %s (pid %d) is still there after SIGKILL", pw->pw_name, (int)pid);
@@ -1101,6 +1133,7 @@ typedef struct
 	const char* program; /* the desktop's compositor */
 	pid_t pid;           /* its process, 0: not looked at */
 	char* machine;
+	const char* unit; /* the shadow server's */
 } ShadowWatch;
 
 static bool watch_desktop(void* context)
@@ -1113,8 +1146,7 @@ static bool watch_desktop(void* context)
 static SesmanUnitState watch_unit(void* context)
 {
 	const ShadowWatch* watch = (const ShadowWatch*)context;
-	char* argv[] = { "systemctl", watch->machine,         "--user",
-		             "is-active", SHADOW_UNIT ".service", NULL };
+	char* argv[] = { "systemctl", watch->machine, "--user", "is-active", (char*)watch->unit, NULL };
 	char text[64];
 	if (!sesman_process_output(argv, COMMAND_MS, text, sizeof(text)))
 		return SESMAN_UNIT_UNKNOWN;
@@ -1124,8 +1156,8 @@ static SesmanUnitState watch_unit(void* context)
 static void watch_stop(void* context)
 {
 	const ShadowWatch* watch = (const ShadowWatch*)context;
-	char* argv[] = { "systemctl", watch->machine,         "--user", "--no-block",
-		             "stop",      SHADOW_UNIT ".service", NULL };
+	char* argv[] = { "systemctl", watch->machine,     "--user", "--no-block",
+		             "stop",      (char*)watch->unit, NULL };
 	char text[64];
 	(void)sesman_process_output(argv, COMMAND_MS, text, sizeof(text));
 }
@@ -1174,6 +1206,7 @@ static int desktop_facts(const Config* cfg, Desktop desktop, ShadowWatch* watch,
 /* The command that starts a user's shadow server in the user's systemd manager */
 typedef struct
 {
+	char unit[64];
 	char ipc[160];
 	char virtualMonitor[64];
 	char headless[48];
@@ -1184,7 +1217,7 @@ typedef struct
 } ShadowCommand;
 
 /* facts NULL: a server that waits at the door, its desktop is told later */
-static void shadow_command(const Config* cfg, char* machine, const char* path,
+static void shadow_command(const Config* cfg, char* machine, const char* unit, const char* path,
                            const SesmanDoorDesktop* facts, ShadowCommand* command)
 {
 	char** argv = command->argv;
@@ -1198,7 +1231,8 @@ static void shadow_command(const Config* cfg, char* machine, const char* path,
 	argv[argc++] = "--user";
 	argv[argc++] = "--wait"; /* its end is seen, see sesman_start.h */
 	argv[argc++] = "--collect";
-	argv[argc++] = "--unit=" SHADOW_UNIT;
+	(void)snprintf(command->unit, sizeof(command->unit), "--unit=%s", unit);
+	argv[argc++] = command->unit;
 	argv[argc++] = "--setenv=WLOG_APPENDER=journald";
 	/* USB from clients: the shadow server asks us to plug devices in (sesman_usb.h) */
 	(void)snprintf(command->usbEnv, sizeof(command->usbEnv),
@@ -1251,13 +1285,14 @@ static void shadow_command(const Config* cfg, char* machine, const char* path,
 static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop desktop, pid_t pid)
 {
 	char path[128];
-	snprintf(path, sizeof(path), "/run/user/%u/" SOCKET_NAME, (unsigned)pw->pw_uid);
+	shadow_socket(pw, desktop, path, sizeof(path));
+	const char* unit = desktop_shadow(desktop);
 
 	char machine[USER_MAX + 16];
 	snprintf(machine, sizeof(machine), "--machine=%s@.host", pw->pw_name);
 
 	ShadowWatch watch = {
-		.pw = pw, .program = desktop_program(desktop), .pid = pid, .machine = machine
+		.pw = pw, .program = desktop_program(desktop), .pid = pid, .machine = machine, .unit = unit
 	};
 
 	int fd = connect_unix(path);
@@ -1267,7 +1302,7 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 		if (sesman_peer_state(NULL, server) == SESMAN_PEER_DUMPING)
 		{
 			close(fd);
-			if (!stop_crashed(pw, machine, server))
+			if (!stop_crashed(pw, machine, unit, server))
 				return -1;
 			fd = -1;
 		}
@@ -1280,7 +1315,7 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 		/* the desktop stays: a client connected to the old server has to reconnect */
 		logmsg("the shadow server of %s was replaced on disk: restarting it", pw->pw_name);
 		close(fd);
-		char* stop[] = { "systemctl", machine, "--user", "stop", SHADOW_UNIT, NULL };
+		char* stop[] = { "systemctl", machine, "--user", "stop", (char*)unit, NULL };
 		if (!run(stop))
 			logmsg("could not stop the old shadow server of %s", pw->pw_name);
 	}
@@ -1290,7 +1325,7 @@ static int shadow_connect(const Config* cfg, const struct passwd* pw, Desktop de
 	if (told != 0)
 		return told;
 	ShadowCommand command;
-	shadow_command(cfg, machine, path, &facts, &command);
+	shadow_command(cfg, machine, unit, path, &facts, &command);
 
 	logmsg("starting the shadow server for %s", pw->pw_name);
 	char reason[256];
@@ -1342,11 +1377,12 @@ static void keep_alive(int fd)
 static bool desktop_ready(const Config* cfg, const char* peer, const struct passwd* pw,
                           Desktop* desktop, pid_t* pid)
 {
-	/* the user's running desktop first; the choice only for a new one */
-	const Desktop chosen = user_desktop(cfg, pw);
+	/* the user's running desktop first, unless they named one that runs beside it */
+	bool only = false;
+	const Desktop chosen = user_desktop(cfg, pw, &only);
 	*pid = 0;
 	*desktop = chosen;
-	if (find_desktop(pw, desktop, pid))
+	if (find_desktop(pw, only, desktop, pid))
 	{
 		/* one the user started (a local login) is shared as it is: mirrored */
 		if ((*desktop == DESKTOP_PLASMA) && !unit_is_active(PLASMA_UNIT, pw))
@@ -1881,6 +1917,21 @@ static void wait_closed(int shadow)
 static void prestart_child(const Config* cfg, const struct passwd* pw, Desktop desktop, pid_t pid,
                            int ctl)
 {
+	/* of several, the one a client would get; read here, the file may take a while */
+	bool only = false;
+	Desktop chosen = user_desktop(cfg, pw, &only);
+	pid_t compositor = 0;
+	if (running_desktop(pw, only, &chosen, &compositor))
+	{
+		desktop = chosen;
+		pid = compositor;
+	}
+	else if (only)
+	{
+		/* a login starts it; QUIC is not given to another desktop meanwhile */
+		close(ctl);
+		return;
+	}
 	const int shadow = shadow_connect(cfg, pw, desktop, pid);
 	if (shadow < 0)
 	{
@@ -1930,7 +1981,7 @@ static bool prestart_due(const Config* cfg, freerdp_udp_listener* udp, struct pa
 	unreadable = false;
 	for (size_t x = 0; x < users.count; x++)
 	{
-		if (find_user(users.name[x], pw, pwbuf, size) && running_desktop(pw, desktop, pid))
+		if (find_user(users.name[x], pw, pwbuf, size) && running_desktop(pw, false, desktop, pid))
 		{
 			if (users.skipped > 0)
 				logmsg("pre-start: %zu lines of %s are no user name", users.skipped,
@@ -2256,9 +2307,13 @@ static void door_child(const Config* cfg, const struct passwd* pw, int ctl, int 
 	if (!door_say(hold, why) || (ctl < 0) || (why != SESMAN_DOOR_OPEN))
 		return;
 
+	/* no desktop yet: this server waits under the name of the one that will be started */
+	bool only = false;
+	const Desktop desktop = user_desktop(cfg, pw, &only);
+	const char* unit = desktop_shadow(desktop);
 	char path[128];
 	char machine[USER_MAX + 16];
-	(void)snprintf(path, sizeof(path), "/run/user/%u/" SOCKET_NAME, (unsigned)pw->pw_uid);
+	shadow_socket(pw, desktop, path, sizeof(path));
 	(void)snprintf(machine, sizeof(machine), "--machine=%s@.host", pw->pw_name);
 
 	/* the last desktop's server is about to go */
@@ -2275,7 +2330,7 @@ static void door_child(const Config* cfg, const struct passwd* pw, int ctl, int 
 	}
 
 	ShadowCommand command;
-	shadow_command(cfg, machine, path, NULL, &command);
+	shadow_command(cfg, machine, unit, path, NULL, &command);
 	logmsg("QUIC: starting a server for %s that waits for a login, without a desktop", pw->pw_name);
 	char reason[256];
 	SesmanStart start;
@@ -2330,7 +2385,7 @@ static void door_child(const Config* cfg, const struct passwd* pw, int ctl, int 
 	if (stop && (sesman_start_state(&start, 0) == SESMAN_START_RUNS))
 	{
 		/* at once, not when systemd ends the user's manager */
-		char* argv[] = { "systemctl", machine, "--user", "stop", SHADOW_UNIT ".service", NULL };
+		char* argv[] = { "systemctl", machine, "--user", "stop", (char*)unit, NULL };
 		if (!run(argv))
 			logmsg("could not stop the server of %s that waits for a login", pw->pw_name);
 	}
@@ -2681,7 +2736,7 @@ static void door_tick(const Config* cfg, freerdp_udp_listener* udp, Listeners* l
 	}
 	Desktop desktop = DESKTOP_UNKNOWN;
 	pid_t pid = 0;
-	if (!served && running_desktop(&pw, &desktop, &pid))
+	if (!served && running_desktop(&pw, false, &desktop, &pid))
 	{
 		if (now < d->desktopEnds)
 			d->next = now + DOOR_SOON_MS;
@@ -2941,16 +2996,17 @@ static bool usb_peer(void* custom, uid_t uid, pid_t pid, char* why, size_t size)
 	line[strcspn(line, "\n")] = '\0';
 	char manager[64];
 	(void)snprintf(manager, sizeof(manager), "/user@%u.service/", (unsigned)uid);
-	const char* unit = "/" SHADOW_UNIT ".service";
-	const size_t len = strlen(line);
-	if (!strstr(line, manager) || (len < strlen(unit)) ||
-	    (strcmp(line + len - strlen(unit), unit) != 0))
+	const char* last = strrchr(line, '/');
+	for (int x = 0; last && strstr(line, manager) && (x < DESKTOP_UNKNOWN); x++)
 	{
-		(void)snprintf(why, size, "pid %d is not in the unit %s of uid %u (%s)", (int)pid,
-		               SHADOW_UNIT ".service", (unsigned)uid, line);
-		return false;
+		char unit[64];
+		(void)snprintf(unit, sizeof(unit), "/%s.service", desktop_shadow((Desktop)x));
+		if (strcmp(last, unit) == 0)
+			return true;
 	}
-	return true;
+	(void)snprintf(why, size, "pid %d is not in a unit %s-* of uid %u (%s)", (int)pid, SHADOW_UNIT,
+	               (unsigned)uid, line);
+	return false;
 }
 
 static bool name_in_list(const char* list, const char* name)

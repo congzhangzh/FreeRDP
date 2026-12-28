@@ -21,7 +21,7 @@ cookie, `Cookie: mstshash=<user>`. The session manager reads that packet and not
    registers it and the user's systemd manager stays up), others are refused;
 3. starts FreeRDP's shadow server (the Mutter backend for GNOME, the KWin backend for
    Plasma) in the user's own systemd manager unless it already listens on
-   `/run/user/<uid>/freerdp-sesman-shadow.sock`;
+   `/run/user/<uid>/freerdp-sesman-shadow-<desktop>.sock`;
 4. hands it the packet, drops to the user and copies the bytes both ways.
 
 Once the client has logged in, the shadow server may ask for a second descriptor of the client's TCP
@@ -44,10 +44,22 @@ for sway, systemd (logind, user managers, `systemd-run --machine=<user>@.host`) 
 
 A headless session the session manager starts is `--headless-desktop` (`gnome` by default),
 unless the user chose another in `~/.config/freerdp/sesman/desktop`, one word: `gnome`,
-`plasma` (`kde` means the same) or `sway`. The file is read as the user,
-at each new session; a missing file means `--headless-desktop`, and an unknown word means
-`--headless-desktop` plus one log line. The choice is only for a new session: a user who
-already runs GNOME Shell, Plasma or sway gets that one.
+`plasma` (`kde` means the same), `sway` or `soul`. The file is read as the user,
+at each connection; a missing file means `--headless-desktop`, and an unknown word means
+`--headless-desktop` plus one log line. `sway` and `soul` run beside any other
+desktop: a user who names one of them gets it, started when it doesn't run. Otherwise a user who
+already runs a desktop gets that one; of several that run, the chosen one.
+
+Each desktop has a shadow server of its own, so they can run side by side:
+
+| Desktop | Unit in the user's manager, and socket in `/run/user/<uid>/` |
+|---|---|
+| GNOME | `freerdp-sesman-shadow-gnome` + `.service`, `.sock` |
+| KDE Plasma | `freerdp-sesman-shadow-plasma` |
+| sway | `freerdp-sesman-shadow-sway` |
+| Soul | `freerdp-sesman-shadow-soul` |
+
+QUIC has one server at a time, the first that claims it; the clients of the others use TCP and UDP.
 
 A Plasma session is KWin on its virtual backend at `--headless-size`, with Plasma's classic
 boot (`/run/freerdp-sesman/plasma/startkderc`, first in `XDG_CONFIG_DIRS`), as the system
@@ -106,7 +118,7 @@ connected to the old server is dropped and reconnects.
 A shadow server that ends before it takes connections (a wrong setting, for one) ends the
 client's connection at once. The session manager logs `the shadow server of <user> did not
 come up on <socket>: code=exited, status=255/EXCEPTION`; the server's own words are in the
-user's journal, unit `freerdp-sesman-shadow`. The client gets none of them: it has not logged
+user's journal, unit `freerdp-sesman-shadow-<desktop>`. The client gets none of them: it has not logged
 in yet.
 
 One connection per user starts a server at a time, and those that wait for it share its

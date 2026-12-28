@@ -15,7 +15,8 @@
 /* what systemd-run --wait (systemd 262) writes; each start notes itself in $1/starts, and a good
  * server's socket is the file $1/socket */
 #define NOTE "echo x >> \"$1/starts\"; "
-#define UNIT "printf 'Running as unit: freerdp-sesman-shadow.service; invocation ID: eb02\\n'; "
+#define UNIT \
+	"printf 'Running as unit: freerdp-sesman-shadow-gnome.service; invocation ID: eb02\\n'; "
 #define OVER                                                                              \
 	"printf '          Finished with result: exit-code\nMain processes terminated with: " \
 	"code=exited, status=255/EXCEPTION\n'; exit 255"
@@ -23,9 +24,9 @@
 #define BAD_SLOW NOTE UNIT "sleep 0.5; " OVER
 #define GOOD NOTE UNIT "sleep 1; echo x > \"$1/socket\"; exec sleep 60"
 /* the old unit is gone at the third try */
-#define LATER                                                                                 \
-	NOTE "[ $(wc -l < \"$1/starts\") -ge 3 ] || { printf 'Failed to start transient service " \
-	     "unit: Unit freerdp-sesman-shadow.service was already loaded or has a fragment "     \
+#define LATER                                                                                   \
+	NOTE "[ $(wc -l < \"$1/starts\") -ge 3 ] || { printf 'Failed to start transient service "   \
+	     "unit: Unit freerdp-sesman-shadow-gnome.service was already loaded or has a fragment " \
 	     "file.\\n'; exit 1; }; " UNIT "echo x > \"$1/socket\"; exec sleep 60"
 
 #define UID 1000

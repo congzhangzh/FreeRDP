@@ -117,7 +117,7 @@ import -window root "$OUT/1-tester.png"
 # 2. a second client of tester: the same shadow server
 connect tester2 tester "$PASSWORD"
 sleep 6
-as "journalctl --user --no-pager -o cat -u freerdp-sesman-shadow" > "$OUT/shadow-tester.log" 2>&1
+as "journalctl --user --no-pager -o cat -u freerdp-sesman-shadow-gnome" > "$OUT/shadow-tester.log" 2>&1
 kill $CLIENT_tester $CLIENT_tester2 2>/dev/null
 sleep 2
 
@@ -153,10 +153,10 @@ import -window root "$OUT/7-long.png"
 kill $CLIENT_long 2>/dev/null
 sleep 2
 su longusername1 -s /bin/bash -c "XDG_RUNTIME_DIR=/run/user/$(id -u longusername1) \
-    journalctl --user --no-pager -o cat -u freerdp-sesman-shadow" > "$OUT/shadow-long.log"; journalctl --no-pager -o cat -u freerdp-sesman-gnome-longusername1 > "$OUT/gnome-long.log" 2>&1; loginctl list-sessions > "$OUT/sessions.txt" 2>&1 2>&1
+    journalctl --user --no-pager -o cat -u freerdp-sesman-shadow-gnome" > "$OUT/shadow-long.log"; journalctl --no-pager -o cat -u freerdp-sesman-gnome-longusername1 > "$OUT/gnome-long.log" 2>&1; loginctl list-sessions > "$OUT/sessions.txt" 2>&1 2>&1
 # 8. fresh start on the virtual monitor: stop longusername1's shadow server, connect at once
 LUID=$(id -u longusername1)
-systemctl --machine=longusername1@.host --user stop freerdp-sesman-shadow > /dev/null 2>&1
+systemctl --machine=longusername1@.host --user stop freerdp-sesman-shadow-gnome > /dev/null 2>&1
 sleep 1
 connect fresh longusername1 long-pw
 sleep 12
@@ -168,7 +168,7 @@ FRESH_PX=$(compare -metric AE "$OUT/8-fresh.png" "$OUT/8-fresh-foot.png" null: 2
 kill $CLIENT_fresh 2>/dev/null
 sleep 2
 su longusername1 -s /bin/bash -c "XDG_RUNTIME_DIR=/run/user/$LUID \
-    journalctl --user --no-pager -o cat -u freerdp-sesman-shadow" > "$OUT/shadow-long-all.log" 2>&1
+    journalctl --user --no-pager -o cat -u freerdp-sesman-shadow-gnome" > "$OUT/shadow-long-all.log" 2>&1
 journalctl --no-pager -o short-precise > "$OUT/journal.log" 2>&1
 kill $SESMAN_PID 2>/dev/null
 

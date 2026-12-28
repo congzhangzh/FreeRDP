@@ -28,13 +28,15 @@
 #include "../sesman_start.h"
 
 /* what systemd-run --wait (systemd 262) writes */
-#define UNIT "Running as unit: freerdp-sesman-shadow.service; invocation ID: eb020e7f1a734638\n"
+#define UNIT \
+	"Running as unit: freerdp-sesman-shadow-gnome.service; invocation ID: eb020e7f1a734638\n"
 #define OVER                                                              \
 	"          Finished with result: exit-code\n"                         \
 	"Main processes terminated with: code=exited, status=255/EXCEPTION\n" \
 	"               Service runtime: 46ms\n"
-#define THERE                                                                                 \
-	"Failed to start transient service unit: Unit freerdp-sesman-shadow.service was already " \
+#define THERE                                                                               \
+	"Failed to start transient service unit: Unit freerdp-sesman-shadow-gnome.service was " \
+	"already "                                                                              \
 	"loaded or has a fragment file.\n"
 
 #define CHECK(cond)                                                          \

@@ -14,8 +14,9 @@
 /* what systemd-run --wait (systemd 262) writes; $1 is the case's directory. Its files say what is
  * there: "socket" a server that answers, "desktop" the desktop, "unit" the server's unit */
 #define NOTE "echo x >> \"$1/starts\"; "
-#define UNIT \
-	NOTE "echo x > \"$1/unit\"; printf 'Running as unit: freerdp-sesman-shadow.service\\n'; "
+#define UNIT                                               \
+	NOTE "echo x > \"$1/unit\"; printf 'Running as unit: " \
+	     "freerdp-sesman-shadow-gnome.service\\n'; "
 #define OVER                                                                                \
 	"rm -f \"$1/unit\"; printf '          Finished with result: exit-code\nMain processes " \
 	"terminated with: code=exited, status=255/EXCEPTION\n'; exit 255"
@@ -268,11 +269,12 @@ static int case_desktop_goes_old_server(void)
 		_exit(unlink(in_dir("desktop")) == 0 ? 0 : 1);
 	}
 	double took = 0;
-	int ok = check("no desktop",
-	               connection(NOTE "printf 'Failed to start transient service unit: Unit "
-	                               "freerdp-sesman-shadow.service was already loaded or has a "
-	                               "fragment file.\\n'; exit 1",
-	                          unit, 20, &took) == SESMAN_START_NO_DESKTOP);
+	int ok =
+	    check("no desktop",
+	          connection(NOTE "printf 'Failed to start transient service unit: Unit "
+	                          "freerdp-sesman-shadow-gnome.service was already loaded or has a "
+	                          "fragment file.\\n'; exit 1",
+	                     unit, 20, &took) == SESMAN_START_NO_DESKTOP);
 	int status = 0;
 	ok &= check("it went", (waitpid(pid, &status, 0) == pid) && (status == 0));
 	return ok & check("the old one is let alone", (stopped == 0) && (starts() == 1));
