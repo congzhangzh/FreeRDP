@@ -38,9 +38,7 @@
 
 #include <libusb.h>
 
-#if defined(__linux__)
-#include <unistd.h>
-#elif defined(_WIN32)
+#if defined(_WIN32)
 #include <windows.h>
 #include <initguid.h>
 #include <cfgmgr32.h>
@@ -107,7 +105,6 @@ typedef struct
 	uint8_t addr;
 	VID_PID_PAIR numbers;
 	BOOL listed;
-	BOOL named; /* name and key were read */
 	BOOL disk;
 	BOOL media;
 	BOOL shared;
@@ -137,6 +134,7 @@ typedef struct
 	UINT32 device_num;
 	UINT32 next_device_id;
 	UINT32 channel_id;
+	BOOL usbdk; /* Windows: libusb takes any device, whatever its driver */
 
 	HANDLE devman_loading;
 	libusb_context* context;
@@ -775,32 +773,53 @@ static void ask_shared(UDEVMAN* udevman, const LISTED* entry,
 	udevman->iface.loading_unlock(&udevman->iface);
 }
 
-/* Opens the device for a moment, where the system does not give its texts and rights otherwise. */
-static void ask_device(struct libusb_device* dev, const struct libusb_device_descriptor* desc,
-                       LISTED* entry, char* maker, char* product, char* serial, int size)
+static void ask_libusb(struct libusb_device* dev, char* maker, char* product, char* serial,
+                       size_t size)
 {
-	libusb_device_handle* handle = nullptr;
-	const int rc = libusb_open(dev, &handle);
-	entry->allowed = rc == LIBUSB_SUCCESS;
-	if (rc != LIBUSB_SUCCESS)
-		return;
-	read_texts(handle, desc, maker, product, serial, size);
-	libusb_close(handle);
+#if LIBUSB_API_VERSION >= 0x0100010C
+	/* No open: Linux and the Mac have the texts, on Windows the hub is asked for them. UsbDk has
+	 * none */
+	const int length = WINPR_ASSERTING_INT_CAST(int, size);
+	if (!maker[0])
+		(void)libusb_get_device_string(dev, LIBUSB_DEVICE_STRING_MANUFACTURER, maker, length);
+	if (!product[0])
+		(void)libusb_get_device_string(dev, LIBUSB_DEVICE_STRING_PRODUCT, product, length);
+	if (!serial[0])
+		(void)libusb_get_device_string(dev, LIBUSB_DEVICE_STRING_SERIAL_NUMBER, serial, length);
+#else
+	WINPR_UNUSED(dev);
+	WINPR_UNUSED(maker);
+	WINPR_UNUSED(product);
+	WINPR_UNUSED(serial);
+	WINPR_UNUSED(size);
+#endif
 }
 
-/* The node of the device as this user may use it; -1: there is none, ask the device itself */
-static int may_open(uint8_t bus, uint8_t addr)
+/* Never opens the device: on Windows (UsbDk) and the Mac that takes it from whoever uses it */
+static void name_device(UDEVMAN* udevman, struct libusb_device* dev,
+                        const struct libusb_device_descriptor* desc, uint8_t port, LISTED* entry)
 {
-#if defined(__linux__)
-	char path[64] = WINPR_C_ARRAY_INIT;
-	(void)_snprintf(path, sizeof(path), "/dev/bus/usb/%03u/%03u", bus, addr);
-	if (access(path, F_OK) == 0)
-		return (access(path, R_OK | W_OK) == 0) ? 1 : 0;
-#else
-	WINPR_UNUSED(bus);
-	WINPR_UNUSED(addr);
-#endif
-	return -1;
+	char maker[128] = WINPR_C_ARRAY_INIT;
+	char product[128] = WINPR_C_ARRAY_INIT;
+	char serial[128] = WINPR_C_ARRAY_INIT;
+	(void)usb_choice_text("", entry->port, "manufacturer", maker, sizeof(maker));
+	(void)usb_choice_text("", entry->port, "product", product, sizeof(product));
+	(void)usb_choice_text("", entry->port, "serial", serial, sizeof(serial));
+	ask_libusb(dev, maker, product, serial, sizeof(product));
+	if (entry->shared && !product[0])
+		ask_shared(udevman, entry, desc, maker, product, serial, sizeof(product));
+	if (!product[0])
+		usb_choice_record(desc->idVendor, desc->idProduct, port, product, serial, sizeof(product));
+
+	usb_choice_name(entry->name, sizeof(entry->name), maker, product, desc->idVendor,
+	                desc->idProduct);
+	/* without a number of its own it is known by the socket it is in */
+	if (serial[0])
+		(void)_snprintf(entry->key, sizeof(entry->key), "%04x:%04x %s", desc->idVendor,
+		                desc->idProduct, serial);
+	else
+		(void)_snprintf(entry->key, sizeof(entry->key), "%04x:%04x @%s", desc->idVendor,
+		                desc->idProduct, entry->port);
 }
 
 static BOOL look_at_device(UDEVMAN* udevman, struct libusb_device* dev, LISTED* entry)
@@ -842,45 +861,18 @@ static BOOL look_at_device(UDEVMAN* udevman, struct libusb_device* dev, LISTED* 
 
 	if (entry->listed)
 	{
-		const int node = may_open(entry->bus, entry->addr);
+		const uint8_t port = ports[count - 1];
 		entry->told = old && old->told;
-		if (old && old->named)
+		if (old && old->key[0])
 		{
 			memcpy(entry->name, old->name, sizeof(entry->name));
 			memcpy(entry->key, old->key, sizeof(entry->key));
-			entry->named = TRUE;
-			entry->allowed = (node < 0) ? old->allowed : (node == 1);
 		}
-		if (!entry->named || ((node < 0) && !entry->allowed && !entry->shared))
-		{
-			char maker[128] = WINPR_C_ARRAY_INIT;
-			char product[128] = WINPR_C_ARRAY_INIT;
-			char serial[128] = WINPR_C_ARRAY_INIT;
-			const BOOL texts =
-			    usb_choice_text("", entry->port, "product", product, sizeof(product));
-			(void)usb_choice_text("", entry->port, "manufacturer", maker, sizeof(maker));
-			(void)usb_choice_text("", entry->port, "serial", serial, sizeof(serial));
-			entry->allowed = node == 1;
-			if (entry->shared)
-			{
-				if (!texts)
-					ask_shared(udevman, entry, &desc, maker, product, serial, sizeof(maker));
-			}
-			else if ((node < 0) || ((node == 1) && !texts))
-				ask_device(dev, &desc, entry, maker, product, serial, sizeof(maker));
-			usb_choice_name(entry->name, sizeof(entry->name), maker, product, desc.idVendor,
-			                desc.idProduct);
-			/* without a number of its own it is known by the socket it is in */
-			if (serial[0])
-				(void)_snprintf(entry->key, sizeof(entry->key), "%04x:%04x %s", desc.idVendor,
-				                desc.idProduct, serial);
-			else
-				(void)_snprintf(entry->key, sizeof(entry->key), "%04x:%04x @%s", desc.idVendor,
-				                desc.idProduct, entry->port);
-			entry->named = entry->allowed || entry->shared || (node >= 0);
-		}
-		if (entry->shared)
-			entry->allowed = TRUE;
+		else
+			name_device(udevman, dev, &desc, port, entry);
+		entry->allowed =
+		    entry->shared || udevman->usbdk ||
+		    usb_choice_may_open(entry->bus, entry->addr, desc.idVendor, desc.idProduct, port);
 	}
 	if (config)
 		libusb_free_config_descriptor(config);
@@ -1184,8 +1176,8 @@ static DWORD WINAPI work_thread(LPVOID lpThreadParameter)
 static UINT udevman_watch(IUDEVMAN* idevman)
 {
 #if !defined(__linux__)
-	/* Not yet: the list opens each device for its name, which takes it from this computer for a
-	 * moment, and does not know for sure which ones the system itself uses */
+	/* Not yet: it was never tried with a real device there. On the Mac libusb itself opens each
+	 * device for a moment when it first sees it (1.0.30, darwin_cache_device_descriptor) */
 	WINPR_UNUSED(idevman);
 	return ERROR_NOT_SUPPORTED;
 #else
@@ -1571,6 +1563,7 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE libusb_freerdp_urbdrc_client_subsystem_entry(
 	switch (rc)
 	{
 		case LIBUSB_SUCCESS:
+			udevman->usbdk = TRUE;
 			break;
 		case LIBUSB_ERROR_NOT_FOUND:
 		case LIBUSB_ERROR_NOT_SUPPORTED:

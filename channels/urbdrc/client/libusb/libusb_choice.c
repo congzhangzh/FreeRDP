@@ -41,6 +41,8 @@
 #elif defined(_WIN32)
 #include <windows.h>
 #include <winioctl.h>
+#include <cfgmgr32.h>
+#include <devpropdef.h>
 #elif defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -559,3 +561,147 @@ BOOL usb_choice_used_by_driver(WINPR_ATTR_UNUSED uint8_t bus, WINPR_ATTR_UNUSED 
 	return FALSE;
 }
 #endif
+
+#if defined(_WIN32)
+/* DEVPKEY_Device_BusReportedDeviceDesc: the text of the device, not of its driver */
+static const DEVPROPKEY product_text = {
+	{ 0x540b947e, 0x8b40, 0x45bc, { 0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2 } }, 4
+};
+
+typedef struct
+{
+	size_t count;
+	BOOL opens; /* each of them */
+	WCHAR product[128];
+	WCHAR serial[128]; /* of the last one */
+} RECORD;
+
+static BOOL driver_is(DEVINST device, const WCHAR* const* names, size_t count)
+{
+	WCHAR driver[64] = WINPR_C_ARRAY_INIT;
+	ULONG size = sizeof(driver) - sizeof(WCHAR);
+	if (CM_Get_DevNode_Registry_PropertyW(device, CM_DRP_SERVICE, nullptr, driver, &size, 0) !=
+	    CR_SUCCESS)
+		return FALSE;
+	for (size_t i = 0; i < count; i++)
+	{
+		if (_wcsicmp(driver, names[i]) == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* The drivers libusb can use, on the device or on a part of it */
+static BOOL driver_opens(DEVINST device)
+{
+	static const WCHAR* const open[] = { L"WinUSB", L"libusbK", L"libusb0" };
+	static const WCHAR* const parts[] = { L"usbccgp", L"dg_ssudbus" };
+	if (driver_is(device, open, ARRAYSIZE(open)))
+		return TRUE;
+	if (!driver_is(device, parts, ARRAYSIZE(parts)))
+		return FALSE;
+	DEVINST part = 0;
+	for (CONFIGRET rc = CM_Get_Child(&part, device, 0); rc == CR_SUCCESS;
+	     rc = CM_Get_Sibling(&part, part, 0))
+	{
+		if (driver_is(part, open, ARRAYSIZE(open)))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* ids: all USB devices that are plugged in, "USB\\VID_0781&PID_5567\\<serial number>"; a part of
+ * one has "&MI_00" before the second one. port 0: any */
+static RECORD look_up(const WCHAR* ids, uint16_t vendorId, uint16_t productId, uint8_t port)
+{
+	RECORD record = { .opens = TRUE };
+	WCHAR begin[32] = WINPR_C_ARRAY_INIT;
+	(void)_snwprintf(begin, ARRAYSIZE(begin) - 1, L"USB\\VID_%04X&PID_%04X\\", vendorId, productId);
+	const size_t length = wcslen(begin);
+	for (const WCHAR* id = ids; *id; id += wcslen(id) + 1)
+	{
+		DEVINST device = 0;
+		DWORD address = 0;
+		if ((_wcsnicmp(id, begin, length) != 0) ||
+		    (CM_Locate_DevNodeW(&device, (DEVINSTID_W)(ULONG_PTR)id, CM_LOCATE_DEVNODE_NORMAL) !=
+		     CR_SUCCESS))
+			continue;
+		ULONG size = sizeof(address);
+		if ((port != 0) && ((CM_Get_DevNode_Registry_PropertyW(device, CM_DRP_ADDRESS, nullptr,
+		                                                       &address, &size, 0) != CR_SUCCESS) ||
+		                    (address != port)))
+			continue;
+		record.count++;
+		record.opens = driver_opens(device) && record.opens;
+
+		DEVPROPTYPE type = 0;
+		WCHAR text[ARRAYSIZE(record.product)] = WINPR_C_ARRAY_INIT;
+		size = sizeof(text) - sizeof(WCHAR);
+		if ((CM_Get_DevNode_PropertyW(device, &product_text, &type, (PBYTE)text, &size, 0) ==
+		     CR_SUCCESS) &&
+		    (type == DEVPROP_TYPE_STRING))
+			memcpy(record.product, text, sizeof(text));
+		/* "6&2a5e3b1&0&3": Windows' own number for a device that has none */
+		const WCHAR* serial = &id[length];
+		memset(record.serial, 0, sizeof(record.serial));
+		if (serial[0] && (serial[1] != L'&') && (wcslen(serial) < ARRAYSIZE(record.serial)))
+			memcpy(record.serial, serial, wcslen(serial) * sizeof(WCHAR));
+	}
+	return record;
+}
+
+/* count 0: Windows has no such device */
+static RECORD record_of(uint16_t vendorId, uint16_t productId, uint8_t port)
+{
+	RECORD record = WINPR_C_ARRAY_INIT;
+	const ULONG flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+	ULONG size = 0;
+	if (CM_Get_Device_ID_List_SizeW(&size, L"USB", flags) != CR_SUCCESS)
+		return record;
+	WCHAR* ids = calloc((size_t)size + 2, sizeof(WCHAR));
+	if (!ids)
+		return record;
+	if (CM_Get_Device_ID_ListW(L"USB", ids, size, flags) == CR_SUCCESS)
+	{
+		record = look_up(ids, vendorId, productId, port);
+		if (record.count == 0)
+			record = look_up(ids, vendorId, productId, 0);
+	}
+	free(ids);
+	return record;
+}
+
+void usb_choice_record(uint16_t vendorId, uint16_t productId, uint8_t port, char* product,
+                       char* serial, size_t size)
+{
+	const RECORD record = record_of(vendorId, productId, port);
+	/* several alike have one product text, but each its own number */
+	if ((record.count > 0) && !product[0])
+		(void)ConvertWCharToUtf8(record.product, product, size);
+	if ((record.count == 1) && !serial[0])
+		(void)ConvertWCharToUtf8(record.serial, serial, size);
+}
+#else
+void usb_choice_record(WINPR_ATTR_UNUSED uint16_t vendorId, WINPR_ATTR_UNUSED uint16_t productId,
+                       WINPR_ATTR_UNUSED uint8_t port, WINPR_ATTR_UNUSED char* product,
+                       WINPR_ATTR_UNUSED char* serial, WINPR_ATTR_UNUSED size_t size)
+{
+}
+#endif
+
+BOOL usb_choice_may_open(WINPR_ATTR_UNUSED uint8_t bus, WINPR_ATTR_UNUSED uint8_t addr,
+                         WINPR_ATTR_UNUSED uint16_t vendorId, WINPR_ATTR_UNUSED uint16_t productId,
+                         WINPR_ATTR_UNUSED uint8_t port)
+{
+#if defined(__linux__)
+	char path[64] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(path, sizeof(path) - 1, "/dev/bus/usb/%03u/%03u", bus, addr);
+	return access(path, R_OK | W_OK) == 0;
+#elif defined(_WIN32)
+	const RECORD record = record_of(vendorId, productId, port);
+	return (record.count > 0) && record.opens;
+#else
+	/* the Mac: any program may open what no driver has */
+	return TRUE;
+#endif
+}

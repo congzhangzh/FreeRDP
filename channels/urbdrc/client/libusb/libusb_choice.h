@@ -69,6 +69,18 @@ FREERDP_LOCAL BOOL usb_choice_settle_disk(const char* root, const char* port);
 FREERDP_LOCAL BOOL usb_choice_text(const char* root, const char* port, const char* what,
                                    char* buffer, size_t size);
 
+/* Windows' own record of a device: its product text, and the serial number where the text is surely
+ * this one's, each only where the caller has none yet. The device is not opened. Elsewhere it
+ * changes nothing */
+FREERDP_LOCAL void usb_choice_record(uint16_t vendorId, uint16_t productId, uint8_t port,
+                                     char* product, char* serial, size_t size);
+
+/* This user may open the device, as far as the system says it without a try. Linux: the rights of
+ * its node; Windows: it has a driver that lets a program have it (UsbDk needs none) */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL usb_choice_may_open(uint8_t bus, uint8_t addr, uint16_t vendorId,
+                                       uint16_t productId, uint8_t port);
+
 /* "Maker Product" without saying the maker twice, else its numbers */
 FREERDP_LOCAL void usb_choice_name(char* buffer, size_t size, const char* maker,
                                    const char* product, uint16_t vendorId, uint16_t productId);

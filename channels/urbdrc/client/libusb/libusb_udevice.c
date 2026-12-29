@@ -1951,8 +1951,12 @@ static int udev_get_hub_handle(URBDRC_PLUGIN* urbdrc, libusb_context* ctx, UDEVI
 	{
 		LIBUSB_DEVICE* dev = libusb_list[i];
 
-		if ((bus_number != libusb_get_bus_number(dev)) ||
-		    (1 != libusb_get_device_address(dev))) /* Root hub always first on bus. */
+		/* Root hub always first on bus. On Windows and the Mac another device can be: it is not
+		 * the user's choice, so it is not opened */
+		struct libusb_device_descriptor desc = WINPR_C_ARRAY_INIT;
+		if ((bus_number != libusb_get_bus_number(dev)) || (1 != libusb_get_device_address(dev)) ||
+		    (libusb_get_device_descriptor(dev, &desc) != LIBUSB_SUCCESS) ||
+		    (desc.bDeviceClass != LIBUSB_CLASS_HUB))
 			libusb_unref_device(dev);
 		else
 		{

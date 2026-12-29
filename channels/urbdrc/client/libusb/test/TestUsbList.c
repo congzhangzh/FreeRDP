@@ -29,6 +29,7 @@ typedef struct
 	uint16_t vendorId;
 	uint8_t cls; /* of its one interface */
 	BOOL driver; /* this computer uses it, as a Mac says it */
+	BOOL closed; /* this user may not open it */
 } PRETEND;
 
 #define BUS 250
@@ -114,6 +115,23 @@ static void pretend_close(WINPR_ATTR_UNUSED libusb_device_handle* handle)
 {
 }
 
+static BOOL usbdk; /* it gives no texts */
+
+static int pretend_get_device_string(WINPR_ATTR_UNUSED libusb_device* dev, unsigned what,
+                                     char* text, int size)
+{
+	text[0] = '\0';
+	return usbdk ? LIBUSB_ERROR_NOT_SUPPORTED : _snprintf(text, (size_t)size, "text %u", what + 1);
+}
+
+/* the name of every device here; an older libusb gives no texts without an open */
+#define SYSTEM_NAME "from the system"
+#if LIBUSB_API_VERSION >= 0x0100010C
+#define NAME "text 1 text 2"
+#else
+#define NAME SYSTEM_NAME
+#endif
+
 static int pretend_get_string_descriptor_ascii(WINPR_ATTR_UNUSED libusb_device_handle* handle,
                                                uint8_t index, unsigned char* text, int size)
 {
@@ -130,6 +148,7 @@ static int pretend_get_string_descriptor_ascii(WINPR_ATTR_UNUSED libusb_device_h
 #define libusb_free_config_descriptor pretend_free_config_descriptor
 #define libusb_open pretend_open
 #define libusb_close pretend_close
+#define libusb_get_device_string pretend_get_device_string
 #define libusb_get_string_descriptor_ascii pretend_get_string_descriptor_ascii
 
 /* ---- what the system says ---- */
@@ -137,6 +156,8 @@ static int pretend_get_string_descriptor_ascii(WINPR_ATTR_UNUSED libusb_device_h
 #define usb_choice_used_by_system pretend_used_by_system
 #define usb_choice_used_by_driver pretend_used_by_driver
 #define usb_choice_text pretend_text
+#define usb_choice_record pretend_record
+#define usb_choice_may_open pretend_may_open
 #define usb_choice_settle_disk pretend_settle_disk
 
 #include "../libusb_udevman.c"
@@ -163,6 +184,20 @@ BOOL usb_choice_text(WINPR_ATTR_UNUSED const char* root, WINPR_ATTR_UNUSED const
 {
 	buffer[0] = '\0';
 	return FALSE;
+}
+
+void usb_choice_record(WINPR_ATTR_UNUSED uint16_t vendorId, WINPR_ATTR_UNUSED uint16_t productId,
+                       WINPR_ATTR_UNUSED uint8_t port, char* product,
+                       WINPR_ATTR_UNUSED char* serial, size_t size)
+{
+	(void)_snprintf(product, size, "%s", SYSTEM_NAME);
+}
+
+BOOL usb_choice_may_open(WINPR_ATTR_UNUSED uint8_t bus, uint8_t addr,
+                         WINPR_ATTR_UNUSED uint16_t vendorId, WINPR_ATTR_UNUSED uint16_t productId,
+                         WINPR_ATTR_UNUSED uint8_t port)
+{
+	return !pretend[addr - 1].closed;
 }
 
 BOOL usb_choice_settle_disk(WINPR_ATTR_UNUSED const char* root, WINPR_ATTR_UNUSED const char* port)
@@ -215,7 +250,8 @@ const char* usb_interface_class_to_string(WINPR_ATTR_UNUSED uint8_t c_class)
 
 static URBDRC_PLUGIN plugin;
 static UDEVMAN manager;
-static char offered[1024]; /* "id name|" of every device the client was told of */
+static char offered[1024]; /* "id name|" of every device the client was told of, "-" for a "|" when
+                            * the user may not open it */
 
 static void note_devices(WINPR_ATTR_UNUSED UrbdrcClientContext* context,
                          const UrbdrcDevice* devices, size_t count)
@@ -225,7 +261,7 @@ static void note_devices(WINPR_ATTR_UNUSED UrbdrcClientContext* context,
 	{
 		(void)winpr_str_append(devices[i].id, offered, sizeof(offered), nullptr);
 		(void)winpr_str_append(devices[i].name, offered, sizeof(offered), " ");
-		(void)winpr_str_append("|", offered, sizeof(offered), nullptr);
+		(void)winpr_str_append(devices[i].allowed ? "|" : "-", offered, sizeof(offered), nullptr);
 	}
 }
 
@@ -259,8 +295,10 @@ static BOOL unplug_all(void)
 /* The Mac: what macOS uses, its startup disk too, is never offered, whichever look it is */
 static int test_used_by_driver(void)
 {
-	const PRETEND startup = { TRUE, 0x1111, LIBUSB_CLASS_MASS_STORAGE, TRUE };
-	const PRETEND box = { TRUE, 0x2222, LIBUSB_CLASS_VENDOR_SPEC, FALSE };
+	const PRETEND startup = {
+		.here = TRUE, .vendorId = 0x1111, .cls = LIBUSB_CLASS_MASS_STORAGE, .driver = TRUE
+	};
+	const PRETEND box = { .here = TRUE, .vendorId = 0x2222, .cls = LIBUSB_CLASS_VENDOR_SPEC };
 	CHECK(unplug_all());
 	pretend[0] = startup;
 	for (int i = 0; i < 4; i++)
@@ -270,7 +308,7 @@ static int test_used_by_driver(void)
 	/* another one is plugged in: only that one comes */
 	pretend[1] = box;
 	for (int i = 0; i < 4; i++)
-		CHECK(look_gives("250:002 text 1 text 2|"));
+		CHECK(look_gives("250:002 " NAME "|"));
 	CHECK(press(0) == ERROR_NOT_FOUND);
 
 	/* a driver takes one that was offered, and lets it go again */
@@ -279,9 +317,43 @@ static int test_used_by_driver(void)
 	CHECK(press(1) == ERROR_NOT_FOUND);
 	CHECK(taken == 0);
 	pretend[1].driver = FALSE;
-	CHECK(look_gives("250:002 text 1 text 2|"));
+	CHECK(look_gives("250:002 " NAME "|"));
 	(void)press(1);
 	CHECK(taken == 1);
+	return 0;
+}
+
+/* The list never opens a device, whatever is plugged in, may be opened or not, or has no texts */
+static int test_no_open(void)
+{
+	const PRETEND stick = { .here = TRUE, .vendorId = 0x1111, .cls = LIBUSB_CLASS_MASS_STORAGE };
+	const PRETEND box = {
+		.here = TRUE, .vendorId = 0x2222, .cls = LIBUSB_CLASS_VENDOR_SPEC, .closed = TRUE
+	};
+	for (int i = 0; i < 2; i++)
+	{
+		usbdk = i == 1;
+		manager.usbdk = usbdk;
+		CHECK(unplug_all());
+		pretend[0] = stick;
+		CHECK(look_gives(usbdk ? "250:001 " SYSTEM_NAME "|" : "250:001 " NAME "|"));
+		pretend[2] = box;
+		for (int j = 0; j < 4; j++)
+			CHECK(look_gives(usbdk ? "250:001 " SYSTEM_NAME "|250:003 " SYSTEM_NAME "|"
+			                       : "250:001 " NAME "|250:003 " NAME "-"));
+		if (!usbdk)
+			CHECK(press(2) == ERROR_ACCESS_DENIED);
+		CHECK((opened == 0) && (taken == 0));
+		(void)press(0);
+		CHECK((opened == 0) && (taken == 1));
+	}
+	usbdk = FALSE;
+	manager.usbdk = FALSE;
+
+	/* the rights come a moment after the device */
+	pretend[2].closed = FALSE;
+	CHECK(look_gives("250:001 " SYSTEM_NAME "|250:003 " SYSTEM_NAME "|"));
+	CHECK(opened == 0);
 	return 0;
 }
 
@@ -298,6 +370,8 @@ int TestUsbList(int argc, char* argv[])
 	int rc = (manager.devman_loading && manager.hotplug_vid_pids) ? 0 : -1;
 	if (rc == 0)
 		rc = test_used_by_driver();
+	if (rc == 0)
+		rc = test_no_open();
 	free(manager.list);
 	ArrayList_Free(manager.hotplug_vid_pids);
 	if (manager.devman_loading)
