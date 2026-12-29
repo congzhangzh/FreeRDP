@@ -66,6 +66,8 @@ bool SdlContext::panelState()
 	state.usb = freerdp_dynamic_channel_collection_find(settings, URBDRC_CHANNEL_NAME) != nullptr;
 	state.camera =
 	    freerdp_dynamic_channel_collection_find(settings, RDPECAM_CHANNEL_NAME) != nullptr;
+	state.sound = _devices.state(SdlDevices::Kind::Sound);
+	state.microphone = _devices.state(SdlDevices::Kind::Microphone);
 	state.live = sdl::topbar::shortPair(info.live);
 	state.key = _input.panelKeyName();
 
@@ -122,6 +124,20 @@ void SdlContext::panelPointer(bool ours)
 		WLog_Print(_log, WLOG_WARN, "panel: the pointer could not be changed");
 }
 
+/* any thread */
+void SdlContext::devicesChanged()
+{
+	_devicesChanged = true;
+	std::ignore = sdl_push_user_event(SDL_EVENT_USER_TOPBAR);
+}
+
+void SdlContext::panelSwitch(SdlDevices::Kind kind)
+{
+	if (!_devices.toggle(kind) && (kind == SdlDevices::Kind::Microphone))
+		topBarNote(sdl::panel::panelWord("The microphone can't be opened.", _barLang));
+	topBarRedraw();
+}
+
 bool SdlContext::panelSettle(const Panel::Result& result)
 {
 	bool rc = true;
@@ -165,6 +181,12 @@ bool SdlContext::panelSettle(const Panel::Result& result)
 			break;
 		case Action::Statistics:
 			click.action = sdl::topbar::Action::Info;
+			break;
+		case Action::Sound:
+			panelSwitch(SdlDevices::Kind::Sound);
+			break;
+		case Action::Microphone:
+			panelSwitch(SdlDevices::Kind::Microphone);
 			break;
 		default:
 			break;
@@ -316,8 +338,10 @@ void SdlContext::panelTick()
 {
 	panelFresh();
 	const bool changed = _panel->tick(SDL_GetTicks());
-	/* an open panel follows the session, drawn again only when it says something else */
-	if ((_panel->open() && panelState()) || changed)
+	/* an open panel follows the session, drawn again only when it says something else; so does
+	 * the button's mark of a microphone in use */
+	const bool devices = _devicesChanged.exchange(false);
+	if (((_panel->open() || devices) && panelState()) || changed)
 		topBarRedraw();
 	topBarSchedule();
 }

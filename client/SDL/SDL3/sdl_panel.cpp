@@ -57,13 +57,14 @@ struct SdlPanelPainter::Colours
 	SDL_Color onColour; /**< text on chosen and danger */
 	SDL_Color focus;
 	SDL_Color edge;
+	SDL_Color recording;
 };
 
 const SdlPanelPainter::Colours SdlPanelPainter::colours = {
 	{ 0x1C, 0x1F, 0x24, 0xF4 }, { 0xF2, 0xF2, 0xF4, 0xFF }, { 0x9D, 0xA6, 0xB4, 0xFF },
 	{ 0x80, 0x86, 0x90, 0xFF }, { 0xFF, 0xFF, 0xFF, 0x18 }, { 0xFF, 0xFF, 0xFF, 0x22 },
 	{ 0x1F, 0x5F, 0xB0, 0xFF }, { 0xB3, 0x26, 0x26, 0xFF }, { 0xFF, 0xFF, 0xFF, 0xFF },
-	{ 0x6A, 0xB8, 0xFF, 0xFF }, { 0xFF, 0xFF, 0xFF, 0x50 }
+	{ 0x6A, 0xB8, 0xFF, 0xFF }, { 0xFF, 0xFF, 0xFF, 0x50 }, { 0xFF, 0x3B, 0x30, 0xFF }
 };
 
 SdlPanelPainter::SdlPanelPainter(SDL_Renderer* renderer)
@@ -259,6 +260,12 @@ void SdlPanelPainter::drawButton(const sdl::panel::Panel& panel, const Colours& 
 			                     std::round(r.y + ((r.h - h) / 2.0F) + at), w, h };
 		std::ignore = SDL_RenderFillRect(_renderer, &line);
 	}
+	/* this computer's microphone is open: never drawn faint */
+	if (panel.recording())
+	{
+		const float dot = std::round(r.w * 0.30F);
+		round({ r.x + r.w - dot, r.y, dot, dot }, dot / 2.0F, colours.recording);
+	}
 }
 
 void SdlPanelPainter::drawCells(const sdl::panel::Panel& panel, const Colours& colours)
@@ -344,7 +351,8 @@ void SdlPanelPainter::logPlaces(const sdl::panel::Panel& panel)
 		       std::to_string(static_cast<int>(r.y + (r.h / 2.0F)));
 	};
 	std::string now = "button " + std::string(panel.hidden() ? "hidden" : "at ") +
-	                  (panel.hidden() ? "" : middle(panel.button())) + "\n";
+	                  (panel.hidden() ? "" : middle(panel.button())) +
+	                  (panel.recording() ? " recording" : "") + "\n";
 	for (const auto& cell : panel.cells())
 	{
 		if (cell.kind != Kind::Press)

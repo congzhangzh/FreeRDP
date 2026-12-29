@@ -292,6 +292,8 @@ void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
 #endif
 	}
 #endif
+	else
+		sdl->getDevices().connected(e->name, e->pInterface);
 
 	freerdp_client_OnChannelConnectedEventHandler(context, e);
 #if defined(CHANNEL_ASTATS_CLIENT)
@@ -366,6 +368,8 @@ void sdl_OnChannelDisconnectedEventHandler(void* context, const ChannelDisconnec
 #endif
 	}
 #endif
+	else
+		sdl->getDevices().disconnected(e->pInterface);
 
 	freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }

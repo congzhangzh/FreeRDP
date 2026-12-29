@@ -162,7 +162,8 @@ static const char* topBarHelp()
 	if (sdl::panel::replacesTopBar)
 		return "The round button at the edge of the session window. It opens a panel over the "
 		       "picture: full screen, Ctrl+Alt+Del, disconnect (asked once), the server's screens "
-		       "to pick, fit or actual size, how the connection runs, USB and camera; Ctrl+Alt+0 "
+		       "to pick, fit or actual size, how the connection runs, sound and microphone on or "
+		       "off, USB and camera; Ctrl+Alt+0 "
 		       "(the left Alt) opens it too. The button can be dragged along both side edges. "
 		       "on: the button. off: it is hidden, the key works. pin: it never fades. left or "
 		       "right: the edge, e.g. pin,left.";
@@ -179,7 +180,7 @@ static const char* topBarHelp()
 SdlContext::SdlContext(rdpContext* context)
     : _context(context), _log(WLog_Get(CLIENT_TAG("SDL"))), _cursor(nullptr, sdl_Pointer_FreeCopy),
       _rdpThreadRunning(false), _primary(nullptr, SDL_DestroySurface), _disp(this), _input(this),
-      _clip(this), _rail(this), _dialog(_log)
+      _clip(this), _devices(this), _rail(this), _dialog(_log)
 {
 #if defined(SDL_PLATFORM_IOS)
 	/* no dialog window on an iPhone or iPad: its words show in the session's note */
@@ -196,6 +197,7 @@ SdlContext::SdlContext(rdpContext* context)
 	WINPR_ASSERT(instance);
 
 	instance->PreConnect = preConnect;
+	instance->LoadChannels = loadChannels;
 	instance->PostConnect = postConnect;
 	instance->PostDisconnect = postDisconnect;
 	instance->PostFinalDisconnect = postFinalDisconnect;
@@ -474,6 +476,12 @@ BOOL SdlContext::networkCharacteristics(rdpAutoDetect* autodetect,
 
 /* Called before a connection is established.
  * Set all configuration options to support and load channels here. */
+BOOL SdlContext::loadChannels(freerdp* instance)
+{
+	WINPR_ASSERT(instance);
+	return get_context(instance->context)->_devices.load(instance) ? TRUE : FALSE;
+}
+
 BOOL SdlContext::preConnect(freerdp* instance)
 {
 	WINPR_ASSERT(instance);
@@ -4029,6 +4037,11 @@ sdlDispContext& SdlContext::getDisplayChannelContext()
 sdlInput& SdlContext::getInputChannelContext()
 {
 	return _input;
+}
+
+SdlDevices& SdlContext::getDevices()
+{
+	return _devices;
 }
 
 sdlClip& SdlContext::getClipboardChannelContext()

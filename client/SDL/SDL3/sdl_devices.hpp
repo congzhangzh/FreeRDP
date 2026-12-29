@@ -1,0 +1,86 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * SDL Client: this computer's sound and microphone, switched during a session
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <freerdp/freerdp.h>
+#include <freerdp/client/audin.h>
+#include <freerdp/client/rdpsnd.h>
+
+#include "sdl_panel_model.hpp"
+#include "sdl_types.hpp"
+
+/* What the panel's switches turn. The channels of what the user did not choose are loaded too, but
+ * switched off, and the login still says that this client has no sound or no microphone: a server
+ * that goes by the login (Windows) stays as it was and the switch says "From the next connection";
+ * one that offers the channel anyway (the shadow server) can be switched on at once. A switch
+ * keeps its place over a reconnect. Where there is no panel nothing of this happens. */
+class SdlDevices
+{
+  public:
+	enum class Kind : size_t
+	{
+		Sound,
+		Microphone
+	};
+
+	explicit SdlDevices(SdlContext* sdl);
+	SdlDevices(const SdlDevices& other) = delete;
+	SdlDevices(SdlDevices&& other) = delete;
+	~SdlDevices() = default;
+
+	SdlDevices& operator=(const SdlDevices& other) = delete;
+	SdlDevices& operator=(SdlDevices&& other) = delete;
+
+	/** The instance's LoadChannels */
+	[[nodiscard]] bool load(freerdp* instance);
+	/** A channel came or went, its thread */
+	void connected(const char* name, void* iface);
+	void disconnected(void* iface);
+
+	/** Any thread */
+	[[nodiscard]] sdl::panel::Device state(Kind kind) const;
+	/** SDL's thread. @return false when the device can't be used: it is off then */
+	[[nodiscard]] bool toggle(Kind kind);
+
+  private:
+	static void soundOffered(RdpsndClientContext* context);
+	static void microphoneUsed(AudinClientContext* context, BOOL recording);
+	[[nodiscard]] bool turn(Kind kind, bool on);
+
+	struct Switch
+	{
+		std::atomic<bool> on = false;
+		std::atomic<bool> live = false;
+		std::atomic<bool> used = false;
+	};
+	[[nodiscard]] Switch& at(Kind kind);
+
+	SdlContext* _sdl = nullptr;
+	bool _known = false; /**< what the user chose for the first connection was read */
+	std::array<Switch, 2> _switches;
+	std::mutex _mutex; /**< the channels' interfaces; not taken by what they call */
+	std::vector<RdpsndClientContext*> _sounds; /**< the static channel's and the dynamic one's */
+	AudinClientContext* _microphone = nullptr;
+};

@@ -90,7 +90,9 @@ namespace sdl::panel
 		Screen,     /**< Cell::value: the screen's number, 0 = all */
 		View,       /**< Cell::value: 1 = fit, 0 = actual size */
 		Statistics,
-		Side, /**< Cell::value: 0 = right, 1 = left */
+		Sound,      /**< on <-> off */
+		Microphone, /**< on <-> off */
+		Side,       /**< Cell::value: 0 = right, 1 = left */
 		Hide
 	};
 
@@ -122,6 +124,14 @@ namespace sdl::panel
 		bool enabled = true;
 	};
 
+	/** A device of this computer the session may use */
+	struct Device
+	{
+		bool on = false;
+		bool live = false; /**< the switch works now, else from the next connection */
+		bool used = false; /**< this computer's device is open: it records */
+	};
+
 	/** The client's state the panel shows */
 	struct State
 	{
@@ -134,6 +144,8 @@ namespace sdl::panel
 		bool canView = true; /**< fit and actual size can be chosen now */
 		std::string live;    /**< how the connection runs, empty before the first picture */
 		bool statistics = false;
+		std::optional<Device> sound; /**< no row without it */
+		std::optional<Device> microphone;
 		bool usb = false;
 		bool camera = false;
 		std::string key; /**< "Ctrl+Alt+0", empty when it is switched off */
@@ -215,6 +227,8 @@ namespace sdl::panel
 		[[nodiscard]] bool covers(float x, float y) const;
 		[[nodiscard]] bool open() const;
 		[[nodiscard]] bool faded() const;
+		/** The microphone is open: a red dot on the button, which does not fade then */
+		[[nodiscard]] bool recording() const;
 		/** It can't be pressed now: faded, whatever else is true */
 		void setBlocked(bool blocked);
 		[[nodiscard]] bool asking() const;

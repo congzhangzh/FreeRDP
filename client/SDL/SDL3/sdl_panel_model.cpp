@@ -75,6 +75,14 @@ namespace sdl::panel
 				{ "Actual size", { "实际大小", "原寸", "Taille réelle" } },
 				{ "Connection", { "连接", "接続", "Connexion" } },
 				{ "Live statistics", { "实时统计", "リアルタイム統計", "Statistiques en direct" } },
+				{ "Sound", { "声音", "サウンド", "Son" } },
+				{ "Remote sound", { "远程声音", "リモートの音声", "Son distant" } },
+				{ "Microphone", { "麦克风", "マイク", "Microphone" } },
+				{ "From the next connection",
+				  { "下次连接时生效", "次回の接続から", "À la prochaine connexion" } },
+				{ "The microphone can't be opened.",
+				  { "无法打开麦克风。", "マイクを開けません。",
+				    "Impossible d'ouvrir le microphone." } },
 				{ "Devices", { "设备", "デバイス", "Appareils" } },
 				{ "Camera", { "摄像头", "カメラ", "Caméra" } },
 				{ "On", { "开", "オン", "Activé" } },
@@ -242,7 +250,14 @@ namespace sdl::panel
 			return std::tie(s.lang, s.fullscreen, s.watchOnly, s.allScreens, s.fit, s.canView,
 			                s.live, s.statistics, s.usb, s.camera, s.key, s.keyboard, s.pointer);
 		};
+		const auto sameDevice = [](const std::optional<Device>& a, const std::optional<Device>& b)
+		{
+			return (a.has_value() == b.has_value()) &&
+			       (!a || ((a->on == b->on) && (a->live == b->live) && (a->used == b->used)));
+		};
 		const bool same = (values(state) == values(_state)) &&
+		                  sameDevice(state.sound, _state.sound) &&
+		                  sameDevice(state.microphone, _state.microphone) &&
 		                  std::equal(state.screens.begin(), state.screens.end(),
 		                             _state.screens.begin(), _state.screens.end(),
 		                             [](const Screen& a, const Screen& b)
@@ -443,6 +458,23 @@ namespace sdl::panel
 		auto statistics = pressed(Action::Statistics, 0, _state.statistics);
 		statistics.state = onOff(_state.statistics);
 		whole(std::move(statistics), panelWord("Live statistics", lang));
+
+		const auto device = [&](Action action, const char* name, const std::optional<Device>& what)
+		{
+			if (!what)
+				return;
+			auto cell = pressed(action, 0, what->on, what->live);
+			cell.state = onOff(what->on);
+			whole(std::move(cell), panelWord(name, lang));
+			if (!what->live && !what->on)
+				words(panelWord("From the next connection", lang));
+		};
+		if (_state.sound || _state.microphone)
+		{
+			heading("Sound");
+			device(Action::Sound, "Remote sound", _state.sound);
+			device(Action::Microphone, "Microphone", _state.microphone);
+		}
 
 		heading("Devices");
 		words(named("USB", onOff(_state.usb), lang));
@@ -777,7 +809,8 @@ namespace sdl::panel
 	bool Panel::tick(uint64_t now)
 	{
 		bool redraw = false;
-		if (!_pinned && !_open && !_near && !_grip && reached(_brightAt, now, brightMs))
+		if (!_pinned && !_open && !_near && !_grip && !recording() &&
+		    reached(_brightAt, now, brightMs))
 		{
 			_brightAt.reset();
 			redraw = !_kept.hidden;
@@ -804,7 +837,7 @@ namespace sdl::panel
 			if (since && (!next || (*since + wait < *next)))
 				next = *since + wait;
 		};
-		if (!_pinned && !_open && !_near && !_grip && !_kept.hidden)
+		if (!_pinned && !_open && !_near && !_grip && !recording() && !_kept.hidden)
 			earliest(_brightAt, brightMs);
 		earliest(_askedAt, confirmMs);
 		earliest(_noteAt, _noteFor);
@@ -813,7 +846,12 @@ namespace sdl::panel
 
 	bool Panel::faded() const
 	{
-		return _blocked || (!_pinned && !_open && !_near && !_grip && !_brightAt);
+		return _blocked || (!_pinned && !_open && !_near && !_grip && !recording() && !_brightAt);
+	}
+
+	bool Panel::recording() const
+	{
+		return _state.microphone && _state.microphone->used;
 	}
 
 	void Panel::setBlocked(bool blocked)

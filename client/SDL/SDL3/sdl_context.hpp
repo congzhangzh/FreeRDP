@@ -41,6 +41,7 @@
 #include "sdl_gpu_video.hpp"
 #include "sdl_disp.hpp"
 #include "sdl_clip.hpp"
+#include "sdl_devices.hpp"
 #include "sdl_input.hpp"
 #include "sdl_rail.hpp"
 #include "sdl_overlay.hpp"
@@ -338,6 +339,9 @@ class SdlContext
 	[[nodiscard]] sdlDispContext& getDisplayChannelContext();
 	[[nodiscard]] sdlInput& getInputChannelContext();
 	[[nodiscard]] sdlClip& getClipboardChannelContext();
+	[[nodiscard]] SdlDevices& getDevices();
+	/** Any thread: a device's switch or its use changed */
+	void devicesChanged();
 	[[nodiscard]] SdlRail& getRailChannelContext();
 	[[nodiscard]] SdlOverlay& getOverlay();
 	/** Fingers as a mouse, for a server without the touch channel */
@@ -482,6 +486,7 @@ class SdlContext
 	 * /sdl-hidpi:scale:N) */
 	[[nodiscard]] sdl::hidpi::Mapping mapping(const SdlWindow& window) const;
 
+	[[nodiscard]] static BOOL loadChannels(freerdp* instance);
 	[[nodiscard]] static BOOL preConnect(freerdp* instance);
 	[[nodiscard]] static BOOL networkCharacteristics(rdpAutoDetect* autodetect,
 	                                                 RDP_TRANSPORT_TYPE transport,
@@ -683,6 +688,7 @@ class SdlContext
 	uint64_t _fingerDue = 0; /* the gestures' timer, 0 for none */
 	std::set<SDL_FingerID> _channelFingers; /* down in the touch channel */
 	sdlClip _clip;
+	SdlDevices _devices;
 	SdlRail _rail;
 
 	SdlConnectionDialogWrapper _dialog;
@@ -777,11 +783,12 @@ class SdlContext
 	/* the round button in the bar's place, in the window _topBarWindow */
 	std::unique_ptr<sdl::panel::Panel> _panel;
 	std::optional<sdl::topbar::Option> _topBarOption; /**< /sdl-topbar, when given */
-	std::atomic<uint32_t> _sessions = 0;    /**< counts each session made or lost, any thread */
-	uint32_t _panelSession = 0;             /**< the one the panel knows */
-	bool _panelInput = false;               /**< the input knows the panel as open */
-	bool _panelCursor = false;              /**< this computer's arrow is shown over it */
-	SDL_FPoint _panelAt = { -1.0F, -1.0F }; /**< the pointer in the button's window */
+	std::atomic<uint32_t> _sessions = 0;       /**< counts each session made or lost, any thread */
+	uint32_t _panelSession = 0;                /**< the one the panel knows */
+	std::atomic<bool> _devicesChanged = false; /**< the button's mark may differ */
+	bool _panelInput = false;                  /**< the input knows the panel as open */
+	bool _panelCursor = false;                 /**< this computer's arrow is shown over it */
+	SDL_FPoint _panelAt = { -1.0F, -1.0F };    /**< the pointer in the button's window */
 	void sessionChanged();
 	void panelCreate();
 	/** @return true when it says something else than before */
@@ -790,6 +797,7 @@ class SdlContext
 	 * press chose runs. @return false when that failed */
 	[[nodiscard]] bool panelSettle(const sdl::panel::Panel::Result& result);
 	void panelPointer(bool ours);
+	void panelSwitch(SdlDevices::Kind kind);
 	[[nodiscard]] bool panelMotion(SDL_WindowID id, float x, float y);
 	[[nodiscard]] bool panelButton(const SDL_MouseButtonEvent& ev);
 	[[nodiscard]] bool panelWheel(const SDL_MouseWheelEvent& ev);

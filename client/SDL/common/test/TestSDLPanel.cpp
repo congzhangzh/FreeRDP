@@ -13,6 +13,7 @@
 using sdl::panel::Action;
 using sdl::panel::Cell;
 using sdl::panel::Change;
+using sdl::panel::Device;
 using sdl::panel::Frame;
 using sdl::panel::Kept;
 using sdl::panel::Key;
@@ -280,6 +281,51 @@ static int checkRows()
 	CHECK(!find(panel, Action::Hide)->enabled && says(panel, "Key: Off"));
 	std::ignore = press(panel, find(panel, Action::Hide)->rect, 5);
 	CHECK(!panel.hidden());
+	return 0;
+}
+
+/* sound and microphone: a row each, only where the client can switch them */
+static int checkDevices()
+{
+	Panel panel;
+	panel.toggle(0);
+	auto state = twoScreens();
+	lay(panel, state);
+	CHECK(!find(panel, Action::Sound) && !find(panel, Action::Microphone) && !says(panel, "Sound"));
+
+	state.sound = Device{ true, true, false };
+	state.microphone = Device{ false, true, false };
+	lay(panel, state);
+	CHECK(says(panel, "Sound") && !says(panel, "From the next connection"));
+	CHECK(find(panel, Action::Sound)->on && (find(panel, Action::Sound)->state == "On"));
+	CHECK(!find(panel, Action::Microphone)->on);
+	CHECK(find(panel, Action::Microphone)->state == "Off");
+	/* it works at once, and the panel stays */
+	auto r = press(panel, find(panel, Action::Microphone)->rect, 10);
+	CHECK(r.taken && (r.action == Action::Microphone) && panel.open());
+	r = press(panel, find(panel, Action::Sound)->rect, 20);
+	CHECK((r.action == Action::Sound) && panel.open());
+
+	/* a server that can't do it now: grey, never silent */
+	state.microphone->live = false;
+	CHECK(panel.setState(state));
+	CHECK(!panel.setState(state));
+	panel.layout(measure);
+	CHECK(!find(panel, Action::Microphone)->enabled && says(panel, "From the next connection"));
+	CHECK(press(panel, find(panel, Action::Microphone)->rect, 30).action == Action::None);
+
+	/* while it records the button is marked and does not fade */
+	panel.close(100);
+	CHECK(!panel.recording() && panel.tick(3100) && panel.faded());
+	state.microphone = Device{ true, true, true };
+	CHECK(panel.setState(state) && panel.recording() && !panel.faded());
+	CHECK(!panel.wake(4000) && !panel.deadline() && !panel.tick(9000) && !panel.faded());
+	state.microphone->used = false;
+	CHECK(panel.setState(state) && !panel.faded() && panel.tick(9001) && panel.faded());
+
+	CHECK(sdl::panel::panelWord("Microphone", Lang::Zh) == "麦克风");
+	CHECK(sdl::panel::panelWord("From the next connection", Lang::Fr) ==
+	      "À la prochaine connexion");
 	return 0;
 }
 
@@ -636,8 +682,8 @@ int TestSDLPanel(int argc, char* argv[])
 	(void)argc;
 	(void)argv;
 	for (const auto check :
-	     { checkButtonPlace, checkFades, checkDrag, checkRows, checkPresses, checkHideAndSide,
-	       checkKeys, checkFits, checkScroll, checkPhone, checkKept, checkWords })
+	     { checkButtonPlace, checkFades, checkDrag, checkRows, checkDevices, checkPresses,
+	       checkHideAndSide, checkKeys, checkFits, checkScroll, checkPhone, checkKept, checkWords })
 	{
 		if (const int rc = check())
 			return rc;
