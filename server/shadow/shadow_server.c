@@ -253,6 +253,30 @@ static BOOL shadow_server_parse_u32(const char* text, UINT32 min, UINT32 max, UI
 	return TRUE;
 }
 
+/* /free-memory-after: minutes, up to a week, or seconds with an s behind them; 0 is never */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_parse_idle(const char* text, UINT32* seconds)
+{
+	const UINT32 week = 7 * 24 * 60;
+	const size_t length = text ? strlen(text) : 0;
+	/* strtoull takes a sign and blanks */
+	if ((length == 0) || (text[0] < '0') || (text[0] > '9'))
+		return FALSE;
+	if (text[length - 1] == 's')
+	{
+		char digits[16] = WINPR_C_ARRAY_INIT;
+		if (length > sizeof(digits))
+			return FALSE;
+		memcpy(digits, text, length - 1);
+		return shadow_server_parse_u32(digits, 0, week * 60, seconds);
+	}
+	UINT32 minutes = 0;
+	if (!shadow_server_parse_u32(text, 0, week, &minutes))
+		return FALSE;
+	*seconds = minutes * 60;
+	return TRUE;
+}
+
 /* The text after prefix, or nullptr when text does not start with it */
 WINPR_ATTR_NODISCARD
 static const char* shadow_server_after(const char* text, const char* prefix)
@@ -1206,6 +1230,11 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 				return fail_at(arg, COMMAND_LINE_ERROR);
 			server->maxFrameRate = rate;
 			server->h264FrameRate = rate;
+		}
+		CommandLineSwitchCase(arg, "free-memory-after")
+		{
+			if (!shadow_server_parse_idle(arg->Value, &server->freeMemoryAfter))
+				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
 		CommandLineSwitchCase(arg, "gfx-progressive")
 		{

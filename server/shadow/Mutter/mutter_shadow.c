@@ -165,6 +165,9 @@ static BOOL mutter_virtual_size(UINT32* width, UINT32* height)
 #define MUTTER_MSG_UNLOCK 0x10006
 #define MUTTER_MSG_LAYOUT 0x10007
 #define MUTTER_MSG_RELOCK 0x10008
+/* a client came while the picture's memory was given back: it wakes the thread
+ * (mutter_memory_check) */
+#define MUTTER_MSG_RETURN 0x10009
 
 /* GNOME's layout waits this long for the outputs' streams at most */
 #define MUTTER_LAYOUT_WAIT_MS 5000
@@ -1508,6 +1511,8 @@ static BOOL mutter_back_ready(mutterShadowSubsystem* mutter, const rdpShadowSurf
 	return TRUE;
 }
 
+static void mutter_memory_returned(mutterShadowSubsystem* mutter, mutterOutput* output);
+
 /* A capture's cost at DEBUG under shadow.frames (where the client's "encode timing" is): the
  * PipeWire buffers taken, their copy into the back frame, the compare for damage Mutter did not
  * tell (FREERDP_SHADOW_MUTTER_DAMAGE_CHECK), the wait for the clients to take the frame before (not
@@ -1651,6 +1656,8 @@ static void mutter_on_process(void* data)
 
 	if (!painted)
 		return;
+	if (output->returning)
+		mutter_memory_returned(mutter, output);
 
 	/* Not under the clients list lock: the frame update waits until every client has encoded
 	 * the frame (an AV2 frame takes 40 to 120 ms, a key frame up to 800 ms), and the sound
@@ -1718,6 +1725,10 @@ static void mutter_on_process(void* data)
 /* a client that connects waits so long for it: a GNOME that does not hang answers in a few ms */
 #define MUTTER_CONNECT_CONFIRM_MS 200
 
+/* the streams connected again after their memory was given back: the clients' mouse waits so long
+ * for the first pictures at most */
+#define MUTTER_RETURN_MAX_MS 2000
+
 static void mutter_release_pointer_buttons(mutterShadowSubsystem* mutter);
 #if defined(WITH_LIBEI_PING)
 static BOOL mutter_release_waits(const mutterRelease* release);
@@ -1757,7 +1768,7 @@ static BOOL mutter_pointer_hold_buttons(mutterShadowSubsystem* mutter)
 static DWORD mutter_whole_frame_timeout(const mutterOutput* output, DWORD timeout)
 {
 	WINPR_ASSERT(output);
-	if (output->wholeFrameResumeAt || output->gapPending)
+	if (output->wholeFrameResumeAt || output->gapPending || output->returning)
 		return MIN(timeout, 20);
 	return timeout;
 }
@@ -1782,6 +1793,14 @@ static void mutter_whole_frame_check(mutterOutput* output)
 		if (output->stream && (pw_stream_set_active(output->stream, true) < 0))
 			WLog_WARN(TAG, "output %" PRIu32 ": the stream does not stream again", output->index);
 		return;
+	}
+	/* A stream that came back streams, and its first picture, the only whole one, was lost: GNOME
+	 * recorded it before this end could take it. The new stream's numbers show no gap for that. */
+	if (output->returning && !output->gapPending && output->streamingAt &&
+	    (now - output->streamingAt >= MUTTER_GAP_WAIT_MS))
+	{
+		output->gapPending = TRUE;
+		output->gapAt = output->streamingAt;
 	}
 	if (output->wholeFrameWaits && !output->gapPending)
 	{
@@ -1814,11 +1833,17 @@ static void mutter_whole_frame_check(mutterOutput* output)
 
 	output->gapPending = FALSE;
 	output->wholeFrameAt = now;
-	WLog_INFO(TAG,
-	          "output %" PRIu32 ": frames Mutter recorded were lost (%" PRIu64 " to %" PRIu64
-	          ") and no picture came after them: asking Mutter for a whole frame%s",
-	          output->index, output->gapFrom, output->gapTo,
-	          output->wholeFrameWaits ? " (it waited for the mouse buttons to be up)" : "");
+	if (output->returning)
+		WLog_INFO(TAG,
+		          "output %" PRIu32 ": the first picture after the memory was given back did not "
+		          "come: asking Mutter for a whole frame",
+		          output->index);
+	else
+		WLog_INFO(TAG,
+		          "output %" PRIu32 ": frames Mutter recorded were lost (%" PRIu64 " to %" PRIu64
+		          ") and no picture came after them: asking Mutter for a whole frame%s",
+		          output->index, output->gapFrom, output->gapTo,
+		          output->wholeFrameWaits ? " (it waited for the mouse buttons to be up)" : "");
 	output->wholeFrameWaits = FALSE;
 	if (pw_stream_set_active(output->stream, false) < 0)
 	{
@@ -1831,10 +1856,13 @@ static void mutter_whole_frame_check(mutterOutput* output)
 	output->wholeFrameResumeAt = now + MUTTER_WHOLE_FRAME_PAUSE_MS;
 }
 
-static void mutter_on_state_changed(WINPR_ATTR_UNUSED void* data,
-                                    WINPR_ATTR_UNUSED enum pw_stream_state old,
+static void mutter_on_state_changed(void* data, WINPR_ATTR_UNUSED enum pw_stream_state old,
                                     enum pw_stream_state state, const char* error)
 {
+	mutterOutput* output = (mutterOutput*)data;
+	WINPR_ASSERT(output);
+
+	output->streamingAt = (state == PW_STREAM_STATE_STREAMING) ? GetTickCount64() : 0;
 	WLog_DBG(TAG, "stream %s%s%s", pw_stream_state_as_string(state), error ? ": " : "",
 	         error ? error : "");
 }
@@ -3416,6 +3444,7 @@ static void mutter_input_lock(mutterShadowSubsystem* mutter, BOOL mouse, BOOL pr
 		const UINT64 now = GetTickCount64();
 		if ((press && (now < mutter->inputRenewUntil)) ||
 		    (mouse && (now < mutter->pointerReplaceUntil)) ||
+		    (mouse && (now < mutter->returnUntil)) ||
 		    (mouse && press && (now < mutter->pointerPressUntil)))
 		{
 			LeaveCriticalSection(&mutter->eiLock);
@@ -3762,9 +3791,33 @@ static int mutter_shadow_pam_authenticate(WINPR_ATTR_UNUSED rdpShadowSubsystem* 
 /* the subsystem                                                             */
 /* ------------------------------------------------------------------------ */
 
+/* an output's first picture after its memory was given back is still to come */
+WINPR_ATTR_NODISCARD
+static BOOL mutter_memory_returning(const mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	for (UINT32 i = 0; i < mutter->outputCount; i++)
+	{
+		if (mutter->outputs[i].used && mutter->outputs[i].returning)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 static void mutter_shadow_refresh(mutterShadowSubsystem* mutter)
 {
 	WINPR_ASSERT(mutter);
+
+	/* The surface has the picture of the day the memory was given back, a whole new one is on its
+	 * way. And this thread would wait until the client took the old one, while the client's thread
+	 * may wait for the new pointer, that is for this one (mutter_input_lock). */
+	if (mutter->memoryFree || mutter_memory_returning(mutter))
+	{
+		mutter->refreshWaits = TRUE;
+		return;
+	}
+	mutter->refreshWaits = FALSE;
 
 	/* the next frame goes out whole; Mutter sends one when asked for nothing
 	 * else only once something changes, so ask the clients' surface again */
@@ -4744,7 +4797,8 @@ static void mutter_shadow_process_message(mutterShadowSubsystem* mutter, wMessag
 			break;
 
 		case MUTTER_MSG_INPUT_GONE:
-			/* only wakes the thread: mutter_input_check does the work */
+		case MUTTER_MSG_RETURN:
+			/* only wakes the thread: mutter_input_check and mutter_memory_check do the work */
 			break;
 
 		case MUTTER_MSG_UNLOCK:
@@ -5105,6 +5159,158 @@ static void mutter_reconnect(mutterShadowSubsystem* mutter, mutterOutput* output
 	          output->nodeId);
 }
 
+/* ------------------------------------------------------------------------ */
+/* the picture's memory while nobody is connected (/free-memory-after)        */
+/* ------------------------------------------------------------------------ */
+
+/* Subsystem thread, nobody is connected. PipeWire's buffers (up to 16 whole pictures for each
+ * output) are shared by GNOME and this server, and go on both sides with our end of the stream.
+ * GNOME's screen cast session, its node and with it the virtual monitor with its windows stay, and
+ * so do the keyboard, the mouse and the sound: never end the session for this. FALSE: a client
+ * came meanwhile. */
+WINPR_ATTR_NODISCARD
+static BOOL mutter_memory_free(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	/* A client counts itself first and looks at memoryFree then (mutter_shadow_client_connect):
+	 * either it is seen here, or it sees this and holds its mouse. */
+	EnterCriticalSection(&mutter->eiLock);
+	const BOOL idle = InterlockedCompareExchange(&mutter->clients, 0, 0) == 0;
+	if (idle)
+		mutter->memoryFree = TRUE;
+	LeaveCriticalSection(&mutter->eiLock);
+	if (!idle)
+		return FALSE;
+
+	for (UINT32 i = 0; i < mutter->outputCount; i++)
+	{
+		mutterOutput* output = &mutter->outputs[i];
+		if (output->stream)
+			pw_stream_destroy(output->stream);
+		output->stream = nullptr;
+		/* the next stream counts its buffers anew */
+		output->haveSeq = FALSE;
+		output->gapPending = FALSE;
+		output->wholeFrameResumeAt = 0;
+		output->wholeFrameWaits = FALSE;
+		output->returning = FALSE;
+	}
+	/* the staged picture (mutter_back_ready makes a new one); each staged change is in the surface
+	 */
+	free(mutter->back);
+	mutter->back = nullptr;
+	WLog_INFO(TAG,
+	          "nobody was connected for %" PRIu32 " s: the picture's memory is given back, the "
+	          "desktop goes on",
+	          mutter->common.server->freeMemoryAfter);
+	return TRUE;
+}
+
+/* Subsystem thread: a client is there, or comes. Its size or its layout was taken first
+ * (mutter_output_resize keeps them for this), so the streams ask for them at once. */
+static void mutter_memory_return(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	EnterCriticalSection(&mutter->eiLock);
+	mutter->memoryFree = FALSE;
+	LeaveCriticalSection(&mutter->eiLock);
+
+	BOOL any = FALSE;
+	for (UINT32 i = 0; i < mutter->outputCount; i++)
+	{
+		mutterOutput* output = &mutter->outputs[i];
+		/* one without a node gets its stream once GNOME has made it (mutter_reconnect) */
+		if (!output->used || !output->haveNode)
+			continue;
+		mutter_reconnect(mutter, output);
+		if (mutter->closed)
+			return;
+		output->returning = TRUE;
+		any = TRUE;
+	}
+	if (!any)
+	{
+		EnterCriticalSection(&mutter->eiLock);
+		mutter->returnUntil = 0;
+		LeaveCriticalSection(&mutter->eiLock);
+	}
+	WLog_INFO(TAG, "a client comes: the picture's memory is taken again");
+}
+
+/* Subsystem thread: the first picture of an output that came back. GNOME replaces the libei pointer
+ * when a stream streams again, before it records a picture of it. So with the last output's first
+ * picture the new pointer is there or on its way, and what is clicked now goes to that one. */
+static void mutter_memory_returned(mutterShadowSubsystem* mutter, mutterOutput* output)
+{
+	WINPR_ASSERT(mutter);
+	WINPR_ASSERT(output);
+
+	output->returning = FALSE;
+	if (mutter_memory_returning(mutter))
+		return;
+
+	const UINT64 now = GetTickCount64();
+	EnterCriticalSection(&mutter->eiLock);
+	if (mutter->ei && !mutter->inputGone && !mutter->inputRenew)
+	{
+		mutter_process_ei_events(mutter);
+		if (!mutter->pointerReady)
+			mutter->pointerReplaceUntil = now + MUTTER_POINTER_REPLACE_MAX_MS;
+	}
+	mutter->returnUntil = 0;
+	LeaveCriticalSection(&mutter->eiLock);
+	WLog_INFO(TAG, "the picture is back");
+}
+
+/* Subsystem thread, each round: is it time to give the memory back, or to take it again? */
+static void mutter_memory_check(mutterShadowSubsystem* mutter)
+{
+	WINPR_ASSERT(mutter);
+
+	const rdpShadowServer* server = mutter->common.server;
+	if (!server || (server->freeMemoryAfter == 0))
+		return;
+
+	const UINT64 now = GetTickCount64();
+	if (InterlockedCompareExchange(&mutter->clients, 0, 0) > 0)
+	{
+		mutter->idleSince = 0;
+		if (mutter->memoryFree)
+			mutter_memory_return(mutter);
+		if (mutter_memory_returning(mutter))
+		{
+			if (now < mutter->returnUntil)
+				return;
+			WLog_WARN(TAG, "GNOME sent no new picture: the clients get the last one");
+			for (UINT32 i = 0; i < mutter->outputCount; i++)
+				mutter->outputs[i].returning = FALSE;
+		}
+		/* what the client asked for meanwhile: its cursor too */
+		if (mutter->refreshWaits)
+			mutter_shadow_refresh(mutter);
+		return;
+	}
+	if (mutter->idleSince == 0)
+		mutter->idleSince = now;
+	if (mutter->memoryFree || (now - mutter->idleSince < 1000ull * server->freeMemoryAfter))
+		return;
+
+	/* not in the middle of something GNOME still answers */
+	if (mutter->layoutPending)
+		return;
+	for (UINT32 i = 0; i < mutter->outputCount; i++)
+	{
+		const mutterOutput* output = &mutter->outputs[i];
+		if (output->used && (output->streamGone || output->awaitNode || output->reconnect ||
+		                     output->wholeFrameResumeAt))
+			return;
+	}
+	if (!mutter_memory_free(mutter))
+		mutter->idleSince = 0;
+}
+
 WINPR_ATTR_NODISCARD
 static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 {
@@ -5225,7 +5431,8 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 			if (output->streamGone && !mutter->closed && !ends &&
 			    (GetTickCount64() - output->streamGoneAt >= MUTTER_STREAM_GONE_GRACE_MS))
 				mutter_record_again(mutter, output);
-			if (output->reconnect && !mutter->closed && !ends)
+			/* (not while the memory is given back: once a client comes) */
+			if (output->reconnect && !mutter->memoryFree && !mutter->closed && !ends)
 				mutter_reconnect(mutter, output);
 			if (!output->streamGone && !mutter->closed)
 				mutter_whole_frame_check(output);
@@ -5248,6 +5455,9 @@ static DWORD WINAPI mutter_shadow_subsystem_thread(LPVOID arg)
 				goto out;
 			mutter_shadow_process_message(mutter, &message);
 		}
+		/* after a client's size or layout, so its streams come back with them */
+		if (!mutter->closed && !session_end_bus_ends(mutter->sessionEnd))
+			mutter_memory_check(mutter);
 	}
 
 out:
@@ -5850,8 +6060,18 @@ static BOOL mutter_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShado
 	if (InterlockedCompareExchange(&mutter->inputTold, 0, 0) != 0)
 		shadow_subsystem_notice(subsystem, client, MUTTER_INPUT_LOST_TEXT);
 	shadow_pipewire_audio_clients(mutter->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
+	/* the picture's memory was given back: it comes again, and so does GNOME's pointer */
+	EnterCriticalSection(&mutter->eiLock);
+	const BOOL returns = mutter->memoryFree;
+	if (returns)
+		mutter->returnUntil = GetTickCount64() + MUTTER_RETURN_MAX_MS;
+	LeaveCriticalSection(&mutter->eiLock);
+	/* (a new size or layout wakes the thread too, and it is taken before the streams come back) */
 	if (mutter->virtualMonitor)
 		mutter_virtual_follow_client(mutter, client);
+	if (returns && !MessageQueue_Post(mutter->common.MsgPipe->In, nullptr, MUTTER_MSG_RETURN,
+	                                  nullptr, nullptr))
+		WLog_WARN(TAG, "cannot wake the subsystem's thread");
 	/* PAM took this client's login as the session's own user, with that account's password: it
 	 * marked this client, and this connection went that way (shadow_client_post_connect asks
 	 * the subsystem only with authentication on and neither NLA nor extended security; it

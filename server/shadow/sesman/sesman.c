@@ -159,6 +159,7 @@ typedef struct
 	int shadowArgCount;
 	bool udp; /* --udp: RDP's UDP on --bind/--port, relayed to each user's shadow server */
 	const char* tcpCongestion; /* --tcp-congestion: bbr, cubic or system (the kernel's, default) */
+	char freeMemory[40];       /* --free-memory-after: "/free-memory-after:<minutes>", "" without */
 	char quic[24];        /* --quic: "/quic:<port>" for each user's shadow server, "" without */
 	const char* quicPort; /* --quic's port, nullptr: the TCP one */
 	bool quicRelay;       /* --quic with --udp: QUIC through the UDP listener (sesman_udp.h) */
@@ -1280,6 +1281,8 @@ static void shadow_command(const Config* cfg, char* machine, const char* unit, c
 		argv[argc++] = (char*)cfg->quic;
 	if (cfg->quicAddress[0])
 		argv[argc++] = (char*)cfg->quicAddress;
+	if (cfg->freeMemory[0])
+		argv[argc++] = (char*)cfg->freeMemory;
 	if (!facts)
 		argv[argc++] = "/sesman-door";
 	for (int x = 0; (x < cfg->shadowArgCount) && (argc < max - 1); x++)
@@ -3133,6 +3136,9 @@ static void usage(const char* self)
 	    "  --tcp-congestion <cc>    the clients' TCP congestion control: bbr, cubic or system\n"
 	    "                           (the kernel's, the default); one without its module: the\n"
 	    "                           kernel's, and the log says which\n"
+	    "  --free-memory-after <minutes> each user's shadow server gives the memory of its\n"
+	    "                           picture back once nobody was connected for so long; the\n"
+	    "                           desktop goes on (GNOME only so far; 0, the default: never)\n"
 	    "  --quic[=<port>]          each user's shadow server also serves RDP over QUIC on\n"
 	    "                           this UDP port (the TCP one: one port for TCP, RDP's UDP\n"
 	    "                           and QUIC), on --bind's addresses (not with --socket).\n"
@@ -3160,6 +3166,18 @@ static void usage(const char* self)
 	    self, UDP_USAGE);
 }
 
+#define SESMAN_MINUTES_MAX (7 * 24 * 60)
+
+/* Whole minutes, 0 to a week; -1: something else */
+static long sesman_minutes(const char* text)
+{
+	if ((text[0] < '0') || (text[0] > '9'))
+		return -1;
+	char* end = NULL;
+	const long minutes = strtol(text, &end, 10);
+	return ((*end == '\0') && (minutes <= SESMAN_MINUTES_MAX)) ? minutes : -1;
+}
+
 int main(int argc, char** argv)
 {
 	Config cfg = { .port = "3389",
@@ -3181,6 +3199,7 @@ int main(int argc, char** argv)
 		                                     { "headless-desktop", required_argument, NULL, 'D' },
 		                                     { "udp", no_argument, NULL, 'U' },
 		                                     { "tcp-congestion", required_argument, NULL, 'C' },
+		                                     { "free-memory-after", required_argument, NULL, 'I' },
 		                                     { "quic", optional_argument, NULL, 'Q' },
 		                                     { "missing-address", required_argument, NULL, 'M' },
 		                                     { "usb-users", required_argument, NULL, 'S' },
@@ -3265,6 +3284,21 @@ int main(int argc, char** argv)
 				}
 				cfg.tcpCongestion = optarg;
 				break;
+			case 'I':
+			{
+				const long minutes = sesman_minutes(optarg);
+				if (minutes < 0)
+				{
+					logmsg("bad --free-memory-after '%s': whole minutes, up to a week (%d)", optarg,
+					       SESMAN_MINUTES_MAX);
+					return 2;
+				}
+				cfg.freeMemory[0] = '\0';
+				if (minutes > 0)
+					(void)snprintf(cfg.freeMemory, sizeof(cfg.freeMemory), "/free-memory-after:%ld",
+					               minutes);
+				break;
+			}
 			case 'U':
 				cfg.udp = true;
 				break;

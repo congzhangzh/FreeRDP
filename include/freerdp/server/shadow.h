@@ -531,6 +531,10 @@ extern "C"
 		/** /sesman-door: this server waits for a login without a desktop (shadow_door.h),
 		 *  nullptr for every other @since version 3.36.0 */
 		struct rdp_shadow_door* door;
+		/** /free-memory-after: once nobody was connected for so many seconds, the capture lets go
+		 *  of its picture buffers until the next client comes; 0 (the default) never. GNOME only
+		 *  so far @since version 3.36.0 */
+		UINT32 freeMemoryAfter;
 	};
 
 	struct rdp_shadow_surface

@@ -14,6 +14,7 @@
 [\fB/rect:\fP\fI<x,y,w,h>\fP]
 [\fB/codec:\fP\fI<codec>:<key>:<value>[,...]\fP]
 [\fB/framerate:\fP\fI<1-120>\fP]
+[\fB/free-memory-after:\fP\fI<minutes>\fP]
 [\fB/gfx-stats-period:\fP\fI<seconds>\fP]
 [\fB/codec-first:\fP\fIhardware[:<id>,...]|software\fP]
 [\fB/codec-list\fP]
@@ -77,6 +78,13 @@ GNOME (Mutter) capture for up to 60. A value outside 1 to 120 is an error.
 The same value can come from FREERDP_SHADOW_FRAMERATE in the environment or in
 the configuration file (what a session manager passes on); the command line
 wins over it, and a wrong value there is logged and ignored.
+.IP /free-memory-after:<minutes>
+Once nobody was connected for so many minutes (or seconds, with an s behind the
+number: /free-memory-after:30s), the server gives the memory of the picture
+back: its capture lets go of the buffers it shares with the desktop. The
+desktop, its windows and the way in stay as they are, and the next client gets
+a new picture. GNOME only so far; elsewhere it changes nothing. 0, the default,
+is never; the most is a week.
 .IP /gfx-stats-period:<seconds>
 Every <seconds>, one line per client at INFO on the logger
 com.freerdp.server.shadow.gfx: the rounds captured for it, the frames sent,

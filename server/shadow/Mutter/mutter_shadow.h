@@ -77,6 +77,9 @@ struct mutter_output
 	UINT32 format; /* FreeRDP pixel format of the stream */
 	BOOL haveFormat;
 	BOOL fullPaint;
+	/* connected again after its memory was given back: its first picture is still to come */
+	BOOL returning;
+	UINT64 streamingAt; /* the stream streams since then, 0: it doesn't */
 	/* Mutter numbers each buffer it records a frame into (SPA_META_Header seq): a gap means
 	 * frames recorded and lost before mutter_on_process, their damage with them */
 	UINT64 lastSeq;
@@ -219,6 +222,11 @@ struct mutter_shadow_subsystem
 	UINT64 pointerReplaceUntil;
 	/* this Mutter does replace it when the stream streams again: the wait ends with the new one */
 	BOOL pointerReplaces;
+	/* the streams come back after their memory was given back, and GNOME replaces the pointer for
+	 * it: the clients' mouse waits until then at most, 0 for no (mutter_memory_returned) */
+	UINT64 returnUntil;
+	/* nobody is connected, and the picture's memory is given back (mutter_memory_free) */
+	BOOL memoryFree;
 	/* it soon will: only a press of a button waits */
 	UINT64 pointerPressUntil;
 	/* the last releases sent to keyboard and to pointer, 0 once GNOME confirmed them: until then
@@ -265,6 +273,11 @@ struct mutter_shadow_subsystem
 
 	/* the clients connected */
 	volatile LONG clients;
+	/* subsystem thread: nobody is connected since then, 0: somebody is */
+	UINT64 idleSince;
+	/* subsystem thread: a client asked for the picture while its memory was given back or came
+	 * again: the new picture answers it (mutter_shadow_refresh) */
+	BOOL refreshWaits;
 
 	/* the client whose login PAM just took as the session's own user (mutter_shadow_client_connect
 	 * takes it), only ever compared */

@@ -151,6 +151,7 @@ freerdp-shadow-sesman [--port 3389] [--bind <address>[,<address>...]]
            [--missing-address retry|error] [--shadow <freerdp-shadow-cli>]
            [--headless-group <group>] [--headless-desktop gnome|plasma]
            [--headless-size 1920x1080] [--quic[=<port>]]
+           [--free-memory-after <minutes>]
            [-- <shadow server options>]
 freerdp-shadow-sesman --socket <path> [--socket-group <group>] [the same other options]
 ```
@@ -161,6 +162,11 @@ TCP and (with `--udp`) RDP's UDP. Without `--bind` it listens on every address. 
 malformed (an empty one, a bracket left open, a number that is no IPv4 or IPv6 address such as
 `192.0.2.300`) or given twice stops the start, and the log names it. A host name is resolved when
 it is bound.
+
+`--free-memory-after <minutes>` (0, the default: never) goes to each user's shadow server: once
+nobody was connected for so long, it gives the memory of the picture back, on both sides about 16
+pictures for each monitor. The desktop, its windows and the way in stay; the next client gets a new
+picture. GNOME only so far. A shadow server that runs already keeps what it was started with.
 
 An address that cannot be bound when the session manager starts (a VPN interface that comes up
 later, a name that does not resolve yet, the port still taken) does what `--missing-address`

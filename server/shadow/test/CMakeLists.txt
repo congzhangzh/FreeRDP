@@ -16,6 +16,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowGfxBytes.c
     TestShadowGfxStats.c
     TestShadowFrameRate.c
+    TestShadowFreeMemory.c
     TestShadowLinkRate.c
     TestShadowGfxStatsPeriod.c
     TestShadowGfxDefault.c
