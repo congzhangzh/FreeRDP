@@ -1186,9 +1186,16 @@ static DWORD WINAPI work_thread(LPVOID lpThreadParameter)
 
 static UINT udevman_watch(IUDEVMAN* idevman)
 {
+#if !defined(__linux__)
+	/* Not yet: the list opens each device for its name, which takes it from this computer for a
+	 * moment, and does not know for sure which ones the system itself uses */
+	WINPR_UNUSED(idevman);
+	return ERROR_NOT_SUPPORTED;
+#else
 	TASK task = WINPR_C_ARRAY_INIT;
 	task.kind = TASK_WATCH;
 	return add_task((UDEVMAN*)idevman, task) ? CHANNEL_RC_OK : CHANNEL_RC_NO_MEMORY;
+#endif
 }
 
 static void udevman_device_closed(IUDEVMAN* idevman)
@@ -1570,7 +1577,10 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE libusb_freerdp_urbdrc_client_subsystem_entry(
 			break;
 		case LIBUSB_ERROR_NOT_FOUND:
 		case LIBUSB_ERROR_NOT_SUPPORTED:
-			WLog_WARN(TAG, "LIBUSB_OPTION_USE_USBDK %s [%d]", libusb_strerror(rc), rc);
+			/* nobody asked for USB: most computers have no UsbDk */
+			WLog_Print(WLog_Get(TAG),
+			           ((URBDRC_PLUGIN*)udevman->iface.plugin)->choose ? WLOG_DEBUG : WLOG_WARN,
+			           "LIBUSB_OPTION_USE_USBDK %s [%d]", libusb_strerror(rc), rc);
 			break;
 		default:
 			WLog_ERR(TAG, "LIBUSB_OPTION_USE_USBDK %s [%d]", libusb_strerror(rc), rc);
