@@ -76,12 +76,45 @@ typedef struct
 
 	rdpContext *rdpcontext;
 
-	bool isAuthorized;
 	bool isOpen;
 	AudioQueueRef audioQueue;
 	AudioStreamBasicDescription audioFormat;
 	AudioQueueBufferRef audioBuffers[MAC_AUDIO_QUEUE_NUM_BUFFERS];
 } AudinMacDevice;
+
+/* Loading the channel asks nothing: a client may load it only to have the microphone at hand. macOS
+ * asks its user when the microphone is opened, and gives silence until the answer. */
+static AVAuthorizationStatus audin_mac_authorization(void)
+{
+#if defined(MAC_OS_X_VERSION_10_14)
+	if (@available(macOS 10.14, *))
+		return [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+#endif
+	return AVAuthorizationStatusAuthorized;
+}
+
+static BOOL audin_mac_refused(void)
+{
+	const AVAuthorizationStatus status = audin_mac_authorization();
+	return (status == AVAuthorizationStatusDenied) || (status == AVAuthorizationStatusRestricted);
+}
+
+static void audin_mac_ask(void)
+{
+#if defined(MAC_OS_X_VERSION_10_14)
+	if (@available(macOS 10.14, *))
+	{
+		if (audin_mac_authorization() != AVAuthorizationStatusNotDetermined)
+			return;
+		WLog_INFO(TAG, "Requesting microphone access");
+		[AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+		                         completionHandler:^(BOOL granted) {
+			                         if (!granted)
+				                         WLog_WARN(TAG, "Microphone access denied by user");
+		                         }];
+	}
+#endif
+}
 
 static AudioFormatID audin_mac_get_format(const AUDIO_FORMAT *format)
 {
@@ -109,11 +142,7 @@ static AudioFormatFlags audin_mac_get_flags_for_format(const AUDIO_FORMAT *forma
 
 static BOOL audin_mac_format_supported(IAudinDevice *device, const AUDIO_FORMAT *format)
 {
-	AudinMacDevice *mac = (AudinMacDevice *)device;
 	AudioFormatID req_fmt = 0;
-
-	if (!mac->isAuthorized)
-		return FALSE;
 
 	if (device == nullptr || format == nullptr)
 		return FALSE;
@@ -138,9 +167,6 @@ static UINT audin_mac_set_format(IAudinDevice *device, const AUDIO_FORMAT *forma
                                  UINT32 FramesPerPacket)
 {
 	AudinMacDevice *mac = (AudinMacDevice *)device;
-
-	if (!mac->isAuthorized)
-		return ERROR_INTERNAL_ERROR;
 
 	if (device == nullptr || format == nullptr)
 		return ERROR_INVALID_PARAMETER;
@@ -249,8 +275,12 @@ static UINT audin_mac_open(IAudinDevice *device, AudinReceive receive, void *use
 	char errString[1024];
 	OSStatus devStat;
 
-	if (!mac->isAuthorized)
-		return ERROR_INTERNAL_ERROR;
+	if (audin_mac_refused())
+	{
+		WLog_WARN(TAG, "Microphone access denied by policy");
+		return ERROR_ACCESS_DENIED;
+	}
+	audin_mac_ask();
 
 	mac->receive = receive;
 	mac->user_data = user_data;
@@ -421,43 +451,6 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE mac_freerdp_audin_client_subsystem_entry(
 		WLog_ERR(TAG, "RegisterAudinDevice failed with error %" PRIu32 "!", error);
 		goto error_out;
 	}
-
-#if defined(MAC_OS_X_VERSION_10_14)
-	if (@available(macOS 10.14, *))
-	{
-		@autoreleasepool
-		{
-			AVAuthorizationStatus status =
-			    [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-			switch (status)
-			{
-				case AVAuthorizationStatusAuthorized:
-					mac->isAuthorized = TRUE;
-					break;
-				case AVAuthorizationStatusNotDetermined:
-					[AVCaptureDevice
-					    requestAccessForMediaType:AVMediaTypeAudio
-					            completionHandler:^(BOOL granted) {
-						            if (granted == YES)
-						            {
-							            mac->isAuthorized = TRUE;
-						            }
-						            else
-							            WLog_WARN(TAG, "Microphone access denied by user");
-					            }];
-					break;
-				case AVAuthorizationStatusRestricted:
-					WLog_WARN(TAG, "Microphone access restricted by policy");
-					break;
-				case AVAuthorizationStatusDenied:
-					WLog_WARN(TAG, "Microphone access denied by policy");
-					break;
-				default:
-					break;
-			}
-		}
-	}
-#endif
 
 	return CHANNEL_RC_OK;
 error_out:
