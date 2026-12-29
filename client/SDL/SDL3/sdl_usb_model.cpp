@@ -49,6 +49,7 @@ namespace sdl::usb
 				device.here = false;
 				device.shared = false;
 				device.waits = false;
+				device.doubt = false;
 			}
 		}
 		for (const auto& now : found)
@@ -77,6 +78,7 @@ namespace sdl::usb
 					device = &*known;
 					device->shared = false;
 					device->waits = false;
+					device->doubt = false;
 				}
 			}
 			const size_t place = static_cast<size_t>(device - _devices.data());
@@ -91,12 +93,15 @@ namespace sdl::usb
 
 			if (now.shared && !device->waits)
 				device->wanted = true; /* the channel took one that was named, again */
-			else if (had && !now.shared && device->wanted && !device->waits)
+			const bool doubt = std::exchange(device->doubt, false) && !now.shared;
+			if (!doubt && had && !now.shared && device->wanted && !device->waits)
+				device->doubt = true;
+			else if (doubt && device->wanted)
 			{
 				device->wanted = false;
 				_news.push_back({ News::Kind::Refused, place, now.name });
 			}
-			if (device->wanted && !now.shared && now.allowed && !device->waits)
+			if (device->wanted && !now.shared && now.allowed && !device->waits && !device->doubt)
 			{
 				device->waits = true;
 				commands.push_back({ now.id, true, false });
@@ -124,7 +129,11 @@ namespace sdl::usb
 		{
 			if (device->shared == on)
 				return;
-			kind = News::Kind::Refused; /* the server was faster than the list */
+			if (on)
+			{
+				device->doubt = true; /* the server was faster than the list */
+				return;
+			}
 		}
 		device->wanted = !on;
 		_news.push_back({ kind, static_cast<size_t>(device - _devices.data()), device->name });
@@ -139,6 +148,7 @@ namespace sdl::usb
 			device.here = false;
 			device.shared = false;
 			device.waits = false;
+			device.doubt = false;
 		}
 	}
 
@@ -150,6 +160,11 @@ namespace sdl::usb
 		if (!device.here || !device.allowed || device.waits)
 			return std::nullopt;
 		device.asked = true;
+		if (std::exchange(device.doubt, false))
+		{
+			device.wanted = false; /* the server has it no more */
+			return std::nullopt;
+		}
 		device.waits = true;
 		device.wanted = !device.shared;
 		return Command{ device.id, device.wanted, force };

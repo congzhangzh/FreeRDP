@@ -1151,6 +1151,7 @@ static DWORD WINAPI work_thread(LPVOID lpThreadParameter)
 	const HANDLE handles[] = { udevman->stop, Queue_Event(udevman->tasks) };
 	UINT64 seen = hasHotplug ? 0 : usb_devices_now();
 	unsigned looks = 0;
+	BOOL again = FALSE;
 
 	while (WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE,
 	                              (hasHotplug && (looks == 0)) ? INFINITE : LOOK_MS) !=
@@ -1181,8 +1182,14 @@ static DWORD WINAPI work_thread(LPVOID lpThreadParameter)
 			looks--;
 		if (!hasHotplug)
 			drop_missing(udevman);
-		if (udevman->watching && look_at_devices(udevman))
+		if (!udevman->watching)
+			continue;
+		/* told once more at the look after it: a device the server gave back is told apart from
+		 * one whose connection ends, which is gone before that */
+		const BOOL differs = look_at_devices(udevman);
+		if (differs || again)
 			tell_devices(udevman);
+		again = differs || changed;
 	}
 
 	ExitThread(0);

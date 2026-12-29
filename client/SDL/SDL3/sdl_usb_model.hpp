@@ -77,7 +77,9 @@ namespace sdl::usb
 	{
 	  public:
 		/** The list of a connection. The first one of a connection brings back what was chosen
-		 * before; what the server has in the very first one was named by the user */
+		 * before; what the server has in the very first one was named by the user. A device counts
+		 * as given back by the server when the next list still says so: at the end of a connection
+		 * its devices go first, and no list comes after that */
 		[[nodiscard]] std::vector<Command> update(const std::vector<Found>& found);
 		/** The end of a command */
 		enum class End
@@ -112,6 +114,7 @@ namespace sdl::usb
 			bool wanted = false;
 			bool waits = false; /**< a command is on its way */
 			bool asked = false; /**< the user knows of it */
+			bool doubt = false; /**< the server has it no more: given back, or is this the end? */
 		};
 		[[nodiscard]] Device* withId(const std::string& id);
 

@@ -147,11 +147,13 @@ static int checkRefusals()
 	/* the server gives it back, after the list or before it */
 	CHECK(model.press(0) && model.update({ stick("001:004", true) }).empty());
 	model.switched("001:004", true, Model::End::Done);
-	CHECK(model.update({ stick() }).empty());
+	CHECK(model.update({ stick() }).empty() && !model.news() && model.rows().at(0).on);
+	CHECK(model.update({ stick() }).empty()); /* the next look says it too */
 	news = model.news();
 	CHECK(news && (news->kind == News::Kind::Refused) && !model.rows().at(0).on);
 	CHECK(model.press(0) && model.update({ stick() }).empty());
 	model.switched("001:004", true, Model::End::Done);
+	CHECK(!model.news() && model.update({ stick() }).empty());
 	news = model.news();
 	CHECK(news && (news->kind == News::Kind::Refused) && !model.rows().at(0).on);
 	CHECK(model.update({ stick() }).empty());
@@ -159,6 +161,35 @@ static int checkRefusals()
 	/* gone while it is switched on: it does not come and go for ever */
 	CHECK(model.press(0) && model.update({}).empty());
 	CHECK(model.update({ stick("001:005") }).empty() && !model.rows().at(0).on);
+	return 0;
+}
+
+/* at the end of a connection the devices' channels close first, and a list may still say so */
+static int checkEnds()
+{
+	Model model;
+	CHECK(model.update({ stick(), scanner() }).empty() && model.press(0));
+	CHECK(model.update({ stick("001:004", true), scanner() }).empty());
+	model.switched("001:004", true, Model::End::Done);
+	CHECK(model.update({ stick(), scanner() }).empty());
+	model.lost();
+	CHECK(!model.news());
+	CHECK(is(model.update({ stick(), scanner() }), "001:004", true) && !model.news());
+	/* the same when it ends just as the device was switched on */
+	CHECK(model.update({ stick(), scanner() }).empty());
+	model.switched("001:004", true, Model::End::Done);
+	model.lost();
+	CHECK(is(model.update({ stick(), scanner() }), "001:004", true) && !model.news());
+	model.switched("001:004", true, Model::End::Done);
+	CHECK(model.update({ stick("001:004", true), scanner() }).empty());
+
+	/* given for a moment and back again: nothing happened */
+	CHECK(model.update({ stick(), scanner() }).empty());
+	CHECK(model.update({ stick("001:004", true), scanner() }).empty() && !model.news());
+	/* pressed while it is not clear: off, and it stays off */
+	CHECK(model.update({ stick(), scanner() }).empty() && model.rows().at(0).on);
+	CHECK(!model.press(0) && !model.rows().at(0).on);
+	CHECK(model.update({ stick(), scanner() }).empty() && !model.news());
 	return 0;
 }
 
@@ -185,8 +216,8 @@ int TestSDLUsb(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	for (const auto check :
-	     { checkChoose, checkPlugged, checkReturns, checkNamed, checkRefusals, checkWriting })
+	for (const auto check : { checkChoose, checkPlugged, checkReturns, checkNamed, checkRefusals,
+	                          checkEnds, checkWriting })
 	{
 		if (const int rc = check())
 			return rc;

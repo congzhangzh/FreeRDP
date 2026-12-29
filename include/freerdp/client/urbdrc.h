@@ -59,7 +59,8 @@ extern "C"
 		void* handle; /**< the channel's own */
 		void* custom; /**< the client's own */
 
-		/** Starts the list: Devices is called with what is there now, and again at each change.
+		/** Starts the list: Devices is called with what is there now, and again at each change
+		 * and half a second after it.
 		 * Any thread, waits for nothing. ERROR_NOT_SUPPORTED: this backend has no list */
 		WINPR_ATTR_NODISCARD UINT (*Watch)(UrbdrcClientContext* context);
 
