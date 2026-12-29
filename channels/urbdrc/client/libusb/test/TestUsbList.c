@@ -206,9 +206,16 @@ BOOL usb_choice_may_open(WINPR_ATTR_UNUSED uint8_t bus, uint8_t addr,
 	return !pretend[addr - 1].closed;
 }
 
-BOOL usb_choice_settle_disk(WINPR_ATTR_UNUSED const char* root, WINPR_ATTR_UNUSED const char* port)
+static size_t written_out; /* how often a disk was */
+static BOOL still_written;
+
+BOOL usb_choice_settle_disk(WINPR_ATTR_UNUSED const char* root, WINPR_ATTR_UNUSED const char* port,
+                            uint16_t vendorId, WINPR_ATTR_UNUSED uint16_t productId, uint8_t socket)
 {
-	return TRUE;
+	if ((socket > 0) && (socket <= ARRAYSIZE(pretend)) && pretend[socket - 1].here &&
+	    (pretend[socket - 1].vendorId == vendorId) && (taken == 0))
+		written_out++;
+	return !still_written;
 }
 
 /* ---- the rest of the channel ---- */
@@ -282,12 +289,19 @@ static BOOL look_gives(const char* expected)
 	return FALSE;
 }
 
+static UINT press_with(size_t place, BOOL force)
+{
+	const TASK task = { .kind = TASK_SWITCH,
+		                .bus = BUS,
+		                .addr = (uint8_t)(place + 1),
+		                .wanted = TRUE,
+		                .force = force };
+	return switch_listed(&manager, &task);
+}
+
 static UINT press(size_t place)
 {
-	const TASK task = {
-		.kind = TASK_SWITCH, .bus = BUS, .addr = (uint8_t)(place + 1), .wanted = TRUE
-	};
-	return switch_listed(&manager, &task);
+	return press_with(place, FALSE);
 }
 
 static BOOL unplug_all(void)
@@ -388,6 +402,34 @@ static int test_no_configuration(void)
 	return 0;
 }
 
+/* A disk is written out before it is taken; while something writes to it, only a second press takes
+ * it, and it is written out then, too */
+static int test_disk_written_out(void)
+{
+	const PRETEND stick = { .here = TRUE, .vendorId = 0x1111, .cls = LIBUSB_CLASS_MASS_STORAGE };
+	const PRETEND box = { .here = TRUE, .vendorId = 0x2222, .cls = LIBUSB_CLASS_VENDOR_SPEC };
+	CHECK(unplug_all());
+	pretend[0] = box;
+	pretend[1] = stick;
+	written_out = 0;
+	still_written = TRUE;
+	CHECK(press(1) == ERROR_BUSY);
+	CHECK((written_out == 1) && (taken == 0));
+	(void)press_with(1, TRUE);
+	CHECK((written_out == 2) && (taken == 1));
+
+	taken = 0;
+	still_written = FALSE;
+	(void)press(1);
+	CHECK((written_out == 3) && (taken == 1));
+
+	/* no disk */
+	taken = 0;
+	(void)press(0);
+	CHECK((written_out == 3) && (taken == 1));
+	return 0;
+}
+
 int TestUsbList(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -405,6 +447,8 @@ int TestUsbList(int argc, char* argv[])
 		rc = test_no_open();
 	if (rc == 0)
 		rc = test_no_configuration();
+	if (rc == 0)
+		rc = test_disk_written_out();
 	free(manager.list);
 	ArrayList_Free(manager.hotplug_vid_pids);
 	if (manager.devman_loading)

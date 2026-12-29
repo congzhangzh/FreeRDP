@@ -1007,7 +1007,10 @@ static UINT switch_listed(UDEVMAN* udevman, const TASK* task)
 		(void)del_device(&udevman->iface, flags, task->bus, task->addr, 0, 0);
 		return CHANNEL_RC_OK;
 	}
-	if (entry->disk && !usb_choice_settle_disk("", entry->port) && !task->force)
+	if (entry->disk &&
+	    !usb_choice_settle_disk("", entry->port, entry->numbers.vid, entry->numbers.pid,
+	                            entry->socket) &&
+	    !task->force)
 		return ERROR_BUSY;
 	(void)add_device(&udevman->iface, flags, task->bus, task->addr, 0, 0);
 	return is_shared(udevman, task->bus, task->addr) ? CHANNEL_RC_OK : ERROR_OPEN_FAILED;

@@ -62,10 +62,13 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL usb_choice_used_by_driver(uint8_t bus, uint16_t vendorId, uint16_t productId,
                                              uint8_t socket);
 
-/* Before a disk goes: what is mounted of it is written out (Linux).
- * @return FALSE while something still writes to it */
+/* Before a disk goes: what is mounted of it is written out (Linux: found by port; Windows: by its
+ * numbers and socket).
+ * @return FALSE while something still writes to it. Windows: also while a program has a file of it
+ * open, and when it can't be said */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL usb_choice_settle_disk(const char* root, const char* port);
+FREERDP_LOCAL BOOL usb_choice_settle_disk(const char* root, const char* port, uint16_t vendorId,
+                                          uint16_t productId, uint8_t socket);
 
 /* Linux: a text of the device in /sys (manufacturer, product, serial), without opening it.
  * It is empty when there is none */

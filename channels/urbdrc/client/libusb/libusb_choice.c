@@ -59,6 +59,9 @@
 #define WIRELESS_RF 1
 #define WIRELESS_BLUETOOTH 1
 
+#define USB_DISK_LOCK_TRIES 10
+#define USB_DISK_LOCK_MS 100
+
 static void usb_choice_look(USB_KIND* kind, uint8_t cls, uint8_t subClass, uint8_t protocol)
 {
 	switch (cls)
@@ -418,7 +421,8 @@ static BOOL count_written(const char* root, const char* name, void* arg)
 	return FALSE;
 }
 
-BOOL usb_choice_settle_disk(const char* root, const char* port)
+BOOL usb_choice_settle_disk(const char* root, const char* port, WINPR_ATTR_UNUSED uint16_t vendorId,
+                            WINPR_ATTR_UNUSED uint16_t productId, WINPR_ATTR_UNUSED uint8_t socket)
 {
 	WINPR_ASSERT(root);
 	WINPR_ASSERT(port);
@@ -443,10 +447,14 @@ BOOL usb_choice_text(WINPR_ATTR_UNUSED const char* root, WINPR_ATTR_UNUSED const
 	return FALSE;
 }
 
-BOOL usb_choice_settle_disk(WINPR_ATTR_UNUSED const char* root, WINPR_ATTR_UNUSED const char* port)
+#if !defined(_WIN32)
+BOOL usb_choice_settle_disk(WINPR_ATTR_UNUSED const char* root, WINPR_ATTR_UNUSED const char* port,
+                            WINPR_ATTR_UNUSED uint16_t vendorId,
+                            WINPR_ATTR_UNUSED uint16_t productId, WINPR_ATTR_UNUSED uint8_t socket)
 {
 	return TRUE;
 }
+#endif
 
 #if defined(_WIN32)
 /* Not known counts as yes. */
@@ -666,6 +674,155 @@ static BOOL node_network_up(DEVINST node, void* arg)
 	return TRUE;
 }
 
+typedef struct
+{
+	size_t count;
+	DWORD numbers[32];
+	BOOL unknown; /* there is one more, but not which */
+} DISKS;
+
+static BOOL disk_number(HANDLE file, DWORD* number)
+{
+	STORAGE_DEVICE_NUMBER answer = WINPR_C_ARRAY_INIT;
+	DWORD length = 0;
+	if (!DeviceIoControl(file, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &answer, sizeof(answer),
+	                     &length, nullptr) ||
+	    (answer.DeviceType != FILE_DEVICE_DISK))
+		return FALSE;
+	*number = answer.DeviceNumber;
+	return TRUE;
+}
+
+/* No access to the data is asked for, so any user may */
+static HANDLE open_to_ask(const WCHAR* path)
+{
+	return CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0,
+	                   nullptr);
+}
+
+/* adds the node's disk, when it is one */
+static BOOL node_disk(DEVINST node, void* arg)
+{
+	DISKS* disks = arg;
+	WCHAR id[MAX_DEVICE_ID_LEN + 1] = WINPR_C_ARRAY_INIT;
+	WCHAR path[1024] = WINPR_C_ARRAY_INIT;
+	GUID guid = GUID_DEVINTERFACE_DISK;
+	if ((CM_Get_Device_IDW(node, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) ||
+	    (CM_Get_Device_Interface_ListW(&guid, id, path, ARRAYSIZE(path) - 1,
+	                                   CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS))
+	{
+		disks->unknown = TRUE;
+		return FALSE;
+	}
+	if (!path[0])
+		return FALSE;
+	DWORD number = 0;
+	HANDLE disk = open_to_ask(path);
+	if ((disk != INVALID_HANDLE_VALUE) && disk_number(disk, &number) &&
+	    (disks->count < ARRAYSIZE(disks->numbers)))
+		disks->numbers[disks->count++] = number;
+	else
+		disks->unknown = TRUE;
+	if (disk != INVALID_HANDLE_VALUE)
+		(void)CloseHandle(disk);
+	return FALSE;
+}
+
+/* A volume can lie on several disks */
+static BOOL volume_on_disk(const WCHAR* volume, DWORD number)
+{
+	union
+	{
+		VOLUME_DISK_EXTENTS head;
+		BYTE bytes[sizeof(VOLUME_DISK_EXTENTS) + 31 * sizeof(DISK_EXTENT)];
+	} answer = WINPR_C_ARRAY_INIT;
+	DWORD length = 0;
+	DWORD own = 0;
+	HANDLE file = open_to_ask(volume);
+	if (file == INVALID_HANDLE_VALUE)
+		return FALSE;
+	BOOL rc = disk_number(file, &own) && (own == number);
+	if (!rc && DeviceIoControl(file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, &answer,
+	                           sizeof(answer), &length, nullptr))
+	{
+		for (DWORD i = 0; i < answer.head.NumberOfDiskExtents; i++)
+			rc = rc || (answer.head.Extents[i].DiskNumber == number);
+	}
+	(void)CloseHandle(file);
+	return rc;
+}
+
+/* Windows locks a volume once nobody has a file of it open, and writes everything out before.
+ * Taken off then, it is whole. Explorer or a virus scanner can be on it for a moment.
+ * @return FALSE when a program still uses it, or this user may not lock it (a fixed disk) */
+static BOOL write_out_volume(const WCHAR* volume)
+{
+	HANDLE file =
+	    CreateFileW(volume, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+	                nullptr, OPEN_EXISTING, 0, nullptr);
+	if (file == INVALID_HANDLE_VALUE)
+		return GetLastError() == ERROR_NOT_READY; /* no card in the reader */
+	/* also for a user who takes it although it is in use */
+	(void)FlushFileBuffers(file);
+	BOOL rc = FALSE;
+	for (int tries = 0; !rc && (tries < USB_DISK_LOCK_TRIES); tries++)
+	{
+		DWORD length = 0;
+		if (tries > 0)
+			Sleep(USB_DISK_LOCK_MS);
+		rc = DeviceIoControl(file, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &length, nullptr);
+		if (rc)
+			(void)DeviceIoControl(file, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &length,
+			                      nullptr);
+		else if (GetLastError() == ERROR_NOT_READY)
+			rc = TRUE;
+	}
+	(void)CloseHandle(file); /* and unlocks it */
+	return rc;
+}
+
+/* A disk without any volume can still be in use (a part of a storage pool): FALSE */
+static BOOL write_out_disk(DWORD number)
+{
+	WCHAR volume[MAX_PATH] = WINPR_C_ARRAY_INIT;
+	HANDLE find = FindFirstVolumeW(volume, ARRAYSIZE(volume));
+	if (find == INVALID_HANDLE_VALUE)
+		return FALSE;
+	BOOL any = FALSE;
+	BOOL rc = TRUE;
+	do
+	{
+		/* "\\?\Volume{...}\": with the last stroke it is its first folder */
+		const size_t length = wcslen(volume);
+		if ((length > 0) && (volume[length - 1] == L'\\'))
+			volume[length - 1] = L'\0';
+		if (volume_on_disk(volume, number))
+		{
+			any = TRUE;
+			rc = write_out_volume(volume) && rc;
+		}
+	} while (FindNextVolumeW(find, volume, ARRAYSIZE(volume)));
+	const BOOL all = GetLastError() == ERROR_NO_MORE_FILES;
+	(void)FindVolumeClose(find);
+	return any && all && rc;
+}
+
+BOOL usb_choice_settle_disk(WINPR_ATTR_UNUSED const char* root, WINPR_ATTR_UNUSED const char* port,
+                            uint16_t vendorId, uint16_t productId, uint8_t socket)
+{
+	DISKS disks = WINPR_C_ARRAY_INIT;
+	const RECORD record = record_of(vendorId, productId, socket);
+	if ((record.count == 0) || (record.count > ARRAYSIZE(record.nodes)))
+		return FALSE;
+	/* of two alike nobody can always tell which it is: both, it does no harm */
+	for (size_t i = 0; i < record.count; i++)
+		(void)any_node(record.nodes[i], node_disk, &disks, 0);
+	BOOL rc = !disks.unknown;
+	/* none: Windows itself does not use it (it has the WinUSB driver) */
+	for (size_t i = 0; i < disks.count; i++)
+		rc = write_out_disk(disks.numbers[i]) && rc;
+	return rc;
+}
 #endif
 
 #if defined(__APPLE__)

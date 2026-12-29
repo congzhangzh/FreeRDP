@@ -192,7 +192,7 @@ static int test_disk(void)
 	/* nothing is written: it may go */
 	CHECK(put("proc/self/mountinfo", ""));
 	CHECK(put("sys/class/block/sda/stat", " 10 0 80 1 20 0 160 2 0 0 0\n"));
-	CHECK(usb_choice_settle_disk(root, "1-1"));
+	CHECK(usb_choice_settle_disk(root, "1-1", 0, 0, 1));
 
 	char text[32] = WINPR_C_ARRAY_INIT;
 	CHECK(put("sys/bus/usb/devices/1-1/product", "  Cruzer Blade   \n"));
