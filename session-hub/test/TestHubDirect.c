@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -71,6 +72,10 @@ typedef struct
 	uint64_t now;
 	uint64_t delay;
 	int cut;
+	int tcp[2];       /* this side's calls come up */
+	uint64_t refused; /* until then they are refused */
+	size_t calls[2];
+	hubStream* came[2]; /* a call that this side has not read yet */
 	flying* air;
 	struct sockaddr_storage address[2];
 	hubDirect* direct[2];
@@ -153,6 +158,54 @@ static void side_pipe_gone(void* user, hubLine* line, int64_t pipe, int broken)
 
 static hubDirectState states[2];
 
+/* a call: a pair of sockets stands for the TCP connection */
+static hubStream* side_dial(void* user, const struct sockaddr_storage* to)
+{
+	const side* s = user;
+	world* w = s->w;
+	int pair[2] = { -1, -1 };
+	(void)to;
+	w->calls[s->at]++;
+	if (!w->tcp[s->at] || (w->now < w->refused) || w->came[!s->at] ||
+	    (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0))
+		return NULL;
+	w->came[!s->at] = hub_stream_new(pair[1], 0);
+	return hub_stream_new(pair[0], 0);
+}
+
+/* what came in the TCP connections of both sides; as often as something goes back and forth */
+static void world_sockets(world* w)
+{
+	for (int round = 0; round < 8; round++)
+	{
+		for (int x = 0; x < 2; x++)
+		{
+			struct pollfd fds[HUB_DIRECT_SOCKETS];
+			size_t len = 0;
+			if (w->direct[x] && w->came[x] && (hub_stream_fill(w->came[x]) != 0))
+			{
+				const uint8_t* data = hub_stream_next(w->came[x], &len);
+				if (data &&
+				    hub_direct_called(w->direct[x], w->came[x], &w->address[!x], data, len, w->now))
+					hub_direct_socket(w->direct[x], w->came[x]->sock, w->now); /* the rest */
+				else
+					hub_stream_free(w->came[x]);
+				w->came[x] = NULL;
+			}
+			const size_t count =
+			    w->direct[x] ? hub_direct_poll(w->direct[x], fds, HUB_DIRECT_SOCKETS) : 0;
+			if ((count == 0) || (poll(fds, count, 0) <= 0))
+				continue;
+			for (size_t y = 0; y < count; y++)
+			{
+				if (fds[y].revents)
+					hub_direct_socket(w->direct[x], fds[y].fd, w->now);
+			}
+			(void)hub_direct_service(w->direct[x], w->now);
+		}
+	}
+}
+
 static void world_run(world* w, uint64_t time)
 {
 	const uint64_t until = w->now + time;
@@ -175,7 +228,13 @@ static void world_run(world* w, uint64_t time)
 		}
 		if (w->air && (w->air->at < next))
 			next = w->air->at;
+		/* the sockets don't say when something comes: look often */
+		const int tcp = w->tcp[0] || w->tcp[1];
+		if (tcp && (next > w->now + 5 * MS))
+			next = w->now + 5 * MS;
 		w->now = next > w->now ? next : w->now + 1000;
+		if (tcp)
+			world_sockets(w);
 		while (w->air && (w->air->at <= w->now))
 		{
 			flying* f = w->air;
@@ -194,6 +253,8 @@ static void world_end(world* w)
 	{
 		hub_direct_free(w->direct[x], w->now);
 		w->direct[x] = NULL;
+		hub_stream_free(w->came[x]);
+		w->came[x] = NULL;
 	}
 	while (w->air)
 	{
@@ -218,6 +279,7 @@ static int world_begin(world* w, side s[2], hubDirectTls* tls[2], const keys* k,
 		s[x] = (side){ .w = w, .at = x };
 		CHECK(RAND_bytes(offer[x].secret, sizeof(offer[x].secret)) == 1);
 		CHECK(hub_offer_add(&offer[x], &w->address[x], 0) == 0);
+		CHECK(hub_offer_add(&offer[x], &w->address[x], 1) == 0);
 	}
 	tls[APP] = hub_direct_tls_new(0, k->key[APP], k->crt[APP]);
 	tls[COMPUTER] = hub_direct_tls_new(1, k->key[shown], k->crt[shown]);
@@ -230,7 +292,8 @@ static int world_begin(world* w, side s[2], hubDirectTls* tls[2], const keys* k,
 			                                     .text = side_text,
 			                                     .pipe = side_pipe,
 			                                     .pipe_sent = side_pipe_sent,
-			                                     .pipe_gone = side_pipe_gone } };
+			                                     .pipe_gone = side_pipe_gone },
+			                           .dial = side_dial };
 		w->direct[x] = hub_direct_new(tls[x], &calls, k->print[x == APP ? expected : APP],
 		                              &offer[x], &offer[!x], (const struct sockaddr*)&w->address[x],
 		                              hub_address_len(&w->address[x]), 20 * MS, w->now);
@@ -284,6 +347,63 @@ static int test_no_road(const keys* k)
 	CHECK((states[APP] == HUB_DIRECT_OVER) && (w.sent[APP] < 20));
 	world_run(&w, 10 * SEC);
 	CHECK((states[COMPUTER] == HUB_DIRECT_OVER) && (w.sent[COMPUTER] < 80));
+	world_end(&w);
+	hub_direct_tls_free(tls[0]);
+	hub_direct_tls_free(tls[1]);
+	return 0;
+}
+
+/* over TCP: when UDP gives no answer, whoever of the two can be called */
+static int test_tcp(const keys* k)
+{
+	uint8_t packet[HUB_PACKET_MIN] = { 0 };
+	for (int who = 1; who < 4; who++)
+	{
+		world w;
+		side s[2];
+		hubDirectTls* tls[2];
+		CHECK(world_begin(&w, s, tls, k, COMPUTER, COMPUTER) == 0);
+		w.cut = 1;
+		w.tcp[APP] = who & 1;
+		w.tcp[COMPUTER] = who >> 1;
+		w.refused = who == 3 ? w.now + 300 * MS : 0; /* a router that opens a little later */
+		world_run(&w, 390 * MS);
+		CHECK((states[APP] == HUB_DIRECT_TRYING) && (states[COMPUTER] == HUB_DIRECT_TRYING));
+		world_run(&w, 300 * MS);
+		CHECK((states[APP] == HUB_DIRECT_OPEN) && (states[COMPUTER] == HUB_DIRECT_OPEN));
+		CHECK(hub_direct_is_tcp(w.direct[APP]) && hub_direct_is_tcp(w.direct[COMPUTER]));
+		CHECK(hub_line_packet(hub_direct_line(w.direct[APP]), 7, packet, sizeof(packet), w.now) ==
+		      0);
+		world_run(&w, 20 * SEC);
+		CHECK((w.packets[COMPUTER] == 1) && (states[APP] == HUB_DIRECT_OPEN));
+		/* one connection is left, and nobody calls any more */
+		struct pollfd fds[HUB_DIRECT_SOCKETS];
+		const size_t calls = w.calls[APP] + w.calls[COMPUTER];
+		CHECK(hub_direct_poll(w.direct[APP], fds, HUB_DIRECT_SOCKETS) == 1);
+		CHECK(hub_direct_poll(w.direct[COMPUTER], fds, HUB_DIRECT_SOCKETS) == 1);
+		/* it breaks: both know at once */
+		(void)shutdown(fds[0].fd, SHUT_RDWR);
+		world_run(&w, 100 * MS);
+		CHECK((states[APP] == HUB_DIRECT_OVER) && (states[COMPUTER] == HUB_DIRECT_OVER));
+		CHECK(w.calls[APP] + w.calls[COMPUTER] == calls);
+		world_end(&w);
+		hub_direct_tls_free(tls[0]);
+		hub_direct_tls_free(tls[1]);
+	}
+	return 0;
+}
+
+/* both ways are there: UDP it is */
+static int test_udp_first(const keys* k)
+{
+	world w;
+	side s[2];
+	hubDirectTls* tls[2];
+	CHECK(world_begin(&w, s, tls, k, COMPUTER, COMPUTER) == 0);
+	w.tcp[APP] = w.tcp[COMPUTER] = 1;
+	world_run(&w, 600 * MS);
+	CHECK((states[APP] == HUB_DIRECT_OPEN) && (states[COMPUTER] == HUB_DIRECT_OPEN));
+	CHECK(!hub_direct_is_tcp(w.direct[APP]) && !hub_direct_is_tcp(w.direct[COMPUTER]));
 	world_end(&w);
 	hub_direct_tls_free(tls[0]);
 	hub_direct_tls_free(tls[1]);
@@ -417,8 +537,8 @@ int main(void)
 	keys k = { 0 };
 	int rc = keys_make(&k);
 	if (rc == 0)
-		rc = test_offer() | test_opens(&k) | test_no_road(&k) | test_other_key(&k) |
-		     test_stranger(&k);
+		rc = test_offer() | test_opens(&k) | test_no_road(&k) | test_tcp(&k) | test_udp_first(&k) |
+		     test_other_key(&k) | test_stranger(&k);
 	for (int x = 0; x < KEYS; x++)
 	{
 		(void)unlink(k.key[x]);

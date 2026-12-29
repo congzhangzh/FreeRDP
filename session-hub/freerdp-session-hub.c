@@ -231,7 +231,7 @@ typedef struct program
 	uint64_t queueLimit;
 	size_t pipeWindow;
 	int road;   /* the UDP socket to the other side of the line */
-	int listen; /* the hub's TCP port */
+	int listen; /* the hub's TCP port; a device's only while a direct line is tried */
 	struct sockaddr_storage local;
 	socklen_t localLen;
 	hubTls* tls;
@@ -301,8 +301,12 @@ typedef struct program
 	} offer;           /* the talk about a direct line */
 	uint64_t noDirect; /* not before then */
 	hubDirectTls* directTls;
-	deviceDirect directs[DIRECTS];  /* an app has only the first */
-	hubOffer mineOffer;             /* an app's, while it waits for the other */
+	deviceDirect directs[DIRECTS];   /* an app has only the first */
+	hubOffer mineOffer;              /* an app's, while it waits for the other */
+	struct sockaddr_storage knownAs; /* a computer's: named by its user */
+	uint16_t ownPort;                /* the same, for UDP and TCP; 0: the system chooses */
+	int ownTcp;                      /* holds the TCP port of the direct lines, and listens never */
+	uint16_t tcpPort;
 	struct sockaddr_storage seenAt; /* where the hub sees this device over UDP */
 	int asked;                      /* the hub, for that */
 	int shut;                       /* over a direct line: the desktop server is not there */
@@ -1339,7 +1343,7 @@ static void device_seen(program* p, const char* text)
 	char kind[4] = "";
 	char host[INET6_ADDRSTRLEN] = "";
 	char port[6] = "";
-	if ((sscanf(text, "you %3s %45s %5s", kind, host, port) == 3) && (strcmp(kind, "udp") == 0))
+	if (sscanf(text, "you %3s %45s %5s", kind, host, port) == 3)
 		(void)hub_address_read(host, port, &p->seenAt);
 	p->asked = 0;
 }
@@ -1873,17 +1877,123 @@ static void key_ask(program* p, uint64_t now)
 
 static void direct_calls_on(program* p, hubDirectCalls* calls);
 
-/* Where this device can be reached: said to the other helper only, through the seal. */
-static int offer_make(const program* p, hubOffer* offer)
+static uint16_t port_of(const struct sockaddr_storage* a)
 {
-	const uint16_t port = p->local.ss_family == AF_INET
-	                          ? ((const struct sockaddr_in*)&p->local)->sin_port
-	                          : ((const struct sockaddr_in6*)&p->local)->sin6_port;
+	return ntohs(a->ss_family == AF_INET ? ((const struct sockaddr_in*)a)->sin_port
+	                                     : ((const struct sockaddr_in6*)a)->sin6_port);
+}
+
+static void port_set(struct sockaddr_storage* a, uint16_t port)
+{
+	if (a->ss_family == AF_INET)
+		((struct sockaddr_in*)a)->sin_port = htons(port);
+	else
+		((struct sockaddr_in6*)a)->sin6_port = htons(port);
+}
+
+/* With it our port can be shared with connections that are still open there, ours or those of a
+ * helper that ended just now. Without it nobody gets a port that is bound but doesn't listen. */
+static int port_shared(int s, int shared)
+{
+	return setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &shared, sizeof(shared));
+}
+
+/* A TCP socket on the port of the direct lines: several share it, one that listens and one for each
+ * place that is called. @param port 0: the system chooses. @return it, or -1 */
+static int own_socket(int family, uint16_t port)
+{
+	const int one = 1;
+	const int off = 0;
+	struct sockaddr_storage at = { .ss_family = (sa_family_t)family };
+	const int s = tcp_socket(family);
+	if (s < 0)
+		return -1;
+	port_set(&at, port);
+	if (family == AF_INET6)
+		(void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+	if ((port_shared(s, 1) != 0) ||
+	    (setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0) ||
+	    (bind(s, (const struct sockaddr*)&at, hub_address_len(&at)) != 0))
+	{
+		(void)close(s);
+		return -1;
+	}
+	return s;
+}
+
+/* The same number as over UDP, when it is free: one port to open, if somebody wants to. */
+static void own_port_take(program* p)
+{
+	struct sockaddr_storage at = { 0 };
+	socklen_t len = sizeof(at);
+	if (p->ownTcp >= 0)
+		return;
+	p->ownTcp = own_socket(p->local.ss_family, port_of(&p->local));
+	if ((p->ownTcp < 0) && !p->ownPort)
+		p->ownTcp = own_socket(p->local.ss_family, 0);
+	if ((p->ownTcp >= 0) && (getsockname(p->ownTcp, (struct sockaddr*)&at, &len) == 0))
+		p->tcpPort = port_of(&at);
+}
+
+/* It listens only while an app that the hub has introduced is looking for a way. */
+static void own_listen(program* p, int open)
+{
+	if (open == (p->listen >= 0))
+		return;
+	if (open)
+	{
+		p->listen = p->tcpPort ? own_socket(p->local.ss_family, p->tcpPort) : -1;
+		if ((p->listen >= 0) && (listen(p->listen, HUB_WAITING) == 0))
+			return;
+	}
+	if (p->listen >= 0)
+		(void)close(p->listen);
+	p->listen = -1;
+	for (size_t x = 0; x < HUB_WAITING; x++)
+	{
+		hub_stream_free(p->fresh[x].stream);
+		p->fresh[x] = (newcomer){ 0 };
+	}
+}
+
+static hubStream* direct_dial(void* user, const struct sockaddr_storage* to)
+{
+	const program* p = user;
+	const int s = p->tcpPort ? own_socket(to->ss_family, p->tcpPort) : -1;
+	if (s < 0)
+		return NULL;
+	const int rc = connect(s, (const struct sockaddr*)to, hub_address_len(to));
+	if ((rc != 0) && (errno != EINPROGRESS))
+	{
+		(void)close(s);
+		return NULL;
+	}
+	return hub_stream_new(s, rc != 0);
+}
+
+/* Where this device can be reached: said to the other helper only, through the seal. */
+static int offer_make(program* p, hubOffer* offer)
+{
+	own_port_take(p);
 	memset(offer, 0, sizeof(*offer));
 	offer->tcp = p->stream != NULL;
-	hub_offer_own(offer, ntohs(port), 0);
-	if (!p->stream && (p->seenAt.ss_family != 0))
-		(void)hub_offer_add(offer, &p->seenAt, 0);
+	for (int tcp = 0; tcp < 2; tcp++)
+	{
+		struct sockaddr_storage open = p->seenAt;
+		if (tcp && !p->tcpPort)
+			break;
+		/* first what somebody has made sure of: a port they opened, an address they were given */
+		if (p->knownAs.ss_family != 0)
+			(void)hub_offer_add(offer, &p->knownAs, tcp);
+		if (p->ownPort && (open.ss_family != 0))
+		{
+			port_set(&open, p->ownPort);
+			(void)hub_offer_add(offer, &open, tcp);
+		}
+		if (!tcp && !p->stream && (p->seenAt.ss_family != 0))
+			(void)hub_offer_add(offer, &p->seenAt, tcp);
+		hub_offer_own(offer, tcp ? p->tcpPort : port_of(&p->local), tcp);
+	}
 	return RAND_bytes(offer->secret, sizeof(offer->secret)) == 1 ? 0 : -1;
 }
 
@@ -2034,6 +2144,7 @@ static void direct_end(program* p, size_t x, const char* why, uint64_t now)
 /* @return when something is due next */
 static uint64_t directs_service(program* p, uint64_t now, uint64_t due)
 {
+	int tried = 0;
 	for (size_t x = 0; x < DIRECTS; x++)
 	{
 		deviceDirect* d = &p->directs[x];
@@ -2056,14 +2167,17 @@ static uint64_t directs_service(program* p, uint64_t now, uint64_t due)
 			d->since = now;
 			p->decided = 1;
 			if (p->role == HUB_COMPUTER)
-				say("%s: connected directly, over UDP", d->label);
+				say("%s: connected directly, over %s", d->label,
+				    hub_direct_is_tcp(d->way) ? "TCP" : "UDP");
 			if ((p->role == HUB_COMPUTER) && (p->serverThere < 0))
 				(void)hub_line_text(hub_direct_line(d->way), "closed");
 			due = now;
 		}
 		const uint64_t next = hub_direct_due(d->way);
 		due = next < due ? next : due;
+		tried |= !d->open;
 	}
+	own_listen(p, tried);
 	return due;
 }
 
@@ -2080,7 +2194,7 @@ static void device_ready(program* p, uint64_t now)
 		return;
 	p->ready = 1;
 	if (direct_open(p))
-		say("connected directly, over UDP");
+		say("connected directly, over %s", hub_direct_is_tcp(p->directs[0].way) ? "TCP" : "UDP");
 	else
 		say("connected through the hub, over %s", p->stream ? "TCP" : "UDP");
 	say("the hub says: ready");
@@ -2193,13 +2307,6 @@ static void device_pipe_gone(program* p, const hubLine* line, int64_t pipe, int 
 		else
 			tcp_flush(t);
 	}
-}
-
-/* With it our port can be shared with connections that are still open there, ours or those of a
- * helper that ended just now. Without it nobody gets a port that is bound but doesn't listen. */
-static int port_shared(int s, int shared)
-{
-	return setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &shared, sizeof(shared));
 }
 
 static void tcp_accept(program* p)
@@ -2575,7 +2682,8 @@ static void direct_calls_on(program* p, hubDirectCalls* calls)
 		                                 .text = on_text,
 		                                 .pipe = on_pipe,
 		                                 .pipe_sent = on_pipe_sent,
-		                                 .pipe_gone = on_pipe_gone } };
+		                                 .pipe_gone = on_pipe_gone },
+		                       .dial = direct_dial };
 }
 
 /* may one more line come from there? */
@@ -2635,8 +2743,8 @@ static void hub_road(program* p, const hubCalls* calls, const struct sockaddr_st
 		hub_drop(p, empty, "gone");
 }
 
-/* somebody at the hub's TCP port: they have shown that their address is theirs, no more */
-static void hub_accept(program* p)
+/* somebody at our TCP port: they have shown that their address is theirs, no more */
+static void road_accept(program* p)
 {
 	for (int x = 0; x < BATCH; x++)
 	{
@@ -2714,6 +2822,30 @@ static void hub_fresh_read(program* p, const hubCalls* calls, newcomer* f)
 		else
 			hub_member_read(p, x); /* what came with it */
 		return;
+	}
+	hub_stream_free(f->stream);
+	*f = (newcomer){ 0 };
+}
+
+/* The same at a device: the first packet must show the secret of a direct line that is tried. */
+static void device_fresh_read(program* p, newcomer* f)
+{
+	const uint64_t now = hub_now();
+	const int rc = hub_stream_fill(f->stream);
+	size_t len = 0;
+	const uint8_t* data = hub_stream_next(f->stream, &len);
+	if (!data && (rc >= 0) && (len == 0))
+		return;
+	hub_address_plain(&f->from);
+	for (size_t x = 0; data && (x < DIRECTS); x++)
+	{
+		if (p->directs[x].way &&
+		    hub_direct_called(p->directs[x].way, f->stream, &f->from, data, len, now))
+		{
+			hub_direct_socket(p->directs[x].way, f->stream->sock, now); /* what came with it */
+			*f = (newcomer){ 0 };
+			return;
+		}
 	}
 	hub_stream_free(f->stream);
 	*f = (newcomer){ 0 };
@@ -2913,6 +3045,20 @@ static uint64_t device_try(program* p, const hubCalls* calls, uint64_t now)
 	return due;
 }
 
+/* who came to our TCP port and doesn't say who they are must go */
+static void fresh_service(program* p, uint64_t now)
+{
+	for (size_t x = 0; x < HUB_WAITING; x++)
+	{
+		newcomer* f = &p->fresh[x];
+		if (f->stream && (now - f->since > GUEST_TIME))
+		{
+			hub_stream_free(f->stream);
+			*f = (newcomer){ 0 };
+		}
+	}
+}
+
 /* @return when something is due next */
 static uint64_t service(program* p, const hubCalls* calls)
 {
@@ -2945,15 +3091,7 @@ static uint64_t service(program* p, const hubCalls* calls)
 			if (m->line && m->where)
 				hub_where(m);
 		}
-		for (size_t x = 0; x < HUB_WAITING; x++)
-		{
-			newcomer* f = &p->fresh[x];
-			if (f->stream && (now - f->since > GUEST_TIME))
-			{
-				hub_stream_free(f->stream);
-				*f = (newcomer){ 0 };
-			}
-		}
+		fresh_service(p, now);
 		for (int x = 1; x <= FLOWS; x++)
 		{
 			if (p->flows[x].used && (now - p->flows[x].last > FLOW_IDLE))
@@ -2977,6 +3115,7 @@ static uint64_t service(program* p, const hubCalls* calls)
 			tcp_break(&p->tcp[x]);
 	}
 	due = directs_service(p, now, due);
+	fresh_service(p, now);
 	if (!p->line)
 	{
 		const uint64_t next = device_try(p, calls, now);
@@ -3029,10 +3168,11 @@ typedef enum
 	AT_MEMBER,
 	AT_FRESH,
 	AT_LINE,
-	AT_TRY
+	AT_TRY,
+	AT_DIRECT
 } place;
 
-#define PLACES (8 + DEVICE_FLOWS + HUB_PIPES + LINES + HUB_WAITING)
+#define PLACES (8 + DEVICE_FLOWS + HUB_PIPES + LINES + HUB_WAITING + DIRECTS * HUB_DIRECT_SOCKETS)
 
 typedef struct
 {
@@ -3054,20 +3194,21 @@ static void wait_at(places* w, int fd, short events, place what, size_t index)
 static void wait_all(program* p, places* w)
 {
 	w->count = 0;
+	if (p->listen >= 0)
+		wait_at(w, p->listen, POLLIN, AT_LISTEN, 0);
+	for (size_t x = 0; x < HUB_WAITING; x++)
+	{
+		const hubStream* stream = p->fresh[x].stream;
+		if (stream)
+			wait_at(w, stream->sock, hub_stream_events(stream), AT_FRESH, x);
+	}
 	if (p->role == HUB_NONE)
 	{
-		wait_at(w, p->listen, POLLIN, AT_LISTEN, 0);
 		for (size_t x = 0; x < LINES; x++)
 		{
 			const hubStream* stream = p->members[x].stream;
 			if (stream)
 				wait_at(w, stream->sock, hub_stream_events(stream), AT_MEMBER, x);
-		}
-		for (size_t x = 0; x < HUB_WAITING; x++)
-		{
-			const hubStream* stream = p->fresh[x].stream;
-			if (stream)
-				wait_at(w, stream->sock, hub_stream_events(stream), AT_FRESH, x);
 		}
 	}
 	else
@@ -3091,13 +3232,21 @@ static void wait_all(program* p, places* w)
 			wait_at(w, p->stream->sock, hub_stream_events(p->stream), AT_LINE, 0);
 		if (p->tries[1].stream)
 			wait_at(w, p->tries[1].stream->sock, hub_stream_events(p->tries[1].stream), AT_TRY, 0);
+		for (size_t x = 0; x < DIRECTS; x++)
+		{
+			struct pollfd fds[HUB_DIRECT_SOCKETS];
+			const size_t count =
+			    p->directs[x].way ? hub_direct_poll(p->directs[x].way, fds, HUB_DIRECT_SOCKETS) : 0;
+			for (size_t y = 0; y < count; y++)
+				wait_at(w, fds[y].fd, fds[y].events, AT_DIRECT, x);
+		}
 	}
 	wait_at(w, p->road, POLLIN, AT_ROAD, 0); /* the last: what waits longer elsewhere goes first */
 }
 
 /* This socket has something. What was served before it may have ended it: then there is nothing
  * more to do here. */
-static void serve(program* p, const hubCalls* calls, place what, size_t x, short events)
+static void serve(program* p, const hubCalls* calls, place what, size_t x, int sock, short events)
 {
 	hubStream* stream = NULL;
 	switch (what)
@@ -3127,7 +3276,11 @@ static void serve(program* p, const hubCalls* calls, place what, size_t x, short
 				tcp_serve(&p->tcp[x]);
 			return;
 		case AT_LISTEN:
-			hub_accept(p);
+			road_accept(p);
+			return;
+		case AT_DIRECT:
+			if (p->directs[x].way)
+				hub_direct_socket(p->directs[x].way, sock, hub_now());
 			return;
 		case AT_MEMBER:
 			stream = p->members[x].stream;
@@ -3150,6 +3303,8 @@ static void serve(program* p, const hubCalls* calls, place what, size_t x, short
 		return;
 	if (what == AT_MEMBER)
 		hub_member_read(p, (int)x);
+	else if (what == AT_FRESH && (p->role != HUB_NONE))
+		device_fresh_read(p, &p->fresh[x]);
 	else if (what == AT_FRESH)
 		hub_fresh_read(p, calls, &p->fresh[x]);
 	else
@@ -3192,7 +3347,7 @@ static void run(program* p)
 		for (nfds_t x = 0; (ready > 0) && (x < w.count); x++)
 		{
 			if (w.fds[x].revents)
-				serve(p, &calls, w.what[x], w.index[x], w.fds[x].revents);
+				serve(p, &calls, w.what[x], w.index[x], w.fds[x].fd, w.fds[x].revents);
 		}
 		now = hub_now();
 		if (p->numbers && (now >= report))
@@ -3435,7 +3590,10 @@ static int usage(void)
 	            "    the folder holds the device's key and 'hub': the hub's fingerprint\n"
 	            "In front: --queue-ms <n> (a packet waits no longer, 20), --pipe-kb <n> (what a "
 	            "TCP connection sends ahead, 512), --numbers (a line a second) and --ours <words> "
-	            "(how the user starts these commands: 'hub')\n");
+	            "(how the user starts these commands: 'hub')\n"
+	            "For a direct line, without the hub: --port <n> (this device's port, UDP and TCP, "
+	            "when one was opened for it) and --known-as <address> <port> (where the others "
+	            "reach that port, when a provider gave another one)\n");
 	return 2;
 }
 
@@ -3447,7 +3605,7 @@ int main(int argc, char* argv[])
 	p.ours = "hub";
 	p.queueLimit = 20 * MS;
 	p.pipeWindow = HUB_PIPE_WINDOW;
-	p.road = p.listen = p.inside = p.door = p.serverAsk = -1;
+	p.road = p.listen = p.ownTcp = p.inside = p.door = p.serverAsk = -1;
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 		p.mine[x].sock = -1;
 	for (size_t x = 0; x < HUB_PIPES; x++)
@@ -3463,6 +3621,20 @@ int main(int argc, char* argv[])
 			p.numbers = 1;
 		else if ((strcmp(argv[a], "--ours") == 0) && (a + 1 < argc))
 			p.ours = argv[++a];
+		else if ((strcmp(argv[a], "--port") == 0) && (a + 1 < argc))
+		{
+			char* end = NULL;
+			const unsigned long port = strtoul(argv[++a], &end, 10);
+			if ((port < 1) || (port > 65535) || (*end != '\0'))
+				return usage();
+			p.ownPort = (uint16_t)port;
+		}
+		else if ((strcmp(argv[a], "--known-as") == 0) && (a + 2 < argc))
+		{
+			if (hub_address_read(argv[a + 1], argv[a + 2], &p.knownAs) != 0)
+				return usage();
+			a += 2;
+		}
 		else if ((strcmp(argv[a], "--queue-ms") == 0) && (a + 1 < argc))
 		{
 			char* end = NULL;
@@ -3640,6 +3812,8 @@ int main(int argc, char* argv[])
 		if (family == AF_INET6)
 			(void)setsockopt(p.road, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
 		p.local.ss_family = (sa_family_t)family;
+		if (!p.once)
+			port_set(&p.local, p.ownPort);
 		p.localLen = family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
 		if ((bind(p.road, (const struct sockaddr*)&p.local, p.localLen) != 0) ||
 		    (getsockname(p.road, (struct sockaddr*)&p.local, &p.localLen) != 0))
@@ -3709,6 +3883,8 @@ int main(int argc, char* argv[])
 		hub_stream_free(p.fresh[x].stream);
 	if (p.listen >= 0)
 		(void)close(p.listen);
+	if (p.ownTcp >= 0)
+		(void)close(p.ownTcp);
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 		device_flow_end(&p.mine[x]);
 	if (p.inside >= 0)

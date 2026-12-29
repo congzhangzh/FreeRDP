@@ -20,19 +20,27 @@
 #ifndef FREERDP_SESSION_HUB_DIRECT_H
 #define FREERDP_SESSION_HUB_DIRECT_H
 
+#include <poll.h>
+
 #include "hub_line.h"
 #include "hub_offer.h"
+#include "hub_stream.h"
 
 /* Two devices that the hub has introduced try to reach each other without it. Both knock at all
  * the other's places (hub_offer.h). At the first one that answers the app opens a line, as the one
  * to the hub is: both show their keys, and it counts only with the keys the two know from the seal.
  * Once it carries a session's packets the app says "take", and it is the direct line.
  *
+ * Beside it both call all the other's TCP places, and listen there. The same knock and the same
+ * line go through the first TCP connection that comes up (hub_stream.h); it is taken when UDP gives
+ * no answer.
+ *
  * When nothing comes up in time it is over, and the way through the hub stays. This opens no socket
  * and reads no clock. */
 
 #define HUB_DIRECT_TIME (1000ULL * 1000 * 1000)      /* the app waits no longer for an answer */
 #define HUB_DIRECT_MORE (500ULL * 1000 * 1000)       /* and so much more once there was one */
+#define HUB_DIRECT_UDP (400ULL * 1000 * 1000)        /* so long only UDP is taken */
 #define HUB_DIRECT_KEPT (10ULL * 1000 * 1000 * 1000) /* the computer's side */
 
 typedef struct hubDirectTls hubDirectTls;
@@ -42,6 +50,8 @@ typedef struct
 {
 	/** As for every line, only for the one that was taken; its send is for UDP. */
 	hubCalls line;
+	/** Calls this place, from the port that was offered. @return NULL: it can't be called now */
+	hubStream* (*dial)(void* user, const struct sockaddr_storage* to);
 } hubDirectCalls;
 
 typedef enum
@@ -69,14 +79,23 @@ void hub_direct_free(hubDirect* direct, uint64_t now);
 int hub_direct_packet(hubDirect* direct, const struct sockaddr_storage* from, const uint8_t* data,
                       size_t len, uint64_t now);
 
+/** Somebody called our port, and this was the first packet in it.
+ * @return 1: it knew the secret; the connection is ours now */
+int hub_direct_called(hubDirect* direct, hubStream* stream, const struct sockaddr_storage* from,
+                      const uint8_t* data, size_t len, uint64_t now);
+
+/** The sockets of its TCP connections. @return how many */
+size_t hub_direct_poll(const hubDirect* direct, struct pollfd* fds, size_t max);
+/** One of them has something. */
+void hub_direct_socket(hubDirect* direct, int sock, uint64_t now);
+#define HUB_DIRECT_SOCKETS (HUB_PLACES + 8)
+
 hubDirectState hub_direct_service(hubDirect* direct, uint64_t now);
 uint64_t hub_direct_due(const hubDirect* direct);
 
 /** The one that was taken, or NULL. */
 hubLine* hub_direct_line(const hubDirect* direct);
+int hub_direct_is_tcp(const hubDirect* direct);
 /** When its other side was heard last. */
 uint64_t hub_direct_heard(const hubDirect* direct);
-/** Where the other side is. */
-void hub_direct_remote(const hubDirect* direct, struct sockaddr_storage* remote);
-
 #endif /* FREERDP_SESSION_HUB_DIRECT_H */
