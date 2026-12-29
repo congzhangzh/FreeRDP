@@ -307,7 +307,8 @@ typedef struct program
 	uint16_t ownPort;                /* the same, for UDP and TCP; 0: the system chooses */
 	int ownTcp;                      /* holds the TCP port of the direct lines, and listens never */
 	uint16_t tcpPort;
-	struct sockaddr_storage seenAt; /* where the hub sees this device over UDP */
+	int tcpSeen; /* the TCP line to the hub comes from that port: so seenAt is where it is seen */
+	struct sockaddr_storage seenAt; /* where the hub sees this device's line */
 	int asked;                      /* the hub, for that */
 	int shut;                       /* over a direct line: the desktop server is not there */
 	int proven;   /* it has, since this helper started: an app may be using our port */
@@ -1921,14 +1922,19 @@ static int own_socket(int family, uint16_t port)
 	return s;
 }
 
-/* The same number as over UDP, when it is free: one port to open, if somebody wants to. */
-static void own_port_take(program* p)
+/* The same number as over UDP, when it is free: one port to open, if somebody wants to.
+ * @param fresh another one, unless the user named it */
+static void own_port_take(program* p, int fresh)
 {
 	struct sockaddr_storage at = { 0 };
 	socklen_t len = sizeof(at);
-	if (p->ownTcp >= 0)
+	fresh = fresh && !p->ownPort && (p->listen < 0); /* a try goes on with the one it has told */
+	if ((p->ownTcp >= 0) && !fresh)
 		return;
-	p->ownTcp = own_socket(p->local.ss_family, port_of(&p->local));
+	if (p->ownTcp >= 0)
+		(void)close(p->ownTcp);
+	p->tcpPort = 0;
+	p->ownTcp = own_socket(p->local.ss_family, fresh ? 0 : port_of(&p->local));
 	if ((p->ownTcp < 0) && !p->ownPort)
 		p->ownTcp = own_socket(p->local.ss_family, 0);
 	if ((p->ownTcp >= 0) && (getsockname(p->ownTcp, (struct sockaddr*)&at, &len) == 0))
@@ -1974,7 +1980,7 @@ static hubStream* direct_dial(void* user, const struct sockaddr_storage* to)
 /* Where this device can be reached: said to the other helper only, through the seal. */
 static int offer_make(program* p, hubOffer* offer)
 {
-	own_port_take(p);
+	own_port_take(p, 0);
 	memset(offer, 0, sizeof(*offer));
 	offer->tcp = p->stream != NULL;
 	for (int tcp = 0; tcp < 2; tcp++)
@@ -1990,8 +1996,14 @@ static int offer_make(program* p, hubOffer* offer)
 			port_set(&open, p->ownPort);
 			(void)hub_offer_add(offer, &open, tcp);
 		}
-		if (!tcp && !p->stream && (p->seenAt.ss_family != 0))
-			(void)hub_offer_add(offer, &p->seenAt, tcp);
+		/* What the hub sees is what a router has made of our port. Of the TCP port it sees that
+		 * only when our line to it comes from there; else it is a guess: most home routers keep it.
+		 */
+		struct sockaddr_storage seen = p->seenAt;
+		if (tcp && !p->stream && (seen.ss_family != 0))
+			port_set(&seen, p->tcpPort);
+		if ((seen.ss_family != 0) && (tcp ? !p->stream || p->tcpSeen : !p->stream))
+			(void)hub_offer_add(offer, &seen, tcp);
 		hub_offer_own(offer, tcp ? p->tcpPort : port_of(&p->local), tcp);
 	}
 	return RAND_bytes(offer->secret, sizeof(offer->secret)) == 1 ? 0 : -1;
@@ -2957,14 +2969,34 @@ static void device_try_tcp(program* p, const hubCalls* calls, uint64_t now)
 {
 	attempt* a = &p->tries[1];
 	p->tcpTried = 1;
-	const int s = tcp_socket(p->hubAddr.ss_family);
-	if (s < 0)
-		return;
-	const int rc = connect(s, (const struct sockaddr*)&p->hubAddr, p->hubAddrLen);
-	if ((rc != 0) && (errno != EINPROGRESS))
+	int rc = -1;
+	/* From the port of the direct lines: so the hub sees where a router lets the other device in
+	 * (offer_make()). A new one each time: the old one may still be known to the hub's side. */
+	int s = -1;
+	p->tcpSeen = 0;
+	if (!p->once)
 	{
-		(void)close(s);
-		return;
+		own_port_take(p, p->wasIn);
+		s = p->tcpPort ? own_socket(p->hubAddr.ss_family, p->tcpPort) : -1;
+	}
+	if (s >= 0)
+	{
+		rc = connect(s, (const struct sockaddr*)&p->hubAddr, p->hubAddrLen);
+		p->tcpSeen = (rc == 0) || (errno == EINPROGRESS);
+		if (!p->tcpSeen)
+			(void)close(s);
+	}
+	if (!p->tcpSeen)
+	{
+		s = tcp_socket(p->hubAddr.ss_family);
+		if (s < 0)
+			return;
+		rc = connect(s, (const struct sockaddr*)&p->hubAddr, p->hubAddrLen);
+		if ((rc != 0) && (errno != EINPROGRESS))
+		{
+			(void)close(s);
+			return;
+		}
 	}
 	a->stream = hub_stream_new(s, rc != 0);
 	if (a->stream)

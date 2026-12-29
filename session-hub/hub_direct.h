@@ -33,7 +33,9 @@
  *
  * Beside it both call all the other's TCP places, and listen there. The same knock and the same
  * line go through the first TCP connection that comes up (hub_stream.h); it is taken when UDP gives
- * no answer.
+ * no answer. Because both call at the same moments, from the port the hub has seen, this goes
+ * through two routers as well: each takes the other's call for the answer to its own, and the two
+ * calls become one connection.
  *
  * When nothing comes up in time it is over, and the way through the hub stays. This opens no socket
  * and reads no clock. */
