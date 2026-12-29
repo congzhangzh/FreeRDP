@@ -126,6 +126,21 @@ void SdlDevices::microphoneUsed(AudinClientContext* context, BOOL recording)
 	self->_sdl->devicesChanged();
 }
 
+/* the same: it holds its lock */
+void SdlDevices::microphoneRefused(AudinClientContext* context)
+{
+	auto* self = static_cast<SdlDevices*>(context->custom);
+	self->at(Kind::Microphone).on = false;
+	self->_microphoneFailed = true;
+	WLog_Print(self->_sdl->getWLog(), WLOG_WARN, "microphone: it can't be opened, now off");
+	self->_sdl->devicesChanged();
+}
+
+bool SdlDevices::microphoneFailed()
+{
+	return _microphoneFailed.exchange(false);
+}
+
 void SdlDevices::connected(const char* name, void* iface)
 {
 	if (!sdl::panel::replacesTopBar || !_known || !name || !iface)
@@ -159,6 +174,7 @@ void SdlDevices::connected(const char* name, void* iface)
 		_microphone = static_cast<AudinClientContext*>(iface);
 		_microphone->custom = this;
 		_microphone->Recording = microphoneUsed;
+		_microphone->Failed = microphoneRefused;
 		auto& on = at(Kind::Microphone).on;
 		const auto access = sdl::watch::microphone();
 		if (on && (access != sdl::watch::Access::Allowed))
@@ -207,6 +223,7 @@ void SdlDevices::disconnected(void* iface)
 	else if (_microphone && (_microphone == iface))
 	{
 		_microphone->Recording = nullptr;
+		_microphone->Failed = nullptr;
 		_microphone = nullptr;
 		at(Kind::Microphone).live = false;
 		at(Kind::Microphone).used = false;

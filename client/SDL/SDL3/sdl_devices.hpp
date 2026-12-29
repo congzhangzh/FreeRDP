@@ -78,6 +78,10 @@ class SdlDevices
 	 * @return false when it can't be used, nothing while there is no answer */
 	[[nodiscard]] std::optional<bool> microphoneAnswered();
 
+	/** SDL's thread: the server recorded and the microphone could not be opened, it is off now.
+	 * @return true once for each time */
+	[[nodiscard]] bool microphoneFailed();
+
 	/** Any thread. Each camera seen keeps its place */
 	[[nodiscard]] std::vector<sdl::panel::Camera> cameras();
 	/** SDL's thread. @return false when the server could not be told */
@@ -91,6 +95,7 @@ class SdlDevices
   private:
 	static void soundOffered(RdpsndClientContext* context);
 	static void microphoneUsed(AudinClientContext* context, BOOL recording);
+	static void microphoneRefused(AudinClientContext* context);
 	[[nodiscard]] bool turn(Kind kind, bool on);
 
 	struct Camera
@@ -120,6 +125,7 @@ class SdlDevices
 	std::mutex _mutex; /**< the channels' interfaces; not taken by what they call */
 	std::vector<RdpsndClientContext*> _sounds; /**< the static channel's and the dynamic one's */
 	AudinClientContext* _microphone = nullptr;
+	std::atomic<bool> _microphoneFailed = false;
 	std::shared_ptr<std::atomic<sdl::watch::Access>> _microphoneAnswer =
 	    std::make_shared<std::atomic<sdl::watch::Access>>(sdl::watch::Access::Unasked);
 

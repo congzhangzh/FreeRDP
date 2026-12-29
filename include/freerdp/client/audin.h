@@ -51,6 +51,11 @@ extern "C"
 		/** Set by the client, may be nullptr: the device was opened (it records) or closed. The
 		 * channel's thread, or Switch's: it must not wait for a thread that calls Switch */
 		void (*Recording)(AudinClientContext* context, BOOL recording);
+
+		/** Set by the client, may be nullptr: the server records, but the device does not open. It
+		 * is switched off now and the server's microphone silent; without this function the
+		 * channel ends. Called as Recording is */
+		void (*Failed)(AudinClientContext* context);
 	};
 
 	/**

@@ -558,6 +558,24 @@ static BOOL audin_open_device(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* callb
 	return TRUE;
 }
 
+/* The lock is held, the server records. Switched off nothing is opened and the server is answered
+ * the same: its microphone is there, and silent. So it is when the device can't be opened and the
+ * client has a switch it can turn off. */
+static BOOL audin_start_device(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* callback)
+{
+	WINPR_ASSERT(audin);
+	if (audin->off || audin_open_device(audin, callback))
+		return TRUE;
+	if (!audin->client.Failed)
+		return FALSE;
+	WLog_Print(audin->log, WLOG_WARN, "the microphone can't be opened, it is switched off");
+	audin->off = TRUE;
+	/* what a failed open left behind would refuse the next one */
+	(void)audin_close_device(audin);
+	audin->client.Failed(&audin->client);
+	return TRUE;
+}
+
 static UINT audin_switch(AudinClientContext* context, BOOL on)
 {
 	WINPR_ASSERT(context);
@@ -625,8 +643,7 @@ static UINT audin_process_open(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* call
 	if (error != CHANNEL_RC_OK)
 		return error;
 
-	/* switched off it is answered the same: the server's microphone is there, and silent */
-	if (!audin->off && !audin_open_device(audin, callback))
+	if (!audin_start_device(audin, callback))
 	{
 		audin->format = nullptr;
 		return ERROR_INTERNAL_ERROR;
@@ -708,7 +725,7 @@ static UINT audin_process_format_change(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLB
 		if (error != CHANNEL_RC_OK)
 			return error;
 
-		if (!audin->off && !audin_open_device(audin, callback))
+		if (!audin_start_device(audin, callback))
 		{
 			audin->recorder = nullptr;
 			audin->format = nullptr;
