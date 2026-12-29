@@ -24,6 +24,7 @@
 #include <errno.h>
 
 #include <winpr/crt.h>
+#include <winpr/sysinfo.h>
 #include <winpr/cmdline.h>
 #include <winpr/collections.h>
 
@@ -33,8 +34,18 @@
 #include "urbdrc_main.h"
 
 #include "libusb_udevice.h"
+#include "libusb_choice.h"
 
 #include <libusb.h>
+
+#if defined(__linux__)
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#include <initguid.h>
+#include <cfgmgr32.h>
+#include <usbiodef.h>
+#endif
 
 #if !defined(LIBUSB_HOTPLUG_NO_FLAGS)
 #define LIBUSB_HOTPLUG_NO_FLAGS 0
@@ -62,15 +73,51 @@ typedef struct
 	UINT16 pid;
 } VID_PID_PAIR;
 
-/* a device that arrived or left, see hotplug_callback */
+typedef enum
+{
+	TASK_ARRIVED, /* see hotplug_callback */
+	TASK_LEFT,
+	TASK_LOOK,
+	TASK_WATCH, /* the client wants the list, see UrbdrcClientContext */
+	TASK_SWITCH
+} TASK_KIND;
+
+/* work for work_thread */
 typedef struct
 {
-	libusb_hotplug_event event;
+	TASK_KIND kind;
 	uint8_t bus;
 	uint8_t addr;
-	BOOL wanted; /* arrived: to be shared */
+	BOOL wanted; /* arrived: to be shared; switch: on */
+	BOOL force;
 	VID_PID_PAIR id;
-} HOTPLUG_EVENT;
+} TASK;
+
+/* "001:004": a device in the client's list */
+#define DEVICE_ID_SIZE 8
+
+/* one device as the client was told */
+typedef struct
+{
+	char id[DEVICE_ID_SIZE];
+	char key[160];
+	char name[256];
+	char port[64];
+	uint8_t bus;
+	uint8_t addr;
+	VID_PID_PAIR numbers;
+	BOOL listed;
+	BOOL named; /* name and key were read */
+	BOOL disk;
+	BOOL media;
+	BOOL shared;
+	BOOL allowed;
+	BOOL told; /* the log says once why it can't be used */
+} LISTED;
+
+/* after a device came: udev gives it to the user a moment later */
+#define LOOKS_AFTER_CHANGE 6
+#define LOOK_MS 500
 
 typedef struct
 {
@@ -83,7 +130,7 @@ typedef struct
 	LPCSTR devices_vid_pid;
 	LPCSTR devices_addr;
 	wArrayList* hotplug_vid_pids;
-	wQueue* hotplug_events; /* HOTPLUG_EVENT, handled by poll_thread */
+	wQueue* tasks; /* TASK, done by work_thread */
 	BOOL hotplug_class_filter_set;
 	BYTE hotplug_class_filter[256 / 8];
 	UINT16 flags;
@@ -95,6 +142,14 @@ typedef struct
 	libusb_context* context;
 	HANDLE thread;
 	BOOL running;
+
+	HANDLE worker;
+	HANDLE stop;
+
+	/* work_thread's own */
+	BOOL watching;
+	LISTED* list;
+	size_t listed;
 } UDEVMAN;
 typedef UDEVMAN* PUDEVMAN;
 
@@ -175,9 +230,10 @@ static size_t udevman_register_udevice(IUDEVMAN* idevman, BYTE bus_number, BYTE 
 		if (tdev == nullptr)
 			return 0;
 
+		/* both under the lock: the server is told of the devices in the order of their numbers */
+		idevman->loading_lock(idevman);
 		id = idevman->get_next_device_id(idevman);
 		tdev->set_UsbDevice(tdev, id);
-		idevman->loading_lock(idevman);
 
 		if (udevman->head == nullptr)
 		{
@@ -222,9 +278,9 @@ static size_t udevman_register_udevice(IUDEVMAN* idevman, BYTE bus_number, BYTE 
 				continue;
 			}
 
+			idevman->loading_lock(idevman);
 			id = idevman->get_next_device_id(idevman);
 			tdev->set_UsbDevice(tdev, id);
-			idevman->loading_lock(idevman);
 
 			if (udevman->head == nullptr)
 			{
@@ -474,6 +530,16 @@ static void udevman_free(UDEVMAN* udevman)
 	if (!udevman)
 		return;
 
+	/* first who adds and removes devices */
+	if (udevman->worker)
+	{
+		(void)SetEvent(udevman->stop);
+		(void)WaitForSingleObject(udevman->worker, INFINITE);
+		(void)CloseHandle(udevman->worker);
+	}
+	if (udevman->stop)
+		(void)CloseHandle(udevman->stop);
+
 	/* unregister all devices before tearing down the libusb handling.
 	 */
 	udevman_unregister_all_udevices(&udevman->iface);
@@ -481,6 +547,7 @@ static void udevman_free(UDEVMAN* udevman)
 	udevman->running = FALSE;
 	if (udevman->thread)
 	{
+		libusb_interrupt_event_handler(udevman->context);
 		(void)WaitForSingleObject(udevman->thread, INFINITE);
 		(void)CloseHandle(udevman->thread);
 	}
@@ -488,10 +555,12 @@ static void udevman_free(UDEVMAN* udevman)
 	if (udevman->devman_loading)
 		(void)CloseHandle(udevman->devman_loading);
 
-	libusb_exit(udevman->context);
+	if (udevman->context)
+		libusb_exit(udevman->context);
 
 	ArrayList_Free(udevman->hotplug_vid_pids);
-	Queue_Free(udevman->hotplug_events);
+	Queue_Free(udevman->tasks);
+	free(udevman->list);
 	free(udevman);
 }
 
@@ -599,9 +668,30 @@ static BOOL device_is_filtered(const UDEVMAN* udevman, struct libusb_device* dev
 	return filtered;
 }
 
+static BOOL udevman_vid_pid_pair_equals(const void* objA, const void* objB)
+{
+	const VID_PID_PAIR* a = objA;
+	const VID_PID_PAIR* b = objB;
+
+	return (a->vid == b->vid) && (a->pid == b->pid);
+}
+
+static BOOL add_task(UDEVMAN* udevman, TASK task)
+{
+	WINPR_ASSERT(udevman);
+	TASK* item = calloc(1, sizeof(TASK));
+	if (!item)
+		return FALSE;
+	*item = task;
+	if (Queue_Enqueue(udevman->tasks, item))
+		return TRUE;
+	free(item);
+	return FALSE;
+}
+
 /* Runs inside libusb's event handling, where nobody else can handle events. So it only notes what
  * happened: adding or removing a device takes loading_lock, and who holds that may wait for
- * libusb's events (udev_free). hotplug_handle_events does the work. */
+ * libusb's events (udev_free). work_thread does the work. */
 static int LIBUSB_CALL hotplug_callback(struct libusb_context* ctx, struct libusb_device* dev,
                                         libusb_hotplug_event event, void* user_data)
 {
@@ -614,40 +704,513 @@ static int LIBUSB_CALL hotplug_callback(struct libusb_context* ctx, struct libus
 	if (rc != LIBUSB_SUCCESS)
 		return rc;
 
-	HOTPLUG_EVENT* item = calloc(1, sizeof(HOTPLUG_EVENT));
-	if (!item)
-		return 0;
-	item->event = event;
-	item->bus = libusb_get_bus_number(dev);
-	item->addr = libusb_get_device_address(dev);
-	item->id.vid = desc.idVendor;
-	item->id.pid = desc.idProduct;
+	TASK task = WINPR_C_ARRAY_INIT;
+	task.kind = (event == LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT) ? TASK_LEFT : TASK_ARRIVED;
+	task.bus = libusb_get_bus_number(dev);
+	task.addr = libusb_get_device_address(dev);
+	task.id.vid = desc.idVendor;
+	task.id.pid = desc.idProduct;
 	if (event == LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED)
-		item->wanted = ArrayList_Contains(udevman->hotplug_vid_pids, &item->id) ||
-		               (udevman->iface.isAutoAdd(&udevman->iface) &&
-		                !device_is_filtered(udevman, dev, &desc, event));
+		task.wanted = ArrayList_Contains(udevman->hotplug_vid_pids, &task.id) ||
+		              (udevman->iface.isAutoAdd(&udevman->iface) &&
+		               !device_is_filtered(udevman, dev, &desc, event));
 
-	if (!Queue_Enqueue(udevman->hotplug_events, item))
-		free(item);
+	(void)add_task(udevman, task);
 	return 0;
 }
 
-/* poll_thread, outside libusb's event handling */
-static void hotplug_handle_events(UDEVMAN* udevman)
-{
-	WINPR_ASSERT(udevman);
+/* ---- the client's list ---- */
 
-	HOTPLUG_EVENT* item = nullptr;
-	while ((item = Queue_Dequeue(udevman->hotplug_events)))
+static BOOL is_shared(UDEVMAN* udevman, uint8_t bus, uint8_t addr)
+{
+	return udevman_get_udevice_by_addr(&udevman->iface, bus, addr) != nullptr;
+}
+
+static const LISTED* find_listed(const UDEVMAN* udevman, uint8_t bus, uint8_t addr, VID_PID_PAIR id)
+{
+	for (size_t i = 0; i < udevman->listed; i++)
 	{
-		if (item->event == LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT)
-			del_device(&udevman->iface, DEVICE_ADD_FLAG_ALL, item->bus, item->addr, item->id.vid,
-			           item->id.pid);
-		else if (item->wanted)
-			add_device(&udevman->iface, DEVICE_ADD_FLAG_ALL, item->bus, item->addr, item->id.vid,
-			           item->id.pid);
-		free(item);
+		const LISTED* old = &udevman->list[i];
+		if ((old->bus == bus) && (old->addr == addr) &&
+		    udevman_vid_pid_pair_equals(&old->numbers, &id))
+			return old;
 	}
+	return nullptr;
+}
+
+static void read_texts(libusb_device_handle* handle, const struct libusb_device_descriptor* desc,
+                       char* maker, char* product, char* serial, int size)
+{
+	const struct
+	{
+		uint8_t index;
+		char* text;
+	} texts[] = { { desc->iManufacturer, maker },
+		          { desc->iProduct, product },
+		          { desc->iSerialNumber, serial } };
+	for (size_t i = 0; i < ARRAYSIZE(texts); i++)
+	{
+		if ((texts[i].index != 0) && !texts[i].text[0] &&
+		    (libusb_get_string_descriptor_ascii(handle, texts[i].index,
+		                                        (unsigned char*)texts[i].text, size) < 0))
+			texts[i].text[0] = '\0';
+	}
+}
+
+/* The texts of a shared device: it is open already, a second time is refused on Windows */
+static void ask_shared(UDEVMAN* udevman, const LISTED* entry,
+                       const struct libusb_device_descriptor* desc, char* maker, char* product,
+                       char* serial, int size)
+{
+	udevman->iface.loading_lock(&udevman->iface);
+	const UDEVICE* dev =
+	    (UDEVICE*)udevman_get_udevice_by_addr(&udevman->iface, entry->bus, entry->addr);
+	if (dev && dev->libusb_handle)
+		read_texts(dev->libusb_handle, desc, maker, product, serial, size);
+	udevman->iface.loading_unlock(&udevman->iface);
+}
+
+/* Opens the device for a moment, where the system does not give its texts and rights otherwise.
+ * @return FALSE when a driver of this computer uses it (the Mac) */
+static BOOL ask_device(struct libusb_device* dev, const struct libusb_device_descriptor* desc,
+                       const struct libusb_config_descriptor* config, LISTED* entry, char* maker,
+                       char* product, char* serial, int size)
+{
+	libusb_device_handle* handle = nullptr;
+	const int rc = libusb_open(dev, &handle);
+	entry->allowed = rc == LIBUSB_SUCCESS;
+	if (rc != LIBUSB_SUCCESS)
+		return TRUE;
+
+	BOOL ours = TRUE;
+#if defined(__APPLE__)
+	for (uint8_t i = 0; config && (i < config->bNumInterfaces); i++)
+	{
+		const struct libusb_interface* interface = &config->interface[i];
+		if ((interface->num_altsetting > 0) &&
+		    (libusb_kernel_driver_active(handle, interface->altsetting[0].bInterfaceNumber) == 1))
+			ours = FALSE;
+	}
+#else
+	WINPR_UNUSED(config);
+#endif
+	if (ours)
+		read_texts(handle, desc, maker, product, serial, size);
+	libusb_close(handle);
+	return ours;
+}
+
+/* The node of the device as this user may use it; -1: there is none, ask the device itself */
+static int may_open(uint8_t bus, uint8_t addr)
+{
+#if defined(__linux__)
+	char path[64] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(path, sizeof(path), "/dev/bus/usb/%03u/%03u", bus, addr);
+	if (access(path, F_OK) == 0)
+		return (access(path, R_OK | W_OK) == 0) ? 1 : 0;
+#else
+	WINPR_UNUSED(bus);
+	WINPR_UNUSED(addr);
+#endif
+	return -1;
+}
+
+static BOOL look_at_device(UDEVMAN* udevman, struct libusb_device* dev, LISTED* entry)
+{
+	struct libusb_device_descriptor desc = WINPR_C_ARRAY_INIT;
+	if (libusb_get_device_descriptor(dev, &desc) != LIBUSB_SUCCESS)
+		return FALSE;
+
+	entry->bus = libusb_get_bus_number(dev);
+	entry->addr = libusb_get_device_address(dev);
+	entry->numbers.vid = desc.idVendor;
+	entry->numbers.pid = desc.idProduct;
+	(void)_snprintf(entry->id, sizeof(entry->id), "%03u:%03u", entry->bus, entry->addr);
+	entry->shared = is_shared(udevman, entry->bus, entry->addr);
+
+	uint8_t ports[8] = WINPR_C_ARRAY_INIT;
+	const int count = libusb_get_port_numbers(dev, ports, sizeof(ports));
+	if (!usb_choice_port_name(entry->port, sizeof(entry->port), entry->bus, ports, count))
+		return FALSE; /* a root hub */
+
+	const LISTED* old = find_listed(udevman, entry->bus, entry->addr, entry->numbers);
+	if (old && old->shared && entry->shared)
+	{
+		*entry = *old;
+		return TRUE;
+	}
+
+	struct libusb_config_descriptor* config = nullptr;
+	if (libusb_get_active_config_descriptor(dev, &config) != LIBUSB_SUCCESS)
+		config = nullptr;
+	const USB_KIND kind = usb_choice_kind(&desc, config);
+	entry->disk = kind.disk;
+	entry->media = kind.media;
+	/* one the user named themselves is shown all the same */
+	entry->listed =
+	    entry->shared || (!kind.never && !usb_choice_used_by_system("", entry->port, kind.disk));
+
+	if (entry->listed)
+	{
+		const int node = may_open(entry->bus, entry->addr);
+		entry->told = old && old->told;
+		if (old && old->named)
+		{
+			memcpy(entry->name, old->name, sizeof(entry->name));
+			memcpy(entry->key, old->key, sizeof(entry->key));
+			entry->named = TRUE;
+			entry->allowed = (node < 0) ? old->allowed : (node == 1);
+		}
+		if (!entry->named || ((node < 0) && !entry->allowed && !entry->shared))
+		{
+			char maker[128] = WINPR_C_ARRAY_INIT;
+			char product[128] = WINPR_C_ARRAY_INIT;
+			char serial[128] = WINPR_C_ARRAY_INIT;
+			const BOOL texts =
+			    usb_choice_text("", entry->port, "product", product, sizeof(product));
+			(void)usb_choice_text("", entry->port, "manufacturer", maker, sizeof(maker));
+			(void)usb_choice_text("", entry->port, "serial", serial, sizeof(serial));
+			entry->allowed = node == 1;
+			if (entry->shared)
+			{
+				if (!texts)
+					ask_shared(udevman, entry, &desc, maker, product, serial, sizeof(maker));
+			}
+			else if ((node < 0) || ((node == 1) && !texts))
+				entry->listed =
+				    ask_device(dev, &desc, config, entry, maker, product, serial, sizeof(maker));
+			usb_choice_name(entry->name, sizeof(entry->name), maker, product, desc.idVendor,
+			                desc.idProduct);
+			/* without a number of its own it is known by the socket it is in */
+			if (serial[0])
+				(void)_snprintf(entry->key, sizeof(entry->key), "%04x:%04x %s", desc.idVendor,
+				                desc.idProduct, serial);
+			else
+				(void)_snprintf(entry->key, sizeof(entry->key), "%04x:%04x @%s", desc.idVendor,
+				                desc.idProduct, entry->port);
+			entry->named = entry->allowed || entry->shared || (node >= 0);
+		}
+		if (entry->shared)
+			entry->allowed = TRUE;
+	}
+	if (config)
+		libusb_free_config_descriptor(config);
+
+	if (entry->listed && !entry->allowed && !entry->told)
+	{
+		const URBDRC_PLUGIN* urbdrc = (URBDRC_PLUGIN*)udevman->iface.plugin;
+		WLog_Print(urbdrc->log, WLOG_INFO,
+#if defined(_WIN32)
+		           "USB device \"%s\" (%04x:%04x) can't be opened: it needs the UsbDk or WinUSB "
+		           "driver",
+#else
+		           "USB device \"%s\" (%04x:%04x): no permission to open it. A udev rule for it, "
+		           "or "
+		           "the group of its file in /dev/bus/usb, gives it",
+#endif
+		           entry->name, desc.idVendor, desc.idProduct);
+		entry->told = TRUE;
+	}
+	return TRUE;
+}
+
+/* Reads what is there now. @return TRUE when it differs from what the client knows */
+static BOOL look_at_devices(UDEVMAN* udevman)
+{
+	libusb_device** devices = nullptr;
+	const ssize_t total = libusb_get_device_list(udevman->context, &devices);
+	if (total < 0)
+		return FALSE;
+
+	LISTED* list = calloc((size_t)total + 1, sizeof(LISTED));
+	size_t count = 0;
+	for (ssize_t i = 0; list && (i < total); i++)
+	{
+		if (look_at_device(udevman, devices[i], &list[count]))
+			count++;
+		else
+			memset(&list[count], 0, sizeof(LISTED));
+	}
+	libusb_free_device_list(devices, 1);
+	if (!list)
+		return FALSE;
+
+	/* makers who give all their sticks one number: the socket tells them apart */
+	for (size_t i = 0; i < count; i++)
+	{
+		for (size_t j = i + 1; list[i].listed && (j < count); j++)
+		{
+			if (list[j].listed && (strcmp(list[i].key, list[j].key) == 0))
+				(void)winpr_str_append(list[j].port, list[j].key, sizeof(list[j].key), " @");
+		}
+	}
+
+	BOOL same = count == udevman->listed;
+	for (size_t i = 0; same && (i < count); i++)
+	{
+		const LISTED* a = &list[i];
+		const LISTED* b = find_listed(udevman, a->bus, a->addr, a->numbers);
+		same =
+		    b && (a->listed == b->listed) && (a->shared == b->shared) && (a->allowed == b->allowed);
+	}
+	free(udevman->list);
+	udevman->list = list;
+	udevman->listed = count;
+	return !same;
+}
+
+static void tell_devices(const UDEVMAN* udevman)
+{
+	URBDRC_PLUGIN* urbdrc = (URBDRC_PLUGIN*)udevman->iface.plugin;
+	UrbdrcDevice* devices = calloc(udevman->listed + 1, sizeof(UrbdrcDevice));
+	size_t count = 0;
+	if (!devices)
+		return;
+	for (size_t i = 0; i < udevman->listed; i++)
+	{
+		const LISTED* entry = &udevman->list[i];
+		if (!entry->listed)
+			continue;
+		UrbdrcDevice* device = &devices[count++];
+		device->id = entry->id;
+		device->key = entry->key;
+		device->name = entry->name;
+		device->shared = entry->shared;
+		device->allowed = entry->allowed;
+		device->media = entry->media;
+	}
+	IFCALL(urbdrc->context.Devices, &urbdrc->context, devices, count);
+	free(devices);
+}
+
+static BOOL is_written(UDEVMAN* udevman, uint8_t bus, uint8_t addr)
+{
+	udevman->iface.loading_lock(&udevman->iface);
+	const UDEVICE* dev = (UDEVICE*)udevman_get_udevice_by_addr(&udevman->iface, bus, addr);
+	const BOOL rc = dev && udev_is_written(dev);
+	udevman->iface.loading_unlock(&udevman->iface);
+	return rc;
+}
+
+static UINT switch_listed(UDEVMAN* udevman, const TASK* task)
+{
+	(void)look_at_devices(udevman);
+	const LISTED* entry = nullptr;
+	for (size_t i = 0; i < udevman->listed; i++)
+	{
+		if (udevman->list[i].listed && (udevman->list[i].bus == task->bus) &&
+		    (udevman->list[i].addr == task->addr))
+			entry = &udevman->list[i];
+	}
+	if (!entry)
+		return task->wanted ? ERROR_NOT_FOUND : CHANNEL_RC_OK;
+	if (!task->wanted)
+	{
+		/* also not again when it is plugged in the next time */
+		(void)ArrayList_Remove(udevman->hotplug_vid_pids, &entry->numbers);
+	}
+	if (entry->shared == task->wanted)
+		return CHANNEL_RC_OK;
+	if (!entry->allowed)
+		return ERROR_ACCESS_DENIED;
+
+	const UINT32 flags = DEVICE_ADD_FLAG_BUS | DEVICE_ADD_FLAG_DEV | DEVICE_ADD_FLAG_REGISTER;
+	if (!task->wanted)
+	{
+		if (entry->disk && !task->force && is_written(udevman, task->bus, task->addr))
+			return ERROR_BUSY;
+		(void)del_device(&udevman->iface, flags, task->bus, task->addr, 0, 0);
+		return CHANNEL_RC_OK;
+	}
+	if (entry->disk && !usb_choice_settle_disk("", entry->port) && !task->force)
+		return ERROR_BUSY;
+	(void)add_device(&udevman->iface, flags, task->bus, task->addr, 0, 0);
+	return is_shared(udevman, task->bus, task->addr) ? CHANNEL_RC_OK : ERROR_OPEN_FAILED;
+}
+
+/* ---- where libusb does not tell what is plugged in (Windows) ---- */
+
+static UINT64 usb_devices_now(void)
+{
+#if defined(_WIN32)
+	UINT64 all = 0;
+	for (int tries = 0; tries < 3; tries++)
+	{
+		ULONG size = 0;
+		GUID guid = GUID_DEVINTERFACE_USB_DEVICE;
+		if (CM_Get_Device_Interface_List_SizeW(&size, &guid, nullptr,
+		                                       CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS)
+			break;
+		WCHAR* list = calloc((size_t)size + 1, sizeof(WCHAR));
+		if (!list)
+			break;
+		const CONFIGRET rc = CM_Get_Device_Interface_ListW(&guid, nullptr, list, size,
+		                                                   CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+		for (ULONG i = 0; (rc == CR_SUCCESS) && (i < size); i++)
+			all = (all ^ list[i]) * 1099511628211ULL;
+		free(list);
+		if (rc != CR_BUFFER_SMALL) /* one more came in between */
+			break;
+	}
+	return all;
+#else
+	/* nothing to go by: a look every 2 s */
+	return GetTickCount64() / 2000;
+#endif
+}
+
+/* The shared devices that are gone leave the server. */
+static void drop_missing(UDEVMAN* udevman)
+{
+	libusb_device** devices = nullptr;
+	const ssize_t total = libusb_get_device_list(udevman->context, &devices);
+	if (total < 0)
+		return;
+	for (BOOL again = TRUE; again;)
+	{
+		again = FALSE;
+		BYTE bus = 0;
+		BYTE addr = 0;
+		IUDEVMAN* idevman = &udevman->iface;
+		idevman->loading_lock(idevman);
+		idevman->rewind(idevman);
+		while (!again && idevman->has_next(idevman))
+		{
+			IUDEVICE* dev = idevman->get_next(idevman);
+			bus = dev->get_bus_number(dev);
+			addr = dev->get_dev_number(dev);
+			again = TRUE;
+			for (ssize_t i = 0; again && (i < total); i++)
+			{
+				/* another device in the same socket can have the same address */
+				struct libusb_device_descriptor desc = WINPR_C_ARRAY_INIT;
+				again = (libusb_get_bus_number(devices[i]) != bus) ||
+				        (libusb_get_device_address(devices[i]) != addr) ||
+				        (libusb_get_device_descriptor(devices[i], &desc) != LIBUSB_SUCCESS) ||
+				        (desc.idVendor != dev->query_device_descriptor(dev, ID_VENDOR)) ||
+				        (desc.idProduct != dev->query_device_descriptor(dev, ID_PRODUCT));
+			}
+		}
+		idevman->loading_unlock(idevman);
+		if (again)
+			(void)del_device(idevman, DEVICE_ADD_FLAG_BUS | DEVICE_ADD_FLAG_DEV, bus, addr, 0, 0);
+	}
+	libusb_free_device_list(devices, 1);
+}
+
+/* ---- */
+
+static BOOL do_task(UDEVMAN* udevman, const TASK* task)
+{
+	URBDRC_PLUGIN* urbdrc = (URBDRC_PLUGIN*)udevman->iface.plugin;
+	switch (task->kind)
+	{
+		case TASK_LEFT:
+			(void)del_device(&udevman->iface, DEVICE_ADD_FLAG_ALL, task->bus, task->addr,
+			                 task->id.vid, task->id.pid);
+			return TRUE;
+		case TASK_ARRIVED:
+			if (task->wanted)
+				(void)add_device(&udevman->iface, DEVICE_ADD_FLAG_ALL, task->bus, task->addr,
+				                 task->id.vid, task->id.pid);
+			return TRUE;
+		case TASK_LOOK:
+			return TRUE;
+		case TASK_WATCH:
+			udevman->watching = TRUE;
+			(void)look_at_devices(udevman);
+			tell_devices(udevman);
+			return FALSE;
+		case TASK_SWITCH:
+		{
+			char id[DEVICE_ID_SIZE] = WINPR_C_ARRAY_INIT;
+			(void)_snprintf(id, sizeof(id), "%03u:%03u", task->bus, task->addr);
+			const UINT rc = switch_listed(udevman, task);
+			if (look_at_devices(udevman) || (rc == CHANNEL_RC_OK))
+				tell_devices(udevman);
+			IFCALL(urbdrc->context.Switched, &urbdrc->context, id, task->wanted, rc);
+			return FALSE;
+		}
+		default:
+			return FALSE;
+	}
+}
+
+/* Adds and removes devices, away from libusb's events: opening one, resetting it or writing out
+ * its file systems can take seconds, and the other devices' transfers go on meanwhile. */
+static DWORD WINAPI work_thread(LPVOID lpThreadParameter)
+{
+	UDEVMAN* udevman = (UDEVMAN*)lpThreadParameter;
+	WINPR_ASSERT(udevman);
+	const BOOL hasHotplug = libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG) != 0;
+	const HANDLE handles[] = { udevman->stop, Queue_Event(udevman->tasks) };
+	UINT64 seen = hasHotplug ? 0 : usb_devices_now();
+	unsigned looks = 0;
+
+	while (WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE,
+	                              (hasHotplug && (looks == 0)) ? INFINITE : LOOK_MS) !=
+	       WAIT_OBJECT_0)
+	{
+		BOOL changed = FALSE;
+		TASK* task = nullptr;
+		while ((WaitForSingleObject(udevman->stop, 0) != WAIT_OBJECT_0) &&
+		       ((task = Queue_Dequeue(udevman->tasks)) != nullptr))
+		{
+			changed = do_task(udevman, task) || changed;
+			free(task);
+		}
+		if (!hasHotplug)
+		{
+			const UINT64 now = usb_devices_now();
+			if (now != seen)
+			{
+				seen = now;
+				changed = TRUE;
+			}
+		}
+		if (changed)
+			looks = LOOKS_AFTER_CHANGE;
+		else if (looks == 0)
+			continue;
+		else
+			looks--;
+		if (!hasHotplug)
+			drop_missing(udevman);
+		if (udevman->watching && look_at_devices(udevman))
+			tell_devices(udevman);
+	}
+
+	ExitThread(0);
+	return 0;
+}
+
+static UINT udevman_watch(IUDEVMAN* idevman)
+{
+	TASK task = WINPR_C_ARRAY_INIT;
+	task.kind = TASK_WATCH;
+	return add_task((UDEVMAN*)idevman, task) ? CHANNEL_RC_OK : CHANNEL_RC_NO_MEMORY;
+}
+
+static void udevman_device_closed(IUDEVMAN* idevman)
+{
+	TASK task = WINPR_C_ARRAY_INIT;
+	task.kind = TASK_LOOK;
+	(void)add_task((UDEVMAN*)idevman, task);
+}
+
+static UINT udevman_switch_device(IUDEVMAN* idevman, const char* id, BOOL on, BOOL force)
+{
+	unsigned bus = 0;
+	unsigned addr = 0;
+	TASK task = WINPR_C_ARRAY_INIT;
+	if ((sscanf(id, "%3u:%3u", &bus, &addr) != 2) || (bus > UINT8_MAX) || (addr > UINT8_MAX))
+		return ERROR_INVALID_PARAMETER;
+	task.kind = TASK_SWITCH;
+	task.bus = (uint8_t)bus;
+	task.addr = (uint8_t)addr;
+	task.wanted = on;
+	task.force = force;
+	return add_task((UDEVMAN*)idevman, task) ? CHANNEL_RC_OK : CHANNEL_RC_NO_MEMORY;
 }
 
 static BOOL udevman_initialize(IUDEVMAN* idevman, UINT32 channelId)
@@ -662,14 +1225,6 @@ static BOOL udevman_initialize(IUDEVMAN* idevman, UINT32 channelId)
 	idevman->controlChannelId = channelId;
 	idevman->loading_unlock(idevman);
 	return TRUE;
-}
-
-static BOOL udevman_vid_pid_pair_equals(const void* objA, const void* objB)
-{
-	const VID_PID_PAIR* a = objA;
-	const VID_PID_PAIR* b = objB;
-
-	return (a->vid == b->vid) && (a->pid == b->pid);
 }
 
 static BOOL udevman_parse_device_id_addr(const char** str, UINT16* id1, UINT16* id2, UINT16 max,
@@ -895,12 +1450,16 @@ static void udevman_load_interface(UDEVMAN* udevman)
 	udevman->iface.loading_unlock = udevman_loading_unlock;
 	udevman->iface.initialize = udevman_initialize;
 	udevman->iface.listener_created_callback = udevman_listener_created_callback;
+	udevman->iface.watch = udevman_watch;
+	udevman->iface.switch_device = udevman_switch_device;
+	udevman->iface.device_closed = udevman_device_closed;
 }
 
 static BOOL poll_libusb_events(UDEVMAN* udevman)
 {
 	int rc = LIBUSB_SUCCESS;
-	struct timeval tv = { 0, 500 };
+	/* events and libusb_interrupt_event_handler end the wait at once */
+	struct timeval tv = { 0, 100000 };
 	if (libusb_try_lock_events(udevman->context) == 0)
 	{
 		if (libusb_event_handling_ok(udevman->context))
@@ -949,13 +1508,12 @@ static DWORD WINAPI poll_thread(LPVOID lpThreadParameter)
 		}
 	}
 	else
-		WLog_WARN(TAG, "Platform does not support libusb hotplug. USB devices plugged in later "
-		               "will not be detected.");
+		WLog_DBG(TAG, "Platform does not support libusb hotplug: a device plugged in later is only "
+		              "seen in the client's list.");
 
 	while (udevman->running)
 	{
 		poll_libusb_events(udevman);
-		hotplug_handle_events(udevman);
 	}
 
 	if (hasHotplug)
@@ -987,10 +1545,10 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE libusb_freerdp_urbdrc_client_subsystem_entry(
 	obj->fnObjectFree = free;
 	obj->fnObjectEquals = udevman_vid_pid_pair_equals;
 
-	udevman->hotplug_events = Queue_New(TRUE, -1, -1);
-	if (!udevman->hotplug_events)
+	udevman->tasks = Queue_New(TRUE, -1, -1);
+	if (!udevman->tasks)
 		goto fail;
-	obj = Queue_Object(udevman->hotplug_events);
+	obj = Queue_Object(udevman->tasks);
 	obj->fnObjectFree = free;
 
 	udevman->next_device_id = BASE_USBDEVICE_NUM;
@@ -1022,9 +1580,14 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE libusb_freerdp_urbdrc_client_subsystem_entry(
 #endif
 
 	udevman->flags = UDEVMAN_FLAG_ADD_BY_VID_PID;
-	udevman->devman_loading = CreateMutexA(nullptr, FALSE, "devman_loading");
+	/* without a name: a second client on this computer has its own */
+	udevman->devman_loading = CreateMutexA(nullptr, FALSE, nullptr);
 
 	if (!udevman->devman_loading)
+		goto fail;
+
+	udevman->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (!udevman->stop)
 		goto fail;
 
 	/* load usb device service management */
@@ -1038,6 +1601,10 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE libusb_freerdp_urbdrc_client_subsystem_entry(
 	udevman->thread = CreateThread(nullptr, 0, poll_thread, udevman, 0, nullptr);
 
 	if (!udevman->thread)
+		goto fail;
+
+	udevman->worker = CreateThread(nullptr, 0, work_thread, udevman, 0, nullptr);
+	if (!udevman->worker)
 		goto fail;
 
 	if (!pEntryPoints->pRegisterUDEVMAN(pEntryPoints->plugin, (IUDEVMAN*)udevman))

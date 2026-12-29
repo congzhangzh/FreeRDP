@@ -24,6 +24,7 @@
 #include <winpr/pool.h>
 #include <freerdp/channels/log.h>
 #include <freerdp/client/channels.h>
+#include <freerdp/client/urbdrc.h>
 
 #include <msusb.h>
 
@@ -68,6 +69,10 @@ typedef struct
 	wLog* log;
 	IWTSListener* listener;
 	BOOL initialized;
+
+	UrbdrcClientContext context; /* the listener's interface, for the client */
+	BOOL choose;                 /* URBDRC_ARG_CHOOSE: no device was named */
+	UINT32 announced;            /* the last UsbDevice the server was told of, under loading_lock */
 } URBDRC_PLUGIN;
 
 typedef BOOL (*PREGISTERURBDRCSERVICE)(IWTSPlugin* plugin, IUDEVMAN* udevman);
@@ -212,6 +217,13 @@ struct S_IUDEVMAN
 	void (*loading_unlock)(IUDEVMAN* idevman);
 	WINPR_ATTR_NODISCARD BOOL (*initialize)(IUDEVMAN* idevman, UINT32 channelId);
 	WINPR_ATTR_NODISCARD UINT (*listener_created_callback)(IUDEVMAN* idevman);
+
+	/* the client's choice during a session, UrbdrcClientContext; nullptr: none in this backend */
+	WINPR_ATTR_NODISCARD UINT (*watch)(IUDEVMAN* idevman);
+	WINPR_ATTR_NODISCARD UINT (*switch_device)(IUDEVMAN* idevman, const char* id, BOOL on,
+	                                           BOOL force);
+	/* a device's channel was closed: the client's list may differ. Waits for nothing */
+	void (*device_closed)(IUDEVMAN* idevman);
 
 	IWTSPlugin* plugin;
 	UINT32 controlChannelId;

@@ -67,6 +67,9 @@ typedef struct
 
 	libusb_context* context;
 	URBDRC_PLUGIN* urbdrc;
+
+	volatile LONG written;   /* a bulk transfer brought data to it */
+	volatile LONG writtenAt; /* GetTickCount64 of the last one, its lower half */
 } UDEVICE;
 typedef UDEVICE* PUDEVICE;
 
@@ -77,6 +80,10 @@ FREERDP_LOCAL size_t udev_new_by_id(URBDRC_PLUGIN* urbdrc, libusb_context* ctx, 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL IUDEVICE* udev_new_by_addr(URBDRC_PLUGIN* urbdrc, libusb_context* context,
                                          BYTE bus_number, BYTE dev_number);
+
+/* The server wrote to it a moment ago. For a disk: its commands alone don't count. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL udev_is_written(const UDEVICE* udev);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL const char* usb_interface_class_to_string(uint8_t c_class);

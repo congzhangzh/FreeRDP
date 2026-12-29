@@ -26,6 +26,7 @@
 #include <winpr/cast.h>
 #include <winpr/wtypes.h>
 #include <winpr/sysinfo.h>
+#include <winpr/interlocked.h>
 #include <winpr/collections.h>
 
 #include <errno.h>
@@ -408,6 +409,28 @@ static const LIBUSB_ENDPOINT_DESCEIPTOR* func_get_ep_desc(LIBUSB_CONFIG_DESCRIPT
 	return nullptr;
 }
 
+/* A disk's command has 31 bytes (bulk only) or up to 256 (UAS), its data comes in blocks */
+#define WRITTEN_LEAST 512
+/* A computer writes a file out in bursts, the last one a few seconds after the first */
+#define WRITTEN_MS 5000
+
+static void udev_note_written(IUDEVICE* idev, int transferDir, UINT32 length)
+{
+	UDEVICE* pdev = (UDEVICE*)idev;
+	if ((transferDir != USBD_TRANSFER_DIRECTION_OUT) || (length < WRITTEN_LEAST))
+		return;
+	const LONG at = InterlockedExchange(&pdev->writtenAt, (LONG)(UINT32)GetTickCount64());
+	const LONG before = InterlockedExchange(&pdev->written, 1);
+	WINPR_UNUSED(at);
+	WINPR_UNUSED(before);
+}
+
+BOOL udev_is_written(const UDEVICE* udev)
+{
+	WINPR_ASSERT(udev);
+	return udev->written && ((UINT32)GetTickCount64() - (UINT32)udev->writtenAt < WRITTEN_MS);
+}
+
 static void LIBUSB_CALL func_bulk_transfer_cb(struct libusb_transfer* transfer)
 {
 	uint32_t streamID = 0;
@@ -424,6 +447,10 @@ static void LIBUSB_CALL func_bulk_transfer_cb(struct libusb_transfer* transfer)
 
 	if (list_contains(list, streamID))
 	{
+		if (transfer->type == LIBUSB_TRANSFER_TYPE_BULK)
+			udev_note_written(user_data->idev, user_data->transferDir,
+			                  WINPR_ASSERTING_INT_CAST(UINT32, transfer->length));
+
 		const UINT32 InterfaceId =
 		    ((STREAM_ID_PROXY << 30) | user_data->idev->get_ReqCompletion(user_data->idev));
 		const UINT32 RequestID = streamID & INTERFACE_ID_MASK;
@@ -1597,6 +1624,7 @@ static int libusb_udev_bulk_or_interrupt_transfer(
 	{
 		case BULK_TRANSFER:
 			/** Bulk Transfer */
+			udev_note_written(idev, transferDir, BufferSize);
 			libusb_fill_bulk_transfer(
 			    transfer, pdev->libusb_handle, WINPR_ASSERTING_INT_CAST(uint8_t, EndpointAddress),
 			    Stream_Pointer(user_data->data), WINPR_ASSERTING_INT_CAST(int, BufferSize),

@@ -488,6 +488,8 @@ static UINT urbdrc_exchange_capabilities(GENERIC_CHANNEL_CALLBACK* callback, wSt
 static BOOL urbdrc_announce_devices(IUDEVMAN* udevman)
 {
 	UINT error = ERROR_SUCCESS;
+	URBDRC_PLUGIN* urbdrc = (URBDRC_PLUGIN*)udevman->plugin;
+	WINPR_ASSERT(urbdrc);
 
 	udevman->loading_lock(udevman);
 	udevman->rewind(udevman);
@@ -495,17 +497,22 @@ static BOOL urbdrc_announce_devices(IUDEVMAN* udevman)
 	while (udevman->has_next(udevman))
 	{
 		IUDEVICE* pdev = udevman->get_next(udevman);
+		const UINT32 deviceId = pdev->get_UsbDevice(pdev);
 
-		if (!pdev->isAlreadySend(pdev))
+		/* Once for each device: one that still waits for its channel is not announced again with
+		 * the next one, the server would open a channel too many. The numbers only grow. */
+		if (!pdev->isAlreadySend(pdev) && (deviceId > urbdrc->announced))
 		{
 			UINT cerror = ERROR_SUCCESS;
-			const UINT32 deviceId = pdev->get_UsbDevice(pdev);
 			udevman->loading_lock(udevman);
 			if (!pdev->isChannelClosed(pdev))
 			{
 				IWTSVirtualChannel* channel = get_channel(udevman);
 				if (channel)
+				{
 					cerror = urdbrc_send_virtual_channel_add(udevman->plugin, channel, deviceId);
+					urbdrc->announced = deviceId;
+				}
 			}
 			udevman->loading_unlock(udevman);
 			if (cerror != ERROR_SUCCESS)
@@ -708,7 +715,10 @@ static void urbdrc_close_devices(IUDEVMAN* udevman, UINT32 channelId)
 		/* Need to notify the local backend the device is gone.
 		 * This unregisters the device and leaves the iterator at its successor. */
 		if (pdev->isAlreadySend(pdev) && (pdev->get_channelID(pdev) == channelId))
+		{
 			pdev->markChannelClosed(pdev);
+			IFCALL(udevman->device_closed, udevman);
+		}
 	}
 }
 
@@ -776,6 +786,25 @@ static UINT urbdrc_on_new_channel_connection(IWTSListenerCallback* pListenerCall
 	return CHANNEL_RC_OK;
 }
 
+static UINT urbdrc_client_watch(UrbdrcClientContext* context)
+{
+	WINPR_ASSERT(context);
+	URBDRC_PLUGIN* urbdrc = context->handle;
+	if (!urbdrc || !urbdrc->udevman)
+		return ERROR_INVALID_PARAMETER;
+	return IFCALLRESULT(ERROR_NOT_SUPPORTED, urbdrc->udevman->watch, urbdrc->udevman);
+}
+
+static UINT urbdrc_client_switch(UrbdrcClientContext* context, const char* id, BOOL on, BOOL force)
+{
+	WINPR_ASSERT(context);
+	URBDRC_PLUGIN* urbdrc = context->handle;
+	if (!urbdrc || !urbdrc->udevman || !id)
+		return ERROR_INVALID_PARAMETER;
+	return IFCALLRESULT(ERROR_NOT_SUPPORTED, urbdrc->udevman->switch_device, urbdrc->udevman, id,
+	                    on, force);
+}
+
 /**
  * Function description
  *
@@ -788,8 +817,12 @@ static UINT urbdrc_plugin_initialize(IWTSPlugin* pPlugin, IWTSVirtualChannelMana
 	IUDEVMAN* udevman = nullptr;
 	char channelName[sizeof(URBDRC_CHANNEL_NAME)] = { URBDRC_CHANNEL_NAME };
 
-	if (!urbdrc || !urbdrc->udevman)
+	if (!urbdrc)
 		return ERROR_INVALID_PARAMETER;
+
+	/* no USB here and none was asked for: a session without the channel */
+	if (!urbdrc->udevman)
+		return urbdrc->choose ? CHANNEL_RC_OK : ERROR_INVALID_PARAMETER;
 
 	if (urbdrc->initialized)
 	{
@@ -813,6 +846,11 @@ static UINT urbdrc_plugin_initialize(IWTSPlugin* pPlugin, IWTSVirtualChannelMana
 	                                     &urbdrc->listener_callback->iface, &urbdrc->listener);
 	if (status != CHANNEL_RC_OK)
 		return status;
+
+	urbdrc->context.handle = urbdrc;
+	urbdrc->context.Watch = urbdrc_client_watch;
+	urbdrc->context.Switch = urbdrc_client_switch;
+	urbdrc->listener->pInterface = &urbdrc->context;
 
 	status = CHANNEL_RC_OK;
 	if (udevman->listener_created_callback)
@@ -893,7 +931,8 @@ static UINT urbdrc_load_udevman_addin(IWTSPlugin* pPlugin, LPCSTR name, const AD
 	const UINT error = entry(&entryPoints);
 	if (error)
 	{
-		WLog_Print(urbdrc->log, WLOG_ERROR, "%s entry returns error.", name);
+		WLog_Print(urbdrc->log, urbdrc->choose ? WLOG_DEBUG : WLOG_ERROR, "%s entry returns error.",
+		           name);
 		return error;
 	}
 
@@ -921,6 +960,8 @@ static UINT urbdrc_process_addin_args(URBDRC_PLUGIN* urbdrc, const ADDIN_ARGV* a
 		  "subsystem" },
 		{ "dev", COMMAND_LINE_VALUE_REQUIRED, "<device list>", nullptr, nullptr, -1, nullptr,
 		  "devices" },
+		{ URBDRC_ARG_CHOOSE, COMMAND_LINE_VALUE_FLAG, "", nullptr, nullptr, -1, nullptr,
+		  "the client chooses during the session" },
 		{ "encode", COMMAND_LINE_VALUE_FLAG, "", nullptr, nullptr, -1, nullptr, "encode" },
 		{ "quality", COMMAND_LINE_VALUE_REQUIRED, "<[0-2] -> [high-medium-low]>", nullptr, nullptr,
 		  -1, nullptr, "quality" },
@@ -952,6 +993,10 @@ static UINT urbdrc_process_addin_args(URBDRC_PLUGIN* urbdrc, const ADDIN_ARGV* a
 		{
 			if (!urbdrc_set_subsystem(urbdrc, arg->Value))
 				return ERROR_OUTOFMEMORY;
+		}
+		CommandLineSwitchCase(arg, URBDRC_ARG_CHOOSE)
+		{
+			urbdrc->choose = TRUE;
 		}
 		CommandLineSwitchDefault(arg)
 		{
@@ -1128,7 +1173,13 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE urbdrc_DVCPluginEntry(IDRDYNVC_ENTRY_POINTS* 
 	if (!urbdrc->subsystem && !urbdrc_set_subsystem(urbdrc, "libusb"))
 		goto fail;
 
-	return urbdrc_load_udevman_addin(&urbdrc->iface, urbdrc->subsystem, args);
+	status = urbdrc_load_udevman_addin(&urbdrc->iface, urbdrc->subsystem, args);
+	if ((status != CHANNEL_RC_OK) && urbdrc->choose)
+	{
+		WLog_Print(urbdrc->log, WLOG_INFO, "USB devices can't be used on this computer");
+		return CHANNEL_RC_OK;
+	}
+	return status;
 fail:
 	return status;
 }
