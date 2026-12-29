@@ -61,6 +61,11 @@ static int test_kind(void)
 #endif
 	const struct libusb_device_descriptor hub = { .bDeviceClass = 9 };
 	CHECK(usb_choice_kind(&hub, nullptr).never);
+	/* what it is stands in the configuration, and that can't be read */
+	const struct libusb_device_descriptor unknown = { .bDeviceClass = 0 };
+	CHECK(usb_choice_kind(&unknown, nullptr).never);
+	const struct libusb_device_descriptor vendor = { .bDeviceClass = 0xff };
+	CHECK(usb_choice_kind(&vendor, nullptr).never);
 	return 0;
 }
 

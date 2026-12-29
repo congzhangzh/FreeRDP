@@ -30,6 +30,7 @@ typedef struct
 	uint8_t cls; /* of its one interface */
 	BOOL driver; /* this computer uses it, as a Mac says it */
 	BOOL closed; /* this user may not open it */
+	BOOL mute;   /* its configuration can't be read */
 } PRETEND;
 
 #define BUS 250
@@ -95,7 +96,10 @@ static struct libusb_config_descriptor config = { .bNumInterfaces = 1, .interfac
 static int pretend_get_active_config_descriptor(libusb_device* dev,
                                                 struct libusb_config_descriptor** now)
 {
+	if (of(dev)->mute)
+		return LIBUSB_ERROR_NOT_FOUND;
 	alt.bInterfaceClass = of(dev)->cls;
+	alt.bInterfaceProtocol = (of(dev)->cls == LIBUSB_CLASS_HID) ? 1 : 0; /* a keyboard */
 	*now = &config;
 	return LIBUSB_SUCCESS;
 }
@@ -357,6 +361,31 @@ static int test_no_open(void)
 	return 0;
 }
 
+/* A device whose configuration can't be read may be a keyboard: not offered while that is so */
+static int test_no_configuration(void)
+{
+	const PRETEND keyboard = {
+		.here = TRUE, .vendorId = 0x1111, .cls = LIBUSB_CLASS_HID, .mute = TRUE
+	};
+	const PRETEND box = {
+		.here = TRUE, .vendorId = 0x2222, .cls = LIBUSB_CLASS_VENDOR_SPEC, .mute = TRUE
+	};
+	CHECK(unplug_all());
+	pretend[0] = keyboard;
+	pretend[1] = box;
+	for (int i = 0; i < 3; i++)
+		CHECK(look_gives(""));
+	CHECK((press(0) == ERROR_NOT_FOUND) && (press(1) == ERROR_NOT_FOUND) && (taken == 0));
+
+	pretend[0].mute = FALSE;
+	pretend[1].mute = FALSE;
+	CHECK(look_gives("250:002 " NAME "|"));
+	pretend[1].mute = TRUE;
+	CHECK(look_gives(""));
+	CHECK(opened == 0);
+	return 0;
+}
+
 int TestUsbList(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -372,6 +401,8 @@ int TestUsbList(int argc, char* argv[])
 		rc = test_used_by_driver();
 	if (rc == 0)
 		rc = test_no_open();
+	if (rc == 0)
+		rc = test_no_configuration();
 	free(manager.list);
 	ArrayList_Free(manager.hotplug_vid_pids);
 	if (manager.devman_loading)

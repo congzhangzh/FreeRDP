@@ -38,7 +38,8 @@ typedef struct
 	BOOL media; /* a camera or a sound device */
 } USB_KIND;
 
-/* By the descriptors alone, config may be nullptr */
+/* By the descriptors alone. config nullptr: it can't be read, so nobody can tell that this is no
+ * keyboard, and it is not offered */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL USB_KIND usb_choice_kind(const struct libusb_device_descriptor* device,
                                        const struct libusb_config_descriptor* config);

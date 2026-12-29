@@ -95,7 +95,11 @@ USB_KIND usb_choice_kind(const struct libusb_device_descriptor* device,
 	WINPR_ASSERT(device);
 	usb_choice_look(&kind, device->bDeviceClass, device->bDeviceSubClass, device->bDeviceProtocol);
 	if (!config)
+	{
+		/* most keyboards and mice say what they are only there */
+		kind.never = TRUE;
 		return kind;
+	}
 	for (uint8_t i = 0; i < config->bNumInterfaces; i++)
 	{
 		const struct libusb_interface* interface = &config->interface[i];
