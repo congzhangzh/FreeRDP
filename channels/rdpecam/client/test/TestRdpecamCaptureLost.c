@@ -198,6 +198,41 @@ static int test_lost(CameraDevice* dev, IWTSVirtualChannelCallback* channel)
 	return 0;
 }
 
+static void recording(RdpecamClientContext* client, WINPR_ATTR_UNUSED const char* id, BOOL on)
+{
+	*(BOOL*)client->custom = on;
+}
+
+/* switched off, or pulled out, while the server uses it */
+static int test_off(CameraDevice* dev, IWTSVirtualChannelCallback* channel)
+{
+	BOOL open = FALSE;
+	dev->ecam->client.custom = &open;
+	dev->ecam->client.Recording = recording;
+
+	CHECK(server(channel, CAM_MSG_ID_MediaTypeListRequest, nullptr, 0) == CHANNEL_RC_OK);
+	BYTE type[26] = WINPR_C_ARRAY_INIT;
+	memcpy(type, &s_last[2], sizeof(type));
+	const size_t starts = s_starts;
+	CHECK(server(channel, CAM_MSG_ID_StartStreamsRequest, type, sizeof(type)) == CHANNEL_RC_OK);
+	CHECK(open && (s_starts == starts + 1));
+
+	ecam_dev_switch(dev, FALSE);
+	CHECK(!open);
+	CHECK(server(channel, CAM_MSG_ID_SampleRequest, nullptr, 0) == CHANNEL_RC_OK);
+	CHECK((s_count == 1) && (s_sent[0] == CAM_MSG_ID_SampleErrorResponse));
+	CHECK(server(channel, CAM_MSG_ID_StartStreamsRequest, type, sizeof(type)) == CHANNEL_RC_OK);
+	CHECK((s_count == 1) && (s_sent[0] == CAM_MSG_ID_ErrorResponse));
+	CHECK(!open && (s_starts == starts + 1));
+
+	ecam_dev_switch(dev, TRUE);
+	CHECK(server(channel, CAM_MSG_ID_StartStreamsRequest, type, sizeof(type)) == CHANNEL_RC_OK);
+	CHECK(open && (s_starts == starts + 2));
+	CHECK(server(channel, CAM_MSG_ID_StopStreamsRequest, nullptr, 0) == CHANNEL_RC_OK);
+	CHECK(!open);
+	return 0;
+}
+
 int TestRdpecamCaptureLost(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	ICamHal hal = { .RequestDrivenCapture = TRUE,
@@ -208,6 +243,7 @@ int TestRdpecamCaptureLost(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* a
 	GENERIC_LISTENER_CALLBACK listener = { .channel_mgr = &mgr };
 	CameraPlugin ecam = { .hlistener = &listener, .ihal = &hal, .version = ECAM_PROTO_VERSION };
 
+	CHECK(InitializeCriticalSectionEx(&ecam.lock, 0, 0));
 	CameraDevice* dev = ecam_dev_create(&ecam, "cam", "Camera");
 	CHECK(dev && s_listener);
 	IWTSVirtualChannelCallback* channel = nullptr;
@@ -215,9 +251,12 @@ int TestRdpecamCaptureLost(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* a
 	CHECK(s_listener->OnNewChannelConnection(s_listener, nullptr, nullptr, &accept, &channel) ==
 	      CHANNEL_RC_OK);
 
-	const int rc = test_lost(dev, channel);
+	int rc = test_lost(dev, channel);
+	if (rc == 0)
+		rc = test_off(dev, channel);
 	const UINT closed = channel->OnClose(channel);
 	ecam_dev_destroy(dev);
+	DeleteCriticalSection(&ecam.lock);
 	CHECK(closed == CHANNEL_RC_OK);
 	return rc;
 }

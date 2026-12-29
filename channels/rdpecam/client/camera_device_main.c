@@ -74,6 +74,15 @@ static const CAM_MEDIA_FORMAT_INFO* getSupportedFormats(size_t* pCount)
 	return formats;
 }
 
+static void ecam_dev_set_recording(CameraDevice* dev, CameraDeviceStream* stream, BOOL recording)
+{
+	if (stream->captureRunning == recording)
+		return;
+	stream->captureRunning = recording;
+	RdpecamClientContext* client = &dev->ecam->client;
+	IFCALL(client->Recording, client, dev->deviceId, recording);
+}
+
 /* DecodingRequired describes the transmitted format: compressed H.264 and MJPEG
  * samples need decoding on the server; raw samples do not. */
 WINPR_ATTR_NODISCARD
@@ -274,7 +283,7 @@ static UINT ecam_dev_sample_captured_callback(CameraDevice* dev, size_t streamIn
 		if (idle >= ECAM_CAPTURE_IDLE_TIMEOUT_MS)
 		{
 			WLog_DBG(TAG, "No sample requested for %" PRIu64 " ms, releasing capture device", idle);
-			stream->captureRunning = FALSE;
+			ecam_dev_set_recording(dev, stream, FALSE);
 			ret = ECAM_SAMPLE_CAPTURE_DRAINED;
 			goto out;
 		}
@@ -345,7 +354,7 @@ void ecam_dev_capture_lost(CameraDevice* dev, size_t streamIndex, CAM_ERROR_CODE
 	EnterCriticalSection(&stream->lock);
 	const LONG waiting = stream->streaming ? stream->samplesRequested : 0;
 	GENERIC_CHANNEL_CALLBACK* hchannel = stream->hSampleReqChannel;
-	stream->captureRunning = FALSE;
+	ecam_dev_set_recording(dev, stream, FALSE);
 	stream->samplesRequested = 0;
 	stream->haveSample = FALSE;
 	LeaveCriticalSection(&stream->lock);
@@ -375,7 +384,7 @@ static void ecam_dev_stop_stream(CameraDevice* dev, size_t streamIndex)
 	if (stream->streaming)
 	{
 		stream->streaming = FALSE;
-		stream->captureRunning = FALSE;
+		ecam_dev_set_recording(dev, stream, FALSE);
 		dev->ihal->StopStream(dev->ihal, dev->deviceId, 0);
 	}
 
@@ -525,12 +534,12 @@ static UINT ecam_dev_process_start_streams_request(CameraDevice* dev,
 		return ERROR_INVALID_DATA;
 	}
 
-	stream->captureRunning = TRUE;
+	ecam_dev_set_recording(dev, stream, TRUE);
 	const CAM_ERROR_CODE error = dev->ihal->StartStream(dev->ihal, dev, streamIndex, &mediaType,
 	                                                    ecam_dev_sample_captured_callback);
 	if (error)
 	{
-		stream->captureRunning = FALSE;
+		ecam_dev_set_recording(dev, stream, FALSE);
 		WLog_ERR(TAG, "StartStream failure");
 		ecam_dev_stop_stream(dev, streamIndex);
 		ecam_channel_send_error_response(dev->ecam, hchannel, error);
@@ -644,7 +653,7 @@ static UINT ecam_dev_process_sample_request(CameraDevice* dev, GENERIC_CHANNEL_C
 	const UINT ret = ecam_dev_send_pending(dev, streamIndex, stream);
 	if (dev->ihal->RequestDrivenCapture && (ret == CHANNEL_RC_OK) && !stream->captureRunning)
 	{
-		stream->captureRunning = TRUE;
+		ecam_dev_set_recording(dev, stream, TRUE);
 		mediaType = stream->currMediaType;
 		mediaType.Format = streamInputFormat(stream);
 		startCapture = TRUE;
@@ -661,7 +670,7 @@ static UINT ecam_dev_process_sample_request(CameraDevice* dev, GENERIC_CHANNEL_C
 		{
 			WLog_ERR(TAG, "StartStream failure");
 			EnterCriticalSection(&stream->lock);
-			stream->captureRunning = FALSE;
+			ecam_dev_set_recording(dev, stream, FALSE);
 			if (stream->samplesRequested > 0)
 				stream->samplesRequested--;
 			LeaveCriticalSection(&stream->lock);
@@ -928,6 +937,16 @@ static UINT ecam_dev_on_data_received(IWTSVirtualChannelCallback* pChannelCallba
 	WLog_DBG(TAG, "ChannelId=%" PRIu32 ", MessageId=0x%02" PRIx8 ", Version=%d",
 	         hchannel->channel_mgr->GetChannelId(hchannel->channel), messageId, version);
 
+	EnterCriticalSection(&dev->ecam->lock);
+	if (dev->off && (messageId != CAM_MSG_ID_DeactivateDeviceRequest) &&
+	    (messageId != CAM_MSG_ID_StopStreamsRequest) && (messageId != CAM_MSG_ID_SampleRequest))
+	{
+		WLog_INFO(TAG, "camera %s is switched off: MessageId=0x%02" PRIx8 " refused", dev->deviceId,
+		          messageId);
+		error = ecam_channel_send_error_response(dev->ecam, hchannel, CAM_ERROR_CODE_ItemNotFound);
+		goto out;
+	}
+
 	switch (messageId)
 	{
 		case CAM_MSG_ID_ActivateDeviceRequest:
@@ -974,6 +993,8 @@ static UINT ecam_dev_on_data_received(IWTSVirtualChannelCallback* pChannelCallba
 			break;
 	}
 
+out:
+	LeaveCriticalSection(&dev->ecam->lock);
 	return error;
 }
 
@@ -1003,6 +1024,7 @@ static UINT ecam_dev_on_close(IWTSVirtualChannelCallback* pChannelCallback)
 
 	WLog_DBG(TAG, "entered");
 
+	EnterCriticalSection(&dev->ecam->lock);
 	for (size_t i = 0; i < ECAM_DEVICE_MAX_STREAMS; i++)
 		ecam_dev_stop_stream(dev, i);
 
@@ -1010,6 +1032,7 @@ static UINT ecam_dev_on_close(IWTSVirtualChannelCallback* pChannelCallback)
 	for (size_t i = 0; i < ECAM_DEVICE_MAX_STREAMS; i++)
 		if (dev->streams[i].hSampleReqChannel == hchannel)
 			dev->streams[i].hSampleReqChannel = nullptr;
+	LeaveCriticalSection(&dev->ecam->lock);
 
 	free(hchannel);
 	return CHANNEL_RC_OK;
@@ -1135,6 +1158,15 @@ CameraDevice* ecam_dev_create(CameraPlugin* ecam, const char* deviceId,
  * OBJECT_FREE_FN for devices hash table value
  *
  */
+void ecam_dev_switch(CameraDevice* dev, BOOL on)
+{
+	WINPR_ASSERT(dev);
+
+	dev->off = !on;
+	for (size_t i = 0; !on && (i < ECAM_DEVICE_MAX_STREAMS); i++)
+		ecam_dev_stop_stream(dev, i);
+}
+
 void ecam_dev_destroy(CameraDevice* dev)
 {
 	if (!dev)

@@ -32,6 +32,7 @@
 #include <freerdp/types.h>
 
 #include <freerdp/client/channels.h>
+#include <freerdp/client/rdpecam.h>
 #include <freerdp/channels/log.h>
 #include <freerdp/channels/rdpecam.h>
 #include <freerdp/codecs.h>
@@ -78,6 +79,13 @@ typedef struct
 	ECAM_DEVICE_FILTER* filter; /* the device: arguments: which cameras are announced */
 
 	BOOL connected;
+
+	RdpecamClientContext client;
+	CRITICAL_SECTION lock; /* devices, what the server asks of them, and the switches; the capture
+	                        * threads never take it, stopping a stream waits for them */
+	GENERIC_CHANNEL_CALLBACK* ready; /* the server takes cameras on this channel */
+	RdpecamFound found;              /* during client.Enumerate */
+	void* foundArg;
 } CameraPlugin;
 
 typedef struct
@@ -135,6 +143,7 @@ typedef struct
 	CameraPlugin* ecam;
 	ICamHal* ihal; /* HAL interface, same as used by CameraPlugin */
 	char deviceId[32];
+	BOOL off; /* switched off or pulled out: the server gets nothing of it */
 	CameraDeviceStream streams[ECAM_DEVICE_MAX_STREAMS];
 
 } CameraDevice;
@@ -270,6 +279,10 @@ WINPR_ATTR_NODISCARD FREERDP_LOCAL UINT ecam_channel_write(CameraPlugin* ecam,
 
 /* ecam device interface */
 FREERDP_LOCAL void ecam_dev_destroy(CameraDevice* dev);
+
+/** Off: its streams end, its device is closed and what the server still asks of it is refused.
+ * The plugin's lock is held */
+FREERDP_LOCAL void ecam_dev_switch(CameraDevice* dev, BOOL on);
 
 WINPR_ATTR_MALLOC(ecam_dev_destroy, 1)
 WINPR_ATTR_NODISCARD

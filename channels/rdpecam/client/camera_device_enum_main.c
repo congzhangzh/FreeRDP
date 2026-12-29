@@ -139,6 +139,49 @@ static UINT ecam_send_device_added_notification(CameraPlugin* ecam,
 	return ecam_channel_write(ecam, hchannel, msg, s, TRUE);
 }
 
+static UINT ecam_send_device_removed_notification(CameraPlugin* ecam,
+                                                  GENERIC_CHANNEL_CALLBACK* hchannel,
+                                                  const char* channelName)
+{
+	const CAM_MSG_ID msg = CAM_MSG_ID_DeviceRemovedNotification;
+
+	WINPR_ASSERT(ecam);
+
+	const size_t len = strlen(channelName) + 1;
+	wStream* s = Stream_New(nullptr, CAM_HEADER_SIZE + len);
+	if (!s)
+	{
+		WLog_ERR(TAG, "Stream_New failed!");
+		return ERROR_NOT_ENOUGH_MEMORY;
+	}
+
+	Stream_Write_UINT8(s, WINPR_ASSERTING_INT_CAST(uint8_t, ecam->version));
+	Stream_Write_UINT8(s, WINPR_ASSERTING_INT_CAST(uint8_t, msg));
+	Stream_Write(s, channelName, len);
+
+	return ecam_channel_write(ecam, hchannel, msg, s, TRUE);
+}
+
+/* the lock is held */
+static CameraDevice* ecam_get_device(CameraPlugin* ecam, const char* deviceId,
+                                     const char* deviceName)
+{
+	CameraDevice* dev = HashTable_GetItemValue(ecam->devices, deviceId);
+	if (dev)
+	{
+		WLog_DBG(TAG, "Device %s already exists", deviceId);
+		return dev;
+	}
+
+	dev = ecam_dev_create(ecam, deviceId, deviceName);
+	if (dev && !HashTable_Insert(ecam->devices, deviceId, dev))
+	{
+		ecam_dev_destroy(dev);
+		return nullptr;
+	}
+	return dev;
+}
+
 /**
  * Function description
  *
@@ -157,19 +200,8 @@ static UINT ecam_ihal_device_added_callback(CameraPlugin* ecam, GENERIC_CHANNEL_
 	}
 	WLog_INFO(TAG, "camera %s \"%s\": announced, %s", deviceId, deviceName, reason);
 
-	if (!HashTable_ContainsKey(ecam->devices, deviceId))
-	{
-		CameraDevice* dev = ecam_dev_create(ecam, deviceId, deviceName);
-		if (!HashTable_Insert(ecam->devices, deviceId, dev))
-		{
-			ecam_dev_destroy(dev);
-			return ERROR_INTERNAL_ERROR;
-		}
-	}
-	else
-	{
-		WLog_DBG(TAG, "Device %s already exists", deviceId);
-	}
+	if (!ecam_get_device(ecam, deviceId, deviceName))
+		return ERROR_INTERNAL_ERROR;
 
 	ecam_send_device_added_notification(ecam, hchannel, deviceName, deviceId /*channelName*/);
 
@@ -188,6 +220,65 @@ static UINT ecam_enumerate_devices(CameraPlugin* ecam, GENERIC_CHANNEL_CALLBACK*
 	    ecam->ihal->Enumerate(ecam->ihal, ecam_ihal_device_added_callback, ecam, hchannel);
 	(void)ecam_device_filter_end(ecam->filter);
 	return count;
+}
+
+static UINT ecam_client_found(CameraPlugin* ecam,
+                              WINPR_ATTR_UNUSED GENERIC_CHANNEL_CALLBACK* hchannel,
+                              const char* deviceId, const char* deviceName)
+{
+	ecam->found(ecam->foundArg, deviceId, deviceName,
+	            ecam_device_filter_wants(ecam->filter, deviceId, nullptr));
+	return CHANNEL_RC_OK;
+}
+
+static UINT ecam_client_enumerate(RdpecamClientContext* context, RdpecamFound found, void* arg)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(found);
+	CameraPlugin* ecam = context->handle;
+	WINPR_ASSERT(ecam);
+
+	if (!ecam->ihal)
+		return ERROR_NOT_SUPPORTED;
+
+	EnterCriticalSection(&ecam->lock);
+	ecam->found = found;
+	ecam->foundArg = arg;
+	const UINT count = ecam->ihal->Enumerate(ecam->ihal, ecam_client_found, ecam, nullptr);
+	LeaveCriticalSection(&ecam->lock);
+	WLog_DBG(TAG, "%" PRIu32 " cameras", count);
+	return CHANNEL_RC_OK;
+}
+
+static UINT ecam_client_switch(RdpecamClientContext* context, const char* deviceId,
+                               const char* deviceName, BOOL on)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(deviceId);
+	WINPR_ASSERT(deviceName);
+	CameraPlugin* ecam = context->handle;
+	WINPR_ASSERT(ecam);
+
+	UINT error = CHANNEL_RC_OK;
+	EnterCriticalSection(&ecam->lock);
+	CameraDevice* dev = on ? ecam_get_device(ecam, deviceId, deviceName)
+	                       : HashTable_GetItemValue(ecam->devices, deviceId);
+	if (on && !dev)
+		error = ERROR_INTERNAL_ERROR;
+	else if (dev)
+	{
+		ecam_dev_switch(dev, on);
+		if (!ecam->ready)
+			error = ERROR_NOT_READY;
+		else if (on)
+			error = ecam_send_device_added_notification(ecam, ecam->ready, deviceName, deviceId);
+		else
+			error = ecam_send_device_removed_notification(ecam, ecam->ready, deviceId);
+	}
+	LeaveCriticalSection(&ecam->lock);
+	WLog_INFO(TAG, "camera %s \"%s\" switched %s%s", deviceId, deviceName, on ? "on" : "off",
+	          (error == CHANNEL_RC_OK) ? "" : ": failed");
+	return error;
 }
 
 /**
@@ -214,10 +305,21 @@ static UINT ecam_process_select_version_response(CameraPlugin* ecam,
 	}
 	ecam->version = serverVersion;
 
-	if (ecam->ihal)
-		ecam_enumerate_devices(ecam, hchannel);
-	else
+	if (!ecam->ihal)
 		WLog_ERR(TAG, "No HAL registered");
+	else if (ecam->client.Ready)
+	{
+		EnterCriticalSection(&ecam->lock);
+		ecam->ready = hchannel;
+		LeaveCriticalSection(&ecam->lock);
+		ecam->client.Ready(&ecam->client);
+	}
+	else
+	{
+		EnterCriticalSection(&ecam->lock);
+		ecam_enumerate_devices(ecam, hchannel);
+		LeaveCriticalSection(&ecam->lock);
+	}
 
 	return CHANNEL_RC_OK;
 }
@@ -298,6 +400,10 @@ static UINT ecam_on_close(IWTSVirtualChannelCallback* pChannelCallback)
 	WINPR_ASSERT(ecam);
 
 	ecam->connected = FALSE;
+	EnterCriticalSection(&ecam->lock);
+	if (ecam->ready == hchannel)
+		ecam->ready = nullptr;
+	LeaveCriticalSection(&ecam->lock);
 
 	free(hchannel);
 	return CHANNEL_RC_OK;
@@ -411,6 +517,8 @@ static UINT ecam_plugin_initialize(IWTSPlugin* pPlugin, IWTSVirtualChannelManage
 	                                            &ecam->hlistener->iface, &ecam->listener);
 
 	ecam->initialized = (rc == CHANNEL_RC_OK);
+	if (ecam->initialized)
+		ecam->listener->pInterface = &ecam->client;
 	return rc;
 }
 
@@ -444,6 +552,7 @@ static UINT ecam_plugin_terminated(IWTSPlugin* pPlugin)
 	if (ecam->ihal)
 		rc = ecam->ihal->Free(ecam->ihal);
 
+	DeleteCriticalSection(&ecam->lock);
 	free(ecam);
 	return rc;
 }
@@ -665,6 +774,15 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE rdpecam_DVCPluginEntry(IDRDYNVC_ENTRY_POINTS*
 		WLog_ERR(TAG, "calloc failed!");
 		return CHANNEL_RC_NO_MEMORY;
 	}
+
+	if (!InitializeCriticalSectionEx(&ecam->lock, 0, 0))
+	{
+		free(ecam);
+		return ERROR_INTERNAL_ERROR;
+	}
+	ecam->client.handle = ecam;
+	ecam->client.Enumerate = ecam_client_enumerate;
+	ecam->client.Switch = ecam_client_switch;
 
 	ecam->attached = TRUE;
 	ecam->iface.Initialize = ecam_plugin_initialize;

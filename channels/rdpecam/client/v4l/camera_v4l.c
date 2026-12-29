@@ -512,6 +512,13 @@ static DWORD WINAPI cam_v4l_stream_capture_thread(LPVOID param)
 	BOOL streaming = TRUE;
 	do
 	{
+		/* also a camera that gives nothing, or is pulled out, is stopped */
+		EnterCriticalSection(&stream->lock);
+		streaming = stream->streaming;
+		LeaveCriticalSection(&stream->lock);
+		if (!streaming)
+			break;
+
 		int retVal = 0;
 		struct pollfd pfd = WINPR_C_ARRAY_INIT;
 
