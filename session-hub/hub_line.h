@@ -109,6 +109,7 @@ hubLine* hub_line_connect(const hubTls* tls, const hubCalls* calls, const struct
 
 /** The hub's side, for a first packet. A sender that has not yet proved its address gets one
  * small answer (QUIC's Retry, smaller than what came in) and nothing is kept of it.
+ * @param secret for that answer; NULL: the address is proved already, as in a TCP connection
  * @return a line, or NULL: nothing to keep. */
 hubLine* hub_line_accept(const hubTls* tls, const hubCalls* calls, const uint8_t* secret,
                          size_t secretLen, const struct sockaddr* local, socklen_t localLen,

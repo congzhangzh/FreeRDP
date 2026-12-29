@@ -656,11 +656,11 @@ hubLine* hub_line_accept(const hubTls* tls, const hubCalls* calls, const uint8_t
 	/* another version, too short, not a first packet: no answer at all */
 	if ((ngtcp2_accept(&hd, data, len) != 0) || (hd.version != NGTCP2_PROTO_VER_V1))
 		return NULL;
-	ngtcp2_cid odcid = { 0 };
-	if ((hd.tokenlen == 0) ||
-	    (ngtcp2_crypto_verify_retry_token2(&odcid, hd.token, hd.tokenlen, secret, secretLen,
-	                                       hd.version, (const ngtcp2_sockaddr*)remote, remoteLen,
-	                                       &hd.dcid, HUB_RETRY_LIFE, now) != 0))
+	ngtcp2_cid odcid = hd.dcid;
+	if (secret && ((hd.tokenlen == 0) || (ngtcp2_crypto_verify_retry_token2(
+	                                          &odcid, hd.token, hd.tokenlen, secret, secretLen,
+	                                          hd.version, (const ngtcp2_sockaddr*)remote, remoteLen,
+	                                          &hd.dcid, HUB_RETRY_LIFE, now) != 0)))
 	{
 		hub_retry(calls, &hd, secret, secretLen, remote, remoteLen, len, now);
 		return NULL;
@@ -676,14 +676,17 @@ hubLine* hub_line_accept(const hubTls* tls, const hubCalls* calls, const uint8_t
 	ngtcp2_transport_params tp;
 	hub_callbacks(&cb, 1);
 	hub_settings(&st, &tp, tls->pipeWindow, now);
-	st.token = hd.token;
-	st.tokenlen = hd.tokenlen;
-	st.token_type = NGTCP2_TOKEN_TYPE_RETRY;
+	if (secret)
+	{
+		st.token = hd.token;
+		st.tokenlen = hd.tokenlen;
+		st.token_type = NGTCP2_TOKEN_TYPE_RETRY;
+		tp.retry_scid = hd.dcid;
+		tp.retry_scid_present = 1;
+	}
 	tp.initial_max_streams_bidi = HUB_PIPES + 1; /* and the words */
 	tp.original_dcid = odcid;
 	tp.original_dcid_present = 1;
-	tp.retry_scid = hd.dcid;
-	tp.retry_scid_present = 1;
 	const ngtcp2_path path =
 	    hub_path((const struct sockaddr*)&line->local, localLen, remote, remoteLen);
 	if ((RAND_bytes(scid.data, (int)scid.datalen) != 1) || (hub_cid_add(line, &scid) != 0) ||

@@ -30,7 +30,10 @@
  *
  * TCP beside it, because our session manager starts a desktop only for a TCP connection: each
  * connection ends at the helper on either side and is a pipe of the line in between, sealed from
- * helper to helper (hub_seal.h). The hub joins two pipes and can't read them. */
+ * helper to helper (hub_seal.h). The hub joins two pipes and can't read them.
+ *
+ * The line itself is UDP. Where a network lets none through, the same line runs inside a TCP
+ * connection to the hub's port of the same number (hub_stream.h). */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE /* ppoll */
@@ -60,6 +63,7 @@
 #include "hub_known.h"
 #include "hub_register.h"
 #include "hub_seal.h"
+#include "hub_stream.h"
 
 #define MS 1000000ULL
 #define SEC (1000 * MS)
@@ -89,6 +93,7 @@
 #define GUESTS 4    /* lines at a time whose key is not on the list: they may only hand in a code */
 #define GUEST_TIME (5 * SEC)
 #define ONCE_TIME (10 * SEC)
+#define TCP_AFTER SEC /* the hub gave no answer over UDP for so long: TCP is tried beside it */
 #define FIT_TIME (3 * SEC)
 #define BATCH 64
 
@@ -106,6 +111,7 @@ typedef struct
 typedef struct
 {
 	hubLine* line;
+	hubStream* stream;            /* its TCP connection, or NULL: it is on UDP */
 	struct sockaddr_storage from; /* when it came */
 	ownPlace place;
 	int words; /* before its hello: the first is answered, a second ends it */
@@ -119,6 +125,21 @@ typedef struct
 	uint64_t since;
 	uint64_t heard;
 } member;
+
+/* a TCP connection to the hub that has not sent a line's first packet yet */
+typedef struct
+{
+	hubStream* stream;
+	struct sockaddr_storage from;
+	uint64_t since;
+} newcomer;
+
+/* a device's line that is not up yet */
+typedef struct
+{
+	hubLine* line;
+	hubStream* stream; /* NULL: over UDP */
+} attempt;
 
 typedef struct
 {
@@ -179,7 +200,8 @@ typedef struct program
 	int numbers;
 	uint64_t queueLimit;
 	size_t pipeWindow;
-	int road; /* the UDP socket to the other side of the line */
+	int road;   /* the UDP socket to the other side of the line */
+	int listen; /* the hub's TCP port */
 	struct sockaddr_storage local;
 	socklen_t localLen;
 	hubTls* tls;
@@ -190,6 +212,7 @@ typedef struct program
 	struct stat seen; /* the file the list was read from */
 	uint64_t look;    /* when to look at it again */
 	member members[LINES];
+	newcomer fresh[HUB_WAITING];
 	hubPair pairs[PAIRS];
 	int more;                 /* a line got room while another was served: serve them again */
 	int news;                 /* a computer came, went, or its desktop server did */
@@ -204,7 +227,11 @@ typedef struct program
 	const char* hubPort;
 	struct sockaddr_storage hubAddr;
 	socklen_t hubAddrLen;
+	attempt tries[2]; /* over UDP and over TCP: the first that comes up is the line */
+	uint64_t tried;
+	int tcpTried;
 	hubLine* line;
+	hubStream* stream; /* its TCP connection, or NULL: it is on UDP */
 	uint64_t again;
 	uint64_t opened;
 	int welcome;
@@ -288,6 +315,11 @@ __attribute__((format(printf, 1, 2))) static void say(const char* format, ...)
 static const char* or_none(const char* name)
 {
 	return name[0] ? name : "-";
+}
+
+static socklen_t address_len(const struct sockaddr_storage* a)
+{
+	return a->ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
 }
 
 static int same_address(const struct sockaddr_storage* a, const struct sockaddr_storage* b)
@@ -460,6 +492,7 @@ static void hub_drop(program* p, int x, const char* why)
 	}
 	hub_flow_end(p, x);
 	hub_pairs_end(p, x);
+	hub_stream_free(m->stream);
 	for (int y = 0; y < LINES; y++)
 	{
 		if (p->members[y].target == x)
@@ -718,7 +751,7 @@ static void hub_first(program* p, int x, const char* text)
 	m->hello = 1;
 	if (dev->kind == HUB_COMPUTER)
 		p->news = 1;
-	say("%s, %s, is here", LABEL(dev), hub_kind_word(dev->kind));
+	say("%s, %s, is here%s", LABEL(dev), hub_kind_word(dev->kind), m->stream ? ", over TCP" : "");
 	(void)hub_line_text(m->line, "welcome");
 }
 
@@ -1812,14 +1845,28 @@ static void door_set(program* p, int open)
 	"This hub no longer knows this device. Ask whoever runs the hub for a new code, then run: %s " \
 	"join <hub> <code>"
 
-static void device_line_end(program* p, uint64_t now)
+static void attempt_end(attempt* a, uint64_t now)
 {
-	if (!p->line)
-		return;
+	if (a->line)
+		hub_line_close(a->line, now);
+	hub_line_free(a->line);
+	hub_stream_free(a->stream);
+	*a = (attempt){ 0 };
+}
+
+/* The line is over, or none came up.
+ * @param refused the hub did not take our key */
+static void device_line_end(program* p, int refused, uint64_t now)
+{
 	const member m = { .line = p->line };
-	if (hub_line_open(p->line) || p->welcome)
+	if (p->line)
+	{
+		refused |= hub_line_refused(p->line);
 		hub_numbers(&m);
-	const int refused = p->removed || hub_line_refused(p->line);
+	}
+	refused |= p->removed;
+	for (size_t x = 0; x < 2; x++)
+		attempt_end(&p->tries[x], now);
 	const uint64_t again = refused ? AGAIN_REFUSED : p->full ? AGAIN_FULL : AGAIN;
 	if (p->once && refused)
 	{
@@ -1854,7 +1901,9 @@ static void device_line_end(program* p, uint64_t now)
 			tcp_break(&p->tcp[x]);
 	}
 	hub_line_free(p->line);
+	hub_stream_free(p->stream);
 	p->line = NULL;
+	p->stream = NULL;
 	p->ready = p->hubReady = p->proved = 0;
 	door_set(p, 0);
 	p->again = now + again;
@@ -1904,6 +1953,15 @@ static void on_send(void* user, hubLine* line, const struct sockaddr* to, sockle
 {
 	program* p = user;
 	const int x = p->role == HUB_NONE ? hub_index(p, line) : -1;
+	hubStream* stream = x >= 0                               ? p->members[x].stream
+	                    : line && (line == p->line)          ? p->stream
+	                    : line && (line == p->tries[1].line) ? p->tries[1].stream
+	                                                         : NULL;
+	if (stream)
+	{
+		(void)hub_stream_send(stream, data, len); /* one that is over: said when it is read */
+		return;
+	}
 	const ownPlace* own = x >= 0 ? &p->members[x].place : &p->place;
 	_Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(struct in6_pktinfo))] = { 0 };
 	struct iovec part = { .iov_base = (void*)data, .iov_len = len };
@@ -1983,6 +2041,11 @@ static int hub_room(const program* p, const struct sockaddr* from)
 		                   hub_devices_key(&p->devices, hub_line_fingerprint(m->line)) != NULL;
 		hub_waiting_add(&waiting, (const struct sockaddr*)&m->from, listed, from);
 	}
+	for (size_t x = 0; x < HUB_WAITING; x++)
+	{
+		if (p->fresh[x].stream)
+			hub_waiting_add(&waiting, (const struct sockaddr*)&p->fresh[x].from, 0, from);
+	}
 	return hub_waiting_room(&waiting);
 }
 
@@ -1999,7 +2062,8 @@ static void hub_road(program* p, const hubCalls* calls, const struct sockaddr_st
 				empty = x;
 			continue;
 		}
-		if (!hub_line_owns(m->line, data, len))
+		/* a line on TCP stays there */
+		if (m->stream || !hub_line_owns(m->line, data, len))
 			continue;
 		m->heard = now;
 		m->place = p->place;
@@ -2021,6 +2085,112 @@ static void hub_road(program* p, const hubCalls* calls, const struct sockaddr_st
 		hub_drop(p, empty, "gone");
 }
 
+/* somebody at the hub's TCP port: they have shown that their address is theirs, no more */
+static void hub_accept(program* p)
+{
+	for (int x = 0; x < BATCH; x++)
+	{
+		struct sockaddr_storage from = { 0 };
+		socklen_t fromLen = sizeof(from);
+		const int one = 1;
+		size_t y = 0;
+		const int s =
+		    accept4(p->listen, (struct sockaddr*)&from, &fromLen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+		if (s < 0)
+			return;
+		while ((y < HUB_WAITING) && p->fresh[y].stream)
+			y++;
+		if ((y == HUB_WAITING) || !hub_room(p, (const struct sockaddr*)&from))
+		{
+			(void)close(s);
+			continue;
+		}
+		(void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+		p->fresh[y] =
+		    (newcomer){ .stream = hub_stream_new(s, 0), .from = from, .since = hub_now() };
+	}
+}
+
+/* what came in a member's TCP connection */
+static void hub_member_read(program* p, int x)
+{
+	member* m = &p->members[x];
+	const uint64_t now = hub_now();
+	const int rc = hub_stream_fill(m->stream);
+	const uint8_t* data = NULL;
+	size_t len = 0;
+	while ((data = hub_stream_next(m->stream, &len)))
+	{
+		m->heard = now;
+		if (hub_line_read(m->line, (const struct sockaddr*)&m->from, address_len(&m->from), data,
+		                  len, now) == 0)
+			continue;
+		hub_drop(p, x, "gone");
+		return;
+	}
+	if ((rc < 0) || (len > 0))
+		hub_drop(p, x, "gone");
+}
+
+/* The first packet must open a line, or the connection ends without a word. */
+static void hub_fresh_read(program* p, const hubCalls* calls, newcomer* f)
+{
+	const uint64_t now = hub_now();
+	const int rc = hub_stream_fill(f->stream);
+	size_t len = 0;
+	const uint8_t* data = hub_stream_next(f->stream, &len);
+	if (!data && (rc >= 0) && (len == 0))
+		return;
+	for (int x = 0; data && (x < LINES); x++)
+	{
+		member* m = &p->members[x];
+		if (m->line)
+			continue;
+		hubLine* line = hub_line_accept(p->tls, calls, NULL, 0, (const struct sockaddr*)&p->local,
+		                                p->localLen, (const struct sockaddr*)&f->from,
+		                                address_len(&f->from), data, len, p->queueLimit, now);
+		if (!line)
+			break;
+		*m = (member){ .line = line,
+			           .stream = f->stream,
+			           .from = f->from,
+			           .target = -1,
+			           .since = now,
+			           .heard = now };
+		*f = (newcomer){ 0 };
+		if (hub_line_read(line, (const struct sockaddr*)&m->from, address_len(&m->from), data, len,
+		                  now) != 0)
+			hub_drop(p, x, "gone");
+		else
+			hub_member_read(p, x); /* what came with it */
+		return;
+	}
+	hub_stream_free(f->stream);
+	*f = (newcomer){ 0 };
+}
+
+/* what came in this device's TCP connection to the hub */
+static void device_stream_read(program* p, hubLine* line, hubStream* stream)
+{
+	const uint64_t now = hub_now();
+	const int rc = hub_stream_fill(stream);
+	const uint8_t* data = NULL;
+	size_t len = 0;
+	int over = 0;
+	while (!over && (data = hub_stream_next(stream, &len)))
+	{
+		p->heard = now;
+		over = hub_line_read(line, (const struct sockaddr*)&p->hubAddr, p->hubAddrLen, data, len,
+		                     now) != 0;
+	}
+	if (!over && (rc >= 0) && (len == 0))
+		return;
+	if (line == p->line)
+		device_line_end(p, 0, now);
+	else if (!over) /* else service() finds out, and why */
+		attempt_end(&p->tries[1], now);
+}
+
 static void read_road(program* p, const hubCalls* calls)
 {
 	uint8_t data[65536];
@@ -2038,13 +2208,16 @@ static void read_road(program* p, const hubCalls* calls)
 		const uint64_t now = hub_now();
 		if (p->role == HUB_NONE)
 			hub_road(p, calls, &from, fromLen, data, (size_t)n, now);
-		else if (p->line && same_address(&from, &p->hubAddr) &&
-		         hub_line_owns(p->line, data, (size_t)n))
+		else if (same_address(&from, &p->hubAddr))
 		{
+			hubLine* line = p->line && !p->stream ? p->line : p->tries[0].line;
+			if (!line || !hub_line_owns(line, data, (size_t)n))
+				continue;
 			p->heard = now;
-			if (hub_line_read(p->line, (const struct sockaddr*)&from, fromLen, data, (size_t)n,
-			                  now) != 0)
-				device_line_end(p, now);
+			if ((hub_line_read(line, (const struct sockaddr*)&from, fromLen, data, (size_t)n,
+			                   now) != 0) &&
+			    (line == p->line))
+				device_line_end(p, 0, now);
 		}
 	}
 }
@@ -2077,6 +2250,106 @@ static void read_inside(program* p, deviceFlow* f)
 	}
 }
 
+static int device_try_udp(program* p, const hubCalls* calls, uint64_t now)
+{
+	p->tries[0].line =
+	    hub_line_connect(p->tls, calls, (const struct sockaddr*)&p->local, p->localLen,
+	                     (const struct sockaddr*)&p->hubAddr, p->hubAddrLen, p->queueLimit, now);
+	return p->tries[0].line ? 0 : -1;
+}
+
+static void device_try_tcp(program* p, const hubCalls* calls, uint64_t now)
+{
+	attempt* a = &p->tries[1];
+	p->tcpTried = 1;
+	const int s = tcp_socket(p->hubAddr.ss_family);
+	if (s < 0)
+		return;
+	const int rc = connect(s, (const struct sockaddr*)&p->hubAddr, p->hubAddrLen);
+	if ((rc != 0) && (errno != EINPROGRESS))
+	{
+		(void)close(s);
+		return;
+	}
+	a->stream = hub_stream_new(s, rc != 0);
+	if (a->stream)
+		a->line = hub_line_connect(p->tls, calls, (const struct sockaddr*)&p->local, p->localLen,
+		                           (const struct sockaddr*)&p->hubAddr, p->hubAddrLen,
+		                           p->queueLimit, now);
+	if (!a->line)
+		attempt_end(a, now);
+}
+
+/* A line that came up. Its first word goes out only now: on two lines a code would be used twice.
+ */
+static void device_line_up(program* p, attempt* a, uint64_t now)
+{
+	p->line = a->line;
+	p->stream = a->stream;
+	*a = (attempt){ 0 };
+	for (size_t x = 0; x < 2; x++)
+		attempt_end(&p->tries[x], now);
+	p->opened = now;
+	if (p->stream && !p->once)
+		say("connected to the hub over TCP: UDP gave no answer in this network");
+	(void)hub_line_text(p->line, p->once              ? p->once
+	                             : p->role == HUB_APP ? "hello 1 app"
+	                                                  : "hello 1 computer");
+}
+
+/* No line yet. UDP first; without an answer TCP beside it, and the first that comes up stays.
+ * @return when something is due next */
+static uint64_t device_try(program* p, const hubCalls* calls, uint64_t now)
+{
+	int refused = 0;
+	if (!p->tries[0].line && !p->tries[1].line)
+	{
+		if (now < p->again)
+			return p->again;
+		if (p->again > 0)
+			(void)hub_address(p);
+		now = hub_now();
+		p->welcome = p->unfit = p->removed = p->full = p->tcpTried = 0;
+		p->tried = now;
+		if (device_try_udp(p, calls, now) != 0)
+		{
+			p->again = now + AGAIN;
+			return p->again;
+		}
+	}
+	uint64_t due = p->tcpTried ? now + SEC : p->tried + TCP_AFTER;
+	for (size_t x = 0; x < 2; x++)
+	{
+		attempt* a = &p->tries[x];
+		if (!a->line)
+			continue;
+		if (hub_line_service(a->line, now) != 0)
+		{
+			refused |= hub_line_refused(a->line);
+			attempt_end(a, now);
+		}
+		else if (hub_line_open(a->line))
+		{
+			device_line_up(p, a, now);
+			return now;
+		}
+		else if (hub_line_due(a->line) < due)
+			due = hub_line_due(a->line);
+	}
+	if (!refused && !p->otherHub && !p->tcpTried &&
+	    (!p->tries[0].line || (now - p->tried >= TCP_AFTER)))
+	{
+		device_try_tcp(p, calls, now);
+		return now;
+	}
+	if (refused || (!p->tries[0].line && !p->tries[1].line))
+	{
+		device_line_end(p, refused, now);
+		return p->again;
+	}
+	return due;
+}
+
 /* @return when something is due next */
 static uint64_t service(program* p, const hubCalls* calls)
 {
@@ -2107,6 +2380,15 @@ static uint64_t service(program* p, const hubCalls* calls)
 			else if (hub_line_due(m->line) < due)
 				due = hub_line_due(m->line);
 		}
+		for (size_t x = 0; x < HUB_WAITING; x++)
+		{
+			newcomer* f = &p->fresh[x];
+			if (f->stream && (now - f->since > GUEST_TIME))
+			{
+				hub_stream_free(f->stream);
+				*f = (newcomer){ 0 };
+			}
+		}
 		for (int x = 1; x <= FLOWS; x++)
 		{
 			if (p->flows[x].used && (now - p->flows[x].last > FLOW_IDLE))
@@ -2130,24 +2412,10 @@ static uint64_t service(program* p, const hubCalls* calls)
 	}
 	if (!p->line)
 	{
-		if (now < p->again)
-			return p->again < due ? p->again : due;
-		if (p->again > 0)
-			(void)hub_address(p);
-		now = hub_now();
-		p->welcome = p->unfit = p->removed = p->full = 0;
-		p->opened = 0;
-		p->line = hub_line_connect(p->tls, calls, (const struct sockaddr*)&p->local, p->localLen,
-		                           (const struct sockaddr*)&p->hubAddr, p->hubAddrLen,
-		                           p->queueLimit, now);
+		const uint64_t next = device_try(p, calls, now);
 		if (!p->line)
-		{
-			p->again = now + AGAIN;
-			return p->again;
-		}
-		(void)hub_line_text(p->line, p->once              ? p->once
-		                             : p->role == HUB_APP ? "hello 1 app"
-		                                                  : "hello 1 computer");
+			return next < due ? next : due;
+		now = hub_now();
 	}
 	if (p->role == HUB_APP)
 		key_ask(p, now);
@@ -2156,15 +2424,13 @@ static uint64_t service(program* p, const hubCalls* calls)
 	{
 		if (!over)
 			hub_line_close(p->line, now);
-		device_line_end(p, now);
+		device_line_end(p, 0, now);
 		return p->again;
 	}
 	door_set(p, p->welcome && p->ready && (now >= p->waits) && (now - p->heard < QUIET));
 	if ((p->waits > now) && (p->waits < due))
 		due = p->waits;
-	if (hub_line_open(p->line) && !p->opened)
-		p->opened = now;
-	if (p->opened && !p->unfit && (now - p->opened > FIT_TIME) && !hub_line_fits(p->line))
+	if (!p->unfit && (now - p->opened > FIT_TIME) && !hub_line_fits(p->line))
 	{
 		p->unfit = 1;
 		hubNumbers n;
@@ -2176,6 +2442,147 @@ static uint64_t service(program* p, const hubCalls* calls)
 	return hub_line_due(p->line) < due ? hub_line_due(p->line) : due;
 }
 
+/* what a socket is, and whose */
+typedef enum
+{
+	AT_ROAD,
+	AT_INSIDE,
+	AT_FLOW,
+	AT_ANSWER,
+	AT_DOOR,
+	AT_ASK,
+	AT_TCP,
+	AT_LISTEN,
+	AT_MEMBER,
+	AT_FRESH,
+	AT_LINE,
+	AT_TRY
+} place;
+
+#define PLACES (8 + DEVICE_FLOWS + HUB_PIPES + LINES + HUB_WAITING)
+
+typedef struct
+{
+	struct pollfd fds[PLACES];
+	place what[PLACES];
+	size_t index[PLACES];
+	nfds_t count;
+} places;
+
+static void wait_at(places* w, int fd, short events, place what, size_t index)
+{
+	if (!events || (w->count == PLACES))
+		return;
+	w->fds[w->count] = (struct pollfd){ .fd = fd, .events = events };
+	w->what[w->count] = what;
+	w->index[w->count++] = index;
+}
+
+static void wait_all(program* p, places* w)
+{
+	w->count = 0;
+	if (p->role == HUB_NONE)
+	{
+		wait_at(w, p->listen, POLLIN, AT_LISTEN, 0);
+		for (size_t x = 0; x < LINES; x++)
+		{
+			const hubStream* stream = p->members[x].stream;
+			if (stream)
+				wait_at(w, stream->sock, hub_stream_events(stream), AT_MEMBER, x);
+		}
+		for (size_t x = 0; x < HUB_WAITING; x++)
+		{
+			const hubStream* stream = p->fresh[x].stream;
+			if (stream)
+				wait_at(w, stream->sock, hub_stream_events(stream), AT_FRESH, x);
+		}
+	}
+	else
+	{
+		if (p->role == HUB_APP)
+			wait_at(w, p->inside, POLLIN, AT_INSIDE, 0);
+		for (size_t x = 0; (p->role == HUB_COMPUTER) && (x < DEVICE_FLOWS); x++)
+		{
+			if (p->mine[x].used)
+				wait_at(w, p->mine[x].sock, POLLIN, AT_FLOW, x);
+		}
+		if (p->asking)
+			wait_at(w, STDIN_FILENO, POLLIN, AT_ANSWER, 0);
+		if (p->doorOpen)
+			wait_at(w, p->door, POLLIN, AT_DOOR, 0);
+		if (p->serverAsk >= 0)
+			wait_at(w, p->serverAsk, POLLOUT, AT_ASK, 0);
+		for (size_t x = 0; x < HUB_PIPES; x++)
+			wait_at(w, p->tcp[x].sock, tcp_events(&p->tcp[x]), AT_TCP, x);
+		if (p->stream)
+			wait_at(w, p->stream->sock, hub_stream_events(p->stream), AT_LINE, 0);
+		if (p->tries[1].stream)
+			wait_at(w, p->tries[1].stream->sock, hub_stream_events(p->tries[1].stream), AT_TRY, 0);
+	}
+	wait_at(w, p->road, POLLIN, AT_ROAD, 0); /* the last: what waits longer elsewhere goes first */
+}
+
+/* This socket has something. What was served before it may have ended it: then there is nothing
+ * more to do here. */
+static void serve(program* p, const hubCalls* calls, place what, size_t x, short events)
+{
+	hubStream* stream = NULL;
+	switch (what)
+	{
+		case AT_ROAD:
+			read_road(p, calls);
+			return;
+		case AT_INSIDE:
+			read_inside(p, NULL);
+			return;
+		case AT_FLOW:
+			if (p->mine[x].used)
+				read_inside(p, &p->mine[x]);
+			return;
+		case AT_ANSWER:
+			key_answer(p);
+			return;
+		case AT_DOOR:
+			tcp_accept(p);
+			return;
+		case AT_ASK:
+			if (p->serverAsk >= 0)
+				server_answers(p);
+			return;
+		case AT_TCP:
+			if (p->tcp[x].used)
+				tcp_serve(&p->tcp[x]);
+			return;
+		case AT_LISTEN:
+			hub_accept(p);
+			return;
+		case AT_MEMBER:
+			stream = p->members[x].stream;
+			break;
+		case AT_FRESH:
+			stream = p->fresh[x].stream;
+			break;
+		case AT_LINE:
+			stream = p->stream;
+			break;
+		case AT_TRY:
+			stream = p->tries[1].stream;
+			break;
+		default:
+			return;
+	}
+	/* an error is told by reading */
+	if (!stream || ((events & POLLOUT) && (hub_stream_flush(stream) == 0) &&
+	                !(events & (POLLIN | POLLHUP | POLLERR))))
+		return;
+	if (what == AT_MEMBER)
+		hub_member_read(p, (int)x);
+	else if (what == AT_FRESH)
+		hub_fresh_read(p, calls, &p->fresh[x]);
+	else
+		device_stream_read(p, what == AT_LINE ? p->line : p->tries[1].line, stream);
+}
+
 static void run(program* p)
 {
 	const hubCalls calls = { .user = p,
@@ -2185,6 +2592,7 @@ static void run(program* p)
 		                     .pipe = on_pipe,
 		                     .pipe_sent = on_pipe_sent,
 		                     .pipe_gone = on_pipe_gone };
+	static places w;
 	const uint64_t start = hub_now();
 	uint64_t report = start + SEC;
 	while (!stop)
@@ -2195,74 +2603,24 @@ static void run(program* p)
 		if (p->once && (hub_now() - start > ONCE_TIME))
 		{
 			(void)fprintf(stderr,
-			              "The hub at %s does not answer. Check your network: this version needs "
-			              "UDP. If others can reach the hub, ask whoever runs it.\n",
+			              "The hub at %s does not answer, over UDP or TCP. Check your network. If "
+			              "others can reach the hub, ask whoever runs it.\n",
 			              p->hubHost);
 			break;
 		}
-		struct pollfd fds[4 + DEVICE_FLOWS + HUB_PIPES];
-		deviceFlow* whose[4 + DEVICE_FLOWS + HUB_PIPES] = { NULL };
-		deviceTcp* tcp[4 + DEVICE_FLOWS + HUB_PIPES] = { NULL };
-		nfds_t n = 0;
-		fds[n++] = (struct pollfd){ .fd = p->road, .events = POLLIN };
-		if (p->role == HUB_APP)
-			fds[n++] = (struct pollfd){ .fd = p->inside, .events = POLLIN };
-		for (size_t x = 0; (p->role == HUB_COMPUTER) && (x < DEVICE_FLOWS); x++)
-		{
-			if (!p->mine[x].used)
-				continue;
-			whose[n] = &p->mine[x];
-			fds[n++] = (struct pollfd){ .fd = p->mine[x].sock, .events = POLLIN };
-		}
-		nfds_t answer = 0;
-		if (p->asking)
-		{
-			answer = n;
-			fds[n++] = (struct pollfd){ .fd = STDIN_FILENO, .events = POLLIN };
-		}
-		nfds_t door = 0;
-		if (p->doorOpen)
-		{
-			door = n;
-			fds[n++] = (struct pollfd){ .fd = p->door, .events = POLLIN };
-		}
-		nfds_t ask = 0;
-		if (p->serverAsk >= 0)
-		{
-			ask = n;
-			fds[n++] = (struct pollfd){ .fd = p->serverAsk, .events = POLLOUT };
-		}
-		for (size_t x = 0; (p->role != HUB_NONE) && (x < HUB_PIPES); x++)
-		{
-			const short events = tcp_events(&p->tcp[x]);
-			if (!events)
-				continue;
-			tcp[n] = &p->tcp[x];
-			fds[n++] = (struct pollfd){ .fd = p->tcp[x].sock, .events = events };
-		}
+		wait_all(p, &w);
 		uint64_t now = hub_now();
 		const uint64_t wait = due > now ? due - now : 0;
 		const struct timespec ts = { .tv_sec = (time_t)(wait / SEC),
 			                         .tv_nsec = (long)(wait % SEC) };
-		if ((ppoll(fds, n, &ts, NULL) < 0) && (errno != EINTR))
+		const int ready = ppoll(w.fds, w.count, &ts, NULL);
+		if ((ready < 0) && (errno != EINTR))
 			return;
-		for (nfds_t x = 1; x < n; x++)
+		for (nfds_t x = 0; (ready > 0) && (x < w.count); x++)
 		{
-			if (!fds[x].revents)
-				continue;
-			if (tcp[x])
-				tcp_serve(tcp[x]);
-			else if (answer && (x == answer))
-				key_answer(p);
-			else if (door && (x == door))
-				tcp_accept(p);
-			else if (ask && (x == ask))
-				server_answers(p);
-			else
-				read_inside(p, whose[x]);
+			if (w.fds[x].revents)
+				serve(p, &calls, w.what[x], w.index[x], w.fds[x].revents);
 		}
-		if (fds[0].revents)
-			read_road(p, &calls);
 		now = hub_now();
 		if (p->numbers && (now >= report))
 		{
@@ -2516,7 +2874,7 @@ int main(int argc, char* argv[])
 	p.ours = "hub";
 	p.queueLimit = 20 * MS;
 	p.pipeWindow = HUB_PIPE_WINDOW;
-	p.road = p.inside = p.door = p.serverAsk = -1;
+	p.road = p.listen = p.inside = p.door = p.serverAsk = -1;
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 		p.mine[x].sock = -1;
 	for (size_t x = 0; x < HUB_PIPES; x++)
@@ -2685,6 +3043,16 @@ int main(int argc, char* argv[])
 			perror("the hub's port");
 			return 1;
 		}
+		p.listen = tcp_socket(family);
+		if (family != AF_INET)
+			(void)setsockopt(p.listen, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+		if ((p.listen < 0) || (port_shared(p.listen, 1) != 0) ||
+		    (bind(p.listen, (const struct sockaddr*)&p.local, p.localLen) != 0) ||
+		    (listen(p.listen, HUB_WAITING) != 0))
+		{
+			perror("the hub's TCP port");
+			return 1;
+		}
 	}
 	else
 	{
@@ -2740,12 +3108,20 @@ int main(int argc, char* argv[])
 	if (p.line)
 		hub_line_close(p.line, now);
 	hub_line_free(p.line);
+	hub_stream_free(p.stream);
+	for (size_t x = 0; x < 2; x++)
+		attempt_end(&p.tries[x], now);
 	for (int x = 0; x < LINES; x++)
 	{
 		if (p.members[x].line)
 			hub_line_close(p.members[x].line, now);
 		hub_line_free(p.members[x].line);
+		hub_stream_free(p.members[x].stream);
 	}
+	for (size_t x = 0; x < HUB_WAITING; x++)
+		hub_stream_free(p.fresh[x].stream);
+	if (p.listen >= 0)
+		(void)close(p.listen);
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 		device_flow_end(&p.mine[x]);
 	if (p.inside >= 0)

@@ -53,6 +53,8 @@ add_library(
   hub_register.h
   hub_seal.c
   hub_seal.h
+  hub_stream.c
+  hub_stream.h
 )
 target_compile_features(session-hub-line PUBLIC c_std_11)
 target_link_libraries(session-hub-line PUBLIC PkgConfig::HUB_NGTCP2 OpenSSL::SSL OpenSSL::Crypto)
@@ -82,4 +84,8 @@ if(BUILD_TESTING)
   target_link_libraries(TestHubPlaces PRIVATE session-hub-line)
   add_test(NAME TestHubPlaces COMMAND TestHubPlaces)
   set_tests_properties(TestHubPlaces PROPERTIES TIMEOUT 60)
+  add_executable(TestHubStream test/TestHubStream.c)
+  target_link_libraries(TestHubStream PRIVATE session-hub-line)
+  add_test(NAME TestHubStream COMMAND TestHubStream)
+  set_tests_properties(TestHubStream PROPERTIES TIMEOUT 60)
 endif()
