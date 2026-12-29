@@ -26,6 +26,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 #include "sdl_shell_model.hpp"
 #include "sdl_topbar_model.hpp"
 
@@ -37,12 +41,25 @@
  * tests drive it with plain numbers. */
 namespace sdl::panel
 {
-	/** The round button in place of the bar at the top. Linux only for now: Windows, the Mac, the
-	 * phones and the web page keep their bars until their own step */
-#if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+	/** The round button in place of the bar at the top, on a computer: Linux, Windows and the Mac.
+	 * The phones and the web page keep their bars until their own step */
+#if (defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)) || \
+    defined(_WIN32) || (defined(__APPLE__) && !TARGET_OS_IPHONE)
 	constexpr bool replacesTopBar = true;
 #else
 	constexpr bool replacesTopBar = false;
+#endif
+	/** The lines of a lost connection in the session's window: Linux only for now */
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+	constexpr bool showsLost = true;
+#else
+	constexpr bool showsLost = false;
+#endif
+	/** The panel's key as it is written here, before the key's own name */
+#if defined(__APPLE__)
+	constexpr const char* keyPrefix = "Ctrl+Option+";
+#else
+	constexpr const char* keyPrefix = "Ctrl+Alt+";
 #endif
 
 	using topbar::Measure;

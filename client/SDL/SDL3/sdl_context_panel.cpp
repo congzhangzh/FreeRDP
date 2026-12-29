@@ -344,6 +344,8 @@ void SdlContext::panelTick()
 	/* an open panel follows the session, drawn again only when it says something else; so does
 	 * the button's mark of a microphone in use */
 	const bool devices = _devicesChanged.exchange(false);
+	if (const auto allowed = _devices.microphoneAnswered(); allowed && !*allowed)
+		topBarNote(sdl::panel::panelWord("The microphone can't be opened.", _barLang));
 	const auto plugged = devices ? _devices.lookForCameras() : std::nullopt;
 	const bool other = (_panel->open() || devices) && panelState();
 	if (plugged)

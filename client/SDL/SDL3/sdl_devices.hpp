@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -33,6 +34,7 @@
 #include <freerdp/client/rdpecam.h>
 #include <freerdp/client/rdpsnd.h>
 
+#include "sdl_devices_watch.hpp"
 #include "sdl_panel_model.hpp"
 #include "sdl_types.hpp"
 
@@ -42,7 +44,8 @@
  * one that offers the channel anyway (the shadow server) can be switched on at once. A switch
  * keeps its place over a reconnect. The camera channel is loaded in the same way and offers what is
  * switched on; a camera pulled out leaves the server and comes back by itself when it is plugged in
- * again. Where there is no panel nothing of this happens. */
+ * again. A microphone the system wants to ask its user about (the Mac) stays off until the answer.
+ * Where there is no panel nothing of this happens. */
 class SdlDevices
 {
   public:
@@ -70,6 +73,9 @@ class SdlDevices
 	[[nodiscard]] sdl::panel::Device state(Kind kind) const;
 	/** SDL's thread. @return false when the device can't be used: it is off then */
 	[[nodiscard]] bool toggle(Kind kind);
+	/** SDL's thread: the user answered the system's question, a microphone they allowed is on.
+	 * @return false when it can't be used, nothing while there is no answer */
+	[[nodiscard]] std::optional<bool> microphoneAnswered();
 
 	/** Any thread. Each camera seen keeps its place */
 	[[nodiscard]] std::vector<sdl::panel::Camera> cameras();
@@ -111,6 +117,8 @@ class SdlDevices
 	std::mutex _mutex; /**< the channels' interfaces; not taken by what they call */
 	std::vector<RdpsndClientContext*> _sounds; /**< the static channel's and the dynamic one's */
 	AudinClientContext* _microphone = nullptr;
+	std::shared_ptr<std::atomic<sdl::watch::Access>> _microphoneAnswer =
+	    std::make_shared<std::atomic<sdl::watch::Access>>(sdl::watch::Access::Unasked);
 
 	bool _cameraAsked = false; /**< the user gave /dvc:rdpecam */
 	/** The cameras and their channel. Not _mutex, which a new channel waits for while it holds the
@@ -124,5 +132,6 @@ class SdlDevices
 	std::map<std::string, bool> _used;
 	std::atomic<SDL_TimerID> _timer = 0;
 	std::atomic<uint64_t> _nodes = 0; /**< the video devices as last seen */
+	std::atomic<unsigned> _looks = 0; /**< how often they are still to be listed */
 	std::atomic<bool> _nodesChanged = false;
 };

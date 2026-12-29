@@ -2,8 +2,10 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <string>
 
 #include "../../SDL3/sdl_grab_model.hpp"
+#include "../../SDL3/sdl_panel_model.hpp"
 
 #define CHECK(cond)                                              \
 	if (!(cond))                                                 \
@@ -29,6 +31,19 @@ static int panelKey()
 	CHECK(!isPanelKey({ true, true, false, true, false, false }, true));
 	CHECK(!isPanelKey({ true, true, false, false, true, false }, true));
 	CHECK(!isPanelKey({ true, true, false, false, false, true }, true));
+	return 0;
+}
+
+/* Every computer has the button and its key, written as its keyboard is labelled */
+static int computers()
+{
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
+	CHECK(sdl::panel::replacesTopBar);
+	CHECK(std::string(sdl::panel::keyPrefix) == "Ctrl+Alt+");
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
+	CHECK(sdl::panel::replacesTopBar);
+	CHECK(std::string(sdl::panel::keyPrefix) == "Ctrl+Option+");
+#endif
 	return 0;
 }
 
@@ -93,7 +108,10 @@ int TestSDLPanelKey(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	if (const int rc = panelKey())
-		return rc;
-	return owner();
+	for (const auto check : { panelKey, computers, owner })
+	{
+		if (const int rc = check())
+			return rc;
+	}
+	return 0;
 }

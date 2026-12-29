@@ -20,10 +20,6 @@
 #include <cstring>
 #include <utility>
 
-#if defined(__linux__)
-#include <sys/stat.h>
-#endif
-
 #include <freerdp/channels/audin.h>
 #include <freerdp/channels/rdpecam.h>
 #include <freerdp/channels/rdpsnd.h>
@@ -36,28 +32,6 @@
 namespace
 {
 	constexpr Uint32 cameraLookMs = 500;
-
-	/* The video devices there are, told apart by when each was made or given to this user (udev
-	 * does that a moment after it is made). Opens none of them. */
-	uint64_t videoNodes()
-	{
-		uint64_t all = 0;
-#if defined(__linux__)
-		for (uint64_t n = 0; n < 64; n++)
-		{
-			struct stat st = {};
-			const auto path = "/dev/video" + std::to_string(n);
-			if (stat(path.c_str(), &st) != 0)
-				continue;
-			for (const uint64_t value :
-			     { n, static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_ctim.tv_sec),
-			       static_cast<uint64_t>(st.st_ctim.tv_nsec) })
-				all = (all ^ value) * 1099511628211ULL;
-			all++;
-		}
-#endif
-		return all;
-	}
 } // namespace
 
 SdlDevices::SdlDevices(SdlContext* sdl) : _sdl(sdl)
@@ -119,9 +93,11 @@ bool SdlDevices::load(freerdp* instance)
 		return false;
 	if (!freerdp_client_load_channels(instance))
 		return false;
-	/* the login says what is on */
+	/* the login says what is on, also a microphone the user was not asked about yet */
 	return freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, sound.on) &&
-	       freerdp_settings_set_bool(settings, FreeRDP_AudioCapture, microphone.on);
+	       freerdp_settings_set_bool(settings, FreeRDP_AudioCapture,
+	                                 microphone.on ||
+	                                     (*_microphoneAnswer == sdl::watch::Access::Asking));
 }
 
 /* called by the channel while it holds its own lock: no lock here */
@@ -168,7 +144,17 @@ void SdlDevices::connected(const char* name, void* iface)
 		_microphone = static_cast<AudinClientContext*>(iface);
 		_microphone->custom = this;
 		_microphone->Recording = microphoneUsed;
-		std::ignore = _microphone->Switch(_microphone, at(Kind::Microphone).on);
+		auto& on = at(Kind::Microphone).on;
+		const auto access = sdl::watch::microphone();
+		if (on && (access != sdl::watch::Access::Allowed))
+		{
+			on = false;
+			if (access == sdl::watch::Access::Unasked)
+				sdl::watch::askMicrophone(_microphoneAnswer);
+			else
+				*_microphoneAnswer = sdl::watch::Access::Denied;
+		}
+		std::ignore = _microphone->Switch(_microphone, on);
 		at(Kind::Microphone).live = true;
 		_sdl->devicesChanged();
 	}
@@ -226,11 +212,40 @@ bool SdlDevices::turn(Kind kind, bool on)
 	return rc;
 }
 
+std::optional<bool> SdlDevices::microphoneAnswered()
+{
+	using sdl::watch::Access;
+	const auto answer = _microphoneAnswer->load();
+	if ((answer != Access::Allowed) && (answer != Access::Denied))
+		return std::nullopt;
+	*_microphoneAnswer = Access::Unasked;
+	WLog_Print(_sdl->getWLog(), WLOG_INFO, "microphone: the system %s it",
+	           (answer == Access::Allowed) ? "allows" : "refuses");
+	if (answer == Access::Denied)
+		return false;
+	auto& microphone = at(Kind::Microphone);
+	if (!microphone.live) /* the connection is gone: it is on in the next one */
+		microphone.on = true;
+	return microphone.on || toggle(Kind::Microphone);
+}
+
 bool SdlDevices::toggle(Kind kind)
 {
 	const std::scoped_lock lock(_mutex);
 	auto& what = at(kind);
 	const bool on = !what.on;
+	if (on && (kind == Kind::Microphone))
+	{
+		using sdl::watch::Access;
+		/* it is switched on by the answer */
+		if (*_microphoneAnswer == Access::Asking)
+			return true;
+		const auto access = sdl::watch::microphone();
+		if (access == Access::Unasked)
+			sdl::watch::askMicrophone(_microphoneAnswer);
+		if (access != Access::Allowed)
+			return access == Access::Unasked;
+	}
 	const bool rc = turn(kind, on);
 	what.on = on && rc;
 	WLog_Print(_sdl->getWLog(), WLOG_INFO, "panel: %s %s%s",
@@ -242,9 +257,12 @@ bool SdlDevices::toggle(Kind kind)
 Uint32 SDLCALL SdlDevices::cameraTimer(void* self, SDL_TimerID /* id */, Uint32 interval)
 {
 	auto* devices = static_cast<SdlDevices*>(self);
-	const auto now = videoNodes();
+	const auto now = sdl::watch::cameras();
 	if (devices->_nodes.exchange(now) != now)
+		devices->_looks = sdl::watch::looksPerChange;
+	if (devices->_looks > 0)
 	{
+		devices->_looks--;
 		devices->_nodesChanged = true;
 		devices->_sdl->devicesChanged();
 	}
@@ -257,7 +275,7 @@ void SdlDevices::camerasReady(RdpecamClientContext* context)
 	auto* self = static_cast<SdlDevices*>(context->custom);
 	const std::scoped_lock lock(self->_cameraMutex);
 	self->_camera = context;
-	self->_nodes = videoNodes();
+	self->_nodes = sdl::watch::cameras();
 	self->_nodesChanged = false;
 	std::ignore = self->readCameras(true);
 	if (self->_timer == 0)

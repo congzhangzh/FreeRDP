@@ -779,7 +779,7 @@ std::string sdlInput::panelKeyName() const
 	if (_hotkeyPanel == SDL_SCANCODE_UNKNOWN)
 		return "";
 	const char* name = SDL_GetScancodeName(static_cast<SDL_Scancode>(_hotkeyPanel));
-	return std::string("Ctrl+Alt+") + (name ? name : "");
+	return std::string(sdl::panel::keyPrefix) + (name ? name : "");
 }
 
 bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)

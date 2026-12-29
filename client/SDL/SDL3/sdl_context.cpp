@@ -167,7 +167,8 @@ static const char* topBarHelp()
 		       "picture: full screen, Ctrl+Alt+Del, disconnect (asked once), the server's screens "
 		       "to pick, fit or actual size, how the connection runs, sound and microphone on or "
 		       "off, USB and camera; Ctrl+Alt+0 "
-		       "(the left Alt) opens it too. The button can be dragged along both side edges. "
+		       "(the left Alt; on a Mac Ctrl+Option+0) opens it too. The button can be dragged "
+		       "along both side edges. "
 		       "on: the button. off: it is hidden, the key works. pin: it never fades. left or "
 		       "right: the edge, e.g. pin,left.";
 	return "The bar at the top of the session window: the server's screens to pick, fit or 1:1, "
@@ -992,7 +993,8 @@ bool SdlContext::createWindows()
 		if (!_rail.enabled() && !_windows.empty())
 		{
 			panelCreate();
-			lostCreate();
+			if (sdl::panel::showsLost)
+				lostCreate();
 		}
 	}
 	else if ((_topBarMode != TopBarMode::Off) && !_rail.enabled() && !_windows.empty())

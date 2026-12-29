@@ -97,6 +97,7 @@ set(SRCS
     sdl_context_panel.cpp
     sdl_devices.hpp
     sdl_devices.cpp
+    sdl_devices_watch.hpp
     sdl_context_lost.cpp
     sdl_render_service.cpp
     sdl_render_service.hpp
@@ -137,8 +138,12 @@ endif()
 
 if(APPLE AND NOT IOS)
   # AppKit, so Objective-C++, as above
-  list(APPEND SRCS sdl_clip_mac.hpp sdl_clip_mac.mm)
-  set_source_files_properties(sdl_clip_mac.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc")
+  list(APPEND SRCS sdl_clip_mac.hpp sdl_clip_mac.mm sdl_devices_mac.mm)
+  set_source_files_properties(
+    sdl_clip_mac.mm sdl_devices_mac.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc"
+  )
+else()
+  list(APPEND SRCS sdl_devices_watch.cpp)
 endif()
 
 # Native X11 helpers for RAIL (_NET_WM_MOVERESIZE, compositor detection); no-op stubs without libX11.
@@ -230,7 +235,7 @@ list(
 )
 
 if(WIN32)
-  list(APPEND LIBS advapi32 imm32)
+  list(APPEND LIBS advapi32 imm32 cfgmgr32)
 endif()
 
 if(NOT WITH_SDL_LINK_SHARED)
@@ -253,7 +258,7 @@ if(IOS)
 endif()
 
 if(APPLE AND NOT IOS)
-  target_link_libraries(${MODULE_NAME} PRIVATE "-framework AppKit" "-framework UniformTypeIdentifiers")
+  target_link_libraries(${MODULE_NAME} PRIVATE "-framework AppKit" "-framework AVFoundation" "-framework UniformTypeIdentifiers")
 endif()
 
 if(SDL_WAYLAND_NATIVE)
