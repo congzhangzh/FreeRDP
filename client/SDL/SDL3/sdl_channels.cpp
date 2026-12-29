@@ -42,6 +42,8 @@
 #endif
 
 #if defined(__EMSCRIPTEN__)
+#include "sdl_web_devices.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -293,7 +295,11 @@ void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
 	}
 #endif
 	else
+#if defined(__EMSCRIPTEN__)
+		sdl_web_devices_connected(e->name, e->pInterface);
+#else
 		sdl->getDevices().connected(e->name, e->pInterface);
+#endif
 
 	freerdp_client_OnChannelConnectedEventHandler(context, e);
 #if defined(CHANNEL_ASTATS_CLIENT)
@@ -369,7 +375,11 @@ void sdl_OnChannelDisconnectedEventHandler(void* context, const ChannelDisconnec
 	}
 #endif
 	else
+#if defined(__EMSCRIPTEN__)
+		sdl_web_devices_disconnected(e->pInterface);
+#else
 		sdl->getDevices().disconnected(e->pInterface);
+#endif
 
 	freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }

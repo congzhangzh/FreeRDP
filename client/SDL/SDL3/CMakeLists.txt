@@ -205,6 +205,10 @@ if(WIN32)
 elseif(NOT EMSCRIPTEN)
   list(APPEND SRCS sdl_stats_ipc.hpp sdl_stats_ipc.cpp)
 endif()
+if(EMSCRIPTEN)
+  # the page's switches for sound, microphone and cameras
+  list(APPEND SRCS sdl_web_devices.hpp sdl_web_devices.cpp)
+endif()
 if(NOT EMSCRIPTEN)
   list(APPEND SRCS sdl_stats_ipc_common.cpp sdl_control.hpp sdl_control.cpp sdl_control_model.hpp
        sdl_control_model.cpp
@@ -272,9 +276,9 @@ if(BUILD_TESTING AND NOT EMSCRIPTEN)
 endif()
 
 if(EMSCRIPTEN)
-  # JavaScript side of the browser clipboard in sdl_clip.cpp and of the page's monitors in
-  # sdl_context.cpp
-  foreach(_js sdl_clip_emscripten.js sdl_monitors_emscripten.js)
+  # JavaScript side of the browser clipboard in sdl_clip.cpp, of the page's monitors in
+  # sdl_context.cpp and of its device switches in sdl_web_devices.cpp
+  foreach(_js sdl_clip_emscripten.js sdl_monitors_emscripten.js sdl_web_devices_emscripten.js)
     target_link_options(${MODULE_NAME} PRIVATE "--js-library=${CMAKE_CURRENT_SOURCE_DIR}/${_js}")
     set_property(TARGET ${MODULE_NAME} APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${_js})
   endforeach()

@@ -43,6 +43,9 @@
 #include "sdl_session_end.hpp"
 #include "sdl_stall.hpp"
 #include "sdl_control.hpp"
+#if defined(__EMSCRIPTEN__)
+#include "sdl_web_devices.hpp"
+#endif
 
 #include <sdl_common_utils.hpp>
 #include <scoped_guard.hpp>
@@ -479,7 +482,11 @@ BOOL SdlContext::networkCharacteristics(rdpAutoDetect* autodetect,
 BOOL SdlContext::loadChannels(freerdp* instance)
 {
 	WINPR_ASSERT(instance);
+#if defined(__EMSCRIPTEN__)
+	return sdl_web_devices_load(instance) ? TRUE : FALSE;
+#else
 	return get_context(instance->context)->_devices.load(instance) ? TRUE : FALSE;
+#endif
 }
 
 BOOL SdlContext::preConnect(freerdp* instance)
