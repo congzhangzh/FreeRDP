@@ -20,11 +20,14 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <freerdp/freerdp.h>
@@ -84,11 +87,10 @@ class SdlDevices
 
 	/** Any thread. Each camera seen keeps its place */
 	[[nodiscard]] std::vector<sdl::panel::Camera> cameras();
-	/** SDL's thread. @return false when the server could not be told */
-	[[nodiscard]] bool toggleCamera(size_t place);
-	/** SDL's thread: what was plugged in or pulled out since the last time.
-	 * @return the place of a new camera */
-	[[nodiscard]] std::optional<size_t> lookForCameras();
+	/** Any thread: done by the cameras' own thread, a list of them can take seconds (Windows) */
+	void toggleCamera(size_t place);
+	/** The place of a camera that was plugged in, each once */
+	[[nodiscard]] std::optional<size_t> pluggedCamera();
 
 	[[nodiscard]] SdlUsb& usb();
 
@@ -110,6 +112,12 @@ class SdlDevices
 	static Uint32 SDLCALL cameraTimer(void* self, SDL_TimerID id, Uint32 interval);
 	/** @return the place of a camera that was never seen before */
 	std::optional<size_t> readCameras(bool session);
+	/** The lock is held: what cameras() says from now on */
+	void showCameras();
+	/** The cameras' thread; it runs from the first camera channel on */
+	void cameraWork();
+	void look();
+	void switchCamera(size_t place, bool on);
 
 	struct Switch
 	{
@@ -137,12 +145,19 @@ class SdlDevices
 	RdpecamClientContext* _camera = nullptr;
 	bool _camerasRead = false;
 	std::vector<Camera> _cameras;
-	std::mutex _usedMutex; /**< a capture thread takes it: never held around a call */
+	std::mutex _usedMutex; /**< a capture thread and SDL's take it: never held around a call */
 	std::map<std::string, bool> _used;
+	std::vector<Camera> _shown;     /**< for cameras(): _cameras as last read, none without them */
+	std::optional<size_t> _plugged; /**< for pluggedCamera() */
+	std::mutex _workMutex;          /**< the thread's orders: never held around a call either */
+	std::condition_variable _workThere;
+	std::vector<std::pair<size_t, bool>> _switchTo;
+	bool _lookNow = false;
+	bool _workEnds = false;
+	std::thread _worker;
 	std::atomic<SDL_TimerID> _timer = 0;
 	std::atomic<uint64_t> _nodes = 0; /**< the video devices as last seen */
 	std::atomic<unsigned> _looks = 0; /**< how often they are still to be listed */
-	std::atomic<bool> _nodesChanged = false;
 
 	SdlUsb _usb;
 };

@@ -42,6 +42,13 @@ SdlDevices::SdlDevices(SdlContext* sdl) : _sdl(sdl), _usb(sdl)
 SdlDevices::~SdlDevices()
 {
 	std::ignore = SDL_RemoveTimer(_timer);
+	{
+		const std::scoped_lock lock(_workMutex);
+		_workEnds = true;
+	}
+	_workThere.notify_all();
+	if (_worker.joinable())
+		_worker.join();
 }
 
 SdlDevices::Switch& SdlDevices::at(Kind kind)
@@ -209,7 +216,9 @@ void SdlDevices::disconnected(void* iface)
 			{
 				const std::scoped_lock used(_usedMutex);
 				_used.clear();
+				_plugged.reset();
 			}
+			showCameras();
 			_sdl->devicesChanged();
 			return;
 		}
@@ -298,8 +307,11 @@ Uint32 SDLCALL SdlDevices::cameraTimer(void* self, SDL_TimerID /* id */, Uint32 
 	if (devices->_looks > 0)
 	{
 		devices->_looks--;
-		devices->_nodesChanged = true;
-		devices->_sdl->devicesChanged();
+		{
+			const std::scoped_lock lock(devices->_workMutex);
+			devices->_lookNow = true;
+		}
+		devices->_workThere.notify_all();
 	}
 	return interval;
 }
@@ -311,8 +323,10 @@ void SdlDevices::camerasReady(RdpecamClientContext* context)
 	const std::scoped_lock lock(self->_cameraMutex);
 	self->_camera = context;
 	self->_nodes = sdl::watch::cameras();
-	self->_nodesChanged = false;
 	std::ignore = self->readCameras(true);
+	self->showCameras();
+	if (!self->_worker.joinable())
+		self->_worker = std::thread(&SdlDevices::cameraWork, self);
 	if (self->_timer == 0)
 		self->_timer = SDL_AddTimer(cameraLookMs, cameraTimer, self);
 	self->_sdl->devicesChanged();
@@ -402,12 +416,60 @@ std::optional<size_t> SdlDevices::readCameras(bool session)
 	return fresh;
 }
 
-std::optional<size_t> SdlDevices::lookForCameras()
+void SdlDevices::showCameras()
 {
-	if (!_nodesChanged.exchange(false))
-		return std::nullopt;
+	auto list = _camera ? _cameras : std::vector<Camera>();
+	{
+		/* pressed meanwhile: the switch does not jump back until it is done */
+		const std::scoped_lock lock(_workMutex);
+		for (const auto& [place, on] : _switchTo)
+		{
+			if (place < list.size())
+				list.at(place).on = on;
+		}
+	}
+	const std::scoped_lock lock(_usedMutex);
+	_shown = std::move(list);
+}
+
+void SdlDevices::cameraWork()
+{
+	std::unique_lock lock(_workMutex);
+	while (true)
+	{
+		_workThere.wait(lock, [this] { return _workEnds || _lookNow || !_switchTo.empty(); });
+		if (_workEnds)
+			return;
+		const auto orders = std::exchange(_switchTo, {});
+		const bool looks = std::exchange(_lookNow, false);
+		lock.unlock();
+		for (const auto& [place, on] : orders)
+			switchCamera(place, on);
+		if (looks)
+			look();
+		_sdl->devicesChanged();
+		lock.lock();
+	}
+}
+
+void SdlDevices::look()
+{
 	const std::scoped_lock lock(_cameraMutex);
-	return _camera ? readCameras(false) : std::nullopt;
+	if (!_camera)
+		return;
+	const auto fresh = readCameras(false);
+	showCameras();
+	if (fresh)
+	{
+		const std::scoped_lock shown(_usedMutex);
+		_plugged = fresh;
+	}
+}
+
+std::optional<size_t> SdlDevices::pluggedCamera()
+{
+	const std::scoped_lock lock(_usedMutex);
+	return std::exchange(_plugged, std::nullopt);
 }
 
 SdlUsb& SdlDevices::usb()
@@ -417,12 +479,9 @@ SdlUsb& SdlDevices::usb()
 
 std::vector<sdl::panel::Camera> SdlDevices::cameras()
 {
-	const std::scoped_lock lock(_cameraMutex);
+	const std::scoped_lock lock(_usedMutex);
 	std::vector<sdl::panel::Camera> list;
-	if (!_camera)
-		return list;
-	const std::scoped_lock usedLock(_usedMutex);
-	for (const auto& camera : _cameras)
+	for (const auto& camera : _shown)
 	{
 		const auto used = _used.find(camera.id);
 		list.push_back(
@@ -431,18 +490,38 @@ std::vector<sdl::panel::Camera> SdlDevices::cameras()
 	return list;
 }
 
-bool SdlDevices::toggleCamera(size_t place)
+void SdlDevices::toggleCamera(size_t place)
+{
+	bool on = false;
+	{
+		const std::scoped_lock lock(_usedMutex);
+		if ((place >= _shown.size()) || !_shown.at(place).here)
+			return;
+		/* the switch moves at once, what became of it is shown when it is done */
+		on = _shown.at(place).on = !_shown.at(place).on;
+	}
+	{
+		const std::scoped_lock lock(_workMutex);
+		_switchTo.emplace_back(place, on);
+	}
+	_workThere.notify_all();
+}
+
+void SdlDevices::switchCamera(size_t place, bool on)
 {
 	const std::scoped_lock lock(_cameraMutex);
-	if (!_camera || (place >= _cameras.size()) || !_cameras.at(place).here)
-		return false;
+	if (!_camera || (place >= _cameras.size()))
+		return;
 	auto& camera = _cameras.at(place);
-	camera.on = !camera.on;
-	const bool rc = _camera->Switch(_camera, camera.id.c_str(), camera.name.c_str(), camera.on) ==
-	                CHANNEL_RC_OK;
-	WLog_Print(_sdl->getWLog(), WLOG_INFO, "panel: camera \"%s\" %s%s", camera.name.c_str(),
-	           camera.on ? "on" : "off", rc ? "" : " failed");
-	if (!rc)
-		camera.on = false;
-	return rc;
+	if (camera.here && (camera.on != on))
+	{
+		camera.on = on;
+		const bool rc =
+		    _camera->Switch(_camera, camera.id.c_str(), camera.name.c_str(), on) == CHANNEL_RC_OK;
+		WLog_Print(_sdl->getWLog(), rc ? WLOG_INFO : WLOG_WARN, "panel: camera \"%s\" %s%s",
+		           camera.name.c_str(), on ? "on" : "off", rc ? "" : " failed");
+		if (!rc)
+			camera.on = false;
+	}
+	showCameras();
 }

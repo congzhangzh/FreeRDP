@@ -191,8 +191,7 @@ bool SdlContext::panelSettle(const Panel::Result& result)
 			panelSwitch(SdlDevices::Kind::Microphone);
 			break;
 		case Action::Camera:
-			if (!_devices.toggleCamera(result.value))
-				WLog_Print(_log, WLOG_WARN, "panel: the camera could not be switched");
+			_devices.toggleCamera(result.value);
 			topBarRedraw();
 			break;
 		case Action::Usb:
@@ -357,10 +356,10 @@ void SdlContext::panelTick()
 	const bool failed = _devices.microphoneFailed();
 	if (failed || (allowed && !*allowed))
 		topBarNote(sdl::panel::panelWord("The microphone can't be opened.", _barLang));
-	const auto plugged = devices ? _devices.lookForCameras() : std::nullopt;
+	const auto plugged = _panel->questioned() ? std::nullopt : _devices.pluggedCamera();
 	/* one question after the other */
-	const auto usb = _panel->questioned() ? std::nullopt : _devices.usb().news();
-	const bool other = (_panel->open() || devices || usb) && panelState();
+	const auto usb = (plugged || _panel->questioned()) ? std::nullopt : _devices.usb().news();
+	const bool other = (_panel->open() || devices || plugged || usb) && panelState();
 	if (plugged)
 	{
 		WLog_Print(_log, WLOG_INFO, "panel: a camera was plugged in");
