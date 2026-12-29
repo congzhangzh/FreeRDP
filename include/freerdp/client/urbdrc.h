@@ -34,9 +34,9 @@ extern "C"
 {
 #endif
 
-	/** A USB device that can be shared. A hub, a keyboard, a mouse, a Bluetooth adapter and the
-	 * disk this computer runs from are never listed, unless they are shared already because the
-	 * user named them.
+	/** A USB device that can be shared. A hub, a keyboard, a mouse, a Bluetooth adapter, a network
+	 * adapter in use and the disk this computer runs from are never listed, unless they are shared
+	 * already because the user named them.
 	 * @since version 3.34.0 */
 	typedef struct
 	{

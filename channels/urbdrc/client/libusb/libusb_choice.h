@@ -28,7 +28,8 @@
 
 /* What a client's user can choose during a session (UrbdrcClientContext). A device this computer
  * itself is used with is never among it: a hub, a keyboard, a mouse, a Bluetooth adapter (a
- * keyboard may hang on it) and a disk the system runs from. */
+ * keyboard may hang on it), a network adapter that is up (the session may run over it) and a disk
+ * the system runs from. */
 
 typedef struct
 {

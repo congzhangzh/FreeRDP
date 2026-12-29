@@ -162,6 +162,18 @@ static int test_system(void)
 	CHECK(!is_system("1-10"));
 	CHECK(!usb_choice_used_by_system(root, "1-2", FALSE)); /* no disk: not looked for */
 
+	/* a network adapter: free while nothing runs over it. One of two is enough */
+	CHECK(device("net", "eth1", "usb1/1-11/1-11:1.0/net", "\n"));
+	CHECK(device("net", "wwan0", "usb1/1-11/1-11:1.2/net", "\n"));
+	CHECK(put("sys/class/net/eth1/operstate", "down\n"));
+	CHECK(put("sys/class/net/wwan0/operstate", "down\n"));
+	CHECK(!usb_choice_used_by_system(root, "1-11", FALSE));
+	CHECK(put("sys/class/net/wwan0/operstate", "up\n"));
+	CHECK(usb_choice_used_by_system(root, "1-11", FALSE));
+	CHECK(put("sys/class/net/wwan0/operstate", "unknown\n")); /* up, its driver says no more */
+	CHECK(usb_choice_used_by_system(root, "1-11", FALSE));
+	CHECK(!usb_choice_used_by_system(root, "1-1", FALSE));
+
 	/* a user's place, and one that only begins like it */
 	CHECK(put("proc/self/mountinfo", "40 32 8:1 / /mnt rw - vfat /dev/sda1 rw\n"));
 	CHECK(!is_system("1-1"));

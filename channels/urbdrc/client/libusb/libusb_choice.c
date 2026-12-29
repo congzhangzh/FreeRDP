@@ -236,6 +236,17 @@ static BOOL input_of_user(const char* root, const char* name, WINPR_ATTR_UNUSED 
 	return udev_says(root, "input", name, 'c', properties, ARRAYSIZE(properties));
 }
 
+/* A cable is in it, or it can't tell. The session itself may run over it: taken away it would end,
+ * come back with the adapter, and take it again */
+static BOOL network_up(const char* root, const char* name, WINPR_ATTR_UNUSED void* arg)
+{
+	char path[PATH_MAX] = WINPR_C_ARRAY_INIT;
+	char line[64] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(path, sizeof(path) - 1, "%s/sys/class/net/%s/operstate", root, name);
+	return !read_line(path, line, sizeof(line)) ||
+	       ((strcmp(line, "down") != 0) && (strcmp(line, "notpresent") != 0));
+}
+
 /* the octal number of a blank or the like in /proc's paths */
 static void plain_path(char* text)
 {
@@ -358,7 +369,8 @@ BOOL usb_choice_used_by_system(const char* root, const char* port, BOOL disk)
 {
 	WINPR_ASSERT(root);
 	WINPR_ASSERT(port);
-	if (any_of_port(root, "input", port, input_of_user, nullptr))
+	if (any_of_port(root, "input", port, input_of_user, nullptr) ||
+	    any_of_port(root, "net", port, network_up, nullptr))
 		return TRUE;
 	return disk && any_of_port(root, "block", port, disk_of_system, nullptr);
 }
