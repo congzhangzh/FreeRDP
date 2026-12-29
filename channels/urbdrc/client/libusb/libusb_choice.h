@@ -55,10 +55,12 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL usb_choice_used_by_system(const char* root, const char* port, BOOL disk);
 
 /* The Mac: a driver or a program of this computer has a part of the device, as with every disk that
- * is mounted, the startup disk too. Read from the system's registry, the device is not opened; not
- * known counts as yes. Elsewhere FALSE: there a device is taken over from its driver. */
+ * is mounted, the startup disk too. Windows: it is a network adapter that is up. socket: the port
+ * of its hub it is in. Read from the system's registry, the device is not opened; not known counts
+ * as yes. Linux: FALSE, usb_choice_used_by_system says it. */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL usb_choice_used_by_driver(uint8_t bus, uint16_t vendorId, uint16_t productId);
+FREERDP_LOCAL BOOL usb_choice_used_by_driver(uint8_t bus, uint16_t vendorId, uint16_t productId,
+                                             uint8_t socket);
 
 /* Before a disk goes: what is mounted of it is written out (Linux).
  * @return FALSE while something still writes to it */

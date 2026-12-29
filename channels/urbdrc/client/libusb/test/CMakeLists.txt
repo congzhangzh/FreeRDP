@@ -14,7 +14,7 @@ target_include_directories(${MODULE_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..
 
 target_link_libraries(${MODULE_NAME} PRIVATE ${LIBUSB_1_LIBRARIES} winpr freerdp)
 if(WIN32)
-  target_link_libraries(${MODULE_NAME} PRIVATE cfgmgr32)
+  target_link_libraries(${MODULE_NAME} PRIVATE cfgmgr32 iphlpapi)
 elseif(APPLE)
   target_link_libraries(${MODULE_NAME} PRIVATE "-framework IOKit" "-framework CoreFoundation")
 endif()

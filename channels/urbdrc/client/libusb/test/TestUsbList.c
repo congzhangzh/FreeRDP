@@ -172,11 +172,13 @@ BOOL usb_choice_used_by_system(WINPR_ATTR_UNUSED const char* root,
 	return FALSE;
 }
 
-BOOL usb_choice_used_by_driver(uint8_t bus, uint16_t vendorId, WINPR_ATTR_UNUSED uint16_t productId)
+BOOL usb_choice_used_by_driver(uint8_t bus, uint16_t vendorId, WINPR_ATTR_UNUSED uint16_t productId,
+                               uint8_t socket)
 {
 	for (size_t i = 0; i < ARRAYSIZE(pretend); i++)
 	{
-		if (pretend[i].here && (bus == BUS) && (pretend[i].vendorId == vendorId))
+		if (pretend[i].here && (bus == BUS) && (pretend[i].vendorId == vendorId) &&
+		    (socket == i + 1))
 			return pretend[i].driver;
 	}
 	return TRUE;

@@ -39,10 +39,14 @@
 #include <stdlib.h>
 #include <unistd.h>
 #elif defined(_WIN32)
+#include <initguid.h> /* the GUIDs of winioctl.h are defined here */
+#include <winsock2.h>
 #include <windows.h>
 #include <winioctl.h>
 #include <cfgmgr32.h>
 #include <devpropdef.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
 #elif defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -490,82 +494,6 @@ BOOL usb_choice_used_by_system(WINPR_ATTR_UNUSED const char* root,
 
 #endif
 
-#if defined(__APPLE__)
-static BOOL number_of(io_registry_entry_t entry, CFStringRef what, SInt64* number)
-{
-	CFTypeRef value = IORegistryEntryCreateCFProperty(entry, what, kCFAllocatorDefault, 0);
-	if (!value)
-		return FALSE;
-	const BOOL rc = (CFGetTypeID(value) == CFNumberGetTypeID()) &&
-	                CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, number);
-	CFRelease(value);
-	return rc;
-}
-
-/* Whoever uses an interface stands below it in the registry (libusb_kernel_driver_active looks at
- * the same, but wants the device open) */
-static BOOL interface_used(io_registry_entry_t device)
-{
-	io_iterator_t parts = IO_OBJECT_NULL;
-	if (IORegistryEntryGetChildIterator(device, kIOServicePlane, &parts) != KERN_SUCCESS)
-		return TRUE;
-	BOOL any = FALSE;
-	BOOL used = FALSE;
-	io_registry_entry_t part = IO_OBJECT_NULL;
-	while ((part = IOIteratorNext(parts)) != IO_OBJECT_NULL)
-	{
-		if (IOObjectConformsTo(part, "IOUSBHostInterface"))
-		{
-			io_registry_entry_t user = IO_OBJECT_NULL;
-			any = TRUE;
-			if (IORegistryEntryGetChildEntry(part, kIOServicePlane, &user) == KERN_SUCCESS)
-			{
-				used = TRUE;
-				IOObjectRelease(user);
-			}
-		}
-		IOObjectRelease(part);
-	}
-	IOObjectRelease(parts);
-	return used || !any;
-}
-
-BOOL usb_choice_used_by_driver(uint8_t bus, uint16_t vendorId, uint16_t productId)
-{
-	io_iterator_t devices = IO_OBJECT_NULL;
-	/* this takes over the matching dictionary; MACH_PORT_NULL is the default port */
-	if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("IOUSBHostDevice"),
-	                                 &devices) != KERN_SUCCESS)
-		return TRUE;
-	BOOL any = FALSE;
-	BOOL used = FALSE;
-	io_service_t device = IO_OBJECT_NULL;
-	while ((device = IOIteratorNext(devices)) != IO_OBJECT_NULL)
-	{
-		SInt64 vendor = 0;
-		SInt64 product = 0;
-		SInt64 location = 0;
-		/* libusb's bus is the first byte of the place. Of two alike on it one in use is enough */
-		if (number_of(device, CFSTR("idVendor"), &vendor) && (vendor == vendorId) &&
-		    number_of(device, CFSTR("idProduct"), &product) && (product == productId) &&
-		    number_of(device, CFSTR("locationID"), &location) && (((location >> 24) & 0xff) == bus))
-		{
-			any = TRUE;
-			used = interface_used(device) || used;
-		}
-		IOObjectRelease(device);
-	}
-	IOObjectRelease(devices);
-	return used || !any;
-}
-#else
-BOOL usb_choice_used_by_driver(WINPR_ATTR_UNUSED uint8_t bus, WINPR_ATTR_UNUSED uint16_t vendorId,
-                               WINPR_ATTR_UNUSED uint16_t productId)
-{
-	return FALSE;
-}
-#endif
-
 #if defined(_WIN32)
 /* DEVPKEY_Device_BusReportedDeviceDesc: the text of the device, not of its driver */
 static const DEVPROPKEY product_text = {
@@ -576,6 +504,7 @@ typedef struct
 {
 	size_t count;
 	BOOL opens; /* each of them */
+	DEVINST nodes[16];
 	WCHAR product[128];
 	WCHAR serial[128]; /* of the last one */
 } RECORD;
@@ -635,6 +564,8 @@ static RECORD look_up(const WCHAR* ids, uint16_t vendorId, uint16_t productId, u
 		                                                       &address, &size, 0) != CR_SUCCESS) ||
 		                    (address != port)))
 			continue;
+		if (record.count < ARRAYSIZE(record.nodes))
+			record.nodes[record.count] = device;
 		record.count++;
 		record.opens = driver_opens(device) && record.opens;
 
@@ -675,6 +606,165 @@ static RECORD record_of(uint16_t vendorId, uint16_t productId, uint8_t port)
 	return record;
 }
 
+typedef BOOL (*node_t)(DEVINST node, void* arg);
+
+/* @return TRUE when found() says so for the node or one below it */
+static BOOL any_node(DEVINST node, node_t found, void* arg, size_t depth)
+{
+	if (found(node, arg))
+		return TRUE;
+	if (depth >= 8)
+		return FALSE;
+	DEVINST child = 0;
+	for (CONFIGRET rc = CM_Get_Child(&child, node, 0); rc == CR_SUCCESS;
+	     rc = CM_Get_Sibling(&child, child, 0))
+	{
+		if (any_node(child, found, arg, depth + 1))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* A network adapter that is not surely down, as network_up on Linux. arg: the table of all, or
+ * nullptr when Windows gave none */
+static BOOL node_network_up(DEVINST node, void* arg)
+{
+	static const WCHAR net[] = L"{4d36e972-e325-11ce-bfc1-08002be10318}"; /* GUID_DEVCLASS_NET */
+	const MIB_IF_TABLE2* table = arg;
+	WCHAR text[64] = WINPR_C_ARRAY_INIT;
+	ULONG size = sizeof(text) - sizeof(WCHAR);
+	if ((CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_CLASSGUID, nullptr, text, &size, 0) !=
+	     CR_SUCCESS) ||
+	    (_wcsicmp(text, net) != 0))
+		return FALSE;
+
+	HKEY key = nullptr;
+	if (!table || (CM_Open_DevNode_Key(node, KEY_QUERY_VALUE, 0, RegDisposition_OpenExisting, &key,
+	                                   CM_REGISTRY_SOFTWARE) != CR_SUCCESS))
+		return TRUE;
+	DWORD type = 0;
+	DWORD length = sizeof(text) - sizeof(WCHAR);
+	memset(text, 0, sizeof(text));
+	const LSTATUS rc =
+	    RegQueryValueExW(key, L"NetCfgInstanceId", nullptr, &type, (BYTE*)text, &length);
+	(void)RegCloseKey(key);
+	if ((rc != ERROR_SUCCESS) || (type != REG_SZ))
+		return TRUE;
+
+	for (ULONG i = 0; i < table->NumEntries; i++)
+	{
+		const GUID* id = &table->Table[i].InterfaceGuid;
+		WCHAR name[ARRAYSIZE(text)] = WINPR_C_ARRAY_INIT;
+		(void)_snwprintf(
+		    name, ARRAYSIZE(name) - 1, L"{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+		    (unsigned long)id->Data1, id->Data2, id->Data3, id->Data4[0], id->Data4[1],
+		    id->Data4[2], id->Data4[3], id->Data4[4], id->Data4[5], id->Data4[6], id->Data4[7]);
+		if (_wcsicmp(name, text) == 0)
+			return (table->Table[i].OperStatus != IfOperStatusDown) &&
+			       (table->Table[i].OperStatus != IfOperStatusNotPresent);
+	}
+	return TRUE;
+}
+
+#endif
+
+#if defined(__APPLE__)
+static BOOL number_of(io_registry_entry_t entry, CFStringRef what, SInt64* number)
+{
+	CFTypeRef value = IORegistryEntryCreateCFProperty(entry, what, kCFAllocatorDefault, 0);
+	if (!value)
+		return FALSE;
+	const BOOL rc = (CFGetTypeID(value) == CFNumberGetTypeID()) &&
+	                CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, number);
+	CFRelease(value);
+	return rc;
+}
+
+/* Whoever uses an interface stands below it in the registry (libusb_kernel_driver_active looks at
+ * the same, but wants the device open) */
+static BOOL interface_used(io_registry_entry_t device)
+{
+	io_iterator_t parts = IO_OBJECT_NULL;
+	if (IORegistryEntryGetChildIterator(device, kIOServicePlane, &parts) != KERN_SUCCESS)
+		return TRUE;
+	BOOL any = FALSE;
+	BOOL used = FALSE;
+	io_registry_entry_t part = IO_OBJECT_NULL;
+	while ((part = IOIteratorNext(parts)) != IO_OBJECT_NULL)
+	{
+		if (IOObjectConformsTo(part, "IOUSBHostInterface"))
+		{
+			io_registry_entry_t user = IO_OBJECT_NULL;
+			any = TRUE;
+			if (IORegistryEntryGetChildEntry(part, kIOServicePlane, &user) == KERN_SUCCESS)
+			{
+				used = TRUE;
+				IOObjectRelease(user);
+			}
+		}
+		IOObjectRelease(part);
+	}
+	IOObjectRelease(parts);
+	return used || !any;
+}
+
+BOOL usb_choice_used_by_driver(uint8_t bus, uint16_t vendorId, uint16_t productId,
+                               WINPR_ATTR_UNUSED uint8_t socket)
+{
+	io_iterator_t devices = IO_OBJECT_NULL;
+	/* this takes over the matching dictionary; MACH_PORT_NULL is the default port */
+	if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("IOUSBHostDevice"),
+	                                 &devices) != KERN_SUCCESS)
+		return TRUE;
+	BOOL any = FALSE;
+	BOOL used = FALSE;
+	io_service_t device = IO_OBJECT_NULL;
+	while ((device = IOIteratorNext(devices)) != IO_OBJECT_NULL)
+	{
+		SInt64 vendor = 0;
+		SInt64 product = 0;
+		SInt64 location = 0;
+		/* libusb's bus is the first byte of the place. Of two alike on it one in use is enough */
+		if (number_of(device, CFSTR("idVendor"), &vendor) && (vendor == vendorId) &&
+		    number_of(device, CFSTR("idProduct"), &product) && (product == productId) &&
+		    number_of(device, CFSTR("locationID"), &location) && (((location >> 24) & 0xff) == bus))
+		{
+			any = TRUE;
+			used = interface_used(device) || used;
+		}
+		IOObjectRelease(device);
+	}
+	IOObjectRelease(devices);
+	return used || !any;
+}
+#elif defined(_WIN32)
+BOOL usb_choice_used_by_driver(WINPR_ATTR_UNUSED uint8_t bus, uint16_t vendorId, uint16_t productId,
+                               uint8_t socket)
+{
+	const RECORD record = record_of(vendorId, productId, socket);
+	if ((record.count == 0) || (record.count > ARRAYSIZE(record.nodes)))
+		return TRUE;
+	MIB_IF_TABLE2* table = nullptr;
+	if (GetIfTable2(&table) != NO_ERROR)
+		table = nullptr;
+	/* of two alike one in use is enough */
+	BOOL rc = FALSE;
+	for (size_t i = 0; !rc && (i < record.count); i++)
+		rc = any_node(record.nodes[i], node_network_up, table, 0);
+	if (table)
+		FreeMibTable(table);
+	return rc;
+}
+#else
+BOOL usb_choice_used_by_driver(WINPR_ATTR_UNUSED uint8_t bus, WINPR_ATTR_UNUSED uint16_t vendorId,
+                               WINPR_ATTR_UNUSED uint16_t productId,
+                               WINPR_ATTR_UNUSED uint8_t socket)
+{
+	return FALSE;
+}
+#endif
+
+#if defined(_WIN32)
 void usb_choice_record(uint16_t vendorId, uint16_t productId, uint8_t port, char* product,
                        char* serial, size_t size)
 {

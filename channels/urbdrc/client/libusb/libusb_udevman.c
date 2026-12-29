@@ -103,6 +103,7 @@ typedef struct
 	char port[64];
 	uint8_t bus;
 	uint8_t addr;
+	uint8_t socket; /* the port of its hub */
 	VID_PID_PAIR numbers;
 	BOOL listed;
 	BOOL disk;
@@ -797,7 +798,7 @@ static void ask_libusb(struct libusb_device* dev, char* maker, char* product, ch
 
 /* Never opens the device: on Windows (UsbDk) and the Mac that takes it from whoever uses it */
 static void name_device(UDEVMAN* udevman, struct libusb_device* dev,
-                        const struct libusb_device_descriptor* desc, uint8_t port, LISTED* entry)
+                        const struct libusb_device_descriptor* desc, LISTED* entry)
 {
 	char maker[128] = WINPR_C_ARRAY_INIT;
 	char product[128] = WINPR_C_ARRAY_INIT;
@@ -809,7 +810,8 @@ static void name_device(UDEVMAN* udevman, struct libusb_device* dev,
 	if (entry->shared && !product[0])
 		ask_shared(udevman, entry, desc, maker, product, serial, sizeof(product));
 	if (!product[0])
-		usb_choice_record(desc->idVendor, desc->idProduct, port, product, serial, sizeof(product));
+		usb_choice_record(desc->idVendor, desc->idProduct, entry->socket, product, serial,
+		                  sizeof(product));
 
 	usb_choice_name(entry->name, sizeof(entry->name), maker, product, desc->idVendor,
 	                desc->idProduct);
@@ -839,6 +841,7 @@ static BOOL look_at_device(UDEVMAN* udevman, struct libusb_device* dev, LISTED* 
 	const int count = libusb_get_port_numbers(dev, ports, sizeof(ports));
 	if (!usb_choice_port_name(entry->port, sizeof(entry->port), entry->bus, ports, count))
 		return FALSE; /* a root hub */
+	entry->socket = ports[count - 1];
 
 	const LISTED* old = find_listed(udevman, entry->bus, entry->addr, entry->numbers);
 	if (old && old->shared && entry->shared)
@@ -856,12 +859,12 @@ static BOOL look_at_device(UDEVMAN* udevman, struct libusb_device* dev, LISTED* 
 	/* Asked anew at each look: a driver or the system can take it later. One the user named
 	 * themselves is shown all the same */
 	entry->listed =
-	    entry->shared || (!kind.never && !usb_choice_used_by_system("", entry->port, kind.disk) &&
-	                      !usb_choice_used_by_driver(entry->bus, desc.idVendor, desc.idProduct));
+	    entry->shared ||
+	    (!kind.never && !usb_choice_used_by_system("", entry->port, kind.disk) &&
+	     !usb_choice_used_by_driver(entry->bus, desc.idVendor, desc.idProduct, entry->socket));
 
 	if (entry->listed)
 	{
-		const uint8_t port = ports[count - 1];
 		entry->told = old && old->told;
 		if (old && old->key[0])
 		{
@@ -869,10 +872,10 @@ static BOOL look_at_device(UDEVMAN* udevman, struct libusb_device* dev, LISTED* 
 			memcpy(entry->key, old->key, sizeof(entry->key));
 		}
 		else
-			name_device(udevman, dev, &desc, port, entry);
-		entry->allowed =
-		    entry->shared || udevman->usbdk ||
-		    usb_choice_may_open(entry->bus, entry->addr, desc.idVendor, desc.idProduct, port);
+			name_device(udevman, dev, &desc, entry);
+		entry->allowed = entry->shared || udevman->usbdk ||
+		                 usb_choice_may_open(entry->bus, entry->addr, desc.idVendor, desc.idProduct,
+		                                     entry->socket);
 	}
 	if (config)
 		libusb_free_config_descriptor(config);

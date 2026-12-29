@@ -24,7 +24,7 @@ set(${MODULE_PREFIX}_SRCS libusb_udevman.c libusb_udevice.c libusb_udevice.h lib
 
 set(${MODULE_PREFIX}_LIBS ${CMAKE_THREAD_LIBS_INIT} ${LIBUSB_1_LIBRARIES} winpr freerdp urbdrc-common)
 if(WIN32)
-  list(APPEND ${MODULE_PREFIX}_LIBS cfgmgr32)
+  list(APPEND ${MODULE_PREFIX}_LIBS cfgmgr32 iphlpapi)
 elseif(APPLE)
   list(APPEND ${MODULE_PREFIX}_LIBS "-framework IOKit" "-framework CoreFoundation")
 endif()
