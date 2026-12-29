@@ -307,6 +307,10 @@ class SdlContext
 	[[nodiscard]] const SdlWindow* getWindowForId(SDL_WindowID id) const;
 	[[nodiscard]] SdlWindow* getWindowForId(SDL_WindowID id);
 	[[nodiscard]] bool allWindowsHidden() const;
+	/** The one answer to "does the server send the picture now?": not while every window is hidden,
+	 *  a phone's app in the background too (its sound goes on). What shows the picture without a
+	 *  window (a floating video) changes this answer, nothing else. */
+	[[nodiscard]] bool pictureWanted() const;
 	[[nodiscard]] SdlWindow* getFirstWindow();
 
 	[[nodiscard]] bool addDisplayWindow(SDL_DisplayID id);
@@ -530,6 +534,10 @@ class SdlContext
 	/** /multimon on Wayland: keeps each window fullscreen on its own display (sdl_context.cpp) */
 	static bool SDLCALL keepFullscreenDisplay(void* userdata, SDL_Event* event);
 	bool _displayWatch = false;
+
+	/** A phone's app goes to the background or comes back (sdl_context.cpp) */
+	static bool SDLCALL appInBackground(void* userdata, SDL_Event* event);
+	bool _backgroundWatch = false;
 
 	WINPR_ATTR_NODISCARD static UINT resetGraphics(RdpgfxClientContext* gfx,
 	                                               const RDPGFX_RESET_GRAPHICS_PDU* resetGraphics);

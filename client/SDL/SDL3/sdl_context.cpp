@@ -319,12 +319,17 @@ SdlContext::SdlContext(rdpContext* context)
 		WLog_Print(_log, WLOG_WARN, "no bitmap render service: no redirected video");
 }
 
+/* Read by the microphone (channels/audin/client/sdl/audin_sdl.c) */
+static constexpr const char* appBackgroundProperty = "FreeRDP.SDL.app.background";
+
 SdlContext::~SdlContext()
 {
 	if (_lostTimer != 0)
 		SDL_RemoveTimer(_lostTimer);
 	if (_displayWatch)
 		SDL_RemoveEventWatch(keepFullscreenDisplay, this);
+	if (_backgroundWatch)
+		SDL_RemoveEventWatch(appInBackground, this);
 	/* the channels, freed after us, may still hold the services */
 	if (_context->windowInfoService)
 	{
@@ -989,6 +994,13 @@ bool SdlContext::createWindows()
 	    !_displayWatch)
 		_displayWatch = SDL_AddEventWatch(keepFullscreenDisplay, this);
 
+	if (sdl::hidpi::onMobile && !_backgroundWatch)
+	{
+		/* a session starts in front, whatever the last one left */
+		std::ignore = SDL_SetBooleanProperty(SDL_GetGlobalProperties(), appBackgroundProperty, false);
+		_backgroundWatch = SDL_AddEventWatch(appInBackground, this);
+	}
+
 	/* the core data asked for these monitors; a Display Control layout replaces them */
 	if (_sentLayout.empty())
 	{
@@ -1626,6 +1638,22 @@ const std::optional<sdl_server_layout::Layout>& SdlContext::serverLayout() const
  * keeps SDL on the window's display and ends the display change there. Wayland only: mode switches
  * are emulated there, so the mode changes nothing else (elsewhere an explicit mode is a real mode
  * switch, which SDL minimizes on focus loss). */
+bool SDLCALL SdlContext::appInBackground(void* userdata, SDL_Event* event)
+{
+	/* SDL tells only the watches about these: they never come through the event queue */
+	if (!event || ((event->type != SDL_EVENT_DID_ENTER_BACKGROUND) &&
+	               (event->type != SDL_EVENT_WILL_ENTER_FOREGROUND)))
+		return true;
+	const bool background = event->type == SDL_EVENT_DID_ENTER_BACKGROUND;
+	const auto sdl = static_cast<SdlContext*>(userdata);
+	if (!SDL_SetBooleanProperty(SDL_GetGlobalProperties(), appBackgroundProperty, background))
+		WLog_Print(sdl->getWLog(), WLOG_WARN, "SDL_SetBooleanProperty: %s", SDL_GetError());
+	WLog_Print(sdl->getWLog(), WLOG_INFO, "the app is in the %s",
+	           background ? "background: the picture pauses, a sound that plays goes on"
+	                      : "foreground again");
+	return true;
+}
+
 bool SDLCALL SdlContext::keepFullscreenDisplay(void* userdata, SDL_Event* event)
 {
 	/* SDL calls watches on the thread that sends an event: the client's own events come from
@@ -3920,6 +3948,11 @@ bool SdlContext::allWindowsHidden() const
 	                   });
 }
 
+bool SdlContext::pictureWanted() const
+{
+	return !allWindowsHidden();
+}
+
 SdlWindow* SdlContext::getFirstWindow()
 {
 	if (_windows.empty())
@@ -4825,7 +4858,7 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
 		case SDL_EVENT_RENDER_TARGETS_RESET:
 		case SDL_EVENT_RENDER_DEVICE_RESET:
 		case SDL_EVENT_WILL_ENTER_FOREGROUND:
-			return redraw();
+			return redraw(!pictureWanted());
 		default:
 			break;
 	}

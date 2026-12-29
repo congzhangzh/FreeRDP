@@ -547,7 +547,7 @@ bool sdlDispContext::handleEvent(const SDL_WindowEvent& ev)
 		case SDL_EVENT_WINDOW_HIDDEN:
 		case SDL_EVENT_WINDOW_MINIMIZED:
 			/* Other monitors may still show the session. */
-			if (!_sdl->allWindowsHidden())
+			if (_sdl->pictureWanted())
 				return true;
 			return _sdl->redraw(true);
 		case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
@@ -560,7 +560,8 @@ bool sdlDispContext::handleEvent(const SDL_WindowEvent& ev)
 		case SDL_EVENT_WINDOW_SHOWN:
 		case SDL_EVENT_WINDOW_MAXIMIZED:
 		case SDL_EVENT_WINDOW_RESTORED:
-			if (!_sdl->redraw())
+			/* (iOS lays out and exposes the window of an app in the background too) */
+			if (!_sdl->redraw(!_sdl->pictureWanted()))
 				return false;
 
 			/* fallthrough */

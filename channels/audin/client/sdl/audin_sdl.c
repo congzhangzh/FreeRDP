@@ -56,6 +56,9 @@ typedef struct
 	wLog* log;
 } AudinSdlDevice;
 
+/* Set by the client (sdl_context.cpp) while its app is in the background of a phone */
+#define AUDIN_SDL_BACKGROUND_PROPERTY "FreeRDP.SDL.app.background"
+
 /* Shared by the SDL audio channels: SDL_InitSubSystem is not thread safe. */
 #define AUDIN_SDL_LOCK_PROPERTY "FreeRDP.SDL.audio.lock"
 
@@ -294,6 +297,14 @@ static UINT audin_sdl_open(IAudinDevice* device, AudinReceive receive, void* use
 	{
 		WLog_Print(sdl->log, WLOG_ERROR, "SetFormat must run with a valid PCM format first");
 		return ERROR_INVALID_PARAMETER;
+	}
+
+	/* iOS starts no recording from the background, one that runs goes on. SDL would first stop the
+	 * session's sound for it (another audio category), and could not start that again either. */
+	if (SDL_GetBooleanProperty(SDL_GetGlobalProperties(), AUDIN_SDL_BACKGROUND_PROPERTY, false))
+	{
+		WLog_Print(sdl->log, WLOG_WARN, "the app is in the background: the microphone stays off");
+		return ERROR_ACCESS_DENIED;
 	}
 
 	const SDL_AudioSpec spec = {
