@@ -92,6 +92,8 @@ namespace sdl::panel
 		Statistics,
 		Sound,      /**< on <-> off */
 		Microphone, /**< on <-> off */
+		Camera,     /**< Cell::value: its place in State::cameras; on <-> off */
+		NotNow,     /**< the question is put away */
 		Side,       /**< Cell::value: 0 = right, 1 = left */
 		Hide
 	};
@@ -132,6 +134,15 @@ namespace sdl::panel
 		bool used = false; /**< this computer's device is open: it records */
 	};
 
+	/** A camera of this computer; it keeps its place in the list when it is pulled out */
+	struct Camera
+	{
+		std::string name;
+		bool here = true; /**< plugged in */
+		bool on = false;
+		bool used = false; /**< it records */
+	};
+
 	/** The client's state the panel shows */
 	struct State
 	{
@@ -147,7 +158,8 @@ namespace sdl::panel
 		std::optional<Device> sound; /**< no row without it */
 		std::optional<Device> microphone;
 		bool usb = false;
-		bool camera = false;
+		bool camera = false; /**< shared, for a client that has no list */
+		std::vector<Camera> cameras;
 		std::string key; /**< "Ctrl+Alt+0", empty when it is switched off */
 		bool keyboard = false;
 		bool pointer = false;
@@ -182,6 +194,7 @@ namespace sdl::panel
 		static constexpr uint64_t confirmMs = 3000;
 		static constexpr uint64_t noteMs = 2500;
 		static constexpr uint64_t hiddenNoteMs = 8000;
+		static constexpr uint64_t askMs = 8000;
 
 		explicit Panel(const Kept& kept = {}, bool pinned = false);
 
@@ -215,6 +228,10 @@ namespace sdl::panel
 		[[nodiscard]] bool wake(uint64_t now);
 
 		void note(std::string text, uint64_t now, uint64_t forMs = noteMs);
+		/** A camera was plugged in: a note beside the button, "Use" gives Action::Camera with its
+		 * place. The open panel has its row already: no question there */
+		void askCamera(uint32_t place, uint64_t now);
+		[[nodiscard]] const std::vector<Cell>& noteCells() const;
 		[[nodiscard]] const std::vector<std::string>& noteLines() const;
 		[[nodiscard]] Rect noteRect() const;
 
@@ -229,6 +246,8 @@ namespace sdl::panel
 		[[nodiscard]] bool faded() const;
 		/** The microphone is open: a red dot on the button, which does not fade then */
 		[[nodiscard]] bool recording() const;
+		/** A camera is in use: a green dot, the same */
+		[[nodiscard]] bool filming() const;
 		/** It can't be pressed now: faded, whatever else is true */
 		void setBlocked(bool blocked);
 		[[nodiscard]] bool asking() const;
@@ -287,6 +306,8 @@ namespace sdl::panel
 		std::optional<uint64_t> _noteAt;
 		Rect _noteRect;
 		std::vector<std::string> _noteLines;
+		std::optional<uint32_t> _noteCamera; /**< the note asks about this one */
+		std::vector<Cell> _noteCells;        /**< its two buttons */
 	};
 
 	/** The panel's language for the computer's ("zh", "ja", "fr" of a locale), else English */

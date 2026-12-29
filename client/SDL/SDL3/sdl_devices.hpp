@@ -20,12 +20,17 @@
 
 #include <array>
 #include <atomic>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <freerdp/freerdp.h>
+#include <SDL3/SDL_timer.h>
+
 #include <freerdp/client/audin.h>
+#include <freerdp/client/rdpecam.h>
 #include <freerdp/client/rdpsnd.h>
 
 #include "sdl_panel_model.hpp"
@@ -35,7 +40,9 @@
  * switched off, and the login still says that this client has no sound or no microphone: a server
  * that goes by the login (Windows) stays as it was and the switch says "From the next connection";
  * one that offers the channel anyway (the shadow server) can be switched on at once. A switch
- * keeps its place over a reconnect. Where there is no panel nothing of this happens. */
+ * keeps its place over a reconnect. The camera channel is loaded in the same way and offers what is
+ * switched on; a camera pulled out leaves the server and comes back by itself when it is plugged in
+ * again. Where there is no panel nothing of this happens. */
 class SdlDevices
 {
   public:
@@ -48,7 +55,7 @@ class SdlDevices
 	explicit SdlDevices(SdlContext* sdl);
 	SdlDevices(const SdlDevices& other) = delete;
 	SdlDevices(SdlDevices&& other) = delete;
-	~SdlDevices() = default;
+	~SdlDevices();
 
 	SdlDevices& operator=(const SdlDevices& other) = delete;
 	SdlDevices& operator=(SdlDevices&& other) = delete;
@@ -64,10 +71,31 @@ class SdlDevices
 	/** SDL's thread. @return false when the device can't be used: it is off then */
 	[[nodiscard]] bool toggle(Kind kind);
 
+	/** Any thread. Each camera seen keeps its place */
+	[[nodiscard]] std::vector<sdl::panel::Camera> cameras();
+	/** SDL's thread. @return false when the server could not be told */
+	[[nodiscard]] bool toggleCamera(size_t place);
+	/** SDL's thread: what was plugged in or pulled out since the last time.
+	 * @return the place of a new camera */
+	[[nodiscard]] std::optional<size_t> lookForCameras();
+
   private:
 	static void soundOffered(RdpsndClientContext* context);
 	static void microphoneUsed(AudinClientContext* context, BOOL recording);
 	[[nodiscard]] bool turn(Kind kind, bool on);
+
+	struct Camera
+	{
+		std::string id;
+		std::string name;
+		bool here = false;
+		bool on = false;
+	};
+	static void camerasReady(RdpecamClientContext* context);
+	static void cameraUsed(RdpecamClientContext* context, const char* id, BOOL recording);
+	static Uint32 SDLCALL cameraTimer(void* self, SDL_TimerID id, Uint32 interval);
+	/** @return the place of a camera that was never seen before */
+	std::optional<size_t> readCameras(bool session);
 
 	struct Switch
 	{
@@ -83,4 +111,18 @@ class SdlDevices
 	std::mutex _mutex; /**< the channels' interfaces; not taken by what they call */
 	std::vector<RdpsndClientContext*> _sounds; /**< the static channel's and the dynamic one's */
 	AudinClientContext* _microphone = nullptr;
+
+	bool _cameraAsked = false; /**< the user gave /dvc:rdpecam */
+	/** The cameras and their channel. Not _mutex, which a new channel waits for while it holds the
+	 * list of listeners; a new camera is a listener. Taken again when a failed send closes the
+	 * channel. */
+	std::recursive_mutex _cameraMutex;
+	RdpecamClientContext* _camera = nullptr;
+	bool _camerasRead = false;
+	std::vector<Camera> _cameras;
+	std::mutex _usedMutex; /**< a capture thread takes it: never held around a call */
+	std::map<std::string, bool> _used;
+	std::atomic<SDL_TimerID> _timer = 0;
+	std::atomic<uint64_t> _nodes = 0; /**< the video devices as last seen */
+	std::atomic<bool> _nodesChanged = false;
 };

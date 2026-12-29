@@ -85,6 +85,12 @@ namespace sdl::panel
 				    "Impossible d'ouvrir le microphone." } },
 				{ "Devices", { "设备", "デバイス", "Appareils" } },
 				{ "Camera", { "摄像头", "カメラ", "Caméra" } },
+				{ "{device} is plugged in. Use it on the remote desktop?",
+				  { "已插入 {device}。要在远程桌面中使用吗？",
+				    "{device} が接続されました。リモートデスクトップで使いますか？",
+				    "{device} est branché. L'utiliser sur le bureau distant ?" } },
+				{ "Use", { "使用", "使う", "Utiliser" } },
+				{ "Not now", { "暂不", "今はしない", "Pas maintenant" } },
 				{ "On", { "开", "オン", "Activé" } },
 				{ "Off", { "关", "オフ", "Désactivé" } },
 				{ "This button", { "此按钮", "このボタン", "Ce bouton" } },
@@ -258,6 +264,13 @@ namespace sdl::panel
 		const bool same = (values(state) == values(_state)) &&
 		                  sameDevice(state.sound, _state.sound) &&
 		                  sameDevice(state.microphone, _state.microphone) &&
+		                  std::equal(state.cameras.begin(), state.cameras.end(),
+		                             _state.cameras.begin(), _state.cameras.end(),
+		                             [](const Camera& a, const Camera& b)
+		                             {
+			                             return (a.name == b.name) && (a.here == b.here) &&
+			                                    (a.on == b.on) && (a.used == b.used);
+		                             }) &&
 		                  std::equal(state.screens.begin(), state.screens.end(),
 		                             _state.screens.begin(), _state.screens.end(),
 		                             [](const Screen& a, const Screen& b)
@@ -266,6 +279,11 @@ namespace sdl::panel
 			                                    (a.enabled == b.enabled);
 		                             });
 		_state = std::move(state);
+		/* pulled out again, or switched on in the panel: nothing to ask */
+		if (_noteCamera &&
+		    ((*_noteCamera >= _state.cameras.size()) || !_state.cameras.at(*_noteCamera).here ||
+		     _state.cameras.at(*_noteCamera).on))
+			note({}, 0);
 		return !same;
 	}
 
@@ -287,10 +305,13 @@ namespace sdl::panel
 	void Panel::placeNote(const Measure& measure)
 	{
 		_noteLines.clear();
+		_noteCells.clear();
 		_noteRect = {};
 		if (_note.empty())
 			return;
-		const float room = _frame.width - _frame.left - _frame.right - (2.0F * points(gap));
+		float room = _frame.width - _frame.left - _frame.right - (2.0F * points(gap));
+		if (_noteCamera)
+			room = std::min(room, points(_frame.touch ? panelTouch : panelWidth));
 		const float inner = room - (2.0F * points(cellPad));
 		_noteLines = topbar::wrapped(_note, inner, measure);
 		float widest = 0.0F;
@@ -300,6 +321,34 @@ namespace sdl::panel
 		const float h = (static_cast<float>(_noteLines.size()) * points(lineHeight)) + points(gap);
 		_noteRect = { _frame.left + points(gap) + std::floor((room - w) / 2.0F),
 			          _frame.top + points(gap), w, h };
+		if (!_noteCamera)
+			return;
+
+		/* beside the button, its two answers under the words */
+		const float row = points(_frame.touch ? rowTouch : rowHeight);
+		const float between = points(gap);
+		const float high = h + row + between;
+		const float x = (_kept.side == Side::Left) ? (_button.x + _button.w + between)
+		                                           : (_button.x - between - room);
+		_noteRect = { std::clamp(x, _frame.left,
+			                     std::max(_frame.left, _frame.width - _frame.right - room)),
+			          std::clamp(_button.y, _frame.top,
+			                     std::max(_frame.top, _frame.height - _frame.bottom - high)),
+			          room, high };
+		const float part = std::floor((room - (3.0F * between)) / 2.0F);
+		float at = _noteRect.x + between;
+		for (const auto& [action, text] :
+		     { std::make_pair(Action::Camera, "Use"), std::make_pair(Action::NotNow, "Not now") })
+		{
+			Cell cell;
+			cell.kind = Kind::Press;
+			cell.action = action;
+			cell.value = *_noteCamera;
+			cell.lines = { panelWord(text, _state.lang) };
+			cell.rect = { at, _noteRect.y + h, part, row };
+			_noteCells.push_back(std::move(cell));
+			at += part + between;
+		}
 	}
 
 	void Panel::layout(const Measure& measure)
@@ -478,7 +527,19 @@ namespace sdl::panel
 
 		heading("Devices");
 		words(named("USB", onOff(_state.usb), lang));
-		words(named(panelWord("Camera", lang), onOff(_state.camera), lang));
+		bool camera = false;
+		for (uint32_t i = 0; i < _state.cameras.size(); i++)
+		{
+			const auto& what = _state.cameras.at(i);
+			if (!what.here)
+				continue;
+			camera = true;
+			auto cell = pressed(Action::Camera, i, what.on);
+			cell.state = onOff(what.on);
+			whole(std::move(cell), what.name);
+		}
+		if (!camera)
+			words(named(panelWord("Camera", lang), onOff(_state.camera), lang));
 
 		heading("This button");
 		choices(
@@ -547,7 +608,7 @@ namespace sdl::panel
 
 	bool Panel::covers(float x, float y) const
 	{
-		return _open || _grip || onButton(x, y);
+		return _open || _grip || onButton(x, y) || (_noteCamera && _noteRect.contains(x, y));
 	}
 
 	std::optional<size_t> Panel::hit(float x, float y) const
@@ -577,6 +638,8 @@ namespace sdl::panel
 	void Panel::open(uint64_t now, bool byKey)
 	{
 		_open = true;
+		if (_noteCamera)
+			note({}, now);
 		_scroll = 0.0F;
 		_hover.reset();
 		_focus.reset();
@@ -663,6 +726,23 @@ namespace sdl::panel
 			result.taken = true;
 			result.redraw = faded();
 			bright(now);
+			return result;
+		}
+		if (!_open && _noteCamera && _noteRect.contains(x, y))
+		{
+			result.taken = true;
+			const auto pressed =
+			    std::find_if(_noteCells.begin(), _noteCells.end(),
+			                 [&](const Cell& cell) { return cell.rect.contains(x, y); });
+			if (pressed == _noteCells.end())
+				return result;
+			result.redraw = true;
+			if (pressed->action == Action::Camera)
+			{
+				result.action = pressed->action;
+				result.value = pressed->value;
+			}
+			note({}, now);
 			return result;
 		}
 		if (!_open)
@@ -801,15 +881,33 @@ namespace sdl::panel
 	{
 		_note = std::move(text);
 		_noteFor = forMs;
+		_noteCamera.reset();
+		_noteCells.clear();
 		_noteAt = now;
 		if (_note.empty())
 			_noteAt.reset();
 	}
 
+	void Panel::askCamera(uint32_t place, uint64_t now)
+	{
+		if (_open || (place >= _state.cameras.size()))
+			return;
+		note(with(panelWord("{device} is plugged in. Use it on the remote desktop?", _state.lang),
+		          "{device}", _state.cameras.at(place).name),
+		     now, askMs);
+		_noteCamera = place;
+		bright(now);
+	}
+
+	const std::vector<Cell>& Panel::noteCells() const
+	{
+		return _noteCells;
+	}
+
 	bool Panel::tick(uint64_t now)
 	{
 		bool redraw = false;
-		if (!_pinned && !_open && !_near && !_grip && !recording() &&
+		if (!_pinned && !_open && !_near && !_grip && !recording() && !filming() &&
 		    reached(_brightAt, now, brightMs))
 		{
 			_brightAt.reset();
@@ -822,8 +920,7 @@ namespace sdl::panel
 		}
 		if (reached(_noteAt, now, _noteFor))
 		{
-			_note.clear();
-			_noteAt.reset();
+			note({}, now);
 			redraw = true;
 		}
 		return redraw;
@@ -837,7 +934,7 @@ namespace sdl::panel
 			if (since && (!next || (*since + wait < *next)))
 				next = *since + wait;
 		};
-		if (!_pinned && !_open && !_near && !_grip && !recording() && !_kept.hidden)
+		if (!_pinned && !_open && !_near && !_grip && !recording() && !filming() && !_kept.hidden)
 			earliest(_brightAt, brightMs);
 		earliest(_askedAt, confirmMs);
 		earliest(_noteAt, _noteFor);
@@ -846,12 +943,19 @@ namespace sdl::panel
 
 	bool Panel::faded() const
 	{
-		return _blocked || (!_pinned && !_open && !_near && !_grip && !recording() && !_brightAt);
+		return _blocked ||
+		       (!_pinned && !_open && !_near && !_grip && !recording() && !filming() && !_brightAt);
 	}
 
 	bool Panel::recording() const
 	{
 		return _state.microphone && _state.microphone->used;
+	}
+
+	bool Panel::filming() const
+	{
+		return std::any_of(_state.cameras.begin(), _state.cameras.end(),
+		                   [](const Camera& camera) { return camera.used; });
 	}
 
 	void Panel::setBlocked(bool blocked)

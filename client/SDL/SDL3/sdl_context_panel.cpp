@@ -21,7 +21,6 @@
 #include <string>
 #include <utility>
 
-#include <freerdp/channels/rdpecam.h>
 #include <freerdp/channels/urbdrc.h>
 #include <freerdp/client/channels.h>
 
@@ -64,8 +63,7 @@ bool SdlContext::panelState()
 	state.fit = _partShown || (_view == sdl::hidpi::View::Fit);
 	state.statistics = _overlay.visible();
 	state.usb = freerdp_dynamic_channel_collection_find(settings, URBDRC_CHANNEL_NAME) != nullptr;
-	state.camera =
-	    freerdp_dynamic_channel_collection_find(settings, RDPECAM_CHANNEL_NAME) != nullptr;
+	state.cameras = _devices.cameras();
 	state.sound = _devices.state(SdlDevices::Kind::Sound);
 	state.microphone = _devices.state(SdlDevices::Kind::Microphone);
 	state.live = sdl::topbar::shortPair(info.live);
@@ -187,6 +185,11 @@ bool SdlContext::panelSettle(const Panel::Result& result)
 			break;
 		case Action::Microphone:
 			panelSwitch(SdlDevices::Kind::Microphone);
+			break;
+		case Action::Camera:
+			if (!_devices.toggleCamera(result.value))
+				WLog_Print(_log, WLOG_WARN, "panel: the camera could not be switched");
+			topBarRedraw();
 			break;
 		default:
 			break;
@@ -341,7 +344,14 @@ void SdlContext::panelTick()
 	/* an open panel follows the session, drawn again only when it says something else; so does
 	 * the button's mark of a microphone in use */
 	const bool devices = _devicesChanged.exchange(false);
-	if (((_panel->open() || devices) && panelState()) || changed)
+	const auto plugged = devices ? _devices.lookForCameras() : std::nullopt;
+	const bool other = (_panel->open() || devices) && panelState();
+	if (plugged)
+	{
+		WLog_Print(_log, WLOG_INFO, "panel: a camera was plugged in");
+		_panel->askCamera(static_cast<uint32_t>(*plugged), SDL_GetTicks());
+	}
+	if (other || changed || plugged)
 		topBarRedraw();
 	topBarSchedule();
 }

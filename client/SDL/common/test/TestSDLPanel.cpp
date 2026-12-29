@@ -329,6 +329,60 @@ static int checkDevices()
 	return 0;
 }
 
+static int checkCameras()
+{
+	Panel panel;
+	auto state = twoScreens();
+	lay(panel, state);
+	/* plugged in: a question beside the button, which is not the server's */
+	state.cameras = { { "Built-in", true, false, false }, { "USB Cam", true, false, false } };
+	CHECK(panel.setState(state) && !panel.setState(state));
+	panel.askCamera(1, 100);
+	panel.layout(measure);
+	CHECK(!panel.noteLines().empty() && (panel.noteCells().size() == 2) && !panel.open());
+	const auto use = panel.noteCells().at(0).rect;
+	const auto later = panel.noteCells().at(1).rect;
+	const auto note = panel.noteRect();
+	CHECK(note.contains(use.x, use.y) && note.contains(later.x + later.w - 1, later.y + later.h));
+	CHECK((note.x + note.w <= panel.button().x) && panel.covers(note.x + 1, note.y + 1));
+	auto r = press(panel, use, 200);
+	CHECK(r.taken && (r.action == Action::Camera) && (r.value == 1) && !panel.open());
+	panel.layout(measure);
+	CHECK(panel.noteCells().empty() && !panel.covers(note.x + 1, note.y + 1));
+
+	/* not now, 8 s, pulled out again: it goes and nothing is switched on */
+	panel.askCamera(1, 1000);
+	panel.layout(measure);
+	r = press(panel, later, 1100);
+	CHECK(r.taken && (r.action == Action::None) && panel.noteCells().empty());
+	panel.askCamera(1, 2000);
+	panel.layout(measure);
+	CHECK(!panel.tick(9999) || !panel.noteCells().empty());
+	CHECK(panel.tick(10000) && panel.noteCells().empty());
+	panel.askCamera(1, 11000);
+	panel.layout(measure);
+	state.cameras.at(1).here = false;
+	CHECK(panel.setState(state) && panel.noteCells().empty());
+
+	/* a row for each one that is plugged in; its place stays */
+	state.cameras = { { "Built-in", false, false, false }, { "USB Cam", true, true, false } };
+	panel.toggle(12000);
+	lay(panel, state);
+	CHECK(!says(panel, "Built-in") && find(panel, Action::Camera, 1)->on);
+	CHECK(find(panel, Action::Camera, 1)->state == "On");
+	r = press(panel, find(panel, Action::Camera, 1)->rect, 12100);
+	CHECK((r.action == Action::Camera) && (r.value == 1) && panel.open());
+	/* the open panel shows the row: no question */
+	panel.askCamera(1, 12200);
+	panel.layout(measure);
+	CHECK(panel.noteCells().empty());
+
+	panel.close(13000);
+	state.cameras.at(1).used = true;
+	CHECK(panel.setState(state) && panel.filming() && !panel.tick(20000) && !panel.faded());
+	return 0;
+}
+
 static int checkPresses()
 {
 	Panel panel;
@@ -681,9 +735,9 @@ int TestSDLPanel(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	for (const auto check :
-	     { checkButtonPlace, checkFades, checkDrag, checkRows, checkDevices, checkPresses,
-	       checkHideAndSide, checkKeys, checkFits, checkScroll, checkPhone, checkKept, checkWords })
+	for (const auto check : { checkButtonPlace, checkFades, checkDrag, checkRows, checkDevices,
+	                          checkCameras, checkPresses, checkHideAndSide, checkKeys, checkFits,
+	                          checkScroll, checkPhone, checkKept, checkWords })
 	{
 		if (const int rc = check())
 			return rc;

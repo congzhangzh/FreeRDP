@@ -58,13 +58,15 @@ struct SdlPanelPainter::Colours
 	SDL_Color focus;
 	SDL_Color edge;
 	SDL_Color recording;
+	SDL_Color filming;
 };
 
 const SdlPanelPainter::Colours SdlPanelPainter::colours = {
 	{ 0x1C, 0x1F, 0x24, 0xF4 }, { 0xF2, 0xF2, 0xF4, 0xFF }, { 0x9D, 0xA6, 0xB4, 0xFF },
 	{ 0x80, 0x86, 0x90, 0xFF }, { 0xFF, 0xFF, 0xFF, 0x18 }, { 0xFF, 0xFF, 0xFF, 0x22 },
 	{ 0x1F, 0x5F, 0xB0, 0xFF }, { 0xB3, 0x26, 0x26, 0xFF }, { 0xFF, 0xFF, 0xFF, 0xFF },
-	{ 0x6A, 0xB8, 0xFF, 0xFF }, { 0xFF, 0xFF, 0xFF, 0x50 }, { 0xFF, 0x3B, 0x30, 0xFF }
+	{ 0x6A, 0xB8, 0xFF, 0xFF }, { 0xFF, 0xFF, 0xFF, 0x50 }, { 0xFF, 0x3B, 0x30, 0xFF },
+	{ 0x34, 0xC7, 0x59, 0xFF }
 };
 
 SdlPanelPainter::SdlPanelPainter(SDL_Renderer* renderer)
@@ -260,12 +262,12 @@ void SdlPanelPainter::drawButton(const sdl::panel::Panel& panel, const Colours& 
 			                     std::round(r.y + ((r.h - h) / 2.0F) + at), w, h };
 		std::ignore = SDL_RenderFillRect(_renderer, &line);
 	}
-	/* this computer's microphone is open: never drawn faint */
+	/* this computer's microphone or camera is open: never drawn faint */
+	const float dot = std::round(r.w * 0.30F);
 	if (panel.recording())
-	{
-		const float dot = std::round(r.w * 0.30F);
 		round({ r.x + r.w - dot, r.y, dot, dot }, dot / 2.0F, colours.recording);
-	}
+	if (panel.filming())
+		round({ r.x + r.w - dot, r.y + r.h - dot, dot, dot }, dot / 2.0F, colours.filming);
 }
 
 void SdlPanelPainter::drawCells(const sdl::panel::Panel& panel, const Colours& colours)
@@ -331,12 +333,21 @@ void SdlPanelPainter::drawNote(const sdl::panel::Panel& panel, const Colours& co
 	round(r, cellCorner * _scale, colours.back);
 	round(r, cellCorner * _scale, colours.edge, _scale);
 	const float line = std::round(lineHeight * _scale);
+	const float words = panel.noteCells().empty() ? r.h : (panel.noteCells().front().rect.y - r.y);
 	float y =
-	    r.y + std::floor((r.h - (static_cast<float>(panel.noteLines().size()) * line)) / 2.0F);
+	    r.y + std::floor((words - (static_cast<float>(panel.noteLines().size()) * line)) / 2.0F);
 	for (const auto& value : panel.noteLines())
 	{
 		write(value, r.x + ((r.w - measure(value)) / 2.0F), y, colours.text);
 		y += line;
+	}
+	for (const auto& cell : panel.noteCells())
+	{
+		const auto& at = cell.rect;
+		const bool use = cell.action == sdl::panel::Action::Camera;
+		round(at, cellCorner * _scale, use ? colours.chosen : colours.cell);
+		write(cell.lines.front(), at.x + ((at.w - measure(cell.lines.front())) / 2.0F),
+		      at.y + ((at.h - line) / 2.0F), use ? colours.onColour : colours.text);
 	}
 }
 
@@ -352,8 +363,11 @@ void SdlPanelPainter::logPlaces(const sdl::panel::Panel& panel)
 	};
 	std::string now = "button " + std::string(panel.hidden() ? "hidden" : "at ") +
 	                  (panel.hidden() ? "" : middle(panel.button())) +
-	                  (panel.recording() ? " recording" : "") + "\n";
-	for (const auto& cell : panel.cells())
+	                  (panel.recording() ? " recording" : "") +
+	                  (panel.filming() ? " filming" : "") + "\n";
+	auto cells = panel.cells();
+	cells.insert(cells.end(), panel.noteCells().begin(), panel.noteCells().end());
+	for (const auto& cell : cells)
 	{
 		if (cell.kind != Kind::Press)
 			continue;

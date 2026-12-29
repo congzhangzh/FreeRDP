@@ -18,8 +18,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
+
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
 
 #include <freerdp/channels/audin.h>
+#include <freerdp/channels/rdpecam.h>
 #include <freerdp/channels/rdpsnd.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/client/cmdline.h>
@@ -27,8 +33,40 @@
 #include "sdl_devices.hpp"
 #include "sdl_context.hpp"
 
+namespace
+{
+	constexpr Uint32 cameraLookMs = 500;
+
+	/* The video devices there are, told apart by when each was made or given to this user (udev
+	 * does that a moment after it is made). Opens none of them. */
+	uint64_t videoNodes()
+	{
+		uint64_t all = 0;
+#if defined(__linux__)
+		for (uint64_t n = 0; n < 64; n++)
+		{
+			struct stat st = {};
+			const auto path = "/dev/video" + std::to_string(n);
+			if (stat(path.c_str(), &st) != 0)
+				continue;
+			for (const uint64_t value :
+			     { n, static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_ctim.tv_sec),
+			       static_cast<uint64_t>(st.st_ctim.tv_nsec) })
+				all = (all ^ value) * 1099511628211ULL;
+			all++;
+		}
+#endif
+		return all;
+	}
+} // namespace
+
 SdlDevices::SdlDevices(SdlContext* sdl) : _sdl(sdl)
 {
+}
+
+SdlDevices::~SdlDevices()
+{
+	std::ignore = SDL_RemoveTimer(_timer);
 }
 
 SdlDevices::Switch& SdlDevices::at(Kind kind)
@@ -61,7 +99,17 @@ bool SdlDevices::load(freerdp* instance)
 		           freerdp_dynamic_channel_collection_find(settings, RDPSND_CHANNEL_NAME);
 		microphone.on = freerdp_settings_get_bool(settings, FreeRDP_AudioCapture) ||
 		                freerdp_dynamic_channel_collection_find(settings, AUDIN_CHANNEL_NAME);
+		_cameraAsked =
+		    freerdp_dynamic_channel_collection_find(settings, RDPECAM_CHANNEL_NAME) != nullptr;
 	}
+#if defined(CHANNEL_RDPECAM_CLIENT)
+	if (!freerdp_dynamic_channel_collection_find(settings, RDPECAM_CHANNEL_NAME))
+	{
+		const char* const params[] = { RDPECAM_CHANNEL_NAME };
+		if (!freerdp_client_add_dynamic_channel(settings, ARRAYSIZE(params), params))
+			return false;
+	}
+#endif
 	/* /audio-mode:1: the sound is to stay at the server */
 	const bool elsewhere = freerdp_settings_get_bool(settings, FreeRDP_RemoteConsoleAudio);
 
@@ -97,6 +145,15 @@ void SdlDevices::connected(const char* name, void* iface)
 {
 	if (!sdl::panel::replacesTopBar || !_known || !name || !iface)
 		return;
+	if (strcmp(name, RDPECAM_CONTROL_DVC_CHANNEL_NAME) == 0)
+	{
+		/* no lock here, see _cameraMutex; the rest follows when the server is ready */
+		auto* camera = static_cast<RdpecamClientContext*>(iface);
+		camera->custom = this;
+		camera->Recording = cameraUsed;
+		camera->Ready = camerasReady;
+		return;
+	}
 	const std::scoped_lock lock(_mutex);
 	if ((strcmp(name, RDPSND_CHANNEL_NAME) == 0) || (strcmp(name, RDPSND_DVC_CHANNEL_NAME) == 0))
 	{
@@ -119,6 +176,24 @@ void SdlDevices::connected(const char* name, void* iface)
 
 void SdlDevices::disconnected(void* iface)
 {
+	if (!iface)
+		return;
+	{
+		const std::scoped_lock lock(_cameraMutex);
+		if (_camera == iface)
+		{
+			_camera->Recording = nullptr;
+			_camera->Ready = nullptr;
+			_camera = nullptr;
+			std::ignore = SDL_RemoveTimer(_timer.exchange(0));
+			{
+				const std::scoped_lock used(_usedMutex);
+				_used.clear();
+			}
+			_sdl->devicesChanged();
+			return;
+		}
+	}
 	const std::scoped_lock lock(_mutex);
 	const auto sound = std::find(_sounds.begin(), _sounds.end(), iface);
 	if (sound != _sounds.end())
@@ -161,5 +236,155 @@ bool SdlDevices::toggle(Kind kind)
 	WLog_Print(_sdl->getWLog(), WLOG_INFO, "panel: %s %s%s",
 	           (kind == Kind::Sound) ? "sound" : "microphone", on ? "on" : "off",
 	           rc ? "" : " failed");
+	return rc;
+}
+
+Uint32 SDLCALL SdlDevices::cameraTimer(void* self, SDL_TimerID /* id */, Uint32 interval)
+{
+	auto* devices = static_cast<SdlDevices*>(self);
+	const auto now = videoNodes();
+	if (devices->_nodes.exchange(now) != now)
+	{
+		devices->_nodesChanged = true;
+		devices->_sdl->devicesChanged();
+	}
+	return interval;
+}
+
+/* the channel's thread */
+void SdlDevices::camerasReady(RdpecamClientContext* context)
+{
+	auto* self = static_cast<SdlDevices*>(context->custom);
+	const std::scoped_lock lock(self->_cameraMutex);
+	self->_camera = context;
+	self->_nodes = videoNodes();
+	self->_nodesChanged = false;
+	std::ignore = self->readCameras(true);
+	if (self->_timer == 0)
+		self->_timer = SDL_AddTimer(cameraLookMs, cameraTimer, self);
+	self->_sdl->devicesChanged();
+}
+
+/* a capture thread, or one that holds the lock of the cameras: only its own lock here */
+void SdlDevices::cameraUsed(RdpecamClientContext* context, const char* id, BOOL recording)
+{
+	auto* self = static_cast<SdlDevices*>(context->custom);
+	{
+		const std::scoped_lock lock(self->_usedMutex);
+		self->_used[id] = (recording != FALSE);
+	}
+	WLog_Print(self->_sdl->getWLog(), WLOG_INFO, "camera: %s is %s", id,
+	           recording ? "open" : "closed");
+	self->_sdl->devicesChanged();
+}
+
+/* The lock is held, the server is ready. A new session is told of all that is on, in the first one
+ * that is what the user gave for the connection; later nothing new is switched on by itself. */
+std::optional<size_t> SdlDevices::readCameras(bool session)
+{
+	struct Found
+	{
+		std::string id;
+		std::string name;
+		bool wanted;
+	};
+	std::vector<Found> found;
+	const UINT rc = _camera->Enumerate(
+	    _camera,
+	    [](void* arg, const char* id, const char* name, BOOL wanted)
+	    {
+		    auto* list = static_cast<std::vector<Found>*>(arg);
+		    /* two devices of one camera (a picture and an infrared one) share its id */
+		    if (std::none_of(list->begin(), list->end(),
+		                     [&](const Found& f) { return f.id == id; }))
+			    list->push_back({ id, name, wanted != FALSE });
+	    },
+	    &found);
+	if (rc != CHANNEL_RC_OK)
+		return std::nullopt;
+
+	const auto tell = [this](const Camera& camera, bool on)
+	{
+		if (_camera &&
+		    (_camera->Switch(_camera, camera.id.c_str(), camera.name.c_str(), on) != CHANNEL_RC_OK))
+			WLog_Print(_sdl->getWLog(), WLOG_WARN, "camera: the server was not told of %s",
+			           camera.id.c_str());
+	};
+	const auto withId = [&](const std::string& id)
+	{
+		return std::find_if(found.begin(), found.end(), [&](const Found& f) { return f.id == id; });
+	};
+
+	const bool first = !std::exchange(_camerasRead, true);
+	for (auto& camera : _cameras)
+	{
+		const bool was = std::exchange(camera.here, withId(camera.id) != found.end());
+		if (camera.on && (session ? camera.here : (was != camera.here)))
+			tell(camera, camera.here);
+	}
+
+	std::optional<size_t> fresh;
+	for (const auto& now : found)
+	{
+		if (std::any_of(_cameras.begin(), _cameras.end(),
+		                [&](const Camera& camera) { return camera.id == now.id; }))
+			continue;
+		/* in another socket it has another id */
+		const auto moved = std::find_if(_cameras.begin(), _cameras.end(), [&](const Camera& camera)
+		                                { return !camera.here && (camera.name == now.name); });
+		if (moved != _cameras.end())
+		{
+			moved->id = now.id;
+			moved->here = true;
+			if (moved->on)
+				tell(*moved, true);
+			continue;
+		}
+		_cameras.push_back({ now.id, now.name, true, first && _cameraAsked && now.wanted });
+		if (_cameras.back().on)
+			tell(_cameras.back(), true);
+		else if (!session)
+			fresh = _cameras.size() - 1;
+	}
+	return fresh;
+}
+
+std::optional<size_t> SdlDevices::lookForCameras()
+{
+	if (!_nodesChanged.exchange(false))
+		return std::nullopt;
+	const std::scoped_lock lock(_cameraMutex);
+	return _camera ? readCameras(false) : std::nullopt;
+}
+
+std::vector<sdl::panel::Camera> SdlDevices::cameras()
+{
+	const std::scoped_lock lock(_cameraMutex);
+	std::vector<sdl::panel::Camera> list;
+	if (!_camera)
+		return list;
+	const std::scoped_lock usedLock(_usedMutex);
+	for (const auto& camera : _cameras)
+	{
+		const auto used = _used.find(camera.id);
+		list.push_back(
+		    { camera.name, camera.here, camera.on, (used != _used.end()) && used->second });
+	}
+	return list;
+}
+
+bool SdlDevices::toggleCamera(size_t place)
+{
+	const std::scoped_lock lock(_cameraMutex);
+	if (!_camera || (place >= _cameras.size()) || !_cameras.at(place).here)
+		return false;
+	auto& camera = _cameras.at(place);
+	camera.on = !camera.on;
+	const bool rc = _camera->Switch(_camera, camera.id.c_str(), camera.name.c_str(), camera.on) ==
+	                CHANNEL_RC_OK;
+	WLog_Print(_sdl->getWLog(), WLOG_INFO, "panel: camera \"%s\" %s%s", camera.name.c_str(),
+	           camera.on ? "on" : "off", rc ? "" : " failed");
+	if (!rc)
+		camera.on = false;
 	return rc;
 }
