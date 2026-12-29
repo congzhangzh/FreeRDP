@@ -48,7 +48,6 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowLoginOrder.c
     TestShadowEndReason.c
     TestShadowEndPending.c
-    TestShadowEndSocket.c
     TestShadowControlLevel.c
 )
 
@@ -121,6 +120,9 @@ set(TEST_SHADOW_WIN_SRCS "")
 if(WIN32)
   list(APPEND ${MODULE_PREFIX}_TESTS TestShadowWinStop.c)
   set(TEST_SHADOW_WIN_SRCS ../Win/win_stop.c)
+else()
+  # the local socket a session manager finds the server by: not on Windows
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowEndSocket.c)
 endif()
 
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})

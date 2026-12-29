@@ -73,7 +73,7 @@ static BOOL come(SOCKET client, BYTE which)
 }
 
 /* the server's end of the relay gets this client's first packet */
-static BOOL gets(int fd, BYTE which)
+static BOOL arrives(int fd, BYTE which)
 {
 	BYTE m[UDPOTHER_HEADER + UDPFLOW_MAX_DATAGRAM] = WINPR_C_ARRAY_INIT;
 	const int rc = recv_within((SOCKET)fd, m, sizeof(m), 2000);
@@ -131,8 +131,8 @@ static BOOL run(freerdp_udp_listener* listener, SOCKET clients[], size_t count)
 	TEST(freerdp_udp_socket_pair(pair));
 	TEST(freerdp_udp_listener_set_other(listener, pair[1]));
 	TEST(told(pair[0], 1));
-	TEST(gets(pair[0], 10));
-	TEST(gets(pair[0], 11));
+	TEST(arrives(pair[0], 10));
+	TEST(arrives(pair[0], 11));
 	TEST(quiet((SOCKET)pair[0]));
 
 	/* and it can answer them */
@@ -156,7 +156,7 @@ static BOOL run(freerdp_udp_listener* listener, SOCKET clients[], size_t count)
 		TEST(freerdp_udp_socket_pair(pair));
 		TEST(freerdp_udp_listener_set_other(listener, pair[1]));
 		TEST(told(pair[0], 1));
-		TEST(gets(pair[0], 20));
+		TEST(arrives(pair[0], 20));
 	}
 
 	/* an address that went away meanwhile: its client's packet is dropped, the others are not */
@@ -169,7 +169,7 @@ static BOOL run(freerdp_udp_listener* listener, SOCKET clients[], size_t count)
 	TEST(freerdp_udp_socket_pair(pair));
 	TEST(freerdp_udp_listener_set_other(listener, pair[1]));
 	TEST(told(pair[0], 1));
-	TEST(gets(pair[0], 41));
+	TEST(arrives(pair[0], 41));
 	TEST(quiet((SOCKET)pair[0]));
 
 	/* it learns when that ends */
