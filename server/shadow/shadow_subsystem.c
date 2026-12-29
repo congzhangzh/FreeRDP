@@ -138,6 +138,26 @@ static UINT32 shadow_subsystem_probe(const SHADOW_SUBSYSTEM_CANDIDATE* candidate
 	return ep.EnumMonitors(monitors, ARRAYSIZE(monitors));
 }
 
+/* The Wayland desktop this server was told to share, or the monitor it is to add to GNOME: X11 has
+ * neither. Its display (DISPLAY, or :0 when that is not set) would be another desktop's screen,
+ * also when the one that was named is not there. Only a choice of ours is refused: /subsystem
+ * takes any on purpose. */
+WINPR_ATTR_NODISCARD
+static const char* shadow_subsystem_other_screen(const SHADOW_SUBSYSTEM_CANDIDATE* candidate)
+{
+	static const char* const names[] = { "WAYLAND_DISPLAY", "FREERDP_SHADOW_MUTTER_VIRTUAL" };
+
+	WINPR_ASSERT(candidate);
+	if ((g_OrderCount > 0) || (strcmp(candidate->name, "X11") != 0))
+		return nullptr;
+	for (size_t x = 0; x < ARRAYSIZE(names); x++)
+	{
+		if (shadow_subsystem_env(names[x]))
+			return names[x];
+	}
+	return nullptr;
+}
+
 /* Pick the first subsystem that finds a monitor. With a single one there is
  * nothing to choose, so it is used without asking (and reports its own errors). */
 WINPR_ATTR_NODISCARD
@@ -162,6 +182,16 @@ static BOOL shadow_subsystem_select(void)
 	for (size_t index = 0; index < count; index++)
 	{
 		const SHADOW_SUBSYSTEM_CANDIDATE* candidate = shadow_subsystem_order_at(index);
+		const char* other = shadow_subsystem_other_screen(candidate);
+		if (other)
+		{
+			WLog_WARN(
+			    TAG,
+			    "subsystem %s not tried: %s is set, an X11 display would be another desktop's "
+			    "screen (/subsystem:%s takes it)",
+			    candidate->name, other, candidate->name);
+			continue;
+		}
 		if (shadow_subsystem_probe(candidate) > 0)
 		{
 			WLog_INFO(TAG, "subsystem: %s", candidate->name);
@@ -245,7 +275,8 @@ void shadow_subsystem_list(void)
 	for (size_t index = 0; index < count; index++)
 	{
 		const SHADOW_SUBSYSTEM_CANDIDATE* candidate = shadow_subsystem_order_at(index);
-		const UINT32 monitors = shadow_subsystem_probe(candidate);
+		const UINT32 monitors =
+		    shadow_subsystem_other_screen(candidate) ? 0 : shadow_subsystem_probe(candidate);
 		const BOOL pick = !picked && (monitors > 0);
 		picked |= pick;
 		WLog_INFO(TAG, "      %s %s: %" PRIu32 " monitor(s)", pick ? "*" : " ", candidate->name,

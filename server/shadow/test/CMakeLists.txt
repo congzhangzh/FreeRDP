@@ -111,9 +111,10 @@ if(WITH_SHADOW_SESMAN_UDP AND WITH_QUIC)
   list(APPEND ${MODULE_PREFIX}_TESTS TestShadowSesmanQuic.c)
 endif()
 
-# a server that waits for a login without a desktop (shadow_door.h)
+# a server that waits for a login without a desktop (shadow_door.h), and what it shares when the
+# desktop it was told is not there (both use the library's private functions: a static build)
 if(WITH_SHADOW_SESMAN_UDP)
-  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowDoor.c)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowDoor.c TestShadowOtherScreen.c)
 endif()
 
 set(TEST_SHADOW_WIN_SRCS "")

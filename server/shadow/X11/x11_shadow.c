@@ -1487,6 +1487,7 @@ static int x11_shadow_subsystem_base_init(x11ShadowSubsystem* subsystem)
 	// NOLINTNEXTLINE(concurrency-mt-unsafe)
 	if (!getenv("DISPLAY"))
 	{
+		WLog_INFO(TAG, "DISPLAY is not set: display :0 is shared");
 		// NOLINTNEXTLINE(concurrency-mt-unsafe)
 		setenv("DISPLAY", ":0", 1);
 	}
@@ -1694,6 +1695,7 @@ UINT32 x11_shadow_enum_monitors(MONITOR_DEF* monitors, UINT32 maxMonitors)
 	// NOLINTNEXTLINE(concurrency-mt-unsafe)
 	if (!getenv("DISPLAY"))
 	{
+		WLog_INFO(TAG, "DISPLAY is not set: display :0 is shared");
 		// NOLINTNEXTLINE(concurrency-mt-unsafe)
 		setenv("DISPLAY", ":0", 1);
 	}

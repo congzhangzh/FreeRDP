@@ -410,8 +410,37 @@ static int wlroots_ipc_open(const char* path)
 	return fd;
 }
 
-/* sway's IPC socket: $SWAYSOCK, else the first sway-ipc.<uid>.*.sock in XDG_RUNTIME_DIR that
- * answers; FALSE without one (another wlroots compositor) */
+/* the process that listens on the other side of a Unix socket, 0: not known */
+WINPR_ATTR_NODISCARD
+static pid_t wlroots_peer_pid(int fd)
+{
+	struct ucred peer = WINPR_C_ARRAY_INIT;
+	socklen_t length = sizeof(peer);
+	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) != 0)
+		return 0;
+	return peer.pid;
+}
+
+/* Is the IPC socket at path the one of the compositor that is shared? A user can have two sways,
+ * and the outputs of the other one are not ours to change */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_ipc_is_ours(wlrootsShadowSubsystem* wlr, const char* path)
+{
+	const int fd = wlroots_ipc_open(path);
+	if (fd < 0)
+		return FALSE;
+	const pid_t pid = wlroots_peer_pid(fd);
+	(void)close(fd);
+	const pid_t compositor = wlroots_peer_pid(wl_display_get_fd(wlr->display));
+	if ((pid <= 0) || (compositor <= 0) || (pid == compositor))
+		return TRUE;
+	WLog_INFO(TAG, "%s is another compositor's (process %d, the shared one is %d): not used", path,
+	          (int)pid, (int)compositor);
+	return FALSE;
+}
+
+/* sway's IPC socket: $SWAYSOCK, else the sway-ipc.<uid>.*.sock in XDG_RUNTIME_DIR that is the
+ * shared compositor's; FALSE without one (another wlroots compositor) */
 WINPR_ATTR_NODISCARD
 static BOOL wlroots_ipc_find(wlrootsShadowSubsystem* wlr)
 {
@@ -421,10 +450,8 @@ static BOOL wlroots_ipc_find(wlrootsShadowSubsystem* wlr)
 	const char* swaysock = getenv("SWAYSOCK");
 	if (swaysock && (swaysock[0] != '\0'))
 	{
-		const int fd = wlroots_ipc_open(swaysock);
-		if (fd >= 0)
+		if (wlroots_ipc_is_ours(wlr, swaysock))
 		{
-			(void)close(fd);
 			(void)_snprintf(wlr->ipcPath, sizeof(wlr->ipcPath), "%s", swaysock);
 			return TRUE;
 		}
@@ -451,10 +478,8 @@ static BOOL wlroots_ipc_find(wlrootsShadowSubsystem* wlr)
 		const int n = _snprintf(path, sizeof(path), "%s/%s", runtime, name);
 		if ((n <= 0) || ((size_t)n >= sizeof(path)))
 			continue;
-		const int fd = wlroots_ipc_open(path);
-		if (fd < 0)
+		if (!wlroots_ipc_is_ours(wlr, path))
 			continue;
-		(void)close(fd);
 		(void)_snprintf(wlr->ipcPath, sizeof(wlr->ipcPath), "%s", path);
 		found = TRUE;
 	}
