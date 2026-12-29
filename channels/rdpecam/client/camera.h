@@ -86,6 +86,8 @@ typedef struct
 	GENERIC_CHANNEL_CALLBACK* ready; /* the server takes cameras on this channel */
 	RdpecamFound found;              /* during client.Enumerate */
 	void* foundArg;
+	BOOL tell; /* this Enumerate writes which cameras are chosen, and why */
+	BOOL told; /* once per connection */
 } CameraPlugin;
 
 typedef struct

@@ -182,6 +182,16 @@ static CameraDevice* ecam_get_device(CameraPlugin* ecam, const char* deviceId,
 	return dev;
 }
 
+static BOOL ecam_wants(CameraPlugin* ecam, const char* deviceId, const char* deviceName, BOOL tell)
+{
+	const char* reason = nullptr;
+	const BOOL wanted = ecam_device_filter_wants(ecam->filter, deviceId, &reason);
+	if (tell)
+		WLog_INFO(TAG, "camera %s \"%s\": %s, %s", deviceId, deviceName,
+		          wanted ? "announced" : "not announced", reason);
+	return wanted;
+}
+
 /**
  * Function description
  *
@@ -192,13 +202,8 @@ static UINT ecam_ihal_device_added_callback(CameraPlugin* ecam, GENERIC_CHANNEL_
 {
 	WLog_DBG(TAG, "deviceId=%s, deviceName=%s", deviceId, deviceName);
 
-	const char* reason = nullptr;
-	if (!ecam_device_filter_wants(ecam->filter, deviceId, &reason))
-	{
-		WLog_INFO(TAG, "camera %s \"%s\": not announced, %s", deviceId, deviceName, reason);
+	if (!ecam_wants(ecam, deviceId, deviceName, TRUE))
 		return CHANNEL_RC_OK;
-	}
-	WLog_INFO(TAG, "camera %s \"%s\": announced, %s", deviceId, deviceName, reason);
 
 	if (!ecam_get_device(ecam, deviceId, deviceName))
 		return ERROR_INTERNAL_ERROR;
@@ -227,7 +232,7 @@ static UINT ecam_client_found(CameraPlugin* ecam,
                               const char* deviceId, const char* deviceName)
 {
 	ecam->found(ecam->foundArg, deviceId, deviceName,
-	            ecam_device_filter_wants(ecam->filter, deviceId, nullptr));
+	            ecam_wants(ecam, deviceId, deviceName, ecam->tell));
 	return CHANNEL_RC_OK;
 }
 
@@ -244,7 +249,18 @@ static UINT ecam_client_enumerate(RdpecamClientContext* context, RdpecamFound fo
 	EnterCriticalSection(&ecam->lock);
 	ecam->found = found;
 	ecam->foundArg = arg;
+	/* once the server can take cameras, and only when the user named some: which are chosen, and
+	 * which are not there. Without a name the client's own switches decide, they have their line. */
+	const BOOL tell = ecam->ready && !ecam->told && ecam_device_filter_active(ecam->filter);
+	ecam->tell = tell;
+	ecam_device_filter_begin(ecam->filter);
 	const UINT count = ecam->ihal->Enumerate(ecam->ihal, ecam_client_found, ecam, nullptr);
+	if (tell)
+	{
+		(void)ecam_device_filter_end(ecam->filter);
+		ecam->told = TRUE;
+		ecam->tell = FALSE;
+	}
 	LeaveCriticalSection(&ecam->lock);
 	WLog_DBG(TAG, "%" PRIu32 " cameras", count);
 	return CHANNEL_RC_OK;
@@ -311,6 +327,7 @@ static UINT ecam_process_select_version_response(CameraPlugin* ecam,
 	{
 		EnterCriticalSection(&ecam->lock);
 		ecam->ready = hchannel;
+		ecam->told = FALSE;
 		LeaveCriticalSection(&ecam->lock);
 		ecam->client.Ready(&ecam->client);
 	}
