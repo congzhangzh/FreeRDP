@@ -534,7 +534,12 @@ static void udevman_free(UDEVMAN* udevman)
 	if (udevman->worker)
 	{
 		(void)SetEvent(udevman->stop);
-		(void)WaitForSingleObject(udevman->worker, INFINITE);
+		/* never cut short: it may be a user's file that is written out */
+		if (WaitForSingleObject(udevman->worker, 1000) == WAIT_TIMEOUT)
+		{
+			WLog_INFO(TAG, "USB: this computer still writes to a disk, the end waits for it");
+			(void)WaitForSingleObject(udevman->worker, INFINITE);
+		}
 		(void)CloseHandle(udevman->worker);
 	}
 	if (udevman->stop)
