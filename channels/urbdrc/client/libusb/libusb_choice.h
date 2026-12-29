@@ -53,6 +53,12 @@ FREERDP_LOCAL BOOL usb_choice_port_name(char* buffer, size_t size, uint8_t bus,
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL usb_choice_used_by_system(const char* root, const char* port, BOOL disk);
 
+/* The Mac: a driver or a program of this computer has a part of the device, as with every disk that
+ * is mounted, the startup disk too. Read from the system's registry, the device is not opened; not
+ * known counts as yes. Elsewhere FALSE: there a device is taken over from its driver. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL usb_choice_used_by_driver(uint8_t bus, uint16_t vendorId, uint16_t productId);
+
 /* Before a disk goes: what is mounted of it is written out (Linux).
  * @return FALSE while something still writes to it */
 WINPR_ATTR_NODISCARD

@@ -775,34 +775,17 @@ static void ask_shared(UDEVMAN* udevman, const LISTED* entry,
 	udevman->iface.loading_unlock(&udevman->iface);
 }
 
-/* Opens the device for a moment, where the system does not give its texts and rights otherwise.
- * @return FALSE when a driver of this computer uses it (the Mac) */
-static BOOL ask_device(struct libusb_device* dev, const struct libusb_device_descriptor* desc,
-                       const struct libusb_config_descriptor* config, LISTED* entry, char* maker,
-                       char* product, char* serial, int size)
+/* Opens the device for a moment, where the system does not give its texts and rights otherwise. */
+static void ask_device(struct libusb_device* dev, const struct libusb_device_descriptor* desc,
+                       LISTED* entry, char* maker, char* product, char* serial, int size)
 {
 	libusb_device_handle* handle = nullptr;
 	const int rc = libusb_open(dev, &handle);
 	entry->allowed = rc == LIBUSB_SUCCESS;
 	if (rc != LIBUSB_SUCCESS)
-		return TRUE;
-
-	BOOL ours = TRUE;
-#if defined(__APPLE__)
-	for (uint8_t i = 0; config && (i < config->bNumInterfaces); i++)
-	{
-		const struct libusb_interface* interface = &config->interface[i];
-		if ((interface->num_altsetting > 0) &&
-		    (libusb_kernel_driver_active(handle, interface->altsetting[0].bInterfaceNumber) == 1))
-			ours = FALSE;
-	}
-#else
-	WINPR_UNUSED(config);
-#endif
-	if (ours)
-		read_texts(handle, desc, maker, product, serial, size);
+		return;
+	read_texts(handle, desc, maker, product, serial, size);
 	libusb_close(handle);
-	return ours;
 }
 
 /* The node of the device as this user may use it; -1: there is none, ask the device itself */
@@ -851,9 +834,11 @@ static BOOL look_at_device(UDEVMAN* udevman, struct libusb_device* dev, LISTED* 
 	const USB_KIND kind = usb_choice_kind(&desc, config);
 	entry->disk = kind.disk;
 	entry->media = kind.media;
-	/* one the user named themselves is shown all the same */
+	/* Asked anew at each look: a driver or the system can take it later. One the user named
+	 * themselves is shown all the same */
 	entry->listed =
-	    entry->shared || (!kind.never && !usb_choice_used_by_system("", entry->port, kind.disk));
+	    entry->shared || (!kind.never && !usb_choice_used_by_system("", entry->port, kind.disk) &&
+	                      !usb_choice_used_by_driver(entry->bus, desc.idVendor, desc.idProduct));
 
 	if (entry->listed)
 	{
@@ -882,8 +867,7 @@ static BOOL look_at_device(UDEVMAN* udevman, struct libusb_device* dev, LISTED* 
 					ask_shared(udevman, entry, &desc, maker, product, serial, sizeof(maker));
 			}
 			else if ((node < 0) || ((node == 1) && !texts))
-				entry->listed =
-				    ask_device(dev, &desc, config, entry, maker, product, serial, sizeof(maker));
+				ask_device(dev, &desc, entry, maker, product, serial, sizeof(maker));
 			usb_choice_name(entry->name, sizeof(entry->name), maker, product, desc.idVendor,
 			                desc.idProduct);
 			/* without a number of its own it is known by the socket it is in */

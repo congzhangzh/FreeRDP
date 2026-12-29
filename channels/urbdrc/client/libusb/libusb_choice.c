@@ -41,6 +41,9 @@
 #elif defined(_WIN32)
 #include <windows.h>
 #include <winioctl.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #endif
 
 #include "libusb_choice.h"
@@ -473,10 +476,86 @@ BOOL usb_choice_used_by_system(WINPR_ATTR_UNUSED const char* root,
 #if defined(_WIN32)
 	return disk && windows_on_usb();
 #else
-	/* the Mac: a device its own driver uses is not offered, see udevman's list */
+	/* the Mac: see usb_choice_used_by_driver */
 	WINPR_UNUSED(disk);
 	return FALSE;
 #endif
 }
 
+#endif
+
+#if defined(__APPLE__)
+static BOOL number_of(io_registry_entry_t entry, CFStringRef what, SInt64* number)
+{
+	CFTypeRef value = IORegistryEntryCreateCFProperty(entry, what, kCFAllocatorDefault, 0);
+	if (!value)
+		return FALSE;
+	const BOOL rc = (CFGetTypeID(value) == CFNumberGetTypeID()) &&
+	                CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, number);
+	CFRelease(value);
+	return rc;
+}
+
+/* Whoever uses an interface stands below it in the registry (libusb_kernel_driver_active looks at
+ * the same, but wants the device open) */
+static BOOL interface_used(io_registry_entry_t device)
+{
+	io_iterator_t parts = IO_OBJECT_NULL;
+	if (IORegistryEntryGetChildIterator(device, kIOServicePlane, &parts) != KERN_SUCCESS)
+		return TRUE;
+	BOOL any = FALSE;
+	BOOL used = FALSE;
+	io_registry_entry_t part = IO_OBJECT_NULL;
+	while ((part = IOIteratorNext(parts)) != IO_OBJECT_NULL)
+	{
+		if (IOObjectConformsTo(part, "IOUSBHostInterface"))
+		{
+			io_registry_entry_t user = IO_OBJECT_NULL;
+			any = TRUE;
+			if (IORegistryEntryGetChildEntry(part, kIOServicePlane, &user) == KERN_SUCCESS)
+			{
+				used = TRUE;
+				IOObjectRelease(user);
+			}
+		}
+		IOObjectRelease(part);
+	}
+	IOObjectRelease(parts);
+	return used || !any;
+}
+
+BOOL usb_choice_used_by_driver(uint8_t bus, uint16_t vendorId, uint16_t productId)
+{
+	io_iterator_t devices = IO_OBJECT_NULL;
+	/* this takes over the matching dictionary; MACH_PORT_NULL is the default port */
+	if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("IOUSBHostDevice"),
+	                                 &devices) != KERN_SUCCESS)
+		return TRUE;
+	BOOL any = FALSE;
+	BOOL used = FALSE;
+	io_service_t device = IO_OBJECT_NULL;
+	while ((device = IOIteratorNext(devices)) != IO_OBJECT_NULL)
+	{
+		SInt64 vendor = 0;
+		SInt64 product = 0;
+		SInt64 location = 0;
+		/* libusb's bus is the first byte of the place. Of two alike on it one in use is enough */
+		if (number_of(device, CFSTR("idVendor"), &vendor) && (vendor == vendorId) &&
+		    number_of(device, CFSTR("idProduct"), &product) && (product == productId) &&
+		    number_of(device, CFSTR("locationID"), &location) && (((location >> 24) & 0xff) == bus))
+		{
+			any = TRUE;
+			used = interface_used(device) || used;
+		}
+		IOObjectRelease(device);
+	}
+	IOObjectRelease(devices);
+	return used || !any;
+}
+#else
+BOOL usb_choice_used_by_driver(WINPR_ATTR_UNUSED uint8_t bus, WINPR_ATTR_UNUSED uint16_t vendorId,
+                               WINPR_ATTR_UNUSED uint16_t productId)
+{
+	return FALSE;
+}
 #endif
