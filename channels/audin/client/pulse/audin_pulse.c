@@ -168,6 +168,7 @@ static UINT audin_pulse_connect(IAudinDevice* device)
 			WLog_Print(pulse->log, WLOG_ERROR, "bad context state (%s: %d)",
 			           pulse_context_state_string(state), pa_context_errno(pulse->context));
 			pa_context_disconnect(pulse->context);
+			pa_threaded_mainloop_unlock(pulse->mainloop);
 			return ERROR_INVALID_STATE;
 		}
 

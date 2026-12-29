@@ -56,6 +56,7 @@ typedef struct
 	AUDIO_FORMAT format;
 	UINT32 FramesPerPacket;
 	int dev_unit;
+	int pcm_handle;
 
 	AudinReceive receive;
 	void* user_data;
@@ -140,7 +141,6 @@ static UINT audin_oss_set_format(IAudinDevice* device, const AUDIO_FORMAT* forma
 
 static DWORD WINAPI audin_oss_thread_func(LPVOID arg)
 {
-	char dev_name[PATH_MAX] = "/dev/dsp";
 	int pcm_handle = -1;
 	BYTE* buffer = nullptr;
 	unsigned long tmp = 0;
@@ -155,17 +155,7 @@ static DWORD WINAPI audin_oss_thread_func(LPVOID arg)
 		goto err_out;
 	}
 
-	if (oss->dev_unit != -1)
-		(void)sprintf_s(dev_name, (PATH_MAX - 1), "/dev/dsp%i", oss->dev_unit);
-
-	WLog_INFO(TAG, "open: %s", dev_name);
-
-	if ((pcm_handle = open(dev_name, O_RDONLY)) < 0)
-	{
-		OSS_LOG_ERR("sound dev open failed", errno);
-		error = ERROR_INTERNAL_ERROR;
-		goto err_out;
-	}
+	pcm_handle = oss->pcm_handle;
 
 	/* Set format. */
 	tmp = audin_oss_get_format(&oss->format);
@@ -243,7 +233,7 @@ err_out:
 
 	if (pcm_handle != -1)
 	{
-		WLog_INFO(TAG, "close: %s", dev_name);
+		WLog_INFO(TAG, "close");
 		close(pcm_handle);
 	}
 
@@ -263,9 +253,24 @@ static UINT audin_oss_open(IAudinDevice* device, AudinReceive receive, void* use
 	oss->receive = receive;
 	oss->user_data = user_data;
 
+	/* here, not in the thread: a device that does not open is this call's error, not the session's
+	 * end */
+	char dev_name[PATH_MAX] = "/dev/dsp";
+	if (oss->dev_unit != -1)
+		(void)sprintf_s(dev_name, (PATH_MAX - 1), "/dev/dsp%i", oss->dev_unit);
+
+	WLog_INFO(TAG, "open: %s", dev_name);
+
+	if ((oss->pcm_handle = open(dev_name, O_RDONLY)) < 0)
+	{
+		OSS_LOG_ERR("sound dev open failed", errno);
+		return ERROR_OPEN_FAILED;
+	}
+
 	if (!(oss->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr)))
 	{
 		WLog_ERR(TAG, "CreateEvent failed!");
+		close(oss->pcm_handle);
 		return ERROR_INTERNAL_ERROR;
 	}
 
@@ -274,6 +279,7 @@ static UINT audin_oss_open(IAudinDevice* device, AudinReceive receive, void* use
 		WLog_ERR(TAG, "CreateThread failed!");
 		(void)CloseHandle(oss->stopEvent);
 		oss->stopEvent = nullptr;
+		close(oss->pcm_handle);
 		return ERROR_INTERNAL_ERROR;
 	}
 

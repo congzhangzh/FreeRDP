@@ -56,6 +56,7 @@ typedef struct
 	rdpContext* rdpcontext;
 	wLog* log;
 	size_t bytes_per_frame;
+	snd_pcm_t* capture_handle; /**< from Open to the end of the thread */
 } AudinALSADevice;
 
 static snd_pcm_format_t audin_alsa_format(UINT32 wFormatTag, UINT32 bitPerChannel)
@@ -170,21 +171,7 @@ static DWORD WINAPI audin_alsa_thread_func(LPVOID arg)
 
 	WLog_Print(alsa->log, WLOG_DEBUG, "in");
 
-	snd_pcm_t* capture_handle = nullptr;
-	const int rc = snd_pcm_open(&capture_handle, alsa->device_name, SND_PCM_STREAM_CAPTURE, 0);
-	if (rc < 0)
-	{
-		WLog_Print(alsa->log, WLOG_ERROR, "snd_pcm_open (%s)", snd_strerror(rc));
-		error = CHANNEL_RC_INITIALIZATION_ERROR;
-		goto out;
-	}
-
-	if (!audin_alsa_set_params(alsa, capture_handle))
-	{
-		WLog_Print(alsa->log, WLOG_ERROR, "audin_alsa_set_params failed");
-		error = CHANNEL_RC_INITIALIZATION_ERROR;
-		goto out;
-	}
+	snd_pcm_t* capture_handle = alsa->capture_handle;
 
 	buffer = (BYTE*)calloc(1ull * alsa->frames_per_packet + alsa->aformat.nBlockAlign,
 	                       alsa->bytes_per_frame);
@@ -343,6 +330,23 @@ static UINT audin_alsa_open(IAudinDevice* device, AudinReceive receive, void* us
 	alsa->receive = receive;
 	alsa->user_data = user_data;
 
+	/* here, not in the thread: a device that does not open is this call's error, not the session's
+	 * end */
+	const int rc =
+	    snd_pcm_open(&alsa->capture_handle, alsa->device_name, SND_PCM_STREAM_CAPTURE, 0);
+	if (rc < 0)
+	{
+		WLog_Print(alsa->log, WLOG_ERROR, "snd_pcm_open (%s)", snd_strerror(rc));
+		alsa->capture_handle = nullptr;
+		return ERROR_OPEN_FAILED;
+	}
+
+	if (!audin_alsa_set_params(alsa, alsa->capture_handle))
+	{
+		WLog_Print(alsa->log, WLOG_ERROR, "audin_alsa_set_params failed");
+		goto error_out;
+	}
+
 	if (!(alsa->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr)))
 	{
 		WLog_Print(alsa->log, WLOG_ERROR, "CreateEvent failed!");
@@ -357,7 +361,10 @@ static UINT audin_alsa_open(IAudinDevice* device, AudinReceive receive, void* us
 
 	return CHANNEL_RC_OK;
 error_out:
-	(void)CloseHandle(alsa->stopEvent);
+	(void)snd_pcm_close(alsa->capture_handle);
+	alsa->capture_handle = nullptr;
+	if (alsa->stopEvent)
+		(void)CloseHandle(alsa->stopEvent);
 	alsa->stopEvent = nullptr;
 	return ERROR_INTERNAL_ERROR;
 }
