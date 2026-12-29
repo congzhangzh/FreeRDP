@@ -40,6 +40,10 @@
 #include "hub_queue.h"
 
 #define HUB_ALPN "\x0drdp-hub-line1"
+/* What a device says in a handshake with the hub is worth nothing in one with another device. */
+#define HUB_ALPN_DIRECT "\x0drdp-hub-dev/1"
+#define HUB_ALPN_LEN (sizeof(HUB_ALPN) - 1)
+_Static_assert(sizeof(HUB_ALPN) == sizeof(HUB_ALPN_DIRECT), "one length for both");
 #define HUB_CID_LEN 8
 #define HUB_CIDS 16
 #define HUB_PKT 1452
@@ -59,6 +63,7 @@ struct hubTls
 {
 	SSL_CTX* ctx;
 	int server;
+	const uint8_t* alpn;
 	size_t pipeWindow;
 	hubMay may;
 	void* user;
@@ -219,10 +224,10 @@ static int hub_alpn(SSL* ssl, const unsigned char** out, unsigned char* outLen,
                     const unsigned char* in, unsigned int inLen, void* arg)
 {
 	(void)ssl;
-	(void)arg;
+	const hubTls* tls = arg;
 	unsigned char* found = NULL;
-	if (SSL_select_next_proto(&found, outLen, (const unsigned char*)HUB_ALPN, sizeof(HUB_ALPN) - 1,
-	                          in, inLen) != OPENSSL_NPN_NEGOTIATED)
+	if (SSL_select_next_proto(&found, outLen, tls->alpn, HUB_ALPN_LEN, in, inLen) !=
+	    OPENSSL_NPN_NEGOTIATED)
 		return SSL_TLSEXT_ERR_ALERT_FATAL;
 	*out = found;
 	return SSL_TLSEXT_ERR_OK;
@@ -236,6 +241,7 @@ hubTls* hub_tls_new(int server, const char* keyFile, const char* certFile, hubMa
 	if (!tls)
 		return NULL;
 	tls->server = server;
+	tls->alpn = (const uint8_t*)HUB_ALPN;
 	tls->pipeWindow = HUB_PIPE_WINDOW;
 	tls->may = may;
 	tls->user = user;
@@ -255,13 +261,18 @@ hubTls* hub_tls_new(int server, const char* keyFile, const char* certFile, hubMa
 	SSL_CTX_set_verify(tls->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
 	SSL_CTX_set_cert_verify_callback(tls->ctx, hub_verify, tls);
 	if (server)
-		SSL_CTX_set_alpn_select_cb(tls->ctx, hub_alpn, NULL);
+		SSL_CTX_set_alpn_select_cb(tls->ctx, hub_alpn, tls);
 	return tls;
 }
 
 void hub_tls_pipe_window(hubTls* tls, size_t bytes)
 {
 	tls->pipeWindow = bytes;
+}
+
+void hub_tls_direct(hubTls* tls)
+{
+	tls->alpn = (const uint8_t*)HUB_ALPN_DIRECT;
 }
 
 void hub_tls_free(hubTls* tls)
@@ -575,7 +586,7 @@ static int hub_line_tls(hubLine* line)
 	else
 	{
 		SSL_set_connect_state(line->ssl);
-		if ((SSL_set_alpn_protos(line->ssl, (const uint8_t*)HUB_ALPN, sizeof(HUB_ALPN) - 1) != 0) ||
+		if ((SSL_set_alpn_protos(line->ssl, line->tls->alpn, HUB_ALPN_LEN) != 0) ||
 		    (ngtcp2_crypto_ossl_configure_client_session(line->ssl) != 0))
 			return -1;
 	}
@@ -599,12 +610,25 @@ hubLine* hub_line_connect(const hubTls* tls, const hubCalls* calls, const struct
                           socklen_t localLen, const struct sockaddr* remote, socklen_t remoteLen,
                           uint64_t queueLimit, uint64_t now)
 {
+	uint8_t first[HUB_FIRST];
+	if (RAND_bytes(first, sizeof(first)) != 1)
+		return NULL;
+	return hub_line_connect_as(tls, calls, first, local, localLen, remote, remoteLen, queueLimit,
+	                           now);
+}
+
+hubLine* hub_line_connect_as(const hubTls* tls, const hubCalls* calls,
+                             const uint8_t first[HUB_FIRST], const struct sockaddr* local,
+                             socklen_t localLen, const struct sockaddr* remote, socklen_t remoteLen,
+                             uint64_t queueLimit, uint64_t now)
+{
 	hubLine* line = hub_line_new(tls, calls, local, localLen, queueLimit);
 	if (!line)
 		return NULL;
 	ngtcp2_cid dcid = { 0 };
 	ngtcp2_cid scid = { 0 };
-	dcid.datalen = 16;
+	dcid.datalen = HUB_FIRST;
+	memcpy(dcid.data, first, HUB_FIRST);
 	scid.datalen = HUB_CID_LEN;
 	ngtcp2_callbacks cb;
 	ngtcp2_settings st;
@@ -613,8 +637,7 @@ hubLine* hub_line_connect(const hubTls* tls, const hubCalls* calls, const struct
 	hub_settings(&st, &tp, tls->pipeWindow, now);
 	const ngtcp2_path path =
 	    hub_path((const struct sockaddr*)&line->local, localLen, remote, remoteLen);
-	if ((RAND_bytes(dcid.data, (int)dcid.datalen) != 1) ||
-	    (RAND_bytes(scid.data, (int)scid.datalen) != 1) || (hub_cid_add(line, &scid) != 0) ||
+	if ((RAND_bytes(scid.data, (int)scid.datalen) != 1) || (hub_cid_add(line, &scid) != 0) ||
 	    (ngtcp2_conn_client_new(&line->conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb, &st,
 	                            &tp, NULL, line) != 0) ||
 	    (hub_line_tls(line) != 0))
@@ -699,6 +722,20 @@ hubLine* hub_line_accept(const hubTls* tls, const hubCalls* calls, const uint8_t
 		return NULL;
 	}
 	return line;
+}
+
+int hub_line_is_first(const uint8_t* data, size_t len, const uint8_t first[HUB_FIRST])
+{
+	ngtcp2_pkt_hd hd = { 0 };
+	return (ngtcp2_accept(&hd, data, len) == 0) && (hd.dcid.datalen == HUB_FIRST) &&
+	       (CRYPTO_memcmp(hd.dcid.data, first, HUB_FIRST) == 0);
+}
+
+void hub_line_remote(const hubLine* line, struct sockaddr_storage* remote)
+{
+	const ngtcp2_path* path = ngtcp2_conn_get_path2(line->conn);
+	memset(remote, 0, sizeof(*remote));
+	memcpy(remote, path->remote.addr, path->remote.addrlen);
 }
 
 int hub_line_owns(const hubLine* line, const uint8_t* data, size_t len)

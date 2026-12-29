@@ -55,6 +55,11 @@ hubSeal* hub_seal_ask(const hubSealTls* tls, const hubSealCalls* calls);
 
 /** The caller only wants to see our key. Known once the seal is open. */
 int hub_seal_asked(const hubSeal* seal);
+
+/** The same, for the words of the two helpers about a line without the hub: what they write never
+ * reaches the app or the desktop server. */
+hubSeal* hub_seal_way(const hubSealTls* tls, const hubSealCalls* calls);
+int hub_seal_ways(const hubSeal* seal);
 void hub_seal_free(hubSeal* seal);
 
 hubSealState hub_seal_read(hubSeal* seal, const uint8_t* data, size_t len);

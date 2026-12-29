@@ -29,6 +29,8 @@
 #define SEAL_ALPN "\x0drdp-hub-seal1"
 /* a connection that only asks for the key; the handshake protects this word too */
 #define ASK_ALPN "\x0drdp-hub-key/1"
+/* and one in which the two helpers tell each other where they can be reached (hub_offer.h) */
+#define WAY_ALPN "\x0drdp-hub-way/1"
 
 struct hubSealTls
 {
@@ -73,7 +75,7 @@ static int seal_alpn(SSL* ssl, const unsigned char** out, unsigned char* outLen,
 	(void)ssl;
 	(void)arg;
 	unsigned char* found = NULL;
-	static const unsigned char ours[] = SEAL_ALPN ASK_ALPN;
+	static const unsigned char ours[] = SEAL_ALPN ASK_ALPN WAY_ALPN;
 	if (SSL_select_next_proto(&found, outLen, ours, sizeof(ours) - 1, in, inLen) !=
 	    OPENSSL_NPN_NEGOTIATED)
 		return SSL_TLSEXT_ERR_ALERT_FATAL;
@@ -142,7 +144,7 @@ static int seal_result(hubSeal* seal, int rc)
 	return -1;
 }
 
-static hubSeal* seal_start(const hubSealTls* tls, const hubSealCalls* calls, int ask)
+static hubSeal* seal_start(const hubSealTls* tls, const hubSealCalls* calls, const char* alpn)
 {
 	hubSeal* seal = calloc(1, sizeof(hubSeal));
 	if (!seal)
@@ -152,8 +154,7 @@ static hubSeal* seal_start(const hubSealTls* tls, const hubSealCalls* calls, int
 	seal->in = BIO_new(BIO_s_mem());
 	seal->out = BIO_new(BIO_s_mem());
 	if (!seal->ssl || !seal->in || !seal->out ||
-	    (ask &&
-	     (SSL_set_alpn_protos(seal->ssl, (const uint8_t*)ASK_ALPN, sizeof(ASK_ALPN) - 1) != 0)))
+	    (alpn && (SSL_set_alpn_protos(seal->ssl, (const uint8_t*)alpn, sizeof(ASK_ALPN) - 1) != 0)))
 	{
 		BIO_free(seal->in);
 		BIO_free(seal->out);
@@ -177,20 +178,35 @@ static hubSeal* seal_start(const hubSealTls* tls, const hubSealCalls* calls, int
 
 hubSeal* hub_seal_new(const hubSealTls* tls, const hubSealCalls* calls)
 {
-	return seal_start(tls, calls, 0);
+	return seal_start(tls, calls, NULL);
 }
 
 hubSeal* hub_seal_ask(const hubSealTls* tls, const hubSealCalls* calls)
 {
-	return seal_start(tls, calls, 1);
+	return seal_start(tls, calls, ASK_ALPN);
 }
 
-int hub_seal_asked(const hubSeal* seal)
+hubSeal* hub_seal_way(const hubSealTls* tls, const hubSealCalls* calls)
+{
+	return seal_start(tls, calls, WAY_ALPN);
+}
+
+static int seal_is(const hubSeal* seal, const char* alpn)
 {
 	const unsigned char* word = NULL;
 	unsigned int len = 0;
 	SSL_get0_alpn_selected(seal->ssl, &word, &len);
-	return (len == sizeof(ASK_ALPN) - 2) && (memcmp(word, &ASK_ALPN[1], len) == 0);
+	return (len == sizeof(ASK_ALPN) - 2) && (memcmp(word, &alpn[1], len) == 0);
+}
+
+int hub_seal_asked(const hubSeal* seal)
+{
+	return seal_is(seal, ASK_ALPN);
+}
+
+int hub_seal_ways(const hubSeal* seal)
+{
+	return seal_is(seal, WAY_ALPN);
 }
 
 void hub_seal_free(hubSeal* seal)

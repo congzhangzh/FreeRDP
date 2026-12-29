@@ -56,6 +56,8 @@ typedef int (*hubMay)(void* user, const char* fingerprint);
 hubTls* hub_tls_new(int server, const char* keyFile, const char* certFile, hubMay may, void* user);
 /** For the lines made after this. */
 void hub_tls_pipe_window(hubTls* tls, size_t bytes);
+/** For lines from device to device, without the hub: they have another name in the handshake. */
+void hub_tls_direct(hubTls* tls);
 void hub_tls_free(hubTls* tls);
 
 /** Makes a key and its certificate. The key file is readable by its owner only; neither file may
@@ -107,9 +109,19 @@ hubLine* hub_line_connect(const hubTls* tls, const hubCalls* calls, const struct
                           socklen_t localLen, const struct sockaddr* remote, socklen_t remoteLen,
                           uint64_t queueLimit, uint64_t now);
 
+#define HUB_FIRST 16
+/** The same, and its first packet carries this number: the other side waits for it. */
+hubLine* hub_line_connect_as(const hubTls* tls, const hubCalls* calls,
+                             const uint8_t first[HUB_FIRST], const struct sockaddr* local,
+                             socklen_t localLen, const struct sockaddr* remote, socklen_t remoteLen,
+                             uint64_t queueLimit, uint64_t now);
+/** Is this a first packet with that number? */
+int hub_line_is_first(const uint8_t* data, size_t len, const uint8_t first[HUB_FIRST]);
+
 /** The hub's side, for a first packet. A sender that has not yet proved its address gets one
  * small answer (QUIC's Retry, smaller than what came in) and nothing is kept of it.
- * @param secret for that answer; NULL: the address is proved already, as in a TCP connection
+ * @param secret for that answer; NULL: none is needed, as in a TCP connection, or when the packet
+ * carries a number that only the right one can know
  * @return a line, or NULL: nothing to keep. */
 hubLine* hub_line_accept(const hubTls* tls, const hubCalls* calls, const uint8_t* secret,
                          size_t secretLen, const struct sockaddr* local, socklen_t localLen,
@@ -160,6 +172,9 @@ int hub_line_fits(const hubLine* line);
 
 /** The other side did not take our key: that is how the line ended. */
 int hub_line_refused(const hubLine* line);
+
+/** Where the other side is, as QUIC has checked it. */
+void hub_line_remote(const hubLine* line, struct sockaddr_storage* remote);
 
 const char* hub_line_fingerprint(const hubLine* line);
 void hub_line_numbers(const hubLine* line, hubNumbers* numbers);

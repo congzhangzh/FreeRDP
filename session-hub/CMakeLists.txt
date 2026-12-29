@@ -35,6 +35,8 @@ pkg_check_modules(HUB_NGTCP2 REQUIRED IMPORTED_TARGET libngtcp2_crypto_ossl libn
 
 add_library(
   session-hub-line STATIC
+  hub_direct.c
+  hub_direct.h
   hub_file.c
   hub_file.h
   hub_known.c
@@ -43,6 +45,8 @@ add_library(
   hub_limit.h
   hub_line.c
   hub_line.h
+  hub_offer.c
+  hub_offer.h
   hub_pipe.c
   hub_pipe.h
   hub_places.c
@@ -84,6 +88,10 @@ if(BUILD_TESTING)
   target_link_libraries(TestHubPlaces PRIVATE session-hub-line)
   add_test(NAME TestHubPlaces COMMAND TestHubPlaces)
   set_tests_properties(TestHubPlaces PROPERTIES TIMEOUT 60)
+  add_executable(TestHubDirect test/TestHubDirect.c)
+  target_link_libraries(TestHubDirect PRIVATE session-hub-line)
+  add_test(NAME TestHubDirect COMMAND TestHubDirect)
+  set_tests_properties(TestHubDirect PROPERTIES TIMEOUT 60)
   add_executable(TestHubStream test/TestHubStream.c)
   target_link_libraries(TestHubStream PRIVATE session-hub-line)
   add_test(NAME TestHubStream COMMAND TestHubStream)
