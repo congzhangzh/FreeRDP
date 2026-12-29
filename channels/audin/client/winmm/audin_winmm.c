@@ -51,6 +51,9 @@ typedef struct
 	void* user_data;
 	HANDLE thread;
 	HANDLE stopEvent;
+	HANDLE openEvent; /* waveInOpen is done, openResult says how */
+	MMRESULT openResult;
+	LONG lost; /* said once: nothing more comes from the device */
 	HWAVEIN hWaveIn;
 	PWAVEFORMATEX* ppwfx;
 	PWAVEFORMATEX pwfx_cur;
@@ -111,8 +114,9 @@ static void CALLBACK waveInProc(HWAVEIN hWaveIn, UINT uMsg, DWORD_PTR dwInstance
 			break;
 	}
 
-	if (error && winmm->rdpcontext)
-		setChannelError(winmm->rdpcontext, error, "waveInProc reported an error");
+	/* pulled out, or the channel is gone: the microphone is silent, the session goes on */
+	if (error && (InterlockedExchange(&winmm->lost, 1) == 0))
+		WLog_Print(winmm->log, WLOG_WARN, "the microphone stopped: error %" PRIu32, error);
 }
 
 static BOOL log_mmresult(AudinWinmmDevice* winmm, const char* what, MMRESULT result)
@@ -120,16 +124,10 @@ static BOOL log_mmresult(AudinWinmmDevice* winmm, const char* what, MMRESULT res
 	if (result != MMSYSERR_NOERROR)
 	{
 		CHAR buffer[8192] = WINPR_C_ARRAY_INIT;
-		CHAR msg[8192] = WINPR_C_ARRAY_INIT;
-		CHAR cmsg[8192] = WINPR_C_ARRAY_INIT;
 		waveInGetErrorTextA(result, buffer, sizeof(buffer));
-
-		(void)_snprintf(msg, sizeof(msg) - 1, "%s failed. %" PRIu32 " [%s]", what, result, buffer);
-		(void)_snprintf(cmsg, sizeof(cmsg) - 1, "audin_winmm_thread_func reported an error '%s'",
-		                msg);
-		WLog_Print(winmm->log, WLOG_DEBUG, "%s", msg);
-		if (winmm->rdpcontext)
-			setChannelError(winmm->rdpcontext, ERROR_INTERNAL_ERROR, cmsg);
+		/* never the end of the session: a microphone can be pulled out at any time */
+		WLog_Print(winmm->log, WLOG_WARN, "%s failed. %" PRIu32 " [%s]", what, (UINT32)result,
+		           buffer);
 		return FALSE;
 	}
 	return TRUE;
@@ -180,8 +178,12 @@ static DWORD WINAPI audin_winmm_thread_func(LPVOID arg)
 		                (DWORD_PTR)winmm,
 		                CALLBACK_FUNCTION | WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE);
 		if (!log_mmresult(winmm, "waveInOpen", rc))
-			return ERROR_INTERNAL_ERROR;
+			winmm->hWaveIn = nullptr;
 	}
+	winmm->openResult = rc;
+	(void)SetEvent(winmm->openEvent);
+	if (rc != MMSYSERR_NOERROR)
+		return ERROR_INTERNAL_ERROR;
 
 	const size_t framesize =
 	    1ull * winmm->pwfx_cur->wBitsPerSample / 8ull * winmm->pwfx_cur->nChannels;
@@ -223,13 +225,7 @@ static DWORD WINAPI audin_winmm_thread_func(LPVOID arg)
 	status = WaitForSingleObject(winmm->stopEvent, INFINITE);
 
 	if (status == WAIT_FAILED)
-	{
-		WLog_Print(winmm->log, WLOG_DEBUG, "WaitForSingleObject failed.");
-
-		if (winmm->rdpcontext)
-			setChannelError(winmm->rdpcontext, ERROR_INTERNAL_ERROR,
-			                "audin_winmm_thread_func reported an error");
-	}
+		WLog_Print(winmm->log, WLOG_WARN, "WaitForSingleObject failed.");
 
 	rc = waveInReset(winmm->hWaveIn);
 
@@ -310,8 +306,10 @@ static UINT audin_winmm_close(IAudinDevice* device)
 
 		(void)CloseHandle(winmm->thread);
 		(void)CloseHandle(winmm->stopEvent);
+		(void)CloseHandle(winmm->openEvent);
 		winmm->thread = nullptr;
 		winmm->stopEvent = nullptr;
+		winmm->openEvent = nullptr;
 	}
 	winmm->receive = nullptr;
 	winmm->user_data = nullptr;
@@ -432,18 +430,30 @@ static UINT audin_winmm_open(IAudinDevice* device, AudinReceive receive, void* u
 	winmm->receive = receive;
 	winmm->user_data = user_data;
 
-	if (!(winmm->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr)))
+	winmm->lost = 0;
+
+	winmm->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	winmm->openEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (winmm->stopEvent && winmm->openEvent)
+		winmm->thread = CreateThread(nullptr, 0, audin_winmm_thread_func, winmm, 0, nullptr);
+	if (!winmm->thread)
 	{
-		WLog_Print(winmm->log, WLOG_ERROR, "CreateEvent failed!");
+		WLog_Print(winmm->log, WLOG_ERROR, "CreateEvent or CreateThread failed!");
+		if (winmm->stopEvent)
+			(void)CloseHandle(winmm->stopEvent);
+		if (winmm->openEvent)
+			(void)CloseHandle(winmm->openEvent);
+		winmm->stopEvent = nullptr;
+		winmm->openEvent = nullptr;
 		return ERROR_INTERNAL_ERROR;
 	}
 
-	if (!(winmm->thread = CreateThread(nullptr, 0, audin_winmm_thread_func, winmm, 0, nullptr)))
+	/* the caller learns whether there is a microphone: Windows' privacy settings refuse it here */
+	(void)WaitForSingleObject(winmm->openEvent, INFINITE);
+	if (winmm->openResult != MMSYSERR_NOERROR)
 	{
-		WLog_Print(winmm->log, WLOG_ERROR, "CreateThread failed!");
-		(void)CloseHandle(winmm->stopEvent);
-		winmm->stopEvent = nullptr;
-		return ERROR_INTERNAL_ERROR;
+		(void)audin_winmm_close(device);
+		return ERROR_OPEN_FAILED;
 	}
 
 	return CHANNEL_RC_OK;
