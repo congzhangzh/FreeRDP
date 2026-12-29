@@ -122,15 +122,15 @@ extern "C"
 		                          *   for the decoder line ("level 4: the GPU has DXVA HEVC Main
 		                          *   4:4:4 (it has: ...)"); "" when none said */
 		FREERDP_DECODE_HARDWARE encoderHardware; /* set by the subsystem that says */
-		UINT64 framesEncoded;  /**< pictures the subsystem encoded (h264_subsystem_compress) */
-		UINT64 framesSkipped;  /**< frames it encoded to nothing (OpenH264's frame skipping) */
+		UINT64 framesEncoded;     /**< pictures the subsystem encoded (h264_subsystem_compress) */
+		UINT64 framesSkipped;     /**< frames it encoded to nothing (OpenH264's frame skipping) */
 		UINT32 floorGeneration;   /**< freerdp_encoder_floor_generation() at the last picture */
 		BOOL encoderSoftwareOnly; /**< H264_CONTEXT_OPTION_SOFTWARE_ENCODER */
-		UINT32 failedEncoders; /**< bit i: subsystem i (in the registration order), a GPU's
-		                        *   encoder, failed during the stream: the next one has it for the
-		                        *   context's life (Direct3D 12, then Media Foundation, then
-		                        *   software) */
-		BOOL encoded444;       /**< the last H.264 picture was AVC444's (avc444_compress) */
+		UINT32 failedEncoders;    /**< bit i: subsystem i (in the registration order), a GPU's
+		                           *   encoder, failed during the stream: the next one has it for the
+		                           *   context's life (Direct3D 12, then Media Foundation, then
+		                           *   software) */
+		BOOL encoded444;          /**< the last H.264 picture was AVC444's (avc444_compress) */
 		/* H264_CONTEXT_OPTION_QP_OFFSETS: the map of the next picture, a grid of qpOffsetCols x
 		 * qpOffsetRows equal parts over the picture, row by row; used once (qpOffsetsSet) */
 		BOOL qpOffsetsOn;
@@ -148,6 +148,10 @@ extern "C"
 		size_t probeTextSize;
 		BOOL waitKey;      /**< a decoder failed mid-stream: the next one from a key picture */
 		UINT32 hwFailures; /**< pictures in a row the hardware decoder failed */
+		BOOL decoderTaken; /**< set by the subsystem when a decode failed because the system took
+		                    * its decoder away (iOS, from an app in the background): the stream is
+		                    *   fine, and its next decode opens a new decoder */
+		BOOL askKey;       /**< it failed on a key picture: the next picture asks for another */
 		BOOL yuvStale;     /**< the last picture was converted on the GPU
 		                    * (h264_vaapi_hevc_compress_bgrx):	    pYUVData misses it, the next CPU
 		                    * conversion is of the whole frame */

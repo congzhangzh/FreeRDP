@@ -185,9 +185,34 @@ static int log_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSi
 	/* the decoder that took over mid-stream has none of the references: from a key picture */
 	const BOOL keyFrame = h264->lastDecode.keyFrame;
 	if (h264->waitKey && !keyFrame)
+	{
+		h264->lastDecode.fellBack = h264->askKey;
+		h264->askKey = FALSE;
 		return 0;
+	}
+	h264->askKey = FALSE;
 
+	h264->decoderTaken = FALSE;
 	int status = h264->subsystem->Decompress(h264, pSrcData, SrcSize);
+	if ((status < 0) && h264->decoderTaken)
+	{
+		/* No failure of the GPU's decoder: it keeps the stream, only the references went with the
+		 * one that was taken. A key picture starts the stream again by itself. */
+		if (keyFrame)
+			status = h264->subsystem->Decompress(h264, pSrcData, SrcSize);
+		if (status < 0)
+		{
+			WLog_Print(h264->log, WLOG_INFO,
+			           "the system took the decoder away: a new one from the next key picture");
+			h264->hwFailures = 0;
+			h264->waitKey = TRUE;
+			/* gdi asks the server for a key picture (gfx_key.h); it takes a key picture for the
+			 * answer, not for a question */
+			h264->askKey = keyFrame;
+			h264->lastDecode.fellBack = TRUE;
+			return 0;
+		}
+	}
 	if (status < 0)
 	{
 		WLog_Print(h264->log, WLOG_WARN, "H264 decompress failed with %d", status);

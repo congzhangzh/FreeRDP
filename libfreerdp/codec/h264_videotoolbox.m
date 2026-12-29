@@ -1051,6 +1051,11 @@ static int videotoolbox_decompress(H264_CONTEXT *WINPR_RESTRICT h264,
 		           videotoolbox_codec_name(sys), str1, str2, output.count);
 		free(str1);
 		free(str2);
+#if TARGET_OS_IPHONE
+		/* iOS takes the decoder from an app in the background */
+		h264->decoderTaken =
+		    (status == kVTInvalidSessionErr) || (output.status == kVTInvalidSessionErr);
+#endif
 		goto fail;
 	}
 	sys->image = output.image;

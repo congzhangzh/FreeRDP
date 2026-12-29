@@ -29,7 +29,7 @@ set(TESTS
 )
 
 if(NOT BUILD_TESTING_NO_H264)
-  list(APPEND TESTS TestFreeRDPCodecH264.c)
+  list(APPEND TESTS TestFreeRDPCodecH264.c TestFreeRDPCodecDecoderTaken.c)
 endif()
 
 if(WITH_GFX_AV1)
