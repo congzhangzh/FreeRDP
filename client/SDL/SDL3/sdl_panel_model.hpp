@@ -168,6 +168,7 @@ namespace sdl::panel
 		std::string name;
 		bool here = true; /**< plugged in, and the user may open it */
 		bool on = false;
+		bool disk = false; /**< it is to be ejected there first, off is asked twice */
 	};
 
 	/** USB in this connection */
@@ -234,6 +235,9 @@ namespace sdl::panel
 		static constexpr uint64_t noteMs = 2500;
 		static constexpr uint64_t hiddenNoteMs = 8000;
 		static constexpr uint64_t askMs = 8000;
+		/** A second request to end the session within this time is the first one again: a window
+		 * that closes also ends the program */
+		static constexpr uint64_t leaveTwiceMs = 700;
 
 		explicit Panel(const Kept& kept = {}, bool pinned = false);
 
@@ -275,6 +279,10 @@ namespace sdl::panel
 		/** It is being written to: Action::UsbAnyway takes it away all the same. The open panel
 		 * closes for the question */
 		void askWriting(uint32_t place, uint64_t now);
+		/** The session is to end while the server has a disk. Asks once, beside the button:
+		 * Action::Disconnect.
+		 * @return true when it may end: there is none, or this is the second time */
+		[[nodiscard]] bool mayLeave(uint64_t now);
 		/** The note is a question that was not answered yet */
 		[[nodiscard]] bool questioned() const;
 		[[nodiscard]] const std::vector<Cell>& noteCells() const;
@@ -315,6 +323,9 @@ namespace sdl::panel
 		void open(uint64_t now, bool byKey);
 		void ask(const char* question, const std::string& device, Id yes, uint64_t now);
 		[[nodiscard]] bool stillAsks() const;
+		/** The names of those the server has now */
+		[[nodiscard]] std::string disks() const;
+		[[nodiscard]] uint64_t confirmFor() const;
 		void bright(uint64_t now);
 		void placeButton();
 		void placeNote(const Measure& measure);
@@ -340,6 +351,7 @@ namespace sdl::panel
 		std::optional<uint64_t> _brightAt;
 		bool _blocked = false;
 		std::optional<uint64_t> _askedAt;
+		std::optional<Id> _asked;  /**< the row that is to be pressed twice */
 		std::optional<Grip> _grip; /**< the button is held */
 		std::optional<Id> _focus;
 		bool _showFocus = false; /**< the next layout scrolls to it */

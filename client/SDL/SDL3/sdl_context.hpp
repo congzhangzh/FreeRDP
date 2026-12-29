@@ -99,6 +99,9 @@ class SdlContext
 	[[nodiscard]] bool headless() const;
 	[[nodiscard]] sdl::control::Session* control() const;
 	[[nodiscard]] bool abortConnect() const;
+	/** SDL's thread: the user ends the session (closes the window or the program, a key). Asked
+	 * once first when the server has a disk of this computer. @param id the window, 0: none */
+	[[nodiscard]] bool userLeaves(SDL_WindowID id = 0);
 	/* The user asked to stop (a termination signal, a quit, the disconnect hotkey, a window
 	 * closed): async-signal-safe, it only sets a lock-free flag. */
 	void requestStop() const;

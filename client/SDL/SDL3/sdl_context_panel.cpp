@@ -65,7 +65,7 @@ bool SdlContext::panelState()
 	state.usbClosed = usb.closed();
 	for (auto& row : usb.rows())
 	{
-		state.usbDevices.push_back({ std::move(row.name), row.here, row.on });
+		state.usbDevices.push_back({ std::move(row.name), row.here, row.on, row.disk });
 	}
 	state.cameras = _devices.cameras();
 	state.sound = _devices.state(SdlDevices::Kind::Sound);
@@ -370,6 +370,24 @@ void SdlContext::panelTick()
 	if (other || changed || plugged || usb)
 		topBarRedraw();
 	topBarSchedule();
+}
+
+bool SdlContext::userLeaves(SDL_WindowID id)
+{
+	if (!_panel)
+		return abortConnect();
+	std::ignore = panelState();
+	if (_panel->mayLeave(SDL_GetTicks()))
+		return abortConnect();
+	WLog_Print(_log, WLOG_INFO, "panel: a disk is in use there, asked before the session ends");
+	if (getWindowForId(id))
+		topBarAttach(id);
+	if (auto* window = getWindowForId(_topBarWindow);
+	    window && ((SDL_GetWindowFlags(window->window()) & SDL_WINDOW_MINIMIZED) != 0))
+		std::ignore = SDL_RestoreWindow(window->window());
+	Panel::Result result;
+	result.redraw = true;
+	return panelSettle(result);
 }
 
 void SdlContext::panelNews(const sdl::usb::News& news)

@@ -4413,7 +4413,7 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 			if (closeScreenWindow(ev.windowID))
 				break;
 			SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION, "Window closed, terminating RDP session...");
-			std::ignore = abortConnect();
+			std::ignore = userLeaves(ev.windowID);
 		}
 		break;
 		default:

@@ -92,7 +92,7 @@ void SdlUsb::found(UrbdrcClientContext* context, const UrbdrcDevice* devices, si
 		{
 			const auto& now = devices[i];
 			list.push_back({ now.id, now.key, now.name, now.shared != FALSE, now.allowed != FALSE,
-			                 now.media != FALSE });
+			                 now.media != FALSE, now.disk != FALSE });
 		}
 		for (const auto& command : self->_model.update(list))
 			self->run(command);

@@ -63,6 +63,22 @@ namespace sdl::panel
 				{ "Disconnect? Press again",
 				  { "确定断开？再按一次", "切断しますか？もう一度押す",
 				    "Déconnecter ? Appuyez encore" } },
+				{ "Disconnect? Eject {device} on the remote computer first, or press again",
+				  { "确定断开？请先在远程计算机上弹出 {device}，或再按一次",
+				    "切断しますか？先にリモートコンピューターで {device} "
+				    "を取り出すか、もう一度押す",
+				    "Déconnecter ? Éjectez d'abord {device} sur l'ordinateur distant, ou appuyez "
+				    "encore" } },
+				{ "Eject {device} on the remote computer first. Disconnect now?",
+				  { "请先在远程计算机上弹出 {device}。现在断开吗？",
+				    "先にリモートコンピューターで {device} "
+				    "を取り出してください。今すぐ切断しますか？",
+				    "Éjectez d'abord {device} sur l'ordinateur distant. Déconnecter maintenant "
+				    "?" } },
+				{ "Eject {device} on the remote computer first, then press again",
+				  { "请先在远程计算机上弹出 {device}，然后再按一次",
+				    "先にリモートコンピューターで {device} を取り出してから、もう一度押す",
+				    "Éjectez d'abord {device} sur l'ordinateur distant, puis appuyez encore" } },
 				{ "You can only watch in this connection.",
 				  { "此连接只能观看。", "この接続では見ることしかできません。",
 				    "Cette connexion permet seulement de regarder." } },
@@ -294,8 +310,12 @@ namespace sdl::panel
 			                      (a.used == b.used);
 		               }) &&
 		    std::equal(state.usbDevices.begin(), state.usbDevices.end(), _state.usbDevices.begin(),
-		               _state.usbDevices.end(), [](const UsbDevice& a, const UsbDevice& b)
-		               { return (a.name == b.name) && (a.here == b.here) && (a.on == b.on); }) &&
+		               _state.usbDevices.end(),
+		               [](const UsbDevice& a, const UsbDevice& b)
+		               {
+			               return (a.name == b.name) && (a.here == b.here) && (a.on == b.on) &&
+			                      (a.disk == b.disk);
+		               }) &&
 		    std::equal(state.screens.begin(), state.screens.end(), _state.screens.begin(),
 		               _state.screens.end(),
 		               [](const Screen& a, const Screen& b)
@@ -310,9 +330,27 @@ namespace sdl::panel
 		return !same;
 	}
 
+	std::string Panel::disks() const
+	{
+		std::string names;
+		for (const auto& device : _state.usbDevices)
+		{
+			if (device.here && device.on && device.disk)
+				names += (names.empty() ? "" : ", ") + device.name;
+		}
+		return names;
+	}
+
+	uint64_t Panel::confirmFor() const
+	{
+		return disks().empty() ? confirmMs : askMs; /* more words to read */
+	}
+
 	bool Panel::stillAsks() const
 	{
 		const auto [action, place] = *_noteAsks;
+		if (action == Action::Disconnect)
+			return !disks().empty();
 		if (action == Action::Camera)
 			return (place < _state.cameras.size()) && _state.cameras.at(place).here &&
 			       !_state.cameras.at(place).on;
@@ -374,7 +412,9 @@ namespace sdl::panel
 		float at = _noteRect.x + between;
 		const auto [yes, place] = *_noteAsks;
 		for (const auto& [action, text] :
-		     { std::make_pair(yes, (yes == Action::UsbAnyway) ? "Take it away" : "Use"),
+		     { std::make_pair(yes, (yes == Action::UsbAnyway)    ? "Take it away"
+		                           : (yes == Action::Disconnect) ? "Disconnect"
+		                                                         : "Use"),
 		       std::make_pair(Action::NotNow, "Not now") })
 		{
 			Cell cell;
@@ -524,9 +564,13 @@ namespace sdl::panel
 		if (_state.watchOnly)
 			words(panelWord("You can only watch in this connection.", lang));
 		auto leave = pressed(Action::Disconnect);
-		leave.danger = _askedAt.has_value();
-		whole(std::move(leave),
-		      panelWord(_askedAt ? "Disconnect? Press again" : "Disconnect", lang));
+		leave.danger = _asked == Id{ Action::Disconnect, 0 };
+		std::string text = "Disconnect";
+		if (leave.danger)
+			text = disks().empty()
+			           ? "Disconnect? Press again"
+			           : "Disconnect? Eject {device} on the remote computer first, or press again";
+		whole(std::move(leave), with(panelWord(text, lang), "{device}", disks()));
 
 		heading("Screen");
 		if (_state.screens.size() > 1)
@@ -580,6 +624,16 @@ namespace sdl::panel
 				continue;
 			usb = true;
 			auto cell = pressed(Action::Usb, i, what.on);
+			if ((_asked == Id{ Action::Usb, i }) && what.on && what.disk)
+			{
+				cell.danger = true;
+				whole(
+				    std::move(cell),
+				    with(panelWord("Eject {device} on the remote computer first, then press again",
+				                   lang),
+				         "{device}", what.name));
+				continue;
+			}
 			cell.state = onOff(what.on);
 			/* many are called "USB …" themselves */
 			whole(std::move(cell),
@@ -720,6 +774,7 @@ namespace sdl::panel
 			return;
 		_open = false;
 		_askedAt.reset();
+		_asked.reset();
 		_focus.reset();
 		_hover.reset();
 		bright(now);
@@ -741,16 +796,27 @@ namespace sdl::panel
 		if (!cell.enabled)
 			return result;
 		result.redraw = true;
-		if (cell.action != Action::Disconnect)
-			_askedAt.reset();
+		const Id id{ cell.action, cell.value };
+		const bool again = std::exchange(_asked, std::nullopt) == id;
+		_askedAt.reset();
+		const bool ejects =
+		    (cell.action == Action::Usb) && (cell.value < _state.usbDevices.size()) &&
+		    _state.usbDevices.at(cell.value).on && _state.usbDevices.at(cell.value).disk;
+		if (!again && (ejects || (cell.action == Action::Disconnect)))
+		{
+			_asked = id;
+			_askedAt = now;
+			return result;
+		}
+		if (ejects)
+		{
+			result.action = Action::UsbAnyway;
+			result.value = cell.value;
+			return result;
+		}
 		switch (cell.action)
 		{
 			case Action::Disconnect:
-				if (!_askedAt)
-				{
-					_askedAt = now;
-					return result;
-				}
 				close(now);
 				break;
 			case Action::Fullscreen:
@@ -982,6 +1048,21 @@ namespace sdl::panel
 		note(with(panelWord(question, _state.lang), "{device}", device), now, askMs);
 		_noteAsks = yes;
 		bright(now);
+		if (!stillAsks()) /* gone again before it was asked */
+			note({}, now);
+	}
+
+	bool Panel::mayLeave(uint64_t now)
+	{
+		const auto names = disks();
+		if (names.empty())
+			return true;
+		if (_noteAsks && (_noteAsks->first == Action::Disconnect))
+			return now - _noteAt.value_or(now) >= leaveTwiceMs;
+		close(now);
+		ask("Eject {device} on the remote computer first. Disconnect now?", names,
+		    { Action::Disconnect, 0 }, now);
+		return false;
 	}
 
 	bool Panel::questioned() const
@@ -1003,9 +1084,10 @@ namespace sdl::panel
 			_brightAt.reset();
 			redraw = !_kept.hidden;
 		}
-		if (reached(_askedAt, now, confirmMs))
+		if (reached(_askedAt, now, confirmFor()))
 		{
 			_askedAt.reset();
+			_asked.reset();
 			redraw = true;
 		}
 		if (reached(_noteAt, now, _noteFor))
@@ -1026,7 +1108,7 @@ namespace sdl::panel
 		};
 		if (!_pinned && !_open && !_near && !_grip && !recording() && !filming() && !_kept.hidden)
 			earliest(_brightAt, brightMs);
-		earliest(_askedAt, confirmMs);
+		earliest(_askedAt, confirmFor());
 		earliest(_noteAt, _noteFor);
 		return next;
 	}

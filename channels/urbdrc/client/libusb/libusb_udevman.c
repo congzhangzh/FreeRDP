@@ -983,6 +983,7 @@ static void tell_devices(const UDEVMAN* udevman)
 		device->shared = entry->shared;
 		device->allowed = entry->allowed;
 		device->media = entry->media;
+		device->disk = entry->disk;
 	}
 	IFCALL(urbdrc->context.Devices, &urbdrc->context, devices, count);
 	free(devices);

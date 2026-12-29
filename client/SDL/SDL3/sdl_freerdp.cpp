@@ -264,7 +264,7 @@ static void handleNextEvent(SdlContext* sdl)
 	switch (windowEvent.type)
 	{
 		case SDL_EVENT_QUIT:
-			std::ignore = sdl->abortConnect();
+			std::ignore = sdl->userLeaves();
 			break;
 		case SDL_EVENT_USER_CERT_DIALOG:
 		{

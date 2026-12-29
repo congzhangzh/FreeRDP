@@ -459,6 +459,63 @@ static int checkUsb()
 	return 0;
 }
 
+/* the server may hold back what it is to write: a disk goes only after "eject it there first" */
+static int checkEject()
+{
+	Panel panel;
+	auto state = twoScreens();
+	state.usbDevices = { { "Stick", true, true, true }, { "Scanner", true, true, false } };
+	panel.toggle(0);
+	lay(panel, state);
+	const auto rowSays = [&](uint32_t place, const char* what)
+	{ return textOf(*find(panel, Action::Usb, place)).find(what) != std::string::npos; };
+
+	/* no disk: off at once */
+	auto r = press(panel, find(panel, Action::Usb, 1)->rect, 10);
+	CHECK((r.action == Action::Usb) && (r.value == 1));
+	/* the first press only asks, the second one does it */
+	r = press(panel, find(panel, Action::Usb, 0)->rect, 20);
+	CHECK(r.redraw && (r.action == Action::None) && panel.open());
+	panel.layout(measure);
+	CHECK(find(panel, Action::Usb, 0)->danger && rowSays(0, "Eject"));
+	r = press(panel, find(panel, Action::Usb, 0)->rect, 30);
+	CHECK((r.action == Action::UsbAnyway) && (r.value == 0));
+	/* forgotten after 8 s, or by another press */
+	CHECK(press(panel, find(panel, Action::Usb, 0)->rect, 1000).action == Action::None);
+	CHECK(!panel.tick(1000 + Panel::confirmMs) && panel.tick(1000 + Panel::askMs));
+	panel.layout(measure);
+	CHECK(!find(panel, Action::Usb, 0)->danger && !rowSays(0, "Eject"));
+	CHECK(press(panel, find(panel, Action::Usb, 0)->rect, 10000).action == Action::None);
+	CHECK(press(panel, find(panel, Action::Usb, 1)->rect, 10010).action == Action::Usb);
+	CHECK(press(panel, find(panel, Action::Usb, 0)->rect, 10020).action == Action::None);
+
+	/* Disconnect: the same two presses, other words */
+	CHECK(press(panel, find(panel, Action::Disconnect)->rect, 10030).action == Action::None);
+	panel.layout(measure);
+	CHECK(find(panel, Action::Disconnect)->danger && !find(panel, Action::Usb, 0)->danger);
+	CHECK(textOf(*find(panel, Action::Disconnect)).find("Stick") != std::string::npos);
+	CHECK(press(panel, find(panel, Action::Disconnect)->rect, 10040).action == Action::Disconnect);
+	CHECK(!panel.open());
+
+	/* the window closes: a question, once. The program's end that follows at once is the same
+	 * request; a second one later goes through */
+	CHECK(!panel.mayLeave(20000) && panel.questioned() && !panel.mayLeave(20001));
+	panel.layout(measure);
+	CHECK((panel.noteCells().size() == 2) && (textOf(panel.noteCells().at(0)) == "Disconnect") &&
+	      panel.questioned());
+	CHECK(press(panel, panel.noteCells().at(0).rect, 20100).action == Action::Disconnect);
+	CHECK(!panel.mayLeave(30000));
+	panel.layout(measure);
+	CHECK(press(panel, panel.noteCells().at(1).rect, 30100).action == Action::None);
+	CHECK(!panel.questioned() && !panel.mayLeave(31000) && panel.mayLeave(32000));
+	/* an answer never given asks again the next time */
+	CHECK(panel.tick(31000 + Panel::askMs) && !panel.questioned() && !panel.mayLeave(50000));
+	/* taken away meanwhile: nothing left to ask, and nothing to wait for */
+	state.usbDevices.at(0).on = false;
+	CHECK(panel.setState(state) && !panel.questioned() && panel.mayLeave(50001));
+	return 0;
+}
+
 static int checkPresses()
 {
 	Panel panel;
@@ -816,9 +873,10 @@ int TestSDLPanel(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	for (const auto check : { checkButtonPlace, checkFades, checkDrag, checkRows, checkDevices,
-	                          checkCameras, checkUsb, checkPresses, checkHideAndSide, checkKeys,
-	                          checkFits, checkScroll, checkPhone, checkKept, checkWords })
+	for (const auto check :
+	     { checkButtonPlace, checkFades, checkDrag, checkRows, checkDevices, checkCameras, checkUsb,
+	       checkEject, checkPresses, checkHideAndSide, checkKeys, checkFits, checkScroll,
+	       checkPhone, checkKept, checkWords })
 	{
 		if (const int rc = check())
 			return rc;

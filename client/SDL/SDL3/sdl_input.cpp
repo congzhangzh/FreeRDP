@@ -905,7 +905,7 @@ std::optional<bool> sdlInput::clientKey(const SDL_KeyboardEvent& ev)
 				           masktostr(_hotkeyModmask).c_str(), sdl_scancode_name(_hotkeyDisconnect));
 				if (!keyboard_sync_state())
 					return false;
-				std::ignore = _sdl->abortConnect();
+				std::ignore = _sdl->userLeaves(ev.windowID);
 				return true;
 			}
 			if (ev.scancode == _hotkeyInfo)

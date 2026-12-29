@@ -46,6 +46,7 @@ extern "C"
 		BOOL shared;      /**< the server has it */
 		BOOL allowed;     /**< the user may open it */
 		BOOL media;       /**< a camera or a sound device: a client has other switches for these */
+		BOOL disk;        /**< the server may still hold back what it is to write to it */
 	} UrbdrcDevice;
 
 	/** The interface the client gets when the server opens the USB channel (ChannelConnected,

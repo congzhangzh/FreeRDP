@@ -89,6 +89,7 @@ namespace sdl::usb
 			device->here = true;
 			device->allowed = now.allowed;
 			device->media = now.media;
+			device->disk = now.disk;
 			device->shared = now.shared;
 
 			if (now.shared && !device->waits)
@@ -191,7 +192,8 @@ namespace sdl::usb
 		std::vector<Row> rows;
 		rows.reserve(_devices.size());
 		for (const auto& device : _devices)
-			rows.push_back({ device.name, device.here && device.allowed, device.wanted });
+			rows.push_back(
+			    { device.name, device.here && device.allowed, device.wanted, device.disk });
 		return rows;
 	}
 

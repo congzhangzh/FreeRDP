@@ -41,6 +41,7 @@ namespace sdl::usb
 		bool shared = false;
 		bool allowed = true; /**< the user may open it */
 		bool media = false;  /**< a camera or a sound device: it has a switch of its own */
+		bool disk = false;
 	};
 
 	/** What the channel is to do */
@@ -71,6 +72,7 @@ namespace sdl::usb
 		std::string name;
 		bool here = false; /**< plugged in, and the user may open it */
 		bool on = false;
+		bool disk = false;
 	};
 
 	class Model
@@ -110,6 +112,7 @@ namespace sdl::usb
 			bool here = false;
 			bool allowed = false;
 			bool media = false;
+			bool disk = false;
 			bool shared = false;
 			bool wanted = false;
 			bool waits = false; /**< a command is on its way */
