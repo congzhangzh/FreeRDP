@@ -17,7 +17,9 @@
  * limitations under the License.
  */
 
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <tuple>
 
 #include <winpr/assert.h>
@@ -119,10 +121,32 @@ void SdlUsb::switched(UrbdrcClientContext* context, const char* id, BOOL on, UIN
 	self->_sdl->devicesChanged();
 }
 
-bool SdlUsb::live() const
+bool SdlUsb::possible()
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+	/* where the kernel shows none (a container, no USB at all) libusb does not start either */
+	std::error_code ec;
+	return std::filesystem::is_directory("/dev/bus/usb", ec);
+#else
+	return false;
+#endif
+}
+
+void SdlUsb::loaded(bool yes)
 {
 	const std::scoped_lock lock(_mutex);
-	return _live;
+	_loaded = yes;
+}
+
+sdl::panel::Usb SdlUsb::state() const
+{
+	using sdl::panel::Usb;
+	const std::scoped_lock lock(_mutex);
+	if (_live)
+		return Usb::Listed;
+	if (_context)
+		return Usb::Unlisted;
+	return _loaded ? Usb::Refused : Usb::None;
 }
 
 std::vector<sdl::usb::Row> SdlUsb::rows() const

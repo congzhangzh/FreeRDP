@@ -21,16 +21,18 @@
 
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <freerdp/client/urbdrc.h>
 
+#include "sdl_panel_model.hpp"
 #include "sdl_types.hpp"
 #include "sdl_usb_model.hpp"
 
-/* Between the USB channel and the panel. The channel is loaded in every session, empty when the
- * user named no device; it has its own thread for the slow work, so every function here returns at
- * once. */
+/* Between the USB channel and the panel. Where possible() the channel is loaded in every session,
+ * empty when the user named no device; it has its own thread for the slow work, so every function
+ * here returns at once. */
 class SdlUsb
 {
   public:
@@ -41,8 +43,12 @@ class SdlUsb
 	/** @return false when it is not the USB channel's */
 	[[nodiscard]] bool disconnected(void* iface);
 
-	/** Any thread: it can be switched in this connection */
-	[[nodiscard]] bool live() const;
+	/** This computer's devices can be listed and switched during a session (Linux) */
+	[[nodiscard]] static bool possible();
+	/** The channel is loaded in this connection */
+	void loaded(bool yes);
+	/** Any thread: what the panel says of USB */
+	[[nodiscard]] sdl::panel::Usb state() const;
 	[[nodiscard]] std::vector<sdl::usb::Row> rows() const;
 	[[nodiscard]] size_t closed() const;
 	[[nodiscard]] std::optional<sdl::usb::News> news();
@@ -60,6 +66,7 @@ class SdlUsb
 	mutable std::mutex _mutex;
 	UrbdrcClientContext* _context = nullptr;
 	size_t _channels = 0;
+	bool _loaded = false;
 	bool _live = false; /**< this connection's channel has a list */
 	sdl::usb::Model _model;
 };

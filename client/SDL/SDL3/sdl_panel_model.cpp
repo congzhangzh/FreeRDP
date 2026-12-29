@@ -80,6 +80,9 @@ namespace sdl::panel
 				{ "Microphone", { "麦克风", "マイク", "Microphone" } },
 				{ "From the next connection",
 				  { "下次连接时生效", "次回の接続から", "À la prochaine connexion" } },
+				{ "This server takes no USB devices.",
+				  { "此服务器不接受 USB 设备。", "このサーバーは USB デバイスを受け付けません。",
+				    "Ce serveur n'accepte pas les appareils USB." } },
 				{ "The microphone can't be opened.",
 				  { "无法打开麦克风。", "マイクを開けません。",
 				    "Impossible d'ouvrir le microphone." } },
@@ -272,7 +275,7 @@ namespace sdl::panel
 		const auto values = [](const State& s)
 		{
 			return std::tie(s.lang, s.fullscreen, s.watchOnly, s.allScreens, s.fit, s.canView,
-			                s.live, s.statistics, s.usb, s.usbLive, s.usbClosed, s.camera, s.key,
+			                s.live, s.statistics, s.usb, s.usbState, s.usbClosed, s.camera, s.key,
 			                s.keyboard, s.pointer);
 		};
 		const auto sameDevice = [](const std::optional<Device>& a, const std::optional<Device>& b)
@@ -569,7 +572,8 @@ namespace sdl::panel
 
 		heading("Devices");
 		bool usb = false;
-		for (uint32_t i = 0; _state.usbLive && (i < _state.usbDevices.size()); i++)
+		for (uint32_t i = 0; (_state.usbState == Usb::Listed) && (i < _state.usbDevices.size());
+		     i++)
 		{
 			const auto& what = _state.usbDevices.at(i);
 			if (!what.here)
@@ -581,11 +585,11 @@ namespace sdl::panel
 			whole(std::move(cell),
 			      (what.name.rfind("USB", 0) == 0) ? what.name : ("USB: " + what.name));
 		}
-		if (!usb)
+		if (!usb && (_state.usbState != Usb::None))
 			words(named("USB", onOff(_state.usb), lang));
-		if (!_state.usbLive)
-			grey(panelWord("From the next connection", lang));
-		else if (_state.usbClosed > 0)
+		if (_state.usbState == Usb::Refused)
+			grey(panelWord("This server takes no USB devices.", lang));
+		else if ((_state.usbState == Usb::Listed) && (_state.usbClosed > 0))
 			grey(with(
 			    panelWord("USB: this program may not open {n} of this computer's devices.", lang),
 			    "{n}", std::to_string(_state.usbClosed)));

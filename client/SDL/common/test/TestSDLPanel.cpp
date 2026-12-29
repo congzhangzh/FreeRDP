@@ -436,13 +436,26 @@ static int checkUsb()
 	CHECK(std::any_of(panel.cells().begin(), panel.cells().end(), [](const Cell& cell)
 	                  { return textOf(cell).find("may not open 3 of") != std::string::npos; }));
 	state.usbDevices = { { "Stick", true, false } };
-	state.usbLive = false;
+	state.usbState = sdl::panel::Usb::Refused;
 	lay(panel, state);
 	CHECK(!find(panel, Action::Usb, 0) && says(panel, "USB: Off"));
-	CHECK(says(panel, "From the next connection"));
-	CHECK(
-	    std::any_of(panel.cells().begin(), panel.cells().end(), [](const Cell& cell)
-	                { return !cell.enabled && (textOf(cell).find("next") != std::string::npos); }));
+	CHECK(std::any_of(panel.cells().begin(), panel.cells().end(),
+	                  [](const Cell& cell)
+	                  {
+		                  return !cell.enabled &&
+		                         (textOf(cell).find("This server takes") != std::string::npos);
+	                  }));
+	CHECK(!says(panel, "From the next connection"));
+	/* no list, the user named what is shared; and no USB at all: not a word */
+	state.usbState = sdl::panel::Usb::Unlisted;
+	state.usb = true;
+	lay(panel, state);
+	CHECK(says(panel, "USB: On"));
+	state.usbState = sdl::panel::Usb::None;
+	state.usb = false;
+	lay(panel, state);
+	CHECK(std::none_of(panel.cells().begin(), panel.cells().end(), [](const Cell& cell)
+	                   { return textOf(cell).find("USB") != std::string::npos; }));
 	return 0;
 }
 

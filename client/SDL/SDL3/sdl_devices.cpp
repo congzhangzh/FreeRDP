@@ -86,12 +86,15 @@ bool SdlDevices::load(freerdp* instance)
 	}
 #endif
 #if defined(CHANNEL_URBDRC_CLIENT)
-	if (!freerdp_dynamic_channel_collection_find(settings, URBDRC_CHANNEL_NAME))
+	/* listed and switched during a session on Linux only for now; elsewhere what /usb names */
+	if (!freerdp_dynamic_channel_collection_find(settings, URBDRC_CHANNEL_NAME) &&
+	    SdlUsb::possible())
 	{
 		const char* const params[] = { URBDRC_CHANNEL_NAME, URBDRC_ARG_CHOOSE };
 		if (!freerdp_client_add_dynamic_channel(settings, ARRAYSIZE(params), params))
 			return false;
 	}
+	_usb.loaded(freerdp_dynamic_channel_collection_find(settings, URBDRC_CHANNEL_NAME) != nullptr);
 #endif
 	/* /audio-mode:1: the sound is to stay at the server */
 	const bool elsewhere = freerdp_settings_get_bool(settings, FreeRDP_RemoteConsoleAudio);

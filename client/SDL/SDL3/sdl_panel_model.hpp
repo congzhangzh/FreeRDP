@@ -170,6 +170,15 @@ namespace sdl::panel
 		bool on = false;
 	};
 
+	/** USB in this connection */
+	enum class Usb
+	{
+		Listed,   /**< a switch for each device */
+		Unlisted, /**< the user named what is shared, there is no list */
+		Refused,  /**< the server takes none */
+		None      /**< not used: no word of it */
+	};
+
 	/** The client's state the panel shows */
 	struct State
 	{
@@ -184,8 +193,8 @@ namespace sdl::panel
 		bool statistics = false;
 		std::optional<Device> sound; /**< no row without it */
 		std::optional<Device> microphone;
-		bool usb = false;    /**< shared, for a client that has no list */
-		bool usbLive = true; /**< USB can be switched in this connection */
+		Usb usbState = Usb::Listed;
+		bool usb = false; /**< shared, when no device is listed */
 		std::vector<UsbDevice> usbDevices;
 		size_t usbClosed = 0; /**< so many more this program may not open */
 		bool camera = false;  /**< shared, for a client that has no list */

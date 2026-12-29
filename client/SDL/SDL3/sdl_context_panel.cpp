@@ -60,11 +60,11 @@ bool SdlContext::panelState()
 	state.fit = _partShown || (_view == sdl::hidpi::View::Fit);
 	state.statistics = _overlay.visible();
 	auto& usb = _devices.usb();
-	state.usbLive = usb.live();
+	state.usbState = usb.state();
+	state.usb = state.usbState == sdl::panel::Usb::Unlisted;
 	state.usbClosed = usb.closed();
 	for (auto& row : usb.rows())
 	{
-		state.usb = state.usb || (row.here && row.on);
 		state.usbDevices.push_back({ std::move(row.name), row.here, row.on });
 	}
 	state.cameras = _devices.cameras();
