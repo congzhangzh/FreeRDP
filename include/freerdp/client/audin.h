@@ -33,6 +33,26 @@ extern "C"
 {
 #endif
 
+	/** The microphone's switch during a session: the interface the client gets when the server
+	 * opens the channel (ChannelConnected, AUDIN_DVC_CHANNEL_NAME), until ChannelDisconnected.
+	 * @since version 3.34.0 */
+	typedef struct s_AudinClientContext AudinClientContext;
+	struct s_AudinClientContext
+	{
+		void* handle; /**< the channel's own */
+		void* custom; /**< the client's own */
+
+		/** Off: the device is closed at once and nothing more is sent, the server keeps its
+		 * microphone, which is silent. On (as a session starts): the device is opened when the
+		 * server records, now if it does already. Any thread, not from Recording.
+		 * @return CHANNEL_RC_OK, or an error when the device does not open: it is off then */
+		WINPR_ATTR_NODISCARD UINT (*Switch)(AudinClientContext* context, BOOL on);
+
+		/** Set by the client, may be nullptr: the device was opened (it records) or closed. The
+		 * channel's thread, or Switch's: it must not wait for a thread that calls Switch */
+		void (*Recording)(AudinClientContext* context, BOOL recording);
+	};
+
 	/**
 	 * Subsystem Interface
 	 */

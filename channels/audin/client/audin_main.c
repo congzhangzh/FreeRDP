@@ -30,6 +30,7 @@
 
 #include <winpr/crt.h>
 #include <winpr/cmdline.h>
+#include <winpr/synch.h>
 #include <winpr/wlog.h>
 
 #include <freerdp/addin.h>
@@ -100,6 +101,15 @@ typedef struct
 	BOOL initialized;
 	UINT32 version;
 	BOOL connected;
+
+	/* the user's switch */
+	AudinClientContext client;
+	CRITICAL_SECTION lock; /* the device, its format and what follows: the channel's thread and
+	                          the one that calls Switch. Never taken by the device's thread, a
+	                          backend's Close waits for it */
+	volatile BOOL off;
+	BOOL recording;                   /* the device is open */
+	AUDIN_CHANNEL_CALLBACK* recorder; /* the server records: the device is open unless it is off */
 } AUDIN_PLUGIN;
 
 static BOOL audin_process_addin_args(AUDIN_PLUGIN* audin, const ADDIN_ARGV* args);
@@ -181,6 +191,17 @@ static UINT audin_send_incoming_data_pdu(AUDIN_CHANNEL_CALLBACK* callback)
 	return callback->channel->Write(callback->channel, 1, out_data, nullptr);
 }
 
+/* the lock is held */
+static void audin_set_recording(AUDIN_PLUGIN* audin, BOOL recording)
+{
+	WINPR_ASSERT(audin);
+	if (audin->recording == recording)
+		return;
+	audin->recording = recording;
+	IFCALL(audin->client.Recording, &audin->client, recording);
+}
+
+/* the lock is held */
 static UINT audin_close_device(AUDIN_PLUGIN* audin)
 {
 	WINPR_ASSERT(audin);
@@ -195,6 +216,7 @@ static UINT audin_close_device(AUDIN_PLUGIN* audin)
 			return error;
 		}
 	}
+	audin_set_recording(audin, FALSE);
 	return CHANNEL_RC_OK;
 }
 
@@ -226,6 +248,7 @@ static UINT audin_process_formats(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* c
 
 	Stream_Seek_UINT32(s); /* cbSizeFormatsPacket */
 
+	audin->recorder = nullptr;
 	const UINT error2 = audin_close_device(audin);
 	if (error2 != CHANNEL_RC_OK)
 		return error2;
@@ -440,7 +463,7 @@ static UINT audin_receive_wave_data(const AUDIO_FORMAT* format, const BYTE* data
 	if (!audin)
 		return CHANNEL_RC_BAD_CHANNEL_HANDLE;
 
-	if (!audin->attached)
+	if (!audin->attached || audin->off)
 		return CHANNEL_RC_OK;
 
 	const BOOL compatible = audio_format_compatible(format, audin->format);
@@ -470,6 +493,7 @@ static UINT audin_receive_wave_data(const AUDIO_FORMAT* format, const BYTE* data
 	return CHANNEL_RC_OK;
 }
 
+/* the lock is held */
 static BOOL audin_open_device(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* callback)
 {
 	UINT error = ERROR_INTERNAL_ERROR;
@@ -530,7 +554,34 @@ static BOOL audin_open_device(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* callb
 		return FALSE;
 	}
 
+	audin_set_recording(audin, TRUE);
 	return TRUE;
+}
+
+static UINT audin_switch(AudinClientContext* context, BOOL on)
+{
+	WINPR_ASSERT(context);
+	AUDIN_PLUGIN* audin = (AUDIN_PLUGIN*)context->handle;
+	WINPR_ASSERT(audin);
+
+	UINT error = CHANNEL_RC_OK;
+	EnterCriticalSection(&audin->lock);
+	if (!audin->off != !!on)
+	{
+		audin->off = !on;
+		WLog_Print(audin->log, WLOG_INFO, "microphone switched %s", on ? "on" : "off");
+		if (!on)
+			error = audin_close_device(audin);
+		else if (audin->recorder && !audin_open_device(audin, audin->recorder))
+		{
+			audin->off = TRUE;
+			/* what a failed open left behind would refuse the next one */
+			(void)audin_close_device(audin);
+			error = ERROR_OPEN_FAILED;
+		}
+	}
+	LeaveCriticalSection(&audin->lock);
+	return error;
 }
 
 /**
@@ -574,11 +625,13 @@ static UINT audin_process_open(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* call
 	if (error != CHANNEL_RC_OK)
 		return error;
 
-	if (!audin_open_device(audin, callback))
+	/* switched off it is answered the same: the server's microphone is there, and silent */
+	if (!audin->off && !audin_open_device(audin, callback))
 	{
 		audin->format = nullptr;
 		return ERROR_INTERNAL_ERROR;
 	}
+	audin->recorder = callback;
 
 	if ((error = audin_send_format_change_pdu(audin, callback, initialFormat)))
 	{
@@ -655,8 +708,9 @@ static UINT audin_process_format_change(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLB
 		if (error != CHANNEL_RC_OK)
 			return error;
 
-		if (!audin_open_device(audin, callback))
+		if (!audin->off && !audin_open_device(audin, callback))
 		{
+			audin->recorder = nullptr;
 			audin->format = nullptr;
 			return ERROR_INTERNAL_ERROR;
 		}
@@ -693,6 +747,7 @@ static UINT audin_on_data_received(IWTSVirtualChannelCallback* pChannelCallback,
 	Stream_Read_UINT8(data, MessageId);
 	WLog_Print(audin->log, WLOG_DEBUG, "MessageId=0x%02" PRIx8 "", MessageId);
 
+	EnterCriticalSection(&audin->lock);
 	switch (MessageId)
 	{
 		case MSG_SNDIN_VERSION:
@@ -716,6 +771,7 @@ static UINT audin_on_data_received(IWTSVirtualChannelCallback* pChannelCallback,
 			error = ERROR_INVALID_DATA;
 			break;
 	}
+	LeaveCriticalSection(&audin->lock);
 
 	return error;
 }
@@ -736,12 +792,15 @@ static UINT audin_on_close(IWTSVirtualChannelCallback* pChannelCallback)
 	UINT error = CHANNEL_RC_OK;
 	WLog_Print(audin->log, WLOG_TRACE, "...");
 
+	EnterCriticalSection(&audin->lock);
+	audin->recorder = nullptr;
 	(void)audin_close_device(audin);
 
 	audin->format = nullptr;
 	audio_formats_free(callback->formats, callback->formats_count);
 	free(callback);
 	audin->connected = FALSE;
+	LeaveCriticalSection(&audin->lock);
 	return error;
 }
 
@@ -827,6 +886,8 @@ static UINT audin_plugin_initialize(IWTSPlugin* pPlugin, IWTSVirtualChannelManag
 	                                            &audin->listener_callback->iface, &audin->listener);
 
 	audin->initialized = rc == CHANNEL_RC_OK;
+	if (audin->initialized)
+		audin->listener->pInterface = &audin->client;
 	return rc;
 }
 
@@ -871,6 +932,7 @@ static UINT audin_plugin_terminated(IWTSPlugin* pPlugin)
 	free(audin->subsystem);
 	free(audin->device_name);
 	free(audin->listener_callback);
+	DeleteCriticalSection(&audin->lock);
 	free(audin);
 	return CHANNEL_RC_OK;
 }
@@ -1154,6 +1216,14 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE audin_DVCPluginEntry(IDRDYNVC_ENTRY_POINTS* p
 		WLog_ERR(TAG, "calloc failed!");
 		return CHANNEL_RC_NO_MEMORY;
 	}
+
+	if (!InitializeCriticalSectionAndSpinCount(&audin->lock, 4000))
+	{
+		free(audin);
+		return CHANNEL_RC_NO_MEMORY;
+	}
+	audin->client.handle = audin;
+	audin->client.Switch = audin_switch;
 
 	audin->log = WLog_Get(TAG);
 	audin->data = Stream_New(nullptr, 4096);
