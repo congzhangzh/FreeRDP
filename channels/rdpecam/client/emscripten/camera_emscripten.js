@@ -27,8 +27,8 @@
  * The page lists the cameras in Module.freerdpCameras = [{ deviceId, label }] once the user
  * allowed the camera; without a list the browser's default camera is used. The page sets
  * Module.freerdpCameraH264 to what VideoEncoder.isConfigSupported answered (without it a browser
- * with a VideoEncoder is taken to encode H.264). Module.onFreerdpCameraError(e) is called when
- * the browser cannot open or encode a camera. Module.freerdpCameraStats[index] holds the counters
+ * with a VideoEncoder is taken to encode H.264). Module.onFreerdpCameraError(e, index) is called
+ * when the browser cannot open or encode a camera. Module.freerdpCameraStats[index] holds the counters
  * of a running camera for the page's Info and the tests. */
 
 function cam_web_device_count()
@@ -145,7 +145,7 @@ function cam_web_start(index, capture, width, height, fpsNum, fpsDen, bitrate, c
 		if (st.stream)
 			st.stream.getTracks().forEach((t) => t.stop());
 		if (typeof Module.onFreerdpCameraError === "function")
-			Module.onFreerdpCameraError(e);
+			Module.onFreerdpCameraError(e, index);
 	};
 
 	/* hands the queued chunks to the capture thread, one at a time */
