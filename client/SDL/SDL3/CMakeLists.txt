@@ -95,6 +95,10 @@ set(SRCS
     sdl_context.hpp
     sdl_context.cpp
     sdl_context_panel.cpp
+    sdl_usb_model.hpp
+    sdl_usb_model.cpp
+    sdl_usb.hpp
+    sdl_usb.cpp
     sdl_devices.hpp
     sdl_devices.cpp
     sdl_devices_watch.hpp

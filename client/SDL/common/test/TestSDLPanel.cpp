@@ -383,6 +383,69 @@ static int checkCameras()
 	return 0;
 }
 
+/* USB devices: like the cameras, and a question before one that is being written to goes */
+static int checkUsb()
+{
+	Panel panel;
+	auto state = twoScreens();
+	state.usbDevices = { { "Stick", true, false },
+		                 { "Scanner", false, false },
+		                 { "USB Drive", true, false } };
+	panel.toggle(0);
+	lay(panel, state);
+	CHECK(find(panel, Action::Usb, 0)->state == "Off" && !find(panel, Action::Usb, 1));
+	CHECK(says(panel, "USB: Stick") && says(panel, "USB Drive") && !says(panel, "USB: Off"));
+	auto r = press(panel, find(panel, Action::Usb, 0)->rect, 10);
+	CHECK((r.action == Action::Usb) && (r.value == 0) && panel.open());
+	state.usbDevices.at(0).on = true;
+	CHECK(panel.setState(state) && !panel.setState(state));
+	panel.layout(measure);
+	CHECK(find(panel, Action::Usb, 0)->on);
+
+	/* the question closes the open panel; nothing goes without the yes */
+	panel.askWriting(0, 100);
+	CHECK(!panel.open() && panel.questioned());
+	panel.layout(measure);
+	CHECK((panel.noteCells().size() == 2) && panel.noteCells().at(0).on);
+	r = press(panel, panel.noteCells().at(1).rect, 200);
+	CHECK(r.taken && (r.action == Action::None) && !panel.questioned());
+	panel.askWriting(0, 300);
+	panel.layout(measure);
+	r = press(panel, panel.noteCells().at(0).rect, 400);
+	CHECK((r.action == Action::UsbAnyway) && (r.value == 0) && !panel.questioned());
+
+	/* plugged in: the same note as a camera's; gone, or used by now: no question left */
+	state.usbDevices.at(1).here = true;
+	CHECK(panel.setState(state));
+	panel.askUsb(1, 1000);
+	panel.layout(measure);
+	r = press(panel, panel.noteCells().at(0).rect, 1100);
+	CHECK((r.action == Action::Usb) && (r.value == 1));
+	panel.askUsb(1, 1200);
+	state.usbDevices.at(1).here = false;
+	CHECK(panel.setState(state) && !panel.questioned());
+	panel.askUsb(7, 1300);
+	CHECK(!panel.questioned());
+
+	/* what can't be used is said, in grey */
+	panel.toggle(2000);
+	state.usbClosed = 3;
+	state.usbDevices.clear();
+	lay(panel, state);
+	CHECK(says(panel, "USB: Off"));
+	CHECK(std::any_of(panel.cells().begin(), panel.cells().end(), [](const Cell& cell)
+	                  { return textOf(cell).find("may not open 3 of") != std::string::npos; }));
+	state.usbDevices = { { "Stick", true, false } };
+	state.usbLive = false;
+	lay(panel, state);
+	CHECK(!find(panel, Action::Usb, 0) && says(panel, "USB: Off"));
+	CHECK(says(panel, "From the next connection"));
+	CHECK(
+	    std::any_of(panel.cells().begin(), panel.cells().end(), [](const Cell& cell)
+	                { return !cell.enabled && (textOf(cell).find("next") != std::string::npos); }));
+	return 0;
+}
+
 static int checkPresses()
 {
 	Panel panel;
@@ -706,6 +769,11 @@ static int checkWords()
 	                             "Right",
 	                             "Left",
 	                             "Hide the button",
+	                             "{device} is still being written to. Take it away anyway?",
+	                             "Take it away",
+	                             "{device} can't be opened.",
+	                             "The remote computer doesn't take {device}.",
+	                             "USB: this program may not open {n} of this computer's devices.",
 	                             "Key: {key}",
 	                             "The button is hidden. {key} opens this panel." })
 	{
@@ -714,7 +782,7 @@ static int checkWords()
 		{
 			const auto other = panelWord(english, lang);
 			CHECK(!other.empty() && (other != english));
-			for (const char* mark : { "{n}", "{key}" })
+			for (const char* mark : { "{n}", "{key}", "{device}" })
 				CHECK((other.find(mark) == std::string::npos) ==
 				      (std::string(english).find(mark) == std::string::npos));
 		}
@@ -736,8 +804,8 @@ int TestSDLPanel(int argc, char* argv[])
 	(void)argc;
 	(void)argv;
 	for (const auto check : { checkButtonPlace, checkFades, checkDrag, checkRows, checkDevices,
-	                          checkCameras, checkPresses, checkHideAndSide, checkKeys, checkFits,
-	                          checkScroll, checkPhone, checkKept, checkWords })
+	                          checkCameras, checkUsb, checkPresses, checkHideAndSide, checkKeys,
+	                          checkFits, checkScroll, checkPhone, checkKept, checkWords })
 	{
 		if (const int rc = check())
 			return rc;

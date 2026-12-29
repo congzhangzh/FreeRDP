@@ -37,6 +37,7 @@
 #include "sdl_devices_watch.hpp"
 #include "sdl_panel_model.hpp"
 #include "sdl_types.hpp"
+#include "sdl_usb.hpp"
 
 /* What the panel's switches turn. The channels of what the user did not choose are loaded too, but
  * switched off, and the login still says that this client has no sound or no microphone: a server
@@ -44,8 +45,8 @@
  * one that offers the channel anyway (the shadow server) can be switched on at once. A switch
  * keeps its place over a reconnect. The camera channel is loaded in the same way and offers what is
  * switched on; a camera pulled out leaves the server and comes back by itself when it is plugged in
- * again. A microphone the system wants to ask its user about (the Mac) stays off until the answer.
- * Where there is no panel nothing of this happens. */
+ * again. The USB channel is the same, see SdlUsb. A microphone the system wants to ask its user
+ * about (the Mac) stays off until the answer. Where there is no panel nothing of this happens. */
 class SdlDevices
 {
   public:
@@ -84,6 +85,8 @@ class SdlDevices
 	/** SDL's thread: what was plugged in or pulled out since the last time.
 	 * @return the place of a new camera */
 	[[nodiscard]] std::optional<size_t> lookForCameras();
+
+	[[nodiscard]] SdlUsb& usb();
 
   private:
 	static void soundOffered(RdpsndClientContext* context);
@@ -134,4 +137,6 @@ class SdlDevices
 	std::atomic<uint64_t> _nodes = 0; /**< the video devices as last seen */
 	std::atomic<unsigned> _looks = 0; /**< how often they are still to be listed */
 	std::atomic<bool> _nodesChanged = false;
+
+	SdlUsb _usb;
 };

@@ -21,9 +21,6 @@
 #include <string>
 #include <utility>
 
-#include <freerdp/channels/urbdrc.h>
-#include <freerdp/client/channels.h>
-
 #include "sdl_context.hpp"
 #include "sdl_utils.hpp"
 
@@ -62,7 +59,14 @@ bool SdlContext::panelState()
 	state.watchOnly = freerdp_settings_get_bool(settings, FreeRDP_SuspendInput);
 	state.fit = _partShown || (_view == sdl::hidpi::View::Fit);
 	state.statistics = _overlay.visible();
-	state.usb = freerdp_dynamic_channel_collection_find(settings, URBDRC_CHANNEL_NAME) != nullptr;
+	auto& usb = _devices.usb();
+	state.usbLive = usb.live();
+	state.usbClosed = usb.closed();
+	for (auto& row : usb.rows())
+	{
+		state.usb = state.usb || (row.here && row.on);
+		state.usbDevices.push_back({ std::move(row.name), row.here, row.on });
+	}
 	state.cameras = _devices.cameras();
 	state.sound = _devices.state(SdlDevices::Kind::Sound);
 	state.microphone = _devices.state(SdlDevices::Kind::Microphone);
@@ -189,6 +193,11 @@ bool SdlContext::panelSettle(const Panel::Result& result)
 		case Action::Camera:
 			if (!_devices.toggleCamera(result.value))
 				WLog_Print(_log, WLOG_WARN, "panel: the camera could not be switched");
+			topBarRedraw();
+			break;
+		case Action::Usb:
+		case Action::UsbAnyway:
+			_devices.usb().toggle(result.value, result.action == Action::UsbAnyway);
 			topBarRedraw();
 			break;
 		default:
@@ -347,13 +356,57 @@ void SdlContext::panelTick()
 	if (const auto allowed = _devices.microphoneAnswered(); allowed && !*allowed)
 		topBarNote(sdl::panel::panelWord("The microphone can't be opened.", _barLang));
 	const auto plugged = devices ? _devices.lookForCameras() : std::nullopt;
-	const bool other = (_panel->open() || devices) && panelState();
+	/* one question after the other */
+	const auto usb = _panel->questioned() ? std::nullopt : _devices.usb().news();
+	const bool other = (_panel->open() || devices || usb) && panelState();
 	if (plugged)
 	{
 		WLog_Print(_log, WLOG_INFO, "panel: a camera was plugged in");
 		_panel->askCamera(static_cast<uint32_t>(*plugged), SDL_GetTicks());
 	}
-	if (other || changed || plugged)
+	if (usb)
+		panelNews(*usb);
+	if (other || changed || plugged || usb)
 		topBarRedraw();
 	topBarSchedule();
+}
+
+void SdlContext::panelNews(const sdl::usb::News& news)
+{
+	using Kind = sdl::usb::News::Kind;
+	const auto now = SDL_GetTicks();
+	const auto place = static_cast<uint32_t>(news.place);
+	const auto say = [&](const char* words)
+	{
+		auto text = sdl::panel::panelWord(words, _barLang);
+		const std::string mark = "{device}";
+		const auto at = text.find(mark);
+		if (at != std::string::npos)
+			text.replace(at, mark.size(), news.name);
+		topBarNote(text);
+	};
+	switch (news.kind)
+	{
+		case Kind::Fresh:
+			WLog_Print(_log, WLOG_INFO, "panel: a USB device was plugged in");
+			_panel->askUsb(place, now);
+			break;
+		case Kind::Busy:
+		{
+			WLog_Print(_log, WLOG_INFO, "panel: the USB device is still being written to");
+			_panel->askWriting(place, now);
+			Panel::Result result;
+			result.redraw = true;
+			std::ignore = panelSettle(result);
+			break;
+		}
+		case Kind::Failed:
+			say("{device} can't be opened.");
+			break;
+		case Kind::Refused:
+			say("The remote computer doesn't take {device}.");
+			break;
+		default:
+			break;
+	}
 }

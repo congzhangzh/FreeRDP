@@ -23,6 +23,7 @@
 #include <freerdp/channels/audin.h>
 #include <freerdp/channels/rdpecam.h>
 #include <freerdp/channels/rdpsnd.h>
+#include <freerdp/channels/urbdrc.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/client/cmdline.h>
 
@@ -34,7 +35,7 @@ namespace
 	constexpr Uint32 cameraLookMs = 500;
 } // namespace
 
-SdlDevices::SdlDevices(SdlContext* sdl) : _sdl(sdl)
+SdlDevices::SdlDevices(SdlContext* sdl) : _sdl(sdl), _usb(sdl)
 {
 }
 
@@ -80,6 +81,14 @@ bool SdlDevices::load(freerdp* instance)
 	if (!freerdp_dynamic_channel_collection_find(settings, RDPECAM_CHANNEL_NAME))
 	{
 		const char* const params[] = { RDPECAM_CHANNEL_NAME };
+		if (!freerdp_client_add_dynamic_channel(settings, ARRAYSIZE(params), params))
+			return false;
+	}
+#endif
+#if defined(CHANNEL_URBDRC_CLIENT)
+	if (!freerdp_dynamic_channel_collection_find(settings, URBDRC_CHANNEL_NAME))
+	{
+		const char* const params[] = { URBDRC_CHANNEL_NAME, URBDRC_ARG_CHOOSE };
 		if (!freerdp_client_add_dynamic_channel(settings, ARRAYSIZE(params), params))
 			return false;
 	}
@@ -130,6 +139,12 @@ void SdlDevices::connected(const char* name, void* iface)
 		camera->Ready = camerasReady;
 		return;
 	}
+	/* a server writes it in capitals */
+	if (_stricmp(name, URBDRC_DVC_CHANNEL_NAME) == 0)
+	{
+		_usb.connected(static_cast<UrbdrcClientContext*>(iface));
+		return;
+	}
 	const std::scoped_lock lock(_mutex);
 	if ((strcmp(name, RDPSND_CHANNEL_NAME) == 0) || (strcmp(name, RDPSND_DVC_CHANNEL_NAME) == 0))
 	{
@@ -162,7 +177,7 @@ void SdlDevices::connected(const char* name, void* iface)
 
 void SdlDevices::disconnected(void* iface)
 {
-	if (!iface)
+	if (!iface || _usb.disconnected(iface))
 		return;
 	{
 		const std::scoped_lock lock(_cameraMutex);
@@ -373,6 +388,11 @@ std::optional<size_t> SdlDevices::lookForCameras()
 		return std::nullopt;
 	const std::scoped_lock lock(_cameraMutex);
 	return _camera ? readCameras(false) : std::nullopt;
+}
+
+SdlUsb& SdlDevices::usb()
+{
+	return _usb;
 }
 
 std::vector<sdl::panel::Camera> SdlDevices::cameras()

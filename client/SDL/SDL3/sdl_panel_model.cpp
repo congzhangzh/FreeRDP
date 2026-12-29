@@ -89,6 +89,24 @@ namespace sdl::panel
 				  { "已插入 {device}。要在远程桌面中使用吗？",
 				    "{device} が接続されました。リモートデスクトップで使いますか？",
 				    "{device} est branché. L'utiliser sur le bureau distant ?" } },
+				{ "{device} is still being written to. Take it away anyway?",
+				  { "{device} 仍在写入数据。仍要移除吗？",
+				    "{device} に書き込み中です。それでも取り外しますか？",
+				    "Écriture en cours sur {device}. Le retirer quand même ?" } },
+				{ "Take it away", { "移除", "取り外す", "Retirer" } },
+				{ "{device} can't be opened.",
+				  { "无法打开 {device}。", "{device} を開けません。",
+				    "Impossible d'ouvrir {device}." } },
+				{ "The remote computer doesn't take {device}.",
+				  { "远程计算机不接受 {device}。",
+				    "リモートコンピューターは {device} を受け付けません。",
+				    "L'ordinateur distant n'accepte pas {device}." } },
+				{ "USB: this program may not open {n} of this computer's devices.",
+				  { "USB：此程序无权打开本机的 {n} 个设备。",
+				    "USB：このプログラムには、このコンピューターのデバイス {n} "
+				    "台を開く権限がありません。",
+				    "USB : ce programme n'a pas le droit d'ouvrir {n} appareil(s) de cet "
+				    "ordinateur." } },
 				{ "Use", { "使用", "使う", "Utiliser" } },
 				{ "Not now", { "暂不", "今はしない", "Pas maintenant" } },
 				{ "On", { "开", "オン", "Activé" } },
@@ -254,37 +272,51 @@ namespace sdl::panel
 		const auto values = [](const State& s)
 		{
 			return std::tie(s.lang, s.fullscreen, s.watchOnly, s.allScreens, s.fit, s.canView,
-			                s.live, s.statistics, s.usb, s.camera, s.key, s.keyboard, s.pointer);
+			                s.live, s.statistics, s.usb, s.usbLive, s.usbClosed, s.camera, s.key,
+			                s.keyboard, s.pointer);
 		};
 		const auto sameDevice = [](const std::optional<Device>& a, const std::optional<Device>& b)
 		{
 			return (a.has_value() == b.has_value()) &&
 			       (!a || ((a->on == b->on) && (a->live == b->live) && (a->used == b->used)));
 		};
-		const bool same = (values(state) == values(_state)) &&
-		                  sameDevice(state.sound, _state.sound) &&
-		                  sameDevice(state.microphone, _state.microphone) &&
-		                  std::equal(state.cameras.begin(), state.cameras.end(),
-		                             _state.cameras.begin(), _state.cameras.end(),
-		                             [](const Camera& a, const Camera& b)
-		                             {
-			                             return (a.name == b.name) && (a.here == b.here) &&
-			                                    (a.on == b.on) && (a.used == b.used);
-		                             }) &&
-		                  std::equal(state.screens.begin(), state.screens.end(),
-		                             _state.screens.begin(), _state.screens.end(),
-		                             [](const Screen& a, const Screen& b)
-		                             {
-			                             return (a.number == b.number) && (a.shown == b.shown) &&
-			                                    (a.enabled == b.enabled);
-		                             });
+		const bool same =
+		    (values(state) == values(_state)) && sameDevice(state.sound, _state.sound) &&
+		    sameDevice(state.microphone, _state.microphone) &&
+		    std::equal(state.cameras.begin(), state.cameras.end(), _state.cameras.begin(),
+		               _state.cameras.end(),
+		               [](const Camera& a, const Camera& b)
+		               {
+			               return (a.name == b.name) && (a.here == b.here) && (a.on == b.on) &&
+			                      (a.used == b.used);
+		               }) &&
+		    std::equal(state.usbDevices.begin(), state.usbDevices.end(), _state.usbDevices.begin(),
+		               _state.usbDevices.end(), [](const UsbDevice& a, const UsbDevice& b)
+		               { return (a.name == b.name) && (a.here == b.here) && (a.on == b.on); }) &&
+		    std::equal(state.screens.begin(), state.screens.end(), _state.screens.begin(),
+		               _state.screens.end(),
+		               [](const Screen& a, const Screen& b)
+		               {
+			               return (a.number == b.number) && (a.shown == b.shown) &&
+			                      (a.enabled == b.enabled);
+		               });
 		_state = std::move(state);
 		/* pulled out again, or switched on in the panel: nothing to ask */
-		if (_noteCamera &&
-		    ((*_noteCamera >= _state.cameras.size()) || !_state.cameras.at(*_noteCamera).here ||
-		     _state.cameras.at(*_noteCamera).on))
+		if (_noteAsks && !stillAsks())
 			note({}, 0);
 		return !same;
+	}
+
+	bool Panel::stillAsks() const
+	{
+		const auto [action, place] = *_noteAsks;
+		if (action == Action::Camera)
+			return (place < _state.cameras.size()) && _state.cameras.at(place).here &&
+			       !_state.cameras.at(place).on;
+		if (place >= _state.usbDevices.size())
+			return false;
+		const auto& device = _state.usbDevices.at(place);
+		return device.here && ((action == Action::UsbAnyway) || !device.on);
 	}
 
 	void Panel::placeButton()
@@ -310,7 +342,7 @@ namespace sdl::panel
 		if (_note.empty())
 			return;
 		float room = _frame.width - _frame.left - _frame.right - (2.0F * points(gap));
-		if (_noteCamera)
+		if (_noteAsks)
 			room = std::min(room, points(_frame.touch ? panelTouch : panelWidth));
 		const float inner = room - (2.0F * points(cellPad));
 		_noteLines = topbar::wrapped(_note, inner, measure);
@@ -321,7 +353,7 @@ namespace sdl::panel
 		const float h = (static_cast<float>(_noteLines.size()) * points(lineHeight)) + points(gap);
 		_noteRect = { _frame.left + points(gap) + std::floor((room - w) / 2.0F),
 			          _frame.top + points(gap), w, h };
-		if (!_noteCamera)
+		if (!_noteAsks)
 			return;
 
 		/* beside the button, its two answers under the words */
@@ -337,13 +369,16 @@ namespace sdl::panel
 			          room, high };
 		const float part = std::floor((room - (3.0F * between)) / 2.0F);
 		float at = _noteRect.x + between;
+		const auto [yes, place] = *_noteAsks;
 		for (const auto& [action, text] :
-		     { std::make_pair(Action::Camera, "Use"), std::make_pair(Action::NotNow, "Not now") })
+		     { std::make_pair(yes, (yes == Action::UsbAnyway) ? "Take it away" : "Use"),
+		       std::make_pair(Action::NotNow, "Not now") })
 		{
 			Cell cell;
 			cell.kind = Kind::Press;
 			cell.action = action;
-			cell.value = *_noteCamera;
+			cell.value = place;
+			cell.on = action == yes;
 			cell.lines = { panelWord(text, _state.lang) };
 			cell.rect = { at, _noteRect.y + h, part, row };
 			_noteCells.push_back(std::move(cell));
@@ -400,6 +435,13 @@ namespace sdl::panel
 			whole(std::move(cell), panelWord(text, lang));
 		};
 		const auto words = [&](const std::string& text) { whole(Cell{}, text); };
+		/* what this server or computer can't do */
+		const auto grey = [&](const std::string& text)
+		{
+			Cell cell;
+			cell.enabled = false;
+			whole(std::move(cell), text);
+		};
 		using Choice = std::pair<Cell, std::string>;
 		/* side by side in equal parts, under each other when a text does not fit its part */
 		const auto pairOf = [&](const std::vector<Choice>& list)
@@ -516,7 +558,7 @@ namespace sdl::panel
 			cell.state = onOff(what->on);
 			whole(std::move(cell), panelWord(name, lang));
 			if (!what->live && !what->on)
-				words(panelWord("From the next connection", lang));
+				grey(panelWord("From the next connection", lang));
 		};
 		if (_state.sound || _state.microphone)
 		{
@@ -526,7 +568,27 @@ namespace sdl::panel
 		}
 
 		heading("Devices");
-		words(named("USB", onOff(_state.usb), lang));
+		bool usb = false;
+		for (uint32_t i = 0; _state.usbLive && (i < _state.usbDevices.size()); i++)
+		{
+			const auto& what = _state.usbDevices.at(i);
+			if (!what.here)
+				continue;
+			usb = true;
+			auto cell = pressed(Action::Usb, i, what.on);
+			cell.state = onOff(what.on);
+			/* many are called "USB …" themselves */
+			whole(std::move(cell),
+			      (what.name.rfind("USB", 0) == 0) ? what.name : ("USB: " + what.name));
+		}
+		if (!usb)
+			words(named("USB", onOff(_state.usb), lang));
+		if (!_state.usbLive)
+			grey(panelWord("From the next connection", lang));
+		else if (_state.usbClosed > 0)
+			grey(with(
+			    panelWord("USB: this program may not open {n} of this computer's devices.", lang),
+			    "{n}", std::to_string(_state.usbClosed)));
 		bool camera = false;
 		for (uint32_t i = 0; i < _state.cameras.size(); i++)
 		{
@@ -608,7 +670,7 @@ namespace sdl::panel
 
 	bool Panel::covers(float x, float y) const
 	{
-		return _open || _grip || onButton(x, y) || (_noteCamera && _noteRect.contains(x, y));
+		return _open || _grip || onButton(x, y) || (_noteAsks && _noteRect.contains(x, y));
 	}
 
 	std::optional<size_t> Panel::hit(float x, float y) const
@@ -638,7 +700,7 @@ namespace sdl::panel
 	void Panel::open(uint64_t now, bool byKey)
 	{
 		_open = true;
-		if (_noteCamera)
+		if (_noteAsks)
 			note({}, now);
 		_scroll = 0.0F;
 		_hover.reset();
@@ -728,7 +790,7 @@ namespace sdl::panel
 			bright(now);
 			return result;
 		}
-		if (!_open && _noteCamera && _noteRect.contains(x, y))
+		if (!_open && _noteAsks && _noteRect.contains(x, y))
 		{
 			result.taken = true;
 			const auto pressed =
@@ -737,7 +799,7 @@ namespace sdl::panel
 			if (pressed == _noteCells.end())
 				return result;
 			result.redraw = true;
-			if (pressed->action == Action::Camera)
+			if (pressed->action != Action::NotNow)
 			{
 				result.action = pressed->action;
 				result.value = pressed->value;
@@ -881,7 +943,7 @@ namespace sdl::panel
 	{
 		_note = std::move(text);
 		_noteFor = forMs;
-		_noteCamera.reset();
+		_noteAsks.reset();
 		_noteCells.clear();
 		_noteAt = now;
 		if (_note.empty())
@@ -890,13 +952,37 @@ namespace sdl::panel
 
 	void Panel::askCamera(uint32_t place, uint64_t now)
 	{
-		if (_open || (place >= _state.cameras.size()))
+		if (!_open && (place < _state.cameras.size()))
+			ask("{device} is plugged in. Use it on the remote desktop?",
+			    _state.cameras.at(place).name, { Action::Camera, place }, now);
+	}
+
+	void Panel::askUsb(uint32_t place, uint64_t now)
+	{
+		if (!_open && (place < _state.usbDevices.size()))
+			ask("{device} is plugged in. Use it on the remote desktop?",
+			    _state.usbDevices.at(place).name, { Action::Usb, place }, now);
+	}
+
+	void Panel::askWriting(uint32_t place, uint64_t now)
+	{
+		if (place >= _state.usbDevices.size())
 			return;
-		note(with(panelWord("{device} is plugged in. Use it on the remote desktop?", _state.lang),
-		          "{device}", _state.cameras.at(place).name),
-		     now, askMs);
-		_noteCamera = place;
+		close(now);
+		ask("{device} is still being written to. Take it away anyway?",
+		    _state.usbDevices.at(place).name, { Action::UsbAnyway, place }, now);
+	}
+
+	void Panel::ask(const char* question, const std::string& device, Id yes, uint64_t now)
+	{
+		note(with(panelWord(question, _state.lang), "{device}", device), now, askMs);
+		_noteAsks = yes;
 		bright(now);
+	}
+
+	bool Panel::questioned() const
+	{
+		return _noteAsks.has_value();
 	}
 
 	const std::vector<Cell>& Panel::noteCells() const

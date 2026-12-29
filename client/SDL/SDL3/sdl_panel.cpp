@@ -305,6 +305,8 @@ void SdlPanelPainter::drawCells(const sdl::panel::Panel& panel, const Colours& c
 		}
 		else if (cell.kind != Kind::Words)
 			colour = colours.heading;
+		else if (!cell.enabled)
+			colour = colours.grey;
 
 		float y = r.y + std::floor((r.h - (static_cast<float>(cell.lines.size()) * line)) / 2.0F);
 		if (!cell.state.empty())
@@ -344,10 +346,9 @@ void SdlPanelPainter::drawNote(const sdl::panel::Panel& panel, const Colours& co
 	for (const auto& cell : panel.noteCells())
 	{
 		const auto& at = cell.rect;
-		const bool use = cell.action == sdl::panel::Action::Camera;
-		round(at, cellCorner * _scale, use ? colours.chosen : colours.cell);
+		round(at, cellCorner * _scale, cell.on ? colours.chosen : colours.cell);
 		write(cell.lines.front(), at.x + ((at.w - measure(cell.lines.front())) / 2.0F),
-		      at.y + ((at.h - line) / 2.0F), use ? colours.onColour : colours.text);
+		      at.y + ((at.h - line) / 2.0F), cell.on ? colours.onColour : colours.text);
 	}
 }
 

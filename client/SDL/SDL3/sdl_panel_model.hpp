@@ -110,6 +110,8 @@ namespace sdl::panel
 		Sound,      /**< on <-> off */
 		Microphone, /**< on <-> off */
 		Camera,     /**< Cell::value: its place in State::cameras; on <-> off */
+		Usb,        /**< Cell::value: its place in State::usbDevices; on <-> off */
+		UsbAnyway,  /**< the same, though it is being written to */
 		NotNow,     /**< the question is put away */
 		Side,       /**< Cell::value: 0 = right, 1 = left */
 		Hide
@@ -160,6 +162,14 @@ namespace sdl::panel
 		bool used = false; /**< it records */
 	};
 
+	/** A USB device of this computer; it keeps its place too */
+	struct UsbDevice
+	{
+		std::string name;
+		bool here = true; /**< plugged in, and the user may open it */
+		bool on = false;
+	};
+
 	/** The client's state the panel shows */
 	struct State
 	{
@@ -174,8 +184,11 @@ namespace sdl::panel
 		bool statistics = false;
 		std::optional<Device> sound; /**< no row without it */
 		std::optional<Device> microphone;
-		bool usb = false;
-		bool camera = false; /**< shared, for a client that has no list */
+		bool usb = false;    /**< shared, for a client that has no list */
+		bool usbLive = true; /**< USB can be switched in this connection */
+		std::vector<UsbDevice> usbDevices;
+		size_t usbClosed = 0; /**< so many more this program may not open */
+		bool camera = false;  /**< shared, for a client that has no list */
 		std::vector<Camera> cameras;
 		std::string key; /**< "Ctrl+Alt+0", empty when it is switched off */
 		bool keyboard = false;
@@ -248,6 +261,13 @@ namespace sdl::panel
 		/** A camera was plugged in: a note beside the button, "Use" gives Action::Camera with its
 		 * place. The open panel has its row already: no question there */
 		void askCamera(uint32_t place, uint64_t now);
+		/** The same for a USB device: Action::Usb */
+		void askUsb(uint32_t place, uint64_t now);
+		/** It is being written to: Action::UsbAnyway takes it away all the same. The open panel
+		 * closes for the question */
+		void askWriting(uint32_t place, uint64_t now);
+		/** The note is a question that was not answered yet */
+		[[nodiscard]] bool questioned() const;
 		[[nodiscard]] const std::vector<Cell>& noteCells() const;
 		[[nodiscard]] const std::vector<std::string>& noteLines() const;
 		[[nodiscard]] Rect noteRect() const;
@@ -284,6 +304,8 @@ namespace sdl::panel
 		using Id = std::pair<Action, uint32_t>;
 
 		void open(uint64_t now, bool byKey);
+		void ask(const char* question, const std::string& device, Id yes, uint64_t now);
+		[[nodiscard]] bool stillAsks() const;
 		void bright(uint64_t now);
 		void placeButton();
 		void placeNote(const Measure& measure);
@@ -323,8 +345,8 @@ namespace sdl::panel
 		std::optional<uint64_t> _noteAt;
 		Rect _noteRect;
 		std::vector<std::string> _noteLines;
-		std::optional<uint32_t> _noteCamera; /**< the note asks about this one */
-		std::vector<Cell> _noteCells;        /**< its two buttons */
+		std::optional<Id> _noteAsks;  /**< the note's question: what a yes does */
+		std::vector<Cell> _noteCells; /**< its two buttons */
 	};
 
 	/** The panel's language for the computer's ("zh", "ja", "fr" of a locale), else English */

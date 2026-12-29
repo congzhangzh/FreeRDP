@@ -804,6 +804,7 @@ class SdlContext
 	[[nodiscard]] bool panelFinger(const SDL_TouchFingerEvent& ev, float x, float y);
 	void panelLeave();
 	void panelTick();
+	void panelNews(const sdl::usb::News& news);
 
 	/* the line of a lost connection, in every window */
 	std::unique_ptr<sdl::lost::Line> _lost;
