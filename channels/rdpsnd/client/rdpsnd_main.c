@@ -120,7 +120,16 @@ struct rdpsnd_plugin
 	BOOL firstFlagReceived;
 	UINT32 totalLength;
 	BOOL connected;
+
+	/* the user's switch */
+	RdpsndClientContext* client;
+	volatile BOOL off;
+	BOOL noneTaken;  /* the server was told of no format because it was off */
+	BOOL volumeTold; /* the server set one */
 };
+
+/* In the queue: the switch was turned, no PDU */
+#define RDPSND_QUEUE_SWITCH 1
 
 WINPR_ATTR_NODISCARD
 static DWORD WINAPI play_thread(LPVOID arg);
@@ -190,6 +199,11 @@ static void rdpsnd_select_supported_audio_formats(rdpsndPlugin* rdpsnd)
 	/* nothing here can play: with no format to send, the server sends no waves, and none is
 	 * confirmed as played */
 	if (rdpsnd->noSound)
+		return;
+
+	/* the same while the user has it switched off */
+	rdpsnd->noneTaken = rdpsnd->off;
+	if (rdpsnd->noneTaken)
 		return;
 
 	size_t compatible = 0;
@@ -345,6 +359,9 @@ static UINT rdpsnd_recv_server_audio_formats_pdu(rdpsndPlugin* rdpsnd, wStream* 
 	if (ret != CHANNEL_RC_OK)
 		goto out_fail;
 
+	if (rdpsnd->client && !rdpsnd->noSound)
+		IFCALL(rdpsnd->client->Offered, rdpsnd->client);
+
 	rdpsnd_select_supported_audio_formats(rdpsnd);
 	WLog_Print(rdpsnd->log, WLOG_DEBUG, "%s Server Audio Formats",
 	           rdpsnd_is_dyn_str(rdpsnd->dynamic));
@@ -446,6 +463,13 @@ static BOOL rdpsnd_ensure_device_is_open(rdpsndPlugin* rdpsnd, UINT16 wFormatNo,
 	if (!rdpsnd)
 		return FALSE;
 	WINPR_ASSERT(format);
+
+	/* switched off: the wave is dropped, the next one after "on" opens the device */
+	if (rdpsnd->off)
+	{
+		rdpsnd->wCurrentFormatNo = wFormatNo;
+		return TRUE;
+	}
 
 	if (!rdpsnd->isOpen || (wFormatNo != rdpsnd->wCurrentFormatNo) ||
 	    rdpsnd->FormatUpdateSinceOpened)
@@ -706,7 +730,8 @@ static UINT rdpsnd_treat_wave(rdpsndPlugin* rdpsnd, wStream* s, size_t size)
 	           "%s Wave: cBlockNo: %" PRIu8 " wTimeStamp: %" PRIu16 ", size: %" PRIuz,
 	           rdpsnd_is_dyn_str(rdpsnd->dynamic), rdpsnd->cBlockNo, rdpsnd->wTimeStamp, size);
 
-	if (rdpsnd->device && rdpsnd->attached && !rdpsnd_detect_overrun(rdpsnd, format, size))
+	if (rdpsnd->device && rdpsnd->attached && rdpsnd->isOpen && !rdpsnd->off &&
+	    !rdpsnd_detect_overrun(rdpsnd, format, size))
 	{
 		wStream* pcmData = StreamPool_Take(rdpsnd->pool, 4096);
 
@@ -849,6 +874,7 @@ static UINT rdpsnd_recv_volume_pdu(rdpsndPlugin* rdpsnd, wStream* s)
 	           rdpsnd_is_dyn_str(rdpsnd->dynamic), dwVolume);
 
 	rdpsnd->volume = dwVolume;
+	rdpsnd->volumeTold = TRUE;
 	rdpsnd->applyVolume = TRUE;
 	rc = rdpsnd_apply_volume(rdpsnd);
 
@@ -924,6 +950,51 @@ static UINT rdpsnd_recv_pdu(rdpsndPlugin* rdpsnd, wStream* s)
 out:
 	Stream_Release(s);
 	return status;
+}
+
+/* The thread that plays: the switch was turned. The device is let go at once; it is opened again
+ * by the next wave, or the server first hears which formats there are. */
+WINPR_ATTR_NODISCARD
+static UINT rdpsnd_follow_switch(rdpsndPlugin* rdpsnd)
+{
+	WINPR_ASSERT(rdpsnd);
+
+	if (rdpsnd->off)
+	{
+		if (rdpsnd->isOpen && rdpsnd->device)
+			IFCALL(rdpsnd->device->Close, rdpsnd->device);
+		rdpsnd->isOpen = FALSE;
+		/* the device forgets it with its stream */
+		rdpsnd->applyVolume = rdpsnd->volumeTold;
+		return CHANNEL_RC_OK;
+	}
+	if (!rdpsnd->noneTaken || !rdpsnd->device)
+		return CHANNEL_RC_OK;
+
+	rdpsnd_select_supported_audio_formats(rdpsnd);
+	const UINT rc = rdpsnd_send_client_audio_formats(rdpsnd);
+	if ((rc != CHANNEL_RC_OK) || (rdpsnd->wVersion < CHANNEL_VERSION_WIN_7))
+		return rc;
+	return rdpsnd_send_quality_mode_pdu(rdpsnd);
+}
+
+WINPR_ATTR_NODISCARD
+static UINT rdpsnd_switch(RdpsndClientContext* context, BOOL on)
+{
+	WINPR_ASSERT(context);
+	rdpsndPlugin* rdpsnd = (rdpsndPlugin*)context->handle;
+	WINPR_ASSERT(rdpsnd);
+
+	if (!rdpsnd->off == !!on)
+		return CHANNEL_RC_OK;
+	rdpsnd->off = !on;
+	WLog_Print(rdpsnd->log, WLOG_INFO, "%s sound switched %s", rdpsnd_is_dyn_str(rdpsnd->dynamic),
+	           on ? "on" : "off");
+	/* without a thread that plays (synchronous channels) the waves are only dropped */
+	if (rdpsnd->queue &&
+	    !MessageQueue_Post(rdpsnd->queue, nullptr, RDPSND_QUEUE_SWITCH, nullptr, nullptr))
+		return ERROR_INTERNAL_ERROR;
+	return CHANNEL_RC_OK;
 }
 
 static void rdpsnd_register_device_plugin(rdpsndPlugin* rdpsnd, rdpsndDevicePlugin* device)
@@ -1670,7 +1741,9 @@ static DWORD WINAPI play_thread(LPVOID arg)
 			EnterCriticalSection(&rdpsnd->asyncLock);
 
 		rc = MessageQueue_Peek(rdpsnd->queue, &message, TRUE);
-		if ((rc > 0) && (message.id != WMQ_QUIT))
+		if ((rc > 0) && (message.id == RDPSND_QUEUE_SWITCH))
+			error = rdpsnd_follow_switch(rdpsnd);
+		else if ((rc > 0) && (message.id != WMQ_QUIT))
 		{
 			s = message.wParam;
 			error = rdpsnd_recv_pdu(rdpsnd, s);
@@ -1714,6 +1787,7 @@ void rdpsnd_virtual_channel_event_terminated(rdpsndPlugin* rdpsnd)
 		audio_formats_free(rdpsnd->fixed_format, 1);
 		free(rdpsnd->subsystem);
 		free(rdpsnd->device_name);
+		free(rdpsnd->client);
 		rdpsnd->InitHandle = nullptr;
 	}
 
@@ -1797,6 +1871,11 @@ static rdpsndPlugin* allocatePlugin(void)
 	rdpsnd->log = WLog_Get("com.freerdp.channels.rdpsnd.client");
 	if (!rdpsnd->log)
 		goto fail;
+	rdpsnd->client = (RdpsndClientContext*)calloc(1, sizeof(RdpsndClientContext));
+	if (!rdpsnd->client)
+		goto fail;
+	rdpsnd->client->handle = rdpsnd;
+	rdpsnd->client->Switch = rdpsnd_switch;
 
 	rdpsnd->attached = TRUE;
 	return rdpsnd;
@@ -1842,8 +1921,8 @@ FREERDP_ENTRY_POINT(BOOL VCAPITYPE rdpsnd_VirtualChannelEntryEx(
 
 	WINPR_ASSERT(rdpsnd->channelEntryPoints.pVirtualChannelInitEx);
 	rc = rdpsnd->channelEntryPoints.pVirtualChannelInitEx(
-	    rdpsnd, nullptr, pInitHandle, &rdpsnd->channelDef, 1, VIRTUAL_CHANNEL_VERSION_WIN2000,
-	    rdpsnd_virtual_channel_init_event_ex);
+	    rdpsnd, rdpsnd->client, pInitHandle, &rdpsnd->channelDef, 1,
+	    VIRTUAL_CHANNEL_VERSION_WIN2000, rdpsnd_virtual_channel_init_event_ex);
 
 	if (CHANNEL_RC_OK != rc)
 	{
@@ -2039,7 +2118,6 @@ static UINT rdpsnd_plugin_terminated(IWTSPlugin* pPlugin)
 				IFCALL(mgr->DestroyListener, mgr, rdpsnd->listener);
 		}
 		free(rdpsnd->listener_callback);
-		free(rdpsnd->iface.pInterface);
 	}
 	rdpsnd_virtual_channel_event_terminated(rdpsnd);
 	return CHANNEL_RC_OK;
@@ -2081,6 +2159,7 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE rdpsnd_DVCPluginEntry(IDRDYNVC_ENTRY_POINTS* 
 		iface->Connected = nullptr;
 		iface->Disconnected = nullptr;
 		iface->Terminated = rdpsnd_plugin_terminated;
+		iface->pInterface = rdpsnd->client;
 
 		rdpsnd->dynamic = TRUE;
 

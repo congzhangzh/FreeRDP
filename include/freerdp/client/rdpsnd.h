@@ -29,6 +29,26 @@ extern "C"
 {
 #endif
 
+	/** The sound's switch during a session: the interface of the static channel and of the
+	 * dynamic one (ChannelConnected, RDPSND_CHANNEL_NAME and RDPSND_DVC_CHANNEL_NAME), until
+	 * ChannelDisconnected. A server uses one of the two.
+	 * @since version 3.34.0 */
+	typedef struct s_RdpsndClientContext RdpsndClientContext;
+	struct s_RdpsndClientContext
+	{
+		void* handle; /**< the channel's own */
+		void* custom; /**< the client's own */
+
+		/** Off: the device is closed and what the server sends is dropped. Off before the server
+		 * offers its formats, the client takes none and the server sends nothing; switched on
+		 * later it tells the server its formats then. On is how a session starts. Any thread. */
+		WINPR_ATTR_NODISCARD UINT (*Switch)(RdpsndClientContext* context, BOOL on);
+
+		/** Set by the client, may be nullptr: the server offered its sound on this channel.
+		 * The channel's thread */
+		void (*Offered)(RdpsndClientContext* context);
+	};
+
 	/**
 	 * Subsystem Interface
 	 */
