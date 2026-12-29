@@ -148,6 +148,20 @@ namespace sdl::ios
 	/** That choice in the running session's saved connection, as rememberScreen */
 	void rememberLens(const std::string& id);
 
+	/** The session's picture in a small window over other apps (Picture in Picture), which iOS
+	 * opens when the user leaves the app and \p window shows a session. sdl_ios_float.mm; all of
+	 * these on the main thread. SDL_EVENT_USER_FLOATING comes when it starts or ended. */
+	void floatReady(SDL_Window* window);
+	[[nodiscard]] bool floating();
+	/** The session's size: the floating window opens in its shape */
+	void floatShape(int width, int height);
+	/** The whole picture, a BGRX one */
+	[[nodiscard]] bool floatPicture(const SDL_Surface* picture);
+	/** The app is in front again */
+	void floatStop();
+	/** The session is over */
+	void floatEnd();
+
 	enum class Answer
 	{
 		None, /* not yet */

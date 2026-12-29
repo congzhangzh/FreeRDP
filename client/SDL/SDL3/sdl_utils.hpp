@@ -81,6 +81,8 @@ enum
 	SDL_EVENT_USER_SCREENS,
 	/* wakes the event loop inside of a paste (sdl_run_while): there is news for the clipboard */
 	SDL_EVENT_USER_CLIPBOARD,
+	/* an iPhone: the floating window (sdl_ios_float.mm) starts or ended */
+	SDL_EVENT_USER_FLOATING,
 	/* a question about a certificate waits, or is over: SdlCertBox::look() */
 	SDL_EVENT_USER_CERT_BOX,
 	SDL_EVENT_USER_CERT_DIALOG,

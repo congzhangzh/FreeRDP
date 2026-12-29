@@ -311,6 +311,9 @@ class SdlContext
 	 *  a phone's app in the background too (its sound goes on). What shows the picture without a
 	 *  window (a floating video) changes this answer, nothing else. */
 	[[nodiscard]] bool pictureWanted() const;
+	/** SDL's thread, on SDL_EVENT_USER_FLOATING: the picture goes to the floating window of a
+	 * phone, or back to the session's own */
+	[[nodiscard]] bool floatingChanged();
 	[[nodiscard]] SdlWindow* getFirstWindow();
 
 	[[nodiscard]] bool addDisplayWindow(SDL_DisplayID id);
@@ -538,6 +541,11 @@ class SdlContext
 	/** A phone's app goes to the background or comes back (sdl_context.cpp) */
 	static bool SDLCALL appInBackground(void* userdata, SDL_Event* event);
 	bool _backgroundWatch = false;
+
+	/** The floating window's next picture: 30 a second at most */
+	[[nodiscard]] bool drawFloating(bool changed);
+	Uint64 _floatTick = 0;
+	bool _floatDue = false;
 
 	WINPR_ATTR_NODISCARD static UINT resetGraphics(RdpgfxClientContext* gfx,
 	                                               const RDPGFX_RESET_GRAPHICS_PDU* resetGraphics);

@@ -330,6 +330,9 @@ SdlContext::~SdlContext()
 		SDL_RemoveEventWatch(keepFullscreenDisplay, this);
 	if (_backgroundWatch)
 		SDL_RemoveEventWatch(appInBackground, this);
+#if defined(SDL_PLATFORM_IOS)
+	sdl::ios::floatEnd();
+#endif
 	/* the channels, freed after us, may still hold the services */
 	if (_context->windowInfoService)
 	{
@@ -997,9 +1000,15 @@ bool SdlContext::createWindows()
 	if (sdl::hidpi::onMobile && !_backgroundWatch)
 	{
 		/* a session starts in front, whatever the last one left */
-		std::ignore = SDL_SetBooleanProperty(SDL_GetGlobalProperties(), appBackgroundProperty, false);
+		std::ignore =
+		    SDL_SetBooleanProperty(SDL_GetGlobalProperties(), appBackgroundProperty, false);
 		_backgroundWatch = SDL_AddEventWatch(appInBackground, this);
 	}
+
+#if defined(SDL_PLATFORM_IOS)
+	if (!_windows.empty())
+		sdl::ios::floatReady(_windows.begin()->second.window());
+#endif
 
 	/* the core data asked for these monitors; a Display Control layout replaces them */
 	if (_sentLayout.empty())
@@ -1641,16 +1650,22 @@ const std::optional<sdl_server_layout::Layout>& SdlContext::serverLayout() const
 bool SDLCALL SdlContext::appInBackground(void* userdata, SDL_Event* event)
 {
 	/* SDL tells only the watches about these: they never come through the event queue */
-	if (!event || ((event->type != SDL_EVENT_DID_ENTER_BACKGROUND) &&
-	               (event->type != SDL_EVENT_WILL_ENTER_FOREGROUND)))
+	if (!event)
+		return true;
+#if defined(SDL_PLATFORM_IOS)
+	/* not at WILL_ENTER_FOREGROUND: iOS doesn't close it yet */
+	if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND)
+		sdl::ios::floatStop();
+#endif
+	if ((event->type != SDL_EVENT_DID_ENTER_BACKGROUND) &&
+	    (event->type != SDL_EVENT_WILL_ENTER_FOREGROUND))
 		return true;
 	const bool background = event->type == SDL_EVENT_DID_ENTER_BACKGROUND;
 	const auto sdl = static_cast<SdlContext*>(userdata);
 	if (!SDL_SetBooleanProperty(SDL_GetGlobalProperties(), appBackgroundProperty, background))
 		WLog_Print(sdl->getWLog(), WLOG_WARN, "SDL_SetBooleanProperty: %s", SDL_GetError());
 	WLog_Print(sdl->getWLog(), WLOG_INFO, "the app is in the %s",
-	           background ? "background: the picture pauses, a sound that plays goes on"
-	                      : "foreground again");
+	           background ? "background: a sound that plays goes on" : "foreground again");
 	return true;
 }
 
@@ -3950,7 +3965,53 @@ bool SdlContext::allWindowsHidden() const
 
 bool SdlContext::pictureWanted() const
 {
+#if defined(SDL_PLATFORM_IOS)
+	if (sdl::ios::floating())
+		return true;
+#endif
 	return !allWindowsHidden();
+}
+
+bool SdlContext::floatingChanged()
+{
+#if defined(SDL_PLATFORM_IOS)
+	if (sdl::ios::floating())
+		return redraw(false) && drawFloating(true);
+	/* a pause first, even of no length: with it the server starts again with a key picture, for a
+	 * decoder iOS took away meanwhile */
+	if (!redraw(true) || !redraw(!pictureWanted()))
+		return false;
+	/* what went to the floating window is missing in the session's own */
+	return allWindowsHidden() || redrawView();
+#else
+	return true;
+#endif
+}
+
+bool SdlContext::drawFloating(bool changed)
+{
+#if defined(SDL_PLATFORM_IOS)
+	static constexpr Uint64 pauseMs = 33;
+	const bool waits = _floatDue;
+	_floatDue = _floatDue || changed;
+	if (!_floatDue)
+		return true;
+	const auto now = SDL_GetTicks();
+	if (now - _floatTick < pauseMs)
+		/* one timer for all that comes meanwhile */
+		return waits || sdl_push_update_after(static_cast<Uint32>(pauseMs - (now - _floatTick)));
+	std::unique_lock lock(_critical);
+	if (!isConnected() || !_primary)
+		return true;
+	_floatTick = now;
+	_floatDue = false;
+	if (!sdl::ios::floatPicture(_primary.get()))
+		WLog_Print(_log, WLOG_DEBUG, "a picture did not reach the floating window");
+	return true;
+#else
+	WINPR_UNUSED(changed);
+	return true;
+#endif
 }
 
 SdlWindow* SdlContext::getFirstWindow()
@@ -5315,6 +5376,23 @@ sdl::hidpi::DrawInput SdlContext::drawInput() const
 
 bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
 {
+#if defined(SDL_PLATFORM_IOS)
+	if (sdl::ios::floating())
+	{
+		if (!drawFloating(!rects.empty()))
+			return false;
+		/* behind the other app nothing of our own is drawn: iOS ends an app that uses the GPU
+		 * there. In front again, while the floating window still closes, the session goes on. */
+		if (allWindowsHidden())
+			return true;
+	}
+	else
+	{
+		std::unique_lock lock(_critical);
+		if (_primary)
+			sdl::ios::floatShape(_primary->w, _primary->h);
+	}
+#endif
 	/* RAIL damage is per-window (_gfxDamage), not in the rects queue: repaint every tick. */
 	if (_rail.enabled())
 	{

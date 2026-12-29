@@ -121,12 +121,12 @@ if(IOS)
   # the language's rules elsewhere ("CMAKE_OBJCXX_COMPILE_OBJECT" missing).
   # the connection list before a session (UIKit too) and its model (plain C++, tested anywhere)
   list(APPEND SRCS sdl_ios.hpp sdl_ios.mm sdl_ios_shell.mm sdl_shell_model.hpp sdl_shell_model.cpp
-       sdl_clip_files.hpp sdl_clip_files.cpp sdl_ios_files.mm sdl_ios_camera.mm
+       sdl_clip_files.hpp sdl_clip_files.cpp sdl_ios_files.mm sdl_ios_camera.mm sdl_ios_float.mm
   )
   # no file clipboard there that SDL or the pasteboard could give us: the app copies files itself
   add_compile_definitions(WITH_SDL_CLIP_FILES)
   set_source_files_properties(
-    sdl_ios.mm sdl_ios_shell.mm sdl_ios_files.mm sdl_ios_camera.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc"
+    sdl_ios.mm sdl_ios_shell.mm sdl_ios_files.mm sdl_ios_camera.mm sdl_ios_float.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc"
   )
   # the screens before a session in SwiftUI (a library, ios/); they see the client through
   # ios/FRDPBridge.h
@@ -242,6 +242,8 @@ if(IOS)
   target_link_libraries(${MODULE_NAME} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,sdl-ios-ui>")
   # the pickers of sdl_ios_files.mm
   target_link_libraries(${MODULE_NAME} PRIVATE "-framework PhotosUI" "-framework UniformTypeIdentifiers")
+  # the floating window of sdl_ios_float.mm
+  target_link_libraries(${MODULE_NAME} PRIVATE "-framework AVKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo")
 endif()
 
 if(APPLE AND NOT IOS)
