@@ -31,6 +31,7 @@
 #include "sdl_hidpi.hpp"
 #include "sdl_input.hpp"
 #include "sdl_context.hpp"
+#include "sdl_server_layout.hpp"
 
 #include <freerdp/log.h>
 #define TAG CLIENT_TAG("sdl.disp")
@@ -254,14 +255,23 @@ bool sdlDispContext::sendLayout(const rdpMonitor* monitors, size_t nmonitors)
 	auto settings = _sdl->context()->settings;
 	WINPR_ASSERT(settings);
 
-	std::vector<DISPLAY_CONTROL_MONITOR_LAYOUT> layouts;
-	layouts.reserve(nmonitors);
-	std::vector<SDL_DisplayID> displays; /* the display of each layout entry */
-	displays.reserve(nmonitors);
-
-	for (size_t i = 0; i < nmonitors; i++)
+	const auto asked = sdl_server_layout::toAsk(
+	    monitors, nmonitors, freerdp_settings_get_bool(settings, FreeRDP_SpanMonitors));
+	if (asked.empty())
 	{
-		auto monitor = &monitors[i];
+		WLog_Print(_sdl->getWLog(), WLOG_DEBUG,
+		           "layout not sent: /span is larger than one monitor may be");
+		return true;
+	}
+
+	std::vector<DISPLAY_CONTROL_MONITOR_LAYOUT> layouts;
+	layouts.reserve(asked.size());
+	std::vector<SDL_DisplayID> displays; /* the display of each layout entry */
+	displays.reserve(asked.size());
+
+	for (const auto& entry : asked)
+	{
+		auto monitor = &entry;
 		DISPLAY_CONTROL_MONITOR_LAYOUT layout = {};
 
 		layout.Flags = (monitor->is_primary ? DISPLAY_CONTROL_MONITOR_PRIMARY : 0);

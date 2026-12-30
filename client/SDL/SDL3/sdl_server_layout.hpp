@@ -236,6 +236,49 @@ namespace sdl_server_layout
 		return useMultimon && !spanMonitors;
 	}
 
+	/** The widest and highest monitor a layout may ask for ([MS-RDPEDISP] 2.2.2.2.1) */
+	inline constexpr int64_t maxMonitorSide = 8192;
+
+	/** @return the monitors to ask the server for (the display control channel). /multimon: each
+	 * of the client's. /span: one, as large as all of them together, as the connect asks for
+	 * (gcc.c sends the size and no monitors); the list made two screens of the one big screen,
+	 * seconds after the connect. The one takes the primary's scale and has no physical size.
+	 * Empty: nothing to ask for, the desktop is larger than one monitor may be and keeps the
+	 * size of the connect. */
+	[[nodiscard]] inline std::vector<rdpMonitor> toAsk(const rdpMonitor* monitors, size_t count,
+	                                                   bool spanMonitors)
+	{
+		std::vector<rdpMonitor> out(monitors, monitors + count);
+		if (!spanMonitors || (count < 2))
+			return out;
+
+		auto one = out.front();
+		int64_t left = one.x;
+		int64_t top = one.y;
+		int64_t right = left;
+		int64_t bottom = top;
+		for (const auto& m : out)
+		{
+			if (m.is_primary)
+				one = m;
+			left = std::min<int64_t>(left, m.x);
+			top = std::min<int64_t>(top, m.y);
+			right = std::max<int64_t>(right, static_cast<int64_t>(m.x) + m.width);
+			bottom = std::max<int64_t>(bottom, static_cast<int64_t>(m.y) + m.height);
+		}
+		if ((right - left > maxMonitorSide) || (bottom - top > maxMonitorSide))
+			return {};
+		one.x = 0;
+		one.y = 0;
+		one.width = static_cast<int32_t>(right - left);
+		one.height = static_cast<int32_t>(bottom - top);
+		one.is_primary = TRUE;
+		one.attributes.physicalWidth = 0;
+		one.attributes.physicalHeight = 0;
+		one.attributes.orientation = 0;
+		return { one };
+	}
+
 	/** @return the windows for a server layout. The plan follows the server only with
 	 * /multimon, a server list, and a list that is not the layout the client sent; each server
 	 * monitor then gets a client screen, primary to primary, the others left to right, and is

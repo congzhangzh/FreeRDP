@@ -577,13 +577,79 @@ static bool checkCloseWindow()
 	return true;
 }
 
+/* what the display control channel asks for: /multimon each monitor, /span one for all of them,
+ * the size the connect asked for (the list made two screens of the one, seconds later) */
+static bool checkAskedMonitors()
+{
+	const auto monitor = [](int32_t x, int32_t y, int32_t w, int32_t h, bool primary, UINT32 scale)
+	{
+		rdpMonitor m = {};
+		m.x = x;
+		m.y = y;
+		m.width = w;
+		m.height = h;
+		m.is_primary = primary ? TRUE : FALSE;
+		m.orig_screen = primary ? 7 : 8;
+		m.attributes.physicalWidth = 600;
+		m.attributes.physicalHeight = 340;
+		m.attributes.desktopScaleFactor = scale;
+		return m;
+	};
+	/* the primary on the right, in both orders of the list */
+	const std::vector<rdpMonitor> right = { monitor(0, 0, 2560, 1440, true, 100),
+		                                    monitor(-2560, 0, 2560, 1600, false, 150) };
+	const std::vector<rdpMonitor> turned = { right[1], right[0] };
+	for (const auto& list : { right, turned })
+	{
+		const auto each = sdl_server_layout::toAsk(list.data(), list.size(), false);
+		CHECK(each.size() == 2);
+		for (size_t i = 0; i < each.size(); i++)
+		{
+			CHECK((each[i].x == list[i].x) && (each[i].y == list[i].y));
+			CHECK((each[i].width == list[i].width) && (each[i].height == list[i].height));
+			CHECK(each[i].is_primary == list[i].is_primary);
+			CHECK(each[i].attributes.physicalWidth == 600);
+		}
+
+		const auto one = sdl_server_layout::toAsk(list.data(), list.size(), true);
+		CHECK(one.size() == 1);
+		CHECK((one[0].x == 0) && (one[0].y == 0));
+		CHECK((one[0].width == 5120) && (one[0].height == 1600));
+		CHECK(one[0].is_primary);
+		CHECK(one[0].orig_screen == 7);
+		CHECK(one[0].attributes.desktopScaleFactor == 100);
+		CHECK((one[0].attributes.physicalWidth == 0) && (one[0].attributes.physicalHeight == 0));
+	}
+
+	/* the other one higher and above: the box, not the sum */
+	const std::vector<rdpMonitor> above = { monitor(0, 0, 1920, 1080, true, 100),
+		                                    monitor(200, -1200, 1600, 1200, false, 100) };
+	const auto box = sdl_server_layout::toAsk(above.data(), above.size(), true);
+	CHECK(box.size() == 1);
+	CHECK((box[0].width == 1920) && (box[0].height == 2280));
+
+	/* one monitor is that monitor, as it was */
+	const auto single = sdl_server_layout::toAsk(right.data(), 1, true);
+	CHECK((single.size() == 1) && (single[0].width == 2560));
+	CHECK(single[0].attributes.physicalWidth == 600);
+
+	/* three 4K screens in a row: more than one monitor may be, so nothing is asked for */
+	const std::vector<rdpMonitor> wide = { monitor(0, 0, 3840, 2160, true, 100),
+		                                   monitor(3840, 0, 3840, 2160, false, 100),
+		                                   monitor(7680, 0, 3840, 2160, false, 100) };
+	CHECK(sdl_server_layout::toAsk(wide.data(), wide.size(), true).empty());
+	CHECK(sdl_server_layout::toAsk(wide.data(), wide.size(), false).size() == 3);
+	CHECK(sdl_server_layout::toAsk(wide.data(), 2, true).size() == 1);
+	return true;
+}
+
 int main()
 {
 	for (auto* check :
 	     { checkCopy, checkNewestWins, checkEndReplaces, checkThreads, checkEchoIsSame,
 	       checkOtherIsNotSame, checkShadowTwoMonitors, checkOrderByPlace, checkOneToOne,
 	       checkKeepToday, checkDrawInWindow, checkInputFromWindow, checkModesMatrix,
-	       checkScreenWindows, checkCloseWindow })
+	       checkScreenWindows, checkCloseWindow, checkAskedMonitors })
 	{
 		if (!check())
 			return -1;
