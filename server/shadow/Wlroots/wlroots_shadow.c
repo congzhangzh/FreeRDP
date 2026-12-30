@@ -146,10 +146,13 @@
 /* X11 keycodes, the keymap's, are the Linux input codes plus 8 */
 #define WLROOTS_XKB_OFFSET 8u
 
-/* sway's IPC: "i3-ipc", the payload's length, its type; RUN_COMMAND */
+/* sway's IPC: "i3-ipc", the payload's length, its type; RUN_COMMAND, SUBSCRIBE and the event of a
+ * desktop that ends because its user left it */
 #define WLROOTS_IPC_MAGIC "i3-ipc"
 #define WLROOTS_IPC_HEADER (sizeof(WLROOTS_IPC_MAGIC) - 1 + 8)
 #define WLROOTS_IPC_RUN_COMMAND 0u
+#define WLROOTS_IPC_SUBSCRIBE 2u
+#define WLROOTS_IPC_EVENT_SHUTDOWN 0x80000006u
 #define WLROOTS_IPC_MAX_REPLY (64u * 1024u)
 
 /* A layout of the client's monitors, from a client thread to the subsystem thread */
@@ -527,6 +530,52 @@ static BOOL wlroots_ipc_success(const char* reply)
 	return strncmp(value, "true", 4) == 0;
 }
 
+/* one message: the header, little-endian as the machines sway runs on, then the payload */
+WINPR_ATTR_NODISCARD
+static BOOL wlroots_ipc_send(int fd, UINT32 type, const char* payload)
+{
+	WINPR_ASSERT(payload);
+
+	const size_t length = strlen(payload);
+	BYTE header[WLROOTS_IPC_HEADER] = WINPR_C_ARRAY_INIT;
+	memcpy(header, WLROOTS_IPC_MAGIC, sizeof(WLROOTS_IPC_MAGIC) - 1);
+	for (size_t i = 0; i < 4; i++)
+	{
+		header[sizeof(WLROOTS_IPC_MAGIC) - 1 + i] = (BYTE)((length >> (8 * i)) & 0xFF);
+		header[sizeof(WLROOTS_IPC_MAGIC) - 1 + 4 + i] = (BYTE)((type >> (8 * i)) & 0xFF);
+	}
+	return wlroots_ipc_io(fd, header, sizeof(header), TRUE) &&
+	       wlroots_ipc_io(fd, (BYTE*)payload, length, TRUE);
+}
+
+/* the next message's payload, for the caller to free; nullptr: none came whole in the IPC's time */
+WINPR_ATTR_NODISCARD
+static char* wlroots_ipc_receive(int fd, UINT32* type)
+{
+	WINPR_ASSERT(type);
+
+	BYTE header[WLROOTS_IPC_HEADER] = WINPR_C_ARRAY_INIT;
+	if (!wlroots_ipc_io(fd, header, sizeof(header), FALSE) ||
+	    (memcmp(header, WLROOTS_IPC_MAGIC, sizeof(WLROOTS_IPC_MAGIC) - 1) != 0))
+		return nullptr;
+	UINT32 size = 0;
+	*type = 0;
+	for (size_t i = 0; i < 4; i++)
+	{
+		size |= (UINT32)header[sizeof(WLROOTS_IPC_MAGIC) - 1 + i] << (8 * i);
+		*type |= (UINT32)header[sizeof(WLROOTS_IPC_MAGIC) - 1 + 4 + i] << (8 * i);
+	}
+	if (size > WLROOTS_IPC_MAX_REPLY)
+		return nullptr;
+	char* payload = calloc(1ull + size, sizeof(char));
+	if (payload && !wlroots_ipc_io(fd, (BYTE*)payload, size, FALSE))
+	{
+		free(payload);
+		return nullptr;
+	}
+	return payload;
+}
+
 /* subsystem thread: runs a sway command (create_output, output <name> unplug) */
 WINPR_ATTR_NODISCARD
 static BOOL wlroots_ipc_command(wlrootsShadowSubsystem* wlr, const char* command)
@@ -543,39 +592,74 @@ static BOOL wlroots_ipc_command(wlrootsShadowSubsystem* wlr, const char* command
 		return FALSE;
 	}
 
-	/* little-endian, as the machines sway runs on */
-	const size_t length = strlen(command);
-	BYTE header[WLROOTS_IPC_HEADER] = WINPR_C_ARRAY_INIT;
-	memcpy(header, WLROOTS_IPC_MAGIC, sizeof(WLROOTS_IPC_MAGIC) - 1);
-	for (size_t i = 0; i < 4; i++)
-	{
-		header[sizeof(WLROOTS_IPC_MAGIC) - 1 + i] = (BYTE)((length >> (8 * i)) & 0xFF);
-		header[sizeof(WLROOTS_IPC_MAGIC) - 1 + 4 + i] =
-		    (BYTE)((WLROOTS_IPC_RUN_COMMAND >> (8 * i)) & 0xFF);
-	}
-
-	BOOL rc = FALSE;
+	UINT32 type = 0;
 	char* reply = nullptr;
-	if (wlroots_ipc_io(fd, header, sizeof(header), TRUE) &&
-	    wlroots_ipc_io(fd, (BYTE*)command, length, TRUE) &&
-	    wlroots_ipc_io(fd, header, sizeof(header), FALSE) &&
-	    (memcmp(header, WLROOTS_IPC_MAGIC, sizeof(WLROOTS_IPC_MAGIC) - 1) == 0))
-	{
-		UINT32 size = 0;
-		for (size_t i = 0; i < 4; i++)
-			size |= (UINT32)header[sizeof(WLROOTS_IPC_MAGIC) - 1 + i] << (8 * i);
-		if (size <= WLROOTS_IPC_MAX_REPLY)
-		{
-			reply = calloc(1ull + size, sizeof(char));
-			if (reply && wlroots_ipc_io(fd, (BYTE*)reply, size, FALSE))
-				rc = wlroots_ipc_success(reply);
-		}
-	}
+	if (wlroots_ipc_send(fd, WLROOTS_IPC_RUN_COMMAND, command))
+		reply = wlroots_ipc_receive(fd, &type);
+	const BOOL rc = reply && wlroots_ipc_success(reply);
 	(void)close(fd);
 	if (!rc)
 		WLog_WARN(TAG, "sway did not run '%s'%s%s", command, reply ? ": " : "", reply ? reply : "");
 	free(reply);
 	return rc;
+}
+
+static void wlroots_ipc_leave_close(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+	if (wlr->leaveFd >= 0)
+		(void)close(wlr->leaveFd);
+	wlr->leaveFd = -1;
+}
+
+/* Asks the desktop to say when its user leaves it: a compositor that just goes looks the same after
+ * a logout and after a crash, and only after a crash may the client connect again by itself. One
+ * that does not know the question (an older Soul, labwc) ends as before, without a reason */
+static void wlroots_ipc_leave_ask(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+
+	wlroots_ipc_leave_close(wlr);
+	(void)InterlockedExchange(&wlr->loggedOff, 0);
+	if (wlr->ipcPath[0] == '\0')
+		return;
+	wlr->leaveFd = wlroots_ipc_open(wlr->ipcPath);
+	if (wlr->leaveFd < 0)
+		return;
+
+	UINT32 type = 0;
+	char* reply = nullptr;
+	if (wlroots_ipc_send(wlr->leaveFd, WLROOTS_IPC_SUBSCRIBE, "[\"shutdown\"]"))
+		reply = wlroots_ipc_receive(wlr->leaveFd, &type);
+	const BOOL told = reply && (type == WLROOTS_IPC_SUBSCRIBE) && wlroots_ipc_success(reply);
+	free(reply);
+	if (!told)
+		wlroots_ipc_leave_close(wlr);
+	WLog_INFO(TAG, "a logout: %s",
+	          told ? "the desktop says so before it goes"
+	               : "the desktop can't say so, the client will connect again");
+}
+
+/* The compositor went: did it say before that its user left? What it said is in the socket already,
+ * so nothing is waited for */
+static void wlroots_ipc_leave_heard(wlrootsShadowSubsystem* wlr)
+{
+	WINPR_ASSERT(wlr);
+
+	while (wlr->leaveFd >= 0)
+	{
+		struct pollfd pfd = { .fd = wlr->leaveFd, .events = POLLIN, .revents = 0 };
+		UINT32 type = 0;
+		char* event = nullptr;
+		if ((poll(&pfd, 1, 0) > 0) && (pfd.revents & POLLIN))
+			event = wlroots_ipc_receive(wlr->leaveFd, &type);
+		if (!event)
+			break;
+		if ((type == WLROOTS_IPC_EVENT_SHUTDOWN) && strstr(event, "\"exit\""))
+			(void)InterlockedExchange(&wlr->loggedOff, 1);
+		free(event);
+	}
+	wlroots_ipc_leave_close(wlr);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -3553,7 +3637,11 @@ static DWORD WINAPI wlroots_shadow_subsystem_thread(LPVOID arg)
 		{
 			/* the compositor ended the first output's capture (it is ending, or the output
 			 * went away): the server ends, as KWin's does when its cast closes */
-			WLog_WARN(TAG, "the compositor ended the capture: the server ends");
+			wlroots_ipc_leave_heard(wlr);
+			if (InterlockedCompareExchange(&wlr->loggedOff, 0, 0) != 0)
+				WLog_INFO(TAG, "the user logged out: the server ends");
+			else
+				WLog_WARN(TAG, "the compositor ended the capture: the server ends");
 			wlr->closedLogged = TRUE;
 			if (wlr->common.server)
 				(void)SetEvent(wlr->common.server->StopEvent);
@@ -3615,6 +3703,16 @@ out:
 		(void)CloseHandle(wlEvent);
 	ExitThread(0);
 	return 0;
+}
+
+/* the server ends: its user logged out, or no reason (the client connects again) */
+WINPR_ATTR_NODISCARD
+static UINT32 wlroots_shadow_end_reason(rdpShadowSubsystem* subsystem)
+{
+	wlrootsShadowSubsystem* wlr = (wlrootsShadowSubsystem*)subsystem;
+	WINPR_ASSERT(wlr);
+	return (InterlockedCompareExchange(&wlr->loggedOff, 0, 0) != 0) ? ERRINFO_LOGOFF_BY_USER
+	                                                                : ERRINFO_SUCCESS;
 }
 
 WINPR_ATTR_NODISCARD
@@ -3744,6 +3842,8 @@ static int wlroots_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 
 	/* several monitors: outputs from sway; MIRROR: every output the user has */
 	const BOOL ipc = wlr->headless && wlroots_ipc_find(wlr);
+	if (ipc)
+		wlroots_ipc_leave_ask(wlr);
 	wlroots_mirror_sync(wlr);
 
 	/* the outputs made for a client's monitors are all shared, each one listed */
@@ -3788,6 +3888,7 @@ static int wlroots_shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	if (!wlr)
 		return -1;
 
+	wlroots_ipc_leave_close(wlr);
 	shadow_pipewire_audio_free(wlr->audio);
 	wlr->audio = nullptr;
 
@@ -4171,6 +4272,7 @@ static rdpShadowSubsystem* wlroots_shadow_subsystem_new(void)
 	wlrootsShadowSubsystem* wlr = calloc(1, sizeof(wlrootsShadowSubsystem));
 	if (!wlr)
 		return nullptr;
+	wlr->leaveFd = -1;
 	region16_init(&wlr->backPending);
 	for (UINT32 i = 0; i < WLROOTS_SHADOW_MAX_OUTPUTS; i++)
 	{
@@ -4196,6 +4298,7 @@ static rdpShadowSubsystem* wlroots_shadow_subsystem_new(void)
 		return nullptr;
 	}
 
+	wlr->common.EndReason = wlroots_shadow_end_reason;
 	wlr->common.SynchronizeEvent = wlroots_shadow_input_synchronize_event;
 	wlr->common.KeyboardEvent = wlroots_shadow_input_keyboard_event;
 	wlr->common.UnicodeKeyboardEvent = wlroots_shadow_input_unicode_keyboard_event;

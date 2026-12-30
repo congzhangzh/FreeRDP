@@ -190,6 +190,8 @@ struct wlroots_shadow_subsystem
 	/* sway's IPC (create_output, output <name> unplug): the socket, "" without one */
 	char ipcPath[108];
 	BOOL ipcWarned;
+	int leaveFd;             /* where the desktop says that its user leaves it; -1: it can't */
+	volatile LONG loggedOff; /* it said so, then it went */
 
 	/* the outputs shared: outputs[0] .. [outputCount - 1] (subsystem thread) */
 	wlrootsOutput outputs[WLROOTS_SHADOW_MAX_OUTPUTS];
