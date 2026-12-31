@@ -66,10 +66,7 @@
 #include "shadow_pacing.h"
 #include "shadow_large.h"
 #include "shadow_stats_ipc.h"
-#include "shadow_caps_order.h"
-#if defined(WITH_GFX_AV1)
-#include "shadow_gfx_av1_caps.h"
-#endif
+#include "shadow_gfx_choice.h"
 #if defined(WITH_GFX_AZURE)
 #include "shadow_gfx_caps.h"
 #include "shadow_encoder_info.h"
@@ -1614,48 +1611,6 @@ shadow_client_rdpgfx_frame_acknowledge(RdpgfxServerContext* context,
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL shadow_are_caps_filtered(const rdpSettings* settings, UINT32 caps)
-{
-	const UINT32 capList[] = {
-#if defined(WITH_GFX_AV1)
-		RDPGFX_CAPVERSION_FRDP_1,
-#endif
-#if defined(WITH_GFX_AV2)
-		RDPGFX_CAPVERSION_FRDP_2,
-#endif
-		RDPGFX_CAPVERSION_8,
-		RDPGFX_CAPVERSION_81,
-		RDPGFX_CAPVERSION_10,
-		RDPGFX_CAPVERSION_101,
-		RDPGFX_CAPVERSION_102,
-		RDPGFX_CAPVERSION_103,
-		RDPGFX_CAPVERSION_104,
-		RDPGFX_CAPVERSION_105,
-		RDPGFX_CAPVERSION_106,
-		RDPGFX_CAPVERSION_106_ERR,
-		RDPGFX_CAPVERSION_107
-#if defined(WITH_GFX_AZURE)
-		,
-		RDPGFX_CAPVERSION_111,
-		RDPGFX_CAPVERSION_112,
-		RDPGFX_CAPVERSION_113,
-		RDPGFX_CAPVERSION_115
-#endif
-	};
-
-	WINPR_ASSERT(settings);
-	const UINT32 filter = freerdp_settings_get_uint32(settings, FreeRDP_GfxCapsFilter);
-
-	for (UINT32 x = 0; x < ARRAYSIZE(capList); x++)
-	{
-		if (caps == capList[x])
-			return (filter & (1u << x)) != 0;
-	}
-
-	return TRUE;
-}
-
-WINPR_ATTR_NODISCARD
 static UINT shadow_client_send_caps_confirm(RdpgfxServerContext* context, rdpShadowClient* client,
                                             const RDPGFX_CAPS_CONFIRM_PDU* pdu)
 {
@@ -1677,283 +1632,50 @@ static UINT shadow_client_send_caps_confirm(RdpgfxServerContext* context, rdpSha
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpShadowClient* client,
-                                            BOOL h264, const RDPGFX_CAPSET* capsSets,
-                                            UINT32 capsSetCount, UINT32 capsVersion, UINT* rc)
+static BOOL shadow_client_encodes(void* arg, UINT32 codec)
 {
-	WINPR_ASSERT(context);
-	WINPR_ASSERT(client);
-	WINPR_ASSERT(capsSets || (capsSetCount == 0));
-	WINPR_ASSERT(rc);
-
-	WINPR_ASSERT(context->rdpcontext);
-	const rdpSettings* srvSettings = context->rdpcontext->settings;
-	WINPR_ASSERT(srvSettings);
-
-	rdpSettings* clientSettings = client->context.settings;
-	WINPR_ASSERT(clientSettings);
-
-	if (shadow_are_caps_filtered(srvSettings, capsVersion))
-		return FALSE;
-
-	for (UINT32 index = 0; index < capsSetCount; index++)
-	{
-		const RDPGFX_CAPSET* currentCaps = &capsSets[index];
-
-		WLog_DBG(TAG, "testing  %s vs %s[0x%08" PRIx32 "]",
-		         rdpgfx_caps_version_str(currentCaps->version),
-		         rdpgfx_caps_version_str(capsVersion), capsVersion);
-		if (currentCaps->version == capsVersion)
-		{
-			RDPGFX_CAPSET caps = *currentCaps;
-			RDPGFX_CAPS_CONFIRM_PDU pdu = WINPR_C_ARRAY_INIT;
-			pdu.capsSet = &caps;
-
-			const UINT32 flags = pdu.capsSet->flags;
-
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxSmallCache,
-			                               (flags & RDPGFX_CAPS_FLAG_SMALL_CACHE) != 0))
-				return FALSE;
-
-			BOOL avc420 = TRUE;
-			BOOL avc444 = !(flags & RDPGFX_CAPS_FLAG_AVC_DISABLED);
-			BOOL avc444v2 = avc444;
-
-			if (!freerdp_settings_get_bool(srvSettings, FreeRDP_GfxAVC444v2) || !h264)
-				avc444v2 = FALSE;
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxAVC444v2, avc444v2))
-				return FALSE;
-			if (!freerdp_settings_get_bool(srvSettings, FreeRDP_GfxAVC444) || !h264)
-				avc444 = FALSE;
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxAVC444, avc444))
-				return FALSE;
-			if (!freerdp_settings_get_bool(srvSettings, FreeRDP_GfxH264) || !h264)
-				avc420 = FALSE;
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxH264, avc420))
-				return FALSE;
-			if (!avc444v2 && !avc444 && !avc420)
-				pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AVC_DISABLED;
-
-			const BOOL progressive = freerdp_settings_get_bool(srvSettings, FreeRDP_GfxProgressive);
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxProgressive, progressive))
-				return FALSE;
-			const BOOL progressivev2 =
-			    freerdp_settings_get_bool(srvSettings, FreeRDP_GfxProgressiveV2);
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxProgressiveV2, progressivev2))
-				return FALSE;
-
-			const BOOL rfx = freerdp_settings_get_bool(srvSettings, FreeRDP_RemoteFxCodec);
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_RemoteFxCodec, rfx))
-				return FALSE;
-
-			const BOOL planar = freerdp_settings_get_bool(srvSettings, FreeRDP_GfxPlanar);
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxPlanar, planar))
-				return FALSE;
-#if defined(WITH_GFX_AV1)
-			const BOOL av1 = freerdp_settings_get_bool(srvSettings, FreeRDP_GfxCodecAV1);
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecAV1, av1))
-				return FALSE;
-			const UINT32 av1Profile =
-			    freerdp_settings_get_uint32(srvSettings, FreeRDP_GfxCodecAV1Profile);
-			if (!freerdp_settings_set_uint32(clientSettings, FreeRDP_GfxCodecAV1Profile,
-			                                 av1Profile))
-				return FALSE;
-#endif
-#if defined(WITH_GFX_AV2)
-			const BOOL av2 = freerdp_settings_get_bool(srvSettings, FreeRDP_GfxCodecAV2);
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecAV2, av2))
-				return FALSE;
-			const UINT32 av2Profile =
-			    freerdp_settings_get_uint32(srvSettings, FreeRDP_GfxCodecAV2Profile);
-			if (!freerdp_settings_set_uint32(clientSettings, FreeRDP_GfxCodecAV2Profile,
-			                                 av2Profile))
-				return FALSE;
-#endif
-#if defined(WITH_GFX_AZURE)
-			/* the client's settings say whether this server takes HEVC: on, and an encoder
-			 * (shadow_client_rdpgfx_caps_advertise); the confirm keeps only what the client
-			 * offered as well */
-			const BOOL hevc = freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC);
-			const BOOL hevc444 = freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC444);
-			pdu.capsSet->flags = shadow_gfx_hevc_confirm_flags(currentCaps->flags,
-			                                                   pdu.capsSet->flags, hevc, hevc444);
-#endif
-
-#if defined(WITH_GFX_AV1)
-			if (currentCaps->version == RDPGFX_CAPVERSION_FRDP_1)
-			{
-				if (!av1)
-					return FALSE;
-
-				pdu.capsSet->flags &=
-				    ~(RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED | RDPGFX_CAPS_FLAG_AV1_I444_DISABLED);
-
-				if ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED) != 0)
-				{
-					if (av1Profile == 0)
-						return FALSE;
-				}
-
-				if ((av1Profile == 0) ||
-				    ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED) == 0))
-					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
-				if ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) != 0)
-					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
-
-				/* the depth: CONFIRMED only from here, the client's own bits cleared */
-				const BOOL i444 = (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0;
-				const BOOL encodes10 = freerdp_codec_supported(
-				    nullptr, i444 ? FREERDP_CODEC_AV1_I444_10BIT : FREERDP_CODEC_AV1_I420_10BIT,
-				    TRUE);
-				const char* why = nullptr;
-				pdu.capsSet->flags =
-				    shadow_gfx_av1_confirm_flags(currentCaps->flags, pdu.capsSet->flags,
-				                                 client->server->AV1BitDepth, encodes10, &why);
-				const BOOL ten = (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
-				const BOOL named = (currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_NAMED) != 0;
-				if (named && !ten)
-				{
-					shadow_client_refuse(client, why ? why : "the client named 10-bit AV1");
-					*rc = CHANNEL_RC_OK; /* handled: no confirm, the client's thread ends it */
-					return TRUE;
-				}
-				WLog_INFO(TAG, "AV1 to this client: %s %s (%s)", i444 ? "4:4:4" : "4:2:0",
-				          ten ? "10-bit" : "8-bit", why ? why : "");
-			}
-#endif
-#if defined(WITH_GFX_AV2)
-			if (currentCaps->version == RDPGFX_CAPVERSION_FRDP_2)
-			{
-				if (!av2)
-					return FALSE;
-
-				pdu.capsSet->flags &=
-				    ~(RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED | RDPGFX_CAPS_FLAG_AV1_I444_DISABLED);
-
-				if ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED) != 0)
-				{
-					if (av2Profile == 0)
-						return FALSE;
-				}
-
-				if ((av2Profile == 0) ||
-				    ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED) == 0))
-					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
-				if ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) != 0)
-					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
-
-				/* the depth, as AV1's in its own set: CONFIRMED only from here */
-				const BOOL i444 = (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) == 0;
-				const BOOL encodes10 = freerdp_codec_supported(
-				    nullptr, i444 ? FREERDP_CODEC_AV2_I444_10BIT : FREERDP_CODEC_AV2_I420_10BIT,
-				    TRUE);
-				const char* why = nullptr;
-				pdu.capsSet->flags =
-				    shadow_gfx_av2_confirm_flags(currentCaps->flags, pdu.capsSet->flags,
-				                                 client->server->AV2BitDepth, encodes10, &why);
-				const BOOL ten = (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_CONFIRMED) != 0;
-				const BOOL named = (currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_10BIT_NAMED) != 0;
-				if (named && !ten)
-				{
-					shadow_client_refuse(client, why ? why : "the client named 10-bit AV2");
-					*rc = CHANNEL_RC_OK; /* handled: no confirm, the client's thread ends it */
-					return TRUE;
-				}
-				WLog_INFO(TAG, "AV2 to this client: %s %s (%s)", i444 ? "4:4:4" : "4:2:0",
-				          ten ? "10-bit" : "8-bit", why ? why : "");
-			}
-#endif
-			*rc = shadow_client_send_caps_confirm(context, client, &pdu);
-			return TRUE;
-		}
-	}
-
-	return FALSE;
+	return freerdp_codec_supported((rdpContext*)arg, (FreeRDP_CodecFlags)codec, TRUE);
 }
 
-/* The capability versions a client's caps are tried with, in the order of
- * rdpShadowServer::GfxCodecOrder: each codec's versions at its first place (AV2 FRDP_2, AV1
- * FRDP_1, HEVC 11x, the others 10x). The default order gives FRDP_2, FRDP_1, 11x, 10x. */
+/* What the server may send this client, for shadow_gfx_choose() */
 WINPR_ATTR_NODISCARD
-static size_t shadow_client_caps_order(const rdpShadowServer* server, UINT32* versions, size_t size)
+static BOOL shadow_client_gfx_server(rdpShadowClient* client, SHADOW_GFX_SERVER* gfx)
 {
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(gfx);
+	rdpShadowEncoder* encoder = client->encoder;
+	WINPR_ASSERT(encoder);
+	const rdpShadowServer* server = client->server;
 	WINPR_ASSERT(server);
-	WINPR_ASSERT(versions);
 
-#if defined(WITH_GFX_AV2)
-	static const UINT32 av2[] = { RDPGFX_CAPVERSION_FRDP_2 };
-#endif
-#if defined(WITH_GFX_AV1)
-	static const UINT32 av1[] = { RDPGFX_CAPVERSION_FRDP_1 };
-#endif
-#if defined(WITH_GFX_AZURE)
-	static const UINT32 hevc[] = { RDPGFX_CAPVERSION_115, RDPGFX_CAPVERSION_113,
-		                           RDPGFX_CAPVERSION_112, RDPGFX_CAPVERSION_111 };
-#endif
-	static const UINT32 v10[] = { RDPGFX_CAPVERSION_107,     RDPGFX_CAPVERSION_106,
-		                          RDPGFX_CAPVERSION_106_ERR, RDPGFX_CAPVERSION_105,
-		                          RDPGFX_CAPVERSION_104,     RDPGFX_CAPVERSION_103,
-		                          RDPGFX_CAPVERSION_102,     RDPGFX_CAPVERSION_101,
-		                          RDPGFX_CAPVERSION_10 };
-
-	enum
+	/* the choice is written into these same settings: an advertise after it must not read its
+	 * predecessor's answer as the server's limit */
+	if (!encoder->gfxCeilingKnown)
 	{
-		GROUP_AV2,
-		GROUP_AV1,
-		GROUP_HEVC,
-		GROUP_V10,
-		GROUP_COUNT
-	};
-	BOOL added[GROUP_COUNT] = WINPR_C_ARRAY_INIT;
-	size_t count = 0;
-
-	for (size_t x = 0; x < ARRAYSIZE(server->GfxCodecOrder); x++)
-	{
-		const UINT32* group = nullptr;
-		size_t groupSize = 0;
-		size_t id = GROUP_COUNT;
-		switch (server->GfxCodecOrder[x])
-		{
-#if defined(WITH_GFX_AV2)
-			case SHADOW_GFX_CODEC_AV2:
-				group = av2;
-				groupSize = ARRAYSIZE(av2);
-				id = GROUP_AV2;
-				break;
-#endif
-#if defined(WITH_GFX_AV1)
-			case SHADOW_GFX_CODEC_AV1:
-				group = av1;
-				groupSize = ARRAYSIZE(av1);
-				id = GROUP_AV1;
-				break;
-#endif
-#if defined(WITH_GFX_AZURE)
-			case SHADOW_GFX_CODEC_HEVC:
-				group = hevc;
-				groupSize = ARRAYSIZE(hevc);
-				id = GROUP_HEVC;
-				break;
-#endif
-			case SHADOW_GFX_CODEC_AVC444:
-			case SHADOW_GFX_CODEC_AVC420:
-			case SHADOW_GFX_CODEC_RFX:
-			case SHADOW_GFX_CODEC_PROGRESSIVE:
-			case SHADOW_GFX_CODEC_PLANAR:
-				group = v10;
-				groupSize = ARRAYSIZE(v10);
-				id = GROUP_V10;
-				break;
-			default:
-				break;
-		}
-		if (!group || added[id])
-			continue;
-		added[id] = TRUE;
-		for (size_t y = 0; (y < groupSize) && (count < size); y++)
-			versions[count++] = group[y];
+		if (!shadow_gfx_switches_get(client->context.settings, &encoder->gfxCeiling))
+			return FALSE;
+		encoder->gfxCeilingKnown = TRUE;
 	}
-	return count;
+
+	memset(gfx, 0, sizeof(*gfx));
+	gfx->ceiling = encoder->gfxCeiling;
+	gfx->capsFilter = freerdp_settings_get_uint32(client->context.settings, FreeRDP_GfxCapsFilter);
+	memcpy(gfx->codecOrder, server->GfxCodecOrder, sizeof(gfx->codecOrder));
+	gfx->followClientOrder = server->GfxFollowClientCapsOrder;
+#if defined(WITH_GFX_AZURE)
+	gfx->hevcNamed444 = server->GfxHevc444Named;
+	gfx->hevcOpen444 = server->GfxHevcOpen444;
+	gfx->hevcDepth = server->HEVCBitDepth;
+#endif
+#if defined(WITH_GFX_AV1)
+	gfx->av1Depth = server->AV1BitDepth;
+#endif
+#if defined(WITH_GFX_AV2)
+	gfx->av2Depth = server->AV2BitDepth;
+#endif
+	gfx->encodes = shadow_client_encodes;
+	gfx->arg = &client->context;
+	return TRUE;
 }
 
 /**
@@ -1965,238 +1687,39 @@ WINPR_ATTR_NODISCARD
 static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
                                                 const RDPGFX_CAPS_ADVERTISE_PDU* capsAdvertise)
 {
-	UINT rc = ERROR_INTERNAL_ERROR;
-
-	UINT32 flags = 0;
-
 	WINPR_ASSERT(context);
 	WINPR_ASSERT(capsAdvertise);
 
 	rdpShadowClient* client = (rdpShadowClient*)context->custom;
 	WINPR_ASSERT(client);
-	WINPR_ASSERT(context->rdpcontext);
-
-	const rdpSettings* srvSettings = context->rdpcontext->settings;
-	WINPR_ASSERT(srvSettings);
-
-	rdpSettings* clientSettings = client->context.settings;
-	WINPR_ASSERT(clientSettings);
-
-	/* FreeRDP's HEVC information (10-bit decoding): read here, never confirmed */
-	client->hevcFlags =
-	    shadow_caps_hevc_flags(capsAdvertise->capsSets, capsAdvertise->capsSetCount);
 
 	/* Request full screen update for new gfx channel */
 	if (!shadow_client_refresh_rect(&client->context, 0, nullptr))
+		return ERROR_INTERNAL_ERROR;
+
+	SHADOW_GFX_SERVER gfx = WINPR_C_ARRAY_INIT;
+	if (!shadow_client_gfx_server(client, &gfx))
+		return ERROR_INTERNAL_ERROR;
+
+	SHADOW_GFX_CHOICE choice = WINPR_C_ARRAY_INIT;
+	const UINT rc =
+	    shadow_gfx_choose(&gfx, capsAdvertise->capsSets, capsAdvertise->capsSetCount, &choice);
+	if (rc != CHANNEL_RC_OK)
 		return rc;
-
-	UINT32 capsVersions[16] = WINPR_C_ARRAY_INIT;
-	WINPR_ASSERT(client->server);
-	size_t capsCount =
-	    shadow_client_caps_order(client->server, capsVersions, ARRAYSIZE(capsVersions));
-
-	const BOOL h264 = freerdp_codec_supported(&client->context, FREERDP_CODEC_AVC420, TRUE) ||
-	                  freerdp_codec_supported(&client->context, FREERDP_CODEC_AVC444, TRUE);
-
-#if defined(WITH_GFX_AV1)
+	if (choice.refusal)
 	{
-		BOOL av1 = freerdp_codec_supported(&client->context, FREERDP_CODEC_AV1_I420, TRUE) &&
-		           freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV1);
-		if (av1)
-		{
-			const UINT32 profile =
-			    freerdp_settings_get_uint32(clientSettings, FreeRDP_GfxCodecAV1Profile);
-			switch (profile)
-			{
-				case 0:
-				case 1:
-					break;
-				default:
-					return ERROR_BAD_PROFILE;
-			}
-		}
-		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecAV1, av1))
-			return ERROR_INTERNAL_ERROR;
-	}
-#endif
-#if defined(WITH_GFX_AV2)
-	{
-		const BOOL encodesAv2 =
-		    freerdp_codec_supported(&client->context, FREERDP_CODEC_AV2_I420, TRUE);
-		BOOL av2 = encodesAv2 && freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV2);
-		if (!encodesAv2 && freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV2))
-			WLog_INFO(TAG, "AV2: the client offers it, this server has no AV2 encoder: the next "
-			               "codec in the order");
-		if (av2)
-		{
-			const UINT32 profile =
-			    freerdp_settings_get_uint32(clientSettings, FreeRDP_GfxCodecAV2Profile);
-			switch (profile)
-			{
-				case 0:
-				case 1:
-					break;
-				default:
-					return ERROR_BAD_PROFILE;
-			}
-		}
-		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecAV2, av2))
-			return ERROR_INTERNAL_ERROR;
-	}
-#else
-	/* built without AV2: the client's AV2 caps (RDPGFX_CAPVERSION_FRDP_2, 0x00020000, declared
-	 * only in AV2 builds) are passed by as unknown; say so, as above */
-	for (UINT32 x = 0; x < capsAdvertise->capsSetCount; x++)
-	{
-		if (capsAdvertise->capsSets[x].version == 0x00020000u)
-		{
-			WLog_INFO(TAG, "AV2: the client offers it, this server is built without AV2: the "
-			               "next codec in the order");
-			break;
-		}
-	}
-#endif
-#if defined(WITH_GFX_AZURE)
-	{
-		BOOL hevc = freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I420, TRUE) &&
-		            freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC);
-		const BOOL wanted444 = freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC444);
-		/* the client's named form, the server's switches, the build, then hardware first for
-		 * an open chroma (shadow_server_hevc_open_chroma, said at the start); a client that
-		 * named 4:4:4 and gets 4:2:0 ends its session with the reason, as it must */
-		SHADOW_HEVC_CHROMA_WHY why = SHADOW_HEVC_CHROMA_RUNTIME;
-		BOOL fromFrdp3 = FALSE;
-		const BOOL named444 = shadow_gfx_hevc_client_named_444(
-		    capsAdvertise->capsSets, capsAdvertise->capsSetCount, &fromFrdp3);
-		const BOOL hevc444 = shadow_gfx_hevc_chroma(
-		    shadow_gfx_hevc_client_offers_444(capsAdvertise->capsSets, capsAdvertise->capsSetCount),
-		    wanted444, client->server->GfxHevc444Named,
-		    freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I444, TRUE), named444,
-		    client->server->GfxHevcOpen444, &why);
-		const char* refusal = shadow_gfx_hevc_named_refusal(
-		    client->hevcFlags, named444, hevc444,
-		    freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I420, TRUE),
-		    client->server->HEVCBitDepth,
-		    freerdp_codec_supported(
-		        &client->context,
-		        hevc444 ? FREERDP_CODEC_HEVC_I444_10BIT : FREERDP_CODEC_HEVC_I420_10BIT, TRUE));
-		if (refusal)
-		{
-			shadow_client_refuse(client, refusal);
-			return CHANNEL_RC_OK;
-		}
-		if (hevc)
-		{
-			const BOOL byClient =
-			    (why == SHADOW_HEVC_CHROMA_CLIENT_NAMED) || (why == SHADOW_HEVC_CHROMA_RUNTIME);
-			WLog_INFO(TAG, "HEVC chroma %s, %s%s", hevc444 ? "4:4:4" : "4:2:0",
-			          shadow_gfx_hevc_chroma_why_str(why),
-			          !byClient ? "" : (fromFrdp3 ? " (FRDP_3)" : " (inferred from its offer)"));
-		}
-		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC, hevc))
-			return ERROR_INTERNAL_ERROR;
-		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC444, hevc444))
-			return ERROR_INTERNAL_ERROR;
-	}
-#endif
-
-	/* the client's own order of the versions the server supports (shadow_caps_order.h), once
-	 * the server knows which codecs it sends this client */
-	if (client->server->GfxFollowClientCapsOrder)
-	{
-		UINT32 ordered[ARRAYSIZE(capsVersions)] = WINPR_C_ARRAY_INIT;
-		capsCount = shadow_caps_client_order(
-		    capsAdvertise->capsSets, capsAdvertise->capsSetCount, capsVersions, capsCount,
-		    freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV2),
-		    freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV1),
-		    freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC), ordered,
-		    ARRAYSIZE(ordered));
-		memcpy(capsVersions, ordered, sizeof(ordered));
+		/* no confirm, the client's thread ends the session */
+		shadow_client_refuse(client, choice.refusal);
+		return CHANNEL_RC_OK;
 	}
 
-	/* a set with AVC off and nothing else this server sends goes after the client's 8.1 set
-	 * with AVC420 (shadow_caps_81_first) */
-	const BOOL avc81 = h264 && freerdp_settings_get_bool(srvSettings, FreeRDP_GfxH264) &&
-	                   !shadow_are_caps_filtered(srvSettings, RDPGFX_CAPVERSION_81);
-	for (size_t x = 0; x < capsCount; x++)
-	{
-		const UINT32 cur = capsVersions[x];
-		if (avc81 &&
-		    shadow_caps_81_first(capsAdvertise->capsSets, capsAdvertise->capsSetCount, cur,
-		                         freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC)))
-			continue;
-		if (shadow_client_caps_test_version(context, client, h264, capsAdvertise->capsSets,
-		                                    capsAdvertise->capsSetCount, cur, &rc))
-			return rc;
-	}
+	/* FreeRDP's HEVC information (10-bit decoding), never confirmed */
+	client->hevcFlags = choice.hevcFlags;
+	if (!shadow_gfx_switches_set(client->context.settings, &choice.use))
+		return ERROR_INTERNAL_ERROR;
 
-	if (!shadow_are_caps_filtered(srvSettings, RDPGFX_CAPVERSION_81))
-	{
-		for (UINT32 index = 0; index < capsAdvertise->capsSetCount; index++)
-		{
-			const RDPGFX_CAPSET* currentCaps = &capsAdvertise->capsSets[index];
-
-			if (currentCaps->version == RDPGFX_CAPVERSION_81)
-			{
-				RDPGFX_CAPSET caps = *currentCaps;
-				RDPGFX_CAPS_CONFIRM_PDU pdu = WINPR_C_ARRAY_INIT;
-				pdu.capsSet = &caps;
-
-				flags = pdu.capsSet->flags;
-
-				if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxAVC444v2, FALSE))
-					return rc;
-				if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxAVC444, FALSE))
-					return rc;
-
-				if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxThinClient,
-				                               (flags & RDPGFX_CAPS_FLAG_THINCLIENT) != 0))
-					return rc;
-				if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxSmallCache,
-				                               (flags & RDPGFX_CAPS_FLAG_SMALL_CACHE) != 0))
-					return rc;
-
-				if (!freerdp_codec_supported(&client->context, FREERDP_CODEC_AVC420, TRUE))
-					pdu.capsSet->flags &= ~RDPGFX_CAPS_FLAG_AVC420_ENABLED;
-
-				return shadow_client_send_caps_confirm(context, client, &pdu);
-			}
-		}
-	}
-
-	if (!shadow_are_caps_filtered(srvSettings, RDPGFX_CAPVERSION_8))
-	{
-		for (UINT32 index = 0; index < capsAdvertise->capsSetCount; index++)
-		{
-			const RDPGFX_CAPSET* currentCaps = &capsAdvertise->capsSets[index];
-
-			if (currentCaps->version == RDPGFX_CAPVERSION_8)
-			{
-				RDPGFX_CAPSET caps = *currentCaps;
-				RDPGFX_CAPS_CONFIRM_PDU pdu;
-				pdu.capsSet = &caps;
-				flags = pdu.capsSet->flags;
-
-				if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxAVC444v2, FALSE))
-					return rc;
-				if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxAVC444, FALSE))
-					return rc;
-				if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxH264, FALSE))
-					return rc;
-
-				if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxThinClient,
-				                               (flags & RDPGFX_CAPS_FLAG_THINCLIENT) != 0))
-					return rc;
-				if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxSmallCache,
-				                               (flags & RDPGFX_CAPS_FLAG_SMALL_CACHE) != 0))
-					return rc;
-
-				return shadow_client_send_caps_confirm(context, client, &pdu);
-			}
-		}
-	}
-
-	return CHANNEL_RC_UNSUPPORTED_VERSION;
+	const RDPGFX_CAPS_CONFIRM_PDU pdu = { .capsSet = &choice.caps };
+	return shadow_client_send_caps_confirm(context, client, &pdu);
 }
 
 WINPR_ATTR_NODISCARD

@@ -27,6 +27,7 @@
 
 #include <freerdp/server/shadow.h>
 
+#include "shadow_gfx_choice.h"
 #include "shadow_gfx_stats.h"
 #include "shadow_gfx_bytes.h"
 #include "shadow_quality.h"
@@ -94,6 +95,10 @@ struct rdp_shadow_encoder
 	UINT32 fps;
 	UINT32 maxFps;
 	BOOL frameAck;
+	/* the connection's codec switches before its first capability advertise, once known: the
+	 * most any advertise may choose (shadow_gfx_choice.h) */
+	SHADOW_GFX_SWITCHES gfxCeiling;
+	BOOL gfxCeilingKnown;
 	BOOL hevc8BitLogged; /**< "can't decode 10-bit" was said for this client */
 	UINT32 frameId;
 	UINT32 lastAckframeId;
