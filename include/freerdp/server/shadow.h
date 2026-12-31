@@ -251,6 +251,9 @@ extern "C"
 		 *  one (server/shadow/sesman/sesman_udp.h)
 		 *  @since version 3.34.0 */
 		int sesmanUdpCtl;
+		/** the session manager wants to hear there of this client's login
+		 *  @since version 3.35.0 */
+		BOOL sesmanTellLogin;
 		/** the flags of the client's RDPGFX_CAPVERSION_FRDP_3 set (RDPGFX_CAPS_FLAG_HEVC_10BIT),
 		 *  0 without one; information only, never confirmed
 		 *  @since version 3.35.0 */

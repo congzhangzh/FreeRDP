@@ -95,9 +95,30 @@ static int test_start(void)
 	return 0;
 }
 
+/* another user logged in over TCP: the server at the door is asked to go */
+static int test_yields(void)
+{
+	SesmanDoor door = { .user = 1000 };
+	CHECK(sesman_door_yields(&door, 1001));
+	CHECK(sesman_door_yields(&door, 0));
+	CHECK(!sesman_door_yields(&door, 1000)); /* its own user */
+	CHECK(!sesman_door_yields(&door, -1));   /* the kernel did not say */
+
+	/* somebody logged in there: their desktop starts */
+	CHECK(sesman_door_start(&door, 1000, 5));
+	CHECK(!sesman_door_yields(&door, 1001));
+
+	const SesmanDoor none = { .user = -1 };
+	CHECK(!sesman_door_yields(&none, 1001));
+	CHECK(!sesman_door_yields(&none, -1));
+	return 0;
+}
+
 int TestSesmanDoorRules(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	return ((test_why() == 0) && (test_wait() == 0) && (test_start() == 0)) ? 0 : -1;
+	return ((test_why() == 0) && (test_wait() == 0) && (test_start() == 0) && (test_yields() == 0))
+	           ? 0
+	           : -1;
 }

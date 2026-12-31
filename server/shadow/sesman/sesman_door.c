@@ -24,7 +24,7 @@
 #include "sesman_door.h"
 
 /* the answer: 'G', the kind, headless (0 or 1), the size and the socket's name, both filled up with
- * zeros; or 'N' alone */
+ * zeros; or 'N' alone. 'L' alone is no answer: leave */
 #define DOOR_GO_LEN (3 + SESMAN_DOOR_SIZE_MAX + SESMAN_DOOR_WAYLAND_MAX)
 
 static bool door_send(int ctl, const void* data, size_t len)
@@ -91,6 +91,11 @@ bool sesman_door_answer(int ctl, const SesmanDoorDesktop* desktop)
 	return door_send(ctl, go, sizeof(go));
 }
 
+bool sesman_door_leave(int ctl)
+{
+	return door_send(ctl, "L", 1);
+}
+
 int sesman_door_receive(int ctl, SesmanDoorDesktop* desktop)
 {
 	memset(desktop, 0, sizeof(*desktop));
@@ -102,6 +107,8 @@ int sesman_door_receive(int ctl, SesmanDoorDesktop* desktop)
 	while ((rc < 0) && (errno == EINTR));
 	if ((rc == 1) && (got[0] == 'N'))
 		return 0;
+	if ((rc == 1) && (got[0] == 'L'))
+		return 2;
 	if ((rc != DOOR_GO_LEN) || (got[0] != 'G') || (got[2] > 1))
 		return -1;
 

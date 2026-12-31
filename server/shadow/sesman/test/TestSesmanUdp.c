@@ -166,10 +166,12 @@ static int test_claim(void)
 	CHECK(pthread_create(&t, NULL, parent, &p) == 0);
 	uint8_t key[SESMAN_UDP_KEY_LEN] = { 0 };
 	bool keyed = true;
-	const bool claimed = sesman_udp_claim_quic(ctl[1], pair[1], 2000, key, &keyed);
+	bool tell = true;
+	const bool claimed = sesman_udp_claim_quic(ctl[1], pair[1], 2000, key, &keyed, &tell);
 	CHECK(pthread_join(t, NULL) == 0);
 	CHECK(claimed);
-	CHECK(!keyed);      /* an older session manager: served, no key */
+	CHECK(!keyed); /* an older session manager: served, no key */
+	CHECK(!tell);
 	CHECK(p.uid == -1); /* nobody asked the kernel */
 	CHECK(p.rc == 2);
 	CHECK(p.hash[0] == 0xAB); /* untouched */
@@ -194,6 +196,52 @@ static int test_claim(void)
 	return 0;
 }
 
+/* a claim that is refused until the client has logged in, and the word after the login */
+static int test_claim_tell(void)
+{
+	int ctl[2];
+	int pair[2];
+	CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, ctl) == 0);
+	CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
+	CHECK(sesman_udp_name_senders(ctl[0]));
+	uint8_t key[SESMAN_UDP_KEY_LEN] = { 0 };
+	uint8_t h[SESMAN_UDP_HASH_LEN];
+	bool keyed = true;
+	bool tell = false;
+	int fd = -1;
+	int64_t uid = -1;
+
+	CHECK(sesman_udp_answer_tell(ctl[0]));
+	CHECK(!sesman_udp_claim_quic(ctl[1], pair[1], 2000, key, &keyed, &tell) && !keyed && tell);
+	CHECK(sesman_udp_read_offer(ctl[0], h, &fd, &uid) == 2);
+	close(fd);
+	CHECK(sesman_udp_logged_in(ctl[1]));
+	CHECK((sesman_udp_read_offer(ctl[0], h, &fd, &uid) == 4) && (fd == -1));
+	CHECK(uid == (int64_t)getuid());
+
+	/* refused for good, as an older session manager does */
+	CHECK(sesman_udp_answer(ctl[0], false));
+	CHECK(!sesman_udp_claim_quic(ctl[1], pair[1], 2000, key, &keyed, &tell) && !keyed && !tell);
+	CHECK(sesman_udp_read_offer(ctl[0], h, &fd, &uid) == 2);
+	close(fd);
+
+	/* an older shadow server reads one byte: no */
+	uint8_t one = 9;
+	CHECK(sesman_udp_answer_tell(ctl[0]));
+	CHECK((recv(ctl[1], &one, 1, 0) == 1) && (one == 0));
+	CHECK(recv(ctl[1], &one, 1, MSG_DONTWAIT) == -1);
+
+	/* the word is no word with a descriptor */
+	CHECK(send_fds(ctl[1], "USER", 4, pair[1], 1) == 0);
+	CHECK(sesman_udp_read_offer(ctl[0], h, &fd, NULL) == -1);
+	CHECK(fd == -1);
+	close(ctl[0]);
+	close(ctl[1]);
+	close(pair[0]);
+	close(pair[1]);
+	return 0;
+}
+
 /* the key in a claim's answer, for the user the kernel names; either side may be older */
 static int test_claim_key(void)
 {
@@ -211,9 +259,10 @@ static int test_claim_key(void)
 	CHECK(pthread_create(&t, NULL, parent, &p) == 0);
 	uint8_t key[SESMAN_UDP_KEY_LEN] = { 0 };
 	bool keyed = false;
-	const bool claimed = sesman_udp_claim_quic(ctl[1], pair[1], 2000, key, &keyed);
+	bool tell = true;
+	const bool claimed = sesman_udp_claim_quic(ctl[1], pair[1], 2000, key, &keyed, &tell);
 	CHECK(pthread_join(t, NULL) == 0);
-	CHECK(claimed && keyed);
+	CHECK(claimed && keyed && !tell);
 	CHECK(memcmp(key, sent, sizeof(key)) == 0);
 	CHECK(p.rc == 2);
 	CHECK(p.uid == (int64_t)getuid());
@@ -230,9 +279,9 @@ static int test_claim_key(void)
 	static const uint8_t no[1 + SESMAN_UDP_KEY_LEN] = { 0 };
 	static const uint8_t other[17] = { 1 };
 	CHECK(send(ctl[0], no, sizeof(no), 0) == (ssize_t)sizeof(no));
-	CHECK(!sesman_udp_claim_quic(ctl[1], pair[1], 2000, key, &keyed) && !keyed);
+	CHECK(!sesman_udp_claim_quic(ctl[1], pair[1], 2000, key, &keyed, &tell) && !keyed);
 	CHECK(send(ctl[0], other, sizeof(other), 0) == (ssize_t)sizeof(other));
-	CHECK(sesman_udp_claim_quic(ctl[1], pair[1], 2000, key, &keyed) && !keyed);
+	CHECK(sesman_udp_claim_quic(ctl[1], pair[1], 2000, key, &keyed, &tell) && !keyed);
 	uint8_t h[SESMAN_UDP_HASH_LEN];
 	int fd = -1;
 	for (int x = 0; x < 2; x++)
@@ -327,6 +376,8 @@ int TestSesmanUdp(int argc, char* argv[])
 	if (test_claim() != 0)
 		return -1;
 	if (test_claim_key() != 0)
+		return -1;
+	if (test_claim_tell() != 0)
 		return -1;
 	return 0;
 }

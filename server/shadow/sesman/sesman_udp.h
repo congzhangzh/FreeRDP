@@ -52,7 +52,13 @@
  * The answer to a claim may carry a key after that byte (sesman_key.h), for the user the kernel
  * says the claim came from: the shadow server makes its connections' stateless reset tokens from
  * it. Either side may be older: a shadow server that reads one byte loses the rest of the message
- * and serves as before, and one that gets one byte sends no resets. */
+ * and serves as before, and one that gets one byte sends no resets.
+ *
+ * A claim comes before the client's login, so it takes the port from nobody. When only a server
+ * that waits without a desktop has it (sesman_door.h), the refusal is 2 bytes, 0 and 1: the shadow
+ * server says there when that client has logged in, the 4 bytes "USER", which are not answered. The
+ * session manager then asks the waiting server to go, and has the shadow server claim QUIC again
+ * with a control-only connection. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -82,6 +88,9 @@ extern "C"
 /** A QUIC claim's message, without its terminating zero */
 #define SESMAN_UDP_QUIC_CLAIM "QUIC"
 #define SESMAN_UDP_QUIC_CLAIM_LEN 4
+/** The word after a login, without its terminating zero */
+#define SESMAN_UDP_LOGGED_IN "USER"
+#define SESMAN_UDP_LOGGED_IN_LEN 4
 /** How long the shadow server waits for the session manager to answer an offer */
 #define SESMAN_UDP_ANSWER_MS 2000
 
@@ -114,9 +123,15 @@ extern "C"
 	 *  datagram socket pair, and waits at most timeoutMs for the answer. fd stays the caller's.
 	 *  @param keyed true when the session manager gave a key for the resets (an older one does
 	 *  not); the caller wipes key after use
+	 *  @param tell true when it was refused and the session manager wants to hear of the login
+	 *  (sesman_udp_logged_in)
 	 *  @return true when the session manager relays QUIC to it */
 	bool sesman_udp_claim_quic(int ctl, int fd, int timeoutMs, uint8_t key[SESMAN_UDP_KEY_LEN],
-	                           bool* keyed);
+	                           bool* keyed, bool* tell);
+
+	/** The shadow server, after a good login, when the answer to its claim asked for it. Does not
+	 *  wait. */
+	bool sesman_udp_logged_in(int ctl);
 
 	/** The session manager, on its end of a new control socket: asks the kernel to name the
 	 *  sender of each message (sesman_udp_read_offer's uid). */
@@ -125,15 +140,18 @@ extern "C"
 	/** The session manager: reads one offer from a control socket that is readable.
 	 *  @return 1 with the hash and *fd (close-on-exec, the caller's now); 2 with *fd for a QUIC
 	 *  claim (hash untouched); 3 without a descriptor when a waiting server asks for the desktop
-	 *  (sesman_door_ask); 0 when the other end closed; -1 when the message was neither that nor a
-	 *  32-byte hash nor "QUIC" with one message socket (any descriptor that came with it is
-	 *  closed already)
+	 *  (sesman_door_ask); 4 without one after a login (sesman_udp_logged_in); 0 when the other
+	 *  end closed; -1 when the message was none of that, nor a 32-byte hash nor "QUIC" with one
+	 *  message socket (any descriptor that came with it is closed already)
 	 *  @param uid may be NULL; the user whose process sent it, from the kernel, or -1 when it did
 	 *  not say (sesman_udp_name_senders) */
 	int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd, int64_t* uid);
 
 	/** The session manager's one-byte answer to an offer. */
 	bool sesman_udp_answer(int ctl, bool relayed);
+
+	/** The session manager's no to a QUIC claim that wants to hear of the login. */
+	bool sesman_udp_answer_tell(int ctl);
 
 	/** The session manager's yes to a QUIC claim, with the user's key. */
 	bool sesman_udp_answer_key(int ctl, const uint8_t key[SESMAN_UDP_KEY_LEN]);

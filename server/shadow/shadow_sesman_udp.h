@@ -40,8 +40,19 @@ BOOL shadow_sesman_udp_accept(const rdpShadowServer* server, int sockfd, int* ct
 /** /quic:sesman: once, on the first connection the session manager relays (ctl), claims QUIC on
  *  its UDP port and listens for QUIC through the relay it gets (sesman/sesman_udp.h). Refused
  *  (another user's server serves it) or failed: tried again with the next connection. Runs on
- *  the listener's thread. */
-void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl);
+ *  the listener's thread.
+ *  @return TRUE when the session manager wants to hear of the client's login
+ *  (shadow_sesman_udp_logged_in()) */
+BOOL shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl);
+
+/** The client's login was checked and is good: said to the session manager when it wants to hear of
+ *  it. The client's thread. */
+void shadow_sesman_udp_logged_in(const rdpShadowClient* client);
+
+/** Whether a client is connected, over TCP or QUIC, one included that still looks at the
+ *  certificate. The listener's thread, after it took the clients that had come. */
+WINPR_ATTR_NODISCARD
+BOOL shadow_sesman_udp_has_clients(const rdpShadowServer* server);
 
 /** hold: a new QUIC client is refused at once and goes on over TCP, through the session manager;
  *  those that are in stay. Any thread. */

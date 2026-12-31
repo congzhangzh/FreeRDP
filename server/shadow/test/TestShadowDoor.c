@@ -98,6 +98,11 @@ static BOOL test_desktop(HANDLE stop)
 	close(other[0]);
 	TEST(shadow_door_check(door, GetTickCount64(), &told) == SHADOW_DOOR_NOTHING);
 
+	/* another user logged in: the server is told once, it counts its clients itself */
+	TEST(sesman_door_leave(ctl[0]));
+	TEST(shadow_door_check(door, GetTickCount64(), &told) == SHADOW_DOOR_LEAVE);
+	TEST(shadow_door_check(door, GetTickCount64(), &told) == SHADOW_DOOR_NOTHING);
+
 	/* nobody logged in: nothing is asked */
 	TEST(quiet(ctl[0]));
 
@@ -108,6 +113,10 @@ static BOOL test_desktop(HANDLE stop)
 	TEST(asked(ctl[0]));
 	TEST(client_start(&b, door, stop, 10000));
 	TEST(quiet(ctl[0]));
+	/* asked to go meanwhile: they still wait */
+	TEST(sesman_door_leave(ctl[0]));
+	TEST(shadow_door_check(door, GetTickCount64(), &told) == SHADOW_DOOR_LEAVE);
+	TEST(WaitForSingleObject(a.thread, 50) == WAIT_TIMEOUT);
 	TEST(sesman_door_answer(ctl[0], nullptr));
 	TEST(shadow_door_check(door, GetTickCount64(), &told) == SHADOW_DOOR_NOTHING);
 	TEST(client_ends(&a, SHADOW_DOOR_NO_DESKTOP));

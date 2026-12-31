@@ -224,12 +224,14 @@ SHADOW_DOOR_NEWS shadow_door_check(rdpShadowDoor* door, UINT64 now, SesmanDoorDe
 	else if (WaitForSingleObject(door->ctlEvent, 0) == WAIT_OBJECT_0)
 	{
 		const int rc = sesman_door_receive(door->ctl, desktop);
-		if (rc > 0)
+		if (rc == 1)
 		{
 			/* nothing more is asked or told there */
 			door_close_ctl(door);
 			news = SHADOW_DOOR_GO;
 		}
+		else if (rc == 2)
+			news = SHADOW_DOOR_LEAVE;
 		else if (rc == 0)
 		{
 			WLog_WARN(TAG, "the session manager could not start the desktop");

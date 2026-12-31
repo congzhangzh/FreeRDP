@@ -89,6 +89,10 @@ extern "C"
 	 *  door's own user, and one start at a time. */
 	bool sesman_door_start(SesmanDoor* door, int64_t uid, uint64_t now);
 
+	/** uid, named by the kernel, has logged in over TCP and needs QUIC: whether the server at the
+	 *  door is asked to go. Only for another user, and not once somebody has logged in there. */
+	bool sesman_door_yields(const SesmanDoor* door, int64_t uid);
+
 	/** Whether the desktop that starts has taken too long */
 	bool sesman_door_late(const SesmanDoor* door, uint64_t now);
 

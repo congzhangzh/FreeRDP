@@ -199,7 +199,8 @@ CONNECTION_CLOSE with CONNECTION_REFUSED): the client goes to TCP in one round t
 ICMP comes back (a mesh VPN, a firewall that drops), which would otherwise cost the client's whole
 QUIC timeout. One user at a time: the first user's server serves it, another's logs `the session
 manager did not give this server QUIC (another user's server serves it)` and takes TCP and
-RDP-UDP only; once the first one ends, the next connection claims it again.
+RDP-UDP only; once the first one ends, the next connection claims it again. A server that only waits
+for a login [makes room](#a-quic-connection-starts-the-desktop) for a user who has logged in.
 
 **When a shadow server is gone**, its QUIC clients would hear nothing until their own timeout (30 s).
 The user's next server tells them at once, with QUIC's stateless reset (RFC 9000 10.3): the client
@@ -217,17 +218,17 @@ client comes back over QUIC, not over TCP.
 
 **Another user's QUIC** reaches the server that holds QUIC once that one has its desktop (while it
 only waits for a login, see [below](#a-quic-connection-starts-the-desktop)): the user's name is
-inside QUIC's encryption. That server closes the connection right after the client's X.224 cookie, before any
-credentials, when the cookie names another user than its own (`a QUIC connection for another
-user ... the client connects over TCP`), with a "connect over TCP" close code; the client then
-connects over TCP, where the session manager reads the cookie and reaches that user's own server,
-and says so (`Connected over TCP, not QUIC: QUIC on this machine is served by another user's
-desktop`). The QUIC certificate is that other user's: a client that knows this machine's
-certificate goes to TCP without asking about it (TCP checks the certificate as always, against
-the same saved entry when QUIC uses the TCP port), and a certificate first accepted over QUIC is
-saved only once the user is logged on. Older clients know neither: on a machine with several
-users, a client older than these releases that asks for QUIC may be asked about a changed
-certificate, or fail to log on; it connects without `/quic`.
+inside QUIC's encryption. That server closes the connection right after the client's X.224 cookie,
+before any credentials, when the cookie names another user than its own (`a QUIC connection for
+another user ... the client connects over TCP`), with a "connect over TCP" close code; the client
+then connects over TCP, where the session manager reads the cookie and reaches that user's own
+server, and says so (`Connected over TCP, not QUIC: QUIC on this machine is served by another user's
+desktop`). The QUIC certificate is that other user's: a client that knows this machine's certificate
+goes to TCP without asking about it (TCP checks the certificate as always, against the same saved
+entry when QUIC uses the TCP port), and a certificate first accepted over QUIC is saved only once
+the user is logged on. Older clients know neither: on a machine with several users, a client older
+than these releases that asks for QUIC may be asked about a changed certificate, or fail to log on;
+it connects without `/quic`.
 
 ### A QUIC connection starts the desktop
 
@@ -259,8 +260,14 @@ and the time, in `quic-tickets` in its `StateDirectory=` (only root reads it; wi
 they last as long as the session manager). The client keeps four per server, port and user name in the
 `server` folder of its configuration, beside the known certificates, readable by its user only.
 
-One user has the QUIC port at a time, the waiting server's user included: while it waits, another
-user's server gets TCP and RDP-UDP only.
+**One user has the QUIC port at a time, and a server that only waits makes room.** Another user
+connects over TCP; once they have logged in, the session manager asks the waiting server to go. When
+nobody is connected to it, it ends, the other user's server claims QUIC in the background, and their
+next connection is QUIC; from then on the server that waits after a logout is theirs. The first user
+comes back the same way: once over TCP, then over QUIC. When a client is connected to the waiting
+server, logged in or not, it stays, and the other user has TCP and RDP-UDP until a later login. A
+connection without a good login never moves it: a shadow server claims QUIC before the login, so
+that claim is refused, and only the word after the login counts (`sesman_udp.h`).
 
 **What this changes on the computer: with `--quic`, the user's own background services
 (`systemctl --user`) run from boot and go on after a logout, because the waiting server belongs to

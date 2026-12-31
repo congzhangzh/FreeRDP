@@ -100,6 +100,15 @@ int sesman_udp_read_preamble(int stream, int timeoutMs, int* ctl)
 	return version;
 }
 
+static bool udp_send(int ctl, const void* data, size_t length)
+{
+	ssize_t rc = 0;
+	do
+		rc = send(ctl, data, length, MSG_NOSIGNAL | MSG_DONTWAIT);
+	while ((rc < 0) && (errno == EINTR));
+	return rc == (ssize_t)length;
+}
+
 /* one message with fd, then the session manager's answer: how many bytes came, 0 for none */
 static size_t sesman_udp_offer_message(int ctl, const void* data, size_t length, int fd,
                                        int timeoutMs, uint8_t* answer, size_t size)
@@ -124,7 +133,7 @@ bool sesman_udp_offer(int ctl, const uint8_t hash[SESMAN_UDP_HASH_LEN], int fd, 
 }
 
 bool sesman_udp_claim_quic(int ctl, int fd, int timeoutMs, uint8_t key[SESMAN_UDP_KEY_LEN],
-                           bool* keyed)
+                           bool* keyed, bool* tell)
 {
 	uint8_t answer[1 + SESMAN_UDP_KEY_LEN] = { 0 };
 	const size_t length =
@@ -132,10 +141,16 @@ bool sesman_udp_claim_quic(int ctl, int fd, int timeoutMs, uint8_t key[SESMAN_UD
 	                             timeoutMs, answer, sizeof(answer));
 	const bool claimed = (length > 0) && (answer[0] == 1);
 	*keyed = claimed && (length == sizeof(answer));
+	*tell = (length == 2) && (answer[0] == 0) && (answer[1] == 1);
 	if (*keyed)
 		memcpy(key, &answer[1], SESMAN_UDP_KEY_LEN);
 	explicit_bzero(answer, sizeof(answer));
 	return claimed;
+}
+
+bool sesman_udp_logged_in(int ctl)
+{
+	return udp_send(ctl, SESMAN_UDP_LOGGED_IN, SESMAN_UDP_LOGGED_IN_LEN);
 }
 
 bool sesman_udp_name_senders(int ctl)
@@ -161,6 +176,10 @@ int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd, i
 	if ((rc == SESMAN_DOOR_ASK_LEN) && (fds == 0) && ((flags & (MSG_TRUNC | MSG_CTRUNC)) == 0) &&
 	    (memcmp(got, SESMAN_DOOR_ASK, SESMAN_DOOR_ASK_LEN) == 0))
 		return 3;
+	if ((rc == SESMAN_UDP_LOGGED_IN_LEN) && (fds == 0) &&
+	    ((flags & (MSG_TRUNC | MSG_CTRUNC)) == 0) &&
+	    (memcmp(got, SESMAN_UDP_LOGGED_IN, SESMAN_UDP_LOGGED_IN_LEN) == 0))
+		return 4;
 	int type = 0;
 	socklen_t typeLen = sizeof(type);
 	const bool message = (*fd >= 0) &&
@@ -185,11 +204,13 @@ int sesman_udp_read_offer(int ctl, uint8_t hash[SESMAN_UDP_HASH_LEN], int* fd, i
 bool sesman_udp_answer(int ctl, bool relayed)
 {
 	const uint8_t answer = relayed ? 1 : 0;
-	ssize_t rc = 0;
-	do
-		rc = send(ctl, &answer, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
-	while ((rc < 0) && (errno == EINTR));
-	return rc == 1;
+	return udp_send(ctl, &answer, 1);
+}
+
+bool sesman_udp_answer_tell(int ctl)
+{
+	static const uint8_t answer[2] = { 0, 1 };
+	return udp_send(ctl, answer, sizeof(answer));
 }
 
 bool sesman_udp_answer_key(int ctl, const uint8_t key[SESMAN_UDP_KEY_LEN])

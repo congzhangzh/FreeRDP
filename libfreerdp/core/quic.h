@@ -227,7 +227,7 @@ extern "C"
 	/** @brief tests: drop this percentage (0-100) of the datagrams the engine sends and receives */
 	FREERDP_LOCAL void quic_set_test_loss(double percent);
 
-	/** @brief tests only: how many connections the listener has, handshakes included */
+	/** @brief how many connections the listener has, handshakes included */
 	WINPR_ATTR_NODISCARD
 	FREERDP_LOCAL size_t quic_listener_count(rdpQuicListener* listener);
 

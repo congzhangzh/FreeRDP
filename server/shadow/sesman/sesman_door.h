@@ -29,6 +29,9 @@
  * what the server needs to know of it, or that there is none. The same process then opens the
  * desktop and goes on as every other shadow server, with the connection that waited.
  *
+ * It has the QUIC port meanwhile. When another user has logged in over TCP, the session manager
+ * asks it to go: "L". It does while nobody is connected to it, else it stays.
+ *
  * The kernel names the user who asks (sesman_udp_name_senders), and only that user's desktop is
  * started for it. */
 
@@ -70,9 +73,12 @@ extern "C"
 	 *  @return false for a desktop that cannot be told (nothing was sent) or a failed send */
 	bool sesman_door_answer(int ctl, const SesmanDoorDesktop* desktop);
 
+	/** The session manager: another user needs the port, the waiting server is to go if it can. */
+	bool sesman_door_leave(int ctl);
+
 	/** The waiting server, when ctl is readable. Does not wait.
-	 *  @return 1 with the desktop, 0 when there is none, -1 when the session manager is gone or
-	 *  sent something else */
+	 *  @return 1 with the desktop, 0 when there is none, 2 for sesman_door_leave(), -1 when the
+	 * session manager is gone or sent something else */
 	int sesman_door_receive(int ctl, SesmanDoorDesktop* desktop);
 
 #ifdef __cplusplus

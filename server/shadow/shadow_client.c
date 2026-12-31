@@ -1228,6 +1228,8 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 			return FALSE;
 		subsystem = client->subsystem;
 	}
+	if (authStatus >= 0)
+		shadow_sesman_udp_logged_in(client);
 #endif
 	if (authStatus >= 0)
 		freerdp_peer_quic_give_tickets(peer);
@@ -6410,7 +6412,7 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	    !shadow_sesman_udp_accept(server, sockfd, &sesmanUdpCtl, &controlOnly))
 		return FALSE;
 	/* before the connection offers its tunnel: one answer at a time on its control socket */
-	shadow_sesman_udp_claim_quic(server, sesmanUdpCtl);
+	const BOOL tellLogin = shadow_sesman_udp_claim_quic(server, sesmanUdpCtl);
 	if (controlOnly)
 	{
 		/* a pre-start: QUIC was all it came for (the listener drops the connection and logs
@@ -6437,6 +6439,7 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	client->sockfd = sockfd;
 	client->sesmanUdpCtl = sesmanUdpCtl;
 #if defined(WITH_SHADOW_SESMAN_UDP)
+	client->sesmanTellLogin = tellLogin;
 	if (server->door)
 		client->loginBy = shadow_door_login_by(server->door, GetTickCount64());
 #endif

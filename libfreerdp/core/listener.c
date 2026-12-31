@@ -497,6 +497,19 @@ void freerdp_listener_door_quic(freerdp_listener* instance, BOOL door)
 #endif
 }
 
+size_t freerdp_listener_count_quic(freerdp_listener* instance)
+{
+	WINPR_ASSERT(instance);
+	size_t count = 0;
+#if defined(WITH_QUIC)
+	const rdpListener* listener = (const rdpListener*)instance->listener;
+	WINPR_ASSERT(listener);
+	for (size_t x = 0; x < listener->num_quic; x++)
+		count += quic_listener_count(listener->quic[x]);
+#endif
+	return count;
+}
+
 size_t freerdp_listener_drop_closed_quic_relays(freerdp_listener* instance)
 {
 	WINPR_ASSERT(instance);

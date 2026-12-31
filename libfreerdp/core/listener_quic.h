@@ -62,6 +62,12 @@ extern "C"
 	 * Exported for the servers of this source tree, no public header names it. */
 	FREERDP_API void freerdp_peer_quic_give_tickets(freerdp_peer* client);
 
+	/** @brief The QUIC connections there are, those included that no peer was made for yet (their
+	 * handshake goes on, or their user still looks at the certificate). Call it on the thread that
+	 * runs the listener. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_LOCAL size_t freerdp_listener_count_quic(freerdp_listener* instance);
+
 	/** @brief A QUIC client was sent the last thing it is told: our side of its stream ends, what
 	 * it still sends is dropped until it has closed, for ms at most (dropped: how many bytes).
 	 * Nothing can be written after it. Call it on the peer's own thread.

@@ -87,6 +87,11 @@ bool sesman_door_start(SesmanDoor* door, int64_t uid, uint64_t now)
 	return true;
 }
 
+bool sesman_door_yields(const SesmanDoor* door, int64_t uid)
+{
+	return (uid >= 0) && (door->user >= 0) && (door->user != uid) && !door->starting;
+}
+
 bool sesman_door_late(const SesmanDoor* door, uint64_t now)
 {
 	return door->starting && (now >= door->started) &&

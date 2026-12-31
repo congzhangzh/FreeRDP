@@ -48,6 +48,7 @@ typedef enum
 {
 	SHADOW_DOOR_NOTHING, /**< nothing new */
 	SHADOW_DOOR_GO,      /**< the desktop is there: to be opened */
+	SHADOW_DOOR_LEAVE,   /**< another user needs QUIC: the server ends if nobody is connected */
 	SHADOW_DOOR_OVER     /**< the session manager is gone, or never came: the server ends */
 } SHADOW_DOOR_NEWS;
 

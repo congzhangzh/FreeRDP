@@ -77,6 +77,10 @@ static int test_answer(void)
 	CHECK(sesman_door_answer(ctl[0], NULL));
 	CHECK(sesman_door_receive(ctl[1], &got) == 0);
 
+	/* another user needs the port */
+	CHECK(sesman_door_leave(ctl[0]));
+	CHECK(sesman_door_receive(ctl[1], &got) == 2);
+
 	/* what is no desktop is not told: nothing was sent */
 	const char* sizes[] = { "1920", "1920x", "x1080", "1920x1080x", "192000x1080", "-1x10" };
 	for (size_t x = 0; x < sizeof(sizes) / sizeof(sizes[0]); x++)

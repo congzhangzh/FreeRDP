@@ -1803,6 +1803,17 @@ static BOOL shadow_server_at_the_door(rdpShadowServer* server)
 			WLog_ERR(TAG, "Failed to check FreeRDP file descriptor");
 			break;
 		}
+		/* after the clients that had come */
+		if (news == SHADOW_DOOR_LEAVE)
+		{
+			if (!shadow_sesman_udp_has_clients(server))
+			{
+				WLog_INFO(TAG, "another user logged in and nobody is connected here: this server "
+				               "ends, QUIC is theirs");
+				break;
+			}
+			WLog_INFO(TAG, "another user logged in, but a client is connected here: QUIC stays");
+		}
 		shadow_sesman_udp_check_quic(server);
 	}
 	shadow_door_opened(door, opened);

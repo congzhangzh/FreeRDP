@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <winpr/assert.h>
+#include <winpr/collections.h>
 #include <freerdp/log.h>
 
 #include "../../libfreerdp/core/udplistener.h"
@@ -118,12 +119,12 @@ void shadow_sesman_udp_check_quic(rdpShadowServer* server)
 	               "claims it again, with the next connection");
 }
 
-void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
+BOOL shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
 {
 	WINPR_ASSERT(server);
 	if (!server->quicSesman || (ctl < 0) ||
 	    !freerdp_settings_get_bool(server->settings, FreeRDP_QuicTransport))
-		return;
+		return FALSE;
 
 	/* First the connections of the relay that ended go, all of them, then QUIC is claimed again:
 	 * from that claim on this server answers a packet of an unknown connection with a stateless
@@ -133,24 +134,28 @@ void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
 	 * away, there and here (libfreerdp/core/quic_cid.h). */
 	shadow_sesman_udp_check_quic(server);
 	if (server->quicOpen)
-		return;
+		return FALSE;
 
 	int pair[2] = { -1, -1 };
 	if (!freerdp_udp_socket_pair(pair))
 	{
 		WLog_WARN(TAG, "no socket pair for QUIC through the session manager");
-		return;
+		return FALSE;
 	}
 	uint8_t key[SESMAN_UDP_KEY_LEN] = WINPR_C_ARRAY_INIT;
 	bool keyed = false;
-	const bool claimed = sesman_udp_claim_quic(ctl, pair[1], SESMAN_UDP_ANSWER_MS, key, &keyed);
+	bool tell = false;
+	const bool claimed =
+	    sesman_udp_claim_quic(ctl, pair[1], SESMAN_UDP_ANSWER_MS, key, &keyed, &tell);
 	(void)close(pair[1]);
 	if (!claimed)
 	{
 		(void)close(pair[0]);
-		WLog_INFO(TAG, "the session manager did not give this server QUIC (another user's server "
-		               "serves it): TCP and RDP-UDP only, tried again with the next connection");
-		return;
+		WLog_INFO(TAG,
+		          "the session manager did not give this server QUIC (another user's server "
+		          "serves it): TCP and RDP-UDP only, tried again %s",
+		          tell ? "after the login" : "with the next connection");
+		return tell;
 	}
 	/* before the first client: at the door each proves its address, and only a few are taken */
 	freerdp_listener_door_quic(server->listener,
@@ -163,10 +168,25 @@ void shadow_sesman_udp_claim_quic(rdpShadowServer* server, int ctl)
 	{
 		(void)close(pair[0]);
 		WLog_WARN(TAG, "QUIC through the session manager could not start");
-		return;
+		return FALSE;
 	}
 	server->quicOpen = TRUE;
 	WLog_INFO(TAG, "QUIC: serving it through the session manager's UDP port");
+	return FALSE;
+}
+
+void shadow_sesman_udp_logged_in(const rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+	if (client->sesmanTellLogin && !sesman_udp_logged_in(client->sesmanUdpCtl))
+		WLog_WARN(TAG, "could not tell the session manager of the login: QUIC comes later");
+}
+
+BOOL shadow_sesman_udp_has_clients(const rdpShadowServer* server)
+{
+	WINPR_ASSERT(server);
+	return (ArrayList_Count(server->clients) > 0) ||
+	       (freerdp_listener_count_quic(server->listener) > 0);
 }
 
 void shadow_sesman_udp_hold_quic(rdpShadowServer* server, BOOL hold)
