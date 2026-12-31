@@ -110,6 +110,24 @@ static int small_queue(void)
 	return ok;
 }
 
+/* 200 kbit/s, two frames sent 114 ms apart: their acknowledgements come as close together, which is
+ * no rate (it read 1247 kbit/s, and the next picture went out sharp, 230 KB in 10 s) */
+static int close_together(void)
+{
+	int ok = 1;
+	SHADOW_GFX_BYTES b;
+	shadow_gfx_bytes_init(&b, SHADOW_GFX_BYTES_QUEUE_MS_DEFAULT);
+	shadow_gfx_bytes_start_rate(&b, 180);
+	shadow_gfx_bytes_sent(&b, 1, 23000, 1000 * MS);
+	(void)shadow_gfx_bytes_acked(&b, 1, 2295 * MS, 1295 * MS);
+	shadow_gfx_bytes_sent(&b, 2, 6000, 2393 * MS);
+	shadow_gfx_bytes_sent(&b, 3, 16500, 2508 * MS);
+	(void)shadow_gfx_bytes_acked(&b, 2, 3520 * MS, 1127 * MS);
+	(void)shadow_gfx_bytes_acked(&b, 3, 3626 * MS, 1118 * MS);
+	ok &= check("still a slow line", shadow_gfx_bytes_rate(&b) < 25000);
+	return ok;
+}
+
 /* 1 MB/s, then 25 KB/s: seen with the first second of a full line, not 10 s later */
 static int fall(void)
 {
@@ -215,7 +233,7 @@ int TestShadowGfxBytes(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	const int ok =
-	    slow_link() & typing() & small_queue() & fall() & lan() & edges() & command_bytes();
+	const int ok = slow_link() & typing() & small_queue() & close_together() & fall() & lan() &
+	               edges() & command_bytes();
 	return ok ? 0 : -1;
 }

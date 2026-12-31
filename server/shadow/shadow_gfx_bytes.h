@@ -66,6 +66,7 @@ typedef struct
 	UINT64 ckptNs; /* 0: idle */
 	UINT64 ckptBytes;
 	BOOL ckptIdle; /* an acknowledgement since ckptNs came without a queue: the line had room */
+	BOOL ckptAtAck; /* ckptNs is an acknowledgement's time, not a send's */
 	UINT64 sampleNs[SHADOW_GFX_BYTES_SAMPLES];
 	UINT64 sampleRate[SHADOW_GFX_BYTES_SAMPLES]; /* bytes per second */
 	UINT32 sampleNext;

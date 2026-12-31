@@ -49,6 +49,7 @@ void shadow_gfx_bytes_sent(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT32 bytes, UI
 		b->ckptNs = tickNs;
 		b->ckptBytes = 0;
 		b->ckptIdle = FALSE;
+		b->ckptAtAck = FALSE;
 	}
 	SHADOW_GFX_BYTES_SLOT* slot = &b->ring[frameId % SHADOW_GFX_BYTES_RING];
 	/* a frame still out in its slot was never acknowledged in 64 frames: its bytes are not
@@ -69,7 +70,11 @@ static BOOL bytes_sample(SHADOW_GFX_BYTES* b, UINT64 tickNs)
 		return FALSE;
 	const UINT64 span = tickNs - b->ckptNs;
 	const BOOL idle = (b->unacked == 0);
-	if ((span < SHADOW_GFX_BYTES_SAMPLE_NS) && !(idle && (span >= SHADOW_GFX_BYTES_IDLE_SAMPLE_NS)))
+	/* A short one only from a send to the acknowledgement that leaves nothing on the way. From one
+	 * acknowledgement to the next it is no rate: two frames sent 114 ms apart on a line of 200
+	 * kbit/s were acknowledged 106 ms apart, "1247 kbit/s". */
+	const BOOL whole = idle && !b->ckptAtAck && (span >= SHADOW_GFX_BYTES_IDLE_SAMPLE_NS);
+	if ((span < SHADOW_GFX_BYTES_SAMPLE_NS) && !whole)
 		return FALSE;
 	const UINT64 rate = b->ckptBytes * 1000000000ull / span;
 	const BOOL full = !b->ckptIdle;
@@ -90,6 +95,7 @@ static BOOL bytes_sample(SHADOW_GFX_BYTES* b, UINT64 tickNs)
 		b->sampleNext = (b->sampleNext + 1) % SHADOW_GFX_BYTES_SAMPLES;
 	}
 	b->ckptIdle = FALSE;
+	b->ckptAtAck = !idle;
 	b->ckptNs = idle ? 0 : tickNs;
 	b->ckptBytes = 0;
 	return sure;
