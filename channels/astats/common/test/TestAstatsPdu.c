@@ -638,6 +638,85 @@ int TestAstatsPdu(int argc, char* argv[])
 		free(wt);
 		free(line);
 	}
+	{
+		/* CODEC_WISH: the form and the capability sets, whole or refused */
+		ASTATS_CODEC_WISH wish = { 0 };
+		wish.number = 7;
+		wish.codec = ASTATS_CODEC_HEVC;
+		wish.chroma = 444;
+		wish.bitDepth = 10;
+		wish.count = 2;
+		wish.sets[0].version = 0x000B0500;
+		wish.sets[0].flags = 0x2420;
+		wish.sets[1].version = 0x00030000;
+		wish.sets[1].flags = 0x42000000;
+		Stream_ResetPosition(s);
+		CHECK(astats_write_codec_wish(s, &wish));
+		Stream_SealLength(s);
+		const size_t full = Stream_Length(s);
+		CHECK(full == 13 + 2 * 9);
+		CHECK((Stream_Buffer(s)[0] == 11) && (Stream_Buffer(s)[1] == 0));
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu));
+		CHECK((pdu.pduType == ASTATS_PDU_CODEC_WISH) && (pdu.wish.number == 7));
+		CHECK((pdu.wish.codec == ASTATS_CODEC_HEVC) && (pdu.wish.chroma == 444));
+		CHECK((pdu.wish.bitDepth == 10) && (pdu.wish.count == 2));
+		CHECK((pdu.wish.sets[0].version == 0x000B0500) && (pdu.wish.sets[0].flags == 0x2420));
+		CHECK(pdu.wish.sets[1].flags == 0x42000000);
+		for (size_t cut = 1; cut < full - 4; cut++)
+		{
+			Stream_ResetPosition(s);
+			Stream_SetLength(s, full - cut);
+			CHECK(!astats_read(s, &pdu));
+		}
+
+		/* no number, no set, too many: refused, by the writer and the reader */
+		wish.count = 0;
+		CHECK(!astats_write_codec_wish(s, &wish));
+		wish.count = ASTATS_MAX_CAPSETS + 1;
+		CHECK(!astats_write_codec_wish(s, &wish));
+		wish.count = 1;
+		wish.number = 0;
+		CHECK(!astats_write_codec_wish(s, &wish));
+		{
+			const BYTE none[] = { 11, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+			const BYTE tooMany[] = { 11, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, ASTATS_MAX_CAPSETS + 1 };
+			const BYTE tooShort[] = { 11, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 4, 1, 2, 3, 4 };
+			/* a newer client's set, two bytes longer */
+			const BYTE newer[] = { 11, 0,  1, 0, 1, 0, 0, 0, 0, 0, 0,    0,
+				                   1,  10, 1, 0, 1, 0, 2, 0, 0, 0, 0xAA, 0xBB };
+			wStream sbuffer = { 0 };
+			CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, none, sizeof(none)), &pdu));
+			CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, tooMany, sizeof(tooMany)), &pdu));
+			CHECK(!astats_read(Stream_StaticConstInit(&sbuffer, tooShort, sizeof(tooShort)), &pdu));
+			CHECK(astats_read(Stream_StaticConstInit(&sbuffer, newer, sizeof(newer)), &pdu));
+			CHECK((pdu.wish.sets[0].version == 0x00010001) && (pdu.wish.sets[0].flags == 2));
+		}
+
+		/* CODEC_ANSWER, with a reason, a control character in it, and without one */
+		Stream_ResetPosition(s);
+		CHECK(astats_write_codec_answer(s, 7, ASTATS_CODEC_FAILED, 2, "no\nencoder"));
+		Stream_SealLength(s);
+		const size_t length = Stream_Length(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu));
+		CHECK((pdu.pduType == ASTATS_PDU_CODEC_ANSWER) && (pdu.answerNumber == 7));
+		CHECK((pdu.answerResult == ASTATS_CODEC_FAILED) && (pdu.answerConfirms == 2));
+		CHECK(strcmp(pdu.answerText, "no?encoder") == 0);
+		for (size_t cut = 1; cut < length - 4; cut++)
+		{
+			Stream_ResetPosition(s);
+			Stream_SetLength(s, length - cut);
+			CHECK(!astats_read(s, &pdu));
+		}
+		Stream_ResetPosition(s);
+		CHECK(astats_write_codec_answer(s, 0, ASTATS_CODEC_READY, 0, nullptr));
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
+		CHECK(astats_read(s, &pdu) && (pdu.answerResult == ASTATS_CODEC_READY));
+		CHECK((pdu.answerNumber == 0) && (pdu.answerText[0] == '\0'));
+		CHECK(strcmp(astats_codec_result_text(ASTATS_CODEC_DONE), "done") == 0);
+	}
 	rc = 0;
 fail:
 	Stream_Free(s, TRUE);

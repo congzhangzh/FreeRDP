@@ -75,8 +75,9 @@ extern "C"
 	FREERDP_API BOOL astats_server_context_screens(astats_server_context* context, UINT32 list,
 	                                               const ASTATS_SCREEN* screens, size_t count);
 
-	/** reads what the client sent: TRUE with the first ASTATS_PDU_PICK found in pick (other
-	 *  PDUs are read and dropped), FALSE when there is none. Cheap when nothing came; call it
+	/** reads what the client sent: TRUE with the first ASTATS_PDU_PICK found in pick, FALSE when
+	 *  there is none. A PDU another reader of this header takes is kept for it, the newest of
+	 *  its kind; the rest is dropped. Cheap when nothing came; call it
 	 *  where the channel is served (astats_server_context_check()'s thread).
 	 *  @since version 3.34.0 */
 	WINPR_ATTR_NODISCARD
@@ -87,6 +88,20 @@ extern "C"
 	 *  @since version 3.34.0 */
 	FREERDP_API BOOL astats_server_context_picked(astats_server_context* context, UINT32 list,
 	                                              BYTE result);
+
+	/** reads what the client sent, as astats_server_context_read_pick(): TRUE with an
+	 *  ASTATS_PDU_CODEC_WISH in wish. @since version 3.36.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL astats_server_context_read_codec_wish(astats_server_context* context,
+	                                                       ASTATS_CODEC_WISH* wish);
+
+	/** sends ASTATS_PDU_CODEC_ANSWER to the wish of that number (ASTATS_CODEC_*), with the
+	 *  capability confirms it had and why not (text, may be nullptr); number 0 and
+	 *  ASTATS_CODEC_READY: this server takes wishes. FALSE while the channel is not open.
+	 *  @since version 3.36.0 */
+	FREERDP_API BOOL astats_server_context_codec_answer(astats_server_context* context,
+	                                                    UINT32 number, BYTE result, BYTE confirms,
+	                                                    const char* text);
 
 	/** sends ASTATS_PDU_SCREENS_DID: what the server did with the screens the client wished for.
 	 *  FALSE while the channel is not open. @since version 3.35.0 */

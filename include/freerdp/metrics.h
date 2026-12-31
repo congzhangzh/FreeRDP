@@ -129,6 +129,16 @@ extern "C"
 		UINT32 ServerScreensDidBefore;
 		UINT32 ServerScreensDidNow;
 		UINT32 ServerScreensDidAnswers;
+		/** ASTATS_PDU_CODEC_ANSWER: whether this server changes the codec in the running session
+		 *  (ServerCodecReady), and its last answer to a wish: the wish's number, the result
+		 *  (ASTATS_CODEC_*), how many capability confirms it sent for it, why not.
+		 *  ServerCodecAnswers counts the answers, written last. @since version 3.36.0 */
+		BOOL ServerCodecReady;
+		UINT32 ServerCodecNumber;
+		UINT32 ServerCodecResult;
+		UINT32 ServerCodecConfirms;
+		char ServerCodecText[256];
+		UINT32 ServerCodecAnswers;
 	};
 	typedef struct rdp_metrics rdpMetrics;
 

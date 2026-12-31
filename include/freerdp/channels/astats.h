@@ -75,7 +75,7 @@
  * in a new field, never by leaving this rule silently untrue. Entries come by id; an id is the
  *    server's index of the screen in this list: a new list (a screen plugged or unplugged) may
  *    number them again, so a reader matches by id within the newest list only.
- *  - ASTATS_PDU_PICK, client to server, the only PDU a client sends: the screens the client
+ *  - ASTATS_PDU_PICK, client to server, the screens the client
  *    wants in its picture. UINT32 list (the SCREENS list the ids are from), UINT8 count (1 to
  *    ASTATS_MAX_SCREENS), count UINT8 ids. The picture becomes their bounding box, for the
  *    whole server (every client sees one picture), without a reconnect. With two or more
@@ -112,6 +112,23 @@
  *    A client without a wish gets it only when another device's screens were kept
  *    (ASTATS_DID_OTHER_DEVICE); so may any client later, once, when its own screens changed and
  *    the server did not follow. Since 2026-12.
+ *  - ASTATS_PDU_CODEC_WISH, client to server: the codec, colour and depth the client wants from
+ *    now on, in this connection. UINT32 number (from 1, one more at each wish), UINT8 codec
+ *    (ASTATS_CODEC_*), UINT16 chroma (420, 444, 0 open), UINT8 bitDepth (8, 10, 0 open), UINT8
+ *    count (1 to ASTATS_MAX_CAPSETS), then count entries, each UINT8 length (the bytes after
+ *    it), UINT32 version, UINT32 flags: the RDPGFX capability sets the client would advertise
+ *    if it connected with that choice. One wish at a time: the next one after the answer. A
+ *    client sends it only to a server that said it takes them (ASTATS_CODEC_READY). Since
+ *    2026-12 (FreeRDP 3.36.0).
+ *  - ASTATS_PDU_CODEC_ANSWER, server to client: UINT32 number (the wish's; 0 with
+ *    ASTATS_CODEC_READY, once after the HELLO), UINT8 result (ASTATS_CODEC_*_RESULT), UINT8
+ *    confirms, UINT8 length + that many bytes of UTF-8 text, why not (may be empty). The change
+ *    itself comes on the graphics channel, after the last picture in the old form: a
+ *    capability confirm, the surfaces deleted and created again without a Reset Graphics, then
+ *    a whole picture. confirms says how many of them this wish has had there: 1 when done, 0
+ *    when refused before anything was sent, 2 when the first picture failed and the old form
+ *    was confirmed again. The two channels have no common order, so the client counts them.
+ *    Since 2026-12 (FreeRDP 3.36.0).
  * A reader skips PDU types and ids it does not know, so new ones are added without a new
  * version.
  * @{ */
@@ -142,6 +159,27 @@ typedef enum
 #define ASTATS_NOTICE_MAX 255u
 #define ASTATS_PDU_WEBTRANSPORT 9u
 #define ASTATS_PDU_SCREENS_DID 10u
+#define ASTATS_PDU_CODEC_WISH 11u
+#define ASTATS_PDU_CODEC_ANSWER 12u
+
+/* ASTATS_PDU_CODEC_WISH's codec: never renumbered, new ones appended */
+typedef enum
+{
+	ASTATS_CODEC_AUTO = 0, /**< what the connection itself would choose */
+	ASTATS_CODEC_H264 = 1,
+	ASTATS_CODEC_HEVC = 2,
+	ASTATS_CODEC_AV1 = 3,
+	ASTATS_CODEC_AV2 = 4
+} ASTATS_CODEC;
+
+/* ASTATS_PDU_CODEC_ANSWER's result: never renumbered, new ones appended */
+typedef enum
+{
+	ASTATS_CODEC_READY = 0, /**< no answer: this server takes wishes */
+	ASTATS_CODEC_DONE = 1,  /**< the pictures are in the new form */
+	ASTATS_CODEC_CANT = 2,  /**< this server does not send that form; nothing changed */
+	ASTATS_CODEC_FAILED = 3 /**< the encoder failed; the old form is used */
+} ASTATS_CODEC_RESULT;
 
 /* "Screens on the server", what a client wishes (FreeRDP_ScreensOnServer): never renumbered */
 typedef enum
@@ -282,6 +320,30 @@ typedef struct
 	BYTE before; /**< screens the session had */
 	BYTE now;    /**< and has */
 } ASTATS_SCREENS_DID;
+
+/* the most capability sets an ASTATS_PDU_CODEC_WISH carries */
+#define ASTATS_MAX_CAPSETS 32u
+
+/** one capability set of an ASTATS_PDU_CODEC_WISH, as in an RDPGFX_CAPSET */
+typedef struct
+{
+	UINT32 version;
+	UINT32 flags;
+} ASTATS_CAPSET;
+
+/** ASTATS_PDU_CODEC_WISH: the form a client wants its pictures in */
+typedef struct
+{
+	UINT32 number;
+	BYTE codec;    /**< ASTATS_CODEC_* */
+	UINT16 chroma; /**< 420, 444, 0 open */
+	BYTE bitDepth; /**< 8, 10, 0 open */
+	BYTE count;    /**< 1 to ASTATS_MAX_CAPSETS */
+	ASTATS_CAPSET sets[ASTATS_MAX_CAPSETS];
+} ASTATS_CODEC_WISH;
+
+/* the longest text an ASTATS_PDU_CODEC_ANSWER carries; a longer one is cut */
+#define ASTATS_CODEC_TEXT_MAX 255u
 
 /* the most hashes an ASTATS_PDU_WEBTRANSPORT carries (a year of 13-day certificates) */
 #define ASTATS_MAX_WT_HASHES 40u

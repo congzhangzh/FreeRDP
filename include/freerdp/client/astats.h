@@ -38,6 +38,13 @@ extern "C"
 	typedef UINT (*pcAstatsPick)(AstatsClientContext* context, UINT32 list, const BYTE* ids,
 	                             size_t count);
 
+	/** sends ASTATS_PDU_CODEC_WISH: the codec, colour and depth wanted from now on. Only to a
+	 *  server that takes wishes (rdpMetrics ServerCodecReady), and one at a time: the answer
+	 *  comes as ASTATS_PDU_CODEC_ANSWER (rdpMetrics ServerCodec*). CHANNEL_RC_OK when sent,
+	 *  ERROR_INVALID_PARAMETER for a bad wish, ERROR_NOT_CONNECTED while the channel is not
+	 *  open. Any thread. @since version 3.36.0 */
+	typedef UINT (*pcAstatsCodecWish)(AstatsClientContext* context, const ASTATS_CODEC_WISH* wish);
+
 	/** called on the channel's thread after a PDU from the server was read and rdpMetrics
 	 *  updated with it (pduType: ASTATS_PDU_*), for a reader that copies what it needs then
 	 *  rather than when its own data comes (the web client's, when no frame follows).
@@ -55,6 +62,8 @@ extern "C"
 
 		WINPR_ATTR_NODISCARD pcAstatsPick Pick;
 		pcAstatsReceived Received; /**< @since version 3.34.0 */
+
+		WINPR_ATTR_NODISCARD pcAstatsCodecWish CodecWish; /**< @since version 3.36.0 */
 	};
 
 #ifdef __cplusplus

@@ -171,6 +171,23 @@ static UINT astats_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 				          pdu->did.wish, astats_did_result_text(pdu->did.result), pdu->did.before,
 				          pdu->did.now);
 				break;
+			case ASTATS_PDU_CODEC_ANSWER:
+				if (pdu->answerResult == ASTATS_CODEC_READY)
+				{
+					metrics->ServerCodecReady = TRUE;
+					WLog_DBG(TAG, "the server changes the codec in the running session");
+					break;
+				}
+				(void)_snprintf(metrics->ServerCodecText, sizeof(metrics->ServerCodecText), "%s",
+				                pdu->answerText);
+				metrics->ServerCodecNumber = pdu->answerNumber;
+				metrics->ServerCodecResult = pdu->answerResult;
+				metrics->ServerCodecConfirms = pdu->answerConfirms;
+				metrics->ServerCodecAnswers++;
+				WLog_INFO(TAG, "codec wish %" PRIu32 ": %s%s%s", pdu->answerNumber,
+				          astats_codec_result_text(pdu->answerResult),
+				          pdu->answerText[0] ? ": " : "", pdu->answerText);
+				break;
 			case ASTATS_PDU_NOTICE:
 				(void)_snprintf(metrics->ServerNotice, sizeof(metrics->ServerNotice), "%s",
 				                pdu->notice);
@@ -209,6 +226,37 @@ static UINT astats_on_close(IWTSVirtualChannelCallback* pChannelCallback)
 	return CHANNEL_RC_OK;
 }
 
+/* any thread: the lock keeps the channel callback alive for the write */
+static UINT astats_send(ASTATS_PLUGIN* astats, wStream* s)
+{
+	WINPR_ASSERT(astats);
+	UINT rc = ERROR_NOT_CONNECTED;
+	EnterCriticalSection(&astats->lock);
+	GENERIC_CHANNEL_CALLBACK* callback =
+	    astats->base.listener_callback ? astats->base.listener_callback->channel_callback : nullptr;
+	if (callback && callback->channel && callback->channel->Write)
+		rc = callback->channel->Write(callback->channel, (UINT32)Stream_GetPosition(s),
+		                              Stream_Buffer(s), nullptr);
+	LeaveCriticalSection(&astats->lock);
+	return rc;
+}
+
+static UINT astats_codec_wish(AstatsClientContext* context, const ASTATS_CODEC_WISH* wish)
+{
+	if (!context || !wish)
+		return ERROR_INVALID_PARAMETER;
+	BYTE buffer[13 + 9 * ASTATS_MAX_CAPSETS] = WINPR_C_ARRAY_INIT;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	wStream* s = Stream_StaticInit(&sbuffer, buffer, sizeof(buffer));
+	if (!astats_write_codec_wish(s, wish))
+		return ERROR_INVALID_PARAMETER;
+
+	const UINT rc = astats_send((ASTATS_PLUGIN*)context->handle, s);
+	if (rc != CHANNEL_RC_OK)
+		WLog_WARN(TAG, "codec wish %" PRIu32 " not sent: 0x%08" PRIx32, wish->number, rc);
+	return rc;
+}
+
 static UINT astats_pick(AstatsClientContext* context, UINT32 list, const BYTE* ids, size_t count)
 {
 	if (!context || !ids || (count == 0) || (count > ASTATS_MAX_SCREENS))
@@ -226,14 +274,7 @@ static UINT astats_pick(AstatsClientContext* context, UINT32 list, const BYTE* i
 	if (!astats_write_pick(s, &pick))
 		return ERROR_INVALID_PARAMETER;
 
-	UINT rc = ERROR_NOT_CONNECTED;
-	EnterCriticalSection(&astats->lock);
-	GENERIC_CHANNEL_CALLBACK* callback =
-	    astats->base.listener_callback ? astats->base.listener_callback->channel_callback : nullptr;
-	if (callback && callback->channel && callback->channel->Write)
-		rc = callback->channel->Write(callback->channel, (UINT32)Stream_GetPosition(s), buffer,
-		                              nullptr);
-	LeaveCriticalSection(&astats->lock);
+	const UINT rc = astats_send(astats, s);
 	if (rc == CHANNEL_RC_OK)
 		WLog_INFO(TAG, "picked %" PRIuz " screen(s) of server list %" PRIu32, count, list);
 	else
@@ -259,6 +300,7 @@ static UINT init_plugin_cb(GENERIC_DYNVC_PLUGIN* base, rdpContext* rcontext,
 	context->handle = astats;
 	context->rdpcontext = rcontext;
 	context->Pick = astats_pick;
+	context->CodecWish = astats_codec_wish;
 	astats->context = context;
 	/* the ChannelConnected event hands it out */
 	astats->base.iface.pInterface = context;

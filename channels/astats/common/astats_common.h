@@ -244,18 +244,83 @@ static inline BOOL astats_write_screens_did(wStream* s, const ASTATS_SCREENS_DID
 	return TRUE;
 }
 
+/* the bytes of text that fit in max, cut on a character's start, not inside a UTF-8 sequence */
+WINPR_ATTR_NODISCARD
+static inline size_t astats_text_length(const char* text, size_t max)
+{
+	WINPR_ASSERT(text);
+	size_t len = strnlen(text, max + 1);
+	if (len > max)
+	{
+		len = max;
+		while ((len > 0) && ((((unsigned char)text[len]) & 0xC0) == 0x80))
+			len--;
+	}
+	return len;
+}
+
+/* control characters as '?': the text is shown to the user and logged */
+static inline void astats_text_clean(char* text, size_t len)
+{
+	for (size_t x = 0; x < len; x++)
+	{
+		const unsigned char c = (unsigned char)text[x];
+		if ((c < 0x20) || (c == 0x7f))
+			text[x] = '?';
+	}
+}
+
+/** a CODEC_WISH PDU (client to server) */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_write_codec_wish(wStream* s, const ASTATS_CODEC_WISH* wish)
+{
+	WINPR_ASSERT(s);
+	if (!wish || (wish->number == 0) || (wish->count == 0) || (wish->count > ASTATS_MAX_CAPSETS))
+		return FALSE;
+	if (!Stream_EnsureRemainingCapacity(s, 13ull + 9ull * wish->count))
+		return FALSE;
+	Stream_Write_UINT16(s, ASTATS_PDU_CODEC_WISH);
+	Stream_Write_UINT16(s, ASTATS_VERSION);
+	Stream_Write_UINT32(s, wish->number);
+	Stream_Write_UINT8(s, wish->codec);
+	Stream_Write_UINT16(s, wish->chroma);
+	Stream_Write_UINT8(s, wish->bitDepth);
+	Stream_Write_UINT8(s, wish->count);
+	for (size_t x = 0; x < wish->count; x++)
+	{
+		Stream_Write_UINT8(s, 8);
+		Stream_Write_UINT32(s, wish->sets[x].version);
+		Stream_Write_UINT32(s, wish->sets[x].flags);
+	}
+	return TRUE;
+}
+
+/** a CODEC_ANSWER PDU (server to client) to the wish of that number; number 0:
+ *  ASTATS_CODEC_READY */
+WINPR_ATTR_NODISCARD
+static inline BOOL astats_write_codec_answer(wStream* s, UINT32 number, BYTE result, BYTE confirms,
+                                             const char* text)
+{
+	WINPR_ASSERT(s);
+	const size_t len = text ? astats_text_length(text, ASTATS_CODEC_TEXT_MAX) : 0;
+	if (!Stream_EnsureRemainingCapacity(s, 11 + len))
+		return FALSE;
+	Stream_Write_UINT16(s, ASTATS_PDU_CODEC_ANSWER);
+	Stream_Write_UINT16(s, ASTATS_VERSION);
+	Stream_Write_UINT32(s, number);
+	Stream_Write_UINT8(s, result);
+	Stream_Write_UINT8(s, confirms);
+	Stream_Write_UINT8(s, (UINT8)len);
+	if (len > 0)
+		Stream_Write(s, text, len);
+	return TRUE;
+}
+
 static inline BOOL astats_write_notice(wStream* s, BYTE area, const char* text)
 {
 	WINPR_ASSERT(s);
 	WINPR_ASSERT(text);
-	size_t len = strnlen(text, ASTATS_NOTICE_MAX + 1);
-	if (len > ASTATS_NOTICE_MAX)
-	{
-		/* cut on a character's start, not inside a UTF-8 sequence */
-		len = ASTATS_NOTICE_MAX;
-		while ((len > 0) && ((((unsigned char)text[len]) & 0xC0) == 0x80))
-			len--;
-	}
+	const size_t len = astats_text_length(text, ASTATS_NOTICE_MAX);
 	if (!Stream_EnsureRemainingCapacity(s, 6 + len))
 		return FALSE;
 	Stream_Write_UINT16(s, ASTATS_PDU_NOTICE);
@@ -342,6 +407,11 @@ typedef struct
 	char notice[ASTATS_NOTICE_MAX + 1];
 	ASTATS_WEBTRANSPORT webTransport;
 	ASTATS_SCREENS_DID did; /* SCREENS_DID */
+	ASTATS_CODEC_WISH wish;
+	UINT32 answerNumber; /* CODEC_ANSWER: the wish's number, ASTATS_CODEC_*, ... */
+	BYTE answerResult;
+	BYTE answerConfirms;
+	char answerText[ASTATS_CODEC_TEXT_MAX + 1];
 } ASTATS_PDU;
 
 /* one SCREENS entry: its length byte, the fields this reader knows, the rest skipped */
@@ -518,12 +588,50 @@ static inline BOOL astats_read(wStream* s, ASTATS_PDU* pdu)
 				return FALSE;
 			Stream_Read(s, pdu->notice, len);
 			pdu->notice[len] = '\0';
-			for (size_t x = 0; x < len; x++)
+			astats_text_clean(pdu->notice, len);
+			return TRUE;
+		}
+		case ASTATS_PDU_CODEC_WISH:
+		{
+			ASTATS_CODEC_WISH* wish = &pdu->wish;
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 9))
+				return FALSE;
+			Stream_Read_UINT32(s, wish->number);
+			Stream_Read_UINT8(s, wish->codec);
+			Stream_Read_UINT16(s, wish->chroma);
+			Stream_Read_UINT8(s, wish->bitDepth);
+			Stream_Read_UINT8(s, wish->count);
+			if ((wish->number == 0) || (wish->count == 0) || (wish->count > ASTATS_MAX_CAPSETS))
+				return FALSE;
+			for (size_t x = 0; x < wish->count; x++)
 			{
-				const unsigned char c = (unsigned char)pdu->notice[x];
-				if ((c < 0x20) || (c == 0x7f))
-					pdu->notice[x] = '?';
+				if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 1))
+					return FALSE;
+				UINT8 length = 0;
+				Stream_Read_UINT8(s, length);
+				if ((length < 8) ||
+				    !Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, length))
+					return FALSE;
+				Stream_Read_UINT32(s, wish->sets[x].version);
+				Stream_Read_UINT32(s, wish->sets[x].flags);
+				Stream_Seek(s, length - 8ull); /* a newer client's fields */
 			}
+			return TRUE;
+		}
+		case ASTATS_PDU_CODEC_ANSWER:
+		{
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, 7))
+				return FALSE;
+			Stream_Read_UINT32(s, pdu->answerNumber);
+			Stream_Read_UINT8(s, pdu->answerResult);
+			Stream_Read_UINT8(s, pdu->answerConfirms);
+			UINT8 len = 0;
+			Stream_Read_UINT8(s, len);
+			if (!Stream_CheckAndLogRequiredLength(CHANNELS_TAG("astats"), s, len))
+				return FALSE;
+			Stream_Read(s, pdu->answerText, len);
+			pdu->answerText[len] = '\0';
+			astats_text_clean(pdu->answerText, len);
 			return TRUE;
 		}
 		case ASTATS_PDU_WEBTRANSPORT:
@@ -711,6 +819,23 @@ static inline const char* astats_pick_result_text(BYTE result)
 			return "another session shares this picture";
 		default:
 			return "refused (a reason this client does not know)";
+	}
+}
+
+/** ASTATS_PDU_CODEC_ANSWER's result for the log */
+WINPR_ATTR_NODISCARD
+static inline const char* astats_codec_result_text(BYTE result)
+{
+	switch (result)
+	{
+		case ASTATS_CODEC_DONE:
+			return "done";
+		case ASTATS_CODEC_CANT:
+			return "not possible, nothing changed";
+		case ASTATS_CODEC_FAILED:
+			return "failed, back in the old form";
+		default:
+			return "an answer this client does not know";
 	}
 }
 

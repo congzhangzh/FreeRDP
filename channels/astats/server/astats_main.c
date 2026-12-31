@@ -49,6 +49,11 @@ struct s_astats_server_context
 	UINT64 connectionId;
 	eAStatsServerState state;
 	wStream* s;
+	/* read by one reader, waiting for the other */
+	ASTATS_PICK pick;
+	BOOL pickKept;
+	ASTATS_CODEC_WISH wish;
+	BOOL wishKept;
 };
 
 static BOOL astats_server_write(astats_server_context* context)
@@ -205,52 +210,101 @@ BOOL astats_server_context_screens(astats_server_context* context, UINT32 list,
 	return astats_server_write(context);
 }
 
+/* the next message the client sent, FALSE when there is none; pdu->pduType is 0 for one that is
+ * not to be read */
+WINPR_ATTR_NODISCARD
+static BOOL astats_server_read(astats_server_context* context, ASTATS_PDU* pdu)
+{
+	pdu->pduType = 0;
+	ULONG size = 0;
+	if (!WTSVirtualChannelRead(context->channel, 0, nullptr, 0, &size))
+		return FALSE; /* nothing (more) */
+	if ((size == 0) || (size > 4096))
+	{
+		/* empty or not one of ours: read it away */
+		char drop[256] = WINPR_C_ARRAY_INIT;
+		ULONG got = 0;
+		while ((size > 0) && WTSVirtualChannelRead(context->channel, 0, drop, sizeof(drop), &got) &&
+		       (got > 0) && (got < size))
+			size -= got;
+		return TRUE;
+	}
+	BYTE* data = malloc(size);
+	if (!data)
+		return FALSE;
+	ULONG got = 0;
+	if (WTSVirtualChannelRead(context->channel, 0, (PCHAR)data, size, &got) && (got == size))
+	{
+		wStream sbuffer = WINPR_C_ARRAY_INIT;
+		wStream* s = Stream_StaticConstInit(&sbuffer, data, size);
+		if (!s || !astats_read(s, pdu))
+			pdu->pduType = 0;
+	}
+	free(data);
+	return TRUE;
+}
+
+/* every message the client sent until one of type; one of another reader's is kept for it */
+static void astats_server_receive(astats_server_context* context, UINT16 type)
+{
+	ASTATS_PDU* pdu = calloc(1, sizeof(*pdu));
+	if (!pdu)
+		return;
+	for (size_t x = 0; (x < 64) && astats_server_read(context, pdu); x++)
+	{
+		if (pdu->pduType == ASTATS_PDU_PICK)
+		{
+			context->pick = pdu->pick;
+			context->pickKept = TRUE;
+		}
+		else if (pdu->pduType == ASTATS_PDU_CODEC_WISH)
+		{
+			context->wish = pdu->wish;
+			context->wishKept = TRUE;
+		}
+		else
+			WLog_DBG(TAG, "a client PDU of type %" PRIu16 " ignored", pdu->pduType);
+		if (pdu->pduType == type)
+			break;
+	}
+	free(pdu);
+}
+
 BOOL astats_server_context_read_pick(astats_server_context* context, ASTATS_PICK* pick)
 {
 	if (!context || !pick || (context->state != ASTATS_SERVER_OPEN))
 		return FALSE;
-	/* every message the client sent, a PICK returned, the rest read and dropped */
-	for (size_t x = 0; x < 64; x++)
-	{
-		ULONG size = 0;
-		if (!WTSVirtualChannelRead(context->channel, 0, nullptr, 0, &size))
-			return FALSE; /* nothing (more) */
-		if ((size == 0) || (size > 4096))
-		{
-			/* empty or not one of ours: read it away */
-			char drop[256] = WINPR_C_ARRAY_INIT;
-			ULONG got = 0;
-			while ((size > 0) &&
-			       WTSVirtualChannelRead(context->channel, 0, drop, sizeof(drop), &got) &&
-			       (got > 0) && (got < size))
-				size -= got;
-			continue;
-		}
-		BYTE* data = malloc(size);
-		if (!data)
-			return FALSE;
-		ULONG got = 0;
-		const BOOL read = WTSVirtualChannelRead(context->channel, 0, (PCHAR)data, size, &got);
-		ASTATS_PDU* pdu = (read && (got == size)) ? calloc(1, sizeof(*pdu)) : nullptr;
-		BOOL found = FALSE;
-		if (pdu)
-		{
-			wStream sbuffer = WINPR_C_ARRAY_INIT;
-			wStream* s = Stream_StaticConstInit(&sbuffer, data, size);
-			if (s && astats_read(s, pdu) && (pdu->pduType == ASTATS_PDU_PICK))
-			{
-				*pick = pdu->pick;
-				found = TRUE;
-			}
-			else
-				WLog_DBG(TAG, "a client PDU of type %" PRIu16 " ignored", pdu->pduType);
-		}
-		free(pdu);
-		free(data);
-		if (found)
-			return TRUE;
-	}
-	return FALSE;
+	if (!context->pickKept)
+		astats_server_receive(context, ASTATS_PDU_PICK);
+	if (!context->pickKept)
+		return FALSE;
+	*pick = context->pick;
+	context->pickKept = FALSE;
+	return TRUE;
+}
+
+BOOL astats_server_context_read_codec_wish(astats_server_context* context, ASTATS_CODEC_WISH* wish)
+{
+	if (!context || !wish || (context->state != ASTATS_SERVER_OPEN))
+		return FALSE;
+	if (!context->wishKept)
+		astats_server_receive(context, ASTATS_PDU_CODEC_WISH);
+	if (!context->wishKept)
+		return FALSE;
+	*wish = context->wish;
+	context->wishKept = FALSE;
+	return TRUE;
+}
+
+BOOL astats_server_context_codec_answer(astats_server_context* context, UINT32 number, BYTE result,
+                                        BYTE confirms, const char* text)
+{
+	if (!context || (context->state != ASTATS_SERVER_OPEN))
+		return FALSE;
+	Stream_ResetPosition(context->s);
+	if (!astats_write_codec_answer(context->s, number, result, confirms, text))
+		return FALSE;
+	return astats_server_write(context);
 }
 
 BOOL astats_server_context_picked(astats_server_context* context, UINT32 list, BYTE result)
