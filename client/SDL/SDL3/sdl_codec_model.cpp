@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <array>
+#include <sstream>
+#include <utility>
 
 namespace sdl::codec
 {
@@ -81,6 +83,62 @@ namespace sdl::codec
 			        panel::panelWord((hardware == 2) ? "graphics card" : "processor", lang);
 		}
 		return text;
+	}
+
+	void Keeper::chose(panel::Action row)
+	{
+		_row = row;
+	}
+
+	void Keeper::answered(uint32_t answers, bool done)
+	{
+		if (answers == _answers)
+			return;
+		_answers = answers;
+		const auto row = std::exchange(_row, panel::Action::None);
+		if (!done)
+			return;
+		_codec = _codec || (row == panel::Action::Codec);
+		_colour = _colour || (row == panel::Action::Colour);
+		_depth = _depth || (row == panel::Action::Depth);
+	}
+
+	bool Keeper::any() const
+	{
+		return _codec || _colour || _depth;
+	}
+
+	std::string Keeper::ask(const Form& form, uint64_t now)
+	{
+		_number++;
+		_askedAt = now;
+		const auto codec = panel::formText({ form.codec, 0, 0 }, shell::Lang::En);
+		return "codec keep " + std::to_string(_number) + ": " + (_codec ? codec : "-") + " " +
+		       (_colour ? std::to_string(form.chroma) : "-") + " " +
+		       (_depth ? std::to_string(form.depth) : "-");
+	}
+
+	bool Keeper::waiting() const
+	{
+		return _askedAt.has_value();
+	}
+
+	std::optional<bool> Keeper::look(const std::string& file, uint64_t now)
+	{
+		if (!_askedAt)
+			return std::nullopt;
+		std::istringstream text(file);
+		uint32_t number = 0;
+		std::string word;
+		std::optional<bool> kept;
+		if ((text >> number >> word) && (number == _number) &&
+		    ((word == "kept") || (word == "failed")))
+			kept = word == "kept";
+		else if (now >= *_askedAt + waitMs)
+			kept = false;
+		if (kept)
+			_askedAt.reset();
+		return kept;
 	}
 
 	std::string Watch::look(const Now& now, shell::Lang lang)

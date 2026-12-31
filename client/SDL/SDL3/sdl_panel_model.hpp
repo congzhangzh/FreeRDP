@@ -116,6 +116,7 @@ namespace sdl::panel
 		Codec,      /**< Cell::value: Form::codec */
 		Colour,     /**< Cell::value: Form::chroma */
 		Depth,      /**< Cell::value: Form::depth */
+		Keep,       /**< what the codec rows show, for the next connections too */
 		Side,       /**< Cell::value: 0 = right, 1 = left */
 		Hide
 	};
@@ -199,6 +200,8 @@ namespace sdl::panel
 		Form chosen;           /**< what the rows show */
 		std::vector<Form> can; /**< the server sends it and this computer shows it */
 		std::string inUse;     /**< text, empty before the first picture */
+		bool keeps = false;    /**< the program that started this one can keep the choice */
+		bool keepable = false; /**< there is one, made in this session, and none is being kept */
 
 		/** The choice with this row changed */
 		[[nodiscard]] Form with(Action row, uint32_t value) const;

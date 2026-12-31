@@ -143,6 +143,14 @@ namespace sdl::panel
 				  { "服务器已停止发送 {form}，现在使用 {new}。",
 				    "サーバーは {form} の送信をやめました。現在は {new} です。",
 				    "Le serveur n'envoie plus {form}. Maintenant : {new}." } },
+				{ "Keep for this computer",
+				  { "为此计算机保留", "このコンピューターで保存",
+				    "Conserver pour cet ordinateur" } },
+				{ "Kept for this computer.",
+				  { "已为此计算机保留。", "このコンピューター用に保存しました。",
+				    "Conservé pour cet ordinateur." } },
+				{ "It could not be kept.",
+				  { "无法保留。", "保存できませんでした。", "Impossible de le conserver." } },
 				{ "Use", { "使用", "使う", "Utiliser" } },
 				{ "Not now", { "暂不", "今はしない", "Pas maintenant" } },
 				{ "On", { "开", "オン", "Activé" } },
@@ -376,7 +384,8 @@ namespace sdl::panel
 			return (a.has_value() == b.has_value()) &&
 			       (!a ||
 			        ((a->live == b->live) && (a->waiting == b->waiting) &&
-			         (a->chosen == b->chosen) && (a->can == b->can) && (a->inUse == b->inUse)));
+			         (a->chosen == b->chosen) && (a->can == b->can) && (a->inUse == b->inUse) &&
+			         (a->keeps == b->keeps) && (a->keepable == b->keepable)));
 		};
 		const bool same =
 		    (values(state) == values(_state)) && sameDevice(state.sound, _state.sound) &&
@@ -717,6 +726,10 @@ namespace sdl::panel
 				words(named(panelWord("In use", lang), codecs.inUse, lang));
 			if (!codecs.live)
 				grey(panelWord("From the next connection", lang));
+			if (codecs.keeps)
+				whole(pressed(Action::Keep, 0, false,
+				              codecs.live && !codecs.waiting && codecs.keepable),
+				      panelWord("Keep for this computer", lang));
 		}
 		if (_state.sound || _state.microphone)
 		{

@@ -49,6 +49,40 @@ namespace sdl::codec
 	/** "HEVC 4:4:4 10-bit · there: graphics card · here: processor", what is not known left out */
 	[[nodiscard]] std::string inUseText(const InUse& now, shell::Lang lang);
 
+	/** The user keeps a choice for the next connections: the program that started this client saves
+	 * it. It reads the client's log, and answers in a file it named (/sdl-codec-keep). */
+	class Keeper
+	{
+	  public:
+		static constexpr uint64_t waitMs = 5000;
+
+		/** The user pressed something in this row (Action::Codec, Colour, Depth) */
+		void chose(panel::Action row);
+		/** The choices answered so far, and how the last one ended: only one that was done counts
+		 */
+		void answered(uint32_t answers, bool done);
+		/** @return true when there is something to keep: only the rows chosen in this session are
+		 */
+		[[nodiscard]] bool any() const;
+
+		/** @return the log's line: "codec keep 1: HEVC 444 -", "Automatic" and 0 for a row the user
+		 * left open on purpose, "-" for one that was not touched */
+		[[nodiscard]] std::string ask(const Form& form, uint64_t now);
+		[[nodiscard]] bool waiting() const;
+		/** file: what stands in the file now, "1 kept" or "1 failed".
+		 * @return whether it was kept, none while that is open. No answer in time is a no */
+		[[nodiscard]] std::optional<bool> look(const std::string& file, uint64_t now);
+
+	  private:
+		uint32_t _number = 0;
+		std::optional<uint64_t> _askedAt;
+		uint32_t _answers = 0;
+		panel::Action _row = panel::Action::None; /**< of the choice on its way */
+		bool _codec = false;
+		bool _colour = false;
+		bool _depth = false;
+	};
+
 	/** Follows the choices of one session: which form the rows show, and the line for the user when
 	 * one was not done or the server left it later. The session goes on in each case. */
 	class Watch

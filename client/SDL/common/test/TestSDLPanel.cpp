@@ -677,6 +677,24 @@ static int checkCodecs()
 	CHECK((enabled(panel) == "-----------") && says(panel, "From the next connection"));
 	CHECK(press(panel, find(panel, Action::Codec, 2)->rect, 13).action == Action::None);
 
+	/* the button to keep it: only when another program can, only for a choice of this session */
+	CHECK(!find(panel, Action::Keep, 0));
+	state.codecs->keeps = true;
+	lay(panel, state);
+	CHECK(find(panel, Action::Keep, 0) && !find(panel, Action::Keep, 0)->enabled);
+	state.codecs->live = true;
+	lay(panel, state);
+	CHECK(!find(panel, Action::Keep, 0)->enabled);
+	state.codecs->keepable = true;
+	CHECK(panel.setState(state));
+	panel.layout(measure);
+	CHECK(find(panel, Action::Keep, 0)->enabled && says(panel, "Keep for this computer"));
+	r = press(panel, find(panel, Action::Keep, 0)->rect, 14);
+	CHECK((r.action == Action::Keep) && panel.open());
+	state.codecs->waiting = true;
+	lay(panel, state);
+	CHECK(!find(panel, Action::Keep, 0)->enabled);
+
 	using sdl::panel::formText;
 	CHECK(formText({ 2, 444, 10 }, Lang::En) == "HEVC 4:4:4 10-bit");
 	CHECK(formText({ 0, 444, 0 }, Lang::Zh) == "4:4:4");

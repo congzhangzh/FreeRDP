@@ -129,7 +129,42 @@ std::optional<sdl::panel::Codecs> SdlContext::panelCodecs(const SdlOverlay::BarI
 	codecs.chosen = _codecWatch.shown();
 	codecs.can = info.codecs;
 	codecs.inUse = sdl::codec::inUseText(inUse, _barLang);
+	codecs.keeps = !_codecKeepFile.empty();
+	/* before a choice the rows say Automatic, whatever the connection was started with */
+	_codecKeeper.answered(now.answers, now.result == ASTATS_CODEC_DONE);
+	codecs.keepable = _codecKeeper.any() && !_codecKeeper.waiting();
 	return codecs;
+}
+
+void SdlContext::panelKeep()
+{
+	if (!_panel->state().codecs || _codecKeeper.waiting())
+		return;
+	WLog_Print(_log, WLOG_INFO, "%s",
+	           _codecKeeper.ask(_panel->state().codecs->chosen, SDL_GetTicks()).c_str());
+	std::ignore = panelState();
+	topBarRedraw();
+}
+
+/* nothing is said before the other program saved it */
+void SdlContext::panelKept()
+{
+	if (!_codecKeeper.waiting())
+		return;
+	std::string text;
+	size_t size = 0;
+	if (void* data = SDL_LoadFile(_codecKeepFile.c_str(), &size))
+	{
+		text.assign(static_cast<const char*>(data), size);
+		SDL_free(data);
+	}
+	const auto kept = _codecKeeper.look(text, SDL_GetTicks());
+	if (!kept)
+		return;
+	WLog_Print(_log, *kept ? WLOG_INFO : WLOG_WARN, "panel: the codec was %s",
+	           *kept ? "kept" : "not kept");
+	topBarNote(sdl::panel::panelWord(*kept ? "Kept for this computer." : "It could not be kept.",
+	                                 _barLang));
 }
 
 void SdlContext::panelCodec(sdl::panel::Action row, uint32_t value)
@@ -141,6 +176,8 @@ void SdlContext::panelCodec(sdl::panel::Action row, uint32_t value)
 		                               static_cast<UINT16>(form.chroma),
 		                               static_cast<BYTE>(form.depth) };
 	const auto rc = freerdp_client_codec_choose(context(), &wish);
+	if (rc == CHANNEL_RC_OK)
+		_codecKeeper.chose(row);
 	WLog_Print(_log, WLOG_INFO, "panel: codec %s: %s",
 	           sdl::panel::formText(form, sdl::shell::Lang::En).c_str(),
 	           (rc == CHANNEL_RC_OK) ? "asked" : "not sent");
@@ -252,6 +289,9 @@ bool SdlContext::panelSettle(const Panel::Result& result)
 		case Action::Colour:
 		case Action::Depth:
 			panelCodec(result.action, result.value);
+			break;
+		case Action::Keep:
+			panelKeep();
 			break;
 		case Action::Usb:
 		case Action::UsbAnyway:
@@ -407,6 +447,7 @@ bool SdlContext::panelFinger(const SDL_TouchFingerEvent& ev, float x, float y)
 void SdlContext::panelTick()
 {
 	panelFresh();
+	panelKept();
 	const bool changed = _panel->tick(SDL_GetTicks());
 	/* an open panel follows the session, drawn again only when it says something else; so does
 	 * the button's mark of a microphone in use */

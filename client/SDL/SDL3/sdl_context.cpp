@@ -75,6 +75,7 @@ static constexpr auto sdl_connection_dialog = "sdl-connection-dialog";
 static constexpr auto sdl_info = "sdl-info";
 static constexpr auto sdl_hidpi = "sdl-hidpi";
 static constexpr auto sdl_view = "sdl-view";
+static constexpr auto sdl_codec_keep = "sdl-codec-keep";
 static constexpr auto sdl_astats = "sdl-astats";
 static constexpr auto sdl_topbar = "sdl-topbar";
 static constexpr auto server_screens = "server-screens";
@@ -268,6 +269,15 @@ SdlContext::SdlContext(rdpContext* context)
 	      "e.g. points,2:scale:150. A window keeps the setting of the display it was created "
 	      "on when it moves. Where a window has one pixel per point (Windows, X11), points "
 	      "and pixels are the same." });
+
+	_args.push_back(
+	    { sdl_codec_keep, COMMAND_LINE_VALUE_REQUIRED, "<file>", nullptr, nullptr, -1, nullptr,
+	      "For a program that keeps connections and started this client from a saved one: the "
+	      "round button's panel then has a button that keeps the codec, colour and depth chosen "
+	      "in the session. The log says \"codec keep <number>: <codec> <420|444|0> <8|10|0>\" "
+	      "(Automatic, 0: left open; -: not touched, stays as it is); the program saves it and "
+	      "writes \"<number> kept\" or \"<number> failed\" "
+	      "into <file>" });
 
 	_args.push_back(
 	    { sdl_view, COMMAND_LINE_VALUE_REQUIRED, "fit|actual", "fit", nullptr, -1, nullptr,
@@ -3350,6 +3360,9 @@ void SdlContext::topBarSchedule()
 	/* an open bar or panel follows the session: the screens, the pair */
 	if ((_topBar && _topBar->open()) || (_panel && _panel->open()))
 		due = due ? std::min<uint64_t>(*due, now + 1000) : now + 1000;
+	/* the answer comes in a file */
+	if (_codecKeeper.waiting())
+		due = due ? std::min<uint64_t>(*due, now + 100) : now + 100;
 	barTimer(due);
 }
 
@@ -5143,6 +5156,8 @@ int SdlContext::argumentHandler(const COMMAND_LINE_ARGUMENT_A* arg, void* custom
 			}
 			sdl->_view = *view;
 		}
+		else if (strcmp(arg->Name, sdl_codec_keep) == 0)
+			sdl->_codecKeepFile = arg->Value ? arg->Value : "";
 #if !defined(__EMSCRIPTEN__)
 		else if (strcmp(arg->Name, sdl_stats_ipc) == 0)
 		{

@@ -792,6 +792,8 @@ class SdlContext
 	std::atomic<bool> _devicesChanged = false; /**< the button's mark may differ */
 	sdl::codec::Watch _codecWatch;             /**< the main thread's */
 	std::string _codecLine;                    /**< for the user, not shown yet */
+	sdl::codec::Keeper _codecKeeper;           /**< the main thread's */
+	std::string _codecKeepFile;                /**< /sdl-codec-keep, empty: nobody keeps one */
 	bool _panelInput = false;                  /**< the input knows the panel as open */
 	bool _panelCursor = false;                 /**< this computer's arrow is shown over it */
 	SDL_FPoint _panelAt = { -1.0F, -1.0F };    /**< the pointer in the button's window */
@@ -801,6 +803,8 @@ class SdlContext
 	bool panelState();
 	[[nodiscard]] std::optional<sdl::panel::Codecs> panelCodecs(const SdlOverlay::BarInfo& info);
 	void panelCodec(sdl::panel::Action row, uint32_t value);
+	void panelKeep();
+	void panelKept();
 	/** After anything done to the panel: the input and the pointer follow, it is drawn, what the
 	 * press chose runs. @return false when that failed */
 	[[nodiscard]] bool panelSettle(const sdl::panel::Panel::Result& result);

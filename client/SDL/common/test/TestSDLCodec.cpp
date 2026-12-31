@@ -119,11 +119,51 @@ static int checkWatch()
 	return 0;
 }
 
+static int checkKeeper()
+{
+	using sdl::panel::Action;
+	sdl::codec::Keeper keeper;
+	CHECK(!keeper.waiting() && !keeper.any() && !keeper.look("1 kept", 0));
+
+	/* a choice the server did not do is none; only the rows that were touched are kept */
+	keeper.chose(Action::Depth);
+	keeper.answered(1, false);
+	CHECK(!keeper.any());
+	keeper.chose(Action::Codec);
+	keeper.answered(1, false);
+	CHECK(!keeper.any()); /* still on its way */
+	keeper.answered(2, true);
+	keeper.answered(2, true);
+	CHECK(keeper.any());
+
+	/* said only once the other program saved it */
+	CHECK(keeper.ask({ 2, 444, 10 }, 100) == "codec keep 1: HEVC - -");
+	CHECK(keeper.waiting() && !keeper.look("", 200) && !keeper.look("1", 300));
+	CHECK(keeper.look("1 kept\n", 400) == true);
+	CHECK(!keeper.waiting() && !keeper.look("1 kept\n", 500));
+
+	/* the answer to the last one is no answer to this one */
+	keeper.chose(Action::Colour);
+	keeper.answered(3, true);
+	CHECK(keeper.ask({ 3, 444, 10 }, 1000) == "codec keep 2: AV1 444 -");
+	CHECK(!keeper.look("1 kept\n", 1100) && keeper.waiting());
+	CHECK(keeper.look("2 failed\n", 1200) == false);
+
+	/* Automatic chosen on purpose is kept as that. Nobody answers: not kept */
+	keeper.chose(Action::Depth);
+	keeper.answered(4, true);
+	CHECK(keeper.ask({}, 2000) == "codec keep 3: Automatic 0 0");
+	CHECK(!keeper.look("2 failed\n", 2000 + keeper.waitMs - 1));
+	CHECK(keeper.look("2 failed\n", 2000 + keeper.waitMs) == false);
+	CHECK(!keeper.waiting());
+	return 0;
+}
+
 int TestSDLCodec(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	for (const auto check : { checkBoth, checkInUse, checkWatch })
+	for (const auto check : { checkBoth, checkInUse, checkWatch, checkKeeper })
 	{
 		if (const int rc = check())
 			return rc;
