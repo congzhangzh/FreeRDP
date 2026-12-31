@@ -48,6 +48,7 @@
 #include "sdl_slow_link.hpp"
 #include "sdl_topbar_model.hpp"
 #include "sdl_lost_model.hpp"
+#include "sdl_codec_model.hpp"
 #include "sdl_panel_model.hpp"
 #include "sdl_touch_gestures.hpp"
 #include "sdl_view_screen.hpp"
@@ -789,6 +790,8 @@ class SdlContext
 	std::atomic<uint32_t> _sessions = 0;       /**< counts each session made or lost, any thread */
 	uint32_t _panelSession = 0;                /**< the one the panel knows */
 	std::atomic<bool> _devicesChanged = false; /**< the button's mark may differ */
+	sdl::codec::Watch _codecWatch;             /**< the main thread's */
+	std::string _codecLine;                    /**< for the user, not shown yet */
 	bool _panelInput = false;                  /**< the input knows the panel as open */
 	bool _panelCursor = false;                 /**< this computer's arrow is shown over it */
 	SDL_FPoint _panelAt = { -1.0F, -1.0F };    /**< the pointer in the button's window */
@@ -796,6 +799,8 @@ class SdlContext
 	void panelCreate();
 	/** @return true when it says something else than before */
 	bool panelState();
+	[[nodiscard]] std::optional<sdl::panel::Codecs> panelCodecs(const SdlOverlay::BarInfo& info);
+	void panelCodec(sdl::panel::Action row, uint32_t value);
 	/** After anything done to the panel: the input and the pointer follow, it is drawn, what the
 	 * press chose runs. @return false when that failed */
 	[[nodiscard]] bool panelSettle(const sdl::panel::Panel::Result& result);

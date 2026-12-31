@@ -36,6 +36,7 @@
 #include <freerdp/freerdp.h>
 #include <freerdp/timer.h>
 
+#include "sdl_codec_model.hpp"
 #include "sdl_overlay_model.hpp"
 #include "sdl_screens_answer.hpp"
 #if !defined(__EMSCRIPTEN__)
@@ -97,6 +98,8 @@ class SdlOverlay
 		std::vector<sdl::overlay::ServerScreen> screens;
 		bool silent = false; /**< no list, and none will come: an old server */
 		std::string live;
+		std::vector<sdl::panel::Form> codecs; /**< what both ends can */
+		uint32_t decoder = 0;                 /**< FREERDP_DECODE_HARDWARE of the pictures now */
 	};
 	/** Any thread */
 	[[nodiscard]] BarInfo barInfo() const;

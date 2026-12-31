@@ -601,6 +601,89 @@ static int checkHideAndSide()
 	return 0;
 }
 
+static int checkCodecs()
+{
+	using sdl::panel::Codecs;
+	using sdl::panel::Form;
+	const std::vector<std::pair<Action, uint32_t>> all = {
+		{ Action::Codec, 0 },    { Action::Codec, 2 },    { Action::Codec, 3 },
+		{ Action::Codec, 4 },    { Action::Codec, 1 },    { Action::Colour, 0 },
+		{ Action::Colour, 420 }, { Action::Colour, 444 }, { Action::Depth, 0 },
+		{ Action::Depth, 8 },    { Action::Depth, 10 }
+	};
+	const auto enabled = [&](const Panel& panel)
+	{
+		std::string marks;
+		for (const auto& [action, value] : all)
+		{
+			const auto* cell = find(panel, action, value);
+			marks += !cell ? '?' : (cell->enabled ? 'x' : '-');
+		}
+		return marks;
+	};
+
+	/* no word of it without the state: a phone, a browser */
+	Panel panel;
+	panel.toggle(0);
+	auto state = twoScreens();
+	lay(panel, state);
+	CHECK((enabled(panel) == "???????????") && !says(panel, "Colour"));
+
+	/* HEVC in every form but 4:2:0 10-bit, AV1 4:2:0 8-bit, H.264 in both colours; no AV2 */
+	Codecs codecs;
+	codecs.live = true;
+	codecs.can = { { 2, 420, 8 }, { 2, 444, 8 }, { 2, 444, 10 },
+		           { 3, 420, 8 }, { 1, 420, 8 }, { 1, 444, 8 } };
+	codecs.inUse = "HEVC 4:2:0 8-bit";
+	state.codecs = codecs;
+	CHECK(panel.setState(state) && !panel.setState(state));
+	panel.layout(measure);
+	CHECK(says(panel, "Codec") && says(panel, "Colour") && says(panel, "Depth"));
+	CHECK(says(panel, "In use: HEVC 4:2:0 8-bit") && !says(panel, "From the next connection"));
+	CHECK(enabled(panel) == "xxx-xxxxxxx");
+	CHECK(find(panel, Action::Codec, 0)->on && find(panel, Action::Colour, 0)->on);
+	CHECK(!find(panel, Action::Codec, 2)->on && find(panel, Action::Depth, 0)->on);
+
+	/* each row offers only what goes with the two others */
+	state.codecs->chosen = Form{ 2, 420, 0 };
+	lay(panel, state);
+	CHECK(enabled(panel) == "xxx-xxxxxx-");
+	state.codecs->chosen = Form{ 0, 0, 10 };
+	lay(panel, state);
+	CHECK(enabled(panel) == "xx---x-xxxx");
+	state.codecs->chosen = Form{ 3, 0, 0 };
+	lay(panel, state);
+	CHECK(enabled(panel) == "xxx-xxx-xx-");
+
+	/* a press at once, the panel stays; what is chosen already asks nothing */
+	auto r = press(panel, find(panel, Action::Codec, 2)->rect, 10);
+	CHECK((r.action == Action::Codec) && (r.value == 2) && panel.open());
+	CHECK(state.codecs->with(r.action, r.value) == (Form{ 2, 0, 0 }));
+	CHECK(state.codecs->with(Action::Colour, 420) == (Form{ 3, 420, 0 }));
+	CHECK(press(panel, find(panel, Action::Codec, 3)->rect, 11).action == Action::None);
+	CHECK(press(panel, find(panel, Action::Colour, 444)->rect, 12).action == Action::None);
+
+	/* one is on its way: nothing else can be pressed. Nothing else comes with it */
+	state.codecs->waiting = true;
+	CHECK(panel.setState(state));
+	panel.layout(measure);
+	CHECK((enabled(panel) == "-----------") && !says(panel, "From the next connection"));
+	state.codecs->waiting = false;
+
+	/* another server: grey, and it says when */
+	state.codecs->live = false;
+	state.codecs->inUse.clear();
+	lay(panel, state);
+	CHECK((enabled(panel) == "-----------") && says(panel, "From the next connection"));
+	CHECK(press(panel, find(panel, Action::Codec, 2)->rect, 13).action == Action::None);
+
+	using sdl::panel::formText;
+	CHECK(formText({ 2, 444, 10 }, Lang::En) == "HEVC 4:4:4 10-bit");
+	CHECK(formText({ 0, 444, 0 }, Lang::Zh) == "4:4:4");
+	CHECK((formText({}, Lang::En) == "Automatic") && (formText({}, Lang::Zh) == "自动"));
+	return 0;
+}
+
 static int checkKeys()
 {
 	Panel panel;
@@ -844,6 +927,16 @@ static int checkWords()
 	                             "{device} can't be opened.",
 	                             "The remote computer doesn't take {device}.",
 	                             "USB: this program may not open {n} of this computer's devices.",
+	                             "Colour",
+	                             "Depth",
+	                             "Automatic",
+	                             "In use",
+	                             "there",
+	                             "here",
+	                             "graphics card",
+	                             "processor",
+	                             "The server can't send {form}. Still {old}.",
+	                             "The server stopped sending {form}. Now {new}.",
 	                             "Key: {key}",
 	                             "The button is hidden. {key} opens this panel." })
 	{
@@ -852,7 +945,7 @@ static int checkWords()
 		{
 			const auto other = panelWord(english, lang);
 			CHECK(!other.empty() && (other != english));
-			for (const char* mark : { "{n}", "{key}", "{device}" })
+			for (const char* mark : { "{n}", "{key}", "{device}", "{form}", "{old}", "{new}" })
 				CHECK((other.find(mark) == std::string::npos) ==
 				      (std::string(english).find(mark) == std::string::npos));
 		}
@@ -874,9 +967,9 @@ int TestSDLPanel(int argc, char* argv[])
 	(void)argc;
 	(void)argv;
 	for (const auto check :
-	     { checkButtonPlace, checkFades, checkDrag, checkRows, checkDevices, checkCameras, checkUsb,
-	       checkEject, checkPresses, checkHideAndSide, checkKeys, checkFits, checkScroll,
-	       checkPhone, checkKept, checkWords })
+	     { checkButtonPlace, checkFades, checkDrag, checkRows, checkDevices, checkCodecs,
+	       checkCameras, checkUsb, checkEject, checkPresses, checkHideAndSide, checkKeys, checkFits,
+	       checkScroll, checkPhone, checkKept, checkWords })
 	{
 		if (const int rc = check())
 			return rc;

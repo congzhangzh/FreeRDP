@@ -908,6 +908,14 @@ namespace sdl::overlay
 		return v + with.value_or("no picture yet");
 	}
 
+	uint64_t decoderHardware(const Names& names, const Reading& now)
+	{
+		const std::string id = decoderId(names, now, infoOf(now, "SERVER_ENCODER_CODEC"),
+		                                 names.get(now, "SERVER_ENCODER_CHROMA").value_or(0));
+		return id.empty() ? 0
+		                  : names.get(now, std::string(codecPrefix) + id + "_HARDWARE").value_or(0);
+	}
+
 	/* the server told its list (an empty one too) */
 	static bool abilitiesTold(const Names& names, const Reading& now)
 	{

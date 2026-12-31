@@ -234,11 +234,15 @@ namespace
 	{
 		if (astats_received_next)
 			astats_received_next(astats, pduType);
-		if ((pduType != ASTATS_PDU_NOTICE) || !astats || !astats->rdpcontext ||
-		    !astats->rdpcontext->metrics)
+		if (!astats || !astats->rdpcontext || !astats->rdpcontext->metrics)
 			return;
 		auto sdl = get_context(astats->rdpcontext);
 		if (!sdl)
+			return;
+		/* the panel's codec rows, and their line when it is closed */
+		if ((pduType == ASTATS_PDU_CODEC_ANSWER) || (pduType == ASTATS_PDU_ENCODER))
+			sdl->devicesChanged();
+		if (pduType != ASTATS_PDU_NOTICE)
 			return;
 		const std::string text = astats->rdpcontext->metrics->ServerNotice;
 		if (text.empty())

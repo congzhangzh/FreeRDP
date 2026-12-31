@@ -113,6 +113,9 @@ namespace sdl::panel
 		Usb,        /**< Cell::value: its place in State::usbDevices; on <-> off */
 		UsbAnyway,  /**< the same, though it is being written to */
 		NotNow,     /**< the question is put away */
+		Codec,      /**< Cell::value: Form::codec */
+		Colour,     /**< Cell::value: Form::chroma */
+		Depth,      /**< Cell::value: Form::depth */
 		Side,       /**< Cell::value: 0 = right, 1 = left */
 		Hide
 	};
@@ -171,6 +174,38 @@ namespace sdl::panel
 		bool disk = false; /**< it is to be ejected there first, off is asked twice */
 	};
 
+	/** A codec, its colour and depth; 0 is Automatic, or any */
+	struct Form
+	{
+		uint32_t codec = 0;  /**< as ASTATS_CODEC_*: 1 H.264, 2 HEVC, 3 AV1, 4 AV2 */
+		uint32_t chroma = 0; /**< 420, 444 */
+		uint32_t depth = 0;  /**< 8, 10 */
+
+		bool operator==(const Form& other) const
+		{
+			return (codec == other.codec) && (chroma == other.chroma) && (depth == other.depth);
+		}
+		/** @return true when form is one of those this one leaves open */
+		[[nodiscard]] bool takes(const Form& form) const;
+	};
+	/** "HEVC 4:4:4 10-bit", what is open is left out, "Automatic" when all is */
+	[[nodiscard]] std::string formText(const Form& form, shell::Lang lang);
+
+	/** The codec part */
+	struct Codecs
+	{
+		bool live = false;     /**< it can be changed now, else from the next connection */
+		bool waiting = false;  /**< a choice is on its way */
+		Form chosen;           /**< what the rows show */
+		std::vector<Form> can; /**< the server sends it and this computer shows it */
+		std::string inUse;     /**< text, empty before the first picture */
+
+		/** The choice with this row changed */
+		[[nodiscard]] Form with(Action row, uint32_t value) const;
+		/** @return true when that works together with the two other rows */
+		[[nodiscard]] bool offers(Action row, uint32_t value) const;
+	};
+
 	/** USB in this connection */
 	enum class Usb
 	{
@@ -200,7 +235,8 @@ namespace sdl::panel
 		size_t usbClosed = 0; /**< so many more this program may not open */
 		bool camera = false;  /**< shared, for a client that has no list */
 		std::vector<Camera> cameras;
-		std::string key; /**< "Ctrl+Alt+0", empty when it is switched off */
+		std::optional<Codecs> codecs; /**< no codec part without it */
+		std::string key;              /**< "Ctrl+Alt+0", empty when it is switched off */
 		bool keyboard = false;
 		bool pointer = false;
 	};

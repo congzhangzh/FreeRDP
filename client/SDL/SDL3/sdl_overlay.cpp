@@ -32,6 +32,7 @@
 #include <utility>
 
 #include <freerdp/client.h>
+#include <freerdp/client/codec.h>
 #include <freerdp/client/rdpgfx.h>
 #include <freerdp/codecs.h>
 #include <freerdp/codec/codec_system.h>
@@ -452,8 +453,8 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 	statsRead(context, reading);
 
 	const auto seconds = sessionSeconds();
-	for (const auto& line :
-	     _abilityLog.lines(*_logNames, reading, *clientAbilities(context, true), seconds))
+	const auto can = *clientAbilities(context, true);
+	for (const auto& line : _abilityLog.lines(*_logNames, reading, can, seconds))
 		WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s", line.c_str());
 	pickScreens(context, reading);
 	/* RDP Kit Client reads this line (sdl_screens_answer.hpp) */
@@ -467,10 +468,13 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 	}
 
 	std::string screens;
+	std::string abilities;
 	for (const auto& [key, v] : reading.strings)
 	{
 		if (key == "SERVER_SCREENS")
 			screens = v;
+		else if (key == "SERVER_ABILITIES")
+			abilities = v;
 	}
 #if defined(SDL_PLATFORM_IOS)
 	const auto shownMs = pictureMs().value_or(0);
@@ -490,6 +494,18 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 		_screensSaid.reset();
 	}
 #endif
+	/* asked of the client's core too: it makes the offer, so no row fails before it is sent */
+	auto codecs = sdl::codec::both(sdl::overlay::parseAbilities(abilities), can);
+	codecs.erase(
+	    std::remove_if(codecs.begin(), codecs.end(),
+	                   [context](const sdl::panel::Form& form)
+	                   {
+		                   const FREERDP_CLIENT_FORM one = { static_cast<BYTE>(form.codec),
+			                                                 static_cast<UINT16>(form.chroma),
+			                                                 static_cast<BYTE>(form.depth) };
+		                   return !freerdp_client_codec_decodes(context, &one);
+	                   }),
+	    codecs.end());
 	bool changed = false;
 	{
 		std::scoped_lock lock(_barLock);
@@ -500,6 +516,9 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 		_barInfo.silent = silent;
 		_barInfo.screens = sdl::overlay::parseScreens(screens);
 		_barInfo.live = sdl::overlay::livePair(*_logNames, reading, "\xC2\xBB");
+		_barInfo.codecs = std::move(codecs);
+		_barInfo.decoder =
+		    static_cast<uint32_t>(sdl::overlay::decoderHardware(*_logNames, reading));
 	}
 	/* a window per screen takes its name from the list */
 	if (changed && !sdl_push_user_event(SDL_EVENT_USER_SCREENS))

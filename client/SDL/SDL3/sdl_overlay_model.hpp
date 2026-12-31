@@ -187,6 +187,10 @@ namespace sdl::overlay
 	[[nodiscard]] std::string livePair(const Names& names, const Reading& now,
 	                                   const char* arrow = "→");
 
+	/** How this client decodes the pictures now, FREERDP_DECODE_HARDWARE: 0 before the first one,
+	 * or unknown */
+	[[nodiscard]] uint64_t decoderHardware(const Names& names, const Reading& now);
+
 	/** After this many seconds of a session without the server's statistics channel, the
 	 * server does not tell its abilities. */
 	constexpr uint64_t abilitiesWaitSeconds = 10;

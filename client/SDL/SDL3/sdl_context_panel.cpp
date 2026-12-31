@@ -21,6 +21,9 @@
 #include <string>
 #include <utility>
 
+#include <freerdp/client/codec.h>
+#include <freerdp/metrics.h>
+
 #include "sdl_context.hpp"
 #include "sdl_utils.hpp"
 
@@ -70,6 +73,7 @@ bool SdlContext::panelState()
 	state.cameras = _devices.cameras();
 	state.sound = _devices.state(SdlDevices::Kind::Sound);
 	state.microphone = _devices.state(SdlDevices::Kind::Microphone);
+	state.codecs = panelCodecs(info);
 	state.live = sdl::topbar::shortPair(info.live);
 	state.key = _input.panelKeyName();
 
@@ -92,6 +96,56 @@ bool SdlContext::panelState()
 	                       : std::all_of(info.screens.begin(), info.screens.end(),
 	                                     [](const auto& screen) { return screen.shared; });
 	return _panel->setState(std::move(state));
+}
+
+/* the codec part, and the line when a choice was not done or did not last */
+std::optional<sdl::panel::Codecs> SdlContext::panelCodecs(const SdlOverlay::BarInfo& info)
+{
+	const auto* metrics = context()->metrics;
+	FREERDP_CLIENT_CODEC_STATE now = {};
+	if (!sdl::panel::replacesTopBar || !metrics || !freerdp_client_codec_state(context(), &now))
+		return std::nullopt;
+
+	const auto form = [](const FREERDP_CLIENT_FORM& f)
+	{ return sdl::panel::Form{ f.codec, f.chroma, f.bitDepth }; };
+	sdl::codec::InUse inUse;
+	inUse.form = sdl::codec::formOf(metrics->ServerEncoderCodec, metrics->ServerEncoderChroma,
+	                                metrics->ServerEncoderBitDepth);
+	inUse.there = metrics->ServerEncoderHardware;
+	inUse.here = info.decoder;
+	const auto line =
+	    _codecWatch.look({ now.answers, now.result == ASTATS_CODEC_DONE, now.waiting != FALSE,
+	                       form(now.form), form(now.wished), inUse.form },
+	                     _barLang);
+	if (!line.empty())
+	{
+		WLog_Print(_log, WLOG_INFO, "panel: %s%s%s", line.c_str(), now.why[0] ? " " : "", now.why);
+		_codecLine = line;
+	}
+
+	sdl::panel::Codecs codecs;
+	codecs.live = now.live;
+	codecs.waiting = now.waiting;
+	codecs.chosen = _codecWatch.shown();
+	codecs.can = info.codecs;
+	codecs.inUse = sdl::codec::inUseText(inUse, _barLang);
+	return codecs;
+}
+
+void SdlContext::panelCodec(sdl::panel::Action row, uint32_t value)
+{
+	if (!_panel->state().codecs)
+		return;
+	const auto form = _panel->state().codecs->with(row, value);
+	const FREERDP_CLIENT_FORM wish = { static_cast<BYTE>(form.codec),
+		                               static_cast<UINT16>(form.chroma),
+		                               static_cast<BYTE>(form.depth) };
+	const auto rc = freerdp_client_codec_choose(context(), &wish);
+	WLog_Print(_log, WLOG_INFO, "panel: codec %s: %s",
+	           sdl::panel::formText(form, sdl::shell::Lang::En).c_str(),
+	           (rc == CHANNEL_RC_OK) ? "asked" : "not sent");
+	std::ignore = panelState();
+	topBarRedraw();
 }
 
 /* any thread */
@@ -193,6 +247,11 @@ bool SdlContext::panelSettle(const Panel::Result& result)
 		case Action::Camera:
 			_devices.toggleCamera(result.value);
 			topBarRedraw();
+			break;
+		case Action::Codec:
+		case Action::Colour:
+		case Action::Depth:
+			panelCodec(result.action, result.value);
 			break;
 		case Action::Usb:
 		case Action::UsbAnyway:
@@ -360,6 +419,8 @@ void SdlContext::panelTick()
 	/* one question after the other */
 	const auto usb = (plugged || _panel->questioned()) ? std::nullopt : _devices.usb().news();
 	const bool other = (_panel->open() || devices || plugged || usb) && panelState();
+	if (const auto line = std::exchange(_codecLine, {}); !line.empty())
+		topBarNote(line, Panel::askMs);
 	if (plugged)
 	{
 		WLog_Print(_log, WLOG_INFO, "panel: a camera was plugged in");

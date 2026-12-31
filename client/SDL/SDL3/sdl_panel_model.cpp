@@ -126,6 +126,23 @@ namespace sdl::panel
 				    "台を開く権限がありません。",
 				    "USB : ce programme n'a pas le droit d'ouvrir {n} appareil(s) de cet "
 				    "ordinateur." } },
+				{ "Codec", { "编解码器", "コーデック", "Codec" } },
+				{ "Colour", { "色彩", "色", "Couleur" } },
+				{ "Depth", { "位深", "ビット数", "Profondeur" } },
+				{ "Automatic", { "自动", "自動", "Automatique" } },
+				{ "In use", { "正在使用", "使用中", "Utilisé" } },
+				{ "there", { "远程", "リモート", "à distance" } },
+				{ "here", { "本机", "このコンピューター", "ici" } },
+				{ "graphics card", { "显卡", "グラフィックカード", "carte graphique" } },
+				{ "processor", { "处理器", "プロセッサー", "processeur" } },
+				{ "The server can't send {form}. Still {old}.",
+				  { "服务器无法发送 {form}，仍使用 {old}。",
+				    "サーバーは {form} を送れません。{old} のままです。",
+				    "Le serveur ne peut pas envoyer {form}. Toujours {old}." } },
+				{ "The server stopped sending {form}. Now {new}.",
+				  { "服务器已停止发送 {form}，现在使用 {new}。",
+				    "サーバーは {form} の送信をやめました。現在は {new} です。",
+				    "Le serveur n'envoie plus {form}. Maintenant : {new}." } },
 				{ "Use", { "使用", "使う", "Utiliser" } },
 				{ "Not now", { "暂不", "今はしない", "Pas maintenant" } },
 				{ "On", { "开", "オン", "Activé" } },
@@ -197,6 +214,61 @@ namespace sdl::panel
 			default:
 				return english;
 		}
+	}
+
+	bool Form::takes(const Form& form) const
+	{
+		return ((codec == 0) || (codec == form.codec)) &&
+		       ((chroma == 0) || (chroma == form.chroma)) &&
+		       ((depth == 0) || (depth == form.depth));
+	}
+
+	static const char* codecName(uint32_t codec)
+	{
+		constexpr std::array<const char*, 5> names = { "", "H.264", "HEVC", "AV1", "AV2" };
+		return (codec < names.size()) ? names.at(codec) : "";
+	}
+
+	static const char* chromaName(uint32_t chroma)
+	{
+		return (chroma == 444) ? "4:4:4" : ((chroma == 420) ? "4:2:0" : "");
+	}
+
+	static std::string depthName(uint32_t depth)
+	{
+		return (depth == 0) ? "" : (std::to_string(depth) + "-bit");
+	}
+
+	std::string formText(const Form& form, shell::Lang lang)
+	{
+		std::string text;
+		for (const std::string part :
+		     { std::string(codecName(form.codec)), std::string(chromaName(form.chroma)),
+		       depthName(form.depth) })
+		{
+			if (!part.empty())
+				text += (text.empty() ? "" : " ") + part;
+		}
+		return text.empty() ? panelWord("Automatic", lang) : text;
+	}
+
+	Form Codecs::with(Action row, uint32_t value) const
+	{
+		Form form = chosen;
+		if (row == Action::Codec)
+			form.codec = value;
+		else if (row == Action::Colour)
+			form.chroma = value;
+		else if (row == Action::Depth)
+			form.depth = value;
+		return form;
+	}
+
+	bool Codecs::offers(Action row, uint32_t value) const
+	{
+		const auto form = with(row, value);
+		return (form == Form{}) || std::any_of(can.begin(), can.end(),
+		                                       [&](const Form& one) { return form.takes(one); });
 	}
 
 	std::string toText(const Kept& kept)
@@ -299,8 +371,16 @@ namespace sdl::panel
 			return (a.has_value() == b.has_value()) &&
 			       (!a || ((a->on == b->on) && (a->live == b->live) && (a->used == b->used)));
 		};
+		const auto sameCodecs = [](const std::optional<Codecs>& a, const std::optional<Codecs>& b)
+		{
+			return (a.has_value() == b.has_value()) &&
+			       (!a ||
+			        ((a->live == b->live) && (a->waiting == b->waiting) &&
+			         (a->chosen == b->chosen) && (a->can == b->can) && (a->inUse == b->inUse)));
+		};
 		const bool same =
 		    (values(state) == values(_state)) && sameDevice(state.sound, _state.sound) &&
+		    sameCodecs(state.codecs, _state.codecs) &&
 		    sameDevice(state.microphone, _state.microphone) &&
 		    std::equal(state.cameras.begin(), state.cameras.end(), _state.cameras.begin(),
 		               _state.cameras.end(),
@@ -607,6 +687,37 @@ namespace sdl::panel
 			if (!what->live && !what->on)
 				grey(panelWord("From the next connection", lang));
 		};
+		if (_state.codecs)
+		{
+			const auto& codecs = *_state.codecs;
+			heading("Codec");
+			const auto rowOf = [&](Action action, const char* name, uint32_t chosen,
+			                       const std::vector<std::pair<uint32_t, std::string>>& values)
+			{
+				std::vector<Choice> list;
+				for (const auto& [value, words] : values)
+					list.emplace_back(
+					    pressed(action, value, value == chosen,
+					            codecs.live && !codecs.waiting && codecs.offers(action, value)),
+					    words);
+				choices(name, list);
+			};
+			const auto automatic = panelWord("Automatic", lang);
+			rowOf(Action::Codec, "Codec", codecs.chosen.codec,
+			      { { 0, automatic },
+			        { 2, codecName(2) },
+			        { 3, codecName(3) },
+			        { 4, codecName(4) },
+			        { 1, codecName(1) } });
+			rowOf(Action::Colour, "Colour", codecs.chosen.chroma,
+			      { { 0, automatic }, { 420, chromaName(420) }, { 444, chromaName(444) } });
+			rowOf(Action::Depth, "Depth", codecs.chosen.depth,
+			      { { 0, automatic }, { 8, depthName(8) }, { 10, depthName(10) } });
+			if (!codecs.inUse.empty())
+				words(named(panelWord("In use", lang), codecs.inUse, lang));
+			if (!codecs.live)
+				grey(panelWord("From the next connection", lang));
+		}
 		if (_state.sound || _state.microphone)
 		{
 			heading("Sound");
@@ -825,6 +936,9 @@ namespace sdl::panel
 				break;
 			case Action::Screen:
 			case Action::View:
+			case Action::Codec:
+			case Action::Colour:
+			case Action::Depth:
 				if (cell.on)
 					return result; /* it is so already */
 				break;
