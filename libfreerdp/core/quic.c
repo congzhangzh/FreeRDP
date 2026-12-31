@@ -1341,8 +1341,10 @@ static int quic_wt_connect_data(rdpQuicConn* c, const uint8_t* data, size_t len,
 	{
 		h3wtRequest req = WINPR_C_ARRAY_INIT;
 		size_t used = 0;
-		const h3wtFrame f =
-		    h3wt_connect_stream_next(&c->wtReq[off], c->wtReqLen - off, &used, &req);
+		/* one request: after it only DATA may come (RFC 9114, 4.4). Another one is an error, and
+		 * not even decoded: that would be work for anybody, before a login */
+		const h3wtFrame f = h3wt_connect_stream_next(&c->wtReq[off], c->wtReqLen - off, &used,
+		                                             c->wtAnswered ? nullptr : &req);
 		if (f == H3WT_NEED_MORE)
 			break;
 		off += used;
@@ -1350,8 +1352,6 @@ static int quic_wt_connect_data(rdpQuicConn* c, const uint8_t* data, size_t len,
 		{
 			case H3WT_REQUEST:
 			{
-				if (c->wtAnswered)
-					break; /* trailers: nothing for us */
 				c->wtAnswered = TRUE;
 				char why[96] = WINPR_C_ARRAY_INIT;
 				const h3wtAnswer a =
@@ -1378,7 +1378,8 @@ static int quic_wt_connect_data(rdpQuicConn* c, const uint8_t* data, size_t len,
 				quic_wt_end(c, "WebTransport: the browser closed the session");
 				break;
 			case H3WT_ERROR:
-				quic_wt_end(c, "WebTransport: a malformed request from the browser");
+				quic_wt_end(c,
+				            "WebTransport: a malformed request from the browser, or a second one");
 				break;
 			case H3WT_SKIP:
 			default:

@@ -123,6 +123,15 @@ if(WITH_WINPR_TOOLS)
   list(APPEND CORE_FUZZER_LIBS winpr-tools)
 endif()
 
+# it includes quic.c: a program of its own, the other tests keep the library's copy
+if(WITH_QUIC AND BUILD_TESTING_INTERNAL AND NOT WIN32)
+  add_executable(TestQuicRequest TestQuicRequest.c)
+  target_link_libraries(TestQuicRequest PRIVATE freerdp winpr ${OPENSSL_LIBRARIES})
+  set_target_properties(TestQuicRequest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestQuicRequest COMMAND TestQuicRequest)
+  set_property(TARGET TestQuicRequest PROPERTY FOLDER "FreeRDP/Core/Test")
+endif()
+
 include(AddFuzzerTest)
 add_fuzzer_test("${FUZZERS}" "${CORE_FUZZER_LIBS}")
 
