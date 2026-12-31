@@ -66,6 +66,9 @@ WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL utils_sync_credentials(rdpSettings* sett
 WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL utils_persist_credentials(rdpSettings* settings,
                                                                   const rdpSettings* current);
 
+WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL utils_persist_gfx_codecs(rdpSettings* settings,
+                                                                 const rdpSettings* current);
+
 WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL utils_str_is_empty(const char* str);
 
 WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL utils_str_copy(const char* value, char** dst);

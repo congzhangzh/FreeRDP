@@ -92,6 +92,7 @@
 #endif
 
 #include "client_stats.h"
+#include "client_codec.h"
 #include "oauth2.h"
 
 #include "rail_ipc.h"
@@ -309,6 +310,9 @@ static BOOL freerdp_client_common_new(freerdp* instance, rdpContext* context)
 		if (!cctx->logins ||
 		    (PubSub_SubscribeStateChanged(context->pubSub, client_logins_state) < 0))
 			return FALSE;
+		cctx->codec = client_codec_new();
+		if (!cctx->codec)
+			return FALSE;
 	}
 
 	const BOOL rc = IFCALLRESULT(TRUE, pEntryPoints->ClientNew, instance, context);
@@ -340,6 +344,8 @@ static void freerdp_client_common_free(freerdp* instance, rdpContext* context)
 			(void)PubSub_UnsubscribeStateChanged(context->pubSub, client_logins_state);
 		free(cctx->logins);
 		cctx->logins = nullptr;
+		client_codec_free(cctx->codec);
+		cctx->codec = nullptr;
 	}
 }
 
@@ -2337,6 +2343,7 @@ void freerdp_client_OnChannelConnectedEventHandler(void* context,
 		gdi_graphics_pipeline_init(cctx->context.gdi, (RdpgfxClientContext*)e->pInterface);
 		/* after gdi set EndFrame */
 		CLIENT_STATS_WEB_GFX_CONNECTED((RdpgfxClientContext*)e->pInterface);
+		client_codec_set_gfx(&cctx->context, (RdpgfxClientContext*)e->pInterface);
 	}
 #endif
 #if defined(CHANNEL_ASTATS_CLIENT)
@@ -2344,6 +2351,7 @@ void freerdp_client_OnChannelConnectedEventHandler(void* context,
 	{
 		/* the web client's copy of what the server tells, when it tells it */
 		CLIENT_STATS_WEB_ASTATS_CONNECTED((AstatsClientContext*)e->pInterface);
+		client_codec_set_astats(&cctx->context, (AstatsClientContext*)e->pInterface);
 	}
 #endif
 #if defined(CHANNEL_GEOMETRY_CLIENT)
@@ -2408,8 +2416,15 @@ void freerdp_client_OnChannelDisconnectedEventHandler(void* context,
 #if defined(CHANNEL_RDPGFX_CLIENT)
 	else if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0)
 	{
+		client_codec_set_gfx(&cctx->context, nullptr);
 		gdi_graphics_pipeline_uninit(cctx->context.gdi, (RdpgfxClientContext*)e->pInterface);
 		CLIENT_STATS_WEB_BARRIER();
+	}
+#endif
+#if defined(CHANNEL_ASTATS_CLIENT)
+	else if (strcmp(e->name, ASTATS_DVC_CHANNEL_NAME) == 0)
+	{
+		client_codec_set_astats(&cctx->context, nullptr);
 	}
 #endif
 #if defined(CHANNEL_GEOMETRY_CLIENT)

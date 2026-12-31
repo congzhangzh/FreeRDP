@@ -30,6 +30,8 @@ set(SRCS
     cmdline.c
     cmdline.h
     file.c
+    client_codec.c
+    client_codec.h
     gfx_default_order.c
     gfx_default_order.h
     client_cliprdr_file.c

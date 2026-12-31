@@ -1113,6 +1113,17 @@ owned by rdpRdp */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_persist_credentials(rdpContext* context);
 
+	/** \brief Persist the current choice of GFX codecs, as freerdp_persist_credentials() does the
+	 *  credentials: a reconnect of this session offers the same ones.
+	 *
+	 *  \param context The RDP context to use
+	 *
+	 *  \return \b TRUE if successful, \b FALSE if there is no backup (no connection yet, ...)
+	 *  \since version 3.36.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_persist_gfx_codecs(rdpContext* context);
+
 	/** @brief set a new function to be called when an access token is requested.
 	 *
 	 * @param context The rdp context to set the function for. Must not be \b nullptr

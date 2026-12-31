@@ -1106,6 +1106,74 @@ static BOOL test_frdp3_confirm_refused(wStream* s)
 }
 #endif
 
+static UINT32 s_confirmed[4] = WINPR_C_ARRAY_INIT;
+static size_t s_confirms = 0;
+
+static void test_confirming(WINPR_ATTR_UNUSED RdpgfxClientContext* context,
+                            const RDPGFX_CAPSET* set)
+{
+	if (s_confirms < ARRAYSIZE(s_confirmed))
+		s_confirmed[s_confirms] = set->version;
+	s_confirms++;
+}
+
+/* The codec changed in the running session: Offer gives the sets a login with these settings
+ * advertises and sends nothing; a named codec nobody decodes is an error and the session goes on;
+ * a later confirm is told before its pictures, and what may come follows it */
+static BOOL test_offer(wStream* s)
+{
+	test_session session = WINPR_C_ARRAY_INIT;
+	TEST_CHECK(test_open(&session, RDPGFX_CAPVERSION_107, s));
+	RdpgfxClientContext* gfx = (RdpgfxClientContext*)session.plugin->pInterface;
+	TEST_CHECK(gfx->Offer);
+
+	RDPGFX_CAPSET sets[32] = WINPR_C_ARRAY_INIT;
+	size_t count = ARRAYSIZE(sets);
+	const test_seen login = seen;
+	TEST_CHECK(gfx->Offer(gfx, session.context->settings, sets, &count) == CHANNEL_RC_OK);
+	TEST_CHECK((count > 0) && (count == login.capsCount));
+	for (size_t x = 0; x < count; x++)
+	{
+		TEST_CHECK(sets[x].version == login.capsVersions[x]);
+		/* 10.1 has reserved bytes, no flags */
+		TEST_CHECK(sets[x].flags == login.capsFlags[x]);
+	}
+	count = 1;
+	TEST_CHECK(gfx->Offer(gfx, session.context->settings, sets, &count) ==
+	           ERROR_INSUFFICIENT_BUFFER);
+
+	/* AV2 named and switched off: no set carries it */
+	rdpSettings* named = freerdp_settings_clone(session.context->settings);
+	TEST_CHECK(named);
+	const BOOL set =
+	    freerdp_settings_set_bool(named, FreeRDP_GfxCodecStrict, TRUE) &&
+	    freerdp_settings_set_bool(named, FreeRDP_GfxCodecAV2, FALSE) &&
+	    freerdp_settings_set_uint32(named, FreeRDP_GfxCodecOrder, RDPGFX_CODEC_ORDER_AV2);
+	count = ARRAYSIZE(sets);
+	const UINT rc = gfx->Offer(gfx, named, sets, &count);
+	freerdp_settings_free(named);
+	TEST_CHECK(set && (rc == ERROR_NOT_SUPPORTED));
+	TEST_CHECK(freerdp_get_last_error(session.context) == FREERDP_ERROR_SUCCESS);
+	TEST_CHECK(!freerdp_shall_disconnect_context(session.context));
+	TEST_CHECK(seen.capsCount == login.capsCount);
+
+	/* a second confirm, between two frames */
+	gfx->Confirming = test_confirming;
+	s_confirms = 0;
+	TEST_CHECK(test_frame(s, RDPGFX_CMDID_ENDFRAME, 1));
+	TEST_CHECK(test_caps_confirm(s, RDPGFX_CAPVERSION_8));
+	TEST_CHECK(test_send(&session, s) == CHANNEL_RC_OK);
+	TEST_CHECK((s_confirms == 1) && (s_confirmed[0] == RDPGFX_CAPVERSION_8));
+	TEST_CHECK(gfx->ConfirmedCaps.version == RDPGFX_CAPVERSION_8);
+	TEST_CHECK(test_frame(s, RDPGFX_CMDID_STARTFRAME, 2));
+	TEST_CHECK(test_wire_to_surface_1(s, RDPGFX_CODECID_UNCOMPRESSED, FALSE));
+	TEST_CHECK(test_frame(s, RDPGFX_CMDID_ENDFRAME, 2));
+	TEST_CHECK(test_send(&session, s) == CHANNEL_RC_OK);
+	TEST_CHECK((seen.commands == 1) && (seen.lastEndFrame == 2));
+	test_close(&session);
+	return TRUE;
+}
+
 /* What /gfx names is what the session gets, or it does not start (Boss Cong, 2026-12-02: "once
  * specified, no fallback"): with the strict check on, a named codec this computer can't decode in
  * the form named is not swapped for another one; the session opens when one of the named forms
@@ -1232,6 +1300,8 @@ int TestRdpgfxSurfaceCommands(int argc, char* argv[])
 	if (!test_undecodable_commands(s))
 		goto out;
 	if (!test_codec_order(s))
+		goto out;
+	if (!test_offer(s))
 		goto out;
 	if (!test_strict_offer(s))
 		goto out;

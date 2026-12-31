@@ -1690,6 +1690,14 @@ BOOL freerdp_persist_credentials(rdpContext* context)
 	return utils_persist_credentials(context->rdp->originalSettings, context->rdp->settings);
 }
 
+BOOL freerdp_persist_gfx_codecs(rdpContext* context)
+{
+	if (!context)
+		return FALSE;
+	WINPR_ASSERT(context->rdp);
+	return utils_persist_gfx_codecs(context->rdp->originalSettings, context->rdp->settings);
+}
+
 const char* freerdp_disconnect_reason_string(int reason)
 {
 	switch (reason)

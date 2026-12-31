@@ -327,16 +327,14 @@ BOOL utils_sync_credentials(rdpSettings* settings, BOOL toGateway)
 	return TRUE;
 }
 
-BOOL utils_persist_credentials(rdpSettings* settings, const rdpSettings* current)
+WINPR_ATTR_NODISCARD
+static BOOL utils_persist(rdpSettings* settings, const rdpSettings* current, const SSIZE_T* keys,
+                          size_t count)
 {
 	if (!settings || !current)
 		return FALSE;
 
-	const SSIZE_T keys[] = { FreeRDP_GatewayUsername, FreeRDP_GatewayDomain,
-		                     FreeRDP_GatewayPassword, FreeRDP_Username,
-		                     FreeRDP_Domain,          FreeRDP_Password };
-
-	for (size_t x = 0; x < ARRAYSIZE(keys); x++)
+	for (size_t x = 0; x < count; x++)
 	{
 		const SSIZE_T key = keys[x];
 		if (!freerdp_settings_copy_item(settings, current, key))
@@ -348,6 +346,35 @@ BOOL utils_persist_credentials(rdpSettings* settings, const rdpSettings* current
 	}
 
 	return TRUE;
+}
+
+BOOL utils_persist_credentials(rdpSettings* settings, const rdpSettings* current)
+{
+	const SSIZE_T keys[] = { FreeRDP_GatewayUsername, FreeRDP_GatewayDomain,
+		                     FreeRDP_GatewayPassword, FreeRDP_Username,
+		                     FreeRDP_Domain,          FreeRDP_Password };
+	return utils_persist(settings, current, keys, ARRAYSIZE(keys));
+}
+
+BOOL utils_persist_gfx_codecs(rdpSettings* settings, const rdpSettings* current)
+{
+	const SSIZE_T keys[] = { FreeRDP_GfxH264,
+		                     FreeRDP_GfxAVC444,
+		                     FreeRDP_GfxAVC444v2,
+		                     FreeRDP_GfxCodecAVCMM,
+		                     FreeRDP_GfxCodecAV1,
+		                     FreeRDP_GfxCodecAV2,
+		                     FreeRDP_GfxCodecHEVC,
+		                     FreeRDP_GfxCodecHEVC444,
+		                     FreeRDP_GfxCodecStrict,
+		                     FreeRDP_GfxCodecOrder,
+		                     FreeRDP_GfxCodecChromaNamed,
+		                     FreeRDP_GfxCodecAV1Profile,
+		                     FreeRDP_GfxCodecAV2Profile,
+		                     FreeRDP_GfxHEVCBitDepth,
+		                     FreeRDP_GfxAV1BitDepth,
+		                     FreeRDP_GfxAV2BitDepth };
+	return utils_persist(settings, current, keys, ARRAYSIZE(keys));
 }
 
 BOOL utils_str_is_empty(const char* str)

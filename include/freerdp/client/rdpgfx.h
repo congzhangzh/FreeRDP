@@ -131,6 +131,29 @@ extern "C"
 	typedef void (*pcRdpgfxDecodeResult)(RdpgfxClientContext* context, UINT16 codecId,
 	                                     const FREERDP_DECODE_RESULT* result, UINT64 decodeNS);
 
+	/** @brief The capability sets the channel would advertise with these settings
+	 *
+	 *  Nothing is sent and nothing changes. For a change of the codec in the running session.
+	 *
+	 *  @param context The channel context
+	 *  @param settings The settings, the connection's own or a changed copy
+	 *  @param sets Receives the sets, the most preferred last
+	 *  @param count In the size of sets, out how many there are
+	 *  @return CHANNEL_RC_OK, or ERROR_NOT_SUPPORTED when this computer does not decode what the
+	 *  settings name
+	 *  @since version 3.36.0
+	 */
+	typedef UINT (*pcRdpgfxOffer)(RdpgfxClientContext* context, const rdpSettings* settings,
+	                              RDPGFX_CAPSET* sets, size_t* count);
+
+	/** @brief The server confirmed a capability set, the first one or another one later
+	 *
+	 *  Called on the channel's thread, before CapsConfirm and before any picture in the new form.
+	 *
+	 *  @since version 3.36.0
+	 */
+	typedef void (*pcRdpgfxConfirming)(RdpgfxClientContext* context, const RDPGFX_CAPSET* set);
+
 	struct s_rdpgfx_client_context
 	{
 		void* handle;
@@ -197,6 +220,10 @@ extern "C"
 		RDPGFX_CAPSET ConfirmedCaps;
 		/* Set by the channel, the renderer calls it. @since version 3.34.0 */
 		pcRdpgfxDecodeResult DecodeResult;
+		/* Set by the channel. @since version 3.36.0 */
+		WINPR_ATTR_NODISCARD pcRdpgfxOffer Offer;
+		/* Set by the client, nullptr for none. @since version 3.36.0 */
+		pcRdpgfxConfirming Confirming;
 	};
 
 	FREERDP_API void rdpgfx_client_context_free(RdpgfxClientContext* context);

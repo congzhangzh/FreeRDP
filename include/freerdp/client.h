@@ -125,6 +125,7 @@ extern "C"
 	typedef struct rdp_client_oauth2 rdpClientOAuth2;
 	typedef struct rdp_client_rail_ipc rdpClientRailIpc;
 	typedef struct rdp_client_logins rdpClientLogins;
+	typedef struct rdp_client_codec rdpClientCodec;
 
 	struct rdp_client_context
 	{
@@ -170,7 +171,8 @@ extern "C"
 	    UINT64 reserved4[1];
 #endif
 		ALIGN64 rdpClientLogins* logins; /**< (offset 24) @since version 3.36.0 */
-		UINT64 reserved[129 - 25];       /**< (offset 25) */
+		ALIGN64 rdpClientCodec* codec;   /**< (offset 25) @since version 3.36.0 */
+		UINT64 reserved[129 - 26];       /**< (offset 26) */
 	};
 
 	typedef BOOL (*window_events_fkt_t)(freerdp* instance);

@@ -64,6 +64,13 @@ static void gdi_strict_end(rdpGdi* gdi, WINPR_FORMAT_ARG const char* fmt, ...)
 	(void)freerdp_abort_connect_context(gdi->context);
 }
 
+/* the strict check, nullptr while no codec is named */
+static GFX_STRICT* gdi_strict(const rdpGdi* gdi)
+{
+	GFX_STRICT* strict = gdi ? (GFX_STRICT*)gdi->gfxStrict : nullptr;
+	return (strict && (strict->codecs != 0)) ? strict : nullptr;
+}
+
 /* The server refused the session because it can't send the form /gfx named (its
  * ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED, the shadow server's shadow_client_refuse): the user reads
  * which form and what to do, in the strict dialog, with the strict exit code; a refusal is final,
@@ -74,7 +81,7 @@ static void gdi_strict_on_error_info(void* ctx, const ErrorInfoEventArgs* e)
 	if (!context || !e || (e->code != ERRINFO_GRAPHICS_MODE_NOT_SUPPORTED))
 		return;
 	rdpGdi* gdi = context->gdi;
-	const GFX_STRICT* strict = gdi ? (const GFX_STRICT*)gdi->gfxStrict : nullptr;
+	const GFX_STRICT* strict = gdi_strict(gdi);
 	if (!strict)
 		return;
 	gdi_strict_end(gdi,
@@ -93,7 +100,14 @@ static UINT gdi_CapsConfirm(RdpgfxClientContext* context, const RDPGFX_CAPS_CONF
 {
 	WINPR_ASSERT(context);
 	rdpGdi* gdi = (rdpGdi*)context->custom;
-	GFX_STRICT* strict = gdi ? (GFX_STRICT*)gdi->gfxStrict : nullptr;
+	if (gdi && gdi->gfxStrict && gdi->context)
+	{
+		/* what is asked for now: the user may have changed it in the running session */
+		GFX_STRICT now = WINPR_C_ARRAY_INIT;
+		(void)gfx_strict_init(&now, gdi->context->settings);
+		*(GFX_STRICT*)gdi->gfxStrict = now;
+	}
+	GFX_STRICT* strict = gdi_strict(gdi);
 	if (!strict || !confirm || !confirm->capsSet)
 		return CHANNEL_RC_OK;
 
@@ -115,7 +129,7 @@ WINPR_ATTR_NODISCARD
 static BOOL gdi_strict_frame(rdpGdi* gdi, const RDPGFX_SURFACE_COMMAND* cmd,
                              const gdiGfxSurface* surface)
 {
-	GFX_STRICT* strict = (GFX_STRICT*)gdi->gfxStrict;
+	GFX_STRICT* strict = gdi_strict(gdi);
 	if (!strict)
 		return TRUE;
 	char came[64] = WINPR_C_ARRAY_INIT;
@@ -580,8 +594,8 @@ static UINT gdi_ResetGraphics(RdpgfxClientContext* context,
 
 	rdpGdi* gdi = (rdpGdi*)context->custom;
 
-	if (gdi && gdi->gfxStrict)
-		gfx_strict_reset((GFX_STRICT*)gdi->gfxStrict, GetTickCount64());
+	if (gdi_strict(gdi))
+		gfx_strict_reset(gdi_strict(gdi), GetTickCount64());
 	WINPR_ASSERT(gdi);
 
 	rdpUpdate* update = gdi->context->update;
@@ -1112,7 +1126,7 @@ static UINT gdi_SurfaceCommand_AV1(rdpGdi* gdi, RdpgfxClientContext* context,
 
 	/* AV1:<chroma>:8 or :10 named: the confirm said the depth (RDPGFX_CAPS_FLAG_AV1_10BIT_
 	 * CONFIRMED), the stream's own sequence header says it again, and the two must agree */
-	const GFX_STRICT* strict = (const GFX_STRICT*)gdi->gfxStrict;
+	const GFX_STRICT* strict = gdi_strict(gdi);
 	FREERDP_DECODE_RESULT decoded = WINPR_C_ARRAY_INIT;
 	if (strict && (strict->av1Depth != 0) &&
 	    freerdp_av1_context_get_last_decode(surface->av1, &decoded) &&
@@ -1214,7 +1228,7 @@ static UINT gdi_SurfaceCommand_AV2(rdpGdi* gdi, RdpgfxClientContext* context,
 
 	/* AV2:<chroma>:8 or :10 named: the confirm said the depth, the decoded picture says it
 	 * again, and the two must agree (as AV1) */
-	const GFX_STRICT* strict = (const GFX_STRICT*)gdi->gfxStrict;
+	const GFX_STRICT* strict = gdi_strict(gdi);
 	FREERDP_DECODE_RESULT decoded = WINPR_C_ARRAY_INIT;
 	if (strict && (strict->av2Depth != 0) &&
 	    freerdp_av2_context_get_last_decode(surface->av2, &decoded) &&
@@ -1697,7 +1711,7 @@ static UINT gdi_SurfaceCommand_HEVC(rdpGdi* gdi, RdpgfxClientContext* context,
 
 	/* /gfx-codec-strict with HEVC:...:8 or :10: the decoder knows what came (a server without a
 	 * 10-bit encoder sends 8-bit, FRDP_3 or not) */
-	const GFX_STRICT* strict = (const GFX_STRICT*)gdi->gfxStrict;
+	const GFX_STRICT* strict = gdi_strict(gdi);
 	if (strict && (strict->hevcDepth != 0))
 	{
 		const UINT32 got = freerdp_hevc_context_get_option(
@@ -3153,14 +3167,13 @@ BOOL gdi_graphics_pipeline_init_ex(rdpGdi* gdi, RdpgfxClientContext* gfx,
 	gdi->gfxStrict = nullptr;
 	{
 		GFX_STRICT* strict = calloc(1, sizeof(GFX_STRICT));
-		if (strict && gfx_strict_init(strict, gdi->context->settings))
+		if (strict)
 		{
+			(void)gfx_strict_init(strict, gdi->context->settings);
 			gdi->gfxStrict = strict;
 			if (PubSub_SubscribeErrorInfo(gdi->context->pubSub, gdi_strict_on_error_info) < 0)
 				WLog_WARN(TAG, "a server's refusal will not say which form it refused");
 		}
-		else
-			free(strict);
 	}
 	free(gdi->gfxKey);
 	{
