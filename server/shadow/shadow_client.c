@@ -67,6 +67,7 @@
 #include "shadow_large.h"
 #include "shadow_stats_ipc.h"
 #include "shadow_gfx_choice.h"
+#include "shadow_view.h"
 #if defined(WITH_GFX_AZURE)
 #include "shadow_gfx_caps.h"
 #include "shadow_encoder_info.h"
@@ -1383,6 +1384,23 @@ static BOOL shadow_client_suppress_output_pdu(rdpContext* context, BYTE allow,
 	if (allow)
 		shadow_client_key_asked((rdpShadowClient*)context);
 	return shadow_client_suppress_output(context, allow, area);
+}
+
+BOOL shadow_client_set_lobby(rdpShadowClient* client, BOOL inLobby)
+{
+	WINPR_ASSERT(client);
+
+	if (!shadow_view_set(client, inLobby))
+		return FALSE;
+	if (client->encoder)
+	{
+		/* a mark that stands already is the same mark: what was there doesn't matter */
+		const LONG before = InterlockedExchange(&client->encoder->resetNext, 1);
+		WINPR_UNUSED(before);
+	}
+
+	/* a round that wakes the client's thread on a still desktop too */
+	return shadow_client_refresh_request(client);
 }
 
 /* the key picture a refresh asked for: every video codec of the client's surfaces starts again
@@ -4071,16 +4089,11 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	}
 #endif
 
-	{
-		EnterCriticalSection(&(client->lock));
-		region16_init(&invalidRegion);
-
-		const BOOL res = region16_copy(&invalidRegion, &(client->invalidRegion));
-		region16_clear(&(client->invalidRegion));
-		LeaveCriticalSection(&(client->lock));
-		if (!res)
-			goto out;
-	}
+	/* the client may have lost or got the desktop since (shadow_client_set_lobby) */
+	region16_init(&invalidRegion);
+	surface = shadow_view_take(client, &invalidRegion);
+	if (!surface)
+		goto out;
 
 	EnterCriticalSection(&surface->lock);
 	locked = TRUE;
@@ -4921,6 +4934,11 @@ static BOOL shadow_client_send_frame(rdpShadowClient* client, SHADOW_GFX_STATUS*
 	rdpShadowEncoder* encoder = client->encoder;
 	WINPR_ASSERT(encoder);
 
+	if ((InterlockedExchange(&encoder->resetNext, 0) != 0) && (shadow_encoder_reset(encoder) < 0))
+	{
+		WLog_ERR(TAG, "Failed to reset encoder");
+		return FALSE;
+	}
 	shadow_client_key_now(client);
 	const UINT64 sent = encoder->gfxStats.sent;
 	if (!shadow_client_send_surface_update(client, status, copy, input, round))

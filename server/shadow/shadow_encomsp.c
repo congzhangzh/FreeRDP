@@ -22,6 +22,7 @@
 
 #include <freerdp/log.h>
 #include "shadow.h"
+#include "shadow_client.h"
 
 #include "shadow_encomsp.h"
 
@@ -102,9 +103,9 @@ encomsp_change_participant_control_level(EncomspServerContext* context,
 
 	if (inLobby != client->inLobby)
 	{
-		if (shadow_encoder_reset(client->encoder) < 0)
+		/* this is the channel's thread: the client's thread may be encoding */
+		if (!shadow_client_set_lobby(client, inLobby))
 			return ERROR_NOT_READY;
-		client->inLobby = inLobby;
 	}
 
 	return CHANNEL_RC_OK;

@@ -43,6 +43,11 @@ extern "C"
 	 *  without the channel only sees it in the server's log. */
 	void shadow_client_notice(rdpShadowClient* client, BYTE area, const char* text);
 
+	/** The client sees the lobby instead of the desktop, or the desktop again: from its next
+	 *  picture on, a whole one that comes without waiting for a change. Its thread starts the
+	 *  codecs again before that picture. Any thread. */
+	WINPR_ATTR_NODISCARD BOOL shadow_client_set_lobby(rdpShadowClient* client, BOOL inLobby);
+
 	/** An automatic reconnect: the client sent an auto-reconnect cookie ([MS-RDPBCGR] 5.5). Any
 	 *  cookie counts: it is no credential here (shadow_lock_opens). */
 	WINPR_ATTR_NODISCARD BOOL shadow_client_came_back(const rdpShadowClient* client);

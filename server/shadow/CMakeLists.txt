@@ -95,6 +95,8 @@ set(SRCS
     shadow_subsystem.h
     shadow_gfx_choice.c
     shadow_gfx_choice.h
+    shadow_view.c
+    shadow_view.h
     shadow_mcevent.c
     shadow_mcevent.h
     shadow_config.c

@@ -225,6 +225,9 @@ struct rdp_shadow_encoder
 	 * the video codecs again, a key picture (a decoder that fell back mid-stream waits for one).
 	 * Set by the thread that reads the connection, taken by the one that encodes. */
 	volatile LONG keyNext;
+	/* the picture the client sees is another one (shadow_client_set_lobby): the next frame starts
+	 * every codec again. Set by any thread, taken by the one that encodes. */
+	volatile LONG resetNext;
 	UINT64 keyAskedTick; /* the last refresh that asked for one, at most one a second */
 };
 

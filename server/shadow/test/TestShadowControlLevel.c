@@ -18,17 +18,19 @@
 #include <stdio.h>
 
 #include "../shadow.h"
+#include "../shadow_client.h"
 
 static int resets = 0;
 
-static int test_encoder_reset(WINPR_ATTR_UNUSED rdpShadowEncoder* encoder)
+static BOOL test_set_lobby(rdpShadowClient* client, BOOL inLobby)
 {
 	resets++;
-	return 0;
+	client->inLobby = inLobby;
+	return TRUE;
 }
 
 /* The state machine is library-internal: compile it into the test, without a real encoder. */
-#define shadow_encoder_reset test_encoder_reset
+#define shadow_client_set_lobby test_set_lobby
 // NOLINTNEXTLINE(bugprone-suspicious-include)
 #include "../shadow_encomsp.c"
 

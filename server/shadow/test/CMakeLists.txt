@@ -50,6 +50,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowEndReason.c
     TestShadowEndPending.c
     TestShadowControlLevel.c
+    TestShadowView.c
 )
 
 # HEVC (WITH_GFX_AZURE only): the caps confirm keeps HEVC to clients that offered it
@@ -133,7 +134,7 @@ create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODU
 # are built in
 add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../shadow_stats_ipc.c
                               ../shadow_mcevent.c ../shadow_layout.c ../shadow_caps_order.c
-                              ../shadow_gfx_choice.c
+                              ../shadow_gfx_choice.c ../shadow_view.c
                               ../shadow_link_rate.c ../shadow_encoder_info.c ../shadow_bind.c
                               ../shadow_abilities.c ../shadow_encode_floor.c ../shadow_screens.c
                               ../shadow_udp_holder.c ../shadow_pacing.c ../shadow_held.c ../shadow_large.c ../shadow_gfx_bytes.c
