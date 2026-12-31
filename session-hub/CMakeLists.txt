@@ -24,14 +24,20 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   include(GNUInstallDirs)
 endif()
 
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message(FATAL_ERROR "-DWITH_SESSION_HUB=ON: Linux only for now")
+if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin|Windows)$")
+  message(FATAL_ERROR "-DWITH_SESSION_HUB=ON: Linux, macOS and Windows only for now")
 endif()
 
 find_package(OpenSSL 3.5 REQUIRED)
 find_package(PkgConfig REQUIRED)
 # ..._get_expiry2 and its family: 1.23
 pkg_check_modules(HUB_NGTCP2 REQUIRED IMPORTED_TARGET libngtcp2_crypto_ossl libngtcp2>=1.23)
+
+if(WIN32)
+  set(HUB_OS hub_os_win.c)
+else()
+  set(HUB_OS hub_os_posix.c)
+endif()
 
 add_library(
   session-hub-line STATIC
@@ -47,6 +53,8 @@ add_library(
   hub_line.h
   hub_offer.c
   hub_offer.h
+  hub_os.h
+  ${HUB_OS}
   hub_pipe.c
   hub_pipe.h
   hub_places.c
@@ -71,8 +79,18 @@ target_include_directories(
 )
 target_compile_features(session-hub-line PUBLIC c_std_11)
 target_link_libraries(session-hub-line PUBLIC PkgConfig::HUB_NGTCP2 OpenSSL::SSL OpenSSL::Crypto)
+if(WIN32)
+  target_compile_definitions(session-hub-line PUBLIC _WIN32_WINNT=0x0A00)
+  target_link_libraries(session-hub-line PUBLIC ws2_32 iphlpapi winmm crypt32 bcrypt)
+endif()
 
 add_executable(freerdp-session-hub freerdp-session-hub.c)
+if(WIN32)
+  # the names of folders are UTF-8, and no terminal opens when the app starts it
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/hub.manifest.rc "1 24 \"${CMAKE_CURRENT_SOURCE_DIR}/hub.manifest\"\n")
+  enable_language(RC)
+  target_sources(freerdp-session-hub PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/hub.manifest.rc)
+endif()
 target_link_libraries(freerdp-session-hub PRIVATE session-hub-line)
 install(TARGETS freerdp-session-hub DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT tools)
 
@@ -93,6 +111,10 @@ if(BUILD_TESTING)
   target_link_libraries(TestHubLine PRIVATE session-hub-line)
   add_test(NAME TestHubLine COMMAND TestHubLine)
   set_tests_properties(TestHubLine PROPERTIES TIMEOUT 60)
+  add_executable(TestHubOs test/TestHubOs.c)
+  target_link_libraries(TestHubOs PRIVATE session-hub-line)
+  add_test(NAME TestHubOs COMMAND TestHubOs)
+  set_tests_properties(TestHubOs PROPERTIES TIMEOUT 60)
   add_executable(TestHubRegister test/TestHubRegister.c)
   target_link_libraries(TestHubRegister PRIVATE session-hub-line)
   add_test(NAME TestHubRegister COMMAND TestHubRegister)

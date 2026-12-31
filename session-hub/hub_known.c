@@ -41,7 +41,7 @@ static int hub_known_look(const char* folder, const char* what, const char* firs
 	second[0] = '\0';
 	if (hub_file(name, sizeof(name), folder, what) != 0)
 		return -1;
-	FILE* f = fopen(name, "re");
+	FILE* f = hub_open(name, "r");
 	if (!f)
 		return errno == ENOENT ? 0 : -1;
 	while (!bad && fgets(text, sizeof(text), f))

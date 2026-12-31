@@ -17,13 +17,9 @@
  * limitations under the License.
  */
 
-#include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -143,7 +139,7 @@ int hub_fingerprint(const X509* cert, char out[HUB_FINGERPRINT])
 
 int hub_key_read(const char* certFile, char fingerprint[HUB_FINGERPRINT])
 {
-	FILE* f = fopen(certFile, "r");
+	FILE* f = hub_open(certFile, "r");
 	if (!f)
 		return -1;
 	X509* cert = PEM_read_X509(f, NULL, NULL, NULL);
@@ -153,9 +149,9 @@ int hub_key_read(const char* certFile, char fingerprint[HUB_FINGERPRINT])
 	return rc;
 }
 
-static FILE* hub_new_file(const char* name, mode_t mode)
+static FILE* hub_new_file(const char* name, int othersRead)
 {
-	const int fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode);
+	const int fd = hub_open_new(name, othersRead);
 	if (fd < 0)
 		return NULL;
 	FILE* f = fdopen(fd, "w");
@@ -196,11 +192,11 @@ int hub_key_make(const char* keyFile, const char* certFile, char fingerprint[HUB
 	    (X509_sign(cert, key, EVP_sha256()) == 0) || (hub_fingerprint(cert, fingerprint) != 0))
 		goto out;
 
-	fk = hub_new_file(keyFile, 0600);
+	fk = hub_new_file(keyFile, 0);
 	if (!fk)
 		goto out;
 	keyMade = 1;
-	fc = hub_new_file(certFile, 0644);
+	fc = hub_new_file(certFile, 1);
 	if (!fc)
 		goto out;
 	if ((PEM_write_PrivateKey(fk, key, NULL, NULL, 0, NULL, NULL) == 1) &&

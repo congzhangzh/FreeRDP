@@ -17,15 +17,8 @@
  * limitations under the License.
  */
 
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-
-#include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
-
 #include "hub_file.h"
+#include "hub_os.h"
 
 int hub_file(char* out, size_t size, const char* folder, const char* name)
 {
@@ -38,13 +31,7 @@ int hub_lock(const char* folder)
 	char name[512];
 	if (hub_file(name, sizeof(name), folder, "lock") != 0)
 		return -1;
-	const int fd = open(name, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-	if ((fd >= 0) && (flock(fd, LOCK_EX) != 0))
-	{
-		(void)close(fd);
-		return -1;
-	}
-	return fd;
+	return hub_open_lock(name);
 }
 
 FILE* hub_write_begin(const char* folder, const char* what, char* name, size_t size)
@@ -52,7 +39,7 @@ FILE* hub_write_begin(const char* folder, const char* what, char* name, size_t s
 	if (hub_file(name, size, folder, what) != 0)
 		return NULL;
 	(void)unlink(name);
-	const int fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+	const int fd = hub_open_new(name, 0);
 	FILE* f = fd >= 0 ? fdopen(fd, "w") : NULL;
 	if (!f && (fd >= 0))
 		(void)close(fd);
@@ -62,9 +49,9 @@ FILE* hub_write_begin(const char* folder, const char* what, char* name, size_t s
 int hub_write_end(FILE* f, const char* from, const char* folder, const char* what)
 {
 	char to[512];
-	int bad = (fflush(f) != 0) || ferror(f) || (fsync(fileno(f)) != 0);
+	int bad = (fflush(f) != 0) || ferror(f) || (hub_sync(f) != 0);
 	bad |= fclose(f) != 0;
-	if (bad || (hub_file(to, sizeof(to), folder, what) != 0) || (rename(from, to) != 0))
+	if (bad || (hub_file(to, sizeof(to), folder, what) != 0) || (hub_replace(from, to) != 0))
 	{
 		(void)unlink(from);
 		return -1;

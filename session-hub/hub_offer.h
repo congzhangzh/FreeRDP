@@ -22,7 +22,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <sys/socket.h>
+
+#include "hub_os.h"
 
 /* Before two devices speak without the hub each tells the other where it can be reached: its own
  * addresses, and the one under which the hub sees it. They say it through the seal (hub_seal.h):

@@ -17,13 +17,10 @@
  * limitations under the License.
  */
 
-#include <errno.h>
-#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
+#include "hub_os.h"
 #include "hub_stream.h"
 
 hubStream* hub_stream_new(int sock, int connecting)
@@ -31,7 +28,7 @@ hubStream* hub_stream_new(int sock, int connecting)
 	hubStream* stream = calloc(1, sizeof(hubStream));
 	if (!stream)
 	{
-		(void)close(sock);
+		hub_close(sock);
 		return NULL;
 	}
 	stream->sock = sock;
@@ -43,7 +40,7 @@ void hub_stream_free(hubStream* stream)
 {
 	if (!stream)
 		return;
-	(void)close(stream->sock);
+	hub_close(stream->sock);
 	free(stream->out);
 	free(stream);
 }
@@ -91,16 +88,13 @@ int hub_stream_flush(hubStream* stream)
 {
 	if (stream->connecting)
 	{
-		int error = 0;
-		socklen_t len = sizeof(error);
-		if ((getsockopt(stream->sock, SOL_SOCKET, SO_ERROR, &error, &len) != 0) || (error != 0))
+		if (hub_result(stream->sock) != 0)
 			return -1;
 		stream->connecting = 0;
 	}
 	while (stream->outLen > 0)
 	{
-		const ssize_t n =
-		    send(stream->sock, &stream->out[stream->outAt], stream->outLen, MSG_NOSIGNAL);
+		const ssize_t n = hub_send(stream->sock, &stream->out[stream->outAt], stream->outLen);
 		if (n <= 0)
 			return (n < 0) && stream_later(errno) ? 0 : -1;
 		stream->outAt += (size_t)n;
@@ -118,7 +112,7 @@ int hub_stream_fill(hubStream* stream)
 		stream->inAt = 0;
 	}
 	const ssize_t n =
-	    recv(stream->sock, &stream->in[stream->inLen], sizeof(stream->in) - stream->inLen, 0);
+	    hub_receive(stream->sock, &stream->in[stream->inLen], sizeof(stream->in) - stream->inLen);
 	if (n <= 0)
 		return (n < 0) && stream_later(errno) ? 0 : -1;
 	stream->inLen += (size_t)n;

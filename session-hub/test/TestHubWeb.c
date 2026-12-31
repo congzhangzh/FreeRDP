@@ -20,12 +20,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "../hub_line.c" /* what a browser asks for has no name outside of it */
 #include "../hub_register.h"
 #include "../hub_web.h"
+#include "TestHubOs.h"
 
 #define CHECK(x)                                                      \
 	do                                                                \
@@ -40,7 +39,7 @@
 #define NOW ((time_t)1800000000)
 #define DAY ((time_t)24 * 3600)
 
-static char folder[] = "/tmp/TestHubWeb.XXXXXX";
+static char folder[] = TEST_FOLDER("TestHubWeb");
 
 static hubJoin join(char digit, int browser, const char* code, hubDevice* dev)
 {
@@ -130,7 +129,6 @@ static int test_certs(void)
 {
 	static wtCertChain a;
 	static wtCertChain b;
-	struct stat st;
 	char name[128];
 	CHECK((hub_web_certs(folder, NOW, &a) == 0) && (a.n > 30));
 	CHECK((hub_web_certs(folder, NOW + DAY, &b) == 0) && (b.n >= a.n));
@@ -140,9 +138,9 @@ static int test_certs(void)
 	/* the link has today's and the next: good for whoever comes back within 12 days */
 	CHECK(wtcerts_current(&a, NOW + 13 * DAY) == &a.c[1]);
 	(void)snprintf(name, sizeof(name), "%s/web", folder);
-	CHECK((stat(name, &st) == 0) && ((st.st_mode & 0777) == 0700));
+	CHECK(test_mode(name, 0700) == 0700);
 	(void)snprintf(name, sizeof(name), "%s/web/wt-%lld.pem", folder, (long long)a.c[0].notBefore);
-	CHECK((stat(name, &st) == 0) && ((st.st_mode & 0777) == 0600));
+	CHECK(test_mode(name, 0600) == 0600);
 	wtcerts_free(&a);
 	wtcerts_free(&b);
 	return 0;
@@ -193,7 +191,7 @@ int main(void)
 	RUN(test_pages());
 	RUN(test_certs());
 	RUN(test_request());
-	(void)snprintf(clean, sizeof(clean), "rm -rf %s", folder);
+	(void)snprintf(clean, sizeof(clean), TEST_REMOVE "%s", folder);
 	bad += system(clean) != 0;
 	return bad ? 1 : 0;
 }

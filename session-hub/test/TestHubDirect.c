@@ -17,17 +17,15 @@
  * limitations under the License.
  */
 
-#include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <openssl/rand.h>
 
 #include "../hub_direct.h"
+#include "TestHubOs.h"
 
 #define MS 1000000ULL
 #define SEC (1000 * MS)
@@ -166,8 +164,7 @@ static hubStream* side_dial(void* user, const struct sockaddr_storage* to)
 	int pair[2] = { -1, -1 };
 	(void)to;
 	w->calls[s->at]++;
-	if (!w->tcp[s->at] || (w->now < w->refused) || w->came[!s->at] ||
-	    (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0))
+	if (!w->tcp[s->at] || (w->now < w->refused) || w->came[!s->at] || (test_pair(pair) != 0))
 		return NULL;
 	w->came[!s->at] = hub_stream_new(pair[1], 0);
 	return hub_stream_new(pair[0], 0);
@@ -176,6 +173,7 @@ static hubStream* side_dial(void* user, const struct sockaddr_storage* to)
 /* what came in the TCP connections of both sides; as often as something goes back and forth */
 static void world_sockets(world* w)
 {
+	test_breath();
 	for (int round = 0; round < 8; round++)
 	{
 		for (int x = 0; x < 2; x++)
@@ -194,7 +192,7 @@ static void world_sockets(world* w)
 			}
 			const size_t count =
 			    w->direct[x] ? hub_direct_poll(w->direct[x], fds, HUB_DIRECT_SOCKETS) : 0;
-			if ((count == 0) || (poll(fds, count, 0) <= 0))
+			if ((count == 0) || (hub_os_wait(fds, (nfds_t)count, 0) <= 0))
 				continue;
 			for (size_t y = 0; y < count; y++)
 			{
@@ -230,8 +228,10 @@ static void world_run(world* w, uint64_t time)
 			next = w->air->at;
 		/* the sockets don't say when something comes: look often */
 		const int tcp = w->tcp[0] || w->tcp[1];
-		if (tcp && (next > w->now + 5 * MS))
-			next = w->now + 5 * MS;
+		const uint64_t step =
+		    (states[0] == HUB_DIRECT_OPEN) && (states[1] == HUB_DIRECT_OPEN) ? 50 * MS : 5 * MS;
+		if (tcp && (next > w->now + step))
+			next = w->now + step;
 		w->now = next > w->now ? next : w->now + 1000;
 		if (tcp)
 			world_sockets(w);

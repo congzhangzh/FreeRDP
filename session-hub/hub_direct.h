@@ -20,8 +20,6 @@
 #ifndef FREERDP_SESSION_HUB_DIRECT_H
 #define FREERDP_SESSION_HUB_DIRECT_H
 
-#include <poll.h>
-
 #include "hub_line.h"
 #include "hub_offer.h"
 #include "hub_stream.h"

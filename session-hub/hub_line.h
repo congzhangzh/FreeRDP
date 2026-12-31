@@ -22,9 +22,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <sys/socket.h>
 
 #include <openssl/types.h>
+
+#include "hub_os.h"
 
 /* One line: a QUIC connection with TLS 1.3 in which BOTH sides show their key (standard client
  * certificates). A key is known by its fingerprint, the SHA-256 of its public half. The sessions'

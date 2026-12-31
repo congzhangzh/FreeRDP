@@ -21,7 +21,8 @@
 #define FREERDP_SESSION_HUB_PLACES_H
 
 #include <stddef.h>
-#include <sys/socket.h>
+
+#include "hub_os.h"
 
 /* A new line holds one of the hub's places before anybody knows who it is. These two limits keep
  * one address, and all strangers together, from taking the places of the devices on the list. An

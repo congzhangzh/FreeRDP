@@ -21,14 +21,11 @@
 #define _GNU_SOURCE /* memmem */
 #endif
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
+#include "TestHubOs.h"
 #include "../hub_line.h"
 #include "../hub_register.h"
 #include "../hub_queue.h"
@@ -326,8 +323,7 @@ static int keys_make(keys* k)
 		(void)snprintf(k->key[x], sizeof(k->key[x]), "%s/%d.key", dir, x);
 		(void)snprintf(k->crt[x], sizeof(k->crt[x]), "%s/%d.crt", dir, x);
 		CHECK(hub_key_make(k->key[x], k->crt[x], k->print[x]) == 0);
-		struct stat st;
-		CHECK((stat(k->key[x], &st) == 0) && ((st.st_mode & 0777) == 0600));
+		CHECK(test_mode(k->key[x], 0600) == 0600);
 		char again[HUB_FINGERPRINT];
 		CHECK((hub_key_read(k->crt[x], again) == 0) && (strcmp(again, k->print[x]) == 0));
 		/* a key is never overwritten */

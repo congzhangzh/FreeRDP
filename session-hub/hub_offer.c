@@ -17,11 +17,14 @@
  * limitations under the License.
  */
 
-#include <arpa/inet.h>
+#if defined(_WIN32)
+#include "hub_os.h"
+#include <iphlpapi.h>
+#else
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
-#include <netinet/in.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,6 +134,49 @@ int hub_offer_add(hubOffer* offer, const struct sockaddr_storage* address, int t
 	return 0;
 }
 
+static void offer_own_one(hubOffer* offer, const struct sockaddr* own, uint16_t port, int tcp,
+                          int taken[2])
+{
+	struct sockaddr_storage address = { 0 };
+	const int six = own->sa_family == AF_INET6;
+	if ((!six && (own->sa_family != AF_INET)) || (taken[six] == OWN_PLACES))
+		return;
+	memcpy(&address, own, six ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in));
+	if (six)
+		((struct sockaddr_in6*)&address)->sin6_port = htons(port);
+	else
+		((struct sockaddr_in*)&address)->sin_port = htons(port);
+	taken[six] += hub_offer_add(offer, &address, tcp) == 0;
+}
+
+#if defined(_WIN32)
+void hub_offer_own(hubOffer* offer, uint16_t port, int tcp)
+{
+	const ULONG no = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER |
+	                 GAA_FLAG_SKIP_FRIENDLY_NAME;
+	ULONG size = 64 * 1024;
+	int taken[2] = { 0 };
+	IP_ADAPTER_ADDRESSES* all = malloc(size);
+	if (all && (GetAdaptersAddresses(AF_UNSPEC, no, NULL, all, &size) == ERROR_BUFFER_OVERFLOW))
+	{
+		free(all);
+		all = malloc(size);
+	}
+	if (!all || (GetAdaptersAddresses(AF_UNSPEC, no, NULL, all, &size) != NO_ERROR))
+	{
+		free(all);
+		return;
+	}
+	for (const IP_ADAPTER_ADDRESSES* at = all; at; at = at->Next)
+	{
+		if ((at->OperStatus != IfOperStatusUp) || (at->IfType == IF_TYPE_SOFTWARE_LOOPBACK))
+			continue;
+		for (const IP_ADAPTER_UNICAST_ADDRESS* one = at->FirstUnicastAddress; one; one = one->Next)
+			offer_own_one(offer, one->Address.lpSockaddr, port, tcp, taken);
+	}
+	free(all);
+}
+#else
 void hub_offer_own(hubOffer* offer, uint16_t port, int tcp)
 {
 	struct ifaddrs* all = NULL;
@@ -139,22 +185,12 @@ void hub_offer_own(hubOffer* offer, uint16_t port, int tcp)
 		return;
 	for (const struct ifaddrs* at = all; at; at = at->ifa_next)
 	{
-		struct sockaddr_storage address = { 0 };
-		if (!at->ifa_addr || !(at->ifa_flags & IFF_UP) || (at->ifa_flags & IFF_LOOPBACK))
-			continue;
-		const int six = at->ifa_addr->sa_family == AF_INET6;
-		if ((!six && (at->ifa_addr->sa_family != AF_INET)) || (taken[six] == OWN_PLACES))
-			continue;
-		memcpy(&address, at->ifa_addr,
-		       six ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in));
-		if (six)
-			((struct sockaddr_in6*)&address)->sin6_port = htons(port);
-		else
-			((struct sockaddr_in*)&address)->sin_port = htons(port);
-		taken[six] += hub_offer_add(offer, &address, tcp) == 0;
+		if (at->ifa_addr && (at->ifa_flags & IFF_UP) && !(at->ifa_flags & IFF_LOOPBACK))
+			offer_own_one(offer, at->ifa_addr, port, tcp, taken);
 	}
 	freeifaddrs(all);
 }
+#endif
 
 size_t hub_offer_write(const hubOffer* offer, char* out, size_t size)
 {

@@ -20,7 +20,6 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include "hub_file.h"
@@ -75,7 +74,7 @@ void hub_web_pages(const char* folder, char pages[HUB_PAGES_MAX])
 	size_t len = 0;
 	pages[0] = '\0';
 	(void)snprintf(name, sizeof(name), "%s/web/pages", folder);
-	FILE* f = fopen(name, "re");
+	FILE* f = hub_open(name, "r");
 	while (f && fgets(line, sizeof(line), f))
 	{
 		line[strcspn(line, "\r\n")] = '\0';
@@ -100,7 +99,7 @@ int hub_web_page_add(const char* folder, const char* page)
 	const int lock = hub_lock(folder);
 	if (lock < 0)
 		return -1;
-	(void)mkdir(dir, 0700); /* it may be there */
+	(void)hub_folder(dir); /* it may be there */
 	hub_web_pages(folder, pages);
 	FILE* f = hub_write_begin(dir, "pages.new", tmp, sizeof(tmp));
 	int known = 0;

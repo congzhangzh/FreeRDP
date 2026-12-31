@@ -20,9 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "../hub_known.h"
+#include "TestHubOs.h"
 
 #define CHECK(x)                                                      \
 	do                                                                \
@@ -34,7 +34,7 @@
 		}                                                             \
 	} while (0)
 
-static char folder[] = "/tmp/TestHubKnown.XXXXXX";
+static char folder[] = TEST_FOLDER("TestHubKnown");
 
 static const char* key(unsigned n)
 {

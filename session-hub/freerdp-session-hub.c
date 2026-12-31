@@ -40,24 +40,20 @@
  * introduces the two, and when it stops the direct line stays. */
 
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE /* ppoll */
+#define _GNU_SOURCE
 #endif
 
-#include <arpa/inet.h>
 #include <errno.h>
+#if !defined(_WIN32)
 #include <netdb.h>
-#include <netinet/tcp.h>
-#include <poll.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/prctl.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #include <openssl/rand.h>
 
@@ -66,6 +62,7 @@
 #include "hub_line.h"
 #include "hub_places.h"
 #include "hub_known.h"
+#include "hub_os.h"
 #include "hub_register.h"
 #include "hub_web.h"
 #include "hub_seal.h"
@@ -111,21 +108,12 @@
 
 _Static_assert(HUB_WAITING < LINES, "places must stay for the devices on the list");
 
-/* Which of this computer's addresses a packet came to: the answer leaves from there. A computer
- * with two networks would else answer from the one it prefers, and the other side drops that. */
-typedef struct
-{
-	int family; /* 0: not known, the system chooses */
-	struct in_pktinfo v4;
-	struct in6_pktinfo v6; /* on an IPv6 socket, for IPv4 too */
-} ownPlace;
-
 typedef struct
 {
 	hubLine* line;
 	hubStream* stream;            /* its TCP connection, or NULL: it is on UDP */
 	struct sockaddr_storage from; /* when it came */
-	ownPlace place;
+	hubOwnPlace place;
 	int words; /* before its hello: the first is answered, a second ends it */
 	int hello; /* it said who it is, and it is true */
 	hubDevice dev;
@@ -240,7 +228,7 @@ typedef struct program
 	/* the hub */
 	uint8_t secret[32];
 	hubDevices devices;
-	struct stat seen; /* the file the list was read from */
+	uint64_t seen[3]; /* the file the list was read from */
 	uint64_t look;    /* when to look at it again */
 	member members[LINES];
 	newcomer fresh[HUB_WAITING];
@@ -252,8 +240,8 @@ typedef struct program
 
 	/* a device */
 	char hub[HUB_FINGERPRINT];
-	const char* ours; /* how the user starts our hub commands: they are printed ready to paste */
-	ownPlace place;   /* of the packet that is being read */
+	const char* ours;  /* how the user starts our hub commands: they are printed ready to paste */
+	hubOwnPlace place; /* of the packet that is being read */
 	const char* hubHost;
 	const char* hubPort;
 	struct sockaddr_storage hubAddr;
@@ -287,7 +275,8 @@ typedef struct program
 	char label[NAMED][HUB_LABEL_MAX];
 	size_t nameds;
 	uint32_t next;
-	int door; /* where the app's TCP connections arrive */
+	int parent; /* readable: the program that started this one is gone */
+	int door;   /* where the app's TCP connections arrive */
 	int doorOpen;
 	int doorFailed; /* and that was said */
 	int hubReady;   /* the hub says that the computer can be reached */
@@ -343,9 +332,7 @@ static void on_stop(int sig)
 
 static uint64_t hub_now(void)
 {
-	struct timespec ts;
-	(void)clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * SEC + (uint64_t)ts.tv_nsec;
+	return hub_os_now();
 }
 
 __attribute__((format(printf, 1, 2))) static void say(const char* format, ...)
@@ -353,8 +340,8 @@ __attribute__((format(printf, 1, 2))) static void say(const char* format, ...)
 	char when[32] = "";
 	struct timespec ts;
 	struct tm tm;
-	(void)clock_gettime(CLOCK_REALTIME, &ts);
-	if (gmtime_r(&ts.tv_sec, &tm))
+	(void)timespec_get(&ts, TIME_UTC);
+	if (hub_os_utc(ts.tv_sec, &tm) == 0)
 		(void)strftime(when, sizeof(when), "%H:%M:%S", &tm);
 	(void)printf("%s.%03ldZ ", when, ts.tv_nsec / 1000000);
 	va_list ap;
@@ -408,24 +395,13 @@ static int hub_address(program* p)
 
 static int udp_socket(int family)
 {
-	const int s = socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	const int s = hub_socket(family, SOCK_DGRAM);
 	if (s < 0)
 		return -1;
 	const int size = 2 * 1024 * 1024;
-	(void)setsockopt(s, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
-	(void)setsockopt(s, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+	(void)hub_set(s, SOL_SOCKET, SO_RCVBUF, size);
+	(void)hub_set(s, SOL_SOCKET, SO_SNDBUF, size);
 	return s;
-}
-
-/* the road must not cut packets into pieces: then a size that arrives is a size that fits */
-static void whole_packets(int s, int family)
-{
-	const int v4 = IP_PMTUDISC_PROBE;
-	const int v6 = IPV6_PMTUDISC_PROBE;
-	/* an IPv6 socket on :: carries IPv4 too */
-	(void)setsockopt(s, IPPROTO_IP, IP_MTU_DISCOVER, &v4, sizeof(v4));
-	if (family == AF_INET6)
-		(void)setsockopt(s, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &v6, sizeof(v6));
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -763,17 +739,14 @@ static void hub_hashes(const program* p, hubLine* line)
 static void hub_look(program* p, uint64_t now)
 {
 	char name[512];
-	struct stat st = { 0 };
+	uint64_t st[3];
 	hubDevices devices;
 	p->look = now + SEC;
 	(void)snprintf(name, sizeof(name), "%s/devices", p->folder);
-	if (stat(name, &st) != 0)
-		st.st_ino = 0;
-	if ((st.st_ino == p->seen.st_ino) && (st.st_size == p->seen.st_size) &&
-	    (st.st_mtim.tv_sec == p->seen.st_mtim.tv_sec) &&
-	    (st.st_mtim.tv_nsec == p->seen.st_mtim.tv_nsec))
+	hub_stamp(name, st);
+	if (memcmp(st, p->seen, sizeof(st)) == 0)
 		return;
-	p->seen = st;
+	memcpy(p->seen, st, sizeof(st));
 	if (hub_devices_read(p->folder, &devices) != 0)
 	{
 		say("%s: a line in it is not 'fingerprint kind ID name': the list stays as it was", name);
@@ -1180,7 +1153,7 @@ static void direct_removed(program* p, const char* key)
 static void device_flow_end(deviceFlow* f)
 {
 	if (f->used && (f->sock >= 0))
-		(void)close(f->sock);
+		hub_close(f->sock);
 	memset(f, 0, sizeof(*f));
 	f->sock = -1;
 }
@@ -1564,7 +1537,7 @@ static void server_doubt(program* p)
 static void server_is(program* p, int there)
 {
 	if (p->serverAsk >= 0)
-		(void)close(p->serverAsk);
+		hub_close(p->serverAsk);
 	p->serverAsk = -1;
 	if (p->serverThere == there)
 		return;
@@ -1588,10 +1561,10 @@ static void server_ask(program* p, uint64_t now)
 	if ((p->serverThere > 0) || ((p->serverAsked > 0) && (now - p->serverAsked < SERVER_ASK)))
 		return;
 	p->serverAsked = now;
-	p->serverAsk = socket(p->server.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	p->serverAsk = hub_socket(p->server.ss_family, SOCK_STREAM);
 	if (p->serverAsk < 0)
 		return;
-	if (connect(p->serverAsk, (const struct sockaddr*)&p->server, p->serverLen) == 0)
+	if (hub_connect(p->serverAsk, (const struct sockaddr*)&p->server, p->serverLen) == 0)
 		server_is(p, 1);
 	else if (errno != EINPROGRESS)
 		server_is(p, -1);
@@ -1599,10 +1572,7 @@ static void server_ask(program* p, uint64_t now)
 
 static void server_answers(program* p)
 {
-	int error = 0;
-	socklen_t len = sizeof(error);
-	const int rc = getsockopt(p->serverAsk, SOL_SOCKET, SO_ERROR, &error, &len);
-	server_is(p, (rc == 0) && (error == 0) ? 1 : -1);
+	server_is(p, hub_result(p->serverAsk) == 0 ? 1 : -1);
 }
 
 /* May this packet go to the desktop server? What comes through the hub is counted there, and here
@@ -1636,7 +1606,7 @@ static void device_packet(program* p, int direct, uint32_t number, const uint8_t
 		if (!f)
 			return;
 		f->last = now;
-		(void)sendto(p->inside, data, len, 0, (const struct sockaddr*)&f->peer, f->peerLen);
+		(void)hub_send_to(p->inside, data, len, (const struct sockaddr*)&f->peer, f->peerLen);
 		return;
 	}
 	/* from the hub nothing goes out before it has said whose it is */
@@ -1654,9 +1624,9 @@ static void device_packet(program* p, int direct, uint32_t number, const uint8_t
 		if (s < 0)
 			return;
 		if ((own_address_take(p, s, key) != 0) ||
-		    (connect(s, (const struct sockaddr*)&p->server, p->serverLen) != 0))
+		    (hub_connect(s, (const struct sockaddr*)&p->server, p->serverLen) != 0))
 		{
-			(void)close(s);
+			hub_close(s);
 			return;
 		}
 		f = device_place(p);
@@ -1667,7 +1637,7 @@ static void device_packet(program* p, int direct, uint32_t number, const uint8_t
 		f->sock = s;
 	}
 	f->last = now;
-	(void)send(f->sock, data, len, 0);
+	(void)hub_send(f->sock, data, len);
 }
 
 /* the line that takes what the app sends now, or NULL */
@@ -1707,7 +1677,7 @@ static void device_from_app(program* p, const struct sockaddr_storage* from, soc
 static void tcp_free(deviceTcp* t)
 {
 	if (t->sock >= 0)
-		(void)close(t->sock);
+		hub_close(t->sock);
 	hub_seal_free(t->seal);
 	if (t->out)
 		OPENSSL_cleanse(t->out, t->outSize);
@@ -1728,9 +1698,7 @@ static void tcp_break(deviceTcp* t)
 		t->p->offer = OFFER_OVER; /* an app's: no answer, so it goes through the hub */
 	if (t->sock >= 0)
 	{
-		/* a break is told as a break, not as a proper end */
-		const struct linger now = { .l_onoff = 1, .l_linger = 0 };
-		(void)setsockopt(t->sock, SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+		hub_close_breaks(t->sock); /* a break is told as a break, not as a proper end */
 	}
 	tcp_free(t);
 }
@@ -1741,7 +1709,7 @@ static void tcp_flush(deviceTcp* t)
 	size_t done = 0;
 	while (!t->connecting && (t->sock >= 0) && (done < t->outLen))
 	{
-		const ssize_t n = send(t->sock, &t->out[done], t->outLen - done, MSG_NOSIGNAL);
+		const ssize_t n = hub_send(t->sock, &t->out[done], t->outLen - done);
 		if (n > 0)
 			done += (size_t)n;
 		else if ((errno == EAGAIN) || (errno == EWOULDBLOCK))
@@ -1767,7 +1735,7 @@ static void tcp_flush(deviceTcp* t)
 	if (!t->shut)
 	{
 		t->shut = 1;
-		(void)shutdown(t->sock, SHUT_WR);
+		hub_shut_send(t->sock);
 	}
 	if (t->endOut && (t->pipe < 0))
 		tcp_free(t);
@@ -1850,10 +1818,9 @@ static deviceTcp* tcp_new(program* p, int sock, hubLine* line, int64_t pipe, tcp
 
 static int tcp_socket(int family)
 {
-	const int one = 1;
-	const int s = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	const int s = hub_socket(family, SOCK_STREAM);
 	if (s >= 0)
-		(void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+		(void)hub_set(s, IPPROTO_TCP, TCP_NODELAY, 1);
 	return s;
 }
 
@@ -1866,7 +1833,7 @@ static int tcp_connect(deviceTcp* t)
 	t->sock = s;
 	if (own_address_take(t->p, s, hub_seal_fingerprint(t->seal)) != 0)
 		return -1;
-	if (connect(s, (const struct sockaddr*)to, t->p->serverLen) == 0)
+	if (hub_connect(s, (const struct sockaddr*)to, t->p->serverLen) == 0)
 	{
 		t->taken = 1;
 		return 0;
@@ -1918,7 +1885,7 @@ static void key_shown(program* p, const char* key)
 	              "First connection to %s. Its key is\n%s\nIs this the key that 'hub join' printed "
 	              "on that computer? If not, somebody stands between you and it. [y/N] ",
 	              LABEL(p), key);
-	if (isatty(STDIN_FILENO))
+	if (hub_keyboard())
 		p->asking = 1;
 	else
 		key_refused(p,
@@ -1929,7 +1896,7 @@ static void key_shown(program* p, const char* key)
 static void key_answer(program* p)
 {
 	char answer[16] = "";
-	if (!fgets(answer, sizeof(answer), stdin))
+	if (!hub_keyboard_line(answer, sizeof(answer)))
 		(void)fprintf(stderr, "\n");
 	p->asking = 0;
 	if ((strcasecmp(answer, "y\n") != 0) && (strcasecmp(answer, "yes\n") != 0))
@@ -1996,31 +1963,21 @@ static void port_set(struct sockaddr_storage* a, uint16_t port)
 		((struct sockaddr_in6*)a)->sin6_port = htons(port);
 }
 
-/* With it our port can be shared with connections that are still open there, ours or those of a
- * helper that ended just now. Without it nobody gets a port that is bound but doesn't listen. */
-static int port_shared(int s, int shared)
-{
-	return setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &shared, sizeof(shared));
-}
-
 /* A TCP socket on the port of the direct lines: several share it, one that listens and one for each
  * place that is called. @param port 0: the system chooses. @return it, or -1 */
 static int own_socket(int family, uint16_t port)
 {
-	const int one = 1;
-	const int off = 0;
 	struct sockaddr_storage at = { .ss_family = (sa_family_t)family };
 	const int s = tcp_socket(family);
 	if (s < 0)
 		return -1;
 	port_set(&at, port);
 	if (family == AF_INET6)
-		(void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
-	if ((port_shared(s, 1) != 0) ||
-	    (setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0) ||
+		(void)hub_set(s, IPPROTO_IPV6, IPV6_V6ONLY, 0);
+	if ((hub_port_many(s) != 0) ||
 	    (bind(s, (const struct sockaddr*)&at, hub_address_len(&at)) != 0))
 	{
-		(void)close(s);
+		hub_close(s);
 		return -1;
 	}
 	return s;
@@ -2036,7 +1993,7 @@ static void own_port_take(program* p, int fresh)
 	if ((p->ownTcp >= 0) && !fresh)
 		return;
 	if (p->ownTcp >= 0)
-		(void)close(p->ownTcp);
+		hub_close(p->ownTcp);
 	p->tcpPort = 0;
 	p->ownTcp = own_socket(p->local.ss_family, fresh ? 0 : port_of(&p->local));
 	if ((p->ownTcp < 0) && !p->ownPort)
@@ -2050,14 +2007,14 @@ static void own_listen(program* p, int open)
 {
 	if (open == (p->listen >= 0))
 		return;
-	if (open)
+	if (open && (HUB_APP_LISTENS || (p->role == HUB_COMPUTER)))
 	{
 		p->listen = p->tcpPort ? own_socket(p->local.ss_family, p->tcpPort) : -1;
 		if ((p->listen >= 0) && (listen(p->listen, HUB_WAITING) == 0))
 			return;
 	}
 	if (p->listen >= 0)
-		(void)close(p->listen);
+		hub_close(p->listen);
 	p->listen = -1;
 	for (size_t x = 0; x < HUB_WAITING; x++)
 	{
@@ -2072,10 +2029,10 @@ static hubStream* direct_dial(void* user, const struct sockaddr_storage* to)
 	const int s = p->tcpPort ? own_socket(to->ss_family, p->tcpPort) : -1;
 	if (s < 0)
 		return NULL;
-	const int rc = connect(s, (const struct sockaddr*)to, hub_address_len(to));
+	const int rc = hub_connect(s, (const struct sockaddr*)to, hub_address_len(to));
 	if ((rc != 0) && (errno != EINPROGRESS))
 	{
-		(void)close(s);
+		hub_close(s);
 		return NULL;
 	}
 	return hub_stream_new(s, rc != 0);
@@ -2427,14 +2384,12 @@ static void device_pipe_gone(program* p, const hubLine* line, int64_t pipe, int 
 
 static void tcp_accept(program* p)
 {
-	const int s = accept4(p->door, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+	const int s = hub_door_accept(p->door, p->doorOpen);
 	if (s < 0)
 		return;
-	const int one = 1;
-	(void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-	(void)port_shared(s, 1); /* or the door could not open again while this one lives */
+	(void)hub_set(s, IPPROTO_TCP, TCP_NODELAY, 1);
 	if (!tcp_new(p, s, NULL, -1, TCP_SESSION))
-		(void)close(s);
+		hub_close(s);
 }
 
 /* The app sends the first byte. One that closes without it only asked whether the server is there:
@@ -2443,7 +2398,7 @@ static void tcp_first(deviceTcp* t)
 {
 	program* p = t->p;
 	uint8_t byte = 0;
-	const ssize_t n = recv(t->sock, &byte, sizeof(byte), MSG_PEEK);
+	const ssize_t n = hub_peek(t->sock, &byte, sizeof(byte));
 	if ((n < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)))
 		return;
 	t->line = n > 0 ? app_line(p) : NULL;
@@ -2464,9 +2419,8 @@ static void tcp_serve(deviceTcp* t)
 	}
 	if (t->connecting)
 	{
-		int error = 0;
-		socklen_t len = sizeof(error);
-		if ((getsockopt(t->sock, SOL_SOCKET, SO_ERROR, &error, &len) != 0) || (error != 0))
+		const int error = hub_result(t->sock);
+		if (error != 0)
 		{
 			say("the desktop server doesn't answer: %s", strerror(error));
 			server_doubt(t->p);
@@ -2481,7 +2435,7 @@ static void tcp_serve(deviceTcp* t)
 	     x++)
 	{
 		uint8_t data[TCP_CHUNK];
-		const ssize_t n = recv(t->sock, data, sizeof(data), 0);
+		const ssize_t n = hub_receive(t->sock, data, sizeof(data));
 		if ((n < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)))
 			break;
 		if ((n <= 0) && (t->p->role == HUB_COMPUTER))
@@ -2522,20 +2476,15 @@ static short tcp_events(const deviceTcp* t)
 
 /* An app that lost its session asks whether the server is there by connecting to it, and logs in
  * when somebody takes the connection. So this door is open only while the computer can be reached.
- * The port stays taken meanwhile, or another program here could get the app's password: it is
- * shared only from just before listen() until shutdown(), and a port that listens is safe. */
+ * The port stays taken meanwhile, or another program here could get the app's password. */
 static void door_set(program* p, int open)
 {
 	if ((p->door < 0) || (p->doorOpen == open))
 		return;
-	const int rc = port_shared(p->door, open) != 0 ? -1
-	               : open                          ? listen(p->door, 8)
-	                                               : shutdown(p->door, SHUT_RDWR);
-	if (rc != 0)
+	if (hub_door_set(&p->door, open) != 0)
 	{
 		if (!p->doorFailed)
 			say("the app's TCP port: %s", strerror(errno));
-		(void)port_shared(p->door, 0);
 		p->doorFailed = 1;
 		return;
 	}
@@ -2636,41 +2585,13 @@ static void device_line_end(program* p, int refused, uint64_t now)
 static ssize_t road_receive(program* p, uint8_t* data, size_t size, struct sockaddr_storage* from,
                             socklen_t* fromLen)
 {
-	_Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(struct in6_pktinfo))];
-	struct iovec part = { .iov_base = data, .iov_len = size };
-	struct msghdr m = { .msg_name = from,
-		                .msg_namelen = sizeof(*from),
-		                .msg_iov = &part,
-		                .msg_iovlen = 1,
-		                .msg_control = control,
-		                .msg_controllen = sizeof(control) };
-	const ssize_t n = recvmsg(p->road, &m, 0);
+	if (p->role == HUB_NONE)
+		return hub_place_receive(p->road, data, size, from, fromLen, &p->place);
+	const ssize_t n = hub_receive_from(p->road, data, size, from, fromLen);
 	if (n < 0)
 		return n;
-	*fromLen = m.msg_namelen;
-	if (p->role != HUB_NONE)
-	{
-		hub_address_plain(from);
-		*fromLen = hub_address_len(from);
-		return n;
-	}
-	p->place.family = 0;
-	for (struct cmsghdr* c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
-	{
-		if ((c->cmsg_level == IPPROTO_IP) && (c->cmsg_type == IP_PKTINFO))
-		{
-			p->place.family = AF_INET;
-			memcpy(&p->place.v4, CMSG_DATA(c), sizeof(p->place.v4));
-			p->place.v4.ipi_ifindex = 0; /* the way there is the system's choice */
-		}
-		else if ((c->cmsg_level == IPPROTO_IPV6) && (c->cmsg_type == IPV6_PKTINFO))
-		{
-			p->place.family = AF_INET6;
-			memcpy(&p->place.v6, CMSG_DATA(c), sizeof(p->place.v6));
-			if (!IN6_IS_ADDR_LINKLOCAL(&p->place.v6.ipi6_addr))
-				p->place.v6.ipi6_ifindex = 0;
-		}
-	}
+	hub_address_plain(from);
+	*fromLen = hub_address_len(from);
 	return n;
 }
 
@@ -2689,7 +2610,7 @@ static void road_send(const program* p, const struct sockaddr* to, socklen_t toL
 		toLen = sizeof(six);
 	}
 	/* a packet the network doesn't take is a lost packet: QUIC deals with it */
-	(void)sendto(p->road, data, len, 0, to, toLen);
+	(void)hub_send_to(p->road, data, len, to, toLen);
 }
 
 static void on_send(void* user, hubLine* line, const struct sockaddr* to, socklen_t toLen,
@@ -2711,26 +2632,8 @@ static void on_send(void* user, hubLine* line, const struct sockaddr* to, sockle
 		road_send(p, to, toLen, data, len);
 		return;
 	}
-	const ownPlace* own = x >= 0 ? &p->members[x].place : &p->place;
-	_Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(struct in6_pktinfo))] = { 0 };
-	struct iovec part = { .iov_base = (void*)data, .iov_len = len };
-	struct msghdr m = {
-		.msg_name = (void*)to, .msg_namelen = toLen, .msg_iov = &part, .msg_iovlen = 1
-	};
-	if (own->family != 0)
-	{
-		const int four = own->family == AF_INET;
-		const size_t size = four ? sizeof(own->v4) : sizeof(own->v6);
-		m.msg_control = control;
-		m.msg_controllen = CMSG_SPACE(size);
-		struct cmsghdr* c = CMSG_FIRSTHDR(&m);
-		c->cmsg_level = four ? IPPROTO_IP : IPPROTO_IPV6;
-		c->cmsg_type = four ? IP_PKTINFO : IPV6_PKTINFO;
-		c->cmsg_len = CMSG_LEN(size);
-		memcpy(CMSG_DATA(c), four ? (const void*)&own->v4 : (const void*)&own->v6, size);
-	}
 	/* a packet the network doesn't take is a lost packet: QUIC deals with it */
-	(void)sendmsg(p->road, &m, 0);
+	hub_place_send(p->road, data, len, to, toLen, x >= 0 ? &p->members[x].place : &p->place);
 }
 
 /* the direct line that this is (1...), or 0: the one to the hub */
@@ -2866,20 +2769,18 @@ static void road_accept(program* p)
 	{
 		struct sockaddr_storage from = { 0 };
 		socklen_t fromLen = sizeof(from);
-		const int one = 1;
 		size_t y = 0;
-		const int s =
-		    accept4(p->listen, (struct sockaddr*)&from, &fromLen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+		const int s = hub_accept(p->listen, &from, &fromLen);
 		if (s < 0)
 			return;
 		while ((y < HUB_WAITING) && p->fresh[y].stream)
 			y++;
 		if ((y == HUB_WAITING) || !hub_room(p, (const struct sockaddr*)&from))
 		{
-			(void)close(s);
+			hub_close(s);
 			continue;
 		}
-		(void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+		(void)hub_set(s, IPPROTO_TCP, TCP_NODELAY, 1);
 		p->fresh[y] =
 		    (newcomer){ .stream = hub_stream_new(s, 0), .from = from, .since = hub_now() };
 	}
@@ -3035,9 +2936,9 @@ static void read_inside(program* p, deviceFlow* f)
 	for (int x = 0; x < BATCH; x++)
 	{
 		struct sockaddr_storage from;
-		socklen_t fromLen = sizeof(from);
-		const ssize_t n = recvfrom(f ? f->sock : p->inside, data, sizeof(data), 0,
-		                           (struct sockaddr*)&from, &fromLen);
+		socklen_t fromLen = 0;
+		const ssize_t n =
+		    hub_receive_from(f ? f->sock : p->inside, data, sizeof(data), &from, &fromLen);
 		if (n < 0)
 		{
 			if ((errno == EAGAIN) || (errno == EWOULDBLOCK))
@@ -3085,20 +2986,20 @@ static void device_try_tcp(program* p, const hubCalls* calls, uint64_t now)
 	}
 	if (s >= 0)
 	{
-		rc = connect(s, (const struct sockaddr*)&p->hubAddr, p->hubAddrLen);
+		rc = hub_connect(s, (const struct sockaddr*)&p->hubAddr, p->hubAddrLen);
 		p->tcpSeen = (rc == 0) || (errno == EINPROGRESS);
 		if (!p->tcpSeen)
-			(void)close(s);
+			hub_close(s);
 	}
 	if (!p->tcpSeen)
 	{
 		s = tcp_socket(p->hubAddr.ss_family);
 		if (s < 0)
 			return;
-		rc = connect(s, (const struct sockaddr*)&p->hubAddr, p->hubAddrLen);
+		rc = hub_connect(s, (const struct sockaddr*)&p->hubAddr, p->hubAddrLen);
 		if ((rc != 0) && (errno != EINPROGRESS))
 		{
-			(void)close(s);
+			hub_close(s);
 			return;
 		}
 	}
@@ -3300,6 +3201,7 @@ typedef enum
 	AT_INSIDE,
 	AT_FLOW,
 	AT_ANSWER,
+	AT_PARENT,
 	AT_DOOR,
 	AT_ASK,
 	AT_TCP,
@@ -3311,7 +3213,7 @@ typedef enum
 	AT_DIRECT
 } place;
 
-#define PLACES (8 + DEVICE_FLOWS + HUB_PIPES + LINES + HUB_WAITING + DIRECTS * HUB_DIRECT_SOCKETS)
+#define PLACES (9 + DEVICE_FLOWS + HUB_PIPES + LINES + HUB_WAITING + DIRECTS * HUB_DIRECT_SOCKETS)
 
 typedef struct
 {
@@ -3333,6 +3235,8 @@ static void wait_at(places* w, int fd, short events, place what, size_t index)
 static void wait_all(program* p, places* w)
 {
 	w->count = 0;
+	if (p->parent >= 0)
+		wait_at(w, p->parent, POLLIN, AT_PARENT, 0);
 	if (p->listen >= 0)
 		wait_at(w, p->listen, POLLIN, AT_LISTEN, 0);
 	for (size_t x = 0; x < HUB_WAITING; x++)
@@ -3360,8 +3264,8 @@ static void wait_all(program* p, places* w)
 				wait_at(w, p->mine[x].sock, POLLIN, AT_FLOW, x);
 		}
 		if (p->asking)
-			wait_at(w, STDIN_FILENO, POLLIN, AT_ANSWER, 0);
-		if (p->doorOpen)
+			wait_at(w, hub_keyboard_wait(), POLLIN, AT_ANSWER, 0);
+		if ((p->door >= 0) && (p->doorOpen || HUB_DOOR_ASKED_CLOSED))
 			wait_at(w, p->door, POLLIN, AT_DOOR, 0);
 		if (p->serverAsk >= 0)
 			wait_at(w, p->serverAsk, POLLOUT, AT_ASK, 0);
@@ -3402,6 +3306,9 @@ static void serve(program* p, const hubCalls* calls, place what, size_t x, int s
 			return;
 		case AT_ANSWER:
 			key_answer(p);
+			return;
+		case AT_PARENT:
+			stop = 1;
 			return;
 		case AT_DOOR:
 			tcp_accept(p);
@@ -3477,10 +3384,7 @@ static void run(program* p)
 		}
 		wait_all(p, &w);
 		uint64_t now = hub_now();
-		const uint64_t wait = due > now ? due - now : 0;
-		const struct timespec ts = { .tv_sec = (time_t)(wait / SEC),
-			                         .tv_nsec = (long)(wait % SEC) };
-		const int ready = ppoll(w.fds, w.count, &ts, NULL);
+		const int ready = hub_os_wait(w.fds, w.count, due > now ? due - now : 0);
 		if ((ready < 0) && (errno != EINTR))
 			return;
 		for (nfds_t x = 0; (ready > 0) && (x < w.count); x++)
@@ -3506,7 +3410,7 @@ static void run(program* p)
 
 static int read_word(const char* name, char* out, size_t size)
 {
-	FILE* f = fopen(name, "r");
+	FILE* f = hub_open(name, "r");
 	if (!f)
 		return -1;
 	const int ok = fgets(out, (int)size, f) != NULL;
@@ -3626,7 +3530,7 @@ static int find_done(const program* p)
 		{
 			char answer[16] = "";
 			(void)fprintf(stderr, "Connect all the same? [y/N] ");
-			if (!isatty(STDIN_FILENO) || !fgets(answer, sizeof(answer), stdin))
+			if (!hub_keyboard() || !fgets(answer, sizeof(answer), stdin))
 				(void)fprintf(stderr, "\n");
 			if ((strcasecmp(answer, "y\n") != 0) && (strcasecmp(answer, "yes\n") != 0))
 				return -1;
@@ -3651,10 +3555,10 @@ static int once_done(const program* p, const char* folder)
 	char file[512];
 	(void)snprintf(file, sizeof(file), "%s/hub", folder);
 	if (strcmp(p->once, "leave") == 0)
-		return unlink(file);
+		return remove(file);
 	if (strncmp(p->once, "join ", 5) != 0)
 		return 0;
-	FILE* f = fopen(file, "we");
+	FILE* f = hub_open(file, "w");
 	if (!f)
 		return -1;
 	const int wrote = fprintf(f, "%s\n%s\n", p->hub, p->id) > 0;
@@ -3773,8 +3677,9 @@ static int usage(void)
 	            "freerdp-session-hub computer <folder> <hub> <port> <desktop server> <port>\n"
 	            "    the folder holds the device's key and 'hub': the hub's fingerprint\n"
 	            "In front: --queue-ms <n> (a packet waits no longer, 20), --pipe-kb <n> (what a "
-	            "TCP connection sends ahead, 512), --numbers (a line a second) and --ours <words> "
-	            "(how the user starts these commands: 'hub')\n"
+	            "TCP connection sends ahead, 512), --numbers (a line a second), --ours <words> "
+	            "(how the user starts these commands: 'hub') and --while <pipe> (it runs only "
+	            "while somebody holds the other end of that pipe)\n"
 	            "For a direct line, without the hub: --port <n> (this device's port, UDP and TCP, "
 	            "when one was opened for it) and --known-as <address> <port> (where the others "
 	            "reach that port, when a provider gave another one)\n");
@@ -3789,14 +3694,15 @@ int main(int argc, char* argv[])
 	p.ours = "hub";
 	p.queueLimit = 20 * MS;
 	p.pipeWindow = HUB_PIPE_WINDOW;
-	p.road = p.listen = p.ownTcp = p.inside = p.door = p.serverAsk = -1;
+	p.road = p.listen = p.ownTcp = p.inside = p.door = p.serverAsk = p.parent = -1;
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 		p.mine[x].sock = -1;
 	for (size_t x = 0; x < HUB_PIPES; x++)
 		p.tcp[x].sock = -1;
 	for (size_t x = 0; x < LINES; x++)
 		p.members[x].target = -1;
-	(void)setvbuf(stdout, NULL, _IOLBF, 0);
+	if (hub_os_start() != 0)
+		return 1;
 
 	int a = 1;
 	for (; (a < argc) && (strncmp(argv[a], "--", 2) == 0); a++)
@@ -3818,6 +3724,12 @@ int main(int argc, char* argv[])
 			if (hub_address_read(argv[a + 1], argv[a + 2], &p.knownAs) != 0)
 				return usage();
 			a += 2;
+		}
+		else if ((strcmp(argv[a], "--while") == 0) && (a + 1 < argc))
+		{
+			p.parent = hub_parent_wait(argv[++a]);
+			if (p.parent < 0)
+				return usage();
 		}
 		else if ((strcmp(argv[a], "--queue-ms") == 0) && (a + 1 < argc))
 		{
@@ -3973,17 +3885,15 @@ int main(int argc, char* argv[])
 	}
 	if (p.road < 0)
 		return 1;
-	whole_packets(p.road, family);
+	hub_whole_packets(p.road, family);
 	if (p.role == HUB_NONE)
 	{
-		const int on = 1;
-		const int off = 0;
-		if (family == AF_INET)
-			(void)setsockopt(p.road, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
-		else
+		if (family == AF_INET6)
+			(void)hub_set(p.road, IPPROTO_IPV6, IPV6_V6ONLY, 0);
+		if (hub_place_ask(p.road, family) != 0)
 		{
-			(void)setsockopt(p.road, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
-			(void)setsockopt(p.road, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
+			perror("the hub");
+			return 1;
 		}
 		if (bind(p.road, (const struct sockaddr*)&p.local, p.localLen) != 0)
 		{
@@ -3992,8 +3902,8 @@ int main(int argc, char* argv[])
 		}
 		p.listen = tcp_socket(family);
 		if (family != AF_INET)
-			(void)setsockopt(p.listen, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
-		if ((p.listen < 0) || (port_shared(p.listen, 1) != 0) ||
+			(void)hub_set(p.listen, IPPROTO_IPV6, IPV6_V6ONLY, 0);
+		if ((p.listen < 0) || (hub_port_again(p.listen, 1) != 0) ||
 		    (bind(p.listen, (const struct sockaddr*)&p.local, p.localLen) != 0) ||
 		    (listen(p.listen, HUB_WAITING) != 0))
 		{
@@ -4004,9 +3914,8 @@ int main(int argc, char* argv[])
 	else
 	{
 		/* a port of its own; the address is the system's choice */
-		const int off = 0;
 		if (family == AF_INET6)
-			(void)setsockopt(p.road, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+			(void)hub_set(p.road, IPPROTO_IPV6, IPV6_V6ONLY, 0);
 		p.local.ss_family = (sa_family_t)family;
 		if (!p.once)
 			port_set(&p.local, p.ownPort);
@@ -4026,20 +3935,14 @@ int main(int argc, char* argv[])
 			perror("the app's port");
 			return 1;
 		}
-		p.door = tcp_socket(AF_INET);
-		if ((p.door < 0) || (port_shared(p.door, 1) != 0) ||
-		    (bind(p.door, (const struct sockaddr*)&inside, insideLen) != 0) ||
-		    (port_shared(p.door, 0) != 0))
+		p.door = hub_door_new((const struct sockaddr*)&inside, insideLen);
+		if (p.door < 0)
 		{
 			perror("the app's TCP port");
 			return 1;
 		}
 	}
-	const struct sigaction act = { .sa_handler = on_stop };
-	(void)sigaction(SIGTERM, &act, NULL);
-	(void)sigaction(SIGINT, &act, NULL);
-	/* the pacing asks for waits far under a millisecond */
-	(void)prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+	hub_os_on_stop(on_stop);
 	hub_tls_pipe_window(p.tls, p.pipeWindow);
 	if (p.directTls)
 		hub_direct_tls_pipe_window(p.directTls, p.pipeWindow);
@@ -4058,9 +3961,9 @@ int main(int argc, char* argv[])
 		hub_direct_free(p.directs[x].way, now);
 	hub_direct_tls_free(p.directTls);
 	if (p.door >= 0)
-		(void)close(p.door);
+		hub_close(p.door);
 	if (p.serverAsk >= 0)
-		(void)close(p.serverAsk);
+		hub_close(p.serverAsk);
 	hub_seal_tls_free(p.seal);
 	if (p.line)
 		hub_line_close(p.line, now);
@@ -4078,14 +3981,14 @@ int main(int argc, char* argv[])
 	for (size_t x = 0; x < HUB_WAITING; x++)
 		hub_stream_free(p.fresh[x].stream);
 	if (p.listen >= 0)
-		(void)close(p.listen);
+		hub_close(p.listen);
 	if (p.ownTcp >= 0)
-		(void)close(p.ownTcp);
+		hub_close(p.ownTcp);
 	for (size_t x = 0; x < DEVICE_FLOWS; x++)
 		device_flow_end(&p.mine[x]);
 	if (p.inside >= 0)
-		(void)close(p.inside);
-	(void)close(p.road);
+		hub_close(p.inside);
+	hub_close(p.road);
 	hub_tls_free(p.tls);
 	OPENSSL_cleanse(p.secret, sizeof(p.secret));
 	if (!p.once)

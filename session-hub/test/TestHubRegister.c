@@ -20,10 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "../hub_register.h"
+#include "TestHubOs.h"
 
 #define CHECK(x)                                                      \
 	do                                                                \
@@ -37,7 +36,7 @@
 
 #define NOW ((time_t)1800000000)
 
-static char folder[] = "/tmp/TestHubRegister.XXXXXX";
+static char folder[] = TEST_FOLDER("TestHubRegister");
 
 /* a made-up key: the register only compares fingerprints */
 static const char* key(unsigned n)
@@ -88,9 +87,8 @@ static void path(char* out, size_t size, const char* name)
 static int mode(const char* name)
 {
 	char file[128];
-	struct stat st;
 	path(file, sizeof(file), name);
-	return stat(file, &st) == 0 ? (int)(st.st_mode & 0777) : -1;
+	return test_mode(file, 0600);
 }
 
 static int test_join(void)

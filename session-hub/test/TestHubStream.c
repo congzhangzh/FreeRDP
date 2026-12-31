@@ -17,14 +17,11 @@
  * limitations under the License.
  */
 
-#include <fcntl.h>
-#include <poll.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "../hub_stream.h"
+#include "TestHubOs.h"
 
 #define CHECK(x)                                                          \
 	do                                                                    \
@@ -38,7 +35,7 @@
 
 static int pair(int s[2])
 {
-	return socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, s);
+	return test_pair(s);
 }
 
 /* packets of all sizes arrive whole and in order, however the connection cuts them */
@@ -77,7 +74,7 @@ static int test_whole(void)
 	for (size_t x = 0; x < sizeof(slow); x++)
 	{
 		CHECK(!hub_stream_next(b, &len) && (len == 0));
-		CHECK(send(a->sock, &slow[x], 1, 0) == 1);
+		CHECK(send(a->sock, (const char*)&slow[x], 1, 0) == 1);
 		CHECK(hub_stream_fill(b) == 1);
 	}
 	const uint8_t* got = hub_stream_next(b, &len);

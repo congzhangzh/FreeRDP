@@ -144,7 +144,7 @@ int hub_devices_read(const char* folder, hubDevices* devices)
 	devices->count = 0;
 	if (hub_file(name, sizeof(name), folder, "devices") != 0)
 		return -1;
-	FILE* f = fopen(name, "re");
+	FILE* f = hub_open(name, "r");
 	if (!f)
 		return errno == ENOENT ? 0 : -1;
 	char text[256];
@@ -199,7 +199,7 @@ static int hub_codes_read(const char* folder, hubCodes* codes, time_t now)
 	codes->count = 0;
 	if (hub_file(name, sizeof(name), folder, "codes") != 0)
 		return -1;
-	FILE* f = fopen(name, "re");
+	FILE* f = hub_open(name, "r");
 	if (!f)
 		return errno == ENOENT ? 0 : -1;
 	char text[256];
@@ -285,7 +285,7 @@ static int hub_ids_look(const char* folder, char id[HUB_ID], const char* fingerp
 	int rc = 0;
 	if (hub_file(name, sizeof(name), folder, "ids") != 0)
 		return -1;
-	FILE* f = fopen(name, "re");
+	FILE* f = hub_open(name, "r");
 	if (!f)
 		return errno == ENOENT ? 0 : -1;
 	while ((rc == 0) && fgets(text, sizeof(text), f))
