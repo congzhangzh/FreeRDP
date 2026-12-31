@@ -27,9 +27,10 @@
 
 /* Three files in the hub's folder, for its own account only:
  *
- *   devices   fingerprint, app or computer, ID, name or -
+ *   devices   fingerprint, app or computer, ID, name or -, and browser if the app is a web page
  *   ids       every ID ever given, and the fingerprint it belongs to; `remove` takes none out
- *   codes     SHA-256 of the code's secret, app or computer, until when (unix time), open or used
+ *   codes     SHA-256 of the code's secret, app or computer, until when (unix time), open or used,
+ *             and browser if it is for a web page
  *
  * The running hub and the commands `invite` and `remove` work on the same files, one at a time (a
  * lock), and each change replaces the file as a whole. So the hub needs no second door for its
@@ -64,6 +65,7 @@ typedef struct
 	hubKind kind;
 	char id[HUB_ID];
 	char name[HUB_NAME_MAX + 1]; /* empty: none */
+	int browser;                 /* an app that is a web page; an older hub passes over it */
 } hubDevice;
 
 typedef struct
@@ -108,6 +110,10 @@ const hubDevice* hub_devices_find(const hubDevices* devices, const char* text);
 
 /** Makes a code for one device of this kind, good for HUB_CODE_TIME. */
 int hub_invite(const char* folder, hubKind kind, time_t now, char code[HUB_CODE_MAX]);
+/** The same for a browser. */
+int hub_invite_browser(const char* folder, time_t now, char code[HUB_CODE_MAX]);
+/** May browsers ask? Yes while one is on the list, or a code for one is still known. */
+int hub_browsers(const char* folder, const hubDevices* devices, time_t now);
 /** @return 0, or -1: this is no code */
 int hub_code_split(const char* code, char secret[HUB_SECRET_MAX],
                    char fingerprint[HUB_FINGERPRINT]);
@@ -122,6 +128,8 @@ hubJoin hub_join(const char* folder, hubDevice* dev, int host, const char* secre
 /** Another name for this device, or none.
  * @return HUB_JOINED, HUB_NAME_BAD, HUB_NAME_TAKEN or HUB_FAILED (also: it is not on the list) */
 hubJoin hub_rename(const char* folder, const char* fingerprint, const char* name);
+/** app, computer or browser, as people read it */
+const char* hub_device_word(const hubDevice* dev);
 /** @param text its ID or its name. @return 0; 1: no such device; -1: a file can't be read or
  * written */
 int hub_remove(const char* folder, const char* text);

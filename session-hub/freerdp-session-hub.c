@@ -67,6 +67,7 @@
 #include "hub_places.h"
 #include "hub_known.h"
 #include "hub_register.h"
+#include "hub_web.h"
 #include "hub_seal.h"
 #include "hub_stream.h"
 
@@ -322,7 +323,11 @@ typedef struct program
 	int serverSaid;    /* what the hub was told last */
 	int serverAsk;     /* the connection that asks it, or -1 */
 	uint64_t serverAsked;
-	hubSealTls* seal;
+	hubSealTls* seal;          /* the hub's: for the words of browsers */
+	wtCertChain web;           /* the certificates for browsers */
+	const wtCert* webNow;      /* the one they are shown; NULL: the door is closed */
+	uint64_t webLook;          /* when to renew them */
+	char pages[HUB_PAGES_MAX]; /* whose browsers may ask */
 	deviceTcp tcp[HUB_PIPES];
 	size_t pileMax;
 	char known[HUB_FINGERPRINT]; /* the computer's key as seen the first time */
@@ -510,11 +515,19 @@ static void hub_pairs_end(program* p, int member)
 	p->more = 1;
 }
 
+static void hub_why(const member* m)
+{
+	const char* why = hub_line_web_why(m->line);
+	if (why)
+		say("a browser was refused: %s", why);
+}
+
 static void hub_drop(program* p, int x, const char* why)
 {
 	member* m = &p->members[x];
 	if (!m->line)
 		return;
+	hub_why(m);
 	if (m->hello)
 	{
 		say("%s: %s", LABEL(&m->dev), why);
@@ -635,6 +648,7 @@ static void hub_joins(program* p, hubLine* line, const char* text)
 		if (strcmp(dev.name, "-") == 0)
 			dev.name[0] = '\0';
 		dev.kind = hub_kind(kind);
+		dev.browser = hub_line_web(line);
 		if (dev.kind != HUB_NONE)
 			rc = hub_join(p->folder, &dev, strcmp(origin, "host") == 0, secret, time(NULL));
 	}
@@ -642,7 +656,7 @@ static void hub_joins(program* p, hubLine* line, const char* text)
 	if ((rc == HUB_JOINED) || (rc == HUB_JOINED_BARE))
 	{
 		(void)snprintf(answer, sizeof(answer), "join %d %s %s", (int)rc, dev.id, or_none(dev.name));
-		say("%s has joined (%s)", LABEL(&dev), hub_kind_word(dev.kind));
+		say("%s has joined (%s)", LABEL(&dev), hub_device_word(&dev));
 		p->look = 0;
 	}
 	else
@@ -698,6 +712,50 @@ static void hub_removed(program* p, const char* fingerprint, hubLine* only)
 		const member* m = &p->members[x];
 		if (m->hello && m->where && (m->dev.kind == HUB_COMPUTER) && (!only || (m->line == only)))
 			(void)hub_line_text(m->line, text);
+	}
+}
+
+/* The door for browsers: open from an `invite web` on, closed when none is on the list. */
+static void hub_door(program* p, uint64_t now)
+{
+	const time_t today = time(NULL);
+	const wtCert* cert = NULL;
+	char pages[HUB_PAGES_MAX] = "";
+	if (hub_browsers(p->folder, &p->devices, today))
+	{
+		if (!p->webNow || (now >= p->webLook))
+		{
+			p->webLook = now + 3600 * SEC;
+			p->webNow = NULL; /* it is one of the chain, which is read again */
+			(void)hub_web_certs(p->folder, today, &p->web);
+		}
+		cert = wtcerts_current(&p->web, today);
+		hub_web_pages(p->folder, pages);
+	}
+	const int was = p->pages[0] != '\0';
+	if (!cert)
+		pages[0] = '\0';
+	if ((cert == p->webNow) && (strcmp(pages, p->pages) == 0))
+		return;
+	p->webNow = cert;
+	(void)snprintf(p->pages, sizeof(p->pages), "%s", pages);
+	hub_tls_web(p->tls, cert ? cert->cert : NULL, cert ? cert->key : NULL, pages, p->seal);
+	if (cert)
+		say("browsers may come from %s", pages);
+	else if (was)
+		say("no browser is on the list: closed for browsers");
+}
+
+/* A browser takes the hub's certificate by its hash only: at each visit it gets the year's. */
+static void hub_hashes(const program* p, hubLine* line)
+{
+	char text[16 + 2 * sizeof(p->web.c[0].hash)];
+	for (size_t x = 0; x < p->web.n; x++)
+	{
+		int n = snprintf(text, sizeof(text), "cert ");
+		for (size_t y = 0; y < sizeof(p->web.c[x].hash); y++)
+			n += snprintf(&text[n], sizeof(text) - (size_t)n, "%02x", p->web.c[x].hash[y]);
+		(void)hub_line_text(line, text);
 	}
 }
 
@@ -764,6 +822,8 @@ static void hub_first(program* p, int x, const char* text)
 	}
 	if ((dev->kind == HUB_APP) && (strcmp(text, "list") == 0))
 	{
+		if (hub_line_web(m->line))
+			hub_hashes(p, m->line);
 		hub_list(p, m->line);
 		return;
 	}
@@ -815,7 +875,10 @@ static void hub_first(program* p, int x, const char* text)
 	m->hello = 1;
 	if (dev->kind == HUB_COMPUTER)
 		p->news = 1;
-	say("%s, %s, is here%s", LABEL(dev), hub_kind_word(dev->kind), m->stream ? ", over TCP" : "");
+	say("%s, %s, is here%s", LABEL(dev), hub_kind_word(dev->kind),
+	    hub_line_web(m->line) ? ", in a browser"
+	    : m->stream           ? ", over TCP"
+	                          : "");
 	(void)hub_line_text(m->line, "welcome");
 }
 
@@ -3102,6 +3165,7 @@ static uint64_t service(program* p, const hubCalls* calls)
 		if (now >= p->look)
 		{
 			hub_look(p, now);
+			hub_door(p, now);
 			p->news = 1; /* silence is no event */
 		}
 		if (p->news)
@@ -3120,6 +3184,8 @@ static uint64_t service(program* p, const hubCalls* calls)
 			}
 			else if (hub_line_due(m->line) < due)
 				due = hub_line_due(m->line);
+			if (m->line)
+				hub_why(m);
 			if (m->line && m->where)
 				hub_where(m);
 		}
@@ -3566,6 +3632,49 @@ static int invite(const char* folder, hubKind kind)
 	return 0;
 }
 
+/* One link: the page, where the hub is, today's certificate and the next one, and a code. */
+static int invite_web(const char* folder, const char* at, const char* page)
+{
+	static wtCertChain chain;
+	const time_t now = time(NULL);
+	char code[HUB_CODE_MAX];
+	char origin[200];
+	if (hub_web_origin(page, origin, sizeof(origin)) != 0)
+	{
+		(void)fprintf(stderr, "%s: this is no page's address (https://...)\n", page);
+		return 1;
+	}
+	if (hub_web_certs(folder, now, &chain) != 0)
+	{
+		(void)fprintf(stderr, "%s/web: no certificate for browsers can be made\n", folder);
+		return 1;
+	}
+	if (hub_web_page_add(folder, page) != 0)
+	{
+		(void)fprintf(stderr, "%s/web/pages: can't be written, or it has %d pages already\n",
+		              folder, HUB_PAGES);
+		return 1;
+	}
+	if (hub_invite_browser(folder, now, code) != 0)
+	{
+		(void)fprintf(stderr, "%s: no code could be made\n", folder);
+		return 1;
+	}
+	(void)printf("%s#hub=%s&hash=", page, at);
+	const wtCert* c = wtcerts_current(&chain, now);
+	for (const wtCert* one = c; (one < &chain.c[chain.n]) && (one <= &c[1]); one++)
+	{
+		if (one != c)
+			(void)printf(",");
+		for (size_t y = 0; y < sizeof(one->hash); y++)
+			(void)printf("%02x", one->hash[y]);
+	}
+	(void)printf("&code=%s\n", code);
+	OPENSSL_cleanse(code, sizeof(code));
+	wtcerts_free(&chain);
+	return 0;
+}
+
 static int removes(const char* folder, const char* what)
 {
 	char id[HUB_ID];
@@ -3592,7 +3701,7 @@ static int everybody(const char* folder)
 	{
 		const hubDevice* d = &devices.list[x];
 		(void)printf("%.3s %.3s %.3s  %-32s %s\n", d->id, &d->id[3], &d->id[6], or_none(d->name),
-		             hub_kind_word(d->kind));
+		             hub_device_word(d));
 	}
 	return 0;
 }
@@ -3606,6 +3715,8 @@ static int usage(void)
 	            "    the folder holds the hub's key and its register\n"
 	            "freerdp-session-hub invite <folder> <app|computer>\n"
 	            "    prints a code: it lets one device in, within 10 minutes\n"
+	            "freerdp-session-hub invite <folder> web <hub address:port> <page>\n"
+	            "    prints a link for one browser, good once, for ten minutes\n"
 	            "freerdp-session-hub devices <folder>\n"
 	            "freerdp-session-hub remove <folder> <ID or name>\n"
 	            "freerdp-session-hub join <folder> <hub> <port> <app|computer> [name] <code>\n"
@@ -3707,6 +3818,8 @@ int main(int argc, char* argv[])
 
 	if ((strcmp(what, "invite") == 0) && (argc - a == 3) && (hub_kind(argv[a + 2]) != HUB_NONE))
 		return invite(dir, hub_kind(argv[a + 2]));
+	if ((strcmp(what, "invite") == 0) && (argc - a == 5) && (strcmp(argv[a + 2], "web") == 0))
+		return invite_web(dir, argv[a + 3], argv[a + 4]);
 	if ((strcmp(what, "remove") == 0) && (argc - a == 3))
 		return removes(dir, argv[a + 2]);
 	if ((strcmp(what, "devices") == 0) && (argc - a == 2))
@@ -3799,6 +3912,16 @@ int main(int argc, char* argv[])
 			(void)fprintf(stderr, "%s, %s: no key that can be used\n", key, crt);
 			return 1;
 		}
+	}
+	if (p.role == HUB_NONE)
+	{
+		p.seal = hub_seal_tls_new(1, key, crt, may_hub, &p);
+		if (!p.seal)
+		{
+			(void)fprintf(stderr, "%s, %s: no key that can be used\n", key, crt);
+			return 1;
+		}
+		hub_seal_tls_words(p.seal);
 	}
 	int family = p.role == HUB_NONE ? p.local.ss_family : AF_INET6;
 	p.road = udp_socket(family);

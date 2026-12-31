@@ -54,6 +54,9 @@ typedef struct
 	int finSent; /* and that was said */
 	int dead;    /* its user has let go of it: only the memory is still needed */
 	int blocked; /* the other side takes no more now */
+	uint8_t head[16]; /* a browser's: what stands before its bytes */
+	size_t headLen;
+	int begun; /* and that was read */
 } hubPipe;
 
 int hub_pipe_push(hubPipe* pipe, const uint8_t* data, size_t len);

@@ -1,0 +1,1 @@
+#define FREERDP_LOCAL

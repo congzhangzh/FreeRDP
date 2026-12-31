@@ -35,9 +35,11 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include "h3wt.h"
 #include "hub_line.h"
 #include "hub_pipe.h"
 #include "hub_queue.h"
+#include "hub_seal.h"
 
 #define HUB_ALPN "\x0drdp-hub-line1"
 /* What a device says in a handshake with the hub is worth nothing in one with another device. */
@@ -58,6 +60,10 @@ _Static_assert(sizeof(HUB_ALPN) == sizeof(HUB_ALPN_DIRECT), "one length for both
 #define HUB_RETRY_LIFE (5 * NGTCP2_SECONDS)
 #define HUB_TEXT 0 /* QUIC's number of the first stream a device opens: the words */
 #define HUB_PARTS 8
+#define HUB_WEB_REQUEST 0 /* a browser's first stream: its request, and there our answer */
+#define HUB_WEB_UNIS 8    /* streams a browser opens for HTTP/3 itself */
+/* WebTransport's numbers for a stream that was broken off, in HTTP/3's own range */
+#define HUB_WEB_ERROR(why) (0x52e4a40fa8dbULL + (uint64_t)(why))
 
 struct hubTls
 {
@@ -67,6 +73,10 @@ struct hubTls
 	size_t pipeWindow;
 	hubMay may;
 	void* user;
+	X509* webCert;
+	EVP_PKEY* webKey;
+	char* webOrigins;
+	const hubSealTls* webSeal;
 };
 
 struct hubLine
@@ -84,7 +94,8 @@ struct hubLine
 	size_t cids;
 	uint8_t resetSecret[32];
 	char fingerprint[HUB_FINGERPRINT];
-	int open;
+	int up;   /* QUIC's handshake is over */
+	int open; /* and both have shown their keys */
 	int ended;
 	hubQueue queue;
 	hubNumbers n;
@@ -95,6 +106,17 @@ struct hubLine
 	int pipesTurn;                /* pipes and packets take turns when both wait */
 	char in[HUB_TEXT_MAX];
 	size_t inLen;
+
+	/* a browser's */
+	int web;
+	int webAccepted;
+	int webBad;
+	const char* webWhy; /* it was refused */
+	hubPipe webControl; /* HTTP/3's settings */
+	hubPipe webAnswer;
+	uint8_t webRequest[4096];
+	size_t webRequestLen;
+	hubSeal* webSeal; /* around the words */
 };
 
 /* ------------------------------------------------------------------------------------------ */
@@ -220,14 +242,52 @@ static int hub_verify(X509_STORE_CTX* store, void* arg)
 	return 1;
 }
 
+static hubLine* hub_line_of_ssl(const SSL* ssl)
+{
+	const ngtcp2_crypto_conn_ref* ref = SSL_get_app_data(ssl);
+	return ref ? ref->user_data : NULL;
+}
+
+/* A browser says h3 and can't show a key here: it gets the browsers' certificate and is asked for
+ * none. Its key comes in the seal; until then the line isn't open. */
+static int hub_hello(SSL* ssl, int* alert, void* arg)
+{
+	const hubTls* tls = arg;
+	hubLine* line = hub_line_of_ssl(ssl);
+	const unsigned char* ext = NULL;
+	size_t len = 0;
+	(void)alert;
+	if (!tls->webCert || !line ||
+	    !SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext,
+	                               &len))
+		return SSL_CLIENT_HELLO_SUCCESS;
+	for (size_t x = 2; x < len; x += 1U + ext[x])
+	{
+		if ((ext[x] == 2) && (x + 2 < len) && (memcmp(&ext[x + 1], H3WT_ALPN, 2) == 0))
+			line->web = 1;
+	}
+	if (!line->web)
+		return SSL_CLIENT_HELLO_SUCCESS;
+	SSL_certs_clear(ssl);
+	SSL_set_verify(ssl, SSL_VERIFY_NONE, NULL);
+	if ((SSL_use_certificate(ssl, tls->webCert) != 1) ||
+	    (SSL_use_PrivateKey(ssl, tls->webKey) != 1))
+	{
+		*alert = SSL_AD_INTERNAL_ERROR;
+		return SSL_CLIENT_HELLO_ERROR;
+	}
+	return SSL_CLIENT_HELLO_SUCCESS;
+}
+
 static int hub_alpn(SSL* ssl, const unsigned char** out, unsigned char* outLen,
                     const unsigned char* in, unsigned int inLen, void* arg)
 {
-	(void)ssl;
 	const hubTls* tls = arg;
+	const hubLine* line = hub_line_of_ssl(ssl);
+	const int web = line && line->web;
 	unsigned char* found = NULL;
-	if (SSL_select_next_proto(&found, outLen, tls->alpn, HUB_ALPN_LEN, in, inLen) !=
-	    OPENSSL_NPN_NEGOTIATED)
+	if (SSL_select_next_proto(&found, outLen, web ? (const uint8_t*)"\x02" H3WT_ALPN : tls->alpn,
+	                          web ? 3 : HUB_ALPN_LEN, in, inLen) != OPENSSL_NPN_NEGOTIATED)
 		return SSL_TLSEXT_ERR_ALERT_FATAL;
 	*out = found;
 	return SSL_TLSEXT_ERR_OK;
@@ -261,8 +321,27 @@ hubTls* hub_tls_new(int server, const char* keyFile, const char* certFile, hubMa
 	SSL_CTX_set_verify(tls->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
 	SSL_CTX_set_cert_verify_callback(tls->ctx, hub_verify, tls);
 	if (server)
+	{
 		SSL_CTX_set_alpn_select_cb(tls->ctx, hub_alpn, tls);
+		SSL_CTX_set_client_hello_cb(tls->ctx, hub_hello, tls);
+	}
 	return tls;
+}
+
+void hub_tls_web(hubTls* tls, X509* cert, EVP_PKEY* key, const char* origins,
+                 const hubSealTls* seal)
+{
+	const int open = cert && key && (X509_up_ref(cert) == 1);
+	const int whole = open && (EVP_PKEY_up_ref(key) == 1);
+	if (open && !whole)
+		X509_free(cert);
+	X509_free(tls->webCert);
+	EVP_PKEY_free(tls->webKey);
+	free(tls->webOrigins);
+	tls->webCert = whole ? cert : NULL;
+	tls->webKey = whole ? key : NULL;
+	tls->webOrigins = whole ? strdup(origins) : NULL;
+	tls->webSeal = seal;
 }
 
 void hub_tls_pipe_window(hubTls* tls, size_t bytes)
@@ -280,6 +359,9 @@ void hub_tls_free(hubTls* tls)
 	if (!tls)
 		return;
 	SSL_CTX_free(tls->ctx);
+	X509_free(tls->webCert);
+	EVP_PKEY_free(tls->webKey);
+	free(tls->webOrigins);
 	free(tls);
 }
 
@@ -339,7 +421,9 @@ static int hub_cb_remove_cid(ngtcp2_conn* conn, const ngtcp2_cid* cid, void* use
 static int hub_cb_handshake(ngtcp2_conn* conn, void* user)
 {
 	(void)conn;
-	((hubLine*)user)->open = 1;
+	hubLine* line = user;
+	line->up = 1;
+	line->open = !line->web;
 	return 0;
 }
 
@@ -378,6 +462,8 @@ static void hub_pipe_gone(hubLine* line, hubPipe* pipe, int broken)
 static int hub_cb_stream_open(ngtcp2_conn* conn, int64_t sid, void* user)
 {
 	(void)conn;
+	if (!ngtcp2_is_bidi_stream(sid))
+		return ((hubLine*)user)->web ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
 	if ((sid != HUB_TEXT) && !hub_pipe_place(user, sid))
 		return NGTCP2_ERR_CALLBACK_FAILURE;
 	return 0;
@@ -401,6 +487,148 @@ static int hub_text_in(hubLine* line, const uint8_t* data, size_t len)
 	return 0;
 }
 
+/* ---- a browser ---- */
+
+static void hub_web_sealed(void* user, const uint8_t* data, size_t len)
+{
+	hubLine* line = user;
+	if (hub_pipe_push(&line->text, data, len) != 0)
+		line->webBad = 1;
+}
+
+static void hub_web_plain(void* user, const uint8_t* data, size_t len)
+{
+	hubLine* line = user;
+	if (hub_text_in(line, data, len) != 0)
+		line->webBad = 1;
+}
+
+static int hub_web_words(hubLine* line, const uint8_t* data, size_t len)
+{
+	/* the words in it are for somebody whose key is known: the line opens before they are read */
+	const hubSealState state = hub_seal_read(line->webSeal, data, len);
+	if ((state == HUB_SEAL_OK) && !line->webBad)
+		return 0;
+	if (!line->open)
+		line->webWhy = "its key is not on the list, and no invitation is open for it";
+	return -1;
+}
+
+/* its keys are shown: who it is stands in the line, as for every other device */
+static void hub_web_greeted(void* user, const char* fingerprint)
+{
+	hubLine* line = user;
+	memcpy(line->fingerprint, fingerprint, sizeof(line->fingerprint));
+	line->open = 1;
+}
+
+/* the request for a session, then nothing we need until its end */
+static int hub_web_request(hubLine* line, const uint8_t* data, size_t len)
+{
+	size_t used = 0;
+	if (line->webRequestLen + len > sizeof(line->webRequest))
+		return -1;
+	memcpy(&line->webRequest[line->webRequestLen], data, len);
+	line->webRequestLen += len;
+	while (line->webRequestLen > 0)
+	{
+		h3wtRequest req = { 0 };
+		uint8_t out[96];
+		char why[96];
+		const h3wtFrame f =
+		    h3wt_connect_stream_next(line->webRequest, line->webRequestLen, &used, &req);
+		if (f == H3WT_NEED_MORE)
+			return 0;
+		if ((f == H3WT_CLOSE) || (f == H3WT_ERROR))
+			return -1;
+		if ((f == H3WT_REQUEST) && !line->webAnswer.used)
+		{
+			const h3wtAnswer a = h3wt_request_check(&req, line->tls->webOrigins, why, sizeof(why));
+			/* nothing the browser sent goes into the log */
+			if (a == H3WT_FORBIDDEN)
+				line->webWhy = "its page has another address than the invited one";
+			else if (a != H3WT_ACCEPT)
+				line->webWhy = "it asked for something else than the hub";
+			const size_t n = h3wt_response(out, sizeof(out), a);
+			line->webAnswer = (hubPipe){ .used = 1, .id = HUB_WEB_REQUEST };
+			if ((n == 0) || (hub_pipe_push(&line->webAnswer, out, n) != 0))
+				return -1;
+			line->webAnswer.fin = a != H3WT_ACCEPT;
+			line->webAccepted = a == H3WT_ACCEPT;
+		}
+		line->webRequestLen -= used;
+		memmove(line->webRequest, &line->webRequest[used], line->webRequestLen);
+	}
+	return 0;
+}
+
+/* @return the pipe if these bytes are its own; NULL: they were used here, *rc says how */
+static hubPipe* hub_web_stream(hubLine* line, int64_t sid, const uint8_t** data, size_t* len,
+                               int* rc)
+{
+	*rc = 0;
+	if (ngtcp2_is_bidi_stream(sid) && (sid != HUB_WEB_REQUEST) && (sid != line->text.id))
+	{
+		hubPipe* pipe = hub_pipe_find(line, sid);
+		if (!pipe || pipe->dead || pipe->begun)
+			return pipe;
+		UINT64 signal = 0;
+		UINT64 session = 0;
+		const size_t had = pipe->headLen;
+		size_t take = sizeof(pipe->head) - had;
+		take = *len < take ? *len : take;
+		memcpy(&pipe->head[had], *data, take);
+		pipe->headLen += take;
+		const size_t head = h3wt_stream_header(pipe->head, pipe->headLen, &signal, &session);
+		if ((head == 0) && (pipe->headLen < sizeof(pipe->head)))
+			return NULL;
+		if ((head == 0) || !line->webAccepted || (signal != H3WT_BIDI_SIGNAL) ||
+		    (session != HUB_WEB_REQUEST))
+		{
+			*rc = -1;
+			return NULL;
+		}
+		pipe->begun = 1;
+		*data += head - had;
+		*len -= head - had;
+		(void)ngtcp2_conn_extend_max_stream_offset(line->conn, sid, head);
+		if (line->text.used)
+		{
+			/* a pipe is for somebody whose key is known */
+			*rc = line->open ? 0 : -1;
+			if (!line->open)
+				line->webWhy = "it wanted a pipe before it had shown its key";
+			return line->open ? pipe : NULL;
+		}
+		/* the first one is for the words */
+		const hubSealCalls calls = { .user = line,
+			                         .sealed = hub_web_sealed,
+			                         .plain = hub_web_plain,
+			                         .greeted = hub_web_greeted };
+		hub_pipe_clear(pipe);
+		line->text.used = 1;
+		line->text.id = sid;
+		line->webSeal = hub_seal_new(line->tls->webSeal, &calls);
+		if (!line->webSeal)
+		{
+			*rc = -1;
+			return NULL;
+		}
+	}
+	(void)ngtcp2_conn_extend_max_stream_offset(line->conn, sid, *len);
+	if (sid == HUB_WEB_REQUEST)
+		*rc = hub_web_request(line, *data, *len);
+	else if (line->text.used && (sid == line->text.id) && (*len > 0))
+		*rc = hub_web_words(line, *data, *len);
+	return NULL;
+}
+
+/* the line ends with this stream */
+static int hub_is_words(const hubLine* line, int64_t sid)
+{
+	return (sid == HUB_TEXT) || (line->web && line->text.used && (sid == line->text.id));
+}
+
 static int hub_cb_stream(ngtcp2_conn* conn, uint32_t flags, int64_t sid, uint64_t offset,
                          const uint8_t* data, size_t len, void* user, void* streamUser)
 {
@@ -410,7 +638,15 @@ static int hub_cb_stream(ngtcp2_conn* conn, uint32_t flags, int64_t sid, uint64_
 	/* the limit of the whole line never holds anything up: one slow pipe must not stop the rest.
 	 * What may wait is limited pipe by pipe (hub_line_pipe_took()). */
 	ngtcp2_conn_extend_max_offset(conn, len);
-	if (sid == HUB_TEXT)
+	if (line->web)
+	{
+		int rc = 0;
+		if (!hub_web_stream(line, sid, &data, &len, &rc))
+			return ((rc != 0) || ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) && hub_is_words(line, sid)))
+			           ? NGTCP2_ERR_CALLBACK_FAILURE
+			           : 0;
+	}
+	else if (sid == HUB_TEXT)
 	{
 		if ((hub_text_in(line, data, len) != 0) ||
 		    (ngtcp2_conn_extend_max_stream_offset(conn, sid, len) != 0))
@@ -432,10 +668,21 @@ static int hub_cb_acked(ngtcp2_conn* conn, int64_t sid, uint64_t offset, uint64_
 	(void)conn;
 	(void)streamUser;
 	hubLine* line = user;
-	hubPipe* pipe = sid == HUB_TEXT ? &line->text : hub_pipe_find(line, sid);
+	hubPipe* pipe = hub_pipe_find(line, sid);
+	if (line->text.used && (sid == line->text.id))
+		pipe = &line->text;
+	else if (line->web && (sid == HUB_WEB_REQUEST))
+		pipe = &line->webAnswer;
+	else if (line->web && !ngtcp2_is_bidi_stream(sid))
+		pipe = &line->webControl;
 	if (pipe)
 		hub_pipe_acked(pipe, offset + len);
 	return 0;
+}
+
+static uint64_t hub_error(const hubLine* line, int why)
+{
+	return line->web ? HUB_WEB_ERROR(why) : (uint64_t)why;
 }
 
 /* QUIC's error code of a pipe is our word for it */
@@ -449,6 +696,8 @@ static int hub_cb_stream_close(ngtcp2_conn* conn, uint32_t flags, int64_t sid, u
 {
 	(void)streamUser;
 	hubPipe* pipe = hub_pipe_find(user, sid);
+	if (((hubLine*)user)->web && hub_is_words(user, sid))
+		return NGTCP2_ERR_CALLBACK_FAILURE;
 	if (!pipe)
 		return 0;
 	const int broken = (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && error;
@@ -465,12 +714,12 @@ static int hub_cb_stream_reset(ngtcp2_conn* conn, int64_t sid, uint64_t size, ui
 {
 	(void)size;
 	(void)streamUser;
-	if (sid == HUB_TEXT)
+	if (hub_is_words(user, sid))
 		return NGTCP2_ERR_CALLBACK_FAILURE;
 	hubPipe* pipe = hub_pipe_find(user, sid);
 	if (pipe)
 		hub_pipe_gone(user, pipe, hub_why(error));
-	return ngtcp2_conn_shutdown_stream(conn, 0, sid, HUB_PIPE_BROKEN) == 0
+	return ngtcp2_conn_shutdown_stream(conn, 0, sid, hub_error(user, HUB_PIPE_BROKEN)) == 0
 	           ? 0
 	           : NGTCP2_ERR_CALLBACK_FAILURE;
 }
@@ -481,7 +730,7 @@ static int hub_cb_datagram(ngtcp2_conn* conn, uint32_t flags, const uint8_t* dat
 	(void)conn;
 	(void)flags;
 	hubLine* line = user;
-	if (len < HUB_FLOW_LEN)
+	if ((len < HUB_FLOW_LEN) || !line->open || line->web) /* a browser's sessions are pipes */
 		return 0;
 	line->n.received++;
 	line->calls.packet(line->user, line, ((uint32_t)data[0] << 8) | data[1], &data[HUB_FLOW_LEN],
@@ -541,6 +790,8 @@ static void hub_settings(ngtcp2_settings* st, ngtcp2_transport_params* tp, size_
 	tp->initial_max_stream_data_bidi_remote = pipeWindow;
 	tp->initial_max_data = HUB_PIPES * (uint64_t)pipeWindow;
 	tp->initial_max_streams_bidi = HUB_PIPES;
+	tp->initial_max_streams_uni = HUB_WEB_UNIS; /* a browser's; ours open none */
+	tp->initial_max_stream_data_uni = 64 * 1024;
 	tp->max_idle_timeout = HUB_IDLE;
 	tp->max_datagram_frame_size = 65535;
 }
@@ -826,6 +1077,8 @@ int hub_line_text(hubLine* line, const char* text)
 		return -1;
 	memcpy(out, text, len);
 	out[len] = '\n';
+	if (line->web)
+		return line->webSeal ? hub_seal_write(line->webSeal, (const uint8_t*)out, len + 1) : -1;
 	return hub_pipe_push(&line->text, (const uint8_t*)out, len + 1);
 }
 
@@ -875,14 +1128,24 @@ void hub_line_pipe_end(hubLine* line, int64_t id, int why)
 		return;
 	pipe->dead = 1;
 	if (!line->ended)
-		(void)ngtcp2_conn_shutdown_stream(line->conn, 0, id, (uint64_t)why);
+		(void)ngtcp2_conn_shutdown_stream(line->conn, 0, id, hub_error(line, why));
 }
 
 /* the stream whose bytes may go now: the words first, then the pipes one after the other */
 static hubPipe* hub_line_ready(hubLine* line, int words)
 {
-	if (!line->open)
+	if (!line->up)
 		return NULL;
+	if (words && line->web)
+	{
+		hubPipe* const own[] = { &line->webControl, &line->webAnswer, &line->text };
+		for (size_t x = 0; x < sizeof(own) / sizeof(own[0]); x++)
+		{
+			if (own[x]->used && !own[x]->blocked && hub_pipe_ready(own[x]))
+				return own[x];
+		}
+		return NULL;
+	}
 	if (words)
 	{
 		if (!hub_pipe_ready(&line->text) || line->text.blocked)
@@ -938,7 +1201,7 @@ static ngtcp2_ssize hub_line_pipe_flush(hubLine* line, hubPipe* pipe, ngtcp2_pat
 	hub_pipe_sent(pipe, (size_t)took);
 	if (flags && ((size_t)took == given))
 		pipe->finSent = 1;
-	if (pipe != &line->text)
+	if ((pipe >= &line->pipes[0]) && (pipe <= &line->pipes[2 * HUB_PIPES - 1]))
 	{
 		line->n.pipeOut += (uint64_t)took;
 		line->turn = (size_t)(pipe - line->pipes) + 1;
@@ -956,7 +1219,18 @@ static int hub_line_flush(hubLine* line, uint64_t now)
 	const size_t quantum = ngtcp2_conn_get_send_quantum2(line->conn);
 	size_t sent = 0;
 
-	line->text.blocked = 0;
+	line->text.blocked = line->webControl.blocked = line->webAnswer.blocked = 0;
+	if (line->web && line->up && !line->webControl.used)
+	{
+		uint8_t out[64];
+		const size_t n = h3wt_control_stream(out, sizeof(out));
+		int64_t id = -1;
+		if ((n > 0) && (ngtcp2_conn_open_uni_stream(line->conn, &id, NULL) == 0))
+		{
+			line->webControl = (hubPipe){ .used = 1, .id = id };
+			(void)hub_pipe_push(&line->webControl, out, n);
+		}
+	}
 	for (size_t x = 0; x < 2 * HUB_PIPES; x++)
 		line->pipes[x].blocked = 0;
 	ngtcp2_path_storage_zero(&ps);
@@ -1066,6 +1340,18 @@ int hub_line_open(const hubLine* line)
 	return line->open && !line->ended;
 }
 
+int hub_line_web(const hubLine* line)
+{
+	return line->web;
+}
+
+const char* hub_line_web_why(hubLine* line)
+{
+	const char* why = line->webWhy;
+	line->webWhy = NULL;
+	return why;
+}
+
 const char* hub_line_fingerprint(const hubLine* line)
 {
 	return line->fingerprint;
@@ -1108,6 +1394,9 @@ void hub_line_free(hubLine* line)
 	SSL_free(line->ssl);
 	hub_queue_clear(&line->queue);
 	hub_pipe_clear(&line->text);
+	hub_pipe_clear(&line->webControl);
+	hub_pipe_clear(&line->webAnswer);
+	hub_seal_free(line->webSeal);
 	for (size_t x = 0; x < 2 * HUB_PIPES; x++)
 		hub_pipe_clear(&line->pipes[x]);
 	OPENSSL_cleanse(line->resetSecret, sizeof(line->resetSecret));

@@ -43,6 +43,7 @@ typedef struct
 	hubKind kind;
 	long long until;
 	int used;
+	int browser;
 } hubCode;
 
 typedef struct
@@ -85,6 +86,11 @@ const char* hub_join_words(hubJoin answer)
 const char* hub_kind_word(hubKind kind)
 {
 	return kind == HUB_APP ? "app" : kind == HUB_COMPUTER ? "computer" : "none";
+}
+
+const char* hub_device_word(const hubDevice* dev)
+{
+	return dev->browser ? "browser" : hub_kind_word(dev->kind);
 }
 
 hubKind hub_kind(const char* word)
@@ -153,7 +159,9 @@ int hub_devices_read(const char* folder, hubDevices* devices)
 			break;
 		hubDevice* d = &devices->list[devices->count];
 		char id[16];
-		bad = (sscanf(text, "%64s %15s %15s %32s", d->fingerprint, kind, id, d->name) != 4) ||
+		char more[16] = "";
+		bad = (sscanf(text, "%64s %15s %15s %32s %15s", d->fingerprint, kind, id, d->name, more) <
+		       4) ||
 		      !hub_hex(d->fingerprint, HUB_FINGERPRINT - 1) || (hub_id_read(id, d->id) != 0);
 		if (strcmp(d->name, "-") == 0)
 			d->name[0] = '\0';
@@ -161,6 +169,7 @@ int hub_devices_read(const char* folder, hubDevices* devices)
 			bad |= !hub_name_ok(d->name);
 		d->kind = bad ? HUB_NONE : hub_kind(kind);
 		bad |= d->kind == HUB_NONE;
+		d->browser = (d->kind == HUB_APP) && (strcmp(more, "browser") == 0);
 		devices->count += !bad;
 	}
 	bad |= ferror(f) != 0;
@@ -177,8 +186,8 @@ static int hub_devices_write(const char* folder, const hubDevices* devices)
 	for (size_t x = 0; x < devices->count; x++)
 	{
 		const hubDevice* d = &devices->list[x];
-		(void)fprintf(f, "%s %s %s %s\n", d->fingerprint, hub_kind_word(d->kind), d->id,
-		              d->name[0] ? d->name : "-");
+		(void)fprintf(f, "%s %s %s %s%s\n", d->fingerprint, hub_kind_word(d->kind), d->id,
+		              d->name[0] ? d->name : "-", d->browser ? " browser" : "");
 	}
 	return hub_write_end(f, name, folder, "devices");
 }
@@ -199,13 +208,16 @@ static int hub_codes_read(const char* folder, hubCodes* codes, time_t now)
 	{
 		char kind[16];
 		char state[8];
+		char more[16] = "";
 		hubCode* c = &codes->list[codes->count];
-		bad = (sscanf(text, "%64s %15s %lld %7s", c->hash, kind, &c->until, state) != 4) ||
-		      !hub_hex(c->hash, 64);
+		bad =
+		    (sscanf(text, "%64s %15s %lld %7s %15s", c->hash, kind, &c->until, state, more) < 4) ||
+		    !hub_hex(c->hash, 64);
 		if (bad)
 			break;
 		c->kind = hub_kind(kind);
 		c->used = strcmp(state, "open") != 0;
+		c->browser = strcmp(more, "browser") == 0;
 		codes->count += c->until + HUB_CODE_KEPT > (long long)now;
 	}
 	bad |= ferror(f) != 0;
@@ -220,8 +232,10 @@ static int hub_codes_write(const char* folder, const hubCodes* codes)
 	if (!f)
 		return -1;
 	for (size_t x = 0; x < codes->count; x++)
-		(void)fprintf(f, "%s %s %lld %s\n", codes->list[x].hash, hub_kind_word(codes->list[x].kind),
-		              codes->list[x].until, codes->list[x].used ? "used" : "open");
+		(void)fprintf(f, "%s %s %lld %s%s\n", codes->list[x].hash,
+		              hub_kind_word(codes->list[x].kind), codes->list[x].until,
+		              codes->list[x].used ? "used" : "open",
+		              codes->list[x].browser ? " browser" : "");
 	return hub_write_end(f, name, folder, "codes");
 }
 
@@ -401,7 +415,8 @@ static int hub_code_hash(const char* secret, char out[65])
 	return 0;
 }
 
-int hub_invite(const char* folder, hubKind kind, time_t now, char code[HUB_CODE_MAX])
+static int hub_invite_one(const char* folder, hubKind kind, int browser, time_t now,
+                          char code[HUB_CODE_MAX])
 {
 	char crt[HUB_FILE_MAX];
 	char fingerprint[HUB_FINGERPRINT];
@@ -420,7 +435,7 @@ int hub_invite(const char* folder, hubKind kind, time_t now, char code[HUB_CODE_
 	if ((hub_codes_read(folder, &codes, now) == 0) && (codes.count < HUB_CODES))
 	{
 		hubCode* c = &codes.list[codes.count++];
-		*c = (hubCode){ .kind = kind, .until = (long long)now + HUB_CODE_TIME };
+		*c = (hubCode){ .kind = kind, .until = (long long)now + HUB_CODE_TIME, .browser = browser };
 		if ((hub_code_hash(secret, c->hash) == 0) && (hub_codes_write(folder, &codes) == 0))
 		{
 			(void)snprintf(code, HUB_CODE_MAX, "%s%s", secret, fingerprint);
@@ -431,6 +446,34 @@ int hub_invite(const char* folder, hubKind kind, time_t now, char code[HUB_CODE_
 	OPENSSL_cleanse(bytes, sizeof(bytes));
 	OPENSSL_cleanse(secret, sizeof(secret));
 	return rc;
+}
+
+int hub_invite(const char* folder, hubKind kind, time_t now, char code[HUB_CODE_MAX])
+{
+	return hub_invite_one(folder, kind, 0, now, code);
+}
+
+int hub_invite_browser(const char* folder, time_t now, char code[HUB_CODE_MAX])
+{
+	return hub_invite_one(folder, HUB_APP, 1, now, code);
+}
+
+int hub_browsers(const char* folder, const hubDevices* devices, time_t now)
+{
+	hubCodes codes;
+	for (size_t x = 0; x < devices->count; x++)
+	{
+		if (devices->list[x].browser)
+			return 1;
+	}
+	if (hub_codes_read(folder, &codes, now) != 0)
+		return 0;
+	for (size_t x = 0; x < codes.count; x++)
+	{
+		if (codes.list[x].browser)
+			return 1;
+	}
+	return 0;
 }
 
 int hub_code_split(const char* code, char secret[HUB_SECRET_MAX], char fingerprint[HUB_FINGERPRINT])
@@ -477,7 +520,7 @@ static hubJoin hub_join_locked(const char* folder, hubDevice* dev, int host, con
 		return HUB_CODE_USED;
 	if (code->until <= (long long)now)
 		return HUB_CODE_OLD;
-	if (old || (code->kind != dev->kind))
+	if (old || (code->kind != dev->kind) || (code->browser != dev->browser))
 		return HUB_CODE_KIND;
 	if (dev->name[0] && !hub_name_ok(dev->name))
 		return HUB_NAME_BAD;

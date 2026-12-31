@@ -59,6 +59,15 @@ add_library(
   hub_seal.h
   hub_stream.c
   hub_stream.h
+  hub_web.c
+  hub_web.h
+  # a browser's HTTP/3 and its certificates, the same files the desktop server has (web/: what they
+  # need of WinPR)
+  ${CMAKE_CURRENT_SOURCE_DIR}/../libfreerdp/core/h3wt.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../libfreerdp/core/wtcerts.c
+)
+target_include_directories(
+  session-hub-line BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/web ${CMAKE_CURRENT_SOURCE_DIR}/../libfreerdp/core
 )
 target_compile_features(session-hub-line PUBLIC c_std_11)
 target_link_libraries(session-hub-line PUBLIC PkgConfig::HUB_NGTCP2 OpenSSL::SSL OpenSSL::Crypto)
@@ -84,6 +93,10 @@ if(BUILD_TESTING)
   target_link_libraries(TestHubRegister PRIVATE session-hub-line)
   add_test(NAME TestHubRegister COMMAND TestHubRegister)
   set_tests_properties(TestHubRegister PROPERTIES TIMEOUT 60)
+  add_executable(TestHubWeb test/TestHubWeb.c)
+  target_link_libraries(TestHubWeb PRIVATE session-hub-line)
+  add_test(NAME TestHubWeb COMMAND TestHubWeb)
+  set_tests_properties(TestHubWeb PROPERTIES TIMEOUT 60)
   add_executable(TestHubPlaces test/TestHubPlaces.c)
   target_link_libraries(TestHubPlaces PRIVATE session-hub-line)
   add_test(NAME TestHubPlaces COMMAND TestHubPlaces)

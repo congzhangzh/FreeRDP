@@ -48,6 +48,7 @@
 
 typedef struct hubTls hubTls;
 typedef struct hubLine hubLine;
+struct hubSealTls;
 
 /** @return nonzero if this key may open a line */
 typedef int (*hubMay)(void* user, const char* fingerprint);
@@ -58,6 +59,15 @@ hubTls* hub_tls_new(int server, const char* keyFile, const char* certFile, hubMa
 void hub_tls_pipe_window(hubTls* tls, size_t bytes);
 /** For lines from device to device, without the hub: they have another name in the handshake. */
 void hub_tls_direct(hubTls* tls);
+/** The hub answers browsers too: HTTP/3 with WebTransport on the same UDP port, for pages of these
+ * origins (comma separated). A browser can't show a key there, so its first stream carries a
+ * TLS 1.3 of its own (hub_seal.h, hub_seal_tls_words()) in which both show theirs, and in it the
+ * words. Every further stream is a pipe.
+ * May be called again at any time, for lines that come from then on.
+ * @param cert the browsers' certificate, at most 14 days long; NULL: the door is closed
+ * @param seal kept by the caller */
+void hub_tls_web(hubTls* tls, X509* cert, EVP_PKEY* key, const char* origins,
+                 const struct hubSealTls* seal);
 void hub_tls_free(hubTls* tls);
 
 /** Makes a key and its certificate. The key file is readable by its owner only; neither file may
@@ -165,6 +175,10 @@ uint64_t hub_line_due(const hubLine* line);
 /** Both sides have shown their keys. A device can't tell yet whether the hub lets it in: that is
  * said by the hub's first line of text. */
 int hub_line_open(const hubLine* line);
+/** It is a browser's. */
+int hub_line_web(const hubLine* line);
+/** Why a browser was refused, for the hub's log, told once; NULL: nothing (more) to say */
+const char* hub_line_web_why(hubLine* line);
 
 /** Does the road carry a session's packets? It is asked by size, never guessed from a packet that
  * did not go. */
