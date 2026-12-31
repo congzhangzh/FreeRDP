@@ -37,6 +37,9 @@
 
 #define HUB_FINGERPRINT 65 /* hex and the end */
 #define HUB_TEXT_MAX 512   /* one line of text */
+/** more words than this wait for the other side: it doesn't read, and the line ends. The longest
+ * answer, a list of HUB_DEVICES computers, is a quarter of it */
+#define HUB_TEXT_WAITS (64 * 1024)
 /** what a session's QUIC sends in its very first packets: the line carries nothing before it
  * can carry this whole */
 #define HUB_PACKET_MIN 1200

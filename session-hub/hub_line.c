@@ -97,6 +97,7 @@ struct hubLine
 	int up;   /* QUIC's handshake is over */
 	int open; /* and both have shown their keys */
 	int ended;
+	int full; /* the other side takes no words any more */
 	hubQueue queue;
 	hubNumbers n;
 
@@ -1073,8 +1074,15 @@ int hub_line_text(hubLine* line, const char* text)
 {
 	char out[HUB_TEXT_MAX];
 	const size_t len = strlen(text);
-	if (line->ended || (len + 1 >= HUB_TEXT_MAX))
+	if (line->ended || line->full || (len + 1 >= HUB_TEXT_MAX))
 		return -1;
+	/* it asks and never reads the answers: the line ends at its next turn, not here, in the middle
+	 * of what ngtcp2 reads */
+	if (hub_pipe_waits(&line->text) > HUB_TEXT_WAITS)
+	{
+		line->full = 1;
+		return -1;
+	}
 	memcpy(out, text, len);
 	out[len] = '\n';
 	if (line->web)
@@ -1315,6 +1323,11 @@ int hub_line_service(hubLine* line, uint64_t now)
 {
 	if (line->ended)
 		return -1;
+	if (line->full)
+	{
+		hub_line_goodbye(line, 0, now);
+		return -1;
+	}
 	if (ngtcp2_conn_get_expiry2(line->conn) <= now)
 	{
 		const int rc = ngtcp2_conn_handle_expiry(line->conn, now);

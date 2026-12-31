@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include "../hub_line.h"
+#include "../hub_register.h"
 #include "../hub_queue.h"
 #include "../hub_seal.h"
 
@@ -695,6 +696,30 @@ static int test_pipe_slow(const keys* k, size_t window)
 	return 0;
 }
 
+/* one that asks and never reads: its answers don't pile up for ever, the line ends. The longest
+ * list there is still goes through */
+static int test_words_pile(const keys* k)
+{
+	char text[HUB_TEXT_MAX];
+	size_t n = 0;
+	road r;
+	road_init(&r);
+	CHECK(road_open(&r, k) == 0);
+	(void)snprintf(text, sizeof(text), "computer 482913007 %032d closed", 1);
+	for (size_t x = 0; x < HUB_DEVICES; x++)
+		CHECK(hub_line_text(r.server, text) == 0);
+	road_run(&r, r.now + SEC);
+	CHECK(hub_line_open(r.server) && hub_line_open(r.client));
+	while ((n < 100000) && (hub_line_text(r.server, text) == 0))
+		n++;
+	CHECK((n > HUB_DEVICES) && (n * (strlen(text) + 1) < HUB_TEXT_WAITS + HUB_TEXT_MAX));
+	CHECK(hub_line_text(r.server, "end") != 0);
+	road_run(&r, r.now + SEC);
+	CHECK(!hub_line_open(r.server) && !hub_line_open(r.client));
+	road_clear(&r);
+	return 0;
+}
+
 /* places: 16 at once, given back however a pipe ended; a break is told as one */
 static int test_pipe_places(const keys* k)
 {
@@ -927,6 +952,7 @@ int main(void)
 	RUN(test_pipe(&k, 10));
 	RUN(test_pipe_slow(&k, 128 * 1024));
 	RUN(test_pipe_slow(&k, HUB_PIPE_WINDOW));
+	RUN(test_words_pile(&k));
 	RUN(test_pipe_places(&k));
 	RUN(test_pipe_beside(&k));
 	RUN(test_seal(&k));
