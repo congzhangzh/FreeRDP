@@ -1269,6 +1269,22 @@ static int device_named(program* p, const char* id, const char* name)
 	return -1;
 }
 
+/* Whoever asks for an ID gets that one, or nothing: a hub that answers with another computer must
+ * not lead there, not even to one whose key is known. For a name see name_moved().
+ * @return nonzero: another one, that was said, and nothing leads to it */
+static int id_other(program* p)
+{
+	char asked[HUB_ID];
+	if (!p->target || (hub_id_read(p->target, asked) != 0) || (strcmp(asked, p->id) == 0))
+		return 0;
+	(void)fprintf(stderr,
+	              "STOP: you asked for %.3s %.3s %.3s, and the hub answered with another computer, "
+	              "%.3s %.3s %.3s. Nothing was sent. Ask whoever runs the hub.\n",
+	              asked, &asked[3], &asked[6], p->id, &p->id[3], &p->id[6]);
+	p->id[0] = '\0';
+	return 1;
+}
+
 /* no such computer: said to the user the way they asked */
 static void unknown_words(const program* p, const char* what)
 {
@@ -1328,7 +1344,10 @@ static void once_text(program* p, const char* text)
 	const int joins = strncmp(p->once, "join ", 5) == 0;
 	if (sscanf(text, "computer %15s %32s %7s", id, name, p->state) == 3)
 	{
-		if ((device_named(p, id, name) == 0) && !found)
+		const int named = device_named(p, id, name) == 0;
+		if (named && found && id_other(p))
+			stop = 1;
+		else if (named && !found)
 			(void)printf("%.3s %.3s %.3s  %-32s %s\n", p->id, &p->id[3], &p->id[6], name, p->state);
 		return;
 	}
@@ -1372,6 +1391,8 @@ static void device_found(program* p, const char* id, const char* name)
 		(void)fprintf(stderr, "STOP: the hub names another computer than the one asked for.\n");
 		rc = -1;
 	}
+	else if (id_other(p))
+		rc = -1;
 	else if (!before[0])
 	{
 		rc = name_moved(p);
@@ -1451,6 +1472,9 @@ static void device_text(program* p, const char* text)
 	p->removed = strcmp(text, "removed") == 0;
 	p->full = strcmp(text, "full") == 0;
 	if (p->removed || p->full)
+		return;
+	/* it is over, and why was said: "ready" after that would start the app all the same */
+	if (stop)
 		return;
 	if (p->once)
 	{

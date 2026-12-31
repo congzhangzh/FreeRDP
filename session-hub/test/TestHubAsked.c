@@ -1,0 +1,99 @@
+/**
+ * FreeRDP: A Remote Desktop Protocol Implementation
+ * Session hub: test that an ID leads to that computer only
+ *
+ * Copyright 2026 Cong Zhang <congzhangzh@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* the program itself: what it does with the hub's words has no name outside of it */
+#define main hub_program
+#include "../freerdp-session-hub.c"
+#undef main
+
+#define CHECK(x)                                                      \
+	do                                                                \
+	{                                                                 \
+		if (!(x))                                                     \
+		{                                                             \
+			(void)printf("     line %d: not so: %s\n", __LINE__, #x); \
+			return 1;                                                 \
+		}                                                             \
+	} while (0)
+
+static program p;
+
+static void asks(const char* once, const char* target)
+{
+	memset(&p, 0, sizeof(p));
+	p.folder = "/nonexistent/TestHubAsked"; /* nothing is known, nothing is kept */
+	p.ours = "hub";
+	p.once = once;
+	p.target = target;
+	p.result = 1;
+	stop = 0;
+}
+
+static int test_find(void)
+{
+	asks("find 482913007", "482 913 007"); /* as it was typed */
+	once_text(&p, "computer 482913007 office on");
+	CHECK((strcmp(p.id, "482913007") == 0) && !stop);
+	once_text(&p, "end");
+	CHECK(p.result == 0);
+
+	asks("find 482913007", "482913007");
+	once_text(&p, "computer 519204663 office on");
+	CHECK(!p.id[0] && stop && (p.result != 0));
+
+	asks("find office", "office"); /* a name may lead to any ID: name_moved() looks at that */
+	once_text(&p, "computer 519204663 office on");
+	CHECK((strcmp(p.id, "519204663") == 0) && !stop);
+
+	asks("list", NULL);
+	once_text(&p, "computer 519204663 office on");
+	CHECK(!stop);
+	return 0;
+}
+
+static int test_connect(void)
+{
+	asks(NULL, "482913007");
+	device_found(&p, "482913007", "office");
+	CHECK((strcmp(p.id, "482913007") == 0) && !stop);
+
+	asks(NULL, "482-913-007");
+	device_found(&p, "519204663", "office");
+	CHECK(!p.id[0] && !p.known[0] && stop && (p.result == 1));
+	/* the hub's next words change nothing: who started us takes "ready" for a yes */
+	p.ready = 1;
+	device_text(&p, "ready");
+	CHECK((p.ready == 1) && !p.hubReady);
+	return 0;
+}
+
+int main(void)
+{
+	int bad = 0;
+#define RUN(x)                                             \
+	do                                                     \
+	{                                                      \
+		const int rc = (x);                                \
+		(void)printf("%s %s\n", rc ? "FAIL" : "ok  ", #x); \
+		bad += rc != 0;                                    \
+	} while (0)
+	RUN(test_find());
+	RUN(test_connect());
+	return bad ? 1 : 0;
+}
