@@ -135,9 +135,14 @@ EMSCRIPTEN_KEEPALIVE int page_key_make(void)
 }
 
 /** @param kind 0: a session, 1: only to see the computer's key, 2: the words with the hub
- * @param want the fingerprint the other side must have, or "" */
+ * @param want the fingerprint the other side must have; "" only for kind 1
+ * @return NULL: out of memory, or no fingerprint where one is needed */
 EMSCRIPTEN_KEEPALIVE pageSeal* page_seal_new(int kind, const char* want)
 {
+	/* without a key only its question may go out: "" must never come to mean "any" */
+	if ((kind != 1) && ((strlen(want) != HUB_FINGERPRINT - 1) ||
+	                    (strspn(want, "0123456789abcdef") != HUB_FINGERPRINT - 1)))
+		return NULL;
 	pageSeal* s = calloc(1, sizeof(pageSeal));
 	if (!s)
 		return NULL;

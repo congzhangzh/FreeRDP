@@ -536,13 +536,15 @@ static int hub_web_request(hubLine* line, const uint8_t* data, size_t len)
 		h3wtRequest req = { 0 };
 		uint8_t out[96];
 		char why[96];
-		const h3wtFrame f =
-		    h3wt_connect_stream_next(line->webRequest, line->webRequestLen, &used, &req);
+		/* one request: a second one would be work for a stranger, and is an error without req */
+		const int answered = line->webAnswer.used;
+		const h3wtFrame f = h3wt_connect_stream_next(line->webRequest, line->webRequestLen, &used,
+		                                             answered ? NULL : &req);
 		if (f == H3WT_NEED_MORE)
 			return 0;
 		if ((f == H3WT_CLOSE) || (f == H3WT_ERROR))
 			return -1;
-		if ((f == H3WT_REQUEST) && !line->webAnswer.used)
+		if (f == H3WT_REQUEST)
 		{
 			const h3wtAnswer a = h3wt_request_check(&req, line->tls->webOrigins, why, sizeof(why));
 			/* nothing the browser sent goes into the log */

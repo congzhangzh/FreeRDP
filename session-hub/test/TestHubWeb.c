@@ -23,7 +23,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../hub_line.h"
+#include "../hub_line.c" /* what a browser asks for has no name outside of it */
 #include "../hub_register.h"
 #include "../hub_web.h"
 
@@ -148,6 +148,26 @@ static int test_certs(void)
 	return 0;
 }
 
+/* one request a session: a second one is not even decoded, it ends the line */
+static int test_request(void)
+{
+	const uint8_t asks[] = { 0x01, 0x03, 0x00, 0x00, 0xCF }; /* HEADERS: :method CONNECT */
+	const uint8_t skip[] = { 0x21, 0x01, 0x00 };             /* a frame nobody knows */
+	hubTls tls = { 0 };
+	hubLine* line = calloc(1, sizeof(hubLine));
+	CHECK(line);
+	line->tls = &tls;
+	CHECK((hub_web_request(line, asks, 4) == 0) && !line->webAnswer.used);
+	CHECK((hub_web_request(line, &asks[4], 1) == 0) && line->webAnswer.used);
+	const uint64_t end = line->webAnswer.end;
+	CHECK((end > 0) && line->webAnswer.fin && !line->webAccepted && line->webWhy);
+	CHECK((hub_web_request(line, skip, sizeof(skip)) == 0) && (line->webRequestLen == 0));
+	CHECK((hub_web_request(line, asks, sizeof(asks)) != 0) && (line->webAnswer.end == end));
+	hub_pipe_clear(&line->webAnswer);
+	free(line);
+	return 0;
+}
+
 int main(void)
 {
 	char key[128];
@@ -172,6 +192,7 @@ int main(void)
 	RUN(test_door());
 	RUN(test_pages());
 	RUN(test_certs());
+	RUN(test_request());
 	(void)snprintf(clean, sizeof(clean), "rm -rf %s", folder);
 	bad += system(clean) != 0;
 	return bad ? 1 : 0;
