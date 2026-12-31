@@ -308,15 +308,30 @@ static BOOL client_codec_name(rdpContext* context, rdpSettings* settings,
 	       freerdp_settings_set_bool(settings, FreeRDP_GfxCodecStrict, TRUE);
 }
 
+/* the settings follow the form, for the strict check and for a reconnect. The lock is held. */
+static void client_codec_follow(rdpClientCodec* codec, rdpContext* context, BOOL wished)
+{
+	codec->state.form = wished ? codec->state.wished : codec->formBefore;
+	if (!client_codec_set_settings(context->settings, wished ? &codec->next : &codec->before) ||
+	    !freerdp_persist_gfx_codecs(context))
+		WLog_WARN(TAG, "the codec's settings were not kept for a reconnect");
+}
+
 /* The wish is over when its answer is there and the graphics channel has had all of its confirms:
  * the two come in either order. The lock is held. */
-static void client_codec_settle(rdpClientCodec* codec, const rdpMetrics* metrics)
+static void client_codec_settle(rdpClientCodec* codec, rdpContext* context)
 {
+	const rdpMetrics* metrics = context->metrics;
 	if ((codec->pending == 0) || !metrics ||
 	    (metrics->ServerCodecAnswers == codec->answersBefore) ||
 	    (metrics->ServerCodecNumber != codec->pending) ||
 	    (codec->confirms < metrics->ServerCodecConfirms))
 		return;
+	/* the answer decides: when the server's encoder broke while the wish was on its way, one of
+	 * the confirms counted was not the wish's */
+	const BOOL done = metrics->ServerCodecResult == ASTATS_CODEC_DONE;
+	if (codec->confirms > metrics->ServerCodecConfirms)
+		client_codec_follow(codec, context, done);
 	codec->pending = 0;
 	codec->state.waiting = FALSE;
 	codec->state.result = metrics->ServerCodecResult;
@@ -341,12 +356,8 @@ static void client_codec_confirming(RdpgfxClientContext* gfx,
 	if (codec->pending != 0)
 	{
 		codec->confirms++;
-		const BOOL back = (codec->confirms % 2) == 0;
-		codec->state.form = back ? codec->formBefore : codec->state.wished;
-		if (!client_codec_set_settings(context->settings, back ? &codec->before : &codec->next) ||
-		    !freerdp_persist_gfx_codecs(context))
-			WLog_WARN(TAG, "the codec's settings were not kept for a reconnect");
-		client_codec_settle(codec, context->metrics);
+		client_codec_follow(codec, context, (codec->confirms % 2) != 0);
+		client_codec_settle(codec, context);
 	}
 	LeaveCriticalSection(&codec->lock);
 }
@@ -398,7 +409,7 @@ static UINT client_codec_send(rdpContext* context, rdpClientCodec* codec,
 		return ERROR_NOT_CONNECTED;
 
 	EnterCriticalSection(&codec->lock);
-	client_codec_settle(codec, context->metrics);
+	client_codec_settle(codec, context);
 	const BOOL busy = codec->pending != 0;
 	if (!busy && !codec->ownKnown)
 	{
@@ -477,7 +488,7 @@ BOOL freerdp_client_codec_state(rdpContext* context, FREERDP_CLIENT_CODEC_STATE*
 	if (!codec || !state)
 		return FALSE;
 	EnterCriticalSection(&codec->lock);
-	client_codec_settle(codec, context->metrics);
+	client_codec_settle(codec, context);
 	*state = codec->state;
 	LeaveCriticalSection(&codec->lock);
 	state->live = context->metrics && context->metrics->ServerCodecReady;

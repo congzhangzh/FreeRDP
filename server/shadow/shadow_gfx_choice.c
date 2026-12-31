@@ -19,6 +19,8 @@
 
 #include <freerdp/config.h>
 
+#include <stdlib.h>
+
 #include <string.h>
 
 #include <winpr/assert.h>
@@ -451,4 +453,110 @@ UINT shadow_gfx_choose(const SHADOW_GFX_SERVER* server, const RDPGFX_CAPSET* set
 	    try_old_version(server, sets, count, RDPGFX_CAPVERSION_8, choice))
 		return CHANNEL_RC_OK;
 	return CHANNEL_RC_UNSUPPORTED_VERSION;
+}
+
+UINT32 shadow_gfx_codec_forms(UINT32 forms)
+{
+	static const UINT32 codecs[] = {
+		FREERDP_CODEC_AVC420 | FREERDP_CODEC_AVC444,
+#if defined(WITH_GFX_AV1)
+		FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444 | FREERDP_CODEC_AV1_I420_10BIT |
+		    FREERDP_CODEC_AV1_I444_10BIT,
+#endif
+#if defined(WITH_GFX_AV2)
+		FREERDP_CODEC_AV2_I420 | FREERDP_CODEC_AV2_I444 | FREERDP_CODEC_AV2_I420_10BIT |
+		    FREERDP_CODEC_AV2_I444_10BIT,
+#endif
+#if defined(WITH_GFX_AZURE)
+		FREERDP_CODEC_HEVC_I420 | FREERDP_CODEC_HEVC_I444 | FREERDP_CODEC_HEVC_I420_10BIT |
+		    FREERDP_CODEC_HEVC_I444_10BIT,
+#endif
+	};
+	UINT32 all = 0;
+	for (size_t x = 0; x < ARRAYSIZE(codecs); x++)
+	{
+		if ((codecs[x] & forms) != 0)
+			all |= codecs[x];
+	}
+	return all;
+}
+
+typedef struct
+{
+	const SHADOW_GFX_SERVER* server;
+	UINT32 broken;
+} WITHOUT_BROKEN;
+
+static BOOL encodes_without_broken(void* arg, UINT32 codec)
+{
+	const WITHOUT_BROKEN* without = arg;
+	WINPR_ASSERT(without);
+	return ((without->broken & codec) == 0) && encodes(without->server, codec);
+}
+
+/* whether a video codec goes with that confirm */
+WINPR_ATTR_NODISCARD
+static BOOL chose_video(const SHADOW_GFX_CHOICE* choice)
+{
+	const SHADOW_GFX_SWITCHES* use = &choice->use;
+	const UINT32 version = choice->caps.version;
+	const UINT32 flags = choice->caps.flags;
+#if defined(WITH_GFX_AV1)
+	if (version == RDPGFX_CAPVERSION_FRDP_1)
+		return use->av1;
+#endif
+#if defined(WITH_GFX_AV2)
+	if (version == RDPGFX_CAPVERSION_FRDP_2)
+		return use->av2;
+#endif
+#if defined(WITH_GFX_AZURE)
+	if (use->hevc && (version >= RDPGFX_CAPVERSION_112) &&
+	    ((flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE) != 0))
+		return TRUE;
+#endif
+	if (version == RDPGFX_CAPVERSION_81)
+		return use->h264 && ((flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED) != 0);
+	return (version >= RDPGFX_CAPVERSION_10) && ((flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0) &&
+	       (use->h264 || use->avc444 || use->avc444v2);
+}
+
+BOOL shadow_gfx_choose_next(const SHADOW_GFX_SERVER* server, const RDPGFX_CAPSET* sets,
+                            UINT32 count, UINT32 broken, SHADOW_GFX_CHOICE* choice)
+{
+	WINPR_ASSERT(server);
+	WINPR_ASSERT(sets || (count == 0));
+	WINPR_ASSERT(choice);
+
+	WITHOUT_BROKEN without = { .server = server, .broken = shadow_gfx_codec_forms(broken) };
+	SHADOW_GFX_SERVER rest = *server;
+	rest.encodes = encodes_without_broken;
+	rest.arg = &without;
+
+	RDPGFX_CAPSET* left = nullptr;
+	if (count > 0)
+	{
+		left = calloc(count, sizeof(RDPGFX_CAPSET));
+		if (!left)
+			return FALSE;
+	}
+	UINT32 kept = 0;
+	for (UINT32 x = 0; x < count; x++)
+	{
+		RDPGFX_CAPSET set = sets[x];
+#if defined(WITH_GFX_AZURE)
+		/* a named HEVC form that broke is no reason to refuse the others */
+		if ((without.broken & FREERDP_CODEC_HEVC_I420) != 0)
+		{
+			if (set.version == RDPGFX_CAPVERSION_FRDP_3)
+				continue;
+			if (set.version >= RDPGFX_CAPVERSION_112)
+				set.flags &= ~(RDPGFX_CAPS_FLAG_HEVC_ENABLE | RDPGFX_CAPS_FLAG_HEVC_I444);
+		}
+#endif
+		left[kept++] = set;
+	}
+	const BOOL rc = (shadow_gfx_choose(&rest, left, kept, choice) == CHANNEL_RC_OK) &&
+	                !choice->refusal && chose_video(choice);
+	free(left);
+	return rc;
 }

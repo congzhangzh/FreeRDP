@@ -53,6 +53,22 @@ BOOL shadow_codec_switch(const SHADOW_CODEC_SWITCH_STEPS* steps, void* arg, BOOL
 	return TRUE;
 }
 
+BOOL shadow_codec_fall_back(const SHADOW_CODEC_FALL_STEPS* steps, void* arg, BOOL* left)
+{
+	WINPR_ASSERT(steps);
+	WINPR_ASSERT(left);
+
+	/* it ends: every round takes one codec away */
+	while ((*left = steps->next(arg)))
+	{
+		if (!steps->confirm(arg))
+			return FALSE;
+		if (steps->picture(arg))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 BOOL shadow_codec_wish_met(const ASTATS_CODEC_WISH* wish, BYTE codec, UINT32 chroma,
                            UINT32 bitDepth)
 {

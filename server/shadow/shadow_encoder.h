@@ -113,6 +113,13 @@ struct rdp_shadow_encoder
 	 * whether the client was told that wishes are taken */
 	ASTATS_CODEC_WISH wish;
 	BOOL wishesTold;
+	/* one of its wishes was done: from then on an encoder that breaks does not end the session
+	 * (shadow_client_codec_broke). The codecs that broke (FREERDP_CODEC_*), and what the client
+	 * advertised at its login, to choose the next one from */
+	BOOL codecChosen;
+	UINT32 brokenForms;
+	RDPGFX_CAPSET advertised[ASTATS_MAX_CAPSETS];
+	UINT32 advertisedCount;
 	UINT32 fps;
 	UINT32 maxFps;
 	BOOL frameAck;
@@ -208,6 +215,7 @@ struct rdp_shadow_encoder
 	UINT64 abilitiesTold;  /* the abilities generation told (shadow_abilities.c), 0 none */
 	BOOL webTransportTold; /* WebTransport told, or nothing to tell (shadow_webtransport.c) */
 	BOOL gfxFrameOut;      /* the frame being encoded went out */
+	BOOL gfxSendFailed;    /* a frame could not be sent: the connection, not the encoder */
 	UINT64 gfxSendNs; /* this encode's time in its GFX sends (shadow_client_gfx_frame_command) */
 
 	/* GFX RFX dirty tile skipping (shadow_rfx_dirty.c): snapshot of the last

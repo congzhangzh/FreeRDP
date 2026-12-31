@@ -280,6 +280,63 @@ static BOOL test_av1(void)
 }
 #endif
 
+/* the codec in use broke: the next one, the broken ones left out */
+static BOOL test_next(void)
+{
+	UINT32 lacking = 0;
+	SHADOW_GFX_SERVER server = server_all(&lacking);
+	SHADOW_GFX_CHOICE choice = WINPR_C_ARRAY_INIT;
+
+	/* one form stands for its codec, and the others are not touched */
+	const UINT32 avc = FREERDP_CODEC_AVC420 | FREERDP_CODEC_AVC444;
+	CHECK(shadow_gfx_codec_forms(FREERDP_CODEC_AVC444) == avc);
+	CHECK((shadow_gfx_codec_forms(0) == 0) &&
+	      (shadow_gfx_codec_forms(FREERDP_CODEC_PROGRESSIVE) == 0));
+
+	/* H.264 is the only one of the offer: none is left. RemoteFX is no video codec */
+	offer_t h264 = WINPR_C_ARRAY_INIT;
+	add_classic(&h264, TRUE, TRUE);
+	CHECK(shadow_gfx_choose_next(&server, h264.sets, h264.count, 0, &choice));
+	CHECK(!shadow_gfx_choose_next(&server, h264.sets, h264.count, avc, &choice));
+	CHECK(!shadow_gfx_choose_next(&server, nullptr, 0, 0, &choice));
+
+	/* none of the server's encoders can do another one */
+	lacking = avc;
+	CHECK(!shadow_gfx_choose_next(&server, h264.sets, h264.count, 0, &choice));
+	lacking = 0;
+
+#if defined(WITH_GFX_AZURE) && defined(WITH_GFX_AV1)
+	/* HEVC, then AV1, then H.264, then none. HEVC 4:4:4 was named: no reason to refuse the rest */
+	offer_t all = WINPR_C_ARRAY_INIT;
+	add(&all, RDPGFX_CAPVERSION_FRDP_3,
+	    RDPGFX_CAPS_FLAG_HEVC_NAMING | RDPGFX_CAPS_FLAG_HEVC_10BIT |
+	        RDPGFX_CAPS_FLAG_HEVC_CHROMA_NAMED);
+	add_classic(&all, TRUE, TRUE);
+	add(&all, RDPGFX_CAPVERSION_FRDP_1, RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED);
+	add_hevc(&all, TRUE);
+	CHECK(shadow_gfx_choose_next(&server, all.sets, all.count, 0, &choice));
+	CHECK((choice.caps.version == RDPGFX_CAPVERSION_115) && choice.use.hevc);
+
+	UINT32 broken = FREERDP_CODEC_HEVC_I444;
+	CHECK(shadow_gfx_choose_next(&server, all.sets, all.count, broken, &choice));
+	CHECK((choice.caps.version == RDPGFX_CAPVERSION_FRDP_1) && choice.use.av1 && !choice.use.hevc);
+
+	broken |= FREERDP_CODEC_AV1_I444;
+	CHECK(shadow_gfx_choose_next(&server, all.sets, all.count, broken, &choice));
+	CHECK((choice.caps.version >= RDPGFX_CAPVERSION_10) && !choice.use.av1 && !choice.use.hevc);
+	CHECK(((choice.caps.flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0) && choice.use.avc444);
+
+	broken |= FREERDP_CODEC_AVC444;
+	CHECK(!shadow_gfx_choose_next(&server, all.sets, all.count, broken, &choice));
+
+	/* what the server's settings switched off does not come back this way */
+	server.ceiling.av1 = FALSE;
+	CHECK(shadow_gfx_choose_next(&server, all.sets, all.count, FREERDP_CODEC_HEVC_I420, &choice));
+	CHECK(!choice.use.av1 && (choice.caps.version != RDPGFX_CAPVERSION_FRDP_1));
+#endif
+	return TRUE;
+}
+
 static BOOL test_switches(void)
 {
 	BOOL rc = FALSE;
@@ -301,7 +358,7 @@ int TestShadowGfxChoice(int argc, char* argv[])
 	WINPR_UNUSED(argc);
 	WINPR_UNUSED(argv);
 
-	if (!test_switches() || !test_h264())
+	if (!test_switches() || !test_h264() || !test_next())
 		return -1;
 #if defined(WITH_GFX_AZURE)
 	if (!test_hevc())

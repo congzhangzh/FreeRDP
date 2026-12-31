@@ -1787,6 +1787,11 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 	if (!shadow_client_gfx_server(client, &gfx))
 		return ERROR_INTERNAL_ERROR;
 
+	client->encoder->advertisedCount =
+	    MIN(capsAdvertise->capsSetCount, (UINT32)ARRAYSIZE(client->encoder->advertised));
+	for (UINT32 x = 0; x < client->encoder->advertisedCount; x++)
+		client->encoder->advertised[x] = capsAdvertise->capsSets[x];
+
 	SHADOW_GFX_CHOICE choice = WINPR_C_ARRAY_INIT;
 	const UINT rc =
 	    shadow_gfx_choose(&gfx, capsAdvertise->capsSets, capsAdvertise->capsSetCount, &choice);
@@ -1879,6 +1884,8 @@ static UINT shadow_client_gfx_frame_command(rdpShadowClient* client,
 	const UINT64 start = winpr_GetTickCount64NS();
 	const UINT error = shadow_client_gfx_frame_command_send(client, cmd, cmdstart, cmdend);
 	encoder->gfxSendNs += winpr_GetTickCount64NS() - start;
+	if (error != CHANNEL_RC_OK)
+		encoder->gfxSendFailed = TRUE;
 	return error;
 }
 
@@ -4170,8 +4177,16 @@ static BOOL shadow_client_change_open(void* arg, const char** why)
 	SHADOW_GFX_SERVER gfx = WINPR_C_ARRAY_INIT;
 	SHADOW_GFX_CHOICE choice = WINPR_C_ARRAY_INIT;
 	*why = nullptr;
-	if (!shadow_client_gfx_server(client, &gfx) ||
-	    (shadow_gfx_choose(&gfx, sets, wish->count, &choice) != CHANNEL_RC_OK))
+	if (!shadow_client_gfx_server(client, &gfx))
+		return FALSE;
+	/* a codec that broke in this session is taken again only when the user names it */
+	const UINT32 broken = (wish->codec == ASTATS_CODEC_AUTO) ? client->encoder->brokenForms : 0;
+	if (broken != 0)
+	{
+		if (!shadow_gfx_choose_next(&gfx, sets, wish->count, broken, &choice))
+			return FALSE;
+	}
+	else if (shadow_gfx_choose(&gfx, sets, wish->count, &choice) != CHANNEL_RC_OK)
 		return FALSE;
 	if (choice.refusal)
 	{
@@ -4258,6 +4273,8 @@ static void shadow_client_change_answer(void* arg, BYTE result, BYTE confirms, c
 	rdpShadowEncoder* encoder = client->encoder;
 	const UINT32 number = encoder->wish.number;
 	encoder->wish.number = 0;
+	if (result == ASTATS_CODEC_DONE)
+		encoder->codecChosen = TRUE;
 	/* new contexts count their pictures from 0: the next look names the one in use */
 	memset(encoder->encoderNamed.frames, 0, sizeof(encoder->encoderNamed.frames));
 #if defined(CHANNEL_ASTATS_SERVER)
@@ -4272,18 +4289,11 @@ static void shadow_client_change_answer(void* arg, BYTE result, BYTE confirms, c
 	          text ? ": " : "", text ? text : "");
 }
 
-/* the client's wish, with the whole of this frame's copy: its new surfaces are empty.
- * @param sent whether that picture went out; else the frame is still to be sent
- * @return FALSE when the client gets no picture any more */
+/* the steps with the whole of this frame's copy: the new surfaces are empty */
 WINPR_ATTR_NODISCARD
-static BOOL shadow_client_change_codec(rdpShadowClient* client, const SHADOW_GFX_PICTURE* frame,
-                                       BOOL* sent)
+static BOOL shadow_client_change_run(rdpShadowClient* client, const SHADOW_GFX_PICTURE* frame,
+                                     BOOL (*run)(SHADOW_CODEC_CHANGE* change, BOOL* out), BOOL* out)
 {
-	static const SHADOW_CODEC_SWITCH_STEPS steps = { .open = shadow_client_change_open,
-		                                             .confirm = shadow_client_change_confirm,
-		                                             .picture = shadow_client_change_picture,
-		                                             .done = shadow_client_change_done,
-		                                             .answer = shadow_client_change_answer };
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(frame);
 	const rdpShadowServer* server = client->server;
@@ -4308,10 +4318,131 @@ static BOOL shadow_client_change_codec(rdpShadowClient* client, const SHADOW_GFX
 		whole.nWidth = all.right - all.left;
 		whole.nHeight = all.bottom - all.top;
 		SHADOW_CODEC_CHANGE change = { .client = client, .picture = &whole };
-		rc = shadow_codec_switch(&steps, &change, sent);
+		rc = run(&change, out);
 	}
 	region16_uninit(&region);
 	return rc;
+}
+
+static BOOL shadow_client_change_switch(SHADOW_CODEC_CHANGE* change, BOOL* sent)
+{
+	static const SHADOW_CODEC_SWITCH_STEPS steps = { .open = shadow_client_change_open,
+		                                             .confirm = shadow_client_change_confirm,
+		                                             .picture = shadow_client_change_picture,
+		                                             .done = shadow_client_change_done,
+		                                             .answer = shadow_client_change_answer };
+	return shadow_codec_switch(&steps, change, sent);
+}
+
+/* the client's wish.
+ * @param sent whether that picture went out; else the frame is still to be sent
+ * @return FALSE when the client gets no picture any more */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_change_codec(rdpShadowClient* client, const SHADOW_GFX_PICTURE* frame,
+                                       BOOL* sent)
+{
+	return shadow_client_change_run(client, frame, shadow_client_change_switch, sent);
+}
+
+/* "HEVC 4:4:4 10-bit", of the client's encoder now */
+static void shadow_client_form_name(rdpShadowClient* client, char* name, size_t size)
+{
+	static const char* const names[] = { "no video codec", "H.264", "HEVC", "AV1", "AV2" };
+	BYTE codec = 0;
+	UINT32 chroma = 0;
+	UINT32 bitDepth = 0;
+	rdpShadowEncoder* encoders[SHADOW_GFX_OUTPUTS_MAX] = WINPR_C_ARRAY_INIT;
+	if ((shadow_client_codecs(client, encoders) == 0) ||
+	    !shadow_encoder_form(encoders[0], shadow_client_video_codec(client), &codec, &chroma,
+	                         &bitDepth) ||
+	    (codec >= ARRAYSIZE(names)))
+		(void)_snprintf(name, size, "%s", names[0]);
+	else
+		(void)_snprintf(name, size, "%s %s %" PRIu32 "-bit", names[codec],
+		                (chroma == 444) ? "4:4:4" : "4:2:0", bitDepth);
+}
+
+static BOOL shadow_client_fall_next(void* arg)
+{
+	SHADOW_CODEC_CHANGE* change = arg;
+	WINPR_ASSERT(change);
+	rdpShadowClient* client = change->client;
+	rdpShadowEncoder* encoder = client->encoder;
+	SHADOW_GFX_SERVER gfx = WINPR_C_ARRAY_INIT;
+	if (!shadow_client_gfx_server(client, &gfx))
+		return FALSE;
+	change->count = shadow_client_codecs(client, change->codecs);
+
+	while (TRUE)
+	{
+		const UINT32 inUse = shadow_client_video_codec(client);
+		if (inUse == 0)
+			return FALSE;
+		char name[64] = WINPR_C_ARRAY_INIT;
+		shadow_client_form_name(client, name, sizeof(name));
+		encoder->brokenForms |= shadow_gfx_codec_forms(inUse);
+
+		SHADOW_GFX_CHOICE choice = WINPR_C_ARRAY_INIT;
+		if (!shadow_gfx_choose_next(&gfx, encoder->advertised, encoder->advertisedCount,
+		                            encoder->brokenForms, &choice) ||
+		    !shadow_gfx_switches_set(client->context.settings, &choice.use))
+		{
+			WLog_WARN(TAG, "the client's %s encoder failed, no other codec is left for it", name);
+			return FALSE;
+		}
+		/* there is no way back to them: freed before the next ones open */
+		for (size_t x = 0; x < change->count; x++)
+		{
+			shadow_encoder_park(change->codecs[x]);
+			shadow_encoder_drop_parked(change->codecs[x]);
+		}
+		client->confirmedCaps = choice.caps;
+		client->hevcFlags = choice.hevcFlags;
+
+		const UINT32 flags = shadow_client_video_codec(client);
+		BOOL ok = flags != 0;
+		for (size_t x = 0; ok && (x < change->count); x++)
+			ok = shadow_encoder_prepare(change->codecs[x], flags) >= 0;
+		char next[64] = WINPR_C_ARRAY_INIT;
+		shadow_client_form_name(client, next, sizeof(next));
+		WLog_WARN(TAG, "the client's %s encoder failed: %s %s", name, next,
+		          ok ? "from here" : "does not open");
+		if (ok)
+			return TRUE;
+	}
+}
+
+static BOOL shadow_client_fall_confirm(void* arg)
+{
+	return shadow_client_change_confirm(arg, FALSE);
+}
+
+static BOOL shadow_client_change_fall(SHADOW_CODEC_CHANGE* change, BOOL* left)
+{
+	static const SHADOW_CODEC_FALL_STEPS steps = { .next = shadow_client_fall_next,
+		                                           .confirm = shadow_client_fall_confirm,
+		                                           .picture = shadow_client_change_picture };
+	return shadow_codec_fall_back(&steps, change, left);
+}
+
+/* no picture came out of the encoder of a client that chose its codec in the session: the next
+ * codec both ends can do. @return FALSE when the client gets no picture any more */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_codec_broke(rdpShadowClient* client, const SHADOW_GFX_PICTURE* frame)
+{
+	WINPR_ASSERT(client);
+	rdpShadowEncoder* encoder = client->encoder;
+	WINPR_ASSERT(encoder);
+	BOOL left = TRUE;
+	const BOOL sent = shadow_client_change_run(client, frame, shadow_client_change_fall, &left);
+	/* as after a change that was wished */
+	encoder->av1LiveKbps = 0;
+	encoder->av2LiveKbps = 0;
+	memset(encoder->encoderNamed.frames, 0, sizeof(encoder->encoderNamed.frames));
+	if (!left)
+		shadow_client_refuse(client, "the server's encoder failed and no other codec is left that "
+		                             "both ends can do");
+	return sent;
 }
 
 /* reads the client's wish for another codec, colour or depth, and has a whole picture made for it;
@@ -4398,6 +4529,9 @@ static BOOL shadow_client_send_copy(rdpShadowClient* client, SHADOW_GFX_STATUS* 
 					return TRUE;
 			}
 			ret = shadow_client_send_gfx_picture(client, &picture);
+			if (!ret && client->encoder && client->encoder->codecChosen &&
+			    !client->encoder->gfxSendFailed)
+				ret = shadow_client_codec_broke(client, &picture);
 		}
 		else
 		{

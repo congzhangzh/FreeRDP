@@ -271,6 +271,30 @@ static BOOL run(test_client* client)
 	CHECK(order_of(client) == own);
 	CHECK(!freerdp_settings_get_bool(context->settings, FreeRDP_GfxCodecStrict));
 
+	/* the server's encoder broke while the wish was on its way: a confirm more than the wish's,
+	 * and the answer decides what a reconnect asks for */
+	CHECK(choose(client, &named));
+	confirm(client);
+	confirm(client);
+	CHECK(order_of(client) == own);
+	answer(client, ASTATS_CODEC_DONE, 1, "");
+	CHECK(ended(client, ASTATS_CODEC_DONE, &named));
+	CHECK(order_of(client) == namedOrder);
+	CHECK(choose(client, &automatic));
+	confirm(client);
+	answer(client, ASTATS_CODEC_CANT, 0, "no encoder");
+	CHECK(ended(client, ASTATS_CODEC_CANT, &named));
+	CHECK(order_of(client) == namedOrder);
+
+	/* the server took another codec by itself, no wish on its way: the choice stays the user's */
+	confirm(client);
+	CHECK(ended(client, ASTATS_CODEC_CANT, &named));
+	CHECK(order_of(client) == namedOrder);
+	CHECK(choose(client, &automatic));
+	confirm(client);
+	answer(client, ASTATS_CODEC_DONE, 1, "");
+	CHECK(ended(client, ASTATS_CODEC_DONE, &automatic));
+
 	/* not sent: the next one can be made */
 	s_wishResult = ERROR_NOT_CONNECTED;
 	CHECK(freerdp_client_codec_choose(context, &named) == ERROR_NOT_CONNECTED);

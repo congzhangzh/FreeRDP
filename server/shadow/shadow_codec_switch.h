@@ -53,6 +53,24 @@ extern "C"
 	WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL
 	shadow_codec_switch(const SHADOW_CODEC_SWITCH_STEPS* steps, void* arg, BOOL* sent);
 
+	/** The steps after the encoder in use broke, on the client's thread */
+	typedef struct
+	{
+		/** frees the encoders of the form in use, never to take that codec again by itself, and
+		 *  opens those of the next one both ends can do; FALSE when none is left */
+		BOOL (*next)(void* arg);
+		/** tells the client the form of the next pictures; FALSE: the connection is gone */
+		BOOL (*confirm)(void* arg);
+		/** sends the whole picture in that form; TRUE when it went out */
+		BOOL (*picture)(void* arg);
+	} SHADOW_CODEC_FALL_STEPS;
+
+	/** Goes on in the next form that works.
+	 *  @param left FALSE when there is none
+	 *  @return TRUE when a whole picture went out in one of them */
+	WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL
+	shadow_codec_fall_back(const SHADOW_CODEC_FALL_STEPS* steps, void* arg, BOOL* left);
+
 	/** whether what the encoder makes is what the client asked for; chroma and bitDepth 0 in the
 	 *  wish are open. A wish is never answered with another form. */
 	WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL shadow_codec_wish_met(const ASTATS_CODEC_WISH* wish,

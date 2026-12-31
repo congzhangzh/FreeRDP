@@ -130,6 +130,68 @@ static BOOL test_steps(void)
 	return TRUE;
 }
 
+typedef struct
+{
+	int codecs; /* that are left */
+	int works;  /* the round whose picture goes out, 0: none */
+	int gone;   /* the round that finds the connection gone, 0: none */
+	int round;
+	char did[64];
+} fall_t;
+
+static void fall_step(fall_t* f, char c)
+{
+	const size_t n = strlen(f->did);
+	if (n + 1 < sizeof(f->did))
+		f->did[n] = c;
+}
+
+static BOOL fall_next(void* arg)
+{
+	fall_t* f = arg;
+	fall_step(f, 'n');
+	f->round++;
+	return f->round <= f->codecs;
+}
+
+static BOOL fall_confirm(void* arg)
+{
+	fall_t* f = arg;
+	fall_step(f, 'c');
+	return f->round != f->gone;
+}
+
+static BOOL fall_picture(void* arg)
+{
+	fall_t* f = arg;
+	fall_step(f, 'p');
+	return f->round == f->works;
+}
+
+static BOOL test_fall_back(void)
+{
+	static const SHADOW_CODEC_FALL_STEPS fall = { fall_next, fall_confirm, fall_picture };
+	BOOL left = FALSE;
+
+	fall_t first = { .codecs = 3, .works = 1 };
+	CHECK(shadow_codec_fall_back(&fall, &first, &left) && left);
+	CHECK(strcmp(first.did, "ncp") == 0);
+
+	/* the next one is broken too: the one after it, never round in a circle */
+	fall_t second = { .codecs = 3, .works = 2 };
+	CHECK(shadow_codec_fall_back(&fall, &second, &left) && left);
+	CHECK(strcmp(second.did, "ncpncp") == 0);
+	fall_t none = { .codecs = 2 };
+	CHECK(!shadow_codec_fall_back(&fall, &none, &left) && !left);
+	CHECK(strcmp(none.did, "ncpncpn") == 0);
+
+	/* the connection goes: that is not "none left" */
+	fall_t gone = { .codecs = 3, .works = 2, .gone = 1 };
+	CHECK(!shadow_codec_fall_back(&fall, &gone, &left) && left);
+	CHECK(strcmp(gone.did, "nc") == 0);
+	return TRUE;
+}
+
 static BOOL test_wish(void)
 {
 	const ASTATS_CODEC_WISH any = { .codec = ASTATS_CODEC_AUTO };
@@ -148,5 +210,5 @@ static BOOL test_wish(void)
 
 int TestShadowCodecSwitch(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
-	return (test_steps() && test_wish()) ? 0 : -1;
+	return (test_steps() && test_fall_back() && test_wish()) ? 0 : -1;
 }

@@ -95,6 +95,18 @@ extern "C"
 	                                                          UINT32 count,
 	                                                          SHADOW_GFX_CHOICE* choice);
 
+	/** Every form (FREERDP_CODEC_*) of the video codecs in forms: an encoder that broke in one form
+	 *  is not trusted with another one */
+	WINPR_ATTR_NODISCARD FREERDP_LOCAL UINT32 shadow_gfx_codec_forms(UINT32 forms);
+
+	/** Chooses again from a client's advertise when its encoder broke in the session: as
+	 *  shadow_gfx_choose, without the codecs of broken (FREERDP_CODEC_*).
+	 *  @return FALSE when no video codec is left that both ends can do */
+	WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL shadow_gfx_choose_next(const SHADOW_GFX_SERVER* server,
+	                                                               const RDPGFX_CAPSET* sets,
+	                                                               UINT32 count, UINT32 broken,
+	                                                               SHADOW_GFX_CHOICE* choice);
+
 #ifdef __cplusplus
 }
 #endif
