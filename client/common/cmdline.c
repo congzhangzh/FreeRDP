@@ -2756,6 +2756,17 @@ static int prepare_default_settings(rdpSettings* settings, COMMAND_LINE_ARGUMENT
 	if (!codecNamed && !freerdp_client_gfx_set_default_order(settings))
 		return -1;
 
+	/* that order offers HEVC in 4:2:0; a caller that knows both sides do 4:4:4 well adds it.
+	 * It names nothing: every other form stays on offer and the strict check stays off */
+	if (!codecNamed)
+	{
+		const COMMAND_LINE_ARGUMENT_A* more = CommandLineFindArgumentA(args, "gfx-hevc444");
+		if (more && ((more->Flags & COMMAND_LINE_ARGUMENT_PRESENT) != 0) && more->Value &&
+		    freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC) &&
+		    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444, TRUE))
+			return -1;
+	}
+
 	/* What the user names in /gfx (a codec, its chroma, its bit depth) is what the session gets,
 	 * or it ends with the reason (Boss Cong, 2026-12-02: "once specified, no fallback"). Two ways
 	 * only: name a codec, kept; or name none (a bare /gfx, the clients' default order), and the
@@ -6158,6 +6169,10 @@ static int parse_command_line(rdpSettings* settings, const COMMAND_LINE_ARGUMENT
 			/* applied before the other options: see prepare_default_settings */
 		}
 		CommandLineSwitchCase(arg, "gfx-codec-strict")
+		{
+			/* applied before the other options: see prepare_default_settings */
+		}
+		CommandLineSwitchCase(arg, "gfx-hevc444")
 		{
 			/* applied before the other options: see prepare_default_settings */
 		}

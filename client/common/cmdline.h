@@ -264,6 +264,9 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	{ "gfx-codec-strict", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "Ends the session rather than accept another video codec than the one /gfx names (codec, "
 	  "chroma, bit depth). Leave the codec out to let the server choose." },
+	{ "gfx-hevc444", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
+	  "Offers HEVC 4:4:4 too (sharp coloured text) when no codec is named. The server still "
+	  "chooses." },
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "gfx-h264", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
 	  "[[AVC420|AVC444],mask:<value>]", BoolValueTrue, nullptr, -1, nullptr,

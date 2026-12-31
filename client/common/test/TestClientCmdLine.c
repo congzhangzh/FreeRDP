@@ -512,6 +512,31 @@ static BOOL check_strict_none(rdpSettings* settings)
 	return check_strict(settings, FALSE, 0);
 }
 
+#if defined(WITH_GFX_AZURE) && defined(WITH_GFX_CLIENT_ORDER_DEFAULT)
+/* +gfx-hevc444: the default order with HEVC 4:4:4 beside it, nothing named, not strict */
+static BOOL check_offers_hevc444(rdpSettings* settings)
+{
+	return check_strict(settings, FALSE, 0) &&
+	       ((freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecOrder) & 0x0F) ==
+	        RDPGFX_CODEC_ORDER_HEVC) &&
+	       freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC) &&
+	       freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
+}
+
+static BOOL check_offers_no_hevc444(rdpSettings* settings)
+{
+	return check_strict(settings, FALSE, 0) &&
+	       !freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
+}
+
+/* a codec the user named stays as named */
+static BOOL check_named_i420_keeps(rdpSettings* settings)
+{
+	return check_strict(settings, TRUE, 1u << RDPGFX_CODEC_ORDER_HEVC) &&
+	       !freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC444);
+}
+#endif
+
 #if defined(WITH_GFX_H264)
 static BOOL check_strict_avc420(rdpSettings* settings)
 {
@@ -2105,6 +2130,28 @@ static const test tests[] = {
 	  { "testfreerdp", "/gfx:HEVC:i420,AV1,AVC420", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #endif
+#endif
+#if defined(WITH_GFX_AZURE) && defined(WITH_GFX_CLIENT_ORDER_DEFAULT)
+	{ 0,
+	  check_offers_hevc444,
+	  { "testfreerdp", "+gfx-hevc444", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_offers_hevc444,
+	  { "testfreerdp", "/gfx", "+gfx-hevc444", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_offers_no_hevc444,
+	  { "testfreerdp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_offers_no_hevc444,
+	  { "testfreerdp", "-gfx-hevc444", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_named_i420_keeps,
+	  { "testfreerdp", "/gfx:HEVC:i420", "+gfx-hevc444", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
 #endif
 	{ 0,
 	  check_strict_none,
