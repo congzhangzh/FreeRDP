@@ -1446,6 +1446,7 @@ static int desktop_connect(const Config* cfg, const char* peer, const struct pas
 static void handle(const Config* cfg, int client, const char* peer, int ctl)
 {
 	const struct timeval tv = { .tv_sec = CR_TIMEOUT_S };
+	(void)sesman_tcp_nodelay(client);
 	(void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	keep_alive(client);
 	/* the client's connection sends the picture: its congestion control is set here, as root,

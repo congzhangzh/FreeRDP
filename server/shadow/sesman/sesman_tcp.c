@@ -49,3 +49,14 @@ bool sesman_tcp_cc_set(int fd, const char* want, char* got, size_t size)
 	got[(len < size) ? len : size - 1] = '\0';
 	return true;
 }
+
+bool sesman_tcp_nodelay(int fd)
+{
+	const int on = 1;
+	int domain = AF_UNSPEC;
+	socklen_t len = sizeof(domain);
+	if ((getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) != 0) ||
+	    ((domain != AF_INET) && (domain != AF_INET6)))
+		return false;
+	return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on)) == 0;
+}

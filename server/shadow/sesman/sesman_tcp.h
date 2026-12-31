@@ -45,6 +45,13 @@ extern "C"
 	 *  writes the one the socket uses afterwards to got; false only when that cannot be read */
 	bool sesman_tcp_cc_set(int fd, const char* want, char* got, size_t size);
 
+	/** @brief small messages go out at once. The kernel else holds one back until the message
+	 *  before it is acknowledged, which the other side may delay by 40 ms: the server's bandwidth
+	 *  measurement at connect then counts that wait, 5 Mbit/s on any line. FreeRDP sets this on
+	 *  its own socket, but behind the session manager that is the local one.
+	 *  @return false for a socket that is not TCP (--socket): it has no such delay */
+	bool sesman_tcp_nodelay(int fd);
+
 #ifdef __cplusplus
 }
 #endif

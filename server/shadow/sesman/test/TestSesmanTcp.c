@@ -19,6 +19,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -97,6 +98,24 @@ int TestSesmanTcp(int argc, char* argv[])
 
 	/* a too small buffer is refused, not overrun */
 	ok &= expect(!sesman_tcp_cc_set(fd, "system", got, 0), "size 0");
+
+	/* small messages go out at once; the kernel's own choice is to hold them back */
+	int on = -1;
+	socklen_t len = sizeof(on);
+	ok &= expect((getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, &len) == 0) && (on == 0),
+	             "held back before");
+	ok &= expect(sesman_tcp_nodelay(fd), "no delay on TCP");
+	ok &= expect((getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, &len) == 0) && (on != 0),
+	             "at once after");
+
+	/* --socket: a local socket has no such delay, and is no error */
+	int local[2] = { -1, -1 };
+	ok &= expect(socketpair(AF_UNIX, SOCK_STREAM, 0, local) == 0, "a local socket");
+	ok &= expect(!sesman_tcp_nodelay(local[0]), "not on a local socket");
+	ok &= expect((write(local[0], "x", 1) == 1) && (read(local[1], got, 1) == 1),
+	             "the local socket still works");
+	close(local[0]);
+	close(local[1]);
 
 	close(fd);
 	close(cfd);
