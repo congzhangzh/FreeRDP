@@ -30,6 +30,8 @@
  * (FREERDP_SHADOW_GFX_QUEUE_MS, 1 s by default): the queue stays short, so sound and input that
  * share the connection do not wait behind it. The delivery rate is the client's own: the bytes
  * of the frames it acknowledged per second, so it holds for every transport, a relayed one too.
+ * It is the line's rate only while the line was the limit (every acknowledgement of the sample came
+ * behind a queue). A sample made while the server had little to send may raise it, never lower it.
  * The client thread alone reads and writes it. */
 
 #define SHADOW_GFX_BYTES_RING 64u    /* > SHADOW_GFX_WINDOW_MAX: no frame in flight drops out */
@@ -42,6 +44,9 @@
 /* the queue: an acknowledgement this much later than the lowest delay of the last minutes (and at
  * least twice it), or later than the budget */
 #define SHADOW_GFX_BYTES_QUEUE_EXTRA_MS 100u
+/* so much on the way is a queue whatever the rate known; less only when that rate explains the
+ * wait: a few KB that come late (a lost packet, a busy client) say nothing about the line */
+#define SHADOW_GFX_BYTES_QUEUE_MIN 16000u
 
 typedef struct
 {
@@ -60,6 +65,7 @@ typedef struct
 	 * clock starts at a send that finds nothing in flight, so an idle link counts no time */
 	UINT64 ckptNs; /* 0: idle */
 	UINT64 ckptBytes;
+	BOOL ckptIdle; /* an acknowledgement since ckptNs came without a queue: the line had room */
 	UINT64 sampleNs[SHADOW_GFX_BYTES_SAMPLES];
 	UINT64 sampleRate[SHADOW_GFX_BYTES_SAMPLES]; /* bytes per second */
 	UINT32 sampleNext;
@@ -90,12 +96,14 @@ extern "C"
 	                                                                 UINT32 frameId);
 
 	/** an acknowledgement covers its frame and every frame before it (some clients skip
-	 *  acknowledgements); delayNs: its frame's send to acknowledgement, 0 when unknown */
-	FREERDP_LOCAL void shadow_gfx_bytes_acked(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT64 tickNs,
+	 *  acknowledgements); delayNs: its frame's send to acknowledgement, 0 when unknown.
+	 *  @return TRUE when the line was full for the last second or so: shadow_gfx_bytes_rate() is
+	 *  what it carries now */
+	FREERDP_LOCAL BOOL shadow_gfx_bytes_acked(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT64 tickNs,
 	                                          UINT64 delayNs);
 
-	/** bytes per second the client acknowledged: the best sample of the 10 s before the last
-	 *  one; else the connection's measure; 0: unknown */
+	/** bytes per second the line carries: the best sample of the 10 s before the last one that
+	 *  counted; else the connection's measure; 0: unknown */
 	WINPR_ATTR_NODISCARD FREERDP_LOCAL UINT64 shadow_gfx_bytes_rate(const SHADOW_GFX_BYTES* b);
 
 	/** whether a queue was seen in the last SHADOW_GFX_BYTES_HOLD_MS (or no frame was

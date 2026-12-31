@@ -215,6 +215,18 @@ static void test_capacity(void)
 	/* the hold long ago: the measured rate again */
 	check("slow, held long ago: the measured rate",
 	      shadow_quality_capacity(&q, t + 600 * SEC) == 22500);
+	/* a bad measure at the connection, one large frame, then typing for minutes (no samples): the
+	 * line is as fast as it was */
+	shadow_quality_init(&q, 500);
+	shadow_quality_start_rate(&q, 50000);
+	shadow_quality_base_rtt(&q, 222 * MS);
+	shadow_quality_acked(&q, 140000, 362 * MS, t);
+	check("fast after minutes of typing", shadow_quality_capacity(&q, t + 300 * SEC) == 1000000);
+	/* the pacer saw the line full at far less: the line fell */
+	shadow_quality_paced_rate(&q, 25000, t + 301 * SEC);
+	shadow_quality_held(&q, t + 301 * SEC);
+	check("a line that fell", shadow_quality_capacity(&q, t + 301 * SEC) == 25000);
+
 	/* round trip unknown: the whole delay counts, still a lower bound */
 	shadow_quality_init(&q, 500);
 	shadow_quality_acked(&q, 177000, 40 * MS, t);

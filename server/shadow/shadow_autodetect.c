@@ -186,8 +186,19 @@ static BOOL shadow_autodetect_send_bandwidth_burst(ShadowAutoDetect* ad, rdpAuto
 	return autodetect->RTTMeasureRequest(autodetect, RDP_TRANSPORT_TCP, ad->behindSequenceNumber);
 }
 
-/* the start rates of the picture */
-static void shadow_autodetect_set_bandwidth(ShadowAutoDetect* ad, UINT32 bytes, UINT64 tookMs)
+/* The burst's time on the line: a new connection may send 10 packets or so, and the rest of the
+ * burst waits up to two round trips for the window to open. 32800 bytes took 655 ms where one takes
+ * 222 ms and the line carries 9 Mbit/s. A third of the time at least is the line's. */
+static UINT64 shadow_autodetect_wire_ms(const ShadowAutoDetect* ad, UINT64 tookMs)
+{
+	const UINT64 waitMs = 2 * ad->baseRttUs / 1000;
+	return MAX((tookMs > waitMs) ? tookMs - waitMs : 0, tookMs / 3);
+}
+
+/* wireMs: the part of tookMs the line itself took, for the start rates of the picture; the measure
+ * the client is told stays bytes over tookMs */
+static void shadow_autodetect_set_bandwidth(ShadowAutoDetect* ad, UINT32 bytes, UINT64 tookMs,
+                                            UINT64 wireMs)
 {
 	WINPR_ASSERT(ad);
 
@@ -195,15 +206,20 @@ static void shadow_autodetect_set_bandwidth(ShadowAutoDetect* ad, UINT32 bytes, 
 	 * as 1 ms, so the bandwidth is then at least the value shown (262 Mbit/s for 32 KiB) */
 	const UINT64 kbps = (8ull * bytes) / MAX(tookMs, 1);
 	ad->bandwidthKbps = (UINT32)MIN(MAX(kbps, 1), UINT32_MAX);
+	const UINT32 startKbps = (UINT32)MIN(MAX((8ull * bytes) / MAX(wireMs, 1), 1), UINT32_MAX);
 	ad->bandwidthDone = TRUE;
 	ad->bandwidthGuess = FALSE;
 	if (ad->client->encoder)
 	{
-		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, ad->bandwidthKbps);
-		shadow_quality_start_rate(&ad->client->encoder->quality, 1000ull * ad->bandwidthKbps / 8u);
+		shadow_gfx_bytes_start_rate(&ad->client->encoder->bytes, startKbps);
+		shadow_quality_start_rate(&ad->client->encoder->quality, 1000ull * startKbps / 8u);
+		shadow_quality_measured_rate(&ad->client->encoder->quality,
+		                             1000ull * ad->bandwidthKbps / 8u);
 	}
-	WLog_INFO(TAG, "bandwidth %" PRIu32 " kbit/s (%" PRIu32 " bytes in %" PRIu64 " ms)",
-	          ad->bandwidthKbps, bytes, tookMs);
+	WLog_INFO(TAG,
+	          "bandwidth %" PRIu32 " kbit/s (%" PRIu32 " bytes in %" PRIu64
+	          " ms), the picture starts with %" PRIu32 " kbit/s",
+	          ad->bandwidthKbps, bytes, tookMs, startKbps);
 }
 
 static BOOL shadow_autodetect_send_result(ShadowAutoDetect* ad, rdpAutoDetect* autodetect)
@@ -271,10 +287,10 @@ static BOOL shadow_autodetect_rtt_response(rdpAutoDetect* autodetect,
 			return TRUE; /* the client measured the burst itself */
 		/* the burst's time on the link: beyond the network's round trip */
 		const UINT64 took = (winpr_GetTickCount64NS() - ad->behindSentNs) / 1000;
-		const UINT64 base = MIN(took, ad->baseRttUs);
+		const UINT64 burstMs = (took - MIN(took, ad->baseRttUs)) / 1000;
 		shadow_autodetect_set_bandwidth(
-		    ad, (SHADOW_AUTODETECT_BW_PAYLOADS + 1) * SHADOW_AUTODETECT_BW_PAYLOAD_SIZE,
-		    (took - base) / 1000);
+		    ad, (SHADOW_AUTODETECT_BW_PAYLOADS + 1) * SHADOW_AUTODETECT_BW_PAYLOAD_SIZE, burstMs,
+		    shadow_autodetect_wire_ms(ad, burstMs));
 		return TRUE;
 	}
 	if (!ad->rttPending || (sequenceNumber != ad->rttSequenceNumber))
@@ -320,7 +336,8 @@ static BOOL shadow_autodetect_bandwidth_results(rdpAutoDetect* autodetect,
 	if (!ad || (responseType != RDP_BW_RESULTS_RESPONSE_TYPE_CONNECTTIME))
 		return TRUE;
 
-	shadow_autodetect_set_bandwidth(ad, byteCount, timeDelta);
+	shadow_autodetect_set_bandwidth(ad, byteCount, timeDelta,
+	                                shadow_autodetect_wire_ms(ad, timeDelta));
 	return TRUE;
 }
 
@@ -369,7 +386,7 @@ static FREERDP_AUTODETECT_STATE shadow_autodetect_connect_time_give_up(ShadowAut
 	{
 		shadow_autodetect_set_bandwidth(
 		    ad, (SHADOW_AUTODETECT_BW_PAYLOADS + 1) * SHADOW_AUTODETECT_BW_PAYLOAD_SIZE,
-		    now - ad->burstMs);
+		    now - ad->burstMs, now - ad->burstMs);
 		ad->bandwidthGuess = TRUE;
 	}
 	ad->phase = SHADOW_AUTODETECT_PHASE_CONTINUOUS;

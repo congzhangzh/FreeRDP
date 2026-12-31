@@ -491,6 +491,44 @@ fail:
 	return rc;
 }
 
+/* the picture's start rate: a burst's time at the connection is round trips too */
+static BOOL test_start_rate(UINT32 rttMs, UINT32 tookMs, UINT32 measured, UINT32 expected)
+{
+	BOOL rc = FALSE;
+	rdpShadowClient* client = test_connecting();
+	CHECK(client);
+	client->encoder = calloc(1, sizeof(rdpShadowEncoder));
+	CHECK(client->encoder);
+	rdpAutoDetect* autodetect = client->context.autodetect;
+
+	test_now = 1000;
+	CHECK(autodetect->OnConnectTimeAutoDetectBegin(autodetect) == FREERDP_AUTODETECT_STATE_REQUEST);
+	test_now += rttMs;
+	CHECK(autodetect->RTTMeasureResponse(autodetect, RDP_TRANSPORT_TCP, g_sequence));
+	CHECK(autodetect->OnConnectTimeAutoDetectProgress(autodetect) ==
+	      FREERDP_AUTODETECT_STATE_REQUEST);
+	CHECK(autodetect->BandwidthMeasureResults(
+	    autodetect, RDP_TRANSPORT_TCP, 0, RDP_BW_RESULTS_RESPONSE_TYPE_CONNECTTIME, tookMs, 32800));
+	const UINT64 start = shadow_gfx_bytes_rate(&client->encoder->bytes) * 8 / 1000;
+	printf("%" PRIu32 " ms away, the burst took %" PRIu32 " ms: %" PRIu32
+	       " kbit/s, the picture starts with %" PRIu64 "\n",
+	       rttMs, tookMs, test_autodetect_bandwidth(client), start);
+	CHECK(test_autodetect_bandwidth(client) == measured);
+	CHECK(start == expected);
+	CHECK(client->encoder->quality.startRate == 125ull * expected);
+	/* a line that is slower after all is read as slow: down to half of what was measured */
+	shadow_quality_held(&client->encoder->quality, 1000000000ull);
+	shadow_quality_paced_rate(&client->encoder->quality, 1, 1000000000ull);
+	CHECK(shadow_quality_capacity(&client->encoder->quality, 1000000000ull) ==
+	      125ull * measured / 2);
+	rc = TRUE;
+fail:
+	if (client)
+		free(client->encoder);
+	test_free(client);
+	return rc;
+}
+
 int TestShadowAutodetect(int argc, char* argv[])
 {
 	(void)argc;
@@ -509,6 +547,10 @@ int TestShadowAutodetect(int argc, char* argv[])
 		return -7;
 	if (!test_connect_limit(FALSE) || !test_connect_limit(TRUE))
 		return -5;
+	/* a fast line 222 ms away; 190 kbit/s, a little high; a LAN */
+	if (!test_start_rate(222, 655, 400, 1203) || !test_start_rate(180, 1381, 190, 257) ||
+	    !test_start_rate(1, 3, 87466, 262400))
+		return -8;
 	/* 40 kbit/s: longer than the server waits */
 	if (!test_reconnect(6550, 3, 40))
 		return -6;

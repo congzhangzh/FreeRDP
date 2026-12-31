@@ -1651,8 +1651,7 @@ static inline void shadow_client_common_frame_acknowledge(rdpShadowClient* clien
 	/* the frame's bytes before the pacer forgets them: a sample of the link's capacity */
 	shadow_quality_acked(&client->encoder->quality,
 	                     shadow_gfx_bytes_frame(&client->encoder->bytes, frameId), delayNs, ackNs);
-	shadow_gfx_bytes_acked(&client->encoder->bytes, frameId, ackNs, delayNs);
-	if (shadow_gfx_bytes_paced(&client->encoder->bytes, ackNs))
+	if (shadow_gfx_bytes_acked(&client->encoder->bytes, frameId, ackNs, delayNs))
 		shadow_quality_paced_rate(&client->encoder->quality,
 		                          shadow_gfx_bytes_rate(&client->encoder->bytes), ackNs);
 	/* each frame's acknowledgement delay (0: a frame id never sent, or acknowledged twice), for

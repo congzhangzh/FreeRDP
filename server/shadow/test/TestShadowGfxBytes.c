@@ -59,6 +59,77 @@ static int slow_link(void)
 	return ok;
 }
 
+/* 222 ms away on a fast line, 4 KB at a time: "31 kbit/s" is what the user typed, not the line */
+static int typing(void)
+{
+	int ok = 1;
+	SHADOW_GFX_BYTES b;
+	UINT32 id = 0;
+	UINT64 now = 0;
+	shadow_gfx_bytes_init(&b, SHADOW_GFX_BYTES_QUEUE_MS_DEFAULT);
+	shadow_gfx_bytes_start_rate(&b, 400);
+	for (; id < 40; now += 1000 * MS)
+	{
+		shadow_gfx_bytes_sent(&b, ++id, 4000, now);
+		ok &= check("typing says nothing about the line",
+		            !shadow_gfx_bytes_acked(&b, id, now + 227 * MS, 227 * MS));
+	}
+	ok &= check("the start rate stays", shadow_gfx_bytes_rate(&b) == 50000);
+
+	/* a large frame shows more: 200 KB in 400 ms */
+	shadow_gfx_bytes_sent(&b, ++id, 200000, now);
+	(void)shadow_gfx_bytes_acked(&b, id, now + 400 * MS, 400 * MS);
+	ok &= check("a large frame raises it", shadow_gfx_bytes_rate(&b) == 500000);
+
+	/* a minute of typing, two frames on the way, and one acknowledgement 400 ms late */
+	for (UINT32 x = 0; x < 300; x++)
+	{
+		now += 200 * MS;
+		shadow_gfx_bytes_sent(&b, ++id, 4000, now);
+		(void)shadow_gfx_bytes_acked(&b, id - 1, now + 27 * MS, (x == 200) ? 627 * MS : 227 * MS);
+		ok &= check("one late acknowledgement: not paced", !shadow_gfx_bytes_paced(&b, now));
+		ok &= check("the next one may go", shadow_gfx_bytes_may_send(&b, now + 30 * MS));
+	}
+	ok &= check("and the rate stays", shadow_gfx_bytes_rate(&b) == 500000);
+	return ok;
+}
+
+/* small frames that fill a slow line: their queue is seen, whatever their size */
+static int small_queue(void)
+{
+	int ok = 1;
+	SHADOW_GFX_BYTES b;
+	shadow_gfx_bytes_init(&b, SHADOW_GFX_BYTES_QUEUE_MS_DEFAULT);
+	shadow_gfx_bytes_start_rate(&b, 64); /* 8 KB a second */
+	shadow_gfx_bytes_sent(&b, 1, 100, 0);
+	(void)shadow_gfx_bytes_acked(&b, 1, 200 * MS, 200 * MS);
+	for (UINT32 id = 2; id < 6; id++)
+		shadow_gfx_bytes_sent(&b, id, 2000, 200 * MS);
+	(void)shadow_gfx_bytes_acked(&b, 2, 650 * MS, 450 * MS);
+	ok &= check("small frames in a queue: paced", shadow_gfx_bytes_paced(&b, 650 * MS));
+	return ok;
+}
+
+/* 1 MB/s, then 25 KB/s: seen with the first second of a full line, not 10 s later */
+static int fall(void)
+{
+	int ok = 1;
+	SHADOW_GFX_BYTES b;
+	shadow_gfx_bytes_init(&b, SHADOW_GFX_BYTES_QUEUE_MS_DEFAULT);
+	for (UINT32 id = 1; id <= 20; id++)
+	{
+		shadow_gfx_bytes_sent(&b, id, 200000, id * 200 * MS);
+		(void)shadow_gfx_bytes_acked(&b, id, id * 200 * MS + 190 * MS, 190 * MS);
+	}
+	ok &= check("1 MB/s", shadow_gfx_bytes_rate(&b) > 1000000);
+	for (UINT32 id = 21; id < 25; id++)
+		shadow_gfx_bytes_sent(&b, id, 25000, 5000 * MS);
+	ok &= check("a full line", shadow_gfx_bytes_acked(&b, 21, 6000 * MS, 1000 * MS));
+	ok &= check("25 KB/s now", shadow_gfx_bytes_rate(&b) == 25000);
+	ok &= check("paced", shadow_gfx_bytes_paced(&b, 6000 * MS));
+	return ok;
+}
+
 /* a LAN: acknowledgements in a few ms are never a queue, whatever the frame sizes */
 static int lan(void)
 {
@@ -144,6 +215,7 @@ int TestShadowGfxBytes(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	const int ok = slow_link() & lan() & edges() & command_bytes();
+	const int ok =
+	    slow_link() & typing() & small_queue() & fall() & lan() & edges() & command_bytes();
 	return ok ? 0 : -1;
 }

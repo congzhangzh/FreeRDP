@@ -48,6 +48,7 @@ void shadow_gfx_bytes_sent(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT32 bytes, UI
 	{
 		b->ckptNs = tickNs;
 		b->ckptBytes = 0;
+		b->ckptIdle = FALSE;
 	}
 	SHADOW_GFX_BYTES_SLOT* slot = &b->ring[frameId % SHADOW_GFX_BYTES_RING];
 	/* a frame still out in its slot was never acknowledged in 64 frames: its bytes are not
@@ -61,19 +62,37 @@ void shadow_gfx_bytes_sent(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT32 bytes, UI
 	b->lastBytes = bytes;
 }
 
-static void bytes_sample(SHADOW_GFX_BYTES* b, UINT64 tickNs)
+/* TRUE: the line was full, and enough went through it to say what it carries */
+static BOOL bytes_sample(SHADOW_GFX_BYTES* b, UINT64 tickNs)
 {
 	if ((b->ckptNs == 0) || (tickNs <= b->ckptNs))
-		return;
+		return FALSE;
 	const UINT64 span = tickNs - b->ckptNs;
 	const BOOL idle = (b->unacked == 0);
 	if ((span < SHADOW_GFX_BYTES_SAMPLE_NS) && !(idle && (span >= SHADOW_GFX_BYTES_IDLE_SAMPLE_NS)))
-		return;
-	b->sampleNs[b->sampleNext] = tickNs;
-	b->sampleRate[b->sampleNext] = b->ckptBytes * 1000000000ull / span;
-	b->sampleNext = (b->sampleNext + 1) % SHADOW_GFX_BYTES_SAMPLES;
+		return FALSE;
+	const UINT64 rate = b->ckptBytes * 1000000000ull / span;
+	const BOOL full = !b->ckptIdle;
+	/* a line that fell: what it carried before is over */
+	const BOOL sure = full && (b->ckptBytes >= SHADOW_GFX_BYTES_QUEUE_MIN);
+	for (size_t x = 0; sure && (x < SHADOW_GFX_BYTES_SAMPLES); x++)
+	{
+		if (b->sampleRate[x] / 2 > rate)
+			b->sampleNs[x] = 0;
+	}
+	/* The line's rate only when the line was the limit. A server that had little to send (typing:
+	 * 4 KB, then the wait for its acknowledgement) shows what it offered: the line carries that at
+	 * least, so it counts when it is more than what is known, and never makes the rate lower. */
+	if (full || (rate > shadow_gfx_bytes_rate(b)))
+	{
+		b->sampleNs[b->sampleNext] = tickNs;
+		b->sampleRate[b->sampleNext] = rate;
+		b->sampleNext = (b->sampleNext + 1) % SHADOW_GFX_BYTES_SAMPLES;
+	}
+	b->ckptIdle = FALSE;
 	b->ckptNs = idle ? 0 : tickNs;
 	b->ckptBytes = 0;
+	return sure;
 }
 
 UINT32 shadow_gfx_bytes_frame(const SHADOW_GFX_BYTES* b, UINT32 frameId)
@@ -83,30 +102,11 @@ UINT32 shadow_gfx_bytes_frame(const SHADOW_GFX_BYTES* b, UINT32 frameId)
 	return (slot->out && (slot->frameId == frameId)) ? slot->bytes : 0;
 }
 
-void shadow_gfx_bytes_acked(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT64 tickNs, UINT64 delayNs)
+/* the acknowledgement came behind a queue of the server's own data */
+static BOOL bytes_queued(SHADOW_GFX_BYTES* b, UINT64 tickNs, UINT64 delayNs)
 {
-	WINPR_ASSERT(b);
-	UINT64 delivered = 0;
-	for (size_t x = 0; x < SHADOW_GFX_BYTES_RING; x++)
-	{
-		SHADOW_GFX_BYTES_SLOT* slot = &b->ring[x];
-		/* frame ids wrap: "at or before" in serial number arithmetic */
-		if (slot->out && ((INT32)(slot->frameId - frameId) <= 0))
-		{
-			slot->out = FALSE;
-			delivered += slot->bytes;
-		}
-	}
-	b->unacked = (b->unacked >= delivered) ? b->unacked - delivered : 0;
-	b->everAcked = TRUE;
-
-	b->ckptBytes += delivered;
-	bytes_sample(b, tickNs);
-	if ((b->unacked == 0) && (b->ckptNs != 0) && (b->ckptBytes == 0))
-		b->ckptNs = 0; /* nothing out, nothing counted: idle until the next send */
-
 	if (delayNs == 0)
-		return;
+		return FALSE;
 	if ((b->spanStartNs == 0) || (tickNs - b->spanStartNs >= SHADOW_GFX_BYTES_SPAN_NS))
 	{
 		b->prevBaseNs = b->baseNs;
@@ -124,8 +124,41 @@ void shadow_gfx_bytes_acked(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT64 tickNs, 
 	/* or slower than the budget itself: with frames of seconds each even the lowest delay holds
 	 * a queue, and a delay past the budget is what the budget is there to prevent; a LAN's or a
 	 * WAN's acknowledgements (milliseconds to a few hundred) never reach it */
-	if ((delayNs > queued) || (delayNs > 1000000ull * b->queueMs))
+	const BOOL late = (delayNs > queued) || (delayNs > 1000000ull * b->queueMs);
+	/* our own: what is on the way takes half of the wait at least, at the rate known. A few KB that
+	 * come late (a lost packet, a busy client) say nothing about the line; a line that fell far
+	 * below its rate shows with SHADOW_GFX_BYTES_QUEUE_MIN on the way */
+	const UINT64 waitMs = (delayNs - base) / 1000000ull;
+	return late && ((b->unacked >= SHADOW_GFX_BYTES_QUEUE_MIN) ||
+	                (b->unacked * 2000ull >= shadow_gfx_bytes_rate(b) * waitMs));
+}
+
+BOOL shadow_gfx_bytes_acked(SHADOW_GFX_BYTES* b, UINT32 frameId, UINT64 tickNs, UINT64 delayNs)
+{
+	WINPR_ASSERT(b);
+	if (bytes_queued(b, tickNs, delayNs))
 		b->pacedUntilNs = tickNs + SHADOW_GFX_BYTES_HOLD_MS * 1000000ull;
+	else
+		b->ckptIdle = TRUE;
+	UINT64 delivered = 0;
+	for (size_t x = 0; x < SHADOW_GFX_BYTES_RING; x++)
+	{
+		SHADOW_GFX_BYTES_SLOT* slot = &b->ring[x];
+		/* frame ids wrap: "at or before" in serial number arithmetic */
+		if (slot->out && ((INT32)(slot->frameId - frameId) <= 0))
+		{
+			slot->out = FALSE;
+			delivered += slot->bytes;
+		}
+	}
+	b->unacked = (b->unacked >= delivered) ? b->unacked - delivered : 0;
+	b->everAcked = TRUE;
+
+	b->ckptBytes += delivered;
+	const BOOL sure = bytes_sample(b, tickNs);
+	if ((b->unacked == 0) && (b->ckptNs != 0) && (b->ckptBytes == 0))
+		b->ckptNs = 0; /* nothing out, nothing counted: idle until the next send */
+	return sure;
 }
 
 UINT64 shadow_gfx_bytes_rate(const SHADOW_GFX_BYTES* b)

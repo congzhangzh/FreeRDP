@@ -33,9 +33,9 @@
  * 64x64 block (freerdp_hevc_context_set_qp_offsets). The client thread alone uses it.
  *
  * The link's capacity is the best of what it showed: a large frame's bytes over its time beyond
- * the lowest acknowledgement delay, the pacer's delivery rate while it paces, and the connection's
- * measure (autodetect) before either. A fast link shows a high capacity with its first large
- * frame, and then nothing is coarser than before. */
+ * the lowest acknowledgement delay, the pacer's delivery rate while the line is full, and the
+ * connection's measure (autodetect) before either. A fast link shows a high capacity with its first
+ * large frame, and then nothing is coarser than before. */
 
 #define SHADOW_QUALITY_BLOCK 64u
 /* Kvazaar (ultrafast) halves a desktop picture's bytes every 16 QP (TestFreeRDPCodecHevcQpOffsets:
@@ -72,6 +72,7 @@ typedef struct
 {
 	UINT32 frameMs;   /* 0: off */
 	UINT64 startRate; /* bytes per second measured at the connection, 0: none */
+	UINT64 leastRate; /* the capacity is never read below this, 0: none */
 	UINT64 baseRttNs; /* the network's round trip, 0: unknown */
 	UINT64 sampleNs[SHADOW_QUALITY_CAP_SAMPLES];
 	UINT64 sample[SHADOW_QUALITY_CAP_SAMPLES]; /* bytes per second */
@@ -99,6 +100,10 @@ extern "C"
 	/** the link's rate measured at the connection, bytes per second (0: unknown) */
 	FREERDP_LOCAL void shadow_quality_start_rate(SHADOW_QUALITY* q, UINT64 bytesPerSecond);
 
+	/** after shadow_quality_start_rate(), when that one is a guess above what was measured: the
+	 *  measure, half of which is the least the capacity is read as */
+	FREERDP_LOCAL void shadow_quality_measured_rate(SHADOW_QUALITY* q, UINT64 bytesPerSecond);
+
 	/** the network's round trip (the autodetect's lowest RTT), ns: what a frame's acknowledgement
 	 *  delay has beyond its time on the link. Not the lowest acknowledgement delay: when the first
 	 *  frames acknowledged are large that one is seconds, and a large frame would look instant */
@@ -110,7 +115,8 @@ extern "C"
 	FREERDP_LOCAL void shadow_quality_acked(SHADOW_QUALITY* q, UINT32 bytes, UINT64 delayNs,
 	                                        UINT64 tickNs);
 
-	/** the byte pacer's delivery rate while it paces (the link was busy), bytes per second */
+	/** the byte pacer's delivery rate while the line was full (shadow_gfx_bytes_acked), bytes per
+	 *  second: samples of more than twice that are of a line that has fallen since */
 	FREERDP_LOCAL void shadow_quality_paced_rate(SHADOW_QUALITY* q, UINT64 bytesPerSecond,
 	                                             UINT64 tickNs);
 
