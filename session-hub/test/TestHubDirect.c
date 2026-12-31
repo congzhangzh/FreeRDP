@@ -535,7 +535,7 @@ static int keys_make(keys* k)
 int main(void)
 {
 	keys k = { 0 };
-	int rc = keys_make(&k);
+	int rc = (hub_os_start() == 0) ? keys_make(&k) : -1;
 	if (rc == 0)
 		rc = test_offer() | test_opens(&k) | test_no_road(&k) | test_tcp(&k) | test_udp_first(&k) |
 		     test_other_key(&k) | test_stranger(&k);
