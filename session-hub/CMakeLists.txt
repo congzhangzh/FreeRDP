@@ -82,6 +82,12 @@ target_link_libraries(session-hub-line PUBLIC PkgConfig::HUB_NGTCP2 OpenSSL::SSL
 if(WIN32)
   target_compile_definitions(session-hub-line PUBLIC _WIN32_WINNT=0x0A00)
   target_link_libraries(session-hub-line PUBLIC ws2_32 iphlpapi winmm crypt32 bcrypt)
+  # ngtcp2's headers import from a DLL unless NGTCP2_STATICLIB says the library is static
+  foreach(dir ${HUB_NGTCP2_LIBRARY_DIRS})
+    if(EXISTS "${dir}/libngtcp2.a" AND NOT EXISTS "${dir}/libngtcp2.dll.a")
+      target_compile_definitions(session-hub-line PUBLIC NGTCP2_STATICLIB)
+    endif()
+  endforeach()
 endif()
 
 add_executable(freerdp-session-hub freerdp-session-hub.c)
