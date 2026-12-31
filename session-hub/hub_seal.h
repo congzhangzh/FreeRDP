@@ -34,6 +34,8 @@ typedef struct
 	void* user;
 	void (*sealed)(void* user, const uint8_t* data, size_t len); /* for the other helper */
 	void (*plain)(void* user, const uint8_t* data, size_t len);
+	/** may be NULL: both have shown their keys, and no plain byte was handed on yet */
+	void (*greeted)(void* user, const char* fingerprint);
 } hubSealCalls;
 
 typedef enum
@@ -45,6 +47,11 @@ typedef enum
 
 hubSealTls* hub_seal_tls_new(int server, const char* keyFile, const char* certFile, hubMay may,
                              void* user);
+/** For the words between a browser and the hub only: another name in the handshake, so nothing said
+ * in it is worth anything between two devices. */
+void hub_seal_tls_words(hubSealTls* tls);
+/** TLS 1.3's own suites in another order: a browser has no AES in hardware here. */
+void hub_seal_tls_prefer(hubSealTls* tls, const char* suites);
 void hub_seal_tls_free(hubSealTls* tls);
 
 /** The app's side speaks first: its first bytes go out in here. */

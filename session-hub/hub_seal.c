@@ -31,11 +31,14 @@
 #define ASK_ALPN "\x0drdp-hub-key/1"
 /* and one in which the two helpers tell each other where they can be reached (hub_offer.h) */
 #define WAY_ALPN "\x0drdp-hub-way/1"
+/* a browser and the hub: the words, inside its WebTransport session */
+#define WEB_ALPN "\x0drdp-hub-web/1"
 
 struct hubSealTls
 {
 	SSL_CTX* ctx;
 	int server;
+	int words;
 	hubMay may;
 	void* user;
 };
@@ -73,11 +76,13 @@ static int seal_alpn(SSL* ssl, const unsigned char** out, unsigned char* outLen,
                      const unsigned char* in, unsigned int inLen, void* arg)
 {
 	(void)ssl;
-	(void)arg;
+	const hubSealTls* tls = arg;
 	unsigned char* found = NULL;
 	static const unsigned char ours[] = SEAL_ALPN ASK_ALPN WAY_ALPN;
-	if (SSL_select_next_proto(&found, outLen, ours, sizeof(ours) - 1, in, inLen) !=
-	    OPENSSL_NPN_NEGOTIATED)
+	static const unsigned char words[] = WEB_ALPN;
+	if (SSL_select_next_proto(&found, outLen, tls->words ? words : ours,
+	                          tls->words ? sizeof(words) - 1 : sizeof(ours) - 1, in,
+	                          inLen) != OPENSSL_NPN_NEGOTIATED)
 		return SSL_TLSEXT_ERR_ALERT_FATAL;
 	*out = found;
 	return SSL_TLSEXT_ERR_OK;
@@ -109,8 +114,20 @@ hubSealTls* hub_seal_tls_new(int server, const char* keyFile, const char* certFi
 	SSL_CTX_set_verify(tls->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
 	SSL_CTX_set_cert_verify_callback(tls->ctx, seal_verify, tls);
 	if (server)
-		SSL_CTX_set_alpn_select_cb(tls->ctx, seal_alpn, NULL);
+		SSL_CTX_set_alpn_select_cb(tls->ctx, seal_alpn, tls);
 	return tls;
+}
+
+void hub_seal_tls_words(hubSealTls* tls)
+{
+	tls->words = 1;
+	if (!tls->server)
+		(void)SSL_CTX_set_alpn_protos(tls->ctx, (const uint8_t*)WEB_ALPN, sizeof(WEB_ALPN) - 1);
+}
+
+void hub_seal_tls_prefer(hubSealTls* tls, const char* suites)
+{
+	(void)SSL_CTX_set_ciphersuites(tls->ctx, suites);
 }
 
 void hub_seal_tls_free(hubSealTls* tls)
@@ -224,7 +241,11 @@ hubSealState hub_seal_read(hubSeal* seal, const uint8_t* data, size_t len)
 		return HUB_SEAL_BROKEN;
 	int rc = 1;
 	if (!SSL_is_init_finished(seal->ssl))
+	{
 		rc = seal_result(seal, SSL_do_handshake(seal->ssl));
+		if ((rc == 1) && seal->calls.greeted)
+			seal->calls.greeted(seal->calls.user, seal->fingerprint);
+	}
 	while (rc == 1)
 	{
 		uint8_t buf[16384];
