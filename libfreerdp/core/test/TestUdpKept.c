@@ -67,12 +67,13 @@ static BOOL refused(SOCKET client, DWORD ms)
 static BOOL g_used[256];
 static LONG g_made = 0;
 
-static INT64 who(void* custom, const BYTE* ticket)
+static INT64 who(void* custom, const BYTE* ticket, BOOL* comes)
 {
 	WINPR_UNUSED(custom);
 	if ((ticket[1] == 0) || g_used[ticket[2]])
 		return -1;
 	g_used[ticket[2]] = TRUE;
+	*comes = (ticket[1] == 'B');
 	return (ticket[1] == 'a') ? ANN : BOB;
 }
 
@@ -85,7 +86,8 @@ static BOOL make(void* custom, BYTE* ticket)
 }
 
 /* the client's first packet; its last byte says which one it is, and is its ticket's number. whose:
- * 'a' or 'b', 0: a ticket nobody knows; -1: none */
+ * 'a' or 'b', 'B' when the session manager wants a server for bob now, 0: a ticket nobody knows;
+ * -1: none */
 static BOOL come_for(SOCKET client, BYTE which, int whose)
 {
 	BYTE first[SIZE];
@@ -182,6 +184,32 @@ static BOOL run_user(freerdp_udp_listener* listener, SOCKET clients[])
 	TEST(refused(clients[3], 1000));
 	TEST(come_for(clients[4], 57, 'a'));
 	TEST(arrives(pair[0], 57));
+
+	/* a server for bob is to take its place: his packets, a client's first message has two, are
+	 * kept, and he hears no at once when nothing comes of it */
+	TEST(come_for(clients[9], 71, 'B'));
+	TEST(come_for(clients[9], 71, 'B'));
+	TEST(quiet(clients[9]));
+	TEST(quiet((SOCKET)pair[0]));
+	freerdp_udp_listener_set_other_user(listener, ANN, TRUE);
+	TEST(refused(clients[9], 1000));
+
+	/* or it goes: never the old server, his own gets it */
+	TEST(come_for(clients[9], 72, 'B'));
+	TEST(come_for(clients[9], 72, 'B'));
+	TEST(quiet((SOCKET)pair[0]));
+	TEST(ends(listener, pair[0]));
+	freerdp_udp_listener_set_other_user(listener, BOB, FALSE);
+	TEST(come_for(clients[10], 73, 'a'));
+	TEST(refused(clients[10], 1000));
+	TEST(freerdp_udp_socket_pair(pair));
+	TEST(freerdp_udp_listener_set_other(listener, pair[1]));
+	TEST(told(pair[0], 1));
+	TEST(arrives(pair[0], 72));
+	TEST(quiet((SOCKET)pair[0]));
+	freerdp_udp_listener_set_other_user(listener, ANN, TRUE);
+	TEST(come_for(clients[4], 74, 'a'));
+	TEST(arrives(pair[0], 74));
 
 	/* one use: the same ticket from somebody else is none */
 	TEST(come_for(clients[7], 57, 'a'));

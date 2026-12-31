@@ -334,8 +334,11 @@ FREERDP_LOCAL void freerdp_udp_listener_set_other_answer(freerdp_udp_listener* l
 FREERDP_LOCAL void freerdp_udp_listener_keep_other(freerdp_udp_listener* listener, BOOL keep);
 
 /** Whom a client's ticket is for (quicticket.h), -1: it is none. One use: from then on it is none.
+ *  comes, FALSE before: set it when a server for that user is about to take the place of the one
+ *  that waits: then the client's packet is kept until freerdp_udp_listener_set_other_user() says
+ *  who the next one is for.
  *  Runs on the listener's thread with its lock held: must not block or call listener functions. */
-typedef INT64 (*FreeRDP_UdpOtherWhoFn)(void* custom, const BYTE* ticket);
+typedef INT64 (*FreeRDP_UdpOtherWhoFn)(void* custom, const BYTE* ticket, BOOL* comes);
 
 /** Makes a ticket for the user whose server serves the relay; \b FALSE: none. Runs on the relay
  *  thread, without the listener's lock. Must not block. */
@@ -349,7 +352,8 @@ FREERDP_LOCAL void freerdp_udp_listener_set_other_tickets(freerdp_udp_listener* 
 
 /** For whom the next relay's server will be, or the relay's server waits: a new client whose first
  *  packet has no ticket for this user is neither kept nor, when \p waits, handed to the relay; it
- *  gets freerdp_udp_listener_set_other_answer()'s answer at once. Whoever is in stays. Set it
+ *  gets freerdp_udp_listener_set_other_answer()'s answer at once, one that was kept too. Whoever is
+ *  in stays. Set it
  *  before freerdp_udp_listener_set_other() for a relay it is meant for. Thread-safe.
  *  @param user -1: nobody else can be meant, every client is taken (at first)
  *  @param waits whether it holds for the relay that is set too, not for kept packets only */

@@ -263,8 +263,12 @@ they last as long as the session manager). The client keeps four per server, por
 **One user has the QUIC port at a time, and a server that only waits makes room.** Another user
 connects over TCP; once they have logged in, the session manager asks the waiting server to go. When
 nobody is connected to it, it ends, the other user's server claims QUIC in the background, and their
-next connection is QUIC; from then on the server that waits after a logout is theirs. The first user
-comes back the same way: once over TCP, then over QUIC. When a client is connected to the waiting
+next connection is QUIC; from then on the server that waits after a logout is theirs. With a ticket
+no TCP connection is needed: the client's first packet is kept while the waiting server goes and one
+for the ticket's user comes up in its place, so two users who come in turn both get QUIC at once.
+That happens at most 4 times in 10 minutes, however many tickets somebody has; after that, when a
+client is connected to the waiting server, and when no server is there within 4 s, the client goes to
+TCP. When a client is connected to the waiting
 server, logged in or not, it stays, and the other user has TCP and RDP-UDP until a later login. A
 connection without a good login never moves it: a shadow server claims QUIC before the login, so
 that claim is refused, and only the word after the login counts (`sesman_udp.h`).

@@ -24,6 +24,7 @@
  * they are made from is read in sesman.c. */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -92,6 +93,20 @@ extern "C"
 	/** uid, named by the kernel, has logged in over TCP and needs QUIC: whether the server at the
 	 *  door is asked to go. Only for another user, and not once somebody has logged in there. */
 	bool sesman_door_yields(const SesmanDoor* door, int64_t uid);
+
+#define SESMAN_DOOR_SWAPS 4
+#define SESMAN_DOOR_SWAPS_MS 600000u
+
+	/** When a ticket last made the server at the door go, ms; 0: never */
+	typedef struct
+	{
+		uint64_t at[SESMAN_DOOR_SWAPS];
+		size_t next;
+	} SesmanDoorSwaps;
+
+	/** Whether a ticket for another user may do it now: SESMAN_DOOR_SWAPS times in
+	 *  SESMAN_DOOR_SWAPS_MS, whoever they are for, however many tickets somebody has. Counts it. */
+	bool sesman_door_swap(SesmanDoorSwaps* swaps, uint64_t now);
 
 	/** Whether the desktop that starts has taken too long */
 	bool sesman_door_late(const SesmanDoor* door, uint64_t now);

@@ -1706,6 +1706,9 @@ typedef struct
 	uint64_t desktopEnds; /* until then a desktop that is still there may be about to end */
 	int64_t heir;         /* who logged in meanwhile and gets QUIC when it is gone, -1: none */
 	uint64_t heirUntil;   /* it stays when it is not gone by then */
+	bool swap;            /* a ticket named that one, no login: a server is to wait for them */
+	int64_t before;       /* for whom it waited until a ticket came, -1: nobody */
+	SesmanDoorSwaps swaps;
 	SesmanDoorWhy why;
 	int64_t user;  /* who served QUIC last, at the last look */
 	bool expected; /* when the server that serves QUIC ends, another one comes by itself */
@@ -1715,6 +1718,7 @@ typedef struct
 static SesmanDoorKeeper g_door = { .door = { .user = -1 },
 	                               .hold = -1,
 	                               .heir = -1,
+	                               .before = -1,
 	                               .why = SESMAN_DOOR_NOBODY,
 	                               .user = -1,
 	                               .ended = -1 };
@@ -1728,6 +1732,7 @@ static void door_tell(freerdp_udp_listener* udp, bool waits)
 }
 
 #define DOOR_LEAVE_MS 5000u /* for the server at the door to go, when nobody is connected to it */
+#define DOOR_SWAP_MS 2000u  /* the same, while a client waits for the answer */
 
 /* whether the server that has QUIC waits at the door, and makes room for uid after a login */
 static bool door_yields(int64_t uid)
@@ -1743,6 +1748,37 @@ static void door_leave(const UdpSlot* slot, int64_t uid)
 	logmsg("%s: logged in and has no QUIC: %s is asked to go", slot->peer, g_door.slot->peer);
 	g_door.heir = uid;
 	g_door.heirUntil = now_ms() + DOOR_LEAVE_MS;
+}
+
+/* The UDP listener's thread and this one: the user a server waits for, when it can make room for
+ * another one's client (-1: none), and that other user, once a ticket came (-1: none). */
+static _Atomic int64_t g_doorWaits = -1;
+static _Atomic int64_t g_doorWanted = -1;
+
+/* a client showed a ticket for uid, its first packet is kept: a server for them takes the place of
+ * the one that waits, when nobody is connected to that. No login yet: only so many times */
+static void door_want(freerdp_udp_listener* udp, int64_t uid)
+{
+	SesmanDoorKeeper* d = &g_door;
+	if ((d->heir < 0) && door_yields(uid))
+	{
+		if (!sesman_door_swap(&d->swaps, now_ms()))
+			logmsg("QUIC: a client's ticket is for another user, but servers came and went too "
+			       "often: %s stays",
+			       d->slot->peer);
+		else if (sesman_door_leave(d->slot->fd))
+		{
+			logmsg("QUIC: a client's ticket is for another user: %s is asked to go", d->slot->peer);
+			/* until it is gone, it gets nobody but its own user's clients */
+			d->heir = uid;
+			d->heirUntil = now_ms() + DOOR_SWAP_MS;
+			d->swap = true;
+			return;
+		}
+	}
+	/* nothing came of it: the client is told so at once */
+	if (!d->swap)
+		door_tell(udp, d->slot && d->claimed);
 }
 
 /* it is gone: whose server claims QUIC now, -1: nobody's. Once. */
@@ -1836,12 +1872,17 @@ static void ticket_changed(void)
 	(void)rc; /* it can only be full: then it is readable already */
 }
 
-static INT64 ticket_who(void* custom, const BYTE* ticket)
+static INT64 ticket_who(void* custom, const BYTE* ticket, BOOL* comes)
 {
 	(void)custom;
 	const int64_t uid = sesman_ticket_use(ticket, (uint64_t)time(NULL));
-	if (uid >= 0)
-		ticket_changed();
+	if (uid < 0)
+		return -1;
+	const int64_t waits = atomic_load(&g_doorWaits);
+	*comes = (waits >= 0) && (waits != uid);
+	if (*comes)
+		atomic_store(&g_doorWanted, uid);
+	ticket_changed(); /* wakes door_tick() too */
 	return uid;
 }
 
@@ -1964,7 +2005,10 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 #endif
 #if defined(WITH_SESMAN_DOOR)
 		if (relayed && door)
+		{
 			g_door.claimed = true;
+			g_door.before = -1;
+		}
 		else if (relayed)
 		{
 			/* whether one comes after this one ends */
@@ -2641,7 +2685,8 @@ static void door_decided(freerdp_udp_listener* udp, SesmanDoorWhy why)
 		       sesman_door_why_text(why));
 	d->why = why;
 	/* a client's first packet waits for the next server only when that comes at once */
-	const bool expected = sesman_door_is_open(why) && (d->failed == 0) && (d->heir < 0);
+	const bool expected =
+	    sesman_door_is_open(why) && (d->failed == 0) && ((d->heir < 0) || d->swap);
 	if (expected != d->expected)
 	{
 		d->expected = expected;
@@ -2706,7 +2751,26 @@ static void door_over(freerdp_udp_listener* udp)
 		d->next = good ? now : (now + sesman_door_wait(d->why, d->failed));
 	}
 	if (d->heir >= 0)
+	{
 		d->next = now;
+		if (d->swap)
+		{
+			/* theirs is the next server that waits */
+			d->before = d->door.user;
+			d->user = d->heir;
+			sesman_key_set_last(d->heir);
+			quic_reset_wait_update();
+		}
+	}
+	else if (!sesman_door_is_open(d->why) && (d->before >= 0))
+	{
+		logmsg("QUIC: no server can wait for the user of that ticket: the one before comes back");
+		d->user = d->before;
+		sesman_key_set_last(d->before);
+		quic_reset_wait_update();
+		d->before = -1;
+		d->next = now;
+	}
 	d->slot = NULL;
 	d->door = (SesmanDoor){ .user = -1 };
 	d->starter = 0;
@@ -2844,13 +2908,28 @@ static void door_tick(const Config* cfg, freerdp_udp_listener* udp, Listeners* l
 			d->next = 0;
 	}
 	door_hold_read(udp);
+	const int64_t wanted = atomic_exchange(&g_doorWanted, -1);
+	if (wanted >= 0)
+		door_want(udp, wanted);
 	if ((d->heir >= 0) && (now_ms() >= d->heirUntil))
+	{
 		d->heir = -1; /* the server stayed */
+		if (d->swap && d->slot)
+			door_tell(udp, d->claimed); /* the client that waits is told so */
+	}
+	if (d->heir < 0)
+		d->swap = false;
 	if (d->over)
 		door_over(udp);
 	const uint64_t now = now_ms();
 	if (d->slot)
 	{
+		if (d->claimed && (d->failed > 0) && (now - d->begun >= DOOR_LIVED_MS))
+		{
+			/* a logout may have ended the first one: this one is good, and so is the next */
+			d->failed = 0;
+			door_decided(udp, d->why);
+		}
 		if (d->asked)
 			door_asked(cfg, udp, ls);
 		if (sesman_door_late(&d->door, now))
@@ -2924,6 +3003,16 @@ static void door_tick(const Config* cfg, freerdp_udp_listener* udp, Listeners* l
 	door_begin(cfg, udp, ls, &pw, !served);
 }
 
+/* after door_tick(): for the UDP listener's thread */
+static void door_publish(void)
+{
+	const SesmanDoorKeeper* d = &g_door;
+	/* expected: the client's packet is kept for the next server */
+	const bool room = d->slot && d->claimed && !d->asked && !d->door.starting && (d->heir < 0) &&
+	                  d->expected && (d->why == SESMAN_DOOR_OPEN_TICKET);
+	atomic_store(&g_doorWaits, room ? d->door.user : -1);
+}
+
 /* the ms poll() may sleep before door_tick() has work, -1: none */
 static int door_timeout(freerdp_udp_listener* udp)
 {
@@ -2935,6 +3024,10 @@ static int door_timeout(freerdp_udp_listener* udp)
 		at = d->door.started + SESMAN_DOOR_START_MS;
 	else if (d->slot ? !d->claimed : (d->hold >= 0))
 		at = d->begun + DOOR_CLAIM_MS;
+	else if (d->slot && (d->heir >= 0))
+		at = d->heirUntil;
+	else if (d->slot && (d->failed > 0))
+		at = d->begun + DOOR_LIVED_MS;
 	else if (d->slot)
 		return -1;
 	const uint64_t now = now_ms();
@@ -3840,6 +3933,7 @@ int main(int argc, char** argv)
 #if defined(WITH_SESMAN_DOOR)
 		ticket_tick();
 		door_tick(&cfg, udp, &ls);
+		door_publish();
 #endif
 		for (nfds_t k = 0; k < listening; k++)
 		{

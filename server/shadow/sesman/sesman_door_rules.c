@@ -92,6 +92,16 @@ bool sesman_door_yields(const SesmanDoor* door, int64_t uid)
 	return (uid >= 0) && (door->user >= 0) && (door->user != uid) && !door->starting;
 }
 
+bool sesman_door_swap(SesmanDoorSwaps* swaps, uint64_t now)
+{
+	uint64_t* oldest = &swaps->at[swaps->next];
+	if ((*oldest != 0) && (now - *oldest < SESMAN_DOOR_SWAPS_MS))
+		return false;
+	*oldest = now;
+	swaps->next = (swaps->next + 1) % SESMAN_DOOR_SWAPS;
+	return true;
+}
+
 bool sesman_door_late(const SesmanDoor* door, uint64_t now)
 {
 	return door->starting && (now >= door->started) &&

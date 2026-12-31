@@ -114,11 +114,26 @@ static int test_yields(void)
 	return 0;
 }
 
+/* somebody with many tickets cannot make servers come and go without end */
+static int test_swaps(void)
+{
+	SesmanDoorSwaps swaps = { 0 };
+	for (uint64_t x = 1; x <= SESMAN_DOOR_SWAPS; x++)
+		CHECK(sesman_door_swap(&swaps, x * 1000));
+	CHECK(!sesman_door_swap(&swaps, 5000));
+	CHECK(!sesman_door_swap(&swaps, 1000 + SESMAN_DOOR_SWAPS_MS - 1));
+	CHECK(sesman_door_swap(&swaps, 1000 + SESMAN_DOOR_SWAPS_MS));
+	CHECK(!sesman_door_swap(&swaps, 1000 + SESMAN_DOOR_SWAPS_MS)); /* the next one was at 2000 */
+	CHECK(sesman_door_swap(&swaps, 2000 + SESMAN_DOOR_SWAPS_MS));
+	return 0;
+}
+
 int TestSesmanDoorRules(int argc, char* argv[])
 {
 	(void)argc;
 	(void)argv;
-	return ((test_why() == 0) && (test_wait() == 0) && (test_start() == 0) && (test_yields() == 0))
+	return ((test_why() == 0) && (test_wait() == 0) && (test_start() == 0) &&
+	        (test_yields() == 0) && (test_swaps() == 0))
 	           ? 0
 	           : -1;
 }
