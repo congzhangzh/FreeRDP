@@ -3,7 +3,9 @@
 #define SESSION_HUB_WEB_POSIX_H
 
 #include <errno.h>
+#if !defined(_WIN32)
 #include <glob.h>
+#endif
 #include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -16,6 +18,12 @@
 #include <winpr/wtypes.h>
 
 #define WINPR_ATTR_UNUSED __attribute__((unused))
+#if defined(_WIN32)
+#define winpr_DeleteFile DeleteFileA
+#define winpr_MoveFileEx MoveFileExA
+#define winpr_PathFileExists(name) (GetFileAttributesA(name) != INVALID_FILE_ATTRIBUTES)
+#define winpr_PathMakePath CreateDirectoryA
+#else
 #define CALLBACK
 #define MOVEFILE_REPLACE_EXISTING 1
 #define INIT_ONCE_STATIC_INIT 0
@@ -46,12 +54,13 @@ typedef struct
 #define winpr_MoveFileEx(from, to, how) (rename((from), (to)) == 0)
 #define winpr_PathFileExists(name) (access((name), F_OK) == 0)
 #define winpr_PathMakePath(name, attributes) (mkdir((name), 0700) == 0)
+#endif
 #define winpr_fopen fopen
 
 __attribute__((format(printf, 2, 3))) static inline char* GetCombinedPathV(const char* dir,
                                                                            const char* format, ...)
 {
-	char name[NAME_MAX + 1];
+	char name[256];
 	const size_t size = strlen(dir) + sizeof(name) + 1;
 	char* path = malloc(size);
 	va_list ap;
@@ -68,6 +77,7 @@ static inline char* GetCombinedPath(const char* dir, const char* name)
 	return GetCombinedPathV(dir, "%s", name);
 }
 
+#if !defined(_WIN32)
 static inline BOOL FindNextFileA(HANDLE h, WIN32_FIND_DATAA* file)
 {
 	if (h->next >= h->found.gl_pathc)
@@ -94,5 +104,6 @@ static inline HANDLE FindFirstFileA(const char* pattern, WIN32_FIND_DATAA* file)
 	FindClose(h);
 	return NULL;
 }
+#endif
 
 #endif
