@@ -51,6 +51,7 @@ set(${MODULE_PREFIX}_TESTS
     TestShadowEndPending.c
     TestShadowControlLevel.c
     TestShadowView.c
+    TestShadowCodecSwitch.c
 )
 
 # HEVC (WITH_GFX_AZURE only): the caps confirm keeps HEVC to clients that offered it
@@ -60,7 +61,7 @@ if(WITH_GFX_AZURE)
   set(TEST_SHADOW_HEVC_SRCS ../shadow_gfx_caps.c)
   # a session's encoder; its stand-ins for the server's functions clash with a static library
   if(BUILD_SHARED_LIBS)
-    list(APPEND ${MODULE_PREFIX}_TESTS TestShadowEncoderFree.c)
+    list(APPEND ${MODULE_PREFIX}_TESTS TestShadowEncoderFree.c TestShadowEncoderPark.c)
     list(APPEND TEST_SHADOW_HEVC_SRCS ../shadow_encoder.c)
   endif()
 endif()
@@ -134,7 +135,7 @@ create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODU
 # are built in
 add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS} ../shadow_gfx_stats.c ../shadow_stats_ipc.c
                               ../shadow_mcevent.c ../shadow_layout.c ../shadow_caps_order.c
-                              ../shadow_gfx_choice.c ../shadow_view.c
+                              ../shadow_gfx_choice.c ../shadow_view.c ../shadow_codec_switch.c
                               ../shadow_link_rate.c ../shadow_encoder_info.c ../shadow_bind.c
                               ../shadow_abilities.c ../shadow_encode_floor.c ../shadow_screens.c
                               ../shadow_udp_holder.c ../shadow_pacing.c ../shadow_held.c ../shadow_large.c ../shadow_gfx_bytes.c

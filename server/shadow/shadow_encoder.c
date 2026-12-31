@@ -834,8 +834,143 @@ static void shadow_encoder_log_skipped(const rdpShadowEncoder* encoder)
 	}
 }
 
+#define SHADOW_VIDEO_H264 (FREERDP_CODEC_AVC420 | FREERDP_CODEC_AVC444)
+#if defined(WITH_GFX_AV1)
+#define SHADOW_VIDEO_AV1 (SHADOW_AV1_CODECS)
+#else
+#define SHADOW_VIDEO_AV1 0u
+#endif
+#if defined(WITH_GFX_AV2)
+#define SHADOW_VIDEO_AV2 (SHADOW_AV2_CODECS)
+#else
+#define SHADOW_VIDEO_AV2 0u
+#endif
+#if defined(WITH_GFX_AZURE)
+#define SHADOW_VIDEO_HEVC (FREERDP_CODEC_HEVC_I420 | FREERDP_CODEC_HEVC_I444)
+#else
+#define SHADOW_VIDEO_HEVC 0u
+#endif
+
+/* the video codecs in use and the parked ones change places */
+static void shadow_encoder_swap_parked(rdpShadowEncoder* encoder)
+{
+	const UINT32 video =
+	    (UINT32)(SHADOW_VIDEO_H264 | SHADOW_VIDEO_AV1 | SHADOW_VIDEO_AV2 | SHADOW_VIDEO_HEVC);
+	const UINT32 codecs = encoder->codecs & video;
+	encoder->codecs = (encoder->codecs & ~video) | encoder->parked.codecs;
+	encoder->parked.codecs = codecs;
+
+	H264_CONTEXT* h264 = encoder->h264;
+	encoder->h264 = encoder->parked.h264;
+	encoder->parked.h264 = h264;
+#if defined(WITH_GFX_AV1)
+	FREERDP_AV1_CONTEXT* av1 = encoder->av1;
+	encoder->av1 = encoder->parked.av1;
+	encoder->parked.av1 = av1;
+#endif
+#if defined(WITH_GFX_AV2)
+	FREERDP_AV2_CONTEXT* av2 = encoder->av2;
+	encoder->av2 = encoder->parked.av2;
+	encoder->parked.av2 = av2;
+#endif
+#if defined(WITH_GFX_AZURE)
+	FREERDP_HEVC_CONTEXT* hevc = encoder->hevc;
+	encoder->hevc = encoder->parked.hevc;
+	encoder->parked.hevc = hevc;
+#endif
+}
+
+/* their pictures go into the session's sums first */
+static void shadow_encoder_uninit_video(rdpShadowEncoder* encoder)
+{
+	shadow_encoder_sum_frames(encoder);
+	shadow_encoder_uninit_h264(encoder);
+#if defined(WITH_GFX_AV1)
+	shadow_encoder_uninit_av1(encoder);
+#endif
+#if defined(WITH_GFX_AV2)
+	shadow_encoder_uninit_av2(encoder);
+#endif
+#if defined(WITH_GFX_AZURE)
+	shadow_encoder_uninit_hevc(encoder);
+#endif
+}
+
+void shadow_encoder_park(rdpShadowEncoder* encoder)
+{
+	WINPR_ASSERT(encoder);
+	shadow_encoder_drop_parked(encoder);
+	shadow_encoder_swap_parked(encoder);
+	encoder->parked.used = TRUE;
+}
+
+void shadow_encoder_drop_parked(rdpShadowEncoder* encoder)
+{
+	WINPR_ASSERT(encoder);
+	if (!encoder->parked.used)
+		return;
+	shadow_encoder_swap_parked(encoder);
+	shadow_encoder_uninit_video(encoder);
+	shadow_encoder_swap_parked(encoder);
+	encoder->parked.used = FALSE;
+}
+
+void shadow_encoder_unpark(rdpShadowEncoder* encoder)
+{
+	WINPR_ASSERT(encoder);
+	if (!encoder->parked.used)
+		return;
+	shadow_encoder_uninit_video(encoder);
+	shadow_encoder_swap_parked(encoder);
+	encoder->parked.used = FALSE;
+}
+
+BOOL shadow_encoder_form(const rdpShadowEncoder* encoder, UINT32 codecs, BYTE* codec,
+                         UINT32* chroma, UINT32* bitDepth)
+{
+	WINPR_ASSERT(encoder);
+	WINPR_ASSERT(codec);
+	WINPR_ASSERT(chroma);
+	WINPR_ASSERT(bitDepth);
+
+	FREERDP_ENCODE_INFO infos[SHADOW_ENCODER_KINDS] = WINPR_C_ARRAY_INIT;
+	BOOL valid[SHADOW_ENCODER_KINDS] = WINPR_C_ARRAY_INIT;
+	shadow_encoder_infos(encoder, infos, valid);
+
+	SHADOW_ENCODER_KIND kind = SHADOW_ENCODER_KINDS;
+	if ((codecs & SHADOW_VIDEO_H264) != 0)
+	{
+		kind = SHADOW_ENCODER_H264;
+		*codec = ASTATS_CODEC_H264;
+	}
+	else if ((codecs & SHADOW_VIDEO_AV1) != 0)
+	{
+		kind = SHADOW_ENCODER_AV1;
+		*codec = ASTATS_CODEC_AV1;
+	}
+	else if ((codecs & SHADOW_VIDEO_AV2) != 0)
+	{
+		kind = SHADOW_ENCODER_AV2;
+		*codec = ASTATS_CODEC_AV2;
+	}
+	else if ((codecs & SHADOW_VIDEO_HEVC) != 0)
+	{
+		kind = SHADOW_ENCODER_HEVC;
+		*codec = ASTATS_CODEC_HEVC;
+	}
+	if ((kind == SHADOW_ENCODER_KINDS) || !valid[kind])
+		return FALSE;
+	*chroma = infos[kind].chroma;
+	*bitDepth = infos[kind].bitDepth;
+	/* H.264 knows its chroma only after a picture: two streams make the 4:4:4 */
+	if (kind == SHADOW_ENCODER_H264)
+		*chroma = ((codecs & FREERDP_CODEC_AVC444) != 0) ? 444 : 420;
+	return TRUE;
+}
+
 static int shadow_encoder_uninit(rdpShadowEncoder* encoder)
 {
+	shadow_encoder_drop_parked(encoder);
 	shadow_encoder_sum_frames(encoder);
 	shadow_encoder_uninit_grid(encoder);
 

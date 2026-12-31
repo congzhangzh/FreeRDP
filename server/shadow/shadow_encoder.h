@@ -92,6 +92,27 @@ struct rdp_shadow_encoder
 #if defined(WITH_GFX_AZURE)
 	FREERDP_HEVC_CONTEXT* hevc;
 #endif
+	/* the video codecs of the old form while a change of the form is tried
+	 * (shadow_encoder_park): they take over again when the new ones fail */
+	struct
+	{
+		BOOL used;
+		UINT32 codecs;
+		H264_CONTEXT* h264;
+#if defined(WITH_GFX_AV1)
+		FREERDP_AV1_CONTEXT* av1;
+#endif
+#if defined(WITH_GFX_AV2)
+		FREERDP_AV2_CONTEXT* av2;
+#endif
+#if defined(WITH_GFX_AZURE)
+		FREERDP_HEVC_CONTEXT* hevc;
+#endif
+	} parked;
+	/* the client's wish for another form, 0: none (number), taken at its next picture, and
+	 * whether the client was told that wishes are taken */
+	ASTATS_CODEC_WISH wish;
+	BOOL wishesTold;
 	UINT32 fps;
 	UINT32 maxFps;
 	BOOL frameAck;
@@ -238,6 +259,19 @@ extern "C"
 
 	WINPR_ATTR_NODISCARD int shadow_encoder_reset(rdpShadowEncoder* encoder);
 	WINPR_ATTR_NODISCARD int shadow_encoder_prepare(rdpShadowEncoder* encoder, UINT32 codecs);
+
+	/** A change of the video codecs' form: sets the ones in use aside, so shadow_encoder_prepare()
+	 *  opens new ones beside them. Then either the new ones stay (shadow_encoder_drop_parked) or
+	 *  the old ones come back (shadow_encoder_unpark); the others are freed. */
+	void shadow_encoder_park(rdpShadowEncoder* encoder);
+	void shadow_encoder_drop_parked(rdpShadowEncoder* encoder);
+	void shadow_encoder_unpark(rdpShadowEncoder* encoder);
+
+	/** What the prepared video codec of codecs (FREERDP_CODEC_*) makes: ASTATS_CODEC_*, 420 or
+	 *  444, 8 or 10. FALSE without one. */
+	WINPR_ATTR_NODISCARD BOOL shadow_encoder_form(const rdpShadowEncoder* encoder, UINT32 codecs,
+	                                              BYTE* codec, UINT32* chroma, UINT32* bitDepth);
+
 	WINPR_ATTR_NODISCARD UINT32 shadow_encoder_create_frame_id(rdpShadowEncoder* encoder);
 
 #if defined(WITH_GFX_AZURE)
