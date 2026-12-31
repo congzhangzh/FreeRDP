@@ -1269,18 +1269,35 @@ static int device_named(program* p, const char* id, const char* name)
 	return -1;
 }
 
-/* Whoever asks for an ID gets that one, or nothing: a hub that answers with another computer must
- * not lead there, not even to one whose key is known. For a name see name_moved().
+/* Whoever asks for an ID or a name gets that one, or nothing: a hub that answers with another
+ * computer must not lead there, not even to one whose key is known. Does the right name lead to
+ * another ID than last time, name_moved() says it.
+ * @param first the first answer: from then on it is asked for by ID, and a computer may get another
+ * name while an app is connected
  * @return nonzero: another one, that was said, and nothing leads to it */
-static int id_other(program* p)
+static int another(program* p, int first)
 {
-	char asked[HUB_ID];
-	if (!p->target || (hub_id_read(p->target, asked) != 0) || (strcmp(asked, p->id) == 0))
+	char id[HUB_ID];
+	char asked[HUB_NAME_MAX + 3] = "";
+	if (!p->target)
 		return 0;
+	const int byId = hub_id_read(p->target, id) == 0;
+	if (byId)
+	{
+		if (strcmp(id, p->id) == 0)
+			return 0;
+		(void)snprintf(asked, sizeof(asked), "%.3s %.3s %.3s", id, &id[3], &id[6]);
+	}
+	else
+	{
+		if (!first || (strcasecmp(p->target, p->name) == 0))
+			return 0;
+		(void)snprintf(asked, sizeof(asked), "'%.32s'", p->target);
+	}
 	(void)fprintf(stderr,
-	              "STOP: you asked for %.3s %.3s %.3s, and the hub answered with another computer, "
-	              "%.3s %.3s %.3s. Nothing was sent. Ask whoever runs the hub.\n",
-	              asked, &asked[3], &asked[6], p->id, &p->id[3], &p->id[6]);
+	              "STOP: you asked for %s, and the hub answered with another computer, %s. Nothing "
+	              "was sent. Ask whoever runs the hub.\n",
+	              asked, hub_label(p->id, byId ? "" : p->name, (char[HUB_LABEL_MAX]){ 0 }));
 	p->id[0] = '\0';
 	return 1;
 }
@@ -1345,7 +1362,7 @@ static void once_text(program* p, const char* text)
 	if (sscanf(text, "computer %15s %32s %7s", id, name, p->state) == 3)
 	{
 		const int named = device_named(p, id, name) == 0;
-		if (named && found && id_other(p))
+		if (named && found && another(p, 1))
 			stop = 1;
 		else if (named && !found)
 			(void)printf("%.3s %.3s %.3s  %-32s %s\n", p->id, &p->id[3], &p->id[6], name, p->state);
@@ -1391,7 +1408,7 @@ static void device_found(program* p, const char* id, const char* name)
 		(void)fprintf(stderr, "STOP: the hub names another computer than the one asked for.\n");
 		rc = -1;
 	}
-	else if (id_other(p))
+	else if (another(p, !before[0]))
 		rc = -1;
 	else if (!before[0])
 	{

@@ -57,9 +57,17 @@ static int test_find(void)
 	once_text(&p, "computer 519204663 office on");
 	CHECK(!p.id[0] && stop && (p.result != 0));
 
-	asks("find office", "office"); /* a name may lead to any ID: name_moved() looks at that */
+	asks("find Office", "Office"); /* a name may lead to any ID: name_moved() looks at that */
 	once_text(&p, "computer 519204663 office on");
 	CHECK((strcmp(p.id, "519204663") == 0) && !stop);
+
+	asks("find office", "office");
+	once_text(&p, "computer 519204663 other on");
+	CHECK(!p.id[0] && stop && (p.result != 0));
+
+	asks("find office", "office"); /* it has none */
+	once_text(&p, "computer 519204663 - on");
+	CHECK(!p.id[0] && stop && (p.result != 0));
 
 	asks("list", NULL);
 	once_text(&p, "computer 519204663 office on");
@@ -80,6 +88,19 @@ static int test_connect(void)
 	p.ready = 1;
 	device_text(&p, "ready");
 	CHECK((p.ready == 1) && !p.hubReady);
+
+	asks(NULL, "office");
+	device_found(&p, "519204663", "other");
+	CHECK(!p.id[0] && !p.known[0] && stop && (p.result == 1));
+
+	/* the line came back, and the computer has another name now: it is still the same one */
+	asks(NULL, "office");
+	device_found(&p, "482913007", "Office");
+	CHECK((strcmp(p.id, "482913007") == 0) && !stop);
+	device_found(&p, "482913007", "study");
+	CHECK((strcmp(p.id, "482913007") == 0) && !stop);
+	device_found(&p, "519204663", "office");
+	CHECK(!p.id[0] && stop);
 	return 0;
 }
 
