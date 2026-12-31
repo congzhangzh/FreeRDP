@@ -85,9 +85,11 @@
 /* a server that waits for a login without a desktop (sesman_door.h) */
 #if defined(WITH_SHADOW_SESMAN_UDP) && defined(WITH_SESMAN_QUIC)
 #define WITH_SESMAN_DOOR
+#include <stdatomic.h>
 #include <sys/eventfd.h>
 #include "sesman_door_cert.h"
 #include "sesman_door_rules.h"
+#include "sesman_ticket.h"
 #endif
 
 #if defined(WITH_SHADOW_SESMAN_UDP)
@@ -1681,9 +1683,10 @@ static bool g_quicRelay; /* --quic with --udp: a shadow server may claim QUIC (r
 
 #if defined(WITH_SESMAN_DOOR)
 /* The server at the door (sesman_door.h), in the parent; the functions are further down. At most
- * one: QUIC's packets do not say whom they are for, so it is the server of the user who served QUIC
- * last. Its child holds it (door_child), and with it the user's systemd manager: nothing is
- * switched on for good, and all of it ends with this session manager. */
+ * one, the server of the user who served QUIC last; when others can be meant, only QUIC's clients
+ * with a ticket for that user get to it (door_tell). Its child holds it (door_child), and with it
+ * the user's systemd manager: nothing is switched on for good, and all of it ends with this session
+ * manager. */
 typedef struct
 {
 	SesmanDoor door;      /* whose server waits, and the start of its desktop */
@@ -1702,13 +1705,22 @@ typedef struct
 	uint64_t next;        /* the next look */
 	uint64_t desktopEnds; /* until then a desktop that is still there may be about to end */
 	SesmanDoorWhy why;
+	int64_t user;  /* who served QUIC last, at the last look */
 	bool expected; /* when the server that serves QUIC ends, another one comes by itself */
 	int ended;     /* an eventfd: a server that served QUIC has ended */
 } SesmanDoorKeeper;
 
 static SesmanDoorKeeper g_door = {
-	.door = { .user = -1 }, .hold = -1, .why = SESMAN_DOOR_NOBODY, .ended = -1
+	.door = { .user = -1 }, .hold = -1, .why = SESMAN_DOOR_NOBODY, .user = -1, .ended = -1
 };
+
+/* For whom the clients' first packets are kept, and with waits: handed to the server that has the
+ * port. Everybody only once a look found that nobody else can be meant. */
+static void door_tell(freerdp_udp_listener* udp, bool waits)
+{
+	freerdp_udp_listener_set_other_user(udp, (g_door.why == SESMAN_DOOR_OPEN) ? -1 : g_door.user,
+	                                    waits);
+}
 #endif
 
 static UdpSlot* udp_free_slot(void)
@@ -1773,6 +1785,76 @@ static void quic_reset_wait_update(void)
 }
 #endif
 
+#if defined(WITH_SESMAN_DOOR)
+/* The tickets of sesman_ticket.h, on the UDP listener's threads; the file is this process's own
+ * thread's: ticket_tick(), which g_ticketWake wakes. */
+static _Atomic int64_t g_quicUser = -1; /* whose server has QUIC, or had it last */
+static int g_ticketWake = -1;
+static uint64_t g_ticketNext;
+#define TICKET_SAVE_MS 1000u /* between two writes: a user's server may ask as often as it likes \
+	                          */
+
+static void ticket_changed(void)
+{
+	const uint64_t one = 1;
+	const ssize_t rc = write(g_ticketWake, &one, sizeof(one));
+	(void)rc; /* it can only be full: then it is readable already */
+}
+
+static INT64 ticket_who(void* custom, const BYTE* ticket)
+{
+	(void)custom;
+	const int64_t uid = sesman_ticket_use(ticket, (uint64_t)time(NULL));
+	if (uid >= 0)
+		ticket_changed();
+	return uid;
+}
+
+static BOOL ticket_make(void* custom, BYTE* ticket)
+{
+	(void)custom;
+	const int64_t uid = atomic_load(&g_quicUser);
+	if ((uid < 0) || !sesman_ticket_new((uid_t)uid, ticket, (uint64_t)time(NULL)))
+		return FALSE;
+	ticket_changed();
+	return TRUE;
+}
+
+static bool g_ticketDue; /* something is to be written */
+
+/* the ms poll() may sleep before ticket_tick() has work, -1: none */
+static int ticket_timeout(void)
+{
+	const uint64_t now = now_ms();
+	return !g_ticketDue ? -1 : (g_ticketNext > now) ? (int)(g_ticketNext - now) : 0;
+}
+
+static void ticket_tick(void)
+{
+	uint64_t count = 0;
+	if ((g_ticketWake >= 0) &&
+	    (read(g_ticketWake, &count, sizeof(count)) == (ssize_t)sizeof(count)))
+		g_ticketDue = true;
+	if (!g_ticketDue || (now_ms() < g_ticketNext))
+		return;
+	g_ticketDue = false;
+	g_ticketNext = now_ms() + TICKET_SAVE_MS;
+	sesman_ticket_save();
+}
+
+static void ticket_init(freerdp_udp_listener* udp)
+{
+	g_ticketWake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (g_ticketWake < 0)
+	{
+		logmsg("QUIC: eventfd: %s: no tickets", strerror(errno));
+		return;
+	}
+	sesman_ticket_init((uint64_t)time(NULL));
+	freerdp_udp_listener_set_other_tickets(udp, ticket_who, ticket_make, NULL);
+}
+#endif
+
 /* yes to a QUIC claim, with the key of the user it came from when there is one */
 static bool udp_answer_claim(int ctl, int64_t uid)
 {
@@ -1800,6 +1882,15 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 	{
 		/* a QUIC claim: the first shadow server's while its end is open */
 		bool relayed = false;
+#if defined(WITH_SESMAN_DOOR)
+		/* the one at the door may claim it for a TCP client that came before its own socket */
+		const bool door = g_door.slot && ((g_door.slot == slot) || (g_door.door.user == uid));
+		if (!freerdp_udp_listener_has_other(udp))
+		{
+			door_tell(udp, door);
+			atomic_store(&g_quicUser, uid);
+		}
+#endif
 		if (!g_quicRelay)
 			logmsg("%s: claims QUIC, which this session manager does not relay: refused",
 			       slot->peer);
@@ -1832,8 +1923,7 @@ static void udp_slot_ready(freerdp_udp_listener* udp, UdpSlot* slot)
 		}
 #endif
 #if defined(WITH_SESMAN_DOOR)
-		/* the one at the door may claim it for a TCP client that came before its own socket */
-		if (relayed && g_door.slot && ((g_door.slot == slot) || (g_door.door.user == uid)))
+		if (relayed && door)
 			g_door.claimed = true;
 		else if (relayed)
 		{
@@ -2315,7 +2405,7 @@ static bool door_say(int hold, SesmanDoorWhy why)
 static void door_child(const Config* cfg, const struct passwd* pw, int ctl, int hold)
 {
 	SesmanDoorWhy why = door_why(cfg, pw);
-	if (!door_say(hold, why) || (ctl < 0) || (why != SESMAN_DOOR_OPEN))
+	if (!door_say(hold, why) || (ctl < 0) || !sesman_door_is_open(why))
 		return;
 
 	/* no desktop yet: this server waits under the name of the one that will be started */
@@ -2370,10 +2460,12 @@ static void door_child(const Config* cfg, const struct passwd* pw, int ctl, int 
 		if (now >= look)
 		{
 			look = now + SESMAN_DOOR_LOOK_MS;
+			const SesmanDoorWhy was = why;
 			why = door_why(cfg, pw);
-			if (why != SESMAN_DOOR_OPEN)
-			{
+			if (why != was)
 				(void)door_say(hold, why);
+			if (!sesman_door_is_open(why))
+			{
 				stop = true;
 				break;
 			}
@@ -2428,10 +2520,10 @@ static void door_desktop_child(const Config* cfg, const struct passwd* pw, int c
 	SesmanDoorDesktop facts;
 	bool there = false;
 	const SesmanDoorWhy why = door_why(cfg, pw);
-	if (why != SESMAN_DOOR_OPEN)
+	if (!sesman_door_is_open(why))
 		logmsg("QUIC: %s logged in, but no desktop is started: %s", pw->pw_name,
 		       sesman_door_why_text(why));
-	for (int tries = 0; (why == SESMAN_DOOR_OPEN) && !there && (tries < 2); tries++)
+	for (int tries = 0; sesman_door_is_open(why) && !there && (tries < 2); tries++)
 	{
 		Desktop desktop = DESKTOP_UNKNOWN;
 		pid_t pid = 0;
@@ -2487,17 +2579,18 @@ static void door_decided(freerdp_udp_listener* udp, SesmanDoorWhy why)
 	SesmanDoorKeeper* d = &g_door;
 	if (d->why != why)
 		logmsg("QUIC: %s%s",
-		       (why == SESMAN_DOOR_OPEN) ? "after a restart or a logout: "
-		                                 : "no server waits for a login: ",
+		       sesman_door_is_open(why) ? "after a restart or a logout: "
+		                                : "no server waits for a login: ",
 		       sesman_door_why_text(why));
 	d->why = why;
 	/* a client's first packet waits for the next server only when that comes at once */
-	const bool expected = (why == SESMAN_DOOR_OPEN) && (d->failed == 0);
+	const bool expected = sesman_door_is_open(why) && (d->failed == 0);
 	if (expected != d->expected)
 	{
 		d->expected = expected;
 		quic_reset_wait_update();
 	}
+	door_tell(udp, d->slot && d->claimed);
 	freerdp_udp_listener_keep_other(udp, expected);
 }
 
@@ -2544,7 +2637,7 @@ static void door_over(freerdp_udp_listener* udp)
 	d->holder = 0;
 
 	const bool good = d->claimed && (d->opened || (now - d->begun >= DOOR_LIVED_MS));
-	if (d->why != SESMAN_DOOR_OPEN)
+	if (!sesman_door_is_open(d->why))
 	{
 		d->failed = 0;
 		d->next = now + SESMAN_DOOR_LOOK_MS;
@@ -2623,6 +2716,7 @@ static void door_begin(const Config* cfg, freerdp_udp_listener* udp, Listeners* 
 	int ctl[2] = { -1, -1 };
 	UdpSlot* slot = serve ? udp_free_slot() : NULL;
 	d->next = now_ms() + SESMAN_DOOR_RETRY_MS;
+	d->user = (int64_t)pw->pw_uid;
 	if ((serve && !slot) || (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, hold) != 0))
 		return;
 	if (serve)
@@ -3453,6 +3547,7 @@ int main(int argc, char** argv)
 			g_prestartFile = cfg.prestartFile;
 			quic_reset_wait_update();
 #if defined(WITH_SESMAN_DOOR)
+			ticket_init(udp);
 			door_init(udp);
 #endif
 #endif
@@ -3534,7 +3629,7 @@ int main(int argc, char** argv)
 	{
 		/* the listeners, and with --udp the connections' control sockets */
 		struct pollfd
-		    fds[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX + SESMAN_USB_CONNS_MAX + 1 + 2];
+		    fds[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX + SESMAN_USB_CONNS_MAX + 1 + 3];
 		size_t slotOf[SESMAN_BIND_MAX + UDP_POLL_MAX + SESMAN_BIND_MAX + SESMAN_USB_CONNS_MAX + 1];
 		nfds_t n = 0;
 		for (size_t x = 0; x < ls.count; x++)
@@ -3577,6 +3672,8 @@ int main(int argc, char** argv)
 		}
 		const nfds_t usbEnd = n;
 #if defined(WITH_SESMAN_DOOR)
+		if (g_ticketWake >= 0) /* read in ticket_tick() */
+			fds[n++] = (struct pollfd){ .fd = g_ticketWake, .events = POLLIN };
 		/* both are read in door_tick() */
 		if (g_door.ended >= 0)
 			fds[n++] = (struct pollfd){ .fd = g_door.ended, .events = POLLIN };
@@ -3597,6 +3694,9 @@ int main(int argc, char** argv)
 			timeout = prestartTimeout;
 #endif
 #if defined(WITH_SESMAN_DOOR)
+		const int ticketTimeout = ticket_timeout();
+		if ((ticketTimeout >= 0) && ((timeout < 0) || (ticketTimeout < timeout)))
+			timeout = ticketTimeout;
 		const int waitingTimeout = door_timeout(udp);
 		if ((waitingTimeout >= 0) && ((timeout < 0) || (waitingTimeout < timeout)))
 			timeout = waitingTimeout;
@@ -3670,6 +3770,7 @@ int main(int argc, char** argv)
 		}
 #endif
 #if defined(WITH_SESMAN_DOOR)
+		ticket_tick();
 		door_tick(&cfg, udp, &ls);
 #endif
 		for (nfds_t k = 0; k < listening; k++)

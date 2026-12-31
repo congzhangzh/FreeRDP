@@ -297,8 +297,9 @@ FREERDP_LOCAL BOOL freerdp_udp_listener_add_relay(freerdp_udp_listener* listener
 /** @brief Answers a sender's datagram when no other relay is set: a QUIC Initial (e.g. refuses QUIC
  *  at once, so the client goes to TCP without waiting), or what may be a packet of a QUIC
  * connection that is gone. Runs on the listener's thread with its lock held: must not block or call
- * listener functions. Once freerdp_udp_listener_set_other() took a relay it is called for kept
- * first packets only (freerdp_udp_listener_keep_other()).
+ * listener functions. Once freerdp_udp_listener_set_other() took a relay it is called only for kept
+ * first packets (freerdp_udp_listener_keep_other()) and for those of another user's clients
+ * (freerdp_udp_listener_set_other_user()).
  *  @return the answer's length in out (at most size), 0 for none */
 typedef size_t (*FreeRDP_UdpOtherAnswerFn)(void* custom, const struct sockaddr* from,
                                            const BYTE* data, size_t length, BYTE* out, size_t size);
@@ -331,6 +332,29 @@ FREERDP_LOCAL void freerdp_udp_listener_set_other_answer(freerdp_udp_listener* l
  * or here when this is turned off, get freerdp_udp_listener_set_other_answer()'s answer. Off at
  * first. Turn it on only when a next server is to be expected. Thread-safe. */
 FREERDP_LOCAL void freerdp_udp_listener_keep_other(freerdp_udp_listener* listener, BOOL keep);
+
+/** Whom a client's ticket is for (quicticket.h), -1: it is none. One use: from then on it is none.
+ *  Runs on the listener's thread with its lock held: must not block or call listener functions. */
+typedef INT64 (*FreeRDP_UdpOtherWhoFn)(void* custom, const BYTE* ticket);
+
+/** Makes a ticket for the user whose server serves the relay; \b FALSE: none. Runs on the relay
+ *  thread, without the listener's lock. Must not block. */
+typedef BOOL (*FreeRDP_UdpOtherTicketFn)(void* custom, BYTE* ticket);
+
+/** Sets both, before the first freerdp_udp_listener_set_other(). */
+FREERDP_LOCAL void freerdp_udp_listener_set_other_tickets(freerdp_udp_listener* listener,
+                                                          FreeRDP_UdpOtherWhoFn who,
+                                                          FreeRDP_UdpOtherTicketFn ticket,
+                                                          void* custom);
+
+/** For whom the next relay's server will be, or the relay's server waits: a new client whose first
+ *  packet has no ticket for this user is neither kept nor, when \p waits, handed to the relay; it
+ *  gets freerdp_udp_listener_set_other_answer()'s answer at once. Whoever is in stays. Set it
+ *  before freerdp_udp_listener_set_other() for a relay it is meant for. Thread-safe.
+ *  @param user -1: nobody else can be meant, every client is taken (at first)
+ *  @param waits whether it holds for the relay that is set too, not for kept packets only */
+FREERDP_LOCAL void freerdp_udp_listener_set_other_user(freerdp_udp_listener* listener, INT64 user,
+                                                       BOOL waits);
 
 /** Runs on the relay thread, without the listener's lock, each time a relay for the other protocol
  *  has ended: another may be set from then on. Must not block. */

@@ -20,7 +20,10 @@
 #ifndef FREERDP_SERVER_SHADOW_SESMAN_QUIC_H
 #define FREERDP_SERVER_SHADOW_SESMAN_QUIC_H
 
-/* --quic: until a TCP connection has started a user's shadow server, nothing listens on the QUIC
+/* The same answer, with --udp, for a client that a server at the door is not for
+ * (freerdp_udp_listener_set_other_user()).
+ *
+ * --quic: until a TCP connection has started a user's shadow server, nothing listens on the QUIC
  * port. Where no ICMP "port unreachable" comes back (a mesh VPN, a firewall that drops), a client
  * that tries QUIC first waits for its own timeout before it goes to TCP. The session manager holds
  * the port meanwhile and answers each client's first QUIC packet (an Initial) with an Initial of

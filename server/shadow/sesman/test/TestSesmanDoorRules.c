@@ -42,25 +42,31 @@ static int test_why(void)
 	f.desktop = true;
 	CHECK(sesman_door_why(&f) == SESMAN_DOOR_DESKTOP);
 	f = good;
-	f.others = true;
-	CHECK(sesman_door_why(&f) == SESMAN_DOOR_OTHERS);
+	f.others = true; /* only for the clients that name the user */
+	CHECK(sesman_door_why(&f) == SESMAN_DOOR_OPEN_TICKET);
+	f.certificate = false;
+	CHECK(sesman_door_why(&f) == SESMAN_DOOR_NO_CERTIFICATE);
 	f = good;
 	f.certificate = false;
 	CHECK(sesman_door_why(&f) == SESMAN_DOOR_NO_CERTIFICATE);
 
 	/* nothing known: shut */
 	const SesmanDoorFacts nothing = { 0 };
-	CHECK(sesman_door_why(&nothing) != SESMAN_DOOR_OPEN);
+	CHECK(!sesman_door_is_open(sesman_door_why(&nothing)));
 	for (int why = SESMAN_DOOR_OPEN; why <= SESMAN_DOOR_NO_CERTIFICATE; why++)
+	{
 		CHECK(strlen(sesman_door_why_text((SesmanDoorWhy)why)) > 1);
+		CHECK(sesman_door_is_open((SesmanDoorWhy)why) == (why <= SESMAN_DOOR_OPEN_TICKET));
+	}
 	return 0;
 }
 
 static int test_wait(void)
 {
 	CHECK(sesman_door_wait(SESMAN_DOOR_OPEN, 0) == 300000);
-	CHECK(sesman_door_wait(SESMAN_DOOR_OTHERS, 0) == 300000);
+	CHECK(sesman_door_wait(SESMAN_DOOR_NO_MEMBER, 1) == 300000);
 	CHECK(sesman_door_wait(SESMAN_DOOR_OPEN, 1) == 10000);
+	CHECK(sesman_door_wait(SESMAN_DOOR_OPEN_TICKET, 1) == 10000);
 	CHECK(sesman_door_wait(SESMAN_DOOR_OPEN, 2) == 20000);
 	CHECK(sesman_door_wait(SESMAN_DOOR_OPEN, 5) == 160000);
 	CHECK(sesman_door_wait(SESMAN_DOOR_OPEN, 6) == 300000);

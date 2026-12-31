@@ -57,6 +57,11 @@ extern "C"
 	 * refused at once. Also for the listeners opened later: set it before those. Any thread. */
 	FREERDP_LOCAL void freerdp_listener_door_quic(freerdp_listener* instance, BOOL door);
 
+	/** @brief A client's login was checked and is good: over QUIC, through a session manager, it
+	 * gets tickets for its next connections (quicticket.h). Any thread.
+	 * Exported for the servers of this source tree, no public header names it. */
+	FREERDP_API void freerdp_peer_quic_give_tickets(freerdp_peer* client);
+
 	/** @brief A QUIC client was sent the last thing it is told: our side of its stream ends, what
 	 * it still sends is dropped until it has closed, for ms at most (dropped: how many bytes).
 	 * Nothing can be written after it. Call it on the peer's own thread.

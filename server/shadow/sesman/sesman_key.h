@@ -35,6 +35,7 @@
  * a forked child, since a child reads what an unknown client sends. */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 
@@ -75,6 +76,13 @@ extern "C"
 	/** That user's key; the caller wipes it after use. Any thread.
 	 *  @return false when nobody is known */
 	bool sesman_key_for_last(uint8_t key[SESMAN_KEY_LEN]);
+
+	/** One more file in the state directory, guarded like the key's: only this user can read it,
+	 *  and it is replaced in one step. All false without such a directory.
+	 *  @return false for a file of another length, too */
+	bool sesman_key_load_file(const char* name, uint8_t* data, size_t length);
+	bool sesman_key_save_file(const char* name, const uint8_t* data, size_t length);
+	void sesman_key_remove_file(const char* name);
 
 #ifdef __cplusplus
 }

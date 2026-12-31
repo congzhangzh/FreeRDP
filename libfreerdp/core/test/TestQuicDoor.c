@@ -1,12 +1,18 @@
 /* QUIC at the door (freerdp_listener_door_quic(), quic.h QUIC_GATE_DOOR): a client proves its
  * address first, at most QUIC_DOOR_CONNS are taken, and what it named is not lost on the way. The
  * relay between the clients and the server (the session manager's part, udpother.h) is this test:
- * it counts what goes by. */
+ * it counts what goes by, and makes the tickets for the clients' next connections (quicticket.h).
+ */
+
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <winpr/wtypes.h>
 #include <winpr/crt.h>
 #include <winpr/environment.h>
 #include <winpr/interlocked.h>
+#include <winpr/path.h>
 #include <winpr/synch.h>
 #include <winpr/sysinfo.h>
 #include <winpr/thread.h>
@@ -24,6 +30,7 @@
 #include <freerdp/settings.h>
 
 #include "../quic.h"
+#include "../quicticket.h"
 #include "../udpother.h"
 #include "../utils.h"
 
@@ -47,6 +54,9 @@ typedef struct
 	LONG retries; /* the server's Retry packets */
 	LONG largest; /* of those, in bytes */
 	LONG back;    /* first packets the server gave back (UDPOTHER_KEEP) */
+	LONG asked;   /* tickets the server asked for (UDPOTHER_TICKET): the n-th is all n */
+	LONG shown;   /* the clients' first packets with a ticket */
+	LONG last;    /* the number of the last one shown */
 	HANDLE thread;
 } Relay;
 
@@ -82,6 +92,13 @@ static DWORD WINAPI relay_thread(LPVOID arg)
 			                        0, (struct sockaddr*)&from, &len);
 			if ((n > 0) && has_no_token(&m[UDPOTHER_HEADER], (size_t)n))
 				(void)InterlockedIncrement(&r->firsts);
+			const BYTE* ticket =
+			    (n > 0) ? quicticket_find(&m[UDPOTHER_HEADER], (size_t)n) : nullptr;
+			if (ticket)
+			{
+				(void)InterlockedExchange(&r->last, ticket[1]);
+				(void)InterlockedIncrement(&r->shown);
+			}
 			if ((n > 0) && udpother_encode(m, (struct sockaddr*)&from, (size_t)len))
 				(void)_send(r->relay, (const char*)m, UDPOTHER_HEADER + n, 0);
 		}
@@ -90,6 +107,13 @@ static DWORD WINAPI relay_thread(LPVOID arg)
 			struct sockaddr_storage to = WINPR_C_ARRAY_INIT;
 			size_t len = 0;
 			const int n = _recv(r->relay, (char*)m, sizeof(m), 0);
+			if ((n == UDPOTHER_HEADER) && (m[0] == UDPOTHER_TICKET))
+			{
+				memset(&m[UDPOTHER_HEADER], InterlockedIncrement(&r->asked), QUICTICKET_LEN);
+				m[UDPOTHER_HEADER] = QUICTICKET_MARK;
+				(void)_send(r->relay, (const char*)m, UDPOTHER_HEADER + QUICTICKET_LEN, 0);
+				continue;
+			}
 			if (n <= UDPOTHER_HEADER)
 				continue;
 			if (m[0] == UDPOTHER_KEEP)
@@ -193,6 +217,105 @@ static DWORD WINAPI open_gate_thread(LPVOID arg)
 	Sleep(300);
 	(void)InterlockedExchange(gate, 0);
 	return 0;
+}
+
+/* the settings of ann, who keeps tickets in this folder */
+static BOOL ann(rdpSettings* settings, const char* config, const char* user)
+{
+	return settings && freerdp_settings_set_string(settings, FreeRDP_ConfigPath, config) &&
+	       freerdp_settings_set_string(settings, FreeRDP_Username, user);
+}
+
+static size_t tickets_left(const char* path)
+{
+	struct stat st;
+	return (stat(path, &st) == 0) ? (size_t)st.st_size / (8 + QUICTICKET_LEN) : 0;
+}
+
+static BOOL tickets_become(const char* path, size_t want)
+{
+	for (int x = 0; (tickets_left(path) != want) && (x < 300); x++)
+		Sleep(10);
+	(void)printf("%" PRIuz " tickets kept, %" PRIuz " wanted\n", tickets_left(path), want);
+	return tickets_left(path) == want;
+}
+
+/* what the server gives after a login is kept only once the client knows of the login, and comes
+ * back in the first packet of its next connection, each time another one */
+static BOOL run_tickets(rdpQuicListener* listener, Relay* r, LONG* gate, const char* config)
+{
+	rdpContext context = WINPR_C_ARRAY_INIT;
+	rdpContext other = WINPR_C_ARRAY_INIT;
+	BOOL refused = FALSE;
+	context.settings = freerdp_settings_new(0);
+	other.settings = freerdp_settings_new(0);
+	TEST(ann(context.settings, config, "DOM\\ann") && ann(other.settings, config, "bob"));
+	char* path = quicticket_path(context.settings, "127.0.0.1", r->port);
+	TEST(path);
+
+	(void)InterlockedExchange(gate, 0);
+	for (LONG round = 0; round < 3; round++)
+	{
+		/* the last round is at the door: the Retry goes with a ticket as well */
+		if (round == 2)
+			(void)InterlockedExchange(gate, QUIC_GATE_DOOR);
+		(void)InterlockedExchange(&r->shown, 0);
+		(void)retries(r);
+		rdpQuicConn* c = quic_client_connect(&context, "127.0.0.1", r->port, 5000, &refused);
+		TEST(c);
+		TEST((InterlockedCompareExchange(&r->shown, 0, 0) > 0) == (round > 0));
+		TEST((retries(r) > 0) == (round == 2));
+		/* one of the two newest, which come in any order */
+		TEST((round == 0) || ((InterlockedCompareExchange(&r->last, 0, 0) + 1) / 2 == round));
+		TEST(tickets_left(path) == (size_t)round);
+
+		/* the server has a connection once the client's stream says something */
+		int status = 0;
+		rdpTransportLayer* layer = nullptr;
+		quic_conn_hold(c);
+		layer = quic_conn_new_layer(c, nullptr);
+		TEST(layer);
+		status = layer->Write(layer->userContext, "x", 1);
+		TEST(status == 1);
+		TEST(WaitForSingleObject(quic_listener_get_event(listener), 5000) == WAIT_OBJECT_0);
+		rdpQuicConn* s = quic_listener_accept(listener);
+		TEST(s);
+
+		quic_conn_give_tickets(s);
+		for (int x = 0;
+		     (InterlockedCompareExchange(&r->asked, 0, 0) < 2 * (round + 1)) && (x < 300); x++)
+			Sleep(10);
+		TEST(InterlockedCompareExchange(&r->asked, 0, 0) == 2 * (round + 1));
+		Sleep(200);
+		TEST(tickets_left(path) == (size_t)round); /* no login that the client knows of */
+		quic_conn_logged_on(c, context.settings);
+		TEST(tickets_become(path, (size_t)round + 2));
+		struct stat st;
+		TEST((stat(path, &st) == 0) && ((st.st_mode & 0777) == 0600));
+
+		quic_conn_close(s);
+		transport_layer_free(layer);
+		quic_conn_unref(c);
+		TEST(count_becomes(listener, 0));
+	}
+
+	/* another user of the same server has none of them, and the name in two parts is the same */
+	(void)InterlockedExchange(&r->shown, 0);
+	rdpQuicConn* c = quic_client_connect(&other, "127.0.0.1", r->port, 5000, &refused);
+	TEST(c);
+	quic_conn_close(c);
+	TEST(InterlockedCompareExchange(&r->shown, 0, 0) == 0);
+	TEST(ann(context.settings, config, "ann"));
+	TEST(freerdp_settings_set_string(context.settings, FreeRDP_Domain, "DOM"));
+	char* same = quicticket_path(context.settings, "127.0.0.1", r->port);
+	TEST(same && (strcmp(same, path) == 0));
+	free(same);
+
+	(void)unlink(path);
+	free(path);
+	freerdp_settings_free(context.settings);
+	freerdp_settings_free(other.settings);
+	return count_becomes(listener, 0);
 }
 
 static BOOL run(rdpQuicListener* listener, Relay* r, LONG* gate)
@@ -325,8 +448,20 @@ int TestQuicDoor(int argc, char* argv[])
 	if ((WSAStartup(MAKEWORD(2, 2), &wsa) == 0) && settings && server_settings(settings) &&
 	    (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0))
 		listener = quic_listener_new_relay(pair[0], TRUE, settings, nullptr, &gate);
-	if (listener && relay_start(&relay, (SOCKET)pair[1]) && run(listener, &relay, &gate))
+	char* name =
+	    GetCombinedPath(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", "TestQuicDoorXXXXXX");
+	const char* config = name ? mkdtemp(name) : nullptr;
+	if (listener && config && relay_start(&relay, (SOCKET)pair[1]) &&
+	    run(listener, &relay, &gate) && run_tickets(listener, &relay, &gate, config))
 		rc = 0;
+	if (config)
+	{
+		char* server = GetCombinedPath(config, "server");
+		(void)rmdir(server);
+		(void)rmdir(config);
+		free(server);
+	}
+	free(name);
 
 	(void)InterlockedExchange(&relay.stop, 1);
 	if (relay.thread)

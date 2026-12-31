@@ -47,24 +47,29 @@ extern "C"
 		bool member;      /**< that user may get a headless desktop */
 		bool desktop;     /**< that user's desktop runs */
 		bool others;      /**< another user could be meant: a second member of the group, or an
-		                       account with a server certificate */
+		                       account with a server certificate. A server waits then too, but only
+		                       for the QUIC clients with a ticket for its user (sesman_ticket.h) */
 		bool certificate; /**< that user's certificate and key are there, whole and readable */
 	} SesmanDoorFacts;
 
 	typedef enum
 	{
 		SESMAN_DOOR_OPEN = 0,
+		SESMAN_DOOR_OPEN_TICKET, /**< for the clients with a ticket for that user: others can be
+		                            meant */
 		SESMAN_DOOR_NO_QUIC,
 		SESMAN_DOOR_SERVED,
 		SESMAN_DOOR_NOBODY,
 		SESMAN_DOOR_NO_MEMBER,
 		SESMAN_DOOR_DESKTOP,
-		SESMAN_DOOR_OTHERS,
 		SESMAN_DOOR_NO_CERTIFICATE
 	} SesmanDoorWhy;
 
-	/** SESMAN_DOOR_OPEN, or the first reason against it */
+	/** SESMAN_DOOR_OPEN, SESMAN_DOOR_OPEN_TICKET, or the first reason against it */
 	SesmanDoorWhy sesman_door_why(const SesmanDoorFacts* facts);
+
+	/** Whether a server may wait */
+	bool sesman_door_is_open(SesmanDoorWhy why);
 
 	/** That reason for a log line, without a user's name */
 	const char* sesman_door_why_text(SesmanDoorWhy why);

@@ -30,14 +30,17 @@ SesmanDoorWhy sesman_door_why(const SesmanDoorFacts* facts)
 		return SESMAN_DOOR_NO_MEMBER;
 	if (facts->desktop)
 		return SESMAN_DOOR_DESKTOP;
-	/* a client of the other user, one from before 2026-12-12, would see the first user's
-	 * certificate as a changed one */
-	if (facts->others)
-		return SESMAN_DOOR_OTHERS;
 	/* a server that finds none makes one: a new question for every client that knows the old one */
 	if (!facts->certificate)
 		return SESMAN_DOOR_NO_CERTIFICATE;
-	return SESMAN_DOOR_OPEN;
+	/* a client of the other user, one from before 2026-12-12, would see the first user's
+	 * certificate as a changed one: only who has a ticket for the first user gets there */
+	return facts->others ? SESMAN_DOOR_OPEN_TICKET : SESMAN_DOOR_OPEN;
+}
+
+bool sesman_door_is_open(SesmanDoorWhy why)
+{
+	return (why == SESMAN_DOOR_OPEN) || (why == SESMAN_DOOR_OPEN_TICKET);
 }
 
 const char* sesman_door_why_text(SesmanDoorWhy why)
@@ -46,6 +49,9 @@ const char* sesman_door_why_text(SesmanDoorWhy why)
 	{
 		case SESMAN_DOOR_OPEN:
 			return "a server waits for a login";
+		case SESMAN_DOOR_OPEN_TICKET:
+			return "a server waits for a login, over QUIC only of the clients with a ticket for "
+			       "its user";
 		case SESMAN_DOOR_NO_QUIC:
 			return "this session manager does not relay QUIC";
 		case SESMAN_DOOR_SERVED:
@@ -56,8 +62,6 @@ const char* sesman_door_why_text(SesmanDoorWhy why)
 			return "the user who served QUIC last gets no headless desktop";
 		case SESMAN_DOOR_DESKTOP:
 			return "the desktop of the user who served QUIC last runs";
-		case SESMAN_DOOR_OTHERS:
-			return "more than one user can be asked for";
 		case SESMAN_DOOR_NO_CERTIFICATE:
 			return "the certificate of the user who served QUIC last cannot be read";
 	}
@@ -66,7 +70,7 @@ const char* sesman_door_why_text(SesmanDoorWhy why)
 
 unsigned sesman_door_wait(SesmanDoorWhy why, unsigned failed)
 {
-	if ((why != SESMAN_DOOR_OPEN) || (failed == 0))
+	if (!sesman_door_is_open(why) || (failed == 0))
 		return SESMAN_DOOR_LOOK_MS;
 	unsigned wait = SESMAN_DOOR_RETRY_MS;
 	for (unsigned x = 1; (x < failed) && (wait < SESMAN_DOOR_LOOK_MS); x++)

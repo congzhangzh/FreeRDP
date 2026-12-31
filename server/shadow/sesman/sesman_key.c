@@ -95,13 +95,14 @@ static int key_open_dir(const char* path)
 	return dir;
 }
 
-static bool key_transfer(int fd, uint8_t* data, size_t length, bool out)
+/* one of the two: out is written, or in is read */
+static bool key_transfer(int fd, uint8_t* in, const uint8_t* out, size_t length)
 {
 	size_t done = 0;
 	while (done < length)
 	{
 		const ssize_t rc =
-		    out ? write(fd, data + done, length - done) : read(fd, data + done, length - done);
+		    out ? write(fd, out + done, length - done) : read(fd, in + done, length - done);
 		if ((rc < 0) && (errno == EINTR))
 			continue;
 		if (rc <= 0)
@@ -120,13 +121,13 @@ static int key_read(int dir, const char* name, uint8_t* data, size_t length)
 	struct stat st;
 	const bool good = (fstat(fd, &st) == 0) && S_ISREG(st.st_mode) && (st.st_uid == geteuid()) &&
 	                  ((st.st_mode & (S_IRWXG | S_IRWXO)) == 0) && (st.st_size == (off_t)length) &&
-	                  key_transfer(fd, data, length, false);
+	                  key_transfer(fd, data, NULL, length);
 	close(fd);
 	return good ? 1 : -1;
 }
 
 /* a new file, 0600 from its first moment, then in the old one's place in one step */
-static bool key_save(int dir, const char* name, uint8_t* data, size_t length)
+static bool key_save(int dir, const char* name, const uint8_t* data, size_t length)
 {
 	char fresh[64];
 	(void)snprintf(fresh, sizeof(fresh), "%s.new", name);
@@ -136,7 +137,7 @@ static bool key_save(int dir, const char* name, uint8_t* data, size_t length)
 	    openat(dir, fresh, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
 	if (fd < 0)
 		return false;
-	bool saved = key_transfer(fd, data, length, true) && (fsync(fd) == 0);
+	bool saved = key_transfer(fd, NULL, data, length) && (fsync(fd) == 0);
 	if (close(fd) != 0)
 		saved = false;
 	if (saved && (renameat(dir, fresh, dir, name) == 0))
@@ -268,4 +269,33 @@ SesmanKeyState sesman_key_init(const char* path)
 bool sesman_key_for_user(uid_t uid, uint8_t key[SESMAN_KEY_LEN])
 {
 	return key_derive(key_label, sizeof(key_label), (uint32_t)uid, key);
+}
+
+bool sesman_key_load_file(const char* name, uint8_t* data, size_t length)
+{
+	const int dir = key_open_dir(g_dir);
+	if (dir < 0)
+		return false;
+	const bool loaded = key_read(dir, name, data, length) == 1;
+	close(dir);
+	return loaded;
+}
+
+bool sesman_key_save_file(const char* name, const uint8_t* data, size_t length)
+{
+	const int dir = key_open_dir(g_dir);
+	if (dir < 0)
+		return false;
+	const bool saved = key_save(dir, name, data, length);
+	close(dir);
+	return saved;
+}
+
+void sesman_key_remove_file(const char* name)
+{
+	const int dir = key_open_dir(g_dir);
+	if (dir < 0)
+		return;
+	(void)unlinkat(dir, name, 0);
+	close(dir);
 }

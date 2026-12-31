@@ -1133,6 +1133,24 @@ BOOL transport_ask_for_life(rdpTransport* transport)
 	                       &transport->tcpLife);
 }
 
+void transport_quic_give_tickets(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+#if defined(WITH_QUIC)
+	if (transport->quicConn)
+		quic_conn_give_tickets(transport->quicConn);
+#endif
+}
+
+void transport_quic_logged_on(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+#if defined(WITH_QUIC)
+	if (transport->quicConn)
+		quic_conn_logged_on(transport->quicConn, transport_get_context(transport)->settings);
+#endif
+}
+
 int transport_quic_linger(rdpTransport* transport, UINT32 ms, size_t* dropped)
 {
 	WINPR_ASSERT(transport);

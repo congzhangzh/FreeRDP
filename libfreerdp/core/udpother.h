@@ -71,6 +71,10 @@
 #define UDPOTHER_KEEPS 3
 /** from the server: the first packet of the client the header names, for the next server */
 #define UDPOTHER_KEEP 4
+/** from the server, the header alone: a client has logged in, a ticket for its next connection is
+ *  wanted (quicticket.h). From the listener, its answer: the header, then the ticket. An older
+ *  listener or server drops both */
+#define UDPOTHER_TICKET 5
 #define UDPOTHER_HEADER 24
 
 /** the smallest datagram that carries a client's first QUIC packet (RFC 9000 14.1) */

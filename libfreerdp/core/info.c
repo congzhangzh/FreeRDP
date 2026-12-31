@@ -1441,10 +1441,14 @@ BOOL rdp_recv_save_session_info(rdpRdp* rdp, wStream* s)
 	Stream_Read_UINT32(s, infoType); /* infoType (4 bytes) */
 
 	/* the user is logged on ([MS-RDPBCGR] 2.2.10.1.1): a certificate accepted over QUIC is
-	 * stored now (tls.h); a logon error (INFO_TYPE_LOGON_EXTENDED_INF) is no logon */
+	 * stored now (tls.h), and the server's tickets (quicticket.h); a logon error
+	 * (INFO_TYPE_LOGON_EXTENDED_INF) is no logon */
 	if ((infoType == INFO_TYPE_LOGON) || (infoType == INFO_TYPE_LOGON_LONG) ||
 	    (infoType == INFO_TYPE_LOGON_PLAIN_NOTIFY))
+	{
 		(void)freerdp_tls_store_deferred(transport_get_tls(rdp->transport));
+		transport_quic_logged_on(rdp->transport);
+	}
 
 	switch (infoType)
 	{

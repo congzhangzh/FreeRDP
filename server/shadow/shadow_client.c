@@ -1229,6 +1229,8 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 		subsystem = client->subsystem;
 	}
 #endif
+	if (authStatus >= 0)
+		freerdp_peer_quic_give_tickets(peer);
 	if ((authStatus >= 0) && subsystem->ClientLoggedIn)
 		subsystem->ClientLoggedIn(subsystem, client);
 
@@ -5604,7 +5606,7 @@ typedef struct
 	UINT32 window; /* the bytes that may be on the way, 0: none of this data yet */
 	UINT64 nextMs; /* without marks: when the next one goes */
 	UINT64 startMs;
-	size_t sent; /* since startMs */
+	size_t sent;     /* since startMs */
 	UINT64 linkRate; /* shadow_large_link_rate(), bytes per second, 0: not read yet */
 } SHADOW_LARGE_SEND;
 

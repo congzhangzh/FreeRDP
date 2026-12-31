@@ -173,6 +173,7 @@ typedef struct
 	SOCKET sockfd; /* the listener's socket the sender's datagrams came in on */
 	udpLocalAddress local;
 	UINT64 seen; /* GetTickCount64() of its last datagram */
+	INT64 user;  /* whom the ticket of its first packet was for, -1: nobody (quicticket.h) */
 } udpListenerRoute;
 
 /* freerdp_udp_listener_keep_other(): a client waits 5 s for QUIC's answer, then it goes to TCP */
@@ -197,6 +198,9 @@ typedef struct
 	size_t routeCount;
 	udpListenerRoute candidates[UDPLISTENER_CANDIDATES]; /* a route once QUIC's server answers */
 	size_t candidateCount;
+	BOOL some; /* not every new client is taken, only those with a ticket for this user */
+	INT64 user;
+	BOOL waits; /* the relay's server waits at the door: that is for its new clients too */
 	BOOL keep;
 	udpListenerKept kept[UDPLISTENER_KEPT]; /* oldest first */
 	size_t keptCount;
@@ -236,6 +240,9 @@ struct rdp_udp_listener
 	udpListenerOther other;
 	FreeRDP_UdpOtherAnswerFn otherAnswer;
 	void* otherAnswerCustom;
+	FreeRDP_UdpOtherWhoFn otherWho;
+	FreeRDP_UdpOtherTicketFn otherTicket;
+	void* otherTicketCustom;
 	FreeRDP_UdpOtherEndedFn otherEnded;
 	void* otherEndedCustom;
 

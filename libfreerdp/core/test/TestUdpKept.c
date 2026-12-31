@@ -12,6 +12,7 @@
 
 #include "../udplistener.h"
 #include "../udplistener_internal.h"
+#include "../quicticket.h"
 #include "../udpother.h"
 
 #define SIZE 1200
@@ -59,17 +60,57 @@ static BOOL refused(SOCKET client, DWORD ms)
 	return (recv_within(client, got, sizeof(got), ms) == 2) && (memcmp(got, "no", 2) == 0);
 }
 
-/* the client's first packet; its last byte says which one it is */
-static BOOL come(SOCKET client, BYTE which)
+#define ANN 1000
+#define BOB 0 /* root counts as a user like the others */
+
+/* a session manager's: the ticket's second byte says whom it is for, the third is its number */
+static BOOL g_used[256];
+static LONG g_made = 0;
+
+static INT64 who(void* custom, const BYTE* ticket)
+{
+	WINPR_UNUSED(custom);
+	if ((ticket[1] == 0) || g_used[ticket[2]])
+		return -1;
+	g_used[ticket[2]] = TRUE;
+	return (ticket[1] == 'a') ? ANN : BOB;
+}
+
+static BOOL make(void* custom, BYTE* ticket)
+{
+	WINPR_UNUSED(custom);
+	memset(ticket, 0x11, QUICTICKET_LEN);
+	ticket[0] = QUICTICKET_MARK;
+	return InterlockedIncrement(&g_made) < 3;
+}
+
+/* the client's first packet; its last byte says which one it is, and is its ticket's number. whose:
+ * 'a' or 'b', 0: a ticket nobody knows; -1: none */
+static BOOL come_for(SOCKET client, BYTE which, int whose)
 {
 	BYTE first[SIZE];
 	memset(first, 0x5A, sizeof(first));
 	const BYTE head[5] = { 0xC3, 0, 0, 0, 1 };
 	memcpy(first, head, sizeof(head));
+	/* two IDs of 18 bytes, then the token */
+	first[5] = 18;
+	first[24] = 18;
+	first[43] = (whose >= 0) ? QUICTICKET_LEN : 0;
+	if (whose >= 0)
+	{
+		first[44] = QUICTICKET_MARK;
+		first[45] = (BYTE)whose;
+		first[46] = which;
+	}
 	first[SIZE - 1] = which;
 	const int rc = _send(client, (const char*)first, sizeof(first), 0);
 	Sleep(20); /* in order: one listener, many sockets */
 	return rc == SIZE;
+}
+
+static BOOL come(SOCKET client, BYTE which)
+{
+	return come_for(client, which, -1);
 }
 
 /* the server's end of the relay gets this client's first packet */
@@ -104,6 +145,104 @@ static BOOL ends(freerdp_udp_listener* listener, int fd)
 		Sleep(5);
 	}
 	return FALSE;
+}
+
+/* freerdp_udp_listener_set_other_user(): a server that waits for ann, on a computer where bob can
+ * be meant too */
+static BOOL run_user(freerdp_udp_listener* listener, SOCKET clients[])
+{
+	int pair[2] = { -1, -1 };
+	BYTE m[UDPOTHER_HEADER + SIZE] = WINPR_C_ARRAY_INIT;
+
+	freerdp_udp_listener_set_other_tickets(listener, who, make, nullptr);
+
+	/* the next server is on its way: only ann's client is kept, the others hear no at once */
+	freerdp_udp_listener_keep_other(listener, TRUE);
+	freerdp_udp_listener_set_other_user(listener, ANN, FALSE);
+	TEST(come_for(clients[0], 50, 'a'));
+	TEST(come_for(clients[1], 51, 'b'));
+	TEST(come_for(clients[2], 52, 0));
+	TEST(come(clients[3], 53));
+	TEST(quiet(clients[0]));
+	TEST(refused(clients[1], 1000));
+	TEST(refused(clients[2], 1000));
+	TEST(refused(clients[3], 1000));
+
+	/* it waits at the door: the same */
+	freerdp_udp_listener_set_other_user(listener, ANN, TRUE);
+	TEST(freerdp_udp_socket_pair(pair));
+	TEST(freerdp_udp_listener_set_other(listener, pair[1]));
+	TEST(told(pair[0], 1));
+	TEST(arrives(pair[0], 50));
+	TEST(come_for(clients[1], 54, 'b'));
+	TEST(come_for(clients[2], 55, 0));
+	TEST(come(clients[3], 56));
+	TEST(refused(clients[1], 1000));
+	TEST(refused(clients[2], 1000));
+	TEST(refused(clients[3], 1000));
+	TEST(come_for(clients[4], 57, 'a'));
+	TEST(arrives(pair[0], 57));
+
+	/* one use: the same ticket from somebody else is none */
+	TEST(come_for(clients[7], 57, 'a'));
+	TEST(refused(clients[7], 1000));
+
+	/* who is in stays in, whatever the packet: after a Retry ann's client comes again with an ID
+	 * that the server chose */
+	TEST(come(clients[4], 58));
+	TEST(arrives(pair[0], 58));
+	TEST(quiet((SOCKET)pair[0]));
+
+	/* nobody else can be meant any more: every client is taken */
+	freerdp_udp_listener_set_other_user(listener, -1, TRUE);
+	TEST(come_for(clients[1], 59, 'b'));
+	TEST(arrives(pair[0], 59));
+
+	/* its desktop is open: every client is taken too, the server looks at the cookie */
+	freerdp_udp_listener_set_other_user(listener, ANN, FALSE);
+	TEST(come(clients[3], 60));
+	TEST(arrives(pair[0], 60));
+	/* the server asks for tickets, and gets what there is */
+	const BYTE ask[UDPOTHER_HEADER] = { UDPOTHER_TICKET };
+	for (int x = 0; x < 3; x++)
+		TEST(_send((SOCKET)pair[0], (const char*)ask, sizeof(ask), MSG_NOSIGNAL) > 0);
+	for (int x = 0; x < 2; x++)
+	{
+		TEST(recv_within((SOCKET)pair[0], m, sizeof(m), 1000) == UDPOTHER_HEADER + QUICTICKET_LEN);
+		TEST(m[0] == UDPOTHER_TICKET);
+		TEST(quicticket_is(&m[UDPOTHER_HEADER], QUICTICKET_LEN));
+	}
+	TEST(quiet((SOCKET)pair[0]));
+
+	/* everybody was taken, bob's ticket is used all the same */
+	TEST(!g_used[70]);
+	TEST(come_for(clients[8], 70, 'b'));
+	TEST(arrives(pair[0], 70));
+	TEST(g_used[70]);
+
+	/* its desktop ends, it gives bob's packet back: that is not kept for ann's next server */
+	TEST(come_for(clients[5], 61, 'b'));
+	TEST(recv_within((SOCKET)pair[0], m, sizeof(m), 2000) == UDPOTHER_HEADER + SIZE);
+	TEST(m[sizeof(m) - 1] == 61);
+	m[0] = UDPOTHER_KEEP;
+	TEST(_send((SOCKET)pair[0], (const char*)m, sizeof(m), MSG_NOSIGNAL) > 0);
+	TEST(refused(clients[5], 1000));
+	TEST(ends(listener, pair[0]));
+
+	/* kept, and only then somebody else can be meant */
+	freerdp_udp_listener_set_other_user(listener, -1, FALSE);
+	TEST(come(clients[6], 62));
+	freerdp_udp_listener_set_other_user(listener, ANN, TRUE);
+	TEST(freerdp_udp_socket_pair(pair));
+	TEST(freerdp_udp_listener_set_other(listener, pair[1]));
+	TEST(told(pair[0], 1));
+	TEST(refused(clients[6], 1000));
+	TEST(quiet((SOCKET)pair[0]));
+	TEST(ends(listener, pair[0]));
+
+	freerdp_udp_listener_set_other_user(listener, -1, FALSE);
+	freerdp_udp_listener_keep_other(listener, FALSE);
+	return TRUE;
 }
 
 static LONG g_ended = 0;
@@ -208,7 +347,7 @@ static BOOL run(freerdp_udp_listener* listener, SOCKET clients[], size_t count)
 	for (int x = 0; (InterlockedCompareExchange(&g_ended, 0, 0) < 4) && (x < 200); x++)
 		Sleep(5);
 	TEST(InterlockedCompareExchange(&g_ended, 0, 0) == 4);
-	return TRUE;
+	return run_user(listener, clients);
 }
 
 int TestUdpKept(int argc, char* argv[])

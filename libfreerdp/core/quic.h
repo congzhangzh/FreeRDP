@@ -83,6 +83,14 @@ extern "C"
 	 * QUIC_KEEP_ALIVE. Its answer counts as received in quic_conn_get_life(). */
 	FREERDP_LOCAL void quic_conn_ask(rdpQuicConn* conn);
 
+	/** @brief server: the client has logged in: it gets tickets for its next connections
+	 * (quicticket.h), when a session manager relays it and knows them. Any thread. */
+	FREERDP_LOCAL void quic_conn_give_tickets(rdpQuicConn* conn);
+
+	/** @brief client: the server said that the settings' user is logged on: the tickets that came,
+	 * and those that still come, are kept for them */
+	FREERDP_LOCAL void quic_conn_logged_on(rdpQuicConn* conn, const rdpSettings* settings);
+
 	/** @brief client: the address of this computer that the connection uses, for its whole life:
 	 * its socket is never moved to another one
 	 * @return FALSE for a server's connection */

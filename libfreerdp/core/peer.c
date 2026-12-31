@@ -1592,6 +1592,14 @@ freerdp_peer* freerdp_peer_new(int sockfd)
 	return client;
 }
 
+void freerdp_peer_quic_give_tickets(freerdp_peer* client)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->context);
+	WINPR_ASSERT(client->context->rdp);
+	transport_quic_give_tickets(client->context->rdp->transport);
+}
+
 int freerdp_peer_quic_linger(freerdp_peer* client, UINT32 ms, size_t* dropped)
 {
 	WINPR_ASSERT(client);

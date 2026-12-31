@@ -215,8 +215,9 @@ manager answers for the user whose server did last (`quic-last-user`, beside the
 the pre-start file it waits 15 s first: their next server is on its way and answers then, so the
 client comes back over QUIC, not over TCP.
 
-**Another user's QUIC** reaches the server that holds QUIC: the session manager sees only QUIC's
-encryption. That server closes the connection right after the client's X.224 cookie, before any
+**Another user's QUIC** reaches the server that holds QUIC once that one has its desktop (while it
+only waits for a login, see [below](#a-quic-connection-starts-the-desktop)): the user's name is
+inside QUIC's encryption. That server closes the connection right after the client's X.224 cookie, before any
 credentials, when the cookie names another user than its own (`a QUIC connection for another
 user ... the client connects over TCP`), with a "connect over TCP" close code; the client then
 connects over TCP, where the session manager reads the cookie and reaches that user's own server,
@@ -239,6 +240,28 @@ connection and says that it is there; the same server opens it, and from then on
 every other. The client stays connected meanwhile: no second connection, no second login. A client
 that comes over TCP while a server waits gets that server too.
 
+**When somebody else can be meant** (another member of `--headless-group`, or another account with a
+certificate of the shadow server), a server still waits for the user who served QUIC last, but the
+session manager hands it only the QUIC clients that show a ticket for that user. Every other client is
+refused at once, as when no server serves QUIC, and goes to TCP in one round trip, without a look at
+the first user's certificate: a client that has no ticket yet, a browser, an older client. When nobody
+else can be meant, all of them are taken. Once the desktop is open, every client is again handed on,
+and the server looks at the cookie.
+
+**Tickets** (`libfreerdp/core/quicticket.h`, `sesman_ticket.h`): a client that has logged in over QUIC
+gets two, inside the encrypted connection (QUIC's `NEW_TOKEN`), and shows one in the first packet of its
+next connection. A ticket is 16 random bytes after a fixed one. It says nothing about the user to
+anybody on the way, and no guessed name can be tried on it; only the session manager knows for whom it
+made it. It is good for one connection and for 30 days, so a client never shows the same one twice. It
+logs nobody in: Retry, certificate and login are as without it, and one that is unknown, old or used
+counts as none. The session manager keeps the last eight of each user, as hashes with the user's number
+and the time, in `quic-tickets` in its `StateDirectory=` (only root reads it; without that directory
+they last as long as the session manager). The client keeps four per server, port and user name in the
+`server` folder of its configuration, beside the known certificates, readable by its user only.
+
+One user has the QUIC port at a time, the waiting server's user included: while it waits, another
+user's server gets TCP and RDP-UDP only.
+
 **What this changes on the computer: with `--quic`, the user's own background services
 (`systemctl --user`) run from boot and go on after a logout, because the waiting server belongs to
 them.** Nothing is switched on for good: no linger, no enabled unit. A child of this service holds
@@ -249,14 +272,14 @@ No server waits, and a client's first connection is TCP as before, when
 
 - no user's server has served QUIC on this computer yet: the very first connection to a new computer
   is TCP. "QUIC only" then says that it got no answer;
-- somebody else can be meant: another member of `--headless-group`, or another account with a
-  certificate of the shadow server. QUIC's packets do not say whom they are for, and a client from
-  before 2026-12-12 would take the first user's certificate for a changed one;
+- another user served QUIC last, or somebody else can be meant and the client has no ticket for the user
+  (see above);
 - the user is not in `--headless-group`, or their certificate cannot be read (a home that is not
   open before the login). The waiting server never makes a certificate, and changes no file.
 
-The log says which (`no server waits for a login: ...`), without a user's name. It is looked at again
-every 5 minutes; a server that does not come up is tried again after 10 s, then 20, up to 5 minutes.
+The log says why no server waits (`no server waits for a login: ...`), without a user's name. It is
+looked at again every 5 minutes; a server that does not come up is tried again after 10 s, then 20,
+up to 5 minutes.
 While the next server is on its way, the first packet of a new client is kept for it (16 packets, one
 for each address, 4 s), so a client that comes back right after a logout stays on QUIC. After an
 update of the program, the waiting server ends by itself while nobody is connected, and the new one
@@ -266,6 +289,10 @@ Security notes, for a server that waits:
 
 - The desktop starts only after a good login, never for a name or a connection. Whoever connects
   has proved their address first (QUIC's Retry, RFC 9000 8.1.2).
+- A ticket in a client's first packet only chooses the way, it proves nothing. The proof of the address,
+  the certificate check and the login are the same with and without it. Whoever sees the packet can see
+  whether the server took the connection, and can use the ticket up by being faster: the client then
+  goes to TCP. They learn no name, and cannot test one.
 - The number of connections that wait, their time to the login and the time for the desktop to start
   are limited. One connection more is refused at once and goes to TCP.
 - The session manager takes the question for a desktop only from the server it started, and the

@@ -29,6 +29,7 @@
 
 #include <freerdp/log.h>
 
+#include "quicticket.h"
 #include "udpother.h"
 #include "udplistener_internal.h"
 
@@ -118,6 +119,7 @@ static udpListenerRoute* udplistener_route_add(udpListenerOther* other,
 	memset(route, 0, sizeof(*route));
 	memcpy(&route->addr, addr, addrlen);
 	route->addrlen = addrlen;
+	route->user = -1;
 	return route;
 }
 
@@ -188,11 +190,37 @@ static void udplistener_other_answer(freerdp_udp_listener* listener, const udpLi
 		udplistener_other_send(to->sockfd, &to->addr, to->addrlen, &to->local, out, n);
 }
 
+/* Caller holds the lock. Whether a new client is for the user a server waits for */
+static BOOL udplistener_other_is_for(const udpListenerOther* other, INT64 user)
+{
+	return !other->some || (user == other->user);
+}
+
+/* Caller holds the lock. Whom a new client's first packet is for, -1: it does not say. Its ticket
+ * is used with that, also when every client is taken: nobody can send it once more */
+static INT64 udplistener_other_who(freerdp_udp_listener* listener,
+                                   const struct sockaddr_storage* addr, size_t addrlen,
+                                   const BYTE* data, size_t length)
+{
+	const udpListenerOther* other = &listener->other;
+	for (size_t x = 0; x < other->keptCount; x++)
+	{
+		/* sent once more */
+		if (udpsocket_address_equal(&other->kept[x].from.addr, (const struct sockaddr*)addr,
+		                            addrlen))
+			return other->kept[x].from.user;
+	}
+	const BYTE* ticket = quicticket_find(data, length);
+	return (ticket && listener->otherWho) ? listener->otherWho(listener->otherTicketCustom, ticket)
+	                                      : -1;
+}
+
 /* Caller holds the lock. FALSE: not kept, the sender needs an answer */
 static BOOL udplistener_other_keep(udpListenerOther* other, const udpListenerRoute* from,
                                    const BYTE* data, size_t length)
 {
-	if (!other->keep || !udpother_is_quic_initial(data, length) || (length > UDPLISTENER_KEPT_SIZE))
+	if (!other->keep || !udpother_is_quic_initial(data, length) ||
+	    (length > UDPLISTENER_KEPT_SIZE) || !udplistener_other_is_for(other, from->user))
 		return FALSE;
 	for (size_t x = 0; x < other->keptCount; x++)
 	{
@@ -273,6 +301,29 @@ void freerdp_udp_listener_keep_other(freerdp_udp_listener* listener, BOOL keep)
 	LeaveCriticalSection(&listener->lock);
 }
 
+void freerdp_udp_listener_set_other_tickets(freerdp_udp_listener* listener,
+                                            FreeRDP_UdpOtherWhoFn who,
+                                            FreeRDP_UdpOtherTicketFn ticket, void* custom)
+{
+	WINPR_ASSERT(listener);
+	EnterCriticalSection(&listener->lock);
+	listener->otherWho = who;
+	listener->otherTicket = ticket;
+	listener->otherTicketCustom = custom;
+	LeaveCriticalSection(&listener->lock);
+}
+
+void freerdp_udp_listener_set_other_user(freerdp_udp_listener* listener, INT64 user, BOOL waits)
+{
+	WINPR_ASSERT(listener);
+	EnterCriticalSection(&listener->lock);
+	udpListenerOther* other = &listener->other;
+	other->some = user >= 0;
+	other->user = user;
+	other->waits = waits;
+	LeaveCriticalSection(&listener->lock);
+}
+
 void udplistener_other_receive(freerdp_udp_listener* listener, const udpListenerSocket* sock,
                                const struct sockaddr_storage* addr, size_t addrlen,
                                const udpLocalAddress* local, const BYTE* data, size_t length)
@@ -303,13 +354,15 @@ void udplistener_other_receive(freerdp_udp_listener* listener, const udpListener
 			WLog_DBG(TAG, "discarding a datagram from an unrecognized client");
 			return;
 		}
-		if (!open)
+		udpListenerRoute from = { .addrlen = addrlen, .sockfd = sock->sockfd, .local = *local };
+		if (addrlen > sizeof(from.addr))
+			return;
+		memcpy(&from.addr, addr, addrlen);
+		from.user = udplistener_other_who(listener, addr, addrlen, data, length);
+		const BOOL stranger = open && other->waits && !udplistener_other_is_for(other, from.user);
+		if (!open || stranger)
 		{
-			udpListenerRoute from = { .addrlen = addrlen, .sockfd = sock->sockfd, .local = *local };
-			if (addrlen > sizeof(from.addr))
-				return;
-			memcpy(&from.addr, addr, addrlen);
-			if (!udplistener_other_keep(other, &from, data, length))
+			if (stranger || !udplistener_other_keep(other, &from, data, length))
 				udplistener_other_answer(listener, &from, data, length);
 			return;
 		}
@@ -319,12 +372,26 @@ void udplistener_other_receive(freerdp_udp_listener* listener, const udpListener
 			WLog_DBG(TAG, "%d QUIC senders already: a new one is not heard", UDPLISTENER_ROUTES);
 			return;
 		}
+		route->user = from.user;
 	}
 	route->sockfd = sock->sockfd;
 	route->local = *local;
 	route->seen = GetTickCount64();
 
 	udplistener_other_hand_on(listener, route, data, length);
+}
+
+/* the relay thread: the relay's server asks for a ticket for a client that logged in */
+static void udplistener_other_give_ticket(freerdp_udp_listener* listener)
+{
+	BYTE message[UDPOTHER_HEADER + QUICTICKET_LEN] = { UDPOTHER_TICKET };
+	if (!listener->otherTicket ||
+	    !listener->otherTicket(listener->otherTicketCustom, &message[UDPOTHER_HEADER]))
+		return;
+	if (_send(listener->other.sockfd, (const char*)message, sizeof(message),
+	          MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+		WLog_DBG(TAG, "a ticket did not get to the other protocol's relay (error %d)",
+		         WSAGetLastError());
 }
 
 BOOL udplistener_other_forward(freerdp_udp_listener* listener)
@@ -354,6 +421,11 @@ BOOL udplistener_other_forward(freerdp_udp_listener* listener)
 		if (rc == 0)
 			return FALSE; /* the other end closed */
 		const size_t length = WINPR_ASSERTING_INT_CAST(size_t, rc);
+		if ((length == UDPOTHER_HEADER) && (message[0] == UDPOTHER_TICKET))
+		{
+			udplistener_other_give_ticket(listener);
+			continue;
+		}
 		struct sockaddr_storage to = WINPR_C_ARRAY_INIT;
 		size_t tolen = 0;
 		const BOOL answerOnly = (message[0] == UDPOTHER_ANSWER_ONLY);
@@ -461,6 +533,12 @@ BOOL freerdp_udp_listener_set_other(freerdp_udp_listener* listener, int fd)
 			const udpListenerKept* kept = &listener->other.kept[x];
 			if (!udplistener_socket_is_open(listener, kept->from.sockfd))
 				continue;
+			if (!udplistener_other_is_for(&listener->other, kept->from.user))
+			{
+				/* somebody else can be meant only since it was kept */
+				udplistener_other_answer(listener, &kept->from, kept->data, kept->length);
+				continue;
+			}
 			udpListenerRoute* route =
 			    udplistener_route_add(&listener->other, &kept->from.addr, kept->from.addrlen);
 			if (!route)

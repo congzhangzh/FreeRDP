@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <time.h>
 
 #include <winpr/assert.h>
 #include <winpr/cast.h>
@@ -58,6 +59,7 @@
 #include "udpother.h"
 #include "quic.h"
 #include "quic_cid.h"
+#include "quicticket.h"
 #include "h3wt.h"
 #include "wtcerts.h"
 
@@ -86,11 +88,12 @@
 /* the I/O thread waits 1 s at most: more between two of its marks (quic_client_mark) and the
  * process stood still */
 #define QUIC_STOOD_STILL (3ULL * NGTCP2_SECONDS)
-#define QUIC_KEEP_ALIVE (10ULL * NGTCP2_SECONDS) /* RDP sessions sit idle; keep NAT bindings */
+#define QUIC_KEEP_ALIVE (10ULL * NGTCP2_SECONDS)  /* RDP sessions sit idle; keep NAT bindings */
 #define QUIC_RETRY_VALID (10ULL * NGTCP2_SECONDS) /* a client comes back with the token by then */
 #define QUIC_CLOSE_LINGER_MS 2000 /* after Close(): wait this long for the last bytes' ACKs */
 /* but not when what was sent before has had no answer for this long: no ACK will come */
 #define QUIC_UNANSWERED (3ULL * NGTCP2_SECONDS)
+#define QUIC_TICKETS 2 /* for each login: one for the next connection, one in reserve */
 #define QUIC_WT_SIDE 4 /* WebTransport: our small streams (control, QPACK x2, the answer) */
 #define H3_STREAM_CREATION_ERROR 0x0103
 
@@ -199,6 +202,17 @@ struct rdp_quic_conn
 	BOOL txFin;     /* our side of stream 0 ends after txEnd (quic_conn_linger) */
 	BOOL txFinSent; /* written on the I/O thread only */
 
+	/* quicticket.h. Server: how many to ask the session manager for, and (the I/O thread only) how
+	 * many are to come. Client: where the server was dialled, those that came before the login was
+	 * known, and the file they go to from then on */
+	UINT32 ticketsWanted;
+	UINT32 ticketsAsked;
+	char* dialled;
+	UINT16 dialledPort;
+	BYTE tickets[QUICTICKET_KEEP][QUICTICKET_LEN];
+	size_t nTickets;
+	char* ticketFile;
+
 	X509* cert;
 	STACK_OF(X509) * chain;
 };
@@ -214,10 +228,10 @@ struct quic_engine
 	BOOL relayClosed;
 	LONG* gate; /* server, a relay's: QUIC_GATE_*, whom it takes (quic_listener_new_relay) */
 	uint8_t retrySecret[32]; /* server: what a Retry's token is made with; this engine only */
-	UINT32 softErrors; /* client: socket errors carried through once the connection was up */
-	quicCc cc;         /* server: for the clients that name none; client: its own */
-	UINT64 lastMark;   /* client: when the I/O thread was last seen running (quic_client_mark) */
-	BOOL overslept;    /* client: it stood still for longer than the session lives */
+	UINT32 softErrors;       /* client: socket errors carried through once the connection was up */
+	quicCc cc;               /* server: for the clients that name none; client: its own */
+	UINT64 lastMark; /* client: when the I/O thread was last seen running (quic_client_mark) */
+	BOOL overslept;  /* client: it stood still for longer than the session lives */
 	SOCKET sock;
 	HANDLE sockEvent;
 	HANDLE wakeEvent;
@@ -551,6 +565,8 @@ static void quic_conn_free(rdpQuicConn* c)
 	}
 	free(c->rx);
 	free(c->wtReq);
+	free(c->dialled);
+	free(c->ticketFile);
 	X509_free(c->cert);
 	sk_X509_pop_free(c->chain, X509_free);
 	if (c->readEvent)
@@ -605,6 +621,37 @@ void quic_conn_ask(rdpQuicConn* conn)
 	conn->ask = TRUE;
 	LeaveCriticalSection(&conn->lock);
 	quic_conn_wake(conn);
+}
+
+void quic_conn_give_tickets(rdpQuicConn* conn)
+{
+	WINPR_ASSERT(conn);
+	EnterCriticalSection(&conn->lock);
+	/* a browser keeps no tickets for us; without a session manager nobody asks whose server */
+	if (conn->relayed && !conn->h3)
+		conn->ticketsWanted = QUIC_TICKETS;
+	LeaveCriticalSection(&conn->lock);
+	quic_conn_wake(conn);
+}
+
+/* client, under c->lock: those that came go to their file, once the user is logged on */
+static void quic_conn_keep_tickets(rdpQuicConn* c)
+{
+	if (!c->ticketFile)
+		return;
+	for (size_t x = 0; x < c->nTickets; x++)
+		(void)quicticket_add(c->ticketFile, c->tickets[x], (UINT64)time(nullptr));
+	c->nTickets = 0;
+}
+
+void quic_conn_logged_on(rdpQuicConn* conn, const rdpSettings* settings)
+{
+	WINPR_ASSERT(conn);
+	EnterCriticalSection(&conn->lock);
+	if (!conn->ticketFile && conn->dialled)
+		conn->ticketFile = quicticket_path(settings, conn->dialled, conn->dialledPort);
+	quic_conn_keep_tickets(conn);
+	LeaveCriticalSection(&conn->lock);
 }
 
 BOOL quic_conn_get_own_address(rdpQuicConn* conn, struct sockaddr_storage* own)
@@ -1534,6 +1581,21 @@ static int quic_cb_extend_max_stream_data(WINPR_ATTR_UNUSED ngtcp2_conn* conn,
 	return 0;
 }
 
+/* client: a token of the server's for a next connection */
+static int quic_cb_new_token(WINPR_ATTR_UNUSED ngtcp2_conn* conn, const uint8_t* token,
+                             size_t tokenlen, void* user_data)
+{
+	rdpQuicConn* c = user_data;
+	if (!quicticket_is(token, tokenlen))
+		return 0;
+	EnterCriticalSection(&c->lock);
+	if (c->nTickets < ARRAYSIZE(c->tickets))
+		memcpy(c->tickets[c->nTickets++], token, tokenlen);
+	quic_conn_keep_tickets(c);
+	LeaveCriticalSection(&c->lock);
+	return 0;
+}
+
 static void quic_callbacks(ngtcp2_callbacks* cb, BOOL server)
 {
 	memset(cb, 0, sizeof(*cb));
@@ -1543,6 +1605,7 @@ static void quic_callbacks(ngtcp2_callbacks* cb, BOOL server)
 	{
 		cb->client_initial = ngtcp2_crypto_client_initial_cb;
 		cb->recv_retry = ngtcp2_crypto_recv_retry_cb;
+		cb->recv_new_token = quic_cb_new_token;
 	}
 	cb->recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
 	cb->encrypt = ngtcp2_crypto_encrypt_cb;
@@ -2425,6 +2488,33 @@ static void quic_client_test_freeze(quicEngine* e, quicTestFreeze where)
 	                             InterlockedExchange(&quic_test_freeze_ms, 0));
 }
 
+/* server: a client that logged in gets a ticket for its next connection. The session manager makes
+ * it, for this server's user: whichever of the clients that wait for one gets it */
+static void quic_engine_ask_tickets(quicEngine* e, rdpQuicConn* c, UINT32 count)
+{
+	const BYTE ask[UDPOTHER_HEADER] = { UDPOTHER_TICKET };
+	for (UINT32 x = 0; x < count; x++)
+	{
+		if (_send(e->sock, (const char*)ask, sizeof(ask), MSG_NOSIGNAL) == sizeof(ask))
+			c->ticketsAsked++;
+	}
+}
+
+static void quic_engine_give_ticket(quicEngine* e, const BYTE* ticket)
+{
+	for (size_t x = 0; x < e->nconns; x++)
+	{
+		rdpQuicConn* c = e->conns[x];
+		if (c->ticketsAsked == 0)
+			continue;
+		c->ticketsAsked--;
+		const int rv = ngtcp2_conn_submit_new_token(c->conn, ticket, QUICTICKET_LEN);
+		if (rv != 0)
+			WLog_WARN(TAG, "ngtcp2_conn_submit_new_token: %s", ngtcp2_strerror(rv));
+		return;
+	}
+}
+
 static void quic_engine_receive(quicEngine* e)
 {
 	uint8_t buf[65536];
@@ -2454,6 +2544,9 @@ static void quic_engine_receive(quicEngine* e)
 				return;
 			if ((n == UDPOTHER_HEADER) && (buf[0] == UDPOTHER_KEEPS))
 				e->relayKeeps = (buf[1] == 1);
+			if ((n == UDPOTHER_HEADER + QUICTICKET_LEN) && (buf[0] == UDPOTHER_TICKET) &&
+			    quicticket_is(&buf[UDPOTHER_HEADER], QUICTICKET_LEN))
+				quic_engine_give_ticket(e, &buf[UDPOTHER_HEADER]);
 			size_t len = 0;
 			if (((size_t)n <= UDPOTHER_HEADER) || !udpother_decode(buf, (size_t)n, &from, &len))
 				continue;
@@ -2559,6 +2652,8 @@ static DWORD quic_engine_service(quicEngine* e)
 		const BOOL ask = c->ask && c->handshakeDone;
 		if (ask)
 			c->ask = FALSE;
+		const UINT32 tickets = c->ticketsWanted;
+		c->ticketsWanted = 0;
 		const UINT64 answerBy =
 		    (!e->server && (c->firstTx != 0) && !c->rxAny) ? c->firstTx + QUIC_ANSWER_TIMEOUT : 0;
 		LeaveCriticalSection(&c->lock);
@@ -2575,6 +2670,8 @@ static DWORD quic_engine_service(quicEngine* e)
 			 * now. The flush below sends it, then the usual time counts again. */
 			if (ask)
 				ngtcp2_conn_set_keep_alive_timeout(c->conn, 1);
+			if (tickets > 0)
+				quic_engine_ask_tickets(e, c, tickets);
 
 			if (ngtcp2_conn_get_expiry2(c->conn) <= now)
 			{
@@ -2868,9 +2965,11 @@ static BOOL quic_is_address(const char* hostname)
 	       (inet_pton(AF_INET6, hostname, &a6.sin6_addr) == 1);
 }
 
-/* cancel (may be nullptr): an event that ends the wait */
-static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostname, DWORD timeout,
-                                    HANDLE cancel, const quicCc* cc, DWORD level, BOOL* refused)
+/* ticket (may be nullptr): says whose server is meant (quicticket.h). cancel (may be nullptr): an
+ * event that ends the wait */
+static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostname, UINT16 port,
+                                    const BYTE* ticket, DWORD timeout, HANDLE cancel,
+                                    const quicCc* cc, DWORD level, BOOL* refused)
 {
 	quicEngine* e = quic_engine_new(FALSE);
 	rdpQuicConn* c = nullptr;
@@ -2896,6 +2995,10 @@ static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostn
 	if (!c)
 		goto fail;
 	c->cc = *cc;
+	c->dialled = _strdup(hostname);
+	c->dialledPort = port;
+	if (!c->dialled)
+		goto fail;
 	memcpy(&c->remote, ai->ai_addr, ai->ai_addrlen);
 	c->remoteLen = WINPR_ASSERTING_INT_CAST(int, ai->ai_addrlen);
 
@@ -2921,6 +3024,12 @@ static rdpQuicConn* quic_client_try(const struct addrinfo* ai, const char* hostn
 		ngtcp2_transport_params tp;
 		quic_callbacks(&cb, FALSE);
 		quic_settings(&st, &tp, timeout, cc->code);
+		if (ticket)
+		{
+			st.token = ticket;
+			st.tokenlen = QUICTICKET_LEN;
+			st.token_type = NGTCP2_TOKEN_TYPE_NEW_TOKEN;
+		}
 		if (ngtcp2_conn_client_new(&c->conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb, &st,
 		                           &tp, nullptr, c) != 0)
 			goto fail;
@@ -3007,6 +3116,12 @@ static rdpQuicConn* quic_client_connect_int(const rdpSettings* settings, const c
 		return nullptr;
 	}
 
+	/* one for all of the host's addresses: at most one of them answers */
+	BYTE ticket[QUICTICKET_LEN] = WINPR_C_ARRAY_INIT;
+	char* tickets = quicticket_path(settings, hostname, port);
+	const BOOL ticketed = tickets && quicticket_take(tickets, ticket, (UINT64)time(nullptr));
+	free(tickets);
+
 	rdpQuicConn* c = nullptr;
 	const UINT64 end = GetTickCount64() + timeout;
 	for (const struct addrinfo* ai = result; ai && !c && !*refused; ai = ai->ai_next)
@@ -3014,7 +3129,8 @@ static rdpQuicConn* quic_client_connect_int(const rdpSettings* settings, const c
 		const UINT64 now = GetTickCount64();
 		if ((now >= end) || (cancel && (WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0)))
 			break;
-		c = quic_client_try(ai, hostname, (DWORD)(end - now), cancel, &cc, level, refused);
+		c = quic_client_try(ai, hostname, port, ticketed ? ticket : nullptr, (DWORD)(end - now),
+		                    cancel, &cc, level, refused);
 	}
 	freeaddrinfo(result);
 
