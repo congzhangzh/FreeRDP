@@ -334,6 +334,36 @@ static int test_place(void)
 	return 0;
 }
 
+/* a port that another program has for IPv4 is not ours for every address */
+static int test_port(void)
+{
+	const int kinds[] = { SOCK_STREAM, SOCK_DGRAM };
+	for (size_t x = 0; x < 2; x++)
+	{
+		const int s = hub_socket(AF_INET6, kinds[x]);
+		const int theirs = hub_socket(AF_INET, kinds[x]);
+		if (s < 0) /* a computer without IPv6 */
+		{
+			hub_close(theirs);
+			return 0;
+		}
+		struct sockaddr_in four = { .sin_family = AF_INET };
+		socklen_t len = sizeof(four);
+		CHECK(theirs >= 0);
+		CHECK(bind(theirs, (const struct sockaddr*)&four, len) == 0);
+		CHECK((kinds[x] != SOCK_STREAM) || (listen(theirs, 1) == 0));
+		CHECK(getsockname(theirs, (struct sockaddr*)&four, &len) == 0);
+		const struct sockaddr_in6 every = { .sin6_family = AF_INET6, .sin6_port = four.sin_port };
+		CHECK(hub_set(s, IPPROTO_IPV6, IPV6_V6ONLY, 0) == 0);
+		CHECK((kinds[x] != SOCK_STREAM) || (hub_port_again(s, 1) == 0));
+		CHECK(hub_port_take(s, (const struct sockaddr*)&every, sizeof(every)) != 0);
+		hub_close(theirs);
+		CHECK(hub_port_take(s, (const struct sockaddr*)&every, sizeof(every)) == 0);
+		hub_close(s);
+	}
+	return 0;
+}
+
 static int test_while(void)
 {
 	char name[32];
@@ -382,7 +412,7 @@ int main(void)
 	if (hub_os_start() != 0)
 		return 1;
 	return (test_wait() == 0) && (test_door() == 0) && (test_both() == 0) && (test_place() == 0) &&
-	               (test_while() == 0) && (test_files() == 0)
+	               (test_port() == 0) && (test_while() == 0) && (test_files() == 0)
 	           ? 0
 	           : 1;
 }
