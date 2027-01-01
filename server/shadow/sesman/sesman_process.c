@@ -35,6 +35,15 @@
 #include "sesman_brake.h"
 #include "sesman_process.h"
 
+/* "NSpid:", the process's number in each PID namespace from the one of this /proc down to its own:
+ * a second number, and it runs in a container. Its desktop is not one of this computer's. */
+static bool in_container(const char* numbers)
+{
+	unsigned here = 0;
+	unsigned inside = 0;
+	return sscanf(numbers, "%u %u", &here, &inside) == 2;
+}
+
 bool sesman_process_is(const char* proc, pid_t pid, uid_t uid, const char* name)
 {
 	if (pid <= 0)
@@ -50,6 +59,7 @@ bool sesman_process_is(const char* proc, pid_t pid, uid_t uid, const char* name)
 	bool program = false;
 	bool mine = false;
 	bool over = false;
+	bool container = false; /* a kernel without PID namespaces has no such line */
 	while (fgets(line, sizeof(line), f))
 	{
 		unsigned real = 0;
@@ -59,13 +69,15 @@ bool sesman_process_is(const char* proc, pid_t pid, uid_t uid, const char* name)
 		else if (sscanf(line, "State:\t%c", &state) == 1)
 			over = (state == 'Z') || (state == 'X');
 		else if (sscanf(line, "Uid:\t%u", &real) == 1)
-		{
 			mine = (real == uid);
+		else if (strncmp(line, "NSpid:", 6) == 0)
+		{
+			container = in_container(line + 6);
 			break;
 		}
 	}
 	(void)fclose(f);
-	return program && mine && !over;
+	return program && mine && !over && !container;
 }
 
 pid_t sesman_process_find(const char* proc, uid_t uid, const char* name)

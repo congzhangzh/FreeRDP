@@ -20,7 +20,8 @@ static int check(const char* what, int ok)
 }
 
 /* the first lines of a real /proc/<pid>/status (Linux 7.2) */
-static int put(int pid, const char* name, const char* state, unsigned real, unsigned effective)
+static int put_ns(int pid, const char* name, const char* state, unsigned real, unsigned effective,
+                  const char* ns)
 {
 	char path[400];
 	(void)snprintf(path, sizeof(path), "%s/%d", root, pid);
@@ -31,9 +32,17 @@ static int put(int pid, const char* name, const char* state, unsigned real, unsi
 		return 0;
 	(void)fprintf(f,
 	              "Name:\t%s\nUmask:\t0022\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\n"
-	              "PPid:\t1\nTracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t1000\t1000\t1000\t1000\n",
-	              name, state, pid, pid, real, effective, effective, effective);
+	              "PPid:\t1\nTracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t1000\t1000\t1000\t1000\n"
+	              "FDSize:\t256\nGroups:\t27 1000 \n%s",
+	              name, state, pid, pid, real, effective, effective, effective, ns);
 	return fclose(f) == 0;
+}
+
+static int put(int pid, const char* name, const char* state, unsigned real, unsigned effective)
+{
+	char ns[64];
+	(void)snprintf(ns, sizeof(ns), "NStgid:\t%d\nNSpid:\t%d\n", pid, pid);
+	return put_ns(pid, name, state, real, effective, ns);
 }
 
 static void drop(int pid)
@@ -60,6 +69,17 @@ static int test_process(void)
 	ok &= check("put", put(12, "gnome-shell", "Z (zombie)", 1000, 1000));
 	ok &= check("a zombie is none", sesman_process_find(root, 1000, "gnome-shell") == 0);
 	ok &= check("nor is it", !sesman_process_is(root, 12, 1000, "gnome-shell"));
+	/* a container's, with the same user number: not this computer's desktop */
+	ok &= check("put", put_ns(12, "gnome-shell", "S (sleeping)", 1000, 1000,
+	                          "NStgid:\t12\t1\nNSpid:\t12\t1\n"));
+	ok &= check("a container's is none", sesman_process_find(root, 1000, "gnome-shell") == 0);
+	ok &= check("nor is it the user's", !sesman_process_is(root, 12, 1000, "gnome-shell"));
+	ok &= check("put", put(13, "gnome-shell", "S (sleeping)", 1000, 1000));
+	ok &= check("the one beside it is", sesman_process_find(root, 1000, "gnome-shell") == 13);
+	drop(13);
+	/* a kernel without PID namespaces */
+	ok &= check("put", put_ns(12, "gnome-shell", "S (sleeping)", 1000, 1000, ""));
+	ok &= check("no such line", sesman_process_find(root, 1000, "gnome-shell") == 12);
 	/* the number belongs to another program by now */
 	ok &= check("put", put(12, "bash", "S (sleeping)", 1000, 1000));
 	ok &= check("another one", !sesman_process_is(root, 12, 1000, "gnome-shell"));

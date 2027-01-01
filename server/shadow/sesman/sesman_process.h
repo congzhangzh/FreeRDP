@@ -26,7 +26,8 @@
 
 /* The process of the user that runs this program (its name as /proc/<pid>/status says, 15
  * characters at most), 0 without one. One that has ended and waits for its parent (a zombie) is
- * none. proc: NULL for "/proc" */
+ * none, and so is one in a container (another PID namespace than that of proc): its desktop is not
+ * this computer's. proc: NULL for "/proc" */
 pid_t sesman_process_find(const char* proc, uid_t uid, const char* name);
 
 /* Is that process still there, and still this program of this user? */
