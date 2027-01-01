@@ -211,8 +211,14 @@ static int test_both(void)
 }
 
 /* an address of this computer that an answer to 127.0.0.1 doesn't leave from by itself */
-static int other_address(struct in_addr* out)
+static int other_address(const char* named, struct in_addr* out)
 {
+#if defined(_WIN32)
+	/* Windows takes calls to 127.0.0.2, but nothing leaves from an address that no adapter has:
+	 * whoever starts the test gives one to an adapter and names it here */
+	return named && (inet_pton(AF_INET, named, out) == 1) ? 0 : -1;
+#else
+	(void)named;
 	struct sockaddr_in at = { .sin_family = AF_INET };
 	socklen_t len = sizeof(at);
 	int s = hub_socket(AF_INET, SOCK_DGRAM);
@@ -232,15 +238,6 @@ static int other_address(struct in_addr* out)
 	hub_close(s);
 	*out = at.sin_addr;
 	return rc == 0 ? 0 : -1;
-}
-
-/* Wine tells which address a packet came to, and doesn't let an answer choose one */
-static int is_wine(void)
-{
-#if defined(_WIN32)
-	return GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") != NULL;
-#else
-	return 0;
 #endif
 }
 
@@ -271,7 +268,14 @@ static int place_one(int family, const struct sockaddr* to, socklen_t toLen, uin
 	CHECK(wait_one(s, POLLIN, 1000 * MS));
 	CHECK(hub_place_receive(s, data, sizeof(data), &from, &len, &own) == 5);
 	CHECK(own.family != 0);
+#if defined(_WIN32)
+	WSASetLastError(0);
+#endif
 	hub_place_send(s, data, 5, (const struct sockaddr*)&from, len, &own);
+#if defined(_WIN32)
+	if (WSAGetLastError() != 0)
+		(void)fprintf(stderr, "the answer was not sent: Windows says %d\n", WSAGetLastError());
+#endif
 	CHECK(wait_one(c, POLLIN, 1000 * MS));
 	CHECK(hub_receive_from(c, data, sizeof(data), &from, &len) == 5);
 	const void* answered = family == AF_INET ? (void*)&((struct sockaddr_in*)&from)->sin_addr
@@ -280,10 +284,7 @@ static int place_one(int family, const struct sockaddr* to, socklen_t toLen, uin
 	                   : family == AF_INET                         ? (void*)&own.four
 	                                                               : (void*)&own.six;
 	CHECK(memcmp(told, in, size) == 0);
-	if (is_wine())
-		(void)printf("Wine: the address of the answer is not tested\n");
-	else
-		CHECK(memcmp(answered, in, size) == 0);
+	CHECK(memcmp(answered, in, size) == 0);
 	/* one that is too long is cut, and the next is whole */
 	CHECK(hub_send_to(c, (const uint8_t*)"longer than that", 16, (const struct sockaddr*)&called,
 	                  toLen) == 16);
@@ -298,11 +299,11 @@ static int place_one(int family, const struct sockaddr* to, socklen_t toLen, uin
 	return 0;
 }
 
-static int test_place(void)
+static int test_place(const char* named)
 {
 	struct sockaddr_in four = { .sin_family = AF_INET };
 	const struct sockaddr_in6 six = { .sin6_family = AF_INET6, .sin6_addr = in6addr_loopback };
-	const int other = other_address(&four.sin_addr) == 0;
+	const int other = other_address(named, &four.sin_addr) == 0;
 	if (!other)
 		(void)printf("no second address here: not tested\n");
 	for (int x = 0; x < 2; x++)
@@ -438,12 +439,13 @@ static int test_files(void)
 	return 0;
 }
 
-int main(void)
+int main(int argc, char* argv[])
 {
 	if (hub_os_start() != 0)
 		return 1;
-	return (test_wait() == 0) && (test_door() == 0) && (test_both() == 0) && (test_place() == 0) &&
-	               (test_port() == 0) && (test_while() == 0) && (test_answer() == 0) && (test_files() == 0)
+	return (test_wait() == 0) && (test_door() == 0) && (test_both() == 0) &&
+	               (test_place(argc > 1 ? argv[1] : NULL) == 0) && (test_port() == 0) &&
+	               (test_while() == 0) && (test_answer() == 0) && (test_files() == 0)
 	           ? 0
 	           : 1;
 }
