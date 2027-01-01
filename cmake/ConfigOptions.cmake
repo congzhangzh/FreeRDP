@@ -163,6 +163,9 @@ option(WITH_SESSION_HUB
        "[experimental] Build freerdp-session-hub, reach a computer by its name through a hub (needs OpenSSL 3.5+ and ngtcp2)"
        OFF
 )
+option(WITH_WEB_GATEWAY
+       "[experimental] Build freerdp-web-gateway, the desktop server for a web page over a WebSocket (needs OpenSSL)" OFF
+)
 option(WITH_FFMPEG "Enable FFMPEG for audio/video encoding/decoding" ON)
 cmake_dependent_option(WITH_DSP_FFMPEG "Use FFMPEG for audio encoding/decoding" ON "WITH_FFMPEG" OFF)
 cmake_dependent_option(WITH_VIDEO_FFMPEG "Use FFMPEG for video encoding/decoding" ON "WITH_FFMPEG" OFF)
