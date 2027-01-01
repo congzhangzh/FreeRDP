@@ -68,6 +68,7 @@
 #include "sesman_brake.h"
 #include "sesman_door.h"
 #include "sesman_env.h"
+#include "sesman_fd.h"
 #include "sesman_life.h"
 #include "sesman_llvmpipe.h"
 #include "sesman_peer.h"
@@ -108,7 +109,7 @@
 #endif
 
 #define CR_MAX 1024          /* a Connection Request is far smaller */
-#define CR_TIMEOUT_S 10      /* to send it */
+#define CR_TIMEOUT_MS 10000  /* to send all of it */
 #define SHADOW_TIMEOUT_S 120 /* for the shadow server to listen (GNOME may be starting) */
 #define DESKTOP_END_MS 5000  /* for a desktop that was logged off to be gone */
 #define DESKTOP_LOOK_MS 100
@@ -202,22 +203,6 @@ static void env_dropped(const char* entry, const char* why)
 /* the Connection Request                                                  */
 /* ---------------------------------------------------------------------- */
 
-static bool read_full(int fd, uint8_t* buf, size_t len)
-{
-	size_t got = 0;
-	while (got < len)
-	{
-		const ssize_t n = read(fd, buf + got, len - got);
-		if (n > 0)
-			got += (size_t)n;
-		else if ((n < 0) && (errno == EINTR))
-			continue;
-		else
-			return false;
-	}
-	return true;
-}
-
 static bool write_full(int fd, const uint8_t* buf, size_t len)
 {
 	size_t done = 0;
@@ -239,7 +224,8 @@ static bool write_full(int fd, const uint8_t* buf, size_t len)
  * negotiation request. Returns the packet's length, 0 on error. */
 static size_t read_connection_request(int fd, uint8_t* buf, size_t size)
 {
-	if (!read_full(fd, buf, 4))
+	int left = CR_TIMEOUT_MS;
+	if (!sesman_fd_read_full(fd, buf, 4, &left))
 		return 0;
 	if (buf[0] != 3)
 	{
@@ -252,7 +238,7 @@ static size_t read_connection_request(int fd, uint8_t* buf, size_t size)
 		logmsg("bad Connection Request length %zu", len);
 		return 0;
 	}
-	if (!read_full(fd, buf + 4, len - 4))
+	if (!sesman_fd_read_full(fd, buf + 4, len - 4, &left))
 		return 0;
 	if ((buf[5] & 0xF0) != 0xE0)
 	{
@@ -1447,9 +1433,7 @@ static int desktop_connect(const Config* cfg, const char* peer, const struct pas
 
 static void handle(const Config* cfg, int client, const char* peer, int ctl)
 {
-	const struct timeval tv = { .tv_sec = CR_TIMEOUT_S };
 	(void)sesman_tcp_nodelay(client);
-	(void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	keep_alive(client);
 	/* the client's connection sends the picture: its congestion control is set here, as root,
 	 * before the privilege drop below (no tcp_allowed_congestion_control entry needed) */
@@ -1505,8 +1489,6 @@ static void handle(const Config* cfg, int client, const char* peer, int ctl)
 		return;
 	}
 
-	const struct timeval none = { 0 };
-	(void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
 	logmsg("%s: %s -> the shadow server of their %s session", peer, pw.pw_name,
 	       desktop_name(desktop));
 	int life = -1;

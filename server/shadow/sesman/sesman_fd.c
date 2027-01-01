@@ -24,6 +24,7 @@
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "sesman_fd.h"
@@ -118,4 +119,38 @@ bool sesman_fd_readable(int fd, int timeoutMs)
 		rc = poll(&p, 1, timeoutMs);
 	while ((rc < 0) && (errno == EINTR));
 	return (rc == 1) && (p.revents & (POLLIN | POLLHUP));
+}
+
+static int64_t now_ms(void)
+{
+	struct timespec ts = { 0 };
+	(void)clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ((int64_t)ts.tv_sec * 1000) + (ts.tv_nsec / 1000000);
+}
+
+bool sesman_fd_read_full(int sock, void* data, size_t len, int* leftMs)
+{
+	const int64_t end = now_ms() + *leftMs;
+	size_t got = 0;
+	while (got < len)
+	{
+		const int64_t left = end - now_ms();
+		*leftMs = (left > 0) ? (int)left : 0;
+		if (*leftMs == 0)
+			return false;
+		struct pollfd p = { .fd = sock, .events = POLLIN };
+		const int rc = poll(&p, 1, *leftMs);
+		if ((rc < 0) && (errno != EINTR))
+			return false;
+		if (rc <= 0)
+			continue;
+		const ssize_t n = recv(sock, (uint8_t*)data + got, len - got, MSG_DONTWAIT);
+		if (n > 0)
+			got += (size_t)n;
+		else if ((n == 0) || ((errno != EINTR) && (errno != EAGAIN) && (errno != EWOULDBLOCK)))
+			return false;
+	}
+	const int64_t left = end - now_ms();
+	*leftMs = (left > 0) ? (int)left : 0;
+	return true;
 }

@@ -43,6 +43,11 @@ extern "C"
 	/** Waits at most timeoutMs for something to read, an end counts too. */
 	bool sesman_fd_readable(int fd, int timeoutMs);
 
+	/** Reads exactly len bytes of a socket. *leftMs is the time for all of them, however slowly
+	 *  they come, and afterwards what is left of it, for the packet's next part.
+	 *  @return false: not in time, the other side closed, or an error */
+	bool sesman_fd_read_full(int sock, void* data, size_t len, int* leftMs);
+
 #ifdef __cplusplus
 }
 #endif
