@@ -56,6 +56,9 @@ class SdlCertBox : public SdlWidgetList
 	/** SDL_EVENT_USER_CERT_BOX: opens the box for a question that waits, or takes it away */
 	void look();
 
+	/** The app ends: an open box goes away while SDL and its fonts are still there */
+	void destroy();
+
 	/** @return true: the event was the box's, nobody else gets it */
 	[[nodiscard]] bool handle(const SDL_Event& event);
 

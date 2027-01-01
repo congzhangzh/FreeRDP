@@ -449,6 +449,8 @@ void SdlContext::cleanup()
 		_gpuVideo.shutdown((it != _windows.end()) ? it->second.renderer() : nullptr);
 	}
 	_lostUsable = false;
+	/* a stop ends the event loop before it could take an open box away. Before its parent window */
+	_certBox.destroy();
 	_windows.clear();
 	_dialog.destroy();
 	_primary.reset();

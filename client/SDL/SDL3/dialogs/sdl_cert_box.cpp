@@ -43,6 +43,11 @@ SdlCertBox::SdlCertBox(SdlContext* sdl) : _sdl(sdl)
 
 SdlCertBox::~SdlCertBox()
 {
+	destroy();
+}
+
+void SdlCertBox::destroy()
+{
 	close(false);
 }
 
