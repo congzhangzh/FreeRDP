@@ -263,8 +263,16 @@ void hub_place_send(int s, const uint8_t* data, size_t len, const struct sockadd
 	};
 	if (own->family != 0)
 	{
-		const int four = own->family == AF_INET;
-		const struct in_pktinfo v4 = { .ipi_spec_dst = own->four };
+		int four = own->family == AF_INET;
+		struct in_pktinfo v4 = { .ipi_spec_dst = own->four };
+#if defined(__APPLE__)
+		/* an IPv4 address on an IPv6 socket is told as IPv6, and asked for as IPv4 */
+		if (!four && IN6_IS_ADDR_V4MAPPED(&own->six))
+		{
+			four = 1;
+			memcpy(&v4.ipi_spec_dst, &own->six.s6_addr[12], sizeof(v4.ipi_spec_dst));
+		}
+#endif
 		const struct in6_pktinfo v6 = { .ipi6_addr = own->six, .ipi6_ifindex = own->network };
 		const size_t size = four ? sizeof(v4) : sizeof(v6);
 		m.msg_control = control;
