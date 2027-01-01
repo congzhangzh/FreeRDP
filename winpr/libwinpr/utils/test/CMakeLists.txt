@@ -40,6 +40,10 @@ if(WITH_WINPR_JSON)
   list(APPEND ${MODULE_PREFIX}_TESTS TestCommandLineToCommaSeparatedValues.c TestJson.c)
 endif()
 
+if(WITH_OPENSSL AND UNIX)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestSslConfig.c)
+endif()
+
 if(WITH_LODEPNG)
   list(APPEND ${MODULES_PREFIX}_TESTS TestImage.c)
 endif()
@@ -54,6 +58,11 @@ add_compile_definitions(TEST_BINARY_PATH="${CMAKE_CURRENT_BINARY_DIR}")
 add_executable(${MODULE_NAME} ${${MODULE_PREFIX}_SRCS})
 
 target_link_libraries(${MODULE_NAME} PRIVATE winpr)
+if(WITH_OPENSSL AND UNIX)
+  find_package(Threads REQUIRED)
+  target_include_directories(${MODULE_NAME} SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
+  target_link_libraries(${MODULE_NAME} PRIVATE ${OPENSSL_LIBRARIES} Threads::Threads)
+endif()
 
 include(AddFuzzerTest)
 add_fuzzer_test("${FUZZERS}" "winpr")

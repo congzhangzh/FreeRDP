@@ -25,6 +25,8 @@
 #ifdef WITH_OPENSSL
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
+
+#include "../utils/ssl_config.h"
 #endif
 
 #ifdef WITH_MBEDTLS
@@ -41,6 +43,7 @@ int winpr_RAND(void* output, size_t len)
 #if defined(WITH_OPENSSL)
 	if (len > INT_MAX)
 		return -1;
+	winpr_ssl_config_once();
 	if (RAND_bytes(output, (int)len) != 1)
 		return -1;
 #elif defined(WITH_MBEDTLS)

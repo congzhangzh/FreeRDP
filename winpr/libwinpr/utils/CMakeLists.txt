@@ -172,6 +172,8 @@ set(SRCS
     winpr.c
     cmdline.c
     ssl.c
+    ssl_config.c
+    ssl_config.h
     config-readers.c
 )
 

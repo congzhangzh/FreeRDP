@@ -36,6 +36,7 @@
 #include <openssl/provider.h>
 #endif
 
+#include "ssl_config.h"
 #include "../log.h"
 #define TAG WINPR_TAG("utils.ssl")
 
@@ -287,6 +288,31 @@ static void winpr_openssl_cleanup(void)
 	winpr_CleanupSSL(WINPR_SSL_INIT_DEFAULT);
 }
 
+static BOOL CALLBACK winpr_ssl_config_init(WINPR_ATTR_UNUSED PINIT_ONCE once,
+                                           WINPR_ATTR_UNUSED PVOID param,
+                                           WINPR_ATTR_UNUSED PVOID* context)
+{
+	char leftOut[256] = WINPR_C_ARRAY_INIT;
+	const int rc = winpr_ssl_config_load(leftOut, sizeof(leftOut));
+	if (leftOut[0] != '\0')
+		WLog_INFO(TAG,
+		          "the system's OpenSSL settings count, except what this OpenSSL does not know: %s",
+		          leftOut);
+	if (rc == 0)
+	{
+		char msg[256] = WINPR_C_ARRAY_INIT;
+		ERR_error_string_n(ERR_peek_last_error(), msg, sizeof(msg));
+		WLog_ERR(TAG, "OpenSSL does not take the system's settings (openssl.cnf): %s", msg);
+	}
+	return TRUE;
+}
+
+void winpr_ssl_config_once(void)
+{
+	static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+	(void)InitOnceExecuteOnce(&once, winpr_ssl_config_init, nullptr, nullptr);
+}
+
 static BOOL CALLBACK winpr_openssl_initialize(WINPR_ATTR_UNUSED PINIT_ONCE once, PVOID param,
                                               WINPR_ATTR_UNUSED PVOID* context)
 {
@@ -308,6 +334,7 @@ static BOOL CALLBACK winpr_openssl_initialize(WINPR_ATTR_UNUSED PINIT_ONCE once,
 	}
 
 #endif
+	winpr_ssl_config_once();
 	/* SSL_load_error_strings() is void */
 #if (OPENSSL_VERSION_NUMBER < 0x10100000L) || defined(LIBRESSL_VERSION_NUMBER)
 	SSL_load_error_strings();
