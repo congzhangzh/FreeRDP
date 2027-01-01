@@ -1175,13 +1175,19 @@ static deviceFlow* device_place(program* p)
 /* An address made of the calling device's key: the desktop server can as a rule tell devices apart,
  * over TCP, QUIC and UDP alike. Two may share one, and somebody could make keys until one fits: a
  * limit or a removal must go by the whole key. Never 127.0.0.1: for that caller the server switches
- * the old encryption off. */
+ * the old encryption off.
+ * macOS has no address but 127.0.0.1 until somebody adds it: there are eight, 127.77.0.1 to .8,
+ * which whoever starts this helper adds. Without them nobody gets in. */
 static struct in_addr own_address(const char* fingerprint)
 {
 	unsigned number = 0;
 	struct in_addr own = { 0 };
 	(void)sscanf(fingerprint, "%4x", &number);
+#if defined(__APPLE__)
+	own.s_addr = htonl(0x7f4d0001U + number % 8);
+#else
 	own.s_addr = htonl(0x7f4d0000U | (number & 0xff00U) | (1 + (number & 0xffU) % 254));
+#endif
 	return own;
 }
 
@@ -1192,7 +1198,14 @@ static int own_address_take(const program* p, int s, const char* fingerprint)
 	if ((to->sin_family != AF_INET) || ((ntohl(to->sin_addr.s_addr) >> 24) != 127))
 		return 0;
 	const struct sockaddr_in from = { .sin_family = AF_INET, .sin_addr = own_address(fingerprint) };
-	return bind(s, (const struct sockaddr*)&from, sizeof(from));
+	if (bind(s, (const struct sockaddr*)&from, sizeof(from)) == 0)
+		return 0;
+	const int why = errno;
+	char address[INET_ADDRSTRLEN] = "";
+	say("a device was not let in: this computer has no address %s for it (%s)",
+	    inet_ntop(AF_INET, &from.sin_addr, address, sizeof(address)), strerror(why));
+	errno = why;
+	return -1;
 }
 
 /* "from <flow> <key> <ID> <name>": a computer's helper hears who is coming. Over TCP the seal shows

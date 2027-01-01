@@ -88,6 +88,9 @@ static int test_own_address(void)
 		const uint32_t own = ntohl(own_address(key).s_addr);
 		CHECK((own >> 16) == 0x7f4d); /* 127.77 */
 		CHECK(((own & 0xff) != 0) && ((own & 0xff) != 0xff));
+#if defined(__APPLE__)
+		CHECK((own & 0xffff) <= 8); /* the ones that are added there */
+#endif
 	}
 	return 0;
 }
