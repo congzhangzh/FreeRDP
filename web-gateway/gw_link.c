@@ -113,7 +113,9 @@ void gw_link_wait(const gwLink* l, struct pollfd* page, struct pollfd* server)
 			fromPage = 0;
 		if (down_waits(l) || word_waits(l))
 			toPage = POLLOUT;
-		if (!l->serverEnded && (l->lastSent || !down_waits(l)))
+		/* only what relay() would read now, after a goodbye too: else poll() returns at once, and
+		 * again */
+		if (!l->serverEnded && !down_waits(l))
 			fromServer = POLLIN;
 		if (up_waits(l))
 			toServer = POLLOUT;
@@ -146,7 +148,7 @@ static void down_fill(gwLink* l, size_t at, size_t end, uint64_t now)
  * answer on its way. */
 static bool refuse(gwLink* l, int status, const char* why, uint64_t now)
 {
-	gw_log("%s: refused (%d), page \"%s\": %s", l->name, status, l->request.origin, why);
+	gw_log_some(now, "%s: refused (%d), page \"%s\": %s", l->name, status, l->request.origin, why);
 	if (l->server >= 0)
 		(void)close(l->server);
 	l->server = -1;
@@ -154,6 +156,7 @@ static bool refuse(gwLink* l, int status, const char* why, uint64_t now)
 	l->serverShut = true;
 	l->lastSent = true;
 	l->refused = true;
+	l->asked = now;
 	l->stage = GW_IS_OPEN;
 	l->deadline = now + GW_REFUSED_TIME;
 	down_fill(l, 0, gw_request_answer(&l->request, status, (char*)l->down, sizeof(l->down)), now);
@@ -162,11 +165,21 @@ static bool refuse(gwLink* l, int status, const char* why, uint64_t now)
 
 static bool server_call(gwLink* l, const gwConfig* cfg, uint64_t now)
 {
+	/* who is in stays in */
+	if (cfg->full)
+		return refuse(l, 503, "no place for one more page", now);
 	l->server = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	if (l->server < 0)
 		return refuse(l, 503, "no socket for the server", now);
-	/* Never without it: the server trusts a caller from 127.0.0.1 more than others, and its log
-	 * could not tell ours from them */
+#if defined(IP_BIND_ADDRESS_NO_PORT)
+	/* The port is chosen by connect(), which may take one again that a call just ended has left
+	 * behind: bind() may not, and many short calls would use them all up */
+	const int on = 1;
+	(void)setsockopt(l->server, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, &on, sizeof(on));
+#endif
+	/* Never without it: in the server's log it tells our callers from others. It is no lock: behind
+	 * the session manager every caller counts as one from this computer, whatever its address, and
+	 * only the shadow server's /sec:tls keeps RDP's old security, then without encryption, away. */
 	if (bind(l->server, (const struct sockaddr*)&cfg->from, sizeof(cfg->from)) != 0)
 		return refuse(l, 503, "our own address towards the server can't be had", now);
 	if ((connect(l->server, (const struct sockaddr*)&cfg->server, sizeof(cfg->server)) != 0) &&
@@ -192,7 +205,7 @@ static bool server_answers(gwLink* l, uint64_t now)
 		return refuse(l, 400, "more bytes before the answer", now);
 	if ((early == 0) || !later())
 	{
-		gw_log("%s: page \"%s\" left before the answer", l->name, l->request.origin);
+		gw_log_some(now, "%s: page \"%s\" left before the answer", l->name, l->request.origin);
 		return false;
 	}
 	(void)setsockopt(l->server, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
@@ -215,11 +228,14 @@ static bool request_read(gwLink* l, const gwConfig* cfg, uint64_t now)
 	if (got <= 0)
 	{
 		if (l->stage == GW_IS_ASKING)
-			gw_log("%s: left in the middle of its request", l->name);
+			gw_log_some(now, "%s: left in the middle of its request", l->name);
 		return false;
 	}
 	if (l->stage == GW_IS_SILENT)
+	{
+		l->asked = now;
 		l->deadline = now + GW_REQUEST_TIME;
+	}
 	l->stage = GW_IS_ASKING;
 	const int status = gw_request_add(&l->request, (const char*)l->up, (size_t)got, cfg->origins);
 	if (status == 0)
@@ -396,11 +412,11 @@ bool gw_link_go(gwLink* l, const gwConfig* cfg, uint64_t now)
 	{
 		case GW_IS_SILENT:
 			if (late)
-				gw_log("%s: said nothing for %d s", l->name, GW_SILENT_TIME / 1000);
+				gw_log_some(now, "%s: said nothing for %d s", l->name, GW_SILENT_TIME / 1000);
 			return !late && request_read(l, cfg, now);
 		case GW_IS_ASKING:
 			if (late)
-				gw_log("%s: no whole request in %d s", l->name, GW_REQUEST_TIME / 1000);
+				gw_log_some(now, "%s: no whole request in %d s", l->name, GW_REQUEST_TIME / 1000);
 			return !late && request_read(l, cfg, now);
 		case GW_IS_CALLING:
 			return late ? refuse(l, 503, "the server doesn't answer", now) : server_answers(l, now);

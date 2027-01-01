@@ -342,36 +342,27 @@ static int test_origin(void)
 		                                 LIST,
 		                                 "http://127.0.0.1:8080",
 		                                 "http://[::1]:1",
-		                                 "https://[2001:db8::1]:444" };
+		                                 "https://[2001:db8::1]:444",
+		                                 "https://a.b.",
+		                                 "https://a-1.b_2:80",
+		                                 "https://192.0.2.7",
+		                                 "https://1a.0xg",
+		                                 "http://localhost:443",
+		                                 "https://[::1]" };
 	for (size_t x = 0; x < sizeof(right) / sizeof(right[0]); x++)
 		CHECK(gw_origins_wrong(right[x]) == NULL);
-	static const char* const wrong[] = { "*",
-		                                 "null",
-		                                 "page.example",
-		                                 "https://",
-		                                 "https://*",
-		                                 "https://a/",
-		                                 "https://A",
-		                                 "https://a b",
-		                                 "https://a:",
-		                                 "https://a:0",
-		                                 "https://a:99999",
-		                                 "http://a",
-		                                 "http://localhost.a",
-		                                 "http://",
-		                                 "http://Localhost",
-		                                 "ws://localhost",
-		                                 "https://a@b",
-		                                 "https://a, https://b",
-		                                 "https://a,",
-		                                 ",https://a",
-		                                 "https://a,,https://b",
-		                                 "https://:1",
-		                                 "https://[",
-		                                 "https://[::1",
-		                                 "https://[]",
-		                                 "https://a,*",
-		                                 " https://a" };
+	static const char* const wrong[] = {
+		"*", "null", "page.example", "https://", "https://*", "https://a/", "https://A",
+		"https://a b", "https://a:", "https://a:0", "https://a:99999", "http://a",
+		"http://localhost.a", "http://", "http://Localhost", "ws://localhost", "https://a@b",
+		"https://a, https://b", "https://a,", ",https://a", "https://a,,https://b", "https://:1",
+		"https://[", "https://[::1", "https://[]", "https://a,*", " https://a",
+		/* none of these a browser ever writes: they would let nobody in, and nobody would know */
+		"https://a.b:443", "http://localhost:80", "http://127.0.0.1:80", "https://.", "https://..",
+		"https://a..b", "https://.a", "https://a..", "https://[::::]", "https://[0:0:0:0:0:0:0:1]",
+		"https://[2001:db8::0001]", "https://[::1]x", "https://127.1", "https://a.1",
+		"https://a.0x7f", "https://192.0.2.256", "https://192.0.2.7."
+	};
 	for (size_t x = 0; x < sizeof(wrong) / sizeof(wrong[0]); x++)
 	{
 		if (!gw_origins_wrong(wrong[x]))

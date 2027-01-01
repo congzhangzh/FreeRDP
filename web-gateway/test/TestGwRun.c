@@ -23,13 +23,16 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -116,7 +119,10 @@ static int server_open(int backlog)
 	return 0;
 }
 
-static pid_t run(const char* program, const char* const options[], rlim_t files, int* out)
+/* @param given sockets to hand over as systemd does, "count" of them
+ * @param wrong as if they were meant for another process */
+static pid_t run_given(const char* program, const char* const options[], rlim_t files, int* out,
+                       const int given[], int count, int wrong)
 {
 	int pipes[2];
 	char* argv[16] = { (char*)program };
@@ -127,16 +133,32 @@ static pid_t run(const char* program, const char* const options[], rlim_t files,
 	const pid_t pid = fork();
 	if (pid == 0)
 	{
+		char text[32];
 		const struct rlimit limit = { files, files };
+		(void)dup2(pipes[1], STDERR_FILENO);
+		for (int x = 0; x < count; x++) /* out of the way first */
+			(void)dup2(given[x], 200 + x);
+		for (int x = 0; x < count; x++)
+			(void)dup2(200 + x, 3 + x);
+		for (int x = 3 + count; x < 300; x++)
+			(void)close(x);
 		if (files > 0)
 			(void)setrlimit(RLIMIT_NOFILE, &limit);
-		(void)dup2(pipes[1], STDERR_FILENO);
+		(void)snprintf(text, sizeof(text), "%d", (int)getpid() + wrong);
+		(void)setenv("LISTEN_PID", text, 1);
+		(void)snprintf(text, sizeof(text), "%d", count);
+		(void)setenv("LISTEN_FDS", text, 1);
 		(void)execv(program, argv);
 		_exit(127);
 	}
 	(void)close(pipes[1]);
 	*out = pipes[0];
 	return pid;
+}
+
+static pid_t run(const char* program, const char* const options[], rlim_t files, int* out)
+{
+	return run_given(program, options, files, out, NULL, 0, 1);
 }
 
 /* @return 0: it listens, and g knows where */
@@ -685,36 +707,160 @@ static int test_hanging_server(void)
 	return 0;
 }
 
+/* somebody who speaks only after a while. @return 1: let in */
+static int late_user(unsigned ms)
+{
+	const int page = page_connect();
+	sleep_ms(ms);
+	const int in = request(page, "/", PAGE) == 101;
+	(void)close(page);
+	return in;
+}
+
 static int test_silent(void)
 {
-	int silent[16];
+	int silent[17];
 	CHECK(start(hasty) == 0);
 	const uint64_t begun = now_ms();
 	for (int x = 0; x < 16; x++)
+	{
 		CHECK((silent[x] = page_connect()) >= 0);
-	CHECK(!readable(silent[15], 100));
-	/* the newest has to go, at once; who speaks gets in all the same */
-	int one = page_connect();
-	CHECK(ended(one));
-	CHECK(said("16 silent connections already"));
-	CHECK(now_ms() - begun < 1000);
-	int server = -1;
-	CHECK(pair(&one, &server) == 0);
-	/* one that speaks leaves its place to another silent one, and so does one that goes */
-	CHECK(request(silent[0], "/", PAGE) == 101);
-	(void)close(silent[1]);
-	sleep_ms(50);
-	silent[0] = page_connect();
-	silent[1] = page_connect();
-	CHECK(!readable(silent[0], 50) && !readable(silent[1], 50));
-	/* their time is over, and not before */
-	CHECK(ended(silent[2]));
+		sleep_ms(20);
+	}
+	/* all places are taken, and who comes now waits a little, but gets in */
+	CHECK(late_user(50));
+	for (int x = 0; x < 16; x++)
+		CHECK(!readable(silent[x], 0));
+	/* one more silent one: the oldest has to go, and only after its time */
+	CHECK((silent[16] = page_connect()) >= 0);
+	CHECK(ended(silent[0]));
+	CHECK(now_ms() - begun >= 1400);
+	CHECK(!readable(silent[1], 0) && !readable(silent[16], 0));
+	CHECK(said("silent for the longest time of 16"));
+	/* nobody may be silent for ever */
+	CHECK(ended(silent[1]));
 	const uint64_t took = now_ms() - begun;
-	CHECK((took >= 1400) && (took < 5000));
-	CHECK(ended(silent[0]) && ended(silent[1]));
-	/* who is in isn't asked to speak */
-	CHECK(!readable(one, 100));
-	CHECK(refused("/rdp", PAGE, 404) == 0);
+	CHECK((took >= 2400) && (took < 8000));
+	CHECK(ended(silent[15]));
+	return 0;
+}
+
+static volatile int holding;
+
+/* keeps 30 silent connections, and comes back at once when one is closed */
+static void* hold(void* arg)
+{
+	struct pollfd fds[30];
+	(void)arg;
+	for (size_t x = 0; x < 30; x++)
+		fds[x] = (struct pollfd){ page_connect(), POLLIN, 0 };
+	while (holding)
+	{
+		if (poll(fds, 30, 20) <= 0)
+			continue;
+		for (size_t x = 0; x < 30; x++)
+		{
+			if (!fds[x].revents)
+				continue;
+			(void)close(fds[x].fd);
+			fds[x].fd = page_connect();
+		}
+	}
+	for (size_t x = 0; x < 30; x++)
+		(void)close(fds[x].fd);
+	return NULL;
+}
+
+/* 30 that only hold places, and come back: with room for them all, and with room for 16 */
+static int test_holders(void)
+{
+	for (int few = 0; few < 2; few++)
+	{
+		pthread_t holder;
+		int in = 0;
+		CHECK(start(few ? hasty : usual) == 0);
+		holding = 1;
+		CHECK(pthread_create(&holder, NULL, hold, NULL) == 0);
+		sleep_ms(300);
+		const uint64_t begun = now_ms();
+		for (int x = 0; x < 6; x++)
+			in += late_user(50);
+		for (int x = 0; x < 3; x++)
+			in += late_user(1000);
+		const uint64_t took = now_ms() - begun;
+		holding = 0;
+		CHECK(pthread_join(holder, NULL) == 0);
+		(void)printf("     %d of 9 let in, %llu ms\n", in, (unsigned long long)took);
+		CHECK(in == 9);
+		if (few)
+			CHECK(said("silent for the longest time")); /* else there was no crowd */
+		CHECK(stop() == 0);
+	}
+	return 0;
+}
+
+/* 200 that begin a request and don't go on */
+static int test_askers(void)
+{
+	static int askers[200];
+	int page = -1;
+	int server = -1;
+	uint8_t byte = 0;
+	int gone = 0;
+	CHECK(start(usual) == 0);
+	CHECK(pair(&page, &server) == 0);
+	for (int x = 0; x < 200; x++)
+	{
+		CHECK((askers[x] = page_connect()) >= 0);
+		CHECK(all_send(askers[x], "G", 1) == 0);
+	}
+	const uint64_t begun = now_ms();
+	for (int x = 0; x < 5; x++)
+		CHECK(late_user(0) && late_user(50));
+	CHECK(now_ms() - begun < 5000); /* before their 10 s are over */
+	for (int x = 0; x < 200; x++)
+	{
+		const int ends = readable(askers[x], 0);
+		gone += ends;
+		CHECK(ends || (x >= 100)); /* the oldest went */
+	}
+	CHECK((gone >= 130) && (gone < 200));
+	CHECK(frame_send(page, 0x82, "x", 1) == 0);
+	CHECK((all_read(server, &byte, 1) == 0) && (byte == 'x'));
+	return 0;
+}
+
+/* @return how often it was said so far */
+static unsigned count(const char* text)
+{
+	unsigned times = 0;
+	for (const char* at = g.said; (at = strstr(at, text)); at++)
+		times++;
+	return times;
+}
+
+/* a flood of refusals: a few lines, and how many more there were; who is let in is always named */
+static int test_log(void)
+{
+	unsigned all = 0;
+	CHECK(start(usual) == 0);
+	const uint64_t begun = now_ms();
+	for (int x = 0; x < 300; x++)
+	{
+		const int page = page_connect();
+		CHECK(request(page, "/", "https://evil.example") == 403);
+		(void)close(page);
+		if (x % 100 == 50)
+			CHECK(late_user(0));
+	}
+	const unsigned seconds = 2 + (unsigned)((now_ms() - begun) / 1000);
+	sleep_ms(1200);
+	CHECK(said("more lines like these") && !said("no such words"));
+	CHECK(count("refused (403)") <= 5 * seconds);
+	CHECK(count("is let in") == 3);
+	for (const char* at = g.said; (at = strstr(at, "\nand ")); at++)
+		all += (unsigned)atoi(at + 5);
+	CHECK(all + count("refused (403)") >= 300);
 	return 0;
 }
 
@@ -760,7 +906,7 @@ static int test_stall(void)
 	return 0;
 }
 
-/* 64 in all; the next one is closed, and nobody who is in notices */
+/* 64 are in; one more is told so, and nobody who is in notices, whoever else comes */
 static int test_all_places(void)
 {
 	static int pages[64];
@@ -768,8 +914,10 @@ static int test_all_places(void)
 	CHECK(start(usual) == 0);
 	for (int x = 0; x < 64; x++)
 		CHECK(pair(&pages[x], &servers[x]) == 0);
-	CHECK(ended(page_connect()));
-	CHECK(said("64 connections already"));
+	CHECK(refused("/", PAGE, 503) == 0);
+	CHECK(said("no place for one more page"));
+	for (int x = 0; x < 340; x++)
+		CHECK(page_connect() >= 0);
 	(void)close(pages[7]);
 	(void)close(servers[7]);
 	sleep_ms(100);
@@ -780,6 +928,56 @@ static int test_all_places(void)
 		CHECK(frame_send(pages[x], 0x82, "x", 1) == 0);
 		CHECK((all_read(servers[x], &byte, 1) == 0) && (byte == 'x'));
 	}
+	return 0;
+}
+
+/* Calls that end leave their port behind for a minute. In a network of our own with 10 ports: 20
+ * calls in 3 s, which needs each port again. */
+static int calls_in_a_row(void)
+{
+	struct ifreq lo = { .ifr_name = "lo", .ifr_flags = IFF_UP };
+	static const char range[] = "40000 40009";
+	const int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	const int file = open("/proc/sys/net/ipv4/ip_local_port_range", O_WRONLY | O_CLOEXEC);
+	if ((ioctl(s, SIOCSIFFLAGS, &lo) != 0) ||
+	    (write(file, range, sizeof(range) - 1) != (ssize_t)sizeof(range) - 1))
+		return 77;
+	CHECK(start(usual) == 0);
+	for (int x = 0; x < 20; x++)
+	{
+		int page = -1;
+		int server = -1;
+		CHECK(pair(&page, &server) == 0);
+		CHECK(frame_send(page, 0x88, "\x03\xe8", 2) == 0);
+		CHECK(closes(page, 1000) == 0);
+		CHECK(ended(server));
+		(void)close(server);
+		(void)close(page);
+		sleep_ms(150);
+	}
+	return stop();
+}
+
+static int test_ports(void)
+{
+	int status = 0;
+	(void)fflush(stdout);
+	const pid_t pid = fork();
+	if (pid == 0)
+	{
+		const int rc = unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0 ? 77 : calls_in_a_row();
+		if ((rc != 0) && (g.pid > 0))
+			(void)kill(g.pid, SIGKILL);
+		(void)fflush(stdout);
+		_exit(rc);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && (WEXITSTATUS(status) == 77))
+	{
+		(void)printf("     no network of our own here: left out\n");
+		return 0;
+	}
+	CHECK(WIFEXITED(status) && (WEXITSTATUS(status) == 0));
 	return 0;
 }
 
@@ -867,11 +1065,94 @@ static int test_six(void)
 	return 0;
 }
 
+static int listen_on(const char* address, uint16_t* port)
+{
+	struct sockaddr_in at = { .sin_family = AF_INET };
+	socklen_t len = sizeof(at);
+	const int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	(void)inet_pton(AF_INET, address, &at.sin_addr);
+	if ((bind(s, (struct sockaddr*)&at, sizeof(at)) != 0) || (listen(s, 16) != 0) ||
+	    (getsockname(s, (struct sockaddr*)&at, &len) != 0))
+		return -1;
+	*port = ntohs(at.sin_port);
+	return s;
+}
+
+/* somebody has one of the two addresses: the other one is served all the same */
+static int test_one_taken(void)
+{
+	uint16_t port = 0;
+	char taken[32];
+	char server[32];
+	CHECK(server_open(4) == 0);
+	CHECK(listen_on("127.0.0.3", &port) >= 0);
+	(void)snprintf(taken, sizeof(taken), "127.0.0.3:%u", port);
+	(void)snprintf(server, sizeof(server), "127.0.0.1:%u", g.serverPort);
+	const char* const options[] = { "--origins",   PAGE,       "--listen", taken, "--listen",
+		                            "127.0.0.1:0", "--server", server,     NULL };
+	memset(g.said, 0, sizeof(g.said));
+	g.saidLen = 0;
+	CHECK((g.pid = run(usual, options, 0, &g.out)) > 0);
+	CHECK(said("can't listen on 127.0.0.3:") && said("going on with 1 of 2 addresses"));
+	CHECK(said("listening on 127.0.0.1:"));
+	g.port = (uint16_t)atoi(strstr(g.said, "listening on 127.0.0.1:") + 23);
+	CHECK(refused("/rdp", PAGE, 404) == 0);
+	return 0;
+}
+
+/* The port stays ours while the program is started anew, and who comes meanwhile is served. */
+static int test_given(void)
+{
+	char server[32];
+	char text[32];
+	struct rusage used;
+	uint16_t any = 0;
+	int out = -1;
+	CHECK(server_open(4) == 0);
+	(void)snprintf(server, sizeof(server), "127.0.0.1:%u", g.serverPort);
+	const char* const options[] = { "--origins", PAGE, "--server", server, NULL };
+	const int ours = listen_on("127.0.0.1", &g.port);
+	(void)snprintf(text, sizeof(text), "listening on 127.0.0.1:%u", g.port);
+	for (int x = 0; x < 2; x++)
+	{
+		const int early = page_connect(); /* nobody is there yet */
+		memset(g.said, 0, sizeof(g.said));
+		g.saidLen = 0;
+		CHECK((g.pid = run_given(usual, options, 0, &g.out, &ours, 1, 0)) > 0);
+		CHECK(said(text));
+		CHECK(request(early, "/", PAGE) == 101);
+		(void)kill(g.pid, SIGTERM);
+		CHECK(exit_code(g.pid, &used) == 0);
+		g.pid = 0;
+		(void)close(g.out);
+		(void)close(accept4(g.server, NULL, NULL, SOCK_CLOEXEC));
+	}
+
+	/* what isn't for us is left alone: it listens by itself, as it was told */
+	const char* const own[] = { "--listen", "127.0.0.1:0", "--origins", PAGE, NULL };
+	memset(g.said, 0, sizeof(g.said));
+	g.saidLen = 0;
+	CHECK((g.pid = run_given(usual, own, 0, &g.out, &ours, 1, 1)) > 0);
+	CHECK(said("listening on ") && !strstr(g.said, text));
+	CHECK(stop() == 0);
+
+	/* and what would open the door to others is refused, like both ways at once */
+	const int wide = listen_on("0.0.0.0", &any);
+	CHECK(exit_code(run_given(usual, options, 0, &out, &wide, 1, 0), &used) == 2);
+	const int right = listen_on("127.0.0.1", &any);
+	CHECK(exit_code(run_given(usual, own, 0, &out, &right, 1, 0), &used) == 2);
+	const int silent = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	CHECK(exit_code(run_given(usual, options, 0, &out, &silent, 1, 0), &used) == 2);
+	(void)snprintf(server, sizeof(server), "127.0.0.1:%u", any);
+	CHECK(exit_code(run_given(usual, options, 0, &out, &right, 1, 0), &used) == 2);
+	return 0;
+}
+
 static int test_options(void)
 {
 	static const struct
 	{
-		const char* options[6];
+		const char* options[7];
 		int code;
 	} wrong[] = {
 		{ { "--listen", "0.0.0.0:0" }, 2 },
@@ -893,6 +1174,10 @@ static int test_options(void)
 		{ { "--origins", "https://page.example/" }, 2 },
 		{ { "--listen", "127.0.0.1:0", "more" }, 2 },
 		{ { "--unknown" }, 2 },
+		{ { "--origins", PAGE, "--origins", "https://b", "--listen", "127.0.0.1:0" }, 2 },
+		{ { "--origins", "", "--origins", PAGE, "--listen", "127.0.0.1:0" }, 2 },
+		{ { "--listen", "127.0.0.1:4", "--server", "127.0.0.1:4" }, 2 },
+		{ { "--server", "127.0.0.1:4", "--listen", "127.0.0.1:0", "--listen", "127.0.0.1:4" }, 2 },
 	};
 	int out = -1;
 	for (size_t x = 0; x < sizeof(wrong) / sizeof(wrong[0]); x++)
@@ -932,10 +1217,16 @@ int main(int argc, char* argv[])
 		{ "no server", test_no_server },
 		{ "a server that hangs", test_hanging_server },
 		{ "silent connections", test_silent },
+		{ "30 that hold places and come back", test_holders },
+		{ "200 that never finish their request", test_askers },
+		{ "a flood of refusals in the log", test_log },
 		{ "a slow request", test_slow_request },
 		{ "a side that takes nothing", test_stall },
 		{ "all places taken", test_all_places },
 		{ "no more sockets", test_no_sockets },
+		{ "many short calls", test_ports },
+		{ "one address taken", test_one_taken },
+		{ "sockets from systemd", test_given },
 		{ "IPv6", test_six },
 		{ "SIGTERM", test_stop },
 	};

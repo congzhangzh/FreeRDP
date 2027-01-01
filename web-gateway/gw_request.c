@@ -169,6 +169,55 @@ static gwText text_after(gwText t, const char* start)
 	return (gwText){ t.at + len, t.len - len };
 }
 
+/* A host as a browser writes it. One that ends in a number is an address, in the one form an
+ * address is written in: a browser turns https://127.1 into https://127.0.0.1. */
+static bool host_right(gwText host)
+{
+	char address[INET6_ADDRSTRLEN + 1] = { 0 };
+	struct in_addr four = { 0 };
+	gwText rest = host;
+	gwText part = { host.at, 0 };
+	if ((host.len > 0) && (host.at[host.len - 1] == '.'))
+		rest.len--; /* https://a.b. is another host than https://a.b, and there is such a thing */
+	if (rest.len == 0)
+		return false;
+	while (rest.len > 0)
+	{
+		const size_t before = rest.len;
+		part = text_cut(&rest, '.');
+		for (size_t x = 0; x < part.len; x++)
+		{
+			if (!letter_or_digit(part.at[x]) && (part.at[x] != '-') && (part.at[x] != '_'))
+				return false;
+		}
+		if ((part.len == 0) || ((rest.len == 0) && (part.len < before)))
+			return false; /* two dots, or one more at the end */
+	}
+	const bool hex = (part.len >= 2) && (part.at[0] == '0') && (part.at[1] == 'x');
+	size_t digits = hex ? 2 : 0;
+	while ((digits < part.len) && strchr(hex ? "0123456789abcdef" : "0123456789", part.at[digits]))
+		digits++;
+	if (digits < part.len)
+		return true;
+	if (host.len >= sizeof(address))
+		return false;
+	memcpy(address, host.at, host.len);
+	return inet_pton(AF_INET, address, &four) == 1;
+}
+
+/* "[" address "]", the address in the one short form */
+static bool six_right(gwText t)
+{
+	char address[INET6_ADDRSTRLEN] = { 0 };
+	char again[INET6_ADDRSTRLEN] = { 0 };
+	struct in6_addr six = { 0 };
+	if ((t.len < 4) || (t.len - 2 >= sizeof(address)) || (t.at[t.len - 1] != ']'))
+		return false;
+	memcpy(address, t.at + 1, t.len - 2);
+	return (inet_pton(AF_INET6, address, &six) == 1) &&
+	       inet_ntop(AF_INET6, &six, again, sizeof(again)) && (strcmp(address, again) == 0);
+}
+
 static bool origin_right(gwText t)
 {
 	for (size_t x = 0; x < t.len; x++)
@@ -176,24 +225,22 @@ static bool origin_right(gwText t)
 		if ((t.at[x] >= 'A') && (t.at[x] <= 'Z'))
 			return false;
 	}
-	if (host_is_loopback(text_after(t, "http://")))
-		return true;
-	gwText rest = text_after(t, "https://");
+	const bool plain = text_after(t, "http://").len > 0;
+	const gwText rest = text_after(t, plain ? "http://" : "https://");
 	size_t host = 0;
-	if (text_after(rest, "[").len > 0)
+	while ((host < rest.len) && ((rest.at[0] == '[') || (rest.at[host] != ':')))
 	{
-		host = 1 + strspn(rest.at + 1, "0123456789abcdef:"); /* ends at the list's end at last */
-		if ((host < 3) || (host >= rest.len) || (rest.at[host] != ']'))
-			return false;
-		host++;
+		if (rest.at[host++] == ']')
+			break;
 	}
-	else
-	{
-		while ((host < rest.len) &&
-		       (letter_or_digit(rest.at[host]) || (rest.at[host] == '-') || (rest.at[host] == '.')))
-			host++;
-	}
-	return (host > 0) && port_or_none((gwText){ rest.at + host, rest.len - host });
+	const gwText port = { rest.at + host, rest.len - host };
+	/* a browser leaves out the port everybody knows: with it the entry would never match */
+	if (!port_or_none(port) || text_is(port, plain ? ":80" : ":443"))
+		return false;
+	if (plain)
+		return host_is_loopback(rest);
+	const gwText name = { rest.at, host };
+	return ((host > 0) && (name.at[0] == '[')) ? six_right(name) : host_right(name);
 }
 
 const char* gw_origins_wrong(const char* origins)

@@ -52,18 +52,29 @@ if(BUILD_TESTING)
   add_test(NAME TestGwFrame COMMAND TestGwFrame)
   set_tests_properties(TestGwFrame PROPERTIES TIMEOUT 60)
 
-  # the same program with short times: a test needn't wait a minute
+  add_executable(TestGwLink test/TestGwLink.c gw_link.c gw_link.h)
+  target_link_libraries(TestGwLink PRIVATE web-gateway-parsers)
+  add_test(NAME TestGwLink COMMAND TestGwLink)
+  set_tests_properties(TestGwLink PROPERTIES TIMEOUT 60)
+
+  # the same program with short times and few places: a test needn't wait a minute
   add_executable(web-gateway-hasty ${GW_PROGRAM})
   target_compile_definitions(
-    web-gateway-hasty PRIVATE GW_SILENT_TIME=1500 GW_REQUEST_TIME=1000 GW_CONNECT_TIME=1000 GW_STALL_TIME=1500
-                              GW_END_TIME=1500
+    web-gateway-hasty
+    PRIVATE GW_SILENT_TIME=2500
+            GW_SILENT_KEEP=1500
+            GW_SILENT_PLACES=16
+            GW_REQUEST_TIME=1000
+            GW_CONNECT_TIME=1000
+            GW_STALL_TIME=1500
+            GW_END_TIME=1500
   )
   target_link_libraries(web-gateway-hasty PRIVATE web-gateway-parsers)
   find_package(Threads REQUIRED)
   add_executable(TestGwRun test/TestGwRun.c)
   target_link_libraries(TestGwRun PRIVATE web-gateway-parsers Threads::Threads)
   add_test(NAME TestGwRun COMMAND TestGwRun $<TARGET_FILE:freerdp-web-gateway> $<TARGET_FILE:web-gateway-hasty>)
-  set_tests_properties(TestGwRun PROPERTIES TIMEOUT 180)
+  set_tests_properties(TestGwRun PROPERTIES TIMEOUT 300)
 endif()
 
 if(BUILD_FUZZERS)

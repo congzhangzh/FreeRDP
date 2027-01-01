@@ -52,6 +52,7 @@ typedef struct
 	struct sockaddr_in server;
 	struct sockaddr_in from; /* our own address towards it */
 	const char* origins;
+	bool full; /* no place left for one more page */
 } gwConfig;
 
 typedef enum
@@ -70,6 +71,7 @@ typedef struct
 	int page;
 	int server; /* -1: none (yet) */
 	uint64_t since;
+	uint64_t asked;    /* its first byte came, or its refusal went */
 	uint64_t deadline; /* whatever happens until then; 0: none */
 	char name[INET6_ADDRSTRLEN + 10];
 	gwRequest request;
@@ -97,6 +99,10 @@ typedef struct
 
 /** One line to stderr. */
 void gw_log(const char* format, ...) __attribute__((format(printf, 1, 2)));
+
+/** The same for what anybody can cause without being let in: a few lines a second, and then how
+ * many more there were. Else they could fill the log until the lines that matter are dropped. */
+void gw_log_some(uint64_t now, const char* format, ...) __attribute__((format(printf, 2, 3)));
 
 /** @return an accepted connection, which it owns from now on, or NULL: closed again */
 gwLink* gw_link_new(int page, const struct sockaddr_storage* peer, uint64_t now);
