@@ -90,6 +90,7 @@
 #include "wlroots_keymap.h"
 #include "../Wayland/wayland_clipboard.h"
 #include "../shadow_layout.h"
+#include "../shadow_pam.h"
 
 #define TAG SERVER_TAG("shadow.wlroots")
 
@@ -3464,9 +3465,7 @@ static int wlroots_shadow_pam_authenticate(WINPR_ATTR_UNUSED rdpShadowSubsystem*
 	const struct pam_conv conv = { .conv = wlroots_shadow_pam_conv, .appdata_ptr = &data };
 	pam_handle_t* handle = nullptr;
 
-	/* a service of our own if the system has one, else the console login's */
-	const char* service =
-	    winpr_PathFileExists("/etc/pam.d/freerdp-shadow") ? "freerdp-shadow" : "login";
+	const char* service = shadow_pam_service("");
 	int status = pam_start(service, user, &conv, &handle);
 	if (status != PAM_SUCCESS)
 	{

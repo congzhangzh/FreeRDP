@@ -104,6 +104,7 @@ set(SRCS
     shadow_config.c
     shadow_config.h
     shadow_login.c
+    shadow_pam.h
     shadow_server.c
     shadow.h
 )

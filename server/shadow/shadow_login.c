@@ -32,8 +32,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <winpr/path.h>
 #include <winpr/string.h>
+
+#include "shadow_pam.h"
 
 typedef struct
 {
@@ -124,9 +125,7 @@ int shadow_login_check(const char* user, const char* password)
 	const struct pam_conv conv = { .conv = shadow_login_conv, .appdata_ptr = &data };
 	pam_handle_t* handle = nullptr;
 
-	/* a service of our own if the system has one, else the console login's */
-	const char* service =
-	    winpr_PathFileExists("/etc/pam.d/freerdp-shadow") ? "freerdp-shadow" : "login";
+	const char* service = shadow_pam_service("");
 	int status = pam_start(service, user, &conv, &handle);
 	if (status != PAM_SUCCESS)
 	{

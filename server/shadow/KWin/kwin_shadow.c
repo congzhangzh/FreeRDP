@@ -86,6 +86,7 @@
 #include "../Wayland/wayland_clipboard.h"
 #include "../shadow_client.h"
 #include "../shadow_layout.h"
+#include "../shadow_pam.h"
 
 #define TAG SERVER_TAG("shadow.kwin")
 
@@ -2782,9 +2783,7 @@ static int kwin_shadow_pam_authenticate(WINPR_ATTR_UNUSED rdpShadowSubsystem* su
 	const struct pam_conv conv = { .conv = kwin_shadow_pam_conv, .appdata_ptr = &data };
 	pam_handle_t* handle = nullptr;
 
-	/* a service of our own if the system has one, else the console login's */
-	const char* service =
-	    winpr_PathFileExists("/etc/pam.d/freerdp-shadow") ? "freerdp-shadow" : "login";
+	const char* service = shadow_pam_service("");
 	int status = pam_start(service, user, &conv, &handle);
 	if (status != PAM_SUCCESS)
 	{

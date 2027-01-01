@@ -50,6 +50,7 @@
 
 #include "x11_shadow.h"
 #include "x11_shadow_wheel.h"
+#include "../shadow_pam.h"
 
 #define TAG SERVER_TAG("shadow.x11")
 
@@ -140,21 +141,13 @@ out_fail:
 WINPR_ATTR_NODISCARD
 static BOOL x11_shadow_pam_get_service_name(SHADOW_PAM_AUTH_INFO* info)
 {
-	const char* base = "/etc/pam.d";
-	const char* hints[] = { "lightdm", "gdm", "xdm", "login", "sshd" };
+	static const char* const hints[] = { "lightdm", "gdm", "xdm", "login", "sshd" };
 
-	for (size_t x = 0; x < ARRAYSIZE(hints); x++)
+	const char* service = shadow_pam_find("", hints, ARRAYSIZE(hints));
+	if (service)
 	{
-		char path[MAX_PATH] = WINPR_C_ARRAY_INIT;
-		const char* hint = hints[x];
-
-		(void)_snprintf(path, sizeof(path), "%s/%s", base, hint);
-		if (winpr_PathFileExists(path))
-		{
-
-			info->service_name = _strdup(hint);
-			return info->service_name != nullptr;
-		}
+		info->service_name = _strdup(service);
+		return info->service_name != nullptr;
 	}
 	WLog_WARN(TAG, "Could not determine PAM service name");
 	return FALSE;
