@@ -75,6 +75,23 @@ static int test_find(void)
 	return 0;
 }
 
+/* the desktop server must never take a hub's caller for somebody at the computer: see own_address()
+ */
+static int test_own_address(void)
+{
+	char key[HUB_FINGERPRINT] = "";
+	memset(key, 'a', sizeof(key) - 1);
+	for (unsigned number = 0; number <= 0xffff; number++)
+	{
+		(void)snprintf(key, 5, "%04x", number);
+		key[4] = 'a';
+		const uint32_t own = ntohl(own_address(key).s_addr);
+		CHECK((own >> 16) == 0x7f4d); /* 127.77 */
+		CHECK(((own & 0xff) != 0) && ((own & 0xff) != 0xff));
+	}
+	return 0;
+}
+
 static int test_connect(void)
 {
 	asks(NULL, "482913007");
@@ -116,5 +133,6 @@ int main(void)
 	} while (0)
 	RUN(test_find());
 	RUN(test_connect());
+	RUN(test_own_address());
 	return bad ? 1 : 0;
 }

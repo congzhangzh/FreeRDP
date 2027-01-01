@@ -1179,9 +1179,10 @@ static deviceFlow* device_place(program* p)
 static struct in_addr own_address(const char* fingerprint)
 {
 	unsigned number = 0;
+	struct in_addr own = { 0 };
 	(void)sscanf(fingerprint, "%4x", &number);
-	return (
-	    struct in_addr){ htonl(0x7f4d0000U | (number & 0xff00U) | (1 + (number & 0xffU) % 254)) };
+	own.s_addr = htonl(0x7f4d0000U | (number & 0xff00U) | (1 + (number & 0xffU) % 254));
+	return own;
 }
 
 /* only for a desktop server on this computer: to another one these addresses lead nowhere */
