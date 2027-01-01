@@ -18,6 +18,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -46,8 +47,10 @@ namespace sdl
 	/** Which key moves to or presses which button. No window and no clock of its own: the time of
 	 *  each event (ms) is handed in.
 	 *
-	 *  At a changed certificate a button is pressed only by Tab (as often as it takes), a second
-	 *  without any key, then Enter or Space. Every other key takes the choice back.
+	 *  Cancel is chosen when the box opens: who presses Enter without reading trusts nobody.
+	 *
+	 *  At a changed certificate Enter and Space press a button only after a second without any key,
+	 *  the first Tab stays at cancel, and every other key takes the choice back to cancel.
 	 *
 	 *  The window's half: every key event that comes to the box goes through key() and then down()
 	 *  or up(), letters too, not only the keys named here, and text goes to text(). The keys that
@@ -74,7 +77,7 @@ namespace sdl
 		};
 
 		/** A changed certificate: no key counts this long after the box is on the screen, and
-		 *  Enter and Space not this long after the last Tab, Enter or Space */
+		 *  Enter and Space not this long after the last key */
 		static constexpr std::uint64_t PAUSE = 1000;
 
 		/** What a key is here. With Ctrl, Alt or Super, Tab, Enter and Space are other keys: they
@@ -118,7 +121,7 @@ namespace sdl
 
 		/** @param changed the certificate is another one than before; else it is a first connect */
 		explicit CertKeys(bool changed)
-		    : _changed(changed), _chosen(changed ? Button::None : Button::Temporary)
+		    : _changed(changed), _chosen(changed ? Button::None : Button::Cancel)
 		{
 		}
 
@@ -153,7 +156,10 @@ namespace sdl
 			{
 				/* somebody types text: the next Tab begins at cancel again */
 				if (_changed)
+				{
 					_chosen = Button::None;
+					_keyAt = std::max(_keyAt, now);
+				}
 				return Button::None;
 			}
 			if (repeat || held(key, now))
@@ -175,17 +181,17 @@ namespace sdl
 				{
 					const bool quiet = passed(_keyAt, now);
 					_keyAt = now;
-					return (_changed && !quiet) ? Button::None : _chosen;
+					return (_changed && !quiet) ? Button::None : chosen();
 				}
 				default:
 					return Button::None;
 			}
 		}
 
-		/** The button to draw as chosen */
+		/** The button to draw as chosen: cancel until somebody chooses another one */
 		[[nodiscard]] Button chosen() const
 		{
-			return _chosen;
+			return (_chosen == Button::None) ? Button::Cancel : _chosen;
 		}
 
 		/** Text that came by itself: an input method keeps the keys it was typed with to itself.

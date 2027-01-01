@@ -54,16 +54,19 @@ static void changed()
 		auto keys = box(true);
 		check(keys.down(key, false, 5000) == Button::None, "just shown: no key counts");
 		check(keys.down(key, false, 5999) == Button::None, "the first second: no key counts");
-		check(keys.chosen() == Button::None, "the first second: Tab doesn't move either");
+		(void)keys.down(Key::Tab, false, 7000);
+		check(keys.chosen() == Button::Cancel, "the first second: Tab didn't move either");
 		check(keys.down(key, false, 4000) == Button::None, "a time before the box: no key counts");
 	}
 	auto keys = box(true);
 	check(keys.down(Key::Escape, false, 6000) == Button::Cancel, "after a second Escape cancels");
-	check(keys.down(Key::Enter, false, 60000) == Button::None, "Enter alone presses nothing");
-	check(keys.down(Key::Space, false, 60000) == Button::None, "Space alone presses nothing");
+	check(keys.chosen() == Button::Cancel, "cancel is chosen from the start");
+	check(keys.down(Key::Enter, false, 60000) == Button::Cancel, "Enter alone cancels");
+	check(keys.down(Key::Space, false, 62000) == Button::Cancel, "Space alone cancels");
 
+	keys = box(true);
 	check(keys.down(Key::Tab, false, 60000) == Button::None, "Tab presses nothing");
-	check(keys.chosen() == Button::Cancel, "the first Tab goes to Cancel");
+	check(keys.chosen() == Button::Cancel, "the first Tab stays at Cancel");
 	for (const auto key : { Key::Enter, Key::Space })
 	{
 		auto early = keys;
@@ -81,7 +84,7 @@ static void changed()
 
 	auto back = box(true);
 	(void)back.down(Key::BackTab, false, 7000);
-	check(back.chosen() == Button::Cancel, "the first Shift+Tab goes to Cancel too");
+	check(back.chosen() == Button::Cancel, "the first Shift+Tab stays there too");
 	(void)back.down(Key::BackTab, false, 7100);
 	check(back.chosen() == Button::Temporary, "the next one goes back");
 
@@ -103,6 +106,11 @@ static void typing()
 		keys.up(key);
 	}
 	check(!pressed, "text with Tab, Enter and Space in it presses no button");
+
+	auto word = box(true);
+	(void)word.down(Key::Other, false, 10000);
+	check(word.down(Key::Enter, false, 10900) == Button::None,
+	      "Enter right after a letter is typing: not even cancel");
 }
 
 /* one key every 1.2 s, by somebody who looks at the keyboard; the last button pressed */
@@ -125,12 +133,12 @@ static Button slowly(std::initializer_list<Key> text)
 static void slowTyping()
 {
 	const auto letter = Key::Other;
-	check(slowly({ Key::Tab, letter, letter, Key::Tab, letter, Key::Enter }) == Button::None,
-	      "slowly: Tab a b Tab c Enter presses nothing");
-	check(slowly({ Key::Tab, letter, Key::Enter }) == Button::None,
-	      "slowly: Tab a Enter presses nothing");
-	check(slowly({ Key::Tab, Key::Tab, letter, Key::Space }) == Button::None,
-	      "slowly: Tab Tab a Space presses nothing");
+	check(slowly({ Key::Tab, letter, letter, Key::Tab, letter, Key::Enter }) == Button::Cancel,
+	      "slowly: Tab a b Tab c Enter trusts nobody");
+	check(slowly({ Key::Tab, letter, Key::Enter }) == Button::Cancel,
+	      "slowly: Tab a Enter trusts nobody");
+	check(slowly({ Key::Tab, Key::Tab, letter, Key::Space }) == Button::Cancel,
+	      "slowly: Tab Tab a Space trusts nobody");
 	check(slowly({ Key::Tab, Key::Tab, Key::Enter }) == Button::Permanent,
 	      "slowly: Tab Tab Enter presses the button");
 	check(slowly({ Key::Tab, Key::Tab, letter, Key::Tab, Key::Enter }) == Button::Cancel,
@@ -161,15 +169,15 @@ static void modifiers()
 	held.held(Key::Other);
 	(void)held.down(Key::Tab, false, 10000);
 	(void)held.down(Key::Other, false, 10100);
-	check(held.chosen() == Button::None,
+	check(held.chosen() == Button::Cancel,
 	      "one letter held: another one still takes the choice back");
 	(void)held.down(Key::Tab, false, 10200);
 	(void)held.down(Key::Other, true, 10300);
-	check(held.chosen() == Button::None, "the repeat of a letter is typing too");
+	check(held.chosen() == Button::Cancel, "the repeat of a letter is typing too");
 
 	auto first = box(false);
 	(void)first.down(Key::Other, false, 5000);
-	check(first.chosen() == Button::Temporary, "first connect: a letter changes nothing");
+	check(first.chosen() == Button::Cancel, "first connect: a letter changes nothing");
 }
 
 /* what SDL says of a key */
@@ -255,12 +263,12 @@ static void heldThrough()
 		check(keys.down(Key::Enter, true, 1740) == Button::None, "nor its repeats");
 		check(keys.down(Key::Enter, false, 1780) == Button::None, "nor another start");
 		keys.up(Key::Enter);
-		check(keys.down(Key::Enter, false, 1900) == Button::Temporary, "pressed anew: it counts");
+		check(keys.down(Key::Enter, false, 1900) == Button::Cancel, "pressed anew: it counts");
 	}
 	CertKeys keys(false);
 	keys.shown(1000);
 	keys.up(Key::Enter, true, 1100);
-	check(keys.down(Key::Enter, false, 2100) == Button::Temporary,
+	check(keys.down(Key::Enter, false, 2100) == Button::Cancel,
 	      "let go unseen: a second later it counts");
 }
 
@@ -303,10 +311,11 @@ static void text()
 	keys.text("");
 	check(keys.chosen() == Button::Cancel, "no text, empty text, a space's own: nothing changes");
 	keys.text("\xE4\xBE\x8B");
-	check(keys.chosen() == Button::None, "text without keys is typing");
+	(void)keys.down(Key::Tab, false, 11000);
+	check(keys.chosen() == Button::Cancel, "text without keys is typing: Tab begins anew");
 	auto first = box(false);
 	first.text("a");
-	check(first.chosen() == Button::Temporary, "first connect: text changes nothing");
+	check(first.chosen() == Button::Cancel, "first connect: text changes nothing");
 }
 
 static void heldKeys()
@@ -322,10 +331,12 @@ static void heldKeys()
 	auto tab = box(true);
 	tab.held(Key::Tab);
 	(void)tab.down(Key::BackTab, false, 9000);
-	check(tab.chosen() == Button::None, "Tab held: Shift+Tab is the same key");
+	(void)tab.down(Key::BackTab, false, 9000);
+	check(tab.chosen() == Button::Cancel, "Tab held: Shift+Tab is the same key");
 	tab.up(Key::BackTab);
 	(void)tab.down(Key::Tab, false, 9000);
-	check(tab.chosen() == Button::Cancel, "let go with Shift: Tab counts again");
+	(void)tab.down(Key::Tab, false, 9000);
+	check(tab.chosen() == Button::Permanent, "let go with Shift: Tab counts again");
 
 	auto early = box(true);
 	(void)early.down(Key::Escape, false, 5500);
@@ -335,19 +346,21 @@ static void heldKeys()
 	first.held(Key::Enter);
 	check(first.down(Key::Enter, false, 5000) == Button::None, "first connect: a held Enter waits");
 	first.up(Key::Enter);
-	check(first.down(Key::Enter, false, 5010) == Button::Temporary,
-	      "first connect: then it counts");
+	check(first.down(Key::Enter, false, 5010) == Button::Cancel, "first connect: then it counts");
 }
 
 static void firstConnect()
 {
 	auto keys = box(false);
-	check(keys.chosen() == Button::Temporary, "first connect: temporary is chosen, as before");
-	check(keys.down(Key::Enter, false, 5000) == Button::Temporary, "first connect: Enter at once");
-	check(keys.down(Key::Escape, false, 5000) == Button::Cancel, "first connect: Escape at once");
+	check(keys.chosen() == Button::Cancel, "first connect: cancel is chosen");
+	check(keys.down(Key::Enter, false, 5000) == Button::Cancel, "first connect: Enter cancels");
+	check(keys.down(Key::Space, false, 5000) == Button::Cancel, "first connect: Space cancels");
+	check(keys.down(Key::Escape, false, 5000) == Button::Cancel, "first connect: Escape cancels");
 	(void)keys.down(Key::Tab, false, 5000);
-	check(keys.chosen() == Button::Cancel, "first connect: Tab goes to the next button");
-	check(keys.down(Key::Enter, false, 5001) == Button::Cancel, "first connect: Enter after Tab");
+	check(keys.chosen() == Button::Permanent, "first connect: Tab goes to the first button");
+	(void)keys.down(Key::Tab, false, 5000);
+	check(keys.down(Key::Enter, false, 5001) == Button::Temporary,
+	      "first connect: Enter after another Tab trusts once");
 	check(keys.down(Key::Other, false, 5001) == Button::None, "any other key presses nothing");
 
 	CertKeys early(false);

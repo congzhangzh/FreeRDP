@@ -225,11 +225,7 @@ bool SdlCertBox::updateInternal()
 
 void SdlCertBox::draw()
 {
-	const auto chosen = _keys.chosen();
-	if (chosen == Button::None)
-		std::ignore = _buttons.set_highlight_next(true);
-	else
-		std::ignore = _buttons.set_highlight(static_cast<size_t>(chosen) - 1);
+	std::ignore = _buttons.set_highlight(static_cast<size_t>(_keys.chosen()) - 1);
 	std::ignore = update();
 }
 

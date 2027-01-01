@@ -566,11 +566,17 @@ BOOL sdl_cert_dialog_show(const char* title, const char* message)
 		BUTTONID_CERT_ACCEPT_TEMPORARY = 24,
 		BUTTONID_CERT_DENY = 25
 	};
-	const SDL_MessageBoxButtonData buttons[] = {
-		{ 0, BUTTONID_CERT_ACCEPT_PERMANENT, "permanent" },
-		{ SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, BUTTONID_CERT_ACCEPT_TEMPORARY, "temporary" },
-		{ SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, BUTTONID_CERT_DENY, "cancel" }
-	};
+	/* Enter never trusts a certificate nobody looked at: it cancels, as Escape does */
+#if defined(SDL_PLATFORM_MACOS)
+	/* SDL gives a button one key there: Escape stays, Enter presses nothing */
+	constexpr SDL_MessageBoxButtonFlags cancel = SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT;
+#else
+	constexpr SDL_MessageBoxButtonFlags cancel =
+	    SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT;
+#endif
+	const SDL_MessageBoxButtonData buttons[] = { { 0, BUTTONID_CERT_ACCEPT_PERMANENT, "permanent" },
+		                                         { 0, BUTTONID_CERT_ACCEPT_TEMPORARY, "temporary" },
+		                                         { cancel, BUTTONID_CERT_DENY, "cancel" } };
 
 	const SDL_MessageBoxData data = { SDL_MESSAGEBOX_WARNING, nullptr, title,  message,
 		                              ARRAYSIZE(buttons),     buttons, nullptr };
