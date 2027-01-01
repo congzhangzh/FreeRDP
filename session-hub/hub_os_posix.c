@@ -185,8 +185,37 @@ int hub_port_again(int s, int again)
 	return hub_set(s, SOL_SOCKET, SO_REUSEADDR, again);
 }
 
+#if defined(__APPLE__)
+/* macOS gives the port away for :: while another program has it for IPv4: that one is asked for
+ * first, or that program would get our IPv4 devices */
+static int free_for_ipv4(int s, in_port_t port)
+{
+	const struct sockaddr_in every = { .sin_family = AF_INET, .sin_port = port };
+	int kind = 0;
+	socklen_t size = sizeof(kind);
+	if (getsockopt(s, SOL_SOCKET, SO_TYPE, &kind, &size) != 0)
+		return -1;
+	const int other = socket(AF_INET, kind, 0);
+	if (other < 0)
+		return -1;
+	int rc = kind == SOCK_STREAM ? hub_port_again(other, 1) : 0;
+	if (rc == 0)
+		rc = bind(other, (const struct sockaddr*)&every, sizeof(every));
+	const int error = errno;
+	(void)close(other);
+	errno = error;
+	return rc;
+}
+#endif
+
 int hub_port_take(int s, const struct sockaddr* at, socklen_t len)
 {
+#if defined(__APPLE__)
+	const struct sockaddr_in6* six = (const struct sockaddr_in6*)at;
+	if ((at->sa_family == AF_INET6) && IN6_IS_ADDR_UNSPECIFIED(&six->sin6_addr) &&
+	    (free_for_ipv4(s, six->sin6_port) != 0))
+		return -1;
+#endif
 	return bind(s, at, len); /* whoever wants to share it has to be let in by us */
 }
 
