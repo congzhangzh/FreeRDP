@@ -22,6 +22,7 @@
 #include <winpr/assert.h>
 
 #include "win_shadow_cliprdr.h"
+#include "win_shadow_cliprdr_hub.h"
 #include "win_shadow_cliprdr_name.h"
 #include "win_shadow_cliprdr_range.h"
 
@@ -1098,6 +1099,10 @@ static BOOL clip_client_is_local(rdpShadowClient* client)
 	WINPR_ASSERT(client);
 	const rdpSettings* settings = client->context.settings;
 	WINPR_ASSERT(settings);
+
+	const freerdp_peer* caller = client->context.peer;
+	if (caller && win_shadow_clip_from_hub(caller->hostname))
+		return FALSE;
 
 	const char* addr = freerdp_settings_get_string(settings, FreeRDP_ClientAddress);
 	if (!addr)
