@@ -324,6 +324,21 @@ typedef struct program
 
 static volatile sig_atomic_t stop = 0;
 
+/* --window: a program with a window started this one, and nobody reads a terminal. What it must
+ * understand stands on stdout in lines of its own that begin with "! ":
+ *
+ *   ! joined <ID> <name> <this device's key>
+ *   ! computer <ID> <name> <on|off|closed>
+ *   ! key <ID> <name> <key> <the ID this name led to before>     a question, see window_answer()
+ *   ! ready <direct|hub>
+ *   ! why <word>     the last one, when it did not work
+ *
+ * - is no name, and no ID. No other line begins like that: say() begins with the time, and a name
+ * has neither spaces nor line ends (hub_name_ok()). */
+#define WINDOW "! "
+static int windowed = 0;
+static const char* endWhy = NULL;
+
 static void on_stop(int sig)
 {
 	(void)sig;
@@ -357,6 +372,32 @@ __attribute__((format(printf, 1, 2))) static void say(const char* format, ...)
 static const char* or_none(const char* name)
 {
 	return name[0] ? name : "-";
+}
+
+/* @param state the hub's word: only the three we know go on */
+static void window_computer(const char* id, const char* name, const char* state)
+{
+	const char* known = strcmp(state, "on") == 0       ? "on"
+	                    : strcmp(state, "closed") == 0 ? "closed"
+	                                                   : "off";
+	(void)printf(WINDOW "computer %s %s %s\n", id, or_none(name), known);
+}
+
+static const char* window_join_why(hubJoin answer)
+{
+	switch (answer)
+	{
+		case HUB_CODE_UNKNOWN:
+			return "code";
+		case HUB_CODE_USED:
+			return "used";
+		case HUB_CODE_OLD:
+			return "old";
+		case HUB_CODE_KIND:
+			return "kind";
+		default:
+			return "failed";
+	}
 }
 
 /* numeric addresses only: part 1 asks no name server */
@@ -1286,6 +1327,7 @@ static int another(program* p, int first)
 	              "was sent. Ask whoever runs the hub.\n",
 	              asked, hub_label(p->id, byId ? "" : p->name, (char[HUB_LABEL_MAX]){ 0 }));
 	p->id[0] = '\0';
+	endWhy = "other";
 	return 1;
 }
 
@@ -1293,6 +1335,7 @@ static int another(program* p, int first)
 static void unknown_words(const program* p, const char* what)
 {
 	char id[HUB_ID];
+	endWhy = "unknown";
 	if (hub_id_read(what, id) == 0)
 		(void)fprintf(stderr,
 		              "This hub knows no computer with the ID %.3s %.3s %.3s. Check the digits, or "
@@ -1351,6 +1394,8 @@ static void once_text(program* p, const char* text)
 		const int named = device_named(p, id, name) == 0;
 		if (named && found && another(p, 1))
 			stop = 1;
+		else if (named && !found && windowed)
+			window_computer(p->id, p->name, p->state);
 		else if (named && !found)
 			(void)printf("%.3s %.3s %.3s  %-32s %s\n", p->id, &p->id[3], &p->id[6], name, p->state);
 		return;
@@ -1359,7 +1404,11 @@ static void once_text(program* p, const char* text)
 	{
 		const int in = (rc == HUB_JOINED) || (rc == HUB_JOINED_BARE);
 		p->result = in && (device_named(p, id, name) == 0) ? 0 : 1;
-		if ((p->result == 0) && joins)
+		if (p->result != 0)
+			endWhy = window_join_why((hubJoin)rc);
+		if ((p->result == 0) && joins && windowed)
+			(void)printf(WINDOW "joined %s %s %s\n", p->id, or_none(p->name), p->key);
+		else if ((p->result == 0) && joins)
 			(void)printf("joined as %s\nkey %s\n", LABEL(p), p->key);
 		else if (p->result == 0)
 			(void)printf("this device is now %s\n", LABEL(p));
@@ -1369,7 +1418,7 @@ static void once_text(program* p, const char* text)
 			(void)fprintf(stderr, "%s\n", hub_join_words((hubJoin)rc));
 		if (rc == HUB_JOINED_BARE)
 			(void)printf("%s\n", hub_join_words(HUB_JOINED_BARE));
-		if ((p->result == 0) && joins)
+		if ((p->result == 0) && joins && !windowed)
 			(void)printf("%s: %s name <new name>\n",
 			             p->name[0] ? "The others see this name. Another one" : "To give it a name",
 			             p->ours);
@@ -1393,6 +1442,7 @@ static void device_found(program* p, const char* id, const char* name)
 	if ((rc != 0) || (before[0] && (strcmp(before, p->id) != 0)))
 	{
 		(void)fprintf(stderr, "STOP: the hub names another computer than the one asked for.\n");
+		endWhy = "other";
 		rc = -1;
 	}
 	else if (another(p, !before[0]))
@@ -1879,9 +1929,38 @@ static int may_caller(void* user, const char* fingerprint)
 static void key_refused(program* p, const char* why)
 {
 	(void)fprintf(stderr, "%s\n", why);
+	endWhy = "no";
 	p->asking = 0;
 	p->result = 1;
 	stop = 1;
+}
+
+/* The question for a program with a window. Does the same name belong to another ID than before,
+ * the question says that too. */
+static void window_ask(program* p)
+{
+	char before[HUB_ID] = "";
+	if (p->name[0] && (hub_known_name(p->folder, p->name, before) != 0))
+	{
+		(void)fprintf(stderr, "%s/names: can't be read\n", p->folder);
+		key_refused(p, "So nobody can tell whether this name led to another computer before. "
+		               "Nothing was sent to it.");
+		endWhy = "failed";
+		return;
+	}
+	if (strcmp(before, p->id) == 0)
+		before[0] = '\0';
+	(void)printf(WINDOW "key %s %s %s %s\n", p->id, or_none(p->name), p->shown, or_none(before));
+	p->asking = 1;
+}
+
+/* A yes is "yes", a space, the key it was asked about, a line end, and the pipe closed behind it.
+ * Anything else is a no: other words, another key, more words, nothing. */
+static int window_answer(const program* p, const char* answer)
+{
+	char yes[HUB_FINGERPRINT + 8];
+	(void)snprintf(yes, sizeof(yes), "yes %s\n", p->shown);
+	return p->shown[0] && (strcmp(answer, yes) == 0);
 }
 
 /* The computer has shown its key, before anything of the app went out. A key that nobody here knows
@@ -1895,6 +1974,11 @@ static void key_shown(program* p, const char* key)
 	}
 	memcpy(p->shown, key, sizeof(p->shown));
 	say("first connection to %s: the user is asked about its key", LABEL(p));
+	if (windowed)
+	{
+		window_ask(p);
+		return;
+	}
 	(void)fprintf(stderr,
 	              "First connection to %s. Its key is\n%s\nIs this the key that 'hub join' printed "
 	              "on that computer? If not, somebody stands between you and it. [y/N] ",
@@ -1909,11 +1993,22 @@ static void key_shown(program* p, const char* key)
 
 static void key_answer(program* p)
 {
-	char answer[16] = "";
-	if (!hub_keyboard_line(answer, sizeof(answer)))
-		(void)fprintf(stderr, "\n");
+	char answer[HUB_ANSWER_MAX] = "";
+	int yes = 0;
+	if (windowed)
+	{
+		if (!hub_answer_read(answer, sizeof(answer)))
+			return;
+		yes = window_answer(p, answer);
+	}
+	else
+	{
+		if (!hub_keyboard_line(answer, 16))
+			(void)fprintf(stderr, "\n");
+		yes = (strcasecmp(answer, "y\n") == 0) || (strcasecmp(answer, "yes\n") == 0);
+	}
 	p->asking = 0;
-	if ((strcasecmp(answer, "y\n") != 0) && (strcasecmp(answer, "yes\n") != 0))
+	if (!yes)
 	{
 		key_refused(p, "Not connected. Nothing was sent to it.");
 		return;
@@ -1926,6 +2021,8 @@ static void key_answer(program* p)
 		              "This key is NOT remembered: %s/known can't be written. You will be asked "
 		              "again the next time.\n",
 		              p->folder);
+	if (windowed && p->name[0] && (hub_known_name_set(p->folder, p->name, p->id) != 0))
+		(void)fprintf(stderr, "%s/names can't be written\n", p->folder);
 	(void)fprintf(stderr, "The app's window may now ask about a certificate. That is the desktop "
 	                      "server's own: its thumbprint is not this key.\n");
 	p->keyAgain = 0; /* the computer shows it once more, now as a known one */
@@ -1941,6 +2038,7 @@ static void key_ask(program* p, uint64_t now)
 		/* Later the helper stays: it holds the port that a running app sends its password to. */
 		if (!p->proven)
 		{
+			endWhy = "key";
 			p->result = 1;
 			stop = 1;
 			return;
@@ -2284,6 +2382,8 @@ static void device_ready(program* p, uint64_t now)
 		say("connected directly, over %s", hub_direct_is_tcp(p->directs[0].way) ? "TCP" : "UDP");
 	else
 		say("connected through the hub, over %s", p->stream ? "TCP" : "UDP");
+	if (windowed)
+		(void)printf(WINDOW "ready %s\n", direct_open(p) ? "direct" : "hub");
 	say("the hub says: ready");
 }
 
@@ -2545,6 +2645,7 @@ static void device_line_end(program* p, int refused, uint64_t now)
 	const uint64_t again = refused ? AGAIN_REFUSED : p->full ? AGAIN_FULL : AGAIN;
 	if (p->once && refused)
 	{
+		endWhy = strncmp(p->once, "join ", 5) == 0 ? "code" : "removed";
 		if (strncmp(p->once, "join ", 5) == 0)
 			(void)fprintf(stderr, "The hub has no open code: ask for a new one (hub invite).\n");
 		else
@@ -2562,6 +2663,7 @@ static void device_line_end(program* p, int refused, uint64_t now)
 		/* one that was in already lost its line, not its place: it may wait for it */
 		if (!p->wasIn)
 		{
+			endWhy = "full";
 			p->result = 1;
 			stop = 1;
 		}
@@ -3278,7 +3380,7 @@ static void wait_all(program* p, places* w)
 				wait_at(w, p->mine[x].sock, POLLIN, AT_FLOW, x);
 		}
 		if (p->asking)
-			wait_at(w, hub_keyboard_wait(), POLLIN, AT_ANSWER, 0);
+			wait_at(w, windowed ? hub_answer_wait() : hub_keyboard_wait(), POLLIN, AT_ANSWER, 0);
 		if ((p->door >= 0) && (p->doorOpen || HUB_DOOR_ASKED_CLOSED))
 			wait_at(w, p->door, POLLIN, AT_DOOR, 0);
 		if (p->serverAsk >= 0)
@@ -3390,6 +3492,7 @@ static void run(program* p)
 			break;
 		if (p->once && (hub_now() - start > ONCE_TIME))
 		{
+			endWhy = "silent";
 			(void)fprintf(stderr,
 			              "The hub at %s does not answer, over UDP or TCP. Check your network. If "
 			              "others can reach the hub, ask whoever runs it.\n",
@@ -3544,7 +3647,7 @@ static int find_done(const program* p)
 		{
 			char answer[16] = "";
 			(void)fprintf(stderr, "Connect all the same? [y/N] ");
-			if (!hub_keyboard() || !fgets(answer, sizeof(answer), stdin))
+			if (windowed || !hub_keyboard() || !fgets(answer, sizeof(answer), stdin))
 				(void)fprintf(stderr, "\n");
 			if ((strcasecmp(answer, "y\n") != 0) && (strcasecmp(answer, "yes\n") != 0))
 				return -1;
@@ -3552,13 +3655,22 @@ static int find_done(const program* p)
 		name_keep(p);
 	}
 	else if (strcmp(p->state, "closed") == 0)
+	{
+		endWhy = "closed";
 		(void)fprintf(stderr,
 		              "%s is connected to the hub, but its desktop server does not answer. On that "
 		              "computer, run: uvx rdp-kit-server doctor\n",
 		              LABEL(p));
+	}
 	else
+	{
+		endWhy = "off";
 		(void)fprintf(stderr, "%s is not connected to the hub. Is it switched on?\n", LABEL(p));
-	(void)printf("%s %s %s\n", p->id, or_none(p->name), p->state);
+	}
+	if (windowed)
+		window_computer(p->id, p->name, p->state);
+	else
+		(void)printf("%s %s %s\n", p->id, or_none(p->name), p->state);
 	return strcmp(p->state, "on") == 0 ? 0 : -1;
 }
 
@@ -3694,6 +3806,8 @@ static int usage(void)
 	            "TCP connection sends ahead, 512), --numbers (a line a second), --ours <words> "
 	            "(how the user starts these commands: 'hub') and --while <pipe> (it runs only "
 	            "while somebody holds the other end of that pipe)\n"
+	            "--window in front: a program with a window reads the lines that begin with '! ', "
+	            "and answers the question about a key on our stdin\n"
 	            "As a Windows service: --service <log file> before everything else\n"
 	            "For a direct line, without the hub: --port <n> (this device's port, UDP and TCP, "
 	            "when one was opened for it) and --known-as <address> <port> (where the others "
@@ -3724,6 +3838,8 @@ static int program_run(int argc, char* argv[])
 	{
 		if (strcmp(argv[a], "--numbers") == 0)
 			p.numbers = 1;
+		else if (strcmp(argv[a], "--window") == 0)
+			windowed = 1;
 		else if ((strcmp(argv[a], "--ours") == 0) && (a + 1 < argc))
 			p.ours = argv[++a];
 		else if ((strcmp(argv[a], "--port") == 0) && (a + 1 < argc))
@@ -3857,6 +3973,7 @@ static int program_run(int argc, char* argv[])
 
 	if (p.hubHost && (hub_address(&p) != 0))
 	{
+		endWhy = "silent";
 		(void)fprintf(stderr, "No address was found for the hub '%s', port %s.\n", p.hubHost,
 		              p.hubPort);
 		return 1;
@@ -3947,12 +4064,14 @@ static int program_run(int argc, char* argv[])
 		p.inside = udp_socket(AF_INET);
 		if ((p.inside < 0) || (bind(p.inside, (const struct sockaddr*)&inside, insideLen) != 0))
 		{
+			endWhy = "port";
 			perror("the app's port");
 			return 1;
 		}
 		p.door = hub_door_new((const struct sockaddr*)&inside, insideLen);
 		if (p.door < 0)
 		{
+			endWhy = "port";
 			perror("the app's TCP port");
 			return 1;
 		}
@@ -4029,5 +4148,8 @@ int main(int argc, char* argv[])
 	if ((argc > 2) && (strcmp(argv[1], "--service") == 0))
 		return hub_os_service(argv[2], program_run, argc - 2, &argv[2]);
 #endif
-	return program_run(argc, argv);
+	const int rc = program_run(argc, argv);
+	if (windowed && (rc != 0))
+		(void)printf(WINDOW "why %s\n", endWhy ? endWhy : "failed");
+	return rc;
 }

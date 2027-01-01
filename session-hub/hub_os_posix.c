@@ -370,6 +370,32 @@ char* hub_keyboard_line(char* line, int size)
 	return fgets(line, size, stdin);
 }
 
+int hub_answer_wait(void)
+{
+	return STDIN_FILENO;
+}
+
+int hub_answer_read(char* text, size_t size)
+{
+	static char all[HUB_ANSWER_MAX];
+	static size_t len = 0;
+	static int bad = 0;
+	char more[HUB_ANSWER_MAX];
+	const ssize_t n = read(STDIN_FILENO, more, sizeof(more));
+	if ((n < 0) && ((errno == EINTR) || (errno == EAGAIN)))
+		return 0;
+	if (n > 0)
+	{
+		bad |= len + (size_t)n > sizeof(all);
+		if (!bad)
+			memcpy(&all[len], more, (size_t)n);
+		len += bad ? 0 : (size_t)n;
+		return 0;
+	}
+	hub_answer_take(text, size, all, (n < 0) || bad ? 0 : len);
+	return 1;
+}
+
 int hub_parent_wait(const char* pipe)
 {
 	char* end = NULL;

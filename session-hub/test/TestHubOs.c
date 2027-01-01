@@ -226,6 +226,37 @@ static int test_while(void)
 	return 0;
 }
 
+/* the answer of a program with a window: all it wrote, and not before it has closed its end */
+static int test_answer(void)
+{
+	char text[HUB_ANSWER_MAX] = "before";
+	char small[4] = "x";
+	int ends[2];
+	CHECK(test_ends(ends) == 0);
+	CHECK(dup2(ends[0], 0) == 0);
+	CHECK(close(ends[0]) == 0);
+	const int s = hub_answer_wait();
+	CHECK(s >= 0);
+	CHECK(!wait_one(s, POLLIN, 50 * MS));
+	for (int x = 0; x < 2; x++)
+	{
+		CHECK(write(ends[1], "yes abc\n", 8) == 8);
+		if (wait_one(s, POLLIN, 50 * MS))
+			CHECK(hub_answer_read(text, sizeof(text)) == 0);
+	}
+	CHECK(strcmp(text, "before") == 0);
+	CHECK(close(ends[1]) == 0);
+	CHECK(wait_one(s, POLLIN, 1000 * MS));
+	CHECK(hub_answer_read(text, sizeof(text)) == 1);
+	CHECK(strcmp(text, "yes abc\nyes abc\n") == 0);
+
+	hub_answer_take(small, sizeof(small), "yes\n", 4);
+	CHECK(small[0] == '\0');
+	hub_answer_take(text, sizeof(text), "yes\0no", 6);
+	CHECK(text[0] == '\0');
+	return 0;
+}
+
 static int test_files(void)
 {
 	char folder[] = "TestHubOsXXXXXX";
@@ -258,7 +289,7 @@ int main(void)
 	if (hub_os_start() != 0)
 		return 1;
 	return (test_wait() == 0) && (test_door() == 0) && (test_both() == 0) && (test_while() == 0) &&
-	               (test_files() == 0)
+	               (test_answer() == 0) && (test_files() == 0)
 	           ? 0
 	           : 1;
 }

@@ -24,6 +24,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/types.h>
 #include <time.h>
 
@@ -149,9 +150,27 @@ int hub_keyboard_wait(void);
 /** @return the line, or NULL */
 char* hub_keyboard_line(char* line, int size);
 
+/** The same for a program in front of a window that holds the other end of our stdin. Its answer is
+ * all it ever writes there, and whole only when it has closed it: so one that comes twice is
+ * another answer. What becomes readable, then hub_answer_read() doesn't block. */
+int hub_answer_wait(void);
+/** @return 1: this is all of it (empty: it was too long); 0: more may come */
+int hub_answer_read(char* text, size_t size);
+
 /** The reading end of a pipe whose other end the program holds that started this one: a number
  * (Windows: of a handle). @return what becomes readable when that program is gone, or -1 */
 int hub_parent_wait(const char* pipe);
+
+/* for the two files behind this one */
+#define HUB_ANSWER_MAX 128
+/** @param text stays empty when the answer doesn't fit, or has a zero in it */
+static inline void hub_answer_take(char* text, size_t size, const char* all, size_t len)
+{
+	const int fits = (len < size) && !memchr(all, '\0', len);
+	if (fits)
+		memcpy(text, all, len);
+	text[fits ? len : 0] = '\0';
+}
 
 /** For reading ("r") or writing ("w"). */
 FILE* hub_open(const char* name, const char* mode);

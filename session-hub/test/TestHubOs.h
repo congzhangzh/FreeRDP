@@ -28,6 +28,7 @@
 #include "../hub_os.h"
 
 #if defined(_WIN32)
+#include <fcntl.h>
 #define SHUT_RDWR SD_BOTH
 #define TEST_REMOVE "rmdir /s /q "
 #define TEST_FOLDER(name) name ".XXXXXX" /* where the test runs */
@@ -36,6 +37,11 @@
 static inline void test_breath(void)
 {
 	Sleep(3);
+}
+
+static inline int test_ends(int ends[2])
+{
+	return _pipe(ends, 256, _O_BINARY);
 }
 
 static inline int rand_r(unsigned* seed)
@@ -103,6 +109,11 @@ static inline void test_parent_end(int own)
 }
 #else
 #include <fcntl.h>
+
+static inline int test_ends(int ends[2])
+{
+	return pipe(ends);
+}
 
 static inline void test_breath(void)
 {

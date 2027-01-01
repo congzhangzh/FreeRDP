@@ -435,10 +435,14 @@ typedef struct
 	HANDLE pipe; /* NULL: the keyboard */
 	int say;
 	char line[64];
+	char all[HUB_ANSWER_MAX]; /* what came through the pipe */
+	size_t len;
+	int bad; /* more than that */
 } watcher;
 
 static watcher keys = { .say = -1 };
 static watcher parent = { .say = -1 };
+static watcher answer = { .say = -1 };
 
 static unsigned __stdcall watch(void* arg)
 {
@@ -448,7 +452,12 @@ static unsigned __stdcall watch(void* arg)
 	if (w->pipe)
 	{
 		while (ReadFile(w->pipe, &byte, 1, &n, NULL) && (n > 0))
-			;
+		{
+			if (w->len < sizeof(w->all))
+				w->all[w->len++] = byte;
+			else
+				w->bad = 1;
+		}
 	}
 	else if (!fgets(w->line, sizeof(w->line), stdin))
 		w->line[0] = '\0';
@@ -513,6 +522,23 @@ char* hub_keyboard_line(char* line, int size)
 		return fgets(line, size, stdin);
 	(void)snprintf(line, (size_t)size, "%s", keys.line);
 	return line[0] ? line : NULL;
+}
+
+int hub_answer_wait(void)
+{
+	static int heard = -1;
+	if (heard < 0)
+	{
+		answer.pipe = (HANDLE)_get_osfhandle(_fileno(stdin));
+		heard = watch_start(&answer);
+	}
+	return heard;
+}
+
+int hub_answer_read(char* text, size_t size)
+{
+	hub_answer_take(text, size, answer.all, answer.bad ? 0 : answer.len);
+	return 1; /* it is heard only at its end */
 }
 
 int hub_parent_wait(const char* pipe)

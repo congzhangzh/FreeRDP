@@ -124,6 +124,51 @@ static int test_connect(void)
 	return 0;
 }
 
+/* --window: only the exact answer to the question that was asked is a yes */
+static int test_window(void)
+{
+	char key[HUB_FINGERPRINT] = "";
+	char other[HUB_FINGERPRINT] = "";
+	char answer[2 * HUB_FINGERPRINT + 32];
+	memset(key, 'a', sizeof(key) - 1);
+	memset(other, 'b', sizeof(other) - 1);
+
+	asks(NULL, "482913007");
+	(void)snprintf(answer, sizeof(answer), "yes \n");
+	CHECK(!window_answer(&p, answer)); /* nothing was asked yet */
+	windowed = 1;
+	endWhy = NULL;
+	device_found(&p, "482913007", "office");
+	CHECK(!stop);
+	key_shown(&p, key);
+	CHECK(p.asking && !p.proved && !p.known[0] && !stop);
+	(void)snprintf(answer, sizeof(answer), "yes %s\n", key);
+	CHECK(window_answer(&p, answer));
+	(void)snprintf(answer, sizeof(answer), "yes %s", key);
+	CHECK(!window_answer(&p, answer));
+	(void)snprintf(answer, sizeof(answer), "yes %s\r\n", key);
+	CHECK(!window_answer(&p, answer));
+	(void)snprintf(answer, sizeof(answer), "Yes %s\n", key);
+	CHECK(!window_answer(&p, answer));
+	(void)snprintf(answer, sizeof(answer), " yes %s\n", key);
+	CHECK(!window_answer(&p, answer));
+	(void)snprintf(answer, sizeof(answer), "yes %s\nyes %s\n", key, key);
+	CHECK(!window_answer(&p, answer));
+	(void)snprintf(answer, sizeof(answer), "yes %s\n", other);
+	CHECK(!window_answer(&p, answer));
+	CHECK(!window_answer(&p, "yes\n") && !window_answer(&p, "y\n") && !window_answer(&p, ""));
+
+	/* another key than the first time is never a question */
+	asks(NULL, "482913007");
+	memcpy(p.known, key, sizeof(p.known));
+	CHECK(!may_computer(&p, other) && p.otherKey && !p.asking);
+	key_ask(&p, hub_now());
+	CHECK(stop && (p.result == 1) && endWhy && (strcmp(endWhy, "key") == 0));
+	windowed = 0;
+	endWhy = NULL;
+	return 0;
+}
+
 int main(void)
 {
 	int bad = 0;
@@ -136,6 +181,7 @@ int main(void)
 	} while (0)
 	RUN(test_find());
 	RUN(test_connect());
+	RUN(test_window());
 	RUN(test_own_address());
 	return bad ? 1 : 0;
 }
