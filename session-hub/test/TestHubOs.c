@@ -210,6 +210,130 @@ static int test_both(void)
 	return 0;
 }
 
+/* an address of this computer that an answer to 127.0.0.1 doesn't leave from by itself */
+static int other_address(struct in_addr* out)
+{
+	struct sockaddr_in at = { .sin_family = AF_INET };
+	socklen_t len = sizeof(at);
+	int s = hub_socket(AF_INET, SOCK_DGRAM);
+	at.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+	int rc = bind(s, (const struct sockaddr*)&at, sizeof(at));
+	if (rc != 0)
+	{
+		/* macOS has only the one: then that of its network. Nothing is sent */
+		hub_close(s);
+		s = hub_socket(AF_INET, SOCK_DGRAM);
+		at.sin_port = htons(9);
+		at.sin_addr.s_addr = htonl(0xc0000201U);
+		rc = connect(s, (const struct sockaddr*)&at, sizeof(at));
+		if (rc == 0)
+			rc = getsockname(s, (struct sockaddr*)&at, &len);
+	}
+	hub_close(s);
+	*out = at.sin_addr;
+	return rc == 0 ? 0 : -1;
+}
+
+/* Wine tells which address a packet came to, and doesn't let an answer choose one */
+static int is_wine(void)
+{
+#if defined(_WIN32)
+	return GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") != NULL;
+#else
+	return 0;
+#endif
+}
+
+/* a hub's socket: it knows which address a packet came to, and answers from that one */
+static int place_one(int family, const struct sockaddr* to, socklen_t toLen, uint16_t port, int s)
+{
+	struct sockaddr_storage called = { 0 };
+	struct sockaddr_storage from;
+	socklen_t len = 0;
+	uint8_t data[8] = { 0 };
+	hubOwnPlace own = { .family = -1 };
+	const size_t size = family == AF_INET ? sizeof(struct in_addr) : sizeof(struct in6_addr);
+	const int c = hub_socket(family, SOCK_DGRAM);
+	memcpy(&called, to, toLen);
+	void* in = family == AF_INET ? (void*)&((struct sockaddr_in*)&called)->sin_addr
+	                             : (void*)&((struct sockaddr_in6*)&called)->sin6_addr;
+	if (family == AF_INET)
+		((struct sockaddr_in*)&called)->sin_port = port;
+	else
+		((struct sockaddr_in6*)&called)->sin6_port = port;
+	/* the caller is on 127.0.0.1 or ::1: the system alone would answer from there */
+	struct sockaddr_in four = { .sin_family = AF_INET };
+	struct sockaddr_in6 six = { .sin6_family = AF_INET6, .sin6_addr = in6addr_loopback };
+	four.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	CHECK(bind(c, family == AF_INET ? (const struct sockaddr*)&four : (const struct sockaddr*)&six,
+	           toLen) == 0);
+	CHECK(hub_send_to(c, (const uint8_t*)"hello", 5, (const struct sockaddr*)&called, toLen) == 5);
+	CHECK(wait_one(s, POLLIN, 1000 * MS));
+	CHECK(hub_place_receive(s, data, sizeof(data), &from, &len, &own) == 5);
+	CHECK(own.family != 0);
+	hub_place_send(s, data, 5, (const struct sockaddr*)&from, len, &own);
+	CHECK(wait_one(c, POLLIN, 1000 * MS));
+	CHECK(hub_receive_from(c, data, sizeof(data), &from, &len) == 5);
+	const void* answered = family == AF_INET ? (void*)&((struct sockaddr_in*)&from)->sin_addr
+	                                         : (void*)&((struct sockaddr_in6*)&from)->sin6_addr;
+	const void* told = own.family == AF_INET6 && family == AF_INET ? (void*)&own.six.s6_addr[12]
+	                   : family == AF_INET                         ? (void*)&own.four
+	                                                               : (void*)&own.six;
+	CHECK(memcmp(told, in, size) == 0);
+	if (is_wine())
+		(void)printf("Wine: the address of the answer is not tested\n");
+	else
+		CHECK(memcmp(answered, in, size) == 0);
+	/* one that is too long is cut, and the next is whole */
+	CHECK(hub_send_to(c, (const uint8_t*)"longer than that", 16, (const struct sockaddr*)&called,
+	                  toLen) == 16);
+	CHECK(hub_send_to(c, (const uint8_t*)"next", 4, (const struct sockaddr*)&called, toLen) == 4);
+	CHECK(wait_one(s, POLLIN, 1000 * MS));
+	CHECK(hub_place_receive(s, data, sizeof(data), &from, &len, &own) == (ssize_t)sizeof(data));
+	CHECK(wait_one(s, POLLIN, 1000 * MS));
+	CHECK(hub_place_receive(s, data, sizeof(data), &from, &len, &own) == 4);
+	CHECK((hub_place_receive(s, data, sizeof(data), &from, &len, &own) == -1) &&
+	      ((errno == EAGAIN) || (errno == EWOULDBLOCK)));
+	hub_close(c);
+	return 0;
+}
+
+static int test_place(void)
+{
+	struct sockaddr_in four = { .sin_family = AF_INET };
+	const struct sockaddr_in6 six = { .sin6_family = AF_INET6, .sin6_addr = in6addr_loopback };
+	const int other = other_address(&four.sin_addr) == 0;
+	if (!other)
+		(void)printf("no second address here: not tested\n");
+	for (int x = 0; x < 2; x++)
+	{
+		struct sockaddr_storage at = { 0 };
+		socklen_t len = x ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+		at.ss_family = x ? AF_INET6 : AF_INET;
+		const int s = hub_socket(at.ss_family, SOCK_DGRAM);
+		if (x && (s < 0))
+			return 0; /* no IPv6 here */
+		if (x)
+			CHECK(hub_set(s, IPPROTO_IPV6, IPV6_V6ONLY, 0) == 0);
+		CHECK(hub_place_ask(s, at.ss_family) == 0);
+		CHECK(hub_port_take(s, (const struct sockaddr*)&at, len) == 0);
+		CHECK(getsockname(s, (struct sockaddr*)&at, &len) == 0);
+		const uint16_t port =
+		    x ? ((struct sockaddr_in6*)&at)->sin6_port : ((struct sockaddr_in*)&at)->sin_port;
+		if (other)
+			CHECK(place_one(AF_INET, (const struct sockaddr*)&four, sizeof(four), port, s) == 0);
+		if (x)
+			CHECK(place_one(AF_INET6, (const struct sockaddr*)&six, sizeof(six), port, s) == 0);
+		/* nobody else gets the port, not even by asking to share it */
+		const int sharing = hub_socket(at.ss_family, SOCK_DGRAM);
+		CHECK(hub_port_many(sharing) == 0);
+		CHECK(bind(sharing, (const struct sockaddr*)&at, len) != 0);
+		hub_close(sharing);
+		hub_close(s);
+	}
+	return 0;
+}
+
 static int test_while(void)
 {
 	char name[32];
@@ -288,8 +412,8 @@ int main(void)
 {
 	if (hub_os_start() != 0)
 		return 1;
-	return (test_wait() == 0) && (test_door() == 0) && (test_both() == 0) && (test_while() == 0) &&
-	               (test_answer() == 0) && (test_files() == 0)
+	return (test_wait() == 0) && (test_door() == 0) && (test_both() == 0) && (test_place() == 0) &&
+	               (test_while() == 0) && (test_answer() == 0) && (test_files() == 0)
 	           ? 0
 	           : 1;
 }

@@ -185,6 +185,11 @@ int hub_port_again(int s, int again)
 	return hub_set(s, SOL_SOCKET, SO_REUSEADDR, again);
 }
 
+int hub_port_take(int s, const struct sockaddr* at, socklen_t len)
+{
+	return bind(s, at, len); /* whoever wants to share it has to be let in by us */
+}
+
 int hub_port_many(int s)
 {
 	return hub_port_again(s, 1) == 0 ? hub_set(s, SOL_SOCKET, SO_REUSEPORT, 1) : -1;

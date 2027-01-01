@@ -98,6 +98,8 @@ void hub_whole_packets(int s, int family);
 
 /** The port may be taken although a connection of a program that has ended still hangs there. */
 int hub_port_again(int s, int again);
+/** bind() for a port that other devices call: no other program here can have it as well. */
+int hub_port_take(int s, const struct sockaddr* at, socklen_t len);
 /** Several sockets of ours share one port: one that listens, others that call from it. */
 int hub_port_many(int s);
 
@@ -114,7 +116,7 @@ typedef struct
 	unsigned network;    /* of a link-local address, or 0: the way there is the system's choice */
 } hubOwnPlace;
 
-/** For the hub's socket. @return -1: not on this system (yet) */
+/** For the hub's socket, before it is bound. */
 int hub_place_ask(int s, int family);
 ssize_t hub_place_receive(int s, uint8_t* data, size_t size, struct sockaddr_storage* from,
                           socklen_t* fromLen, hubOwnPlace* own);
