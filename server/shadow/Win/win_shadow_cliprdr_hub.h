@@ -22,9 +22,11 @@
 #include <winpr/wtypes.h>
 
 /* A client behind a session hub: the helper on this computer calls for it, always from 127.77.x.y
- * (session-hub, own_address()). The client itself sits at another computer, though it says 127.0.0.1:
- * that is its own helper's address.
- * source: where the connection really comes from, never what the client says. */
+ * (session-hub, own_address()). The client itself sits at another computer, though it says
+ * 127.0.0.1: that is its own helper's address. An app that reaches its own computer through the hub
+ * looks the same. Then the clipboard is announced to itself again and again, as
+ * clip_client_is_local() says: the same contents each time, nothing piles up, and it ends with the
+ * session. source: where the connection really comes from, never what the client says. */
 WINPR_ATTR_NODISCARD
 static inline BOOL win_shadow_clip_from_hub(const char* source)
 {
