@@ -3701,6 +3701,13 @@ static int usage(void)
 	return 2;
 }
 
+static void port_words(const char* kind)
+{
+	/* Windows has no words for this one */
+	(void)fprintf(stderr, "the hub's %s port: %s\n", kind,
+	              errno == EADDRINUSE ? "another program has it" : strerror(errno));
+}
+
 static int program_run(int argc, char* argv[])
 {
 	static program p;
@@ -3910,19 +3917,19 @@ static int program_run(int argc, char* argv[])
 			perror("the hub");
 			return 1;
 		}
-		if (bind(p.road, (const struct sockaddr*)&p.local, p.localLen) != 0)
+		if (hub_port_take(p.road, (const struct sockaddr*)&p.local, p.localLen) != 0)
 		{
-			perror("the hub's port");
+			port_words("UDP");
 			return 1;
 		}
 		p.listen = tcp_socket(family);
 		if (family != AF_INET)
 			(void)hub_set(p.listen, IPPROTO_IPV6, IPV6_V6ONLY, 0);
 		if ((p.listen < 0) || (hub_port_again(p.listen, 1) != 0) ||
-		    (bind(p.listen, (const struct sockaddr*)&p.local, p.localLen) != 0) ||
+		    (hub_port_take(p.listen, (const struct sockaddr*)&p.local, p.localLen) != 0) ||
 		    (listen(p.listen, HUB_WAITING) != 0))
 		{
-			perror("the hub's TCP port");
+			port_words("TCP");
 			return 1;
 		}
 	}

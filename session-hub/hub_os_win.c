@@ -338,6 +338,14 @@ int hub_port_again(int s, int again)
 	return 0;
 }
 
+int hub_port_take(int s, const struct sockaddr* at, socklen_t len)
+{
+	/* without it another program could take the port too, by asking for it with SO_REUSEADDR */
+	if (hub_set(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1) != 0)
+		return -1;
+	return bind((SOCKET)s, at, len) == 0 ? 0 : failed();
+}
+
 int hub_port_many(int s)
 {
 	return hub_set(s, SOL_SOCKET, SO_REUSEADDR, 1);
@@ -359,28 +367,90 @@ int hub_os_wait(struct pollfd* fds, nfds_t count, uint64_t ns)
 	return rc >= 0 ? rc : failed();
 }
 
-/* ---- the packet's own address: only a hub asks for it, and none runs here yet ---- */
+/* ---- the packet's own address ---- */
+
+static LPFN_WSARECVMSG receive_message =
+    NULL; /* Windows hands it out by a number, not by its name */
 
 int hub_place_ask(int s, int family)
 {
-	(void)s;
-	(void)family;
-	errno = ENOSYS;
-	return -1;
+	GUID which = WSAID_WSARECVMSG;
+	DWORD len = 0;
+	if (WSAIoctl((SOCKET)s, SIO_GET_EXTENSION_FUNCTION_POINTER, &which, sizeof(which),
+	             &receive_message, sizeof(receive_message), &len, NULL, NULL) != 0)
+		return failed();
+	if (family == AF_INET)
+		return hub_set(s, IPPROTO_IP, IP_PKTINFO, 1);
+	/* an IPv6 socket that carries IPv4 too tells each in its own way */
+	(void)hub_set(s, IPPROTO_IP, IP_PKTINFO, 1);
+	return hub_set(s, IPPROTO_IPV6, IPV6_PKTINFO, 1);
 }
 
 ssize_t hub_place_receive(int s, uint8_t* data, size_t size, struct sockaddr_storage* from,
                           socklen_t* fromLen, hubOwnPlace* own)
 {
+	_Alignas(WSACMSGHDR) char
+	    control[WSA_CMSG_SPACE(sizeof(IN_PKTINFO)) + WSA_CMSG_SPACE(sizeof(IN6_PKTINFO))];
+	WSABUF part = { .len = (ULONG)size, .buf = (char*)data };
+	WSAMSG m = { .name = (struct sockaddr*)from,
+		         .namelen = sizeof(*from),
+		         .lpBuffers = &part,
+		         .dwBufferCount = 1,
+		         .Control = { .len = sizeof(control), .buf = control } };
+	DWORD n = 0;
 	own->family = 0;
-	return hub_receive_from(s, data, size, from, fromLen);
+	if (receive_message((SOCKET)s, &m, &n, NULL, NULL) != 0)
+	{
+		/* more than we take: elsewhere the rest is dropped, here it is an error too */
+		if (WSAGetLastError() != WSAEMSGSIZE)
+			return failed();
+		n = (DWORD)size;
+	}
+	*fromLen = m.namelen;
+	for (WSACMSGHDR* c = WSA_CMSG_FIRSTHDR(&m); c; c = WSA_CMSG_NXTHDR(&m, c))
+	{
+		if ((c->cmsg_level == IPPROTO_IP) && (c->cmsg_type == IP_PKTINFO))
+		{
+			IN_PKTINFO at;
+			memcpy(&at, WSA_CMSG_DATA(c), sizeof(at));
+			*own = (hubOwnPlace){ .family = AF_INET, .four = at.ipi_addr };
+		}
+		else if ((c->cmsg_level == IPPROTO_IPV6) && (c->cmsg_type == IPV6_PKTINFO))
+		{
+			IN6_PKTINFO at;
+			memcpy(&at, WSA_CMSG_DATA(c), sizeof(at));
+			*own = (hubOwnPlace){ .family = AF_INET6, .six = at.ipi6_addr };
+			if (IN6_IS_ADDR_LINKLOCAL(&at.ipi6_addr))
+				own->network = at.ipi6_ifindex;
+		}
+	}
+	return (ssize_t)n;
 }
 
 void hub_place_send(int s, const uint8_t* data, size_t len, const struct sockaddr* to,
                     socklen_t toLen, const hubOwnPlace* own)
 {
-	(void)own;
-	(void)hub_send_to(s, data, len, to, toLen);
+	_Alignas(WSACMSGHDR) char control[WSA_CMSG_SPACE(sizeof(IN6_PKTINFO))] = { 0 };
+	WSABUF part = { .len = (ULONG)len, .buf = (char*)data };
+	WSAMSG m = {
+		.name = (struct sockaddr*)to, .namelen = toLen, .lpBuffers = &part, .dwBufferCount = 1
+	};
+	DWORD n = 0;
+	if (own->family != 0)
+	{
+		const int four = own->family == AF_INET;
+		const IN_PKTINFO v4 = { .ipi_addr = own->four };
+		const IN6_PKTINFO v6 = { .ipi6_addr = own->six, .ipi6_ifindex = own->network };
+		const size_t size = four ? sizeof(v4) : sizeof(v6);
+		m.Control.buf = control;
+		m.Control.len = (ULONG)WSA_CMSG_SPACE(size);
+		WSACMSGHDR* c = WSA_CMSG_FIRSTHDR(&m);
+		c->cmsg_level = four ? IPPROTO_IP : IPPROTO_IPV6;
+		c->cmsg_type = four ? IP_PKTINFO : IPV6_PKTINFO;
+		c->cmsg_len = WSA_CMSG_LEN(size);
+		memcpy(WSA_CMSG_DATA(c), four ? (const void*)&v4 : (const void*)&v6, size);
+	}
+	(void)WSASendMsg((SOCKET)s, &m, 0, &n, NULL, NULL);
 }
 
 /* ---- the door ---- */
