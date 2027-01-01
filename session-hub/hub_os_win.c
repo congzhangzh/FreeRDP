@@ -108,10 +108,100 @@ static BOOL WINAPI on_console(DWORD what)
 	return TRUE;
 }
 
+/* ---- as a service ---- */
+
+#define LOG_MAX (1024 * 1024)
+
+static struct
+{
+	const char* log; /* NULL: not a service */
+	int (*run)(int argc, char* argv[]);
+	int argc;
+	char** argv;
+	SERVICE_STATUS_HANDLE handle;
+	volatile LONG asked; /* somebody wants it to end */
+	int result;
+} service;
+
+static void service_state(DWORD state, DWORD error)
+{
+	SERVICE_STATUS now = { .dwServiceType = SERVICE_WIN32_OWN_PROCESS,
+		                   .dwCurrentState = state,
+		                   .dwWin32ExitCode = error };
+	if (state == SERVICE_RUNNING)
+		now.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+	else if (state != SERVICE_STOPPED)
+		now.dwWaitHint = 10000;
+	(void)SetServiceStatus(service.handle, &now);
+}
+
+static DWORD WINAPI on_service(DWORD what, DWORD type, LPVOID data, LPVOID user)
+{
+	(void)type;
+	(void)data;
+	(void)user;
+	if (what == SERVICE_CONTROL_INTERROGATE)
+		return NO_ERROR;
+	if ((what != SERVICE_CONTROL_STOP) && (what != SERVICE_CONTROL_SHUTDOWN))
+		return ERROR_CALL_NOT_IMPLEMENTED;
+	service_state(SERVICE_STOP_PENDING, NO_ERROR);
+	(void)InterlockedExchange(&service.asked, 1);
+	if (stopHandler)
+		stopHandler((int)what);
+	return NO_ERROR;
+}
+
+static void service_log(void)
+{
+	char old[MAX_PATH];
+	WIN32_FILE_ATTRIBUTE_DATA at;
+	if (GetFileAttributesExA(service.log, GetFileExInfoStandard, &at) &&
+	    (at.nFileSizeHigh || (at.nFileSizeLow > LOG_MAX)) &&
+	    (snprintf(old, sizeof(old), "%s.old", service.log) < (int)sizeof(old)))
+		(void)hub_replace(service.log, old);
+	(void)freopen(service.log, "a", stdout);
+	(void)freopen(service.log, "a", stderr);
+	(void)setvbuf(stderr, NULL, _IONBF, 0);
+}
+
+static VOID WINAPI service_main(DWORD argc, LPSTR* argv)
+{
+	(void)argc;
+	(void)argv;
+	service.handle = RegisterServiceCtrlHandlerExA("", on_service, NULL);
+	if (!service.handle)
+		return;
+	service_log();
+	service_state(SERVICE_RUNNING, NO_ERROR);
+	service.result = service.run(service.argc, service.argv);
+	service_state(SERVICE_STOPPED, service.asked ? NO_ERROR : ERROR_PROCESS_ABORTED);
+}
+
+int hub_os_service(const char* log, int (*run)(int argc, char* argv[]), int argc, char* argv[])
+{
+	static char name[] = "";
+	const SERVICE_TABLE_ENTRYA table[] = { { name, service_main }, { NULL, NULL } };
+	service.log = log;
+	service.run = run;
+	service.argc = argc;
+	service.argv = argv;
+	if (!StartServiceCtrlDispatcherA(table))
+	{
+		(void)fprintf(stderr, "only Windows' service manager starts it so (error %lu)\n",
+		              GetLastError());
+		return 1;
+	}
+	return service.result;
+}
+
 void hub_os_on_stop(void (*handler)(int sig))
 {
 	stopHandler = handler;
-	(void)SetConsoleCtrlHandler(on_console, TRUE);
+	if (!service.log)
+		(void)SetConsoleCtrlHandler(on_console, TRUE);
+	else if (service.asked) /* before there was a handler. With a console's one, somebody who logs
+	                         * off would end the service */
+		handler(SERVICE_CONTROL_STOP);
 }
 
 static int socket_ready(SOCKET s)

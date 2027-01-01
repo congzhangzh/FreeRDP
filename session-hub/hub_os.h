@@ -61,6 +61,14 @@ int hub_os_utc(time_t at, struct tm* out);
 /** Somebody wants this program to end: Ctrl+C, a signal, a closed terminal. It interrupts
  * hub_os_wait(), or that ends by itself soon after. */
 void hub_os_on_stop(void (*handler)(int sig));
+#if defined(_WIN32)
+/** Runs this program as a Windows service: from here on only the service manager can end it. What
+ * it says goes to the file \b log, and one older file is kept beside it. A program that ends
+ * without being asked to is an error for the service manager, which starts it again when it was
+ * told so.
+ * @param run the program itself, with argc and argv as in main() */
+int hub_os_service(const char* log, int (*run)(int argc, char* argv[]), int argc, char* argv[]);
+#endif
 
 /** A socket that doesn't block and is not handed to other programs. @return it, or -1 */
 int hub_socket(int family, int type);

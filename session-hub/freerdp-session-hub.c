@@ -3681,13 +3681,14 @@ static int usage(void)
 	            "TCP connection sends ahead, 512), --numbers (a line a second), --ours <words> "
 	            "(how the user starts these commands: 'hub') and --while <pipe> (it runs only "
 	            "while somebody holds the other end of that pipe)\n"
+	            "As a Windows service: --service <log file> before everything else\n"
 	            "For a direct line, without the hub: --port <n> (this device's port, UDP and TCP, "
 	            "when one was opened for it) and --known-as <address> <port> (where the others "
 	            "reach that port, when a provider gave another one)\n");
 	return 2;
 }
 
-int main(int argc, char* argv[])
+static int program_run(int argc, char* argv[])
 {
 	static program p;
 	char key[512];
@@ -4007,4 +4008,13 @@ int main(int argc, char* argv[])
 		return 1;
 	}
 	return p.result;
+}
+
+int main(int argc, char* argv[])
+{
+#if defined(_WIN32)
+	if ((argc > 2) && (strcmp(argv[1], "--service") == 0))
+		return hub_os_service(argv[2], program_run, argc - 2, &argv[2]);
+#endif
+	return program_run(argc, argv);
 }
