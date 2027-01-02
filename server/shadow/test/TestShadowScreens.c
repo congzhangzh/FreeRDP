@@ -202,6 +202,16 @@ static int test_owner(void)
 	EXPECT(ASK(phone, &big, FALSE) == SHADOW_SCREENS_ACT_FOLLOW);
 	EXPECT(ASK(laptop, &small, TRUE) == SHADOW_SCREENS_ACT_KEEP);
 
+	/* where the newest client decides: one without a wish does and is told nothing, one that may
+	 * only look does not, and a real desktop's screens stay */
+	phone->screensDid = 0;
+	EXPECT(shadow_subsystem_newest_makes_screens(subsystem, phone, TRUE, TRUE));
+	EXPECT(shadow_subsystem_newest_makes_screens(subsystem, phone, TRUE, FALSE));
+	EXPECT(!shadow_subsystem_newest_makes_screens(subsystem, phone, FALSE, TRUE));
+	phone->mayInteract = FALSE;
+	EXPECT(!shadow_subsystem_newest_makes_screens(subsystem, phone, TRUE, TRUE));
+	EXPECT(phone->screensDid == 0);
+
 	/* silent for 10 s: not an owner any more */
 	const UINT64 now = GetTickCount64();
 	EXPECT(!shadow_screens_silent(now, now));

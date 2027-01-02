@@ -528,6 +528,35 @@ ASTATS_SCREENS_DID shadow_screens_did_unpack(LONG packed)
 	return did;
 }
 
+BOOL shadow_subsystem_newest_makes_screens(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
+                                           BOOL makes, BOOL connecting)
+{
+	WINPR_ASSERT(subsystem);
+	WINPR_ASSERT(client);
+
+	const SHADOW_SCREENS_ASK ask = { .wish = shadow_screens_wish(client),
+		                             .makes = makes,
+		                             .mayInteract = client->mayInteract };
+	ASTATS_SCREENS_DID did = { .wish = ask.wish };
+	const BOOL may = (shadow_screens_decide(&ask, &did.result) != SHADOW_SCREENS_ACT_KEEP);
+	if (!connecting || (ask.wish == ASTATS_SCREENS_UNSET))
+		return may;
+
+	const UINT32 before = MIN(subsystem->numMonitors, ASTATS_MAX_SCREENS);
+	const UINT32 count =
+	    freerdp_settings_get_uint32(client->context.settings, FreeRDP_MonitorCount);
+	did.before = (BYTE)before;
+	did.now = (BYTE)(may ? MIN(MAX(count, 1), ASTATS_MAX_SCREENS) : before);
+	const LONG last = InterlockedExchange(&client->screensDid, shadow_screens_did_pack(&did));
+	WINPR_UNUSED(last);
+	WLog_INFO(TAG,
+	          "screens for a client with %" PRIu32 " (wish %" PRIu8
+	          ": 1 auto, 2 make, 3 keep): result %" PRIu8
+	          " (0 made, 1 kept, 3 real ones, 4 view only), the session had %" PRIu32,
+	          count, did.wish, did.result, before);
+	return may;
+}
+
 SHADOW_SCREENS_ACT shadow_subsystem_ask_screens(rdpShadowSubsystem* subsystem,
                                                 rdpShadowClient* client, const rdpMonitor* monitors,
                                                 UINT32 count, BOOL hadClient, BOOL keeps,

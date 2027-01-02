@@ -4024,15 +4024,16 @@ static BOOL kwin_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowC
 		shadow_subsystem_notice(subsystem, client, KWIN_INPUT_LOST_TEXT);
 	shadow_pipewire_audio_clients(kwin->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
 	/* the newest client decides the size */
+	const BOOL may = shadow_subsystem_newest_makes_screens(subsystem, client, kwin->headless, TRUE);
 	void* older = nullptr;
 	do
 	{
 		older = kwin->sizeClient;
-	} while (InterlockedCompareExchangePointer(&kwin->sizeClient, client, older) != older);
+	} while (may && (InterlockedCompareExchangePointer(&kwin->sizeClient, client, older) != older));
 	/* MIRROR: the outputs stay the user's; the first client reads the session's lock */
-	if (kwin->headless)
+	if (kwin->headless && may)
 		kwin_follow_client(kwin, client);
-	else if (clients == 1)
+	else if (!kwin->headless && (clients == 1))
 		kwin_session_first_client(kwin);
 
 	/* before the unlock, which can take a moment: the picture comes back meanwhile */
@@ -4080,7 +4081,8 @@ static BOOL kwin_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShadowCl
 		return TRUE;
 	}
 	const void* newest = InterlockedCompareExchangePointer(&kwin->sizeClient, nullptr, nullptr);
-	if (newest && (newest != client))
+	if ((newest && (newest != client)) ||
+	    !shadow_subsystem_newest_makes_screens(subsystem, client, TRUE, FALSE))
 		return TRUE;
 	WLog_INFO(TAG, "the client asks for %" PRIu32 "x%" PRIu32, width, height);
 	return kwin_size_request(kwin, width, height);
@@ -4101,7 +4103,8 @@ static BOOL kwin_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShadowCl
 		return TRUE;
 	}
 	const void* newest = InterlockedCompareExchangePointer(&kwin->sizeClient, nullptr, nullptr);
-	if ((newest && (newest != client)) || (count == 0))
+	if ((newest && (newest != client)) || (count == 0) ||
+	    !shadow_subsystem_newest_makes_screens(subsystem, client, TRUE, FALSE))
 		return TRUE;
 
 	KWIN_LAYOUT* layout = calloc(1, sizeof(KWIN_LAYOUT));

@@ -877,6 +877,19 @@ extern "C"
 	                                                            UINT32 count, BOOL hadClient,
 	                                                            BOOL keeps, BOOL connecting);
 
+	/**
+	 * The same question from a subsystem whose newest client decides about the screens, whoever
+	 * made them (KWin, wlroots): TRUE, it may change them. With a wish ("Screens on the server")
+	 * the client gets its answer when it connects, and "keep" keeps them.
+	 *
+	 * @param makes this session's screens can be made (not a real desktop's)
+	 * @since version 3.35.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL shadow_subsystem_newest_makes_screens(rdpShadowSubsystem* subsystem,
+	                                                       rdpShadowClient* client, BOOL makes,
+	                                                       BOOL connecting);
+
 	/** Tells the user of a client (nullptr: of every client) something about the server the
 	 *  session does not show, a whole sentence (ASTATS_NOTICE_SERVER); a client without the
 	 *  FreeRDP::Advanced::Stats channel gets nothing. @since version 3.34.0 */

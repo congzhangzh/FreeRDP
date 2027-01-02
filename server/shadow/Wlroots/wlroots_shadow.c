@@ -4140,11 +4140,12 @@ static BOOL wlroots_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShad
 	const LONG clients = InterlockedIncrement(&wlr->clients);
 	shadow_pipewire_audio_clients(wlr->audio, WINPR_ASSERTING_INT_CAST(size_t, clients));
 	/* the newest client decides the size, the monitors and the keymap */
+	const BOOL may = shadow_subsystem_newest_makes_screens(subsystem, client, wlr->headless, TRUE);
 	void* older = nullptr;
 	do
 	{
 		older = wlr->sizeClient;
-	} while (InterlockedCompareExchangePointer(&wlr->sizeClient, client, older) != older);
+	} while (may && (InterlockedCompareExchangePointer(&wlr->sizeClient, client, older) != older));
 
 	EnterCriticalSection(&wlr->inputLock);
 	wlroots_keymap_for(
@@ -4152,7 +4153,7 @@ static BOOL wlroots_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShad
 	LeaveCriticalSection(&wlr->inputLock);
 
 	/* MIRROR: the outputs stay the user's */
-	if (wlr->headless)
+	if (wlr->headless && may)
 		wlroots_follow_client(wlr, client);
 	return TRUE;
 }
@@ -4172,7 +4173,8 @@ static BOOL wlroots_shadow_client_resize(rdpShadowSubsystem* subsystem, rdpShado
 		return TRUE;
 	}
 	const void* newest = InterlockedCompareExchangePointer(&wlr->sizeClient, nullptr, nullptr);
-	if (newest && (newest != client))
+	if ((newest && (newest != client)) ||
+	    !shadow_subsystem_newest_makes_screens(subsystem, client, TRUE, FALSE))
 		return TRUE;
 	WLog_INFO(TAG, "the client asks for %" PRIu32 "x%" PRIu32, width, height);
 	return wlroots_size_request(wlr, width, height);
@@ -4193,7 +4195,8 @@ static BOOL wlroots_shadow_client_layout(rdpShadowSubsystem* subsystem, rdpShado
 		return TRUE;
 	}
 	const void* newest = InterlockedCompareExchangePointer(&wlr->sizeClient, nullptr, nullptr);
-	if ((newest && (newest != client)) || (count == 0))
+	if ((newest && (newest != client)) || (count == 0) ||
+	    !shadow_subsystem_newest_makes_screens(subsystem, client, TRUE, FALSE))
 		return TRUE;
 
 	WLROOTS_LAYOUT* layout = calloc(1, sizeof(WLROOTS_LAYOUT));
