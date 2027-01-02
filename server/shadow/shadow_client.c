@@ -1545,6 +1545,8 @@ static BOOL shadow_client_activate(freerdp_peer* peer)
 	shadow_reset_desktop_resize(client);
 	shadow_client_hold_channels(client, FALSE);
 	client->activated = TRUE;
+	client->suppressOutput =
+	    FALSE; /* what it asked before the new size is over, and a late answer was not read */
 	client->inLobby = !(client->mayView);
 #if defined(WITH_SHADOW_SESMAN_LIFE)
 	shadow_sesman_life_ask(client);

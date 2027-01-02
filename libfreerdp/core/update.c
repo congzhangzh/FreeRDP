@@ -2615,13 +2615,6 @@ BOOL update_read_refresh_rect(rdpUpdate* update, wStream* s)
 	RECTANGLE_16 areas[256] = WINPR_C_ARRAY_INIT;
 	rdp_update_internal* up = update_cast(update);
 
-	if (!freerdp_is_active_state(update->context))
-	{
-		WLog_Print(up->log, WLOG_ERROR,
-		           "refresh rect request from client before activation, aborting");
-		return FALSE;
-	}
-
 	if (!Stream_CheckAndLogRequiredLength(TAG, s, 4))
 		return FALSE;
 
@@ -2639,6 +2632,15 @@ BOOL update_read_refresh_rect(rdpUpdate* update, wStream* s)
 		Stream_Read_UINT16(s, area->top);
 		Stream_Read_UINT16(s, area->right);
 		Stream_Read_UINT16(s, area->bottom);
+	}
+
+	/* A client that did not know yet of a new size sends this between two activations: read it, and
+	 * do nothing. The new activation sends the whole picture anyway. */
+	if (!freerdp_is_active_state(update->context))
+	{
+		WLog_Print(up->log, WLOG_WARN,
+		           "ignoring refresh rect request from client before activation");
+		return TRUE;
 	}
 
 	WINPR_ASSERT(update->context);
@@ -2661,11 +2663,6 @@ BOOL update_read_suppress_output(rdpUpdate* update, wStream* s)
 	WINPR_ASSERT(up);
 	WINPR_ASSERT(s);
 
-	if (!freerdp_is_active_state(update->context))
-	{
-		WLog_Print(up->log, WLOG_ERROR, "suppress output from client before activation, aborting");
-		return FALSE;
-	}
 	if (!Stream_CheckAndLogRequiredLength(TAG, s, 4))
 		return FALSE;
 
@@ -2683,6 +2680,15 @@ BOOL update_read_suppress_output(rdpUpdate* update, wStream* s)
 		Stream_Read_UINT16(s, rect.bottom);
 
 		prect = &rect;
+	}
+
+	/* A client that did not know yet of a new size sends this between two activations: read it, and
+	 * do nothing. The new activation sends the whole picture anyway. */
+	if (!freerdp_is_active_state(update->context))
+	{
+		WLog_Print(up->log, WLOG_WARN,
+		           "ignoring suppress output request from client before activation");
+		return TRUE;
 	}
 
 	WINPR_ASSERT(update->context);
