@@ -80,3 +80,6 @@
 "Which camera" = "使用哪个摄像头";
 "Your password was not sent." = "密码没有发送。";
 "{count} unsaved changes" = "{count} 处更改未保存";
+"Running" = "正在运行";
+"Back to {name}" = "返回 {name}";
+"Disconnect" = "断开连接";

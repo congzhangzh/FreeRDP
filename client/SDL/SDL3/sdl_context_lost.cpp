@@ -30,6 +30,7 @@
 #include "sdl_context.hpp"
 #include "sdl_lost_refusal.hpp"
 #include "sdl_utils.hpp"
+#include "sdl_events_of.hpp"
 
 /* The part of SdlContext that shows what became of a lost connection (sdl_lost_model.hpp): one box
  * for the client, drawn in every window of the session. */
@@ -118,6 +119,7 @@ bool SdlContext::lostShow(CLIENT_LOST_STATE state)
 	if (!_lostUsable)
 		return false;
 	const auto before = _lostState.exchange(state);
+	const sdl::events::Of of(_session);
 	if (!sdl_push_user_event(SDL_EVENT_USER_LOST))
 	{
 		_lostState = before;

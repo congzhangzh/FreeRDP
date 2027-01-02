@@ -109,6 +109,7 @@ namespace sdl::panel
 		Keyboard,   /**< the on-screen keyboard (touch) */
 		Finger,     /**< one finger is a touch <-> slides the pointer (touch) */
 		Files,      /**< the phone's files for the server, and back (touch) */
+		Computers,  /**< the list of computers, over the session (touch) */
 		Lens,       /**< Cell::value: its place in State::lenses (touch) */
 		Fullscreen, /**< full screen <-> window */
 		CtrlAltDel,
@@ -257,6 +258,7 @@ namespace sdl::panel
 		float covered = 0.0F;  /**< points at the window's lower edge under that keyboard */
 		bool pointer = false;
 		bool files = false;   /**< there is something to do with files */
+		bool computers = false; /**< there is a list to go to */
 		bool copying = false; /**< a file is being copied: said before the session ends */
 		std::vector<std::string> lenses;
 		std::optional<uint32_t> lens; /**< the one the server gets now */

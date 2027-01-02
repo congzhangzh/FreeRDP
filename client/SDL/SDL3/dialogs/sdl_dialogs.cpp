@@ -28,6 +28,7 @@
 #include <SDL3/SDL.h>
 
 #include "../sdl_context.hpp"
+#include "../sdl_events_of.hpp"
 #include "../sdl_cert_name.hpp"
 #include "../sdl_not_asked.hpp"
 #include "sdl_dialogs.hpp"
@@ -67,7 +68,14 @@ static BOOL sdl_wait_for_result(rdpContext* context, Uint32 type, SDL_Event* res
 		*result = empty;
 		const int rc = SDL_PeepEvents(result, 1, SDL_GETEVENT, type, type);
 		if (rc > 0)
-			return TRUE;
+		{
+			/* several sessions at once: another one's answer is for its own thread */
+			const auto from = sdl::events::ownerOf(*result);
+			if ((from == sdl::events::seen) || (from == sdl::events::owner()))
+				return TRUE;
+			if (SDL_PeepEvents(result, 1, SDL_ADDEVENT, type, type) != 1)
+				return FALSE;
+		}
 		Sleep(1);
 	}
 	return FALSE;

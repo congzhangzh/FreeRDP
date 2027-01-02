@@ -80,3 +80,6 @@
 "Which camera" = "Quelle caméra";
 "Your password was not sent." = "Votre mot de passe n'a pas été envoyé.";
 "{count} unsaved changes" = "{count} modifications non enregistrées";
+"Running" = "En cours";
+"Back to {name}" = "Retour à {name}";
+"Disconnect" = "Déconnecter";

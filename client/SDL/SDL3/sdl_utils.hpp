@@ -83,6 +83,8 @@ enum
 	SDL_EVENT_USER_CLIPBOARD,
 	/* an iPhone: the floating window (sdl_ios_float.mm) starts or ended */
 	SDL_EVENT_USER_FLOATING,
+	/* an iPhone: something was picked in the list of computers, or the list is wanted */
+	SDL_EVENT_USER_LIST,
 	/* a question about a certificate waits, or is over: SdlCertBox::look() */
 	SDL_EVENT_USER_CERT_BOX,
 	SDL_EVENT_USER_CERT_DIALOG,

@@ -19,6 +19,7 @@
 
 #include "sdl_ios.hpp"
 #include "sdl_shell_model.hpp"
+#include "sdl_utils.hpp"
 
 #include <freerdp/log.h>
 
@@ -26,7 +27,9 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <deque>
 #include <functional>
+#include <map>
 #include <utility>
 
 #import <AVFAudio/AVFAudio.h>
@@ -49,15 +52,26 @@ namespace
 using sdl::shell::Bookmark;
 using sdl::shell::Transport;
 
+/* what a session was started with */
+struct SessionState
+{
+	std::string title;
+	std::vector<sdl::shell::CodecRow> codecs;
+	sdl::shell::Asked asked;
+	std::string told; /* screensTold()'s last line */
+};
+
 struct ShellState
 {
 	std::string note;
-	bool done = false;
 	std::vector<std::string> args;
-	std::string title;
-	std::vector<sdl::shell::CodecRow> codecs; /* the running session's */
-	sdl::shell::Asked asked;
-	std::string told; /* screensTold()'s last line */
+	SessionState picked; /* in the list, not started yet */
+	std::map<uint32_t, SessionState> sessions;
+	uint32_t seen = 0;
+	bool there = false;               /* the app has a list */
+	std::vector<std::string> running; /* titles, as the list shows them */
+	std::string back;
+	std::deque<sdl::ios::ListChoice> choices;
 };
 
 ShellState &state()
@@ -237,6 +251,20 @@ void askMicrophone()
 			WLog_INFO(CLIENT_TAG("SDL"), "the microphone: %s by the user",
 			          granted ? "allowed" : "refused");
 		}];
+}
+
+void choose(sdl::ios::ListChoice::What what, const std::string &title)
+{
+	state().choices.push_back({ what, title });
+	/* without a session nobody reads SDL's events, and SDL may not run yet */
+	if (!state().sessions.empty())
+		std::ignore = sdl_push_user_event(SDL_EVENT_USER_LIST);
+}
+
+SessionState *seenSession()
+{
+	const auto it = state().sessions.find(state().seen);
+	return (it == state().sessions.end()) ? nullptr : &it->second;
 }
 
 FRDPFields *rowFields(const sdl::shell::CodecRow &row)
@@ -443,12 +471,40 @@ FRDPFields *rowFields(const sdl::shell::CodecRow &row)
 	const sdl::shell::Pixels device = { static_cast<uint32_t>(std::lround(screen.width)),
 		                                static_cast<uint32_t>(std::lround(screen.height)) };
 	state().args = sdl::shell::args(b, str(password), device);
-	state().asked = { b.serverScreens, b.size, sdl::shell::desktopSize(b, device) };
-	state().told.clear();
-	state().title = sdl::shell::title(b);
-	state().codecs = rows;
-	state().done = true;
+	state().picked = { sdl::shell::title(b),
+		               rows,
+		               { b.serverScreens, b.size, sdl::shell::desktopSize(b, device) },
+		               "" };
+	choose(sdl::ios::ListChoice::What::Connect, state().picked.title);
 	return nil;
+}
+
++ (NSArray<NSString *> *)running
+{
+	NSMutableArray *out = [NSMutableArray array];
+	for (const auto &title : state().running)
+		[out addObject:ns(title)];
+	return out;
+}
+
++ (NSString *)back
+{
+	return ns(state().back);
+}
+
++ (void)goBack
+{
+	choose(sdl::ios::ListChoice::What::Back, state().back);
+}
+
++ (void)goTo:(NSString *)name
+{
+	choose(sdl::ios::ListChoice::What::Go, str(name));
+}
+
++ (void)end:(NSString *)name
+{
+	choose(sdl::ios::ListChoice::What::End, str(name));
 }
 
 + (NSString *)takeNote
@@ -480,14 +536,18 @@ UIWindowScene *sceneNow()
 }
 } // namespace
 
-bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, std::string &title)
+/* the list's window, in front, with what it says now */
+static bool showList(const std::string &note, const std::vector<std::string> &running,
+                     const std::string &back)
 {
 	@autoreleasepool
 	{
 		auto &s = state();
-		s.note = note;
-		s.done = false;
-		s.args.clear();
+		s.there = true;
+		if (!note.empty())
+			s.note = s.note.empty() ? note : (s.note + "\n" + note);
+		s.running = running;
+		s.back = back;
 
 		if (!shellWindow)
 		{
@@ -497,17 +557,30 @@ bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, st
 				return false;
 			shellWindow = [[UIWindow alloc] initWithWindowScene:scene];
 			shellWindow.frame = scene.coordinateSpace.bounds;
+			/* above the session and its files, below the certificate page */
+			shellWindow.windowLevel = UIWindowLevelNormal + 2;
 			shellWindow.rootViewController = [screens makeShellController];
 		}
-		shellWindow.hidden = NO;
-		[shellWindow makeKeyAndVisible];
+		if (shellWindow.hidden || !shellWindow.isKeyWindow)
+		{
+			shellWindow.hidden = NO;
+			[shellWindow makeKeyAndVisible];
+		}
 		[NSNotificationCenter.defaultCenter postNotificationName:FRDPShellShownNotification
 		                                                  object:nil];
 	}
+	return true;
+}
+
+bool sdl::ios::shell(const std::string &note)
+{
+	state().choices.clear();
+	if (!showList(note, {}, {}))
+		return false;
 
 	/* the session starts after Connect: until then UIKit runs here (SDL called main() from its
 	 * scene delegate, inside the run loop; a nested one serves the screens) */
-	while (!state().done)
+	while (listChoice().what != ListChoice::What::Connect)
 	{
 		@autoreleasepool
 		{
@@ -516,24 +589,137 @@ bool sdl::ios::shell(const std::string &note, std::vector<std::string> &args, st
 		}
 	}
 
+	return true;
+}
+
+void sdl::ios::listOpen(const std::string &note, const std::vector<std::string> &running,
+                        const std::string &back)
+{
+	if (!showList(note, running, back))
+		WLog_WARN(CLIENT_TAG("SDL"), "the list of computers can't be shown");
+}
+
+void sdl::ios::listClose()
+{
 	@autoreleasepool
 	{
+		if (!shellWindow || shellWindow.hidden)
+			return;
 		[shellWindow endEditing:YES];
 		shellWindow.hidden = YES;
+		/* the session's window has the keys again */
+		for (UIWindow *window in sceneNow().windows)
+		{
+			if (!window.hidden && (window.windowLevel == UIWindowLevelNormal))
+			{
+				[window makeKeyWindow];
+				break;
+			}
+		}
 	}
+}
+
+bool sdl::ios::listThere()
+{
+	return state().there;
+}
+
+void sdl::ios::listAsked()
+{
+	if (state().there)
+		choose(ListChoice::What::Open, "");
+}
+
+sdl::ios::ListChoice sdl::ios::listChoice()
+{
+	auto &choices = state().choices;
+	if (choices.empty())
+		return {};
+	auto choice = choices.front();
+	choices.pop_front();
+	return choice;
+}
+
+void sdl::ios::listTake(std::vector<std::string> &args, std::string &title)
+{
+	args.clear();
 	args.swap(state().args);
-	title = state().title;
-	return true;
+	title = state().picked.title;
+}
+
+void sdl::ios::sessionStarts(uint32_t session)
+{
+	state().sessions[session] = state().picked;
+	sessionSeen(session);
+}
+
+void sdl::ios::sessionSeen(uint32_t session)
+{
+	state().seen = session;
+}
+
+void sdl::ios::sessionEnded(uint32_t session)
+{
+	state().sessions.erase(session);
+	if (state().seen == session)
+		state().seen = 0;
+}
+
+@interface FRDPSwipe : NSObject <UIGestureRecognizerDelegate>
+@end
+
+@implementation FRDPSwipe
+/* Only from the top: everywhere else a move to the right is the desktop's */
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)swipe shouldReceiveTouch:(UITouch *)touch
+{
+	UIView *view = swipe.view;
+	return (touch.type == UITouchTypeDirect) &&
+	       ([touch locationInView:view].y < (view.safeAreaInsets.top + 44.0));
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)one
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other
+{
+	return YES;
+}
+
+- (void)swiped:(UISwipeGestureRecognizer *)swipe
+{
+	WLog_INFO(CLIENT_TAG("SDL"), "the computers: swiped");
+	sdl::ios::listAsked();
+}
+@end
+
+void sdl::ios::watchSwipe(SDL_Window *window)
+{
+	static FRDPSwipe *target = nil;
+	static __weak UIView *watched = nil;
+	auto uiwindow = (__bridge UIWindow *)SDL_GetPointerProperty(
+	    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr);
+	UIView *view = uiwindow.rootViewController.view;
+	if (!state().there || !view || (watched == view))
+		return;
+	watched = view;
+	if (!target)
+		target = [[FRDPSwipe alloc] init];
+	auto *swipe = [[UISwipeGestureRecognizer alloc] initWithTarget:target
+	                                                        action:@selector(swiped:)];
+	swipe.direction = UISwipeGestureRecognizerDirectionRight;
+	swipe.delegate = target;
+	[view addGestureRecognizer:swipe];
 }
 
 /* what the user changed in the running session, in the saved connection it was started from */
 static void remember(const std::function<bool(Bookmark &)> &change)
 {
+	const auto *session = seenSession();
+	if (!session)
+		return;
 	@autoreleasepool
 	{
 		auto list = load();
-		const auto it = std::find_if(list.begin(), list.end(), [](const Bookmark &have)
-		                             { return sdl::shell::title(have) == state().title; });
+		const auto it = std::find_if(list.begin(), list.end(), [session](const Bookmark &have)
+		                             { return sdl::shell::title(have) == session->title; });
 		if ((it != list.end()) && change(*it))
 			store(list);
 	}
@@ -669,13 +855,16 @@ static void showLine(NSString *text)
 	});
 }
 
-void sdl::ios::screensTold(CLIENT_SCREENS_ANSWER answer, uint32_t width, uint32_t height,
-                           size_t screens)
+void sdl::ios::screensTold(uint32_t session, CLIENT_SCREENS_ANSWER answer, uint32_t width,
+                           uint32_t height, size_t screens)
 {
 	dispatch_async(dispatch_get_main_queue(), ^{
 	  @autoreleasepool
 	  {
-		  auto &s = state();
+		  const auto it = state().sessions.find(session);
+		  if ((it == state().sessions.end()) || (session != state().seen))
+			  return;
+		  auto &s = it->second;
 		  WLog_INFO(CLIENT_TAG("SDL"), "the remote desktop: %ux%u asked for, %ux%u shown, %zu screens told",
 		            s.asked.pixels.width, s.asked.pixels.height, width, height, screens);
 		  const auto line =
@@ -698,7 +887,9 @@ std::string sdl::ios::language()
 	}
 }
 
-std::string sdl::ios::endedNote(const std::string &title, const std::string &why)
+std::string sdl::ios::endedNote(uint32_t session, const std::string &title, const std::string &why)
 {
-	return sdl::shell::endedNote(title, why, state().codecs, sdl::shell::langOf(language()));
+	const auto it = state().sessions.find(session);
+	const auto &codecs = (it == state().sessions.end()) ? state().picked.codecs : it->second.codecs;
+	return sdl::shell::endedNote(title, why, codecs, sdl::shell::langOf(language()));
 }

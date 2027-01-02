@@ -855,6 +855,8 @@ static int checkScroll()
 	return 0;
 }
 
+static Panel::Result tap(Panel& panel, const Rect& r, uint64_t now);
+
 static int checkPhone()
 {
 	Panel panel;
@@ -866,6 +868,14 @@ static int checkPhone()
 	CHECK(find(panel, Action::Keyboard) && find(panel, Action::Finger));
 	CHECK(!find(panel, Action::Fullscreen) && !find(panel, Action::Hide));
 	CHECK(panel.cells().at(0).action == Action::Keyboard);
+	/* the way to the other computers, only where there is a list of them */
+	CHECK(!find(panel, Action::Computers));
+	auto state = twoScreens(Lang::Zh);
+	state.computers = true;
+	lay(panel, state, 390.0F, 844.0F, 1.0F, true);
+	const auto* computers = find(panel, Action::Computers);
+	CHECK(computers && (textOf(*computers) == "\xE8\xAE\xA1\xE7\xAE\x97\xE6\x9C\xBA"));
+	CHECK((tap(panel, computers->rect, 10).action == Action::Computers) && !panel.open());
 	return 0;
 }
 

@@ -80,3 +80,6 @@
 "Which camera" = "使うカメラ";
 "Your password was not sent." = "パスワードは送信されていません。";
 "{count} unsaved changes" = "未保存の変更が {count} 件";
+"Running" = "接続中";
+"Back to {name}" = "{name} に戻る";
+"Disconnect" = "切断";

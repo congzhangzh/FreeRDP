@@ -81,7 +81,7 @@ class sdlDispContext
 
 	[[nodiscard]] bool addTimer();
 	/** Any thread: ask the event thread for handleLayoutEvent(request) */
-	[[nodiscard]] static bool requestLayout(LayoutRequest request);
+	[[nodiscard]] bool requestLayout(LayoutRequest request) const;
 
 	[[nodiscard]] bool updateMonitor(SDL_WindowID id);
 	[[nodiscard]] bool updateMonitors(SDL_EventType type, SDL_DisplayID displayID);

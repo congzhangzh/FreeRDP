@@ -24,6 +24,7 @@
 #include <tuple>
 
 #include "sdl_context.hpp"
+#include "sdl_events_of.hpp"
 #include "sdl_pointer_place.hpp"
 #if defined(SDL_PLATFORM_IOS)
 #include "sdl_ios.hpp"
@@ -182,10 +183,17 @@ static const char* topBarHelp()
 	       "default";
 }
 
+static uint32_t nextSession()
+{
+	static std::atomic<uint32_t> last = sdl::events::seen;
+	return ++last;
+}
+
 SdlContext::SdlContext(rdpContext* context)
-    : _context(context), _log(WLog_Get(CLIENT_TAG("SDL"))), _cursor(nullptr, sdl_Pointer_FreeCopy),
-      _rdpThreadRunning(false), _primary(nullptr, SDL_DestroySurface), _disp(this), _input(this),
-      _clip(this), _devices(this), _rail(this), _dialog(_log)
+    : _context(context), _session(nextSession()), _log(WLog_Get(CLIENT_TAG("SDL"))),
+      _cursor(nullptr, sdl_Pointer_FreeCopy), _rdpThreadRunning(false),
+      _primary(nullptr, SDL_DestroySurface), _disp(this), _input(this), _clip(this), _devices(this),
+      _rail(this), _dialog(_log)
 {
 #if defined(SDL_PLATFORM_IOS)
 	/* no dialog window on an iPhone or iPad: its words show in the session's note */
@@ -347,7 +355,8 @@ SdlContext::~SdlContext()
 	if (_backgroundWatch)
 		SDL_RemoveEventWatch(appInBackground, this);
 #if defined(SDL_PLATFORM_IOS)
-	sdl::ios::floatEnd();
+	if (!_parked)
+		sdl::ios::floatEnd();
 #endif
 	/* the channels, freed after us, may still hold the services */
 	if (_context->windowInfoService)
@@ -486,7 +495,10 @@ BOOL SdlContext::networkCharacteristics(rdpAutoDetect* autodetect,
 	auto sdl = get_context(autodetect->context);
 	if (const auto ms =
 	        sdl->_slowLink.report(result->averageRTT, autodetect->netCharBaseRTT, SDL_GetTicks()))
+	{
+		const sdl::events::Of of(sdl->_session);
 		std::ignore = sdl_push_user_event(SDL_EVENT_USER_SLOW_LINK, static_cast<int>(*ms));
+	}
 	return TRUE;
 }
 
@@ -572,6 +584,8 @@ BOOL SdlContext::preConnect(freerdp* instance)
 	 * callbacks or deactivate certain features. */
 	/* Register the channel listeners.
 	 * They are required to set up / tear down channels if they are loaded. */
+	if (PubSub_SubscribeStateChanged(instance->context->pubSub, stateChanged) < 0)
+		return FALSE;
 	if (PubSub_SubscribeChannelConnected(instance->context->pubSub,
 	                                     sdl_OnChannelConnectedEventHandler) < 0)
 		return FALSE;
@@ -860,6 +874,7 @@ void SdlContext::postFinalDisconnect(freerdp* instance)
 	if (!instance->context)
 		return;
 
+	PubSub_UnsubscribeStateChanged(instance->context->pubSub, stateChanged);
 	PubSub_UnsubscribeChannelConnected(instance->context->pubSub,
 	                                   sdl_OnChannelConnectedEventHandler);
 	PubSub_UnsubscribeChannelDisconnected(instance->context->pubSub,
@@ -895,6 +910,11 @@ bool SdlContext::createWindows()
 	const auto& title = windowTitle();
 
 	ScopeGuard guard1([&]() { _windowsCreatedEvent.set(); });
+
+	_windowsWanted = true;
+	/* the user is in another session, which has the phone's one window: show() makes it */
+	if (_parked)
+		return true;
 
 	UINT32 windowCount = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
 
@@ -1039,7 +1059,10 @@ bool SdlContext::createWindows()
 
 #if defined(SDL_PLATFORM_IOS)
 	if (!_windows.empty())
+	{
 		sdl::ios::floatReady(_windows.begin()->second.window());
+		sdl::ios::watchSwipe(_windows.begin()->second.window());
+	}
 #endif
 
 	/* the core data asked for these monitors; a Display Control layout replaces them */
@@ -1102,6 +1125,7 @@ void SdlContext::unwrapGfx()
 	/* The channel closed: no server list until the next Reset Graphics. An empty layout takes the
 	 * place of any not yet taken (that one is freed), and tells SDL's thread to drop its own. */
 	(void)_serverLayoutInbox.post(sdl_server_layout::Layout{});
+	const sdl::events::Of of(_session);
 	if (!sdl_push_user_event(SDL_EVENT_USER_SERVER_LAYOUT))
 		WLog_Print(getWLog(), WLOG_WARN, "server layout: the end of the session not posted");
 }
@@ -1129,6 +1153,7 @@ UINT SdlContext::resetGraphics(RdpgfxClientContext* gfx,
 	           resetGraphics->width, resetGraphics->height, resetGraphics->monitorCount,
 	           replaced ? ", replaces one not yet taken" : "");
 	/* a layout not woken for stays in the inbox for the next event: never fatal */
+	const sdl::events::Of of(sdl->_session);
 	if (!sdl_push_user_event(SDL_EVENT_USER_SERVER_LAYOUT))
 		WLog_Print(sdl->getWLog(), WLOG_WARN, "server layout: event not posted");
 	return CHANNEL_RC_OK;
@@ -2310,6 +2335,7 @@ DWORD SdlContext::rdpThreadRun(SdlContext* sdl)
 {
 	WINPR_ASSERT(sdl);
 
+	const sdl::events::Of of(sdl->_session);
 	std::string error_msg;
 	int exit_code = sdl->sdl_client_thread_connect(error_msg);
 	if (exit_code == sdl::error::SUCCESS)
@@ -2542,8 +2568,9 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
 	return true;
 }
 
-static Uint32 fingerTimer(void* /* userdata */, SDL_TimerID /* id */, Uint32 /* interval */)
+static Uint32 fingerTimer(void* userdata, SDL_TimerID /* id */, Uint32 /* interval */)
 {
+	const sdl::events::Of of(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(userdata)));
 	std::ignore = sdl_push_user_event(SDL_EVENT_USER_FINGERS);
 	return 0;
 }
@@ -2731,7 +2758,8 @@ void SdlContext::fingerSchedule()
 		return;
 	const uint64_t now = SDL_GetTicks();
 	const auto wait = (*due > now) ? (*due - now) : 1;
-	if (SDL_AddTimer(static_cast<Uint32>(wait), fingerTimer, nullptr) != 0)
+	if (SDL_AddTimer(static_cast<Uint32>(wait), fingerTimer,
+	                 reinterpret_cast<void*>(static_cast<uintptr_t>(_session))) != 0)
 		_fingerDue = *due;
 	else
 		WLog_Print(_log, WLOG_WARN, "finger: no timer: %s", SDL_GetError());
@@ -3245,8 +3273,9 @@ SdlWindow* SdlContext::overlayWindow()
 
 namespace
 {
-	Uint32 topBarTimer(void* /* userdata */, SDL_TimerID /* id */, Uint32 /* interval */)
+	Uint32 topBarTimer(void* userdata, SDL_TimerID /* id */, Uint32 /* interval */)
 	{
+		const sdl::events::Of of(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(userdata)));
 		std::ignore = sdl_push_user_event(SDL_EVENT_USER_TOPBAR);
 		return 0;
 	}
@@ -3394,7 +3423,7 @@ void SdlContext::barTimer(std::optional<uint64_t> due)
 		return;
 	const auto wait = (*due > now) ? (*due - now) : 1;
 	if (SDL_AddTimer(static_cast<Uint32>(std::min<uint64_t>(wait, UINT32_MAX)), topBarTimer,
-	                 nullptr) != 0)
+	                 reinterpret_cast<void*>(static_cast<uintptr_t>(_session))) != 0)
 		_topBarDue = *due;
 }
 
@@ -3407,6 +3436,8 @@ void SdlContext::slowLink(uint32_t averageMs)
 
 void SdlContext::topBarNote(const std::string& text, uint64_t forMs)
 {
+	if (_parked)
+		_parkedNote = text;
 	if (_panel)
 		_panel->note(text, SDL_GetTicks(), forMs);
 	else if (_topBar)
@@ -4016,6 +4047,8 @@ bool SdlContext::allWindowsHidden() const
 
 bool SdlContext::pictureWanted() const
 {
+	if (_parked || _covered)
+		return false;
 #if defined(SDL_PLATFORM_IOS)
 	if (sdl::ios::floating())
 		return true;
@@ -5436,6 +5469,8 @@ sdl::hidpi::DrawInput SdlContext::drawInput() const
 
 bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
 {
+	if (_parked)
+		return true;
 #if defined(SDL_PLATFORM_IOS)
 	if (sdl::ios::floating())
 	{
@@ -5594,7 +5629,17 @@ void SdlContext::setConnected(bool val)
 {
 	_connected = val;
 	if (val)
+	{
 		_everConnected = true;
+		/* connected again while the user is elsewhere */
+		if (_parked || _covered)
+		{
+			context()->gdi->suppressOutput = TRUE;
+			_tellQuiet = true;
+			const sdl::events::Of of(_session);
+			std::ignore = sdl_push_update_after(50);
+		}
+	}
 	sessionChanged();
 }
 
@@ -5751,6 +5796,7 @@ bool SdlContext::isConnected() const
  * otherwise an auto reconnect ignores the stop. */
 bool SdlContext::abortConnect() const
 {
+	_leaving = true;
 	requestStop();
 	freerdp_set_last_error(context(), FREERDP_ERROR_CONNECT_CANCELLED);
 	return freerdp_abort_connect_context(context());
@@ -5896,6 +5942,7 @@ bool SdlContext::requestUpdate()
 	 * the hotplug check; keys and the pointer wait the same way. One pending event is enough. */
 	if (_updatePending.exchange(true))
 		return true;
+	const sdl::events::Of of(_session);
 	if (!sdl_push_user_event(SDL_EVENT_USER_UPDATE))
 	{
 		_updatePending = false;
@@ -5907,6 +5954,11 @@ bool SdlContext::requestUpdate()
 void SdlContext::updateTaken()
 {
 	_updatePending = false;
+	if (_tellQuiet.exchange(false) && !tellQuiet())
+	{
+		_tellQuiet = true;
+		std::ignore = sdl_push_update_after(50);
+	}
 }
 
 std::vector<SDL_Rect> SdlContext::pop()
@@ -6265,6 +6317,7 @@ void SdlContext::railWindowInfoChanged(uint64_t remoteId)
 		first = _railWindowInfoPending.empty();
 		_railWindowInfoPending.insert(remoteId);
 	}
+	const sdl::events::Of of(_session);
 	if (first)
 		std::ignore = sdl_push_user_event(SDL_EVENT_USER_WINDOW_INFO);
 }
@@ -6411,6 +6464,7 @@ bool SdlContext::hasRenderers()
 void SdlContext::renderersChanged()
 {
 	/* one pending event at a time: frames coming faster than we draw are coalesced */
+	const sdl::events::Of of(_session);
 	if (!_renderersPending.exchange(true))
 		std::ignore = sdl_push_user_event(SDL_EVENT_USER_RENDERER);
 }

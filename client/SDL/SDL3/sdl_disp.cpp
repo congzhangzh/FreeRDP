@@ -31,6 +31,7 @@
 #include "sdl_hidpi.hpp"
 #include "sdl_input.hpp"
 #include "sdl_context.hpp"
+#include "sdl_events_of.hpp"
 #include "sdl_server_layout.hpp"
 
 #include <freerdp/log.h>
@@ -170,7 +171,7 @@ void sdlDispContext::OnActivated(void* context, const ActivatedEventArgs* e)
 			return;
 	}
 
-	std::ignore = requestLayout(LAYOUT_ARM);
+	std::ignore = sdlDisp->requestLayout(LAYOUT_ARM);
 }
 
 void sdlDispContext::OnGraphicsReset(void* context, const GraphicsResetEventArgs* e)
@@ -189,9 +190,9 @@ void sdlDispContext::OnGraphicsReset(void* context, const GraphicsResetEventArgs
 		return;
 
 	if (freerdp_settings_get_bool(settings, FreeRDP_Fullscreen))
-		std::ignore = requestLayout(LAYOUT_ARM);
+		std::ignore = sdlDisp->requestLayout(LAYOUT_ARM);
 	else if (sdlDisp->setWindowResizeable())
-		std::ignore = requestLayout(LAYOUT_ARM);
+		std::ignore = sdlDisp->requestLayout(LAYOUT_ARM);
 }
 
 Uint32 sdlDispContext::OnTimer(void* param, [[maybe_unused]] SDL_TimerID timerID, Uint32 interval)
@@ -213,7 +214,7 @@ Uint32 sdlDispContext::OnTimer(void* param, [[maybe_unused]] SDL_TimerID timerID
 	WLog_Print(sdl->getWLog(), WLOG_TRACE, "checking for display changes...");
 
 	/* SDL's timer thread: the check runs on the event thread */
-	if (!requestLayout(LAYOUT_TICK))
+	if (!sdlDisp->requestLayout(LAYOUT_TICK))
 		WLog_Print(sdl->getWLog(), WLOG_TRACE, "failed to ask for the display layout");
 
 	if (sdlDisp->_timer_retries++ >= MAX_RETRIES)
@@ -407,8 +408,9 @@ bool sdlDispContext::addTimer()
 	return true;
 }
 
-bool sdlDispContext::requestLayout(LayoutRequest request)
+bool sdlDispContext::requestLayout(LayoutRequest request) const
 {
+	const sdl::events::Of of(_sdl->session());
 	return sdl_push_user_event(SDL_EVENT_USER_DISPLAY_LAYOUT, static_cast<int>(request));
 }
 

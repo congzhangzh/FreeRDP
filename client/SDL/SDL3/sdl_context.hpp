@@ -88,6 +88,19 @@ class SdlContext
 
 	[[nodiscard]] bool redraw(bool suppress = false) const;
 
+	/** Several sessions at once (an iPhone, sdl_sessions_ios.cpp): this one's number, from 1. */
+	[[nodiscard]] uint32_t session() const;
+	/** SDL's thread: the user goes to another session, which needs the phone's one window. This one
+	 * goes on without window, picture, sound and microphone. */
+	void park();
+	[[nodiscard]] bool parked() const;
+	/** The user ended it: its thread may still wait, between two tries to connect again */
+	[[nodiscard]] bool leaving() const;
+	/** SDL's thread: the user is back */
+	[[nodiscard]] bool show();
+	/** SDL's thread: the computer list is over the session, or away again. The sound goes on. */
+	void cover(bool covered);
+
 	void setConnected(bool val);
 	[[nodiscard]] bool isConnected() const;
 
@@ -569,6 +582,16 @@ class SdlContext
 	void applyServerLayout();
 
 	rdpContext* _context = nullptr;
+	const uint32_t _session;
+	std::atomic<bool> _parked = false;
+	std::atomic<bool> _covered = false;
+	bool _windowsWanted = false; /* main thread */
+	mutable std::atomic<bool> _leaving = false;
+	std::string _parkedNote;     /* main thread: what it said while nobody looked */
+	static void stateChanged(void* context, const StateChangedEventArgs* e);
+	/** to the server: nobody looks, when it is so. false: not yet, the connection starts */
+	[[nodiscard]] bool tellQuiet();
+	std::atomic<bool> _tellQuiet = false;
 	wLog* _log = nullptr;
 
 	std::atomic<bool> _connected = false;

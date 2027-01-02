@@ -69,6 +69,9 @@ set(SRCS
     sdl_lost_model.cpp
     sdl_grab_model.hpp
     sdl_grab_model.cpp
+    sdl_events_of.hpp
+    sdl_events_of.cpp
+    sdl_context_sessions.cpp
     sdl_panel_model.hpp
     sdl_panel_model.cpp
     sdl_codec_model.hpp

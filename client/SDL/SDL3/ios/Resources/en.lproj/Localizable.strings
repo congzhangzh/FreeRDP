@@ -80,3 +80,6 @@
 "Which camera" = "Which camera";
 "Your password was not sent." = "Your password was not sent.";
 "{count} unsaved changes" = "{count} unsaved changes";
+"Running" = "Running";
+"Back to {name}" = "Back to {name}";
+"Disconnect" = "Disconnect";

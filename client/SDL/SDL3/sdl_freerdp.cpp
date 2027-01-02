@@ -34,6 +34,8 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <vector>
 
 #if defined(__cpp_lib_source_location) && (__cpp_lib_source_location >= 201907L)
 #include <source_location>
@@ -86,6 +88,7 @@
 #include "sdl_win32_console.hpp"
 #endif
 #include "sdl_utils.hpp"
+#include "sdl_events_of.hpp"
 
 #if defined(_WIN32)
 #define SDL_TAG CLIENT_TAG("SDL")
@@ -228,6 +231,11 @@ static bool s_waits = false;
 	return got;
 }
 
+#if defined(SDL_PLATFORM_IOS)
+/* Several sessions run: the one this event is for, nullptr when it is done with */
+[[nodiscard]] static SdlContext* sdl_session_for(SdlContext* sdl, const SDL_Event& event);
+#endif
+
 /* Takes the next event out of SDL's queue and handles it. Throws ErrorMsg. */
 static void handleNextEvent(SdlContext* sdl)
 {
@@ -243,11 +251,18 @@ static void handleNextEvent(SdlContext* sdl)
 			return;
 	}
 
+#if defined(SDL_PLATFORM_IOS)
+	sdl = sdl_session_for(sdl, windowEvent);
+	if (!sdl)
+		return;
+#endif
 	WLog_Print(sdl->getWLog(), WLOG_TRACE, "got event %s [0x%08" PRIx32 "]",
 	           sdl::utils::toString(windowEvent.type).c_str(), windowEvent.type);
 	/* The connection dialog paints on window events, so let it see them even
 	 * after the session is gone: it may still show an error message. */
 	const EventWatch watch(sdl, windowEvent.type);
+	/* what this work sends is this session's */
+	const sdl::events::Of of(sdl->session());
 	/* the keyboard is the certificate box's while it is open, whichever window has it */
 	if (sdl->certBox().handle(windowEvent))
 		return;
@@ -729,11 +744,11 @@ static void context_free(sdl_rdp_context* sdl)
 static void SDLCALL winpr_LogOutputFunction(void* userdata, int category, SDL_LogPriority priority,
                                             const char* message)
 {
-	auto sdl = static_cast<SdlContext*>(userdata);
-	WINPR_ASSERT(sdl);
+	/* the log outlives every session */
+	auto log = static_cast<wLog*>(userdata);
+	WINPR_ASSERT(log);
 
 	const DWORD level = sdlpriority2wlog(priority);
-	auto log = sdl->getWLog();
 	if (!WLog_IsLevelActive(log, level))
 		return;
 
@@ -822,26 +837,50 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
 	return rdp;
 }
 
-/* One session, from the command line in args (args[0] the program's name). control: a session
- * of /control (no window shows, no dialog, nothing printed for a refused command line), with the
- * reason in error when it never started. */
-[[nodiscard]] static int sdl_client_main(std::vector<char*>& args, sdl::control::Session* control,
-                                         std::string& error)
+using ClientPtr = std::unique_ptr<sdl_rdp_context, void (*)(sdl_rdp_context*)>;
+
+/* sessions that use SDL: an iPhone runs several, the last one ends SDL */
+static size_t s_open = 0;
+
+static void sdl_client_cleanup(SdlContext* sdl, sdl::control::Session* control)
 {
-	int rc = -1;
+	if (control)
+		control->attach(nullptr);
+	sdl->cleanup();
+	freerdp_del_signal_cleanup_handler(sdl->context(), sdl_term_handler);
+	WINPR_ASSERT(s_open > 0);
+	if (--s_open > 0)
+		return;
+	sdl_dialogs_uninit();
+	SDL_Quit();
+}
+
+[[nodiscard]] static ClientPtr sdl_client_make(std::string& error)
+{
 	RDP_CLIENT_ENTRY_POINTS clientEntryPoints = {};
 
 	/* Allocate the RDP context first, we need to pass it to SDL */
 	RdpClientEntry(&clientEntryPoints);
-	std::unique_ptr<sdl_rdp_context, void (*)(sdl_rdp_context*)> sdl_rdp(
+	ClientPtr sdl_rdp(
 	    reinterpret_cast<sdl_rdp_context*>(freerdp_client_context_new(&clientEntryPoints)),
 	    context_free);
 
 	if (!sdl_rdp)
-	{
 		error = "the client could not be made";
-		return -1;
-	}
+	return sdl_rdp;
+}
+
+/* Starts a session, from the command line in args (args[0] the program's name). control: a session
+ * of /control (no window shows, no dialog, nothing printed for a refused command line), with the
+ * reason in error when it never started.
+ * @param runs set when it runs: sdl_client_close() ends it. Else the return value is the client's
+ */
+[[nodiscard]] static int sdl_client_open(ClientPtr& sdl_rdp, std::vector<char*>& args,
+                                         sdl::control::Session* control, std::string& error,
+                                         bool& runs)
+{
+	int rc = -1;
+	runs = false;
 	auto sdl = sdl_rdp->sdl;
 
 	auto settings = sdl->context()->settings;
@@ -977,24 +1016,21 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
 #endif
 
 	/* Redirect SDL log messages to wLog */
-	SDL_SetLogOutputFunction(winpr_LogOutputFunction, sdl);
+	SDL_SetLogOutputFunction(winpr_LogOutputFunction, sdl->getWLog());
 	auto level = WLog_GetLogLevel(sdl->getWLog());
 	SDL_SetLogPriorities(wloglevel2dl(level));
 
 	auto backend = SDL_GetCurrentVideoDriver();
 	WLog_Print(sdl->getWLog(), WLOG_DEBUG, "client is using backend '%s'", backend);
-	sdl_dialogs_init();
+	if (s_open++ == 0)
+		sdl_dialogs_init();
 
-	/* SDL cleanup code if the client exits */
+	/* SDL cleanup code if it does not start */
 	ScopeGuard guard(
 	    [&]()
 	    {
-		    if (control)
-			    control->attach(nullptr);
-		    sdl->cleanup();
-		    freerdp_del_signal_cleanup_handler(sdl->context(), sdl_term_handler);
-		    sdl_dialogs_uninit();
-		    SDL_Quit();
+		    if (!runs)
+			    sdl_client_cleanup(sdl, control);
 	    });
 	if (!freerdp_add_signal_cleanup_handler(sdl->context(), sdl_term_handler))
 		return -1;
@@ -1017,10 +1053,18 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
 
 	if (freerdp_client_start(context) != 0)
 		return -1;
+	runs = true;
+	return 0;
+}
 
-	rc = sdl_run(sdl);
+/* @param rc how its event loop ended
+ * @return the exit code */
+[[nodiscard]] static int sdl_client_close(SdlContext* sdl, sdl::control::Session* control, int rc,
+                                          std::string& error)
+{
+	ScopeGuard guard([&]() { sdl_client_cleanup(sdl, control); });
 
-	if (freerdp_client_stop(context) != 0)
+	if (freerdp_client_stop(sdl->context()) != 0)
 		return -1;
 
 	if (sdl->exitCode() != 0)
@@ -1031,6 +1075,311 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
 
 	return rc;
 }
+
+/* One session, from its start to its end */
+[[nodiscard]] static int sdl_client_main(std::vector<char*>& args, sdl::control::Session* control,
+                                         std::string& error)
+{
+	auto sdl_rdp = sdl_client_make(error);
+	if (!sdl_rdp)
+		return -1;
+	bool runs = false;
+	int rc = sdl_client_open(sdl_rdp, args, control, error, runs);
+	if (!runs)
+		return rc;
+	rc = sdl_run(sdl_rdp->sdl);
+	return sdl_client_close(sdl_rdp->sdl, control, rc, error);
+}
+
+#if defined(SDL_PLATFORM_IOS)
+/* Several sessions at once. Each has its own thread and its own SdlContext; SDL's thread runs here
+ * for all of them. The phone has one window: the session the user sees has it, the others are
+ * parked (SdlContext::park). The list of computers lies over the seen one. Main thread only. */
+namespace sdl::sessions
+{
+	struct One
+	{
+		ClientPtr client;
+		std::string title;
+		std::vector<SDL_Event> later; /* what it asks while the user is elsewhere */
+		int rc = 1;                   /* below 0: an event of it failed, it ends */
+		bool leaving =
+		    false; /* the user ended it: gone from the list, its thread may need a while */
+
+		[[nodiscard]] SdlContext* sdl() const
+		{
+			return client->sdl;
+		}
+	};
+
+	static std::vector<std::unique_ptr<One>> s_all;
+	static One* s_seen = nullptr;
+	static One* s_working = nullptr; /* whose event is being handled */
+	static bool s_list = false;
+	static std::string s_note; /* for the list, when it shows next */
+
+	[[nodiscard]] static One* find(const std::function<bool(const One&)>& is)
+	{
+		const auto it =
+		    std::find_if(s_all.begin(), s_all.end(), [&](const auto& one) { return is(*one); });
+		return (it == s_all.end()) ? nullptr : it->get();
+	}
+
+	static void noteMore(const std::string& line)
+	{
+		if (line.empty())
+			return;
+		WLog_INFO(CLIENT_TAG("SDL"), "back to the list: %s", line.c_str());
+		s_note += (s_note.empty() ? "" : "\n") + line;
+	}
+
+	static void openList()
+	{
+		if (s_seen)
+			s_seen->sdl()->cover(true);
+		std::vector<std::string> titles;
+		for (const auto& one : s_all)
+		{
+			if (!one->leaving)
+				titles.push_back(one->title);
+		}
+		sdl::ios::listOpen(std::exchange(s_note, {}), titles, s_seen ? s_seen->title : "");
+		s_list = true;
+	}
+
+	static void closeList()
+	{
+		s_list = false;
+		sdl::ios::listClose();
+	}
+
+	static void leave()
+	{
+		if (!s_seen)
+			return;
+		const sdl::events::Of of(s_seen->sdl()->session());
+		s_seen->sdl()->park();
+		s_seen = nullptr;
+	}
+
+	static void go(One& one)
+	{
+		if (&one != s_seen)
+			leave();
+		s_seen = &one;
+		auto* sdl = one.sdl();
+		const sdl::events::Of of(sdl->session());
+		sdl::ios::sessionSeen(sdl->session());
+		if (!sdl->show())
+		{
+			WLog_Print(sdl->getWLog(), WLOG_ERROR, "the session could not be shown again");
+			one.rc = -1;
+		}
+		for (auto& event : std::exchange(one.later, {}))
+			std::ignore = sdl::events::push(event);
+		closeList();
+	}
+
+	static void start(const char* program)
+	{
+		std::vector<std::string> picked;
+		auto one = std::make_unique<One>(One{ { nullptr, context_free }, {}, {}, 1 });
+		sdl::ios::listTake(picked, one->title);
+		leave();
+		closeList();
+
+		picked.insert(picked.begin(), program);
+		std::vector<char*> ptrs;
+		ptrs.reserve(picked.size());
+		for (auto& arg : picked)
+			ptrs.push_back(arg.data());
+		std::string error;
+		bool runs = false;
+		int rc = -1;
+		uint32_t session = sdl::events::seen;
+		one->client = sdl_client_make(error);
+		if (one->client)
+		{
+			session = one->sdl()->session();
+			const sdl::events::Of of(session);
+			sdl::ios::sessionStarts(session);
+			rc = sdl_client_open(one->client, ptrs, nullptr, error, runs);
+		}
+		/* the command line held the password */
+		for (auto& arg : picked)
+			std::fill(arg.begin(), arg.end(), '\0');
+		if (runs)
+		{
+			s_seen = one.get();
+			s_all.push_back(std::move(one));
+			return;
+		}
+		/* it never ran: no way back without a word */
+		if (error.empty())
+			error = "the session could not start (" + std::to_string(rc) + ")";
+		noteMore(sdl::ios::endedNote(session, one->title, error));
+		one->client.reset();
+		sdl::ios::sessionEnded(session);
+	}
+
+	static void close(One& one)
+	{
+		auto* sdl = one.sdl();
+		const auto session = sdl->session();
+		const bool seen = &one == s_seen;
+		std::string error;
+		{
+			const sdl::events::Of of(session);
+			const int rc = sdl_client_close(sdl, nullptr, one.rc, error);
+			if ((rc < 0) && error.empty())
+				error = "the session could not go on (" + std::to_string(rc) + ")";
+			if (seen)
+				s_seen = nullptr;
+			one.client.reset();
+		}
+		auto line = error.empty() ? std::string() : sdl::ios::endedNote(session, one.title, error);
+		const auto files = sdl::ios::filesLost();
+		if (!line.empty() && !files.empty())
+			line += "\n";
+		line += files;
+		sdl::ios::sessionEnded(session);
+		if (s_working == &one)
+			s_working = nullptr;
+		s_all.erase(std::find_if(s_all.begin(), s_all.end(),
+		                         [&](const auto& have) { return have.get() == &one; }));
+		/* the user works in another one: a line there, the whole in the list */
+		if (!line.empty() && s_seen && !s_list)
+		{
+			const sdl::events::Of of(s_seen->sdl()->session());
+			s_seen->sdl()->topBarNote(line);
+		}
+		noteMore(line);
+	}
+
+	static void closeEnded()
+	{
+		bool ended = false;
+		while (auto* one =
+		           find([](const One& have) { return (have.rc < 0) || have.sdl()->shallAbort(); }))
+		{
+			close(*one);
+			ended = true;
+		}
+		if (s_seen && s_seen->sdl()->leaving())
+		{
+			s_seen->leaving = true;
+			leave();
+		}
+		if (!s_all.empty() && !s_seen && (ended || !s_list))
+			openList();
+		else if (ended && s_list)
+			openList();
+	}
+
+	static void takeChoices(const char* program)
+	{
+		using What = sdl::ios::ListChoice::What;
+		for (auto choice = sdl::ios::listChoice(); choice.what != What::None;
+		     choice = sdl::ios::listChoice())
+		{
+			auto* one = find([&](const One& have)
+			                 { return !have.leaving && (have.title == choice.title); });
+			switch (choice.what)
+			{
+				case What::Open:
+					if (!s_list)
+						openList();
+					break;
+				case What::Back:
+					if (s_seen)
+						go(*s_seen);
+					break;
+				case What::Go:
+					if (one)
+						go(*one);
+					break;
+				case What::End:
+					if (one)
+					{
+						/* the same computer can be connected again at once */
+						one->leaving = true;
+						if (one == s_seen)
+							leave();
+						std::ignore = one->sdl()->abortConnect();
+						openList();
+					}
+					break;
+				case What::Connect:
+					start(program);
+					if (!s_seen && !s_all.empty())
+						openList();
+					break;
+				default:
+					break;
+			}
+		}
+	}
+
+	[[nodiscard]] static int run(const char* program)
+	{
+		for (;;)
+		{
+			if (s_all.empty())
+			{
+				s_list = false;
+				if (!sdl::ios::shell(std::exchange(s_note, {})))
+					return -1;
+				start(program);
+				continue;
+			}
+
+			s_working = s_seen ? s_seen : s_all.front().get();
+			try
+			{
+				auto* sdl = s_working->sdl();
+				if (waitForEvent(sdl, std::chrono::milliseconds(250)))
+					handleNextEvent(sdl);
+				if (const auto failed = std::move(s_failed))
+					throw ErrorMsg(*failed);
+			}
+			catch (const ErrorMsg& msg)
+			{
+				WLog_ERR(CLIENT_TAG("SDL"), "[exception] %s", msg.what());
+				if (s_working)
+					s_working->rc = std::min(msg.rc(), -1);
+			}
+			closeEnded();
+			takeChoices(program);
+		}
+	}
+} // namespace sdl::sessions
+
+static SdlContext* sdl_session_for(SdlContext* sdl, const SDL_Event& event)
+{
+	using namespace sdl::sessions;
+	/* a session of a command line is alone */
+	if (s_all.empty())
+		return sdl;
+	const auto from = sdl::events::ownerOf(event);
+	auto* owner = find([from](const One& one) { return one.sdl()->session() == from; });
+	const auto seen = s_seen ? s_seen->sdl()->session() : sdl::events::seen;
+	switch (sdl::events::route(event, owner != nullptr, seen, s_list))
+	{
+		case sdl::events::To::Seen:
+			s_working = s_seen;
+			break;
+		case sdl::events::To::Owner:
+			s_working = owner;
+			break;
+		case sdl::events::To::Later:
+			owner->later.push_back(event);
+			return nullptr;
+		default:
+			return nullptr;
+	}
+	return s_working->sdl();
+}
+#endif
 
 int main(int argc, char* argv[])
 {
@@ -1062,39 +1411,9 @@ int main(int argc, char* argv[])
 #endif
 
 #if defined(SDL_PLATFORM_IOS)
-	/* an iPhone or iPad app starts with no arguments: its connection list picks the session,
-	 * and shows again when the session ends (with why, when it failed) */
+	/* an iPhone or iPad app starts with no arguments: its list of computers picks the sessions */
 	if (argc == 1)
-	{
-		std::string note;
-		for (;;)
-		{
-			std::vector<std::string> picked;
-			std::string title;
-			if (!sdl::ios::shell(note, picked, title))
-				return -1;
-			picked.insert(picked.begin(), argv[0]);
-			std::vector<char*> ptrs;
-			ptrs.reserve(picked.size());
-			for (auto& arg : picked)
-				ptrs.push_back(arg.data());
-			std::string error;
-			const int rc = sdl_client_main(ptrs, nullptr, error);
-			/* the command line held the password */
-			for (auto& arg : picked)
-				std::fill(arg.begin(), arg.end(), '\0');
-			/* it never ran (a user's own end is a code above 0): no way back without a word */
-			if ((rc < 0) && error.empty())
-				error = "the session could not start (" + std::to_string(rc) + ")";
-			note = error.empty() ? "" : sdl::ios::endedNote(title, error);
-			const auto files = sdl::ios::filesLost();
-			if (!note.empty() && !files.empty())
-				note += "\n";
-			note += files;
-			if (!note.empty())
-				WLog_INFO(CLIENT_TAG("SDL"), "back to the list: %s", note.c_str());
-		}
-	}
+		return sdl::sessions::run(argv[0]);
 #endif
 
 	std::string rdp_file;

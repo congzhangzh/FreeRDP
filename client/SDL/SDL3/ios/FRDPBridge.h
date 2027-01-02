@@ -86,6 +86,14 @@ typedef NSDictionary<NSString *, NSString *> FRDPFields;
 /** Start the session (the screens hide): nil, or why it cannot start (an English word key, or the
  *  transport's refusal, already in the user's language) */
 + (nullable NSString *)connect:(FRDPFields *)fields password:(NSString *)password NS_SWIFT_NAME(connect(_:password:));
+/** The sessions that run, by name */
++ (NSArray<NSString *> *)running NS_SWIFT_NAME(running());
+/** The one behind the list, "" for none */
++ (NSString *)back NS_SWIFT_NAME(back());
++ (void)goBack NS_SWIFT_NAME(goBack());
+/** To a running session, or end it */
++ (void)goTo:(NSString *)name NS_SWIFT_NAME(go(to:));
++ (void)end:(NSString *)name NS_SWIFT_NAME(end(_:));
 /** Why the last session ended, when it failed ("" when there is nothing to say); read once */
 + (NSString *)takeNote NS_SWIFT_NAME(takeNote());
 @end

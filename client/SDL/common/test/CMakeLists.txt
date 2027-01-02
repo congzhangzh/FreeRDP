@@ -10,7 +10,7 @@ if(WITH_CLIENT_SDL3)
        TestSDLPanelKey.cpp TestSDLCodec.cpp TestSDLUsb.cpp TestSDLLost.cpp
        TestSDLQuicNotice.cpp TestSDLSlowLink.cpp TestSDLSlowLinkCut.cpp TestSDLTouchGestures.cpp TestSDLShellModel.cpp TestSDLViewZoom.cpp TestSDLViewScreen.cpp
        TestSDLDrawnPointer.cpp TestSDLKeyRow.cpp TestSDLPhoneMouse.cpp TestSDLClipFiles.cpp
-       TestSDLScreensAnswer.cpp
+       TestSDLScreensAnswer.cpp TestSDLEventsOf.cpp
   )
   if(NOT EMSCRIPTEN)
     list(APPEND ${MODULE_PREFIX}_TESTS TestSDLStatsIpc.cpp)
@@ -40,6 +40,7 @@ if(WITH_CLIENT_SDL3)
                            ../../SDL3/sdl_view_screen.cpp ../../SDL3/sdl_drawn_pointer.cpp
                            ../../SDL3/sdl_key_row.cpp ../../SDL3/sdl_phone_mouse.cpp
                            ../../SDL3/sdl_shell_model.cpp ../../SDL3/sdl_clip_files.cpp
+                           ../../SDL3/sdl_events_of.cpp
   )
   if(NOT EMSCRIPTEN)
     find_package(Threads REQUIRED)

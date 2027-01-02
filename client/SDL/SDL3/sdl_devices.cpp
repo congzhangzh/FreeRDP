@@ -153,6 +153,26 @@ bool SdlDevices::microphoneFailed()
 
 void SdlDevices::connected(const char* name, void* iface)
 {
+#if defined(SDL_PLATFORM_IOS)
+	/* no switches there, but a session the user left is quiet */
+	if (name && iface)
+	{
+		const std::scoped_lock lock(_mutex);
+		if ((strcmp(name, RDPSND_CHANNEL_NAME) == 0) ||
+		    (strcmp(name, RDPSND_DVC_CHANNEL_NAME) == 0))
+		{
+			_sounds.push_back(static_cast<RdpsndClientContext*>(iface));
+			if (_quiet)
+				std::ignore = turn(Kind::Sound, false);
+		}
+		else if (strcmp(name, AUDIN_DVC_CHANNEL_NAME) == 0)
+		{
+			_microphone = static_cast<AudinClientContext*>(iface);
+			if (_quiet)
+				std::ignore = turn(Kind::Microphone, false);
+		}
+	}
+#endif
 	if (!sdl::panel::switchesDevices || !_known || !name || !iface)
 		return;
 	if (strcmp(name, RDPECAM_CONTROL_DVC_CHANNEL_NAME) == 0)
@@ -254,6 +274,17 @@ bool SdlDevices::turn(Kind kind, bool on)
 	for (auto* sound : _sounds)
 		rc = (sound->Switch(sound, on) == CHANNEL_RC_OK) && rc;
 	return rc;
+}
+
+void SdlDevices::quiet(bool on)
+{
+	const std::scoped_lock lock(_mutex);
+	if (std::exchange(_quiet, on) == on)
+		return;
+	if (!_sounds.empty())
+		std::ignore = turn(Kind::Sound, !on);
+	if (_microphone)
+		std::ignore = turn(Kind::Microphone, !on);
 }
 
 std::optional<bool> SdlDevices::microphoneAnswered()

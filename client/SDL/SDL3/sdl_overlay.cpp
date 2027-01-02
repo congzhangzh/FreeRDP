@@ -45,6 +45,7 @@
 #include "sdl_stats_json.hpp"
 #include "sdl_context.hpp"
 #include "sdl_utils.hpp"
+#include "sdl_events_of.hpp"
 #if defined(SDL_PLATFORM_IOS)
 #include "sdl_ios.hpp"
 #endif
@@ -487,7 +488,7 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 	/* the size the server first draws may not be the one it makes: a moment later it is */
 	if (_screensSaid && (shownMs >= 3000))
 	{
-		sdl::ios::screensTold(*_screensSaid,
+		sdl::ios::screensTold(_sdl->session(), *_screensSaid,
 		                      freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopWidth),
 		                      freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopHeight),
 		                      sdl::overlay::parseScreens(screens).size());
@@ -521,6 +522,7 @@ void SdlOverlay::logAbilities(rdpContext* context, uint64_t timestamp)
 		    static_cast<uint32_t>(sdl::overlay::decoderHardware(*_logNames, reading));
 	}
 	/* a window per screen takes its name from the list */
+	const sdl::events::Of of(_sdl->session());
 	if (changed && !sdl_push_user_event(SDL_EVENT_USER_SCREENS))
 		WLog_Print(_sdl->getWLog(), WLOG_DEBUG, "the new screen list was not passed on");
 }
@@ -763,6 +765,7 @@ bool SdlOverlay::read(rdpContext* context, uint64_t timestamp)
 		std::scoped_lock lock(_mutex);
 		_pending = std::move(reading);
 	}
+	const sdl::events::Of of(_sdl->session());
 	return sdl_push_user_event(SDL_EVENT_USER_OVERLAY);
 }
 

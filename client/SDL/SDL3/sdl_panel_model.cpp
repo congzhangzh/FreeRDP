@@ -80,6 +80,7 @@ namespace sdl::panel
 				  { "请先在远程计算机上弹出 {device}，然后再按一次",
 				    "先にリモートコンピューターで {device} を取り出してから、もう一度押す",
 				    "Éjectez d'abord {device} sur l'ordinateur distant, puis appuyez encore" } },
+				{ "Computers", { "计算机", "コンピューター", "Ordinateurs" } },
 				{ "Files", { "文件", "ファイル", "Fichiers" } },
 				{ "Files are still being copied. Press again to disconnect",
 				  { "文件仍在复制。再按一次断开连接",
@@ -656,6 +657,8 @@ namespace sdl::panel
 
 		/* the top */
 		std::vector<Choice> top;
+		if (_state.computers)
+			whole(pressed(Action::Computers), panelWord("Computers", lang));
 		if (_frame.touch)
 		{
 			top.emplace_back(pressed(Action::Keyboard, 0, _state.keyboard),
@@ -997,6 +1000,7 @@ namespace sdl::panel
 			case Action::Keyboard: /* to type, and to see where */
 			case Action::Finger:
 			case Action::Files:
+			case Action::Computers:
 				close(now);
 				break;
 			case Action::Screen:

@@ -27,6 +27,7 @@
 
 #include "sdl_context.hpp"
 #include "sdl_utils.hpp"
+#include "sdl_events_of.hpp"
 #if defined(SDL_PLATFORM_IOS)
 #include "sdl_ios.hpp"
 #endif
@@ -127,6 +128,7 @@ void SdlContext::panelPhone(sdl::panel::State& state)
 #if defined(SDL_PLATFORM_IOS)
 	state.files = sdl::ios::filesState() != sdl::ios::FilesState::Hidden;
 	state.copying = sdl::ios::filesBusy();
+	state.computers = sdl::ios::listThere();
 	if (state.camera)
 	{
 		const auto now = sdl::ios::cameraLens();
@@ -231,6 +233,7 @@ void SdlContext::panelCodec(sdl::panel::Action row, uint32_t value)
 void SdlContext::sessionChanged()
 {
 	_sessions++;
+	const sdl::events::Of of(_session);
 	if (sdl::panel::replacesTopBar)
 		std::ignore = sdl_push_user_event(SDL_EVENT_USER_TOPBAR);
 }
@@ -263,6 +266,7 @@ void SdlContext::panelPointer(bool ours)
 void SdlContext::devicesChanged()
 {
 	_devicesChanged = true;
+	const sdl::events::Of of(_session);
 	std::ignore = sdl_push_user_event(SDL_EVENT_USER_TOPBAR);
 }
 
@@ -324,6 +328,12 @@ bool SdlContext::panelSettle(const Panel::Result& result)
 		case Action::Files:
 			click.action = sdl::topbar::Action::Files;
 			break;
+#if defined(SDL_PLATFORM_IOS)
+		case Action::Computers:
+			WLog_Print(_log, WLOG_INFO, "panel: the computers");
+			sdl::ios::listAsked();
+			break;
+#endif
 		case Action::Lens:
 			click.action = sdl::topbar::Action::Lens;
 			click.screen = result.value;

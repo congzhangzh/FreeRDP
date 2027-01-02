@@ -76,6 +76,8 @@ class SdlDevices
 	/** Any thread */
 	[[nodiscard]] sdl::panel::Device state(Kind kind) const;
 	/** SDL's thread. @return false when the device can't be used: it is off then */
+	/** No sound, and nothing recorded, whatever is switched on: the user is in another session */
+	void quiet(bool on);
 	[[nodiscard]] bool toggle(Kind kind);
 	/** SDL's thread: the user answered the system's question, a microphone they allowed is on.
 	 * @return false when it can't be used, nothing while there is no answer */
@@ -131,6 +133,7 @@ class SdlDevices
 	bool _known = false; /**< what the user chose for the first connection was read */
 	std::array<Switch, 2> _switches;
 	std::mutex _mutex; /**< the channels' interfaces; not taken by what they call */
+	bool _quiet = false; /**< the user left this session for another one (an iPhone) */
 	std::vector<RdpsndClientContext*> _sounds; /**< the static channel's and the dynamic one's */
 	AudinClientContext* _microphone = nullptr;
 	std::atomic<bool> _microphoneFailed = false;

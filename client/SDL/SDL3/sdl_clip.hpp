@@ -269,6 +269,8 @@ class sdlClip
   public:
 	/** The running session's, nullptr without one */
 	[[nodiscard]] static sdlClip* current();
+	/** the user sees this session now: the files are its */
+	void makeCurrent();
 
 	[[nodiscard]] sdl::files::Copies& copies();
 	/** the server said that it takes part in copying files */

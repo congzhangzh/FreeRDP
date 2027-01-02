@@ -117,6 +117,8 @@ final class Shell: ObservableObject {
 	@Published var alert: String?
 	@Published var asking: Fields?
 	@Published var retry = false
+	@Published var running: [String] = []
+	@Published var back = ""
 
 	init() {
 		reload()
@@ -135,6 +137,8 @@ final class Shell: ObservableObject {
 
 	func reload() {
 		connections = FRDPShellBridge.connections()
+		running = FRDPShellBridge.running()
+		back = FRDPShellBridge.back()
 	}
 
 	func title(_ fields: Fields) -> String {
@@ -143,6 +147,11 @@ final class Shell: ObservableObject {
 
 	/* Connect: the saved password, or ask for one when there is a user */
 	func connect(_ fields: Fields) {
+		/* it runs: go there, one session for each saved connection */
+		if running.contains(title(fields)) {
+			FRDPShellBridge.go(to: title(fields))
+			return
+		}
 		let user = fields["user"] ?? ""
 		if !user.isEmpty, fields["remember_password"] == "true",
 			let password = Keyring.password(fields), !password.isEmpty
@@ -218,6 +227,19 @@ struct ConnectionsView: View {
 						.accessibilityLabel(T("Settings"))
 					}
 					ToolbarItem(placement: .navigationBarTrailing) { newMenu }
+					ToolbarItem(placement: .bottomBar) {
+						if !shell.back.isEmpty {
+							Button {
+								FRDPShellBridge.goBack()
+							} label: {
+								/* a Label loses its words in this bar */
+								HStack {
+									Image(systemName: "chevron.backward").accessibilityHidden(true)
+									Text(T("Back to {name}", ["name": shell.back])).lineLimit(1)
+								}
+							}
+						}
+					}
 				}
 				.navigationDestination(for: Route.self) { route in
 					switch route {
@@ -253,7 +275,31 @@ struct ConnectionsView: View {
 
 	@ViewBuilder var list: some View {
 		let rows = List {
-			ForEach(shown, id: \.self) { fields in
+			if !shell.running.isEmpty {
+				Section(T("Running")) {
+					ForEach(shell.running, id: \.self) { name in
+						Button {
+							FRDPShellBridge.go(to: name)
+						} label: {
+							HStack {
+								Image(systemName: "circle.fill").font(.caption2).foregroundStyle(.green)
+									.accessibilityHidden(true)
+								Text(name).foregroundStyle(.primary)
+								Spacer()
+							}
+							.contentShape(Rectangle())
+						}
+						.buttonStyle(.plain)
+						.swipeActions {
+							Button(T("Disconnect"), role: .destructive) { FRDPShellBridge.end(name) }
+						}
+						.contextMenu {
+							Button(T("Disconnect"), role: .destructive) { FRDPShellBridge.end(name) }
+						}
+					}
+				}
+			}
+			ForEach(shown.filter { !shell.running.contains(shell.title($0)) }, id: \.self) { fields in
 				Button {
 					shell.connect(fields)
 				} label: {

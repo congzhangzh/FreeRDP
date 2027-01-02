@@ -36,6 +36,7 @@
 #include "sdl_ios.hpp"
 #endif
 #include "sdl_context.hpp"
+#include "sdl_events_of.hpp"
 #include "sdl_freerdp.hpp"
 #include "sdl_stall.hpp"
 
@@ -321,7 +322,9 @@ sdlClip::~sdlClip()
 		_save.join();
 	std::ignore = CloseHandle(_save_cancel);
 	sdl::ios::filesLost(_copies.lastWord(sdl::shell::langOf(sdl::ios::language()), SDL_GetTicks()));
-	sdl::ios::filesSession(false);
+	/* another session may have the button by now */
+	if (!s_files_clip)
+		sdl::ios::filesSession(false);
 #endif
 #if defined(__EMSCRIPTEN__)
 	{
@@ -708,8 +711,8 @@ UINT sdlClip::MonitorReady(CliprdrClientContext* context, const CLIPRDR_MONITOR_
 	ev.clipboard.num_mime_types = ARRAYSIZE(first_announcement);
 	ev.clipboard.mime_types = first_announcement;
 
-	auto rc = SDL_PushEvent(&ev);
-	if (rc != 1)
+	const sdl::events::Of of(clipboard->_sdl->session());
+	if (!sdl::events::push(ev))
 		return ERROR_INTERNAL_ERROR;
 
 	return CHANNEL_RC_OK;
@@ -1009,7 +1012,8 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 	ev.clipboard.num_mime_types = 0;
 	ev.clipboard.mime_types = nullptr;
 
-	auto rc = (SDL_PushEvent(&ev) == 1);
+	const sdl::events::Of of(clipboard->_sdl->session());
+	auto rc = sdl::events::push(ev);
 	const UINT ret = clipboard->SendFormatListResponse(rc);
 #if defined(__EMSCRIPTEN__)
 	clipboard->_web_offers.serverAnnounced();
@@ -1850,6 +1854,14 @@ const char* CliprdrFormat::formatName() const
 sdlClip* sdlClip::current()
 {
 	return s_files_clip;
+}
+
+void sdlClip::makeCurrent()
+{
+	if (s_files_clip == this)
+		return;
+	s_files_clip = this;
+	sdl::ios::filesSession(true);
 }
 
 sdl::files::Copies& sdlClip::copies()

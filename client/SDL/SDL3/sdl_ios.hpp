@@ -71,12 +71,48 @@ namespace sdl::ios
 	/** The connection list (UIKit, before any session window): saved connections, a ready
 	 * link from the clipboard, the four transport modes. Returns once the user pressed Connect.
 	 * @param note a line shown above the list (how the last session ended), may be empty
-	 * @param args the session's command line, without the program name (it holds the password:
-	 *             wipe it after use)
-	 * @param title the connection's name, for the next note
-	 * @return false when no screen can show the list */
-	[[nodiscard]] bool shell(const std::string& note, std::vector<std::string>& args,
-	                         std::string& title);
+	 * @return false when no screen can show the list; else listTake() has what was picked, and
+	 *         listClose() hides it */
+	[[nodiscard]] bool shell(const std::string& note);
+
+	/** Several sessions: the list again, over the one the user sees, while they run. All of these
+	 * on the main thread. A picked thing comes with SDL_EVENT_USER_LIST, from listChoice(). */
+	struct ListChoice
+	{
+		enum class What
+		{
+			None,
+			Open,    /**< the list itself: the panel's line, or the swipe */
+			Back,    /**< to the session that was seen last */
+			Go,      /**< to the running session title */
+			End,     /**< end the running session title */
+			Connect, /**< a new one: listTake() */
+		};
+		What what = What::None;
+		std::string title;
+	};
+	/** @param note as shell()'s
+	 * @param running the titles of the sessions that run
+	 * @param back the one behind the list, empty for none */
+	void listOpen(const std::string& note, const std::vector<std::string>& running,
+	              const std::string& back);
+	void listClose();
+	/** @return true when the app has a list: it was not started with a command line */
+	[[nodiscard]] bool listThere();
+	/** The user wants the list */
+	void listAsked();
+	/** One of them after the other, What::None when there is no more */
+	[[nodiscard]] ListChoice listChoice();
+	/** The new session's command line, without the program name (it holds the password: wipe it
+	 * after use), and its connection's name */
+	void listTake(std::vector<std::string>& args, std::string& title);
+	/** A session starts, with what the user picked last */
+	void sessionStarts(uint32_t session);
+	/** The user sees this one: what is remembered is kept in its saved connection */
+	void sessionSeen(uint32_t session);
+	void sessionEnded(uint32_t session);
+	/** A swipe to the right that starts at the window's top brings the list */
+	void watchSwipe(SDL_Window* window);
 
 	/** An iPhone, not an iPad: whether iOS shows a pointer for a mouse is the user's setting there
 	 * (AssistiveTouch), and nothing tells the app. Main thread, as the three below. */
@@ -99,8 +135,10 @@ namespace sdl::ios
 	 * line over it for a few seconds when that is not what the connection asked for, the same one
 	 * once per session. It takes no touch. Any thread.
 	 * @param width the session's size
-	 * @param screens how many screens the server told, 0 for none */
-	void screensTold(CLIENT_SCREENS_ANSWER answer, uint32_t width, uint32_t height, size_t screens);
+	 * @param screens how many screens the server told, 0 for none
+	 * @param session whose: another one than the user sees says nothing */
+	void screensTold(uint32_t session, CLIENT_SCREENS_ANSWER answer, uint32_t width,
+	                 uint32_t height, size_t screens);
 
 	/** The device's language for the list and the words around a session (BCP 47, e.g.
 	 * "zh-Hans-CN"): the first of the user's preferred languages */
@@ -179,5 +217,6 @@ namespace sdl::ios
 
 	/** The note for a session that failed: "{name}: it did not connect: {why}", in the
 	 * device's language */
-	[[nodiscard]] std::string endedNote(const std::string& title, const std::string& why);
+	[[nodiscard]] std::string endedNote(uint32_t session, const std::string& title,
+	                                    const std::string& why);
 } // namespace sdl::ios

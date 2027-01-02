@@ -23,6 +23,7 @@
 #include <random>
 
 #include "sdl_utils.hpp"
+#include "sdl_events_of.hpp"
 
 #include "sdl_freerdp.hpp"
 
@@ -58,10 +59,11 @@ BOOL sdl_log_error_ex(Sint32 res, wLog* log, const char* what, const char* file,
 	return TRUE;
 }
 
-[[nodiscard]] static Uint32 SDLCALL sdl_push_update_cb(WINPR_ATTR_UNUSED void* userdata,
+[[nodiscard]] static Uint32 SDLCALL sdl_push_update_cb(void* userdata,
                                                        WINPR_ATTR_UNUSED SDL_TimerID timerID,
                                                        WINPR_ATTR_UNUSED Uint32 interval)
 {
+	const sdl::events::Of of(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(userdata)));
 	if (!sdl_push_user_event(SDL_EVENT_USER_UPDATE))
 		WLog_WARN(CLIENT_TAG("sdl.utils"), "sdl_push_user_event failed");
 	return 0;
@@ -69,7 +71,8 @@ BOOL sdl_log_error_ex(Sint32 res, wLog* log, const char* what, const char* file,
 
 bool sdl_push_update_after(Uint32 ms)
 {
-	return SDL_AddTimer(ms, sdl_push_update_cb, nullptr) != 0;
+	return SDL_AddTimer(ms, sdl_push_update_cb,
+	                    reinterpret_cast<void*>(static_cast<uintptr_t>(sdl::events::owner()))) != 0;
 }
 
 bool sdl_push_user_event(Uint32 type, ...)
@@ -173,6 +176,7 @@ bool sdl_push_user_event(Uint32 type, ...)
 		case SDL_EVENT_USER_SCREENS:
 		case SDL_EVENT_USER_CLIPBOARD:
 		case SDL_EVENT_USER_FLOATING:
+		case SDL_EVENT_USER_LIST:
 		case SDL_EVENT_USER_CERT_BOX:
 		case SDL_EVENT_USER_SERVER_LAYOUT:
 		case SDL_EVENT_USER_QUIT:
@@ -188,7 +192,7 @@ bool sdl_push_user_event(Uint32 type, ...)
 			return false;
 	}
 	va_end(ap);
-	const auto rc = SDL_PushEvent(&ev);
+	const auto rc = sdl::events::push(ev);
 	if (rc != 1)
 		SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "[%s] SDL_PushEvent returned %d", __func__, rc);
 	return rc == 1;
