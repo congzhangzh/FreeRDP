@@ -25,6 +25,9 @@
 
 #include "sdl_panel.hpp"
 #include "dialogs/res/sdl3_resource_manager.hpp"
+#if defined(SDL_PLATFORM_IOS)
+#include "sdl_ios.hpp"
+#endif
 
 #define TAG CLIENT_TAG("SDL.panel")
 
@@ -35,7 +38,11 @@ using sdl::panel::Rect;
 namespace
 {
 	/* points */
+#if defined(SDL_PLATFORM_IOS)
+	constexpr float phoneText = 15.0F; /**< the system's font is drawn smaller than ours */
+#else
 	constexpr float textSize = 13.0F;
+#endif
 	constexpr float lineHeight = 19.0F;
 	constexpr float corner = 12.0F;
 	constexpr float cellCorner = 7.0F;
@@ -90,11 +97,58 @@ SdlPanelPainter::~SdlPanelPainter()
 void SdlPanelPainter::clear()
 {
 	for (auto& entry : _texts)
+	{
+#if defined(SDL_PLATFORM_IOS)
+		SDL_DestroyTexture(entry.second);
+#else
 		TTF_DestroyText(entry.second);
+#endif
+	}
 	_texts.clear();
 	_widths.clear();
 }
 
+#if defined(SDL_PLATFORM_IOS)
+bool SdlPanelPainter::ready(float scale)
+{
+	if (std::fabs(scale - _scale) > 0.001F)
+		clear();
+	_scale = scale;
+	return true;
+}
+
+SDL_Texture* SdlPanelPainter::picture(const std::string& value)
+{
+	const auto have = _texts.find(value);
+	if (have != _texts.end())
+		return have->second;
+	if (_texts.size() >= keptTexts)
+		clear();
+	SDL_Texture* made = nullptr;
+	if (auto* surface = sdl::ios::textPicture(value, phoneText * _scale))
+	{
+		made = SDL_CreateTextureFromSurface(_renderer, surface);
+		SDL_DestroySurface(surface);
+	}
+	if (made)
+		std::ignore = SDL_SetTextureBlendMode(made, SDL_BLENDMODE_BLEND);
+	/* one that cannot be made is not tried at every picture */
+	_texts.emplace(value, made);
+	return made;
+}
+
+float SdlPanelPainter::measure(const std::string& value)
+{
+	const auto have = _widths.find(value);
+	if (have != _widths.end())
+		return have->second;
+	if (_widths.size() >= 1024)
+		_widths.clear();
+	const float w = sdl::ios::textWidth(value, phoneText * _scale);
+	_widths.emplace(value, w);
+	return w;
+}
+#else
 bool SdlPanelPainter::ready(float scale)
 {
 	if (!_engine)
@@ -149,6 +203,7 @@ float SdlPanelPainter::measure(const std::string& value)
 	_widths.emplace(value, static_cast<float>(w));
 	return static_cast<float>(w);
 }
+#endif
 
 SDL_Texture* SdlPanelPainter::disc(int radius, int thick)
 {
@@ -228,6 +283,18 @@ void SdlPanelPainter::round(const Rect& r, float radius, SDL_Color c, float thic
 
 void SdlPanelPainter::write(const std::string& value, float x, float y, SDL_Color c)
 {
+#if defined(SDL_PLATFORM_IOS)
+	auto* t = picture(value);
+	if (!t)
+		return;
+	std::ignore = SDL_SetTextureColorMod(t, c.r, c.g, c.b);
+	std::ignore = SDL_SetTextureAlphaMod(t, c.a);
+	const auto w = static_cast<float>(t->w);
+	const auto h = static_cast<float>(t->h);
+	const SDL_FRect to = { std::round(x), std::round(y + (((lineHeight * _scale) - h) / 2.0F)), w,
+		                   h };
+	std::ignore = SDL_RenderTexture(_renderer, t, nullptr, &to);
+#else
 	auto* t = text(value);
 	if (!t)
 		return;
@@ -236,6 +303,7 @@ void SdlPanelPainter::write(const std::string& value, float x, float y, SDL_Colo
 	/* whole pixels: text between two of them blurs */
 	std::ignore = TTF_DrawRendererText(t, std::round(x),
 	                                   std::round(y + (((lineHeight * _scale) - high) / 2.0F)));
+#endif
 }
 
 void SdlPanelPainter::drawButton(const sdl::panel::Panel& panel, const Colours& colours)
@@ -268,6 +336,45 @@ void SdlPanelPainter::drawButton(const sdl::panel::Panel& panel, const Colours& 
 		round({ r.x + r.w - dot, r.y, dot, dot }, dot / 2.0F, colours.recording);
 	if (panel.filming())
 		round({ r.x + r.w - dot, r.y + r.h - dot, dot, dot }, dot / 2.0F, colours.filming);
+}
+
+/* a keyboard: its edge, two rows of keys, the space bar; blue while the on-screen one is shown */
+void SdlPanelPainter::drawKeyboard(const sdl::panel::Panel& panel, const Colours& colours)
+{
+	const auto r = panel.keyboardButton();
+	if (r.w <= 0.0F)
+		return;
+	const auto dim = [&](SDL_Color c)
+	{
+		if (panel.faded())
+			c.a = static_cast<Uint8>(c.a / 3);
+		return c;
+	};
+	const float radius = r.w / 2.0F;
+	round(r, radius, dim(panel.state().keyboard ? colours.chosen : colours.back));
+	round(r, radius, dim(colours.edge), 1.5F * _scale);
+
+	const float unit = r.w / 44.0F;
+	const float w = std::round(24.0F * unit);
+	const float h = std::round(16.0F * unit);
+	const Rect body = { std::round(r.x + ((r.w - w) / 2.0F)), std::round(r.y + ((r.h - h) / 2.0F)),
+		                w, h };
+	const auto c = dim(colours.text);
+	round(body, 3.0F * unit, c, 1.5F * unit);
+	std::ignore = SDL_SetRenderDrawColor(_renderer, c.r, c.g, c.b, c.a);
+	const float key = std::max(1.0F, std::round(2.0F * unit));
+	const auto put = [&](float x, float y, float wide)
+	{
+		const SDL_FRect at = { std::round(body.x + (x * unit)), std::round(body.y + (y * unit)),
+			                   wide, key };
+		std::ignore = SDL_RenderFillRect(_renderer, &at);
+	};
+	for (const float row : { 4.0F, 7.5F })
+	{
+		for (int i = 0; i < 5; i++)
+			put(4.0F + (3.5F * static_cast<float>(i)), row, key);
+	}
+	put(7.5F, 11.0F, std::round(9.0F * unit));
 }
 
 void SdlPanelPainter::drawCells(const sdl::panel::Panel& panel, const Colours& colours)
@@ -366,6 +473,9 @@ void SdlPanelPainter::logPlaces(const sdl::panel::Panel& panel)
 	                  (panel.hidden() ? "" : middle(panel.button())) +
 	                  (panel.recording() ? " recording" : "") +
 	                  (panel.filming() ? " filming" : "") + "\n";
+	if (panel.keyboardButton().w > 0.0F)
+		now += "keyboard button at " + middle(panel.keyboardButton()) +
+		       (panel.state().keyboard ? " on" : "") + "\n";
 	auto cells = panel.cells();
 	cells.insert(cells.end(), panel.noteCells().begin(), panel.noteCells().end());
 	for (const auto& cell : cells)
@@ -407,7 +517,10 @@ void SdlPanelPainter::draw(sdl::panel::Panel& panel, const sdl::panel::Frame& fr
 	std::ignore = SDL_GetRenderDrawColor(_renderer, &r, &g, &b, &a);
 	std::ignore = SDL_SetRenderDrawBlendMode(_renderer, SDL_BLENDMODE_BLEND);
 	if (!panel.hidden())
+	{
 		drawButton(panel, colours);
+		drawKeyboard(panel, colours);
+	}
 	drawNote(panel, colours);
 	if (panel.open())
 		drawCells(panel, colours);

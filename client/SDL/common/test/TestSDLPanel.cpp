@@ -869,6 +869,156 @@ static int checkPhone()
 	return 0;
 }
 
+/* a finger down, moved, lifted */
+static Panel::Result slide(Panel& panel, float x, float fromY, float toY, uint64_t now)
+{
+	std::ignore = panel.press(x, fromY, now);
+	std::ignore = panel.motion(x, toY, now);
+	return panel.release(x, toY, now);
+}
+
+static Panel::Result tap(Panel& panel, const Rect& r, uint64_t now)
+{
+	std::ignore = panel.press(midX(r), midY(r), now);
+	return panel.release(midX(r), midY(r), now);
+}
+
+/* the button for the on-screen keyboard: only without a real one, always above it */
+static int checkKeyboardButton()
+{
+	Panel desk;
+	lay(desk);
+	CHECK(desk.keyboardButton().w == 0.0F);
+
+	Panel panel;
+	lay(panel, twoScreens(), 390.0F, 844.0F, 1.0F, true);
+	const auto first = panel.button();
+	const auto second = panel.keyboardButton();
+	CHECK((second.w == 44.0F) && (second.x == first.x) && (second.y >= first.y + first.h));
+	CHECK(panel.covers(midX(second), midY(second)));
+	auto r = tap(panel, second, 1);
+	CHECK(r.taken && (r.action == Action::Keyboard) && !panel.open());
+	/* dragged by it, they move together and nothing is pressed */
+	r = slide(panel, midX(second), midY(second), midY(second) + 200.0F, 2);
+	CHECK(r.taken && (r.action == Action::None) && (r.change == Change::Place));
+	lay(panel, twoScreens(), 390.0F, 844.0F, 1.0F, true);
+	CHECK(std::fabs(panel.button().y - (first.y + 200.0F)) <= 1.0F);
+	/* one that the system took does nothing */
+	std::ignore = panel.press(midX(panel.button()), midY(panel.button()), 3);
+	CHECK((panel.release(-1.0F, -1.0F, 3).action == Action::None) && !panel.open());
+
+	auto typing = twoScreens();
+	typing.typing = true;
+	lay(panel, typing, 390.0F, 844.0F, 1.0F, true);
+	CHECK((panel.keyboardButton().w == 0.0F) && !panel.covers(midX(second), midY(second)));
+
+	/* the keyboard is there: both stand above it, upright and lying down */
+	auto shown = twoScreens();
+	shown.keyboard = true;
+	for (const auto& [w, h, covered] :
+	     { std::make_tuple(390.0F, 844.0F, 380.0F), std::make_tuple(844.0F, 390.0F, 240.0F) })
+	{
+		shown.covered = covered;
+		for (const uint32_t height : { 0U, 250U, 1000U })
+		{
+			Panel at(Kept{ Side::Right, height, false });
+			lay(at, shown, w, h, 1.0F, true);
+			CHECK(at.button().y >= 0.0F);
+			CHECK(at.keyboardButton().y + 44.0F <= h - covered);
+		}
+	}
+	return 0;
+}
+
+/* on a phone the open panel never covers what closes it, and a finger scrolls it */
+static int checkFingers()
+{
+	bool scrolled = false;
+	for (const auto& [w, h] : { std::make_pair(390.0F, 844.0F), std::make_pair(844.0F, 390.0F) })
+	{
+		for (const uint32_t height : { 0U, 250U, 500U, 700U, 1000U })
+		{
+			Panel panel(Kept{ Side::Right, height, false });
+			panel.toggle(0);
+			auto state = twoScreens();
+			state.files = true;
+			state.lenses = { "Back", "Front" };
+			state.lens = 1;
+			const auto again = [&]() { lay(panel, state, w, h, 1.0F, true); };
+			again();
+			const auto box = panel.box();
+			CHECK((box.y >= 0.0F) && (box.y + box.h <= h) && (box.h >= 120.0F));
+			for (const auto& b : { panel.button(), panel.keyboardButton() })
+				CHECK((b.x >= box.x + box.w) || (b.x + b.w <= box.x) || (b.y >= box.y + box.h) ||
+				      (b.y + b.h <= box.y));
+
+			/* from a row: it scrolls, the row is not pressed */
+			const auto leave = panel.cells().at(0).rect;
+			CHECK(panel.cells().at(0).action == Action::Keyboard);
+			auto r = slide(panel, midX(leave), midY(leave), midY(leave) - 60.0F, 1);
+			CHECK(r.taken && (r.action == Action::None) && panel.open());
+			again();
+			/* as far as the finger went, nothing when all of it is seen */
+			const float moved = leave.y - panel.cells().at(0).rect.y;
+			const bool more = panel.scrollMark().h > 0.0F;
+			CHECK((moved > 0.0F) == more);
+			CHECK((moved >= 0.0F) && (moved <= 60.0F));
+			scrolled = scrolled || (moved == 60.0F);
+			/* to the end: the last row can be reached, no further */
+			r = slide(panel, box.x + 30.0F, box.y + 10.0F, box.y - 5000.0F, 2);
+			again();
+			const auto& last = panel.cells().back().rect;
+			CHECK((last.y + last.h <= box.y + box.h) && (last.y + last.h > box.y + box.h - 30.0F));
+			/* the button closes it */
+			std::ignore = tap(panel, panel.button(), 3);
+			CHECK(!panel.open());
+		}
+	}
+
+	CHECK(scrolled);
+
+	/* what a tap does; the panel makes way for what needs the picture */
+	Panel panel;
+	auto state = twoScreens();
+	state.files = true;
+	state.lenses = { "Back", "Front" };
+	state.lens = 1;
+	const auto press = [&](Action action, uint32_t value)
+	{
+		if (!panel.open())
+			panel.toggle(0);
+		lay(panel, state, 800.0F, 2000.0F, 1.0F, true);
+		for (const auto& cell : panel.cells())
+		{
+			if ((cell.action == action) && (cell.value == value))
+				return tap(panel, cell.rect, 1);
+		}
+		return Panel::Result{};
+	};
+	for (const auto action : { Action::Keyboard, Action::Finger, Action::Files })
+		CHECK((press(action, 0).action == action) && !panel.open());
+	auto r = press(Action::Lens, 0);
+	CHECK((r.action == Action::Lens) && (r.value == 0) && panel.open());
+	CHECK(press(Action::Lens, 1).action == Action::None); /* it is so already */
+	/* between the two views neither is on, and both can be picked */
+	state.fit = false;
+	state.between = true;
+	CHECK(press(Action::View, 0).action == Action::View);
+	CHECK(press(Action::View, 1).action == Action::View);
+	state.fit = true;
+	state.between = false;
+	state.canActual = false;
+	CHECK(press(Action::View, 0).action == Action::None);
+	/* files are being copied: said before the second press ends the session */
+	state.copying = true;
+	CHECK(press(Action::Disconnect, 0).action == Action::None);
+	lay(panel, state, 800.0F, 2000.0F, 1.0F, true);
+	const auto* asks = find(panel, Action::Disconnect);
+	CHECK(asks && asks->danger && (textOf(*asks).rfind("Files are still being copied.", 0) == 0));
+	CHECK(press(Action::Disconnect, 0).action == Action::Disconnect);
+	return 0;
+}
+
 static int checkKept()
 {
 	using sdl::panel::fromText;
@@ -915,6 +1065,8 @@ static int checkWords()
 {
 	using sdl::panel::panelWord;
 	for (const char* english : { "Keyboard",
+	                             "Files",
+	                             "Files are still being copied. Press again to disconnect",
 	                             "Touch",
 	                             "Pointer",
 	                             "Full screen",
@@ -987,7 +1139,7 @@ int TestSDLPanel(int argc, char* argv[])
 	for (const auto check :
 	     { checkButtonPlace, checkFades, checkDrag, checkRows, checkDevices, checkCodecs,
 	       checkCameras, checkUsb, checkEject, checkPresses, checkHideAndSide, checkKeys, checkFits,
-	       checkScroll, checkPhone, checkKept, checkWords })
+	       checkScroll, checkPhone, checkKeyboardButton, checkFingers, checkKept, checkWords })
 	{
 		if (const int rc = check())
 			return rc;

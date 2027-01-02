@@ -21,11 +21,15 @@
 #include <string>
 #include <utility>
 
+#include <freerdp/channels/rdpecam.h>
 #include <freerdp/client/codec.h>
 #include <freerdp/metrics.h>
 
 #include "sdl_context.hpp"
 #include "sdl_utils.hpp"
+#if defined(SDL_PLATFORM_IOS)
+#include "sdl_ios.hpp"
+#endif
 
 /* The part of SdlContext that runs the round button and its panel (sdl_panel_model.hpp): one for
  * the whole client, in the window the pointer is in. Its actions are the top bar's. */
@@ -43,7 +47,7 @@ void SdlContext::panelCreate()
 	{
 		const bool key = !_input.panelKeyName().empty();
 		_panel = std::make_unique<Panel>(sdl::panel::startWith({}, _topBarOption, key),
-		                                 _topBarMode == TopBarMode::Pinned);
+		                                 _topBarOption && _topBarOption->pinned);
 		_panelSession = _sessions;
 		std::ignore = _panel->wake(SDL_GetTicks());
 	}
@@ -62,17 +66,22 @@ bool SdlContext::panelState()
 	state.watchOnly = freerdp_settings_get_bool(settings, FreeRDP_SuspendInput);
 	state.fit = _partShown || (_view == sdl::hidpi::View::Fit);
 	state.statistics = _overlay.visible();
-	auto& usb = _devices.usb();
-	state.usbState = usb.state();
-	state.usb = state.usbState == sdl::panel::Usb::Unlisted;
-	state.usbClosed = usb.closed();
-	for (auto& row : usb.rows())
+	if (sdl::panel::switchesDevices)
 	{
-		state.usbDevices.push_back({ std::move(row.name), row.here, row.on, row.disk });
+		auto& usb = _devices.usb();
+		state.usbState = usb.state();
+		state.usb = state.usbState == sdl::panel::Usb::Unlisted;
+		state.usbClosed = usb.closed();
+		for (auto& row : usb.rows())
+		{
+			state.usbDevices.push_back({ std::move(row.name), row.here, row.on, row.disk });
+		}
+		state.cameras = _devices.cameras();
+		state.sound = _devices.state(SdlDevices::Kind::Sound);
+		state.microphone = _devices.state(SdlDevices::Kind::Microphone);
 	}
-	state.cameras = _devices.cameras();
-	state.sound = _devices.state(SdlDevices::Kind::Sound);
-	state.microphone = _devices.state(SdlDevices::Kind::Microphone);
+	else
+		state.usbState = sdl::panel::Usb::None;
 	state.codecs = panelCodecs(info);
 	state.live = sdl::topbar::shortPair(info.live);
 	state.key = _input.panelKeyName();
@@ -95,7 +104,40 @@ bool SdlContext::panelState()
 	state.allScreens = own ? (picked == 0)
 	                       : std::all_of(info.screens.begin(), info.screens.end(),
 	                                     [](const auto& screen) { return screen.shared; });
+	if (sdl::hidpi::onMobile)
+		panelPhone(state);
 	return _panel->setState(std::move(state));
+}
+
+/* what only a phone or a tablet has, or does in its own way */
+void SdlContext::panelPhone(sdl::panel::State& state)
+{
+	const auto fingers = fingerView();
+	state.fit = fingers.fit;
+	state.between = !fingers.fit && !fingers.actual;
+	state.canActual = fingers.canActual;
+	state.canView = true;
+	state.pointer = _finger == sdl::view::Finger::Pointer;
+	state.typing = SDL_HasKeyboard();
+	state.covered = static_cast<float>(_keyboardPoints);
+	if (auto* host = topBarHost())
+		state.keyboard = SDL_TextInputActive(host->window());
+	state.camera = freerdp_dynamic_channel_collection_find(context()->settings,
+	                                                       RDPECAM_CHANNEL_NAME) != nullptr;
+#if defined(SDL_PLATFORM_IOS)
+	state.files = sdl::ios::filesState() != sdl::ios::FilesState::Hidden;
+	state.copying = sdl::ios::filesBusy();
+	if (state.camera)
+	{
+		const auto now = sdl::ios::cameraLens();
+		for (const auto& lens : sdl::ios::cameraLenses())
+		{
+			if (lens.id == now)
+				state.lens = static_cast<uint32_t>(state.lenses.size());
+			state.lenses.push_back(lens.name);
+		}
+	}
+#endif
 }
 
 /* the codec part, and the line when a choice was not done or did not last */
@@ -271,6 +313,20 @@ bool SdlContext::panelSettle(const Panel::Result& result)
 			break;
 		case Action::View:
 			click.action = sdl::topbar::Action::View;
+			click.fit = result.value == 1;
+			break;
+		case Action::Keyboard:
+			click.action = sdl::topbar::Action::Keyboard;
+			break;
+		case Action::Finger:
+			click.action = sdl::topbar::Action::Finger;
+			break;
+		case Action::Files:
+			click.action = sdl::topbar::Action::Files;
+			break;
+		case Action::Lens:
+			click.action = sdl::topbar::Action::Lens;
+			click.screen = result.value;
 			break;
 		case Action::Statistics:
 			click.action = sdl::topbar::Action::Info;
@@ -434,7 +490,8 @@ bool SdlContext::panelFinger(const SDL_TouchFingerEvent& ev, float x, float y)
 		_topBarFingers.erase(ev.fingerID);
 		if (_topBarFingers.empty())
 		{
-			rc = panelSettle(_panel->release(x, y, now));
+			const bool lifted = ev.type == SDL_EVENT_FINGER_UP;
+			rc = panelSettle(_panel->release(lifted ? x : -1.0F, lifted ? y : -1.0F, now));
 			/* a finger does not stay near it */
 			panelLeave();
 		}

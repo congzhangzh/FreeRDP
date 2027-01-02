@@ -801,6 +801,7 @@ class SdlContext
 	void panelCreate();
 	/** @return true when it says something else than before */
 	bool panelState();
+	void panelPhone(sdl::panel::State& state);
 	[[nodiscard]] std::optional<sdl::panel::Codecs> panelCodecs(const SdlOverlay::BarInfo& info);
 	void panelCodec(sdl::panel::Action row, uint32_t value);
 	void panelKeep();
@@ -907,6 +908,14 @@ class SdlContext
 	[[nodiscard]] bool topBarRun(const sdl::topbar::TopBar::Click& click);
 	void topBarClick(const sdl::topbar::TopBar::Click& click);
 	[[nodiscard]] bool viewPhone(bool fit);
+	/** How the fingers left the picture on a phone */
+	struct FingerView
+	{
+		bool fit = true;
+		bool actual = false;    /**< a pixel of the session for each of the phone's */
+		bool canActual = false; /**< that is larger than fit */
+	};
+	[[nodiscard]] FingerView fingerView();
 	[[nodiscard]] bool sendCtrlAltDel();
 	std::vector<rdpPointer*> _valid_pointers;
 	bool _credentialsRead = false;

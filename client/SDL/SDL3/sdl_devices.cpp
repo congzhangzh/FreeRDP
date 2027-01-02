@@ -66,7 +66,7 @@ bool SdlDevices::load(freerdp* instance)
 {
 	WINPR_ASSERT(instance);
 	auto* settings = instance->context->settings;
-	if (!sdl::panel::replacesTopBar ||
+	if (!sdl::panel::switchesDevices ||
 	    freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode) ||
 	    freerdp_settings_get_bool(settings, FreeRDP_AuthenticationOnly))
 		return freerdp_client_load_channels(instance);
@@ -153,7 +153,7 @@ bool SdlDevices::microphoneFailed()
 
 void SdlDevices::connected(const char* name, void* iface)
 {
-	if (!sdl::panel::replacesTopBar || !_known || !name || !iface)
+	if (!sdl::panel::switchesDevices || !_known || !name || !iface)
 		return;
 	if (strcmp(name, RDPECAM_CONTROL_DVC_CHANNEL_NAME) == 0)
 	{

@@ -34,6 +34,7 @@ namespace sdl::panel
 		constexpr float buttonSize = 36.0F;
 		constexpr float buttonTouch = 44.0F;
 		constexpr float edgeGap = 6.0F;
+		constexpr float buttonGap = 10.0F;
 		constexpr float cornerFree = 60.0F; /**< a remote window's own buttons are there */
 		constexpr float nearby = 60.0F;
 		constexpr float dragFrom = 6.0F;
@@ -79,6 +80,11 @@ namespace sdl::panel
 				  { "请先在远程计算机上弹出 {device}，然后再按一次",
 				    "先にリモートコンピューターで {device} を取り出してから、もう一度押す",
 				    "Éjectez d'abord {device} sur l'ordinateur distant, puis appuyez encore" } },
+				{ "Files", { "文件", "ファイル", "Fichiers" } },
+				{ "Files are still being copied. Press again to disconnect",
+				  { "文件仍在复制。再按一次断开连接",
+				    "ファイルをコピー中です。切断するにはもう一度押す",
+				    "Des fichiers sont en cours de copie. Appuyez encore pour déconnecter" } },
 				{ "You can only watch in this connection.",
 				  { "此连接只能观看。", "この接続では見ることしかできません。",
 				    "Cette connexion permet seulement de regarder." } },
@@ -372,7 +378,8 @@ namespace sdl::panel
 		{
 			return std::tie(s.lang, s.fullscreen, s.watchOnly, s.allScreens, s.fit, s.canView,
 			                s.live, s.statistics, s.usb, s.usbState, s.usbClosed, s.camera, s.key,
-			                s.keyboard, s.pointer);
+			                s.keyboard, s.pointer, s.between, s.canActual, s.typing, s.covered,
+			                s.files, s.copying, s.lenses, s.lens);
 		};
 		const auto sameDevice = [](const std::optional<Device>& a, const std::optional<Device>& b)
 		{
@@ -453,15 +460,26 @@ namespace sdl::panel
 	{
 		const float size = points(_frame.touch ? buttonTouch : buttonSize);
 		const float free = points(cornerFree);
+		const bool keyboard = _frame.touch && !_state.typing;
+		const float all = keyboard ? ((2.0F * size) + points(buttonGap)) : size;
 		const float least = _frame.top + free;
-		const float most = _frame.height - _frame.bottom - free - size;
+		const float most = _frame.height - low() - free - all;
 		float y = (_frame.height * static_cast<float>(_kept.height) / 1000.0F) - (size / 2.0F);
 		/* a window too low for free corners: the middle */
-		y = (most < least) ? ((_frame.height - size) / 2.0F) : std::clamp(y, least, most);
+		y = (most < least) ? ((_frame.top + _frame.height - low() - all) / 2.0F)
+		                   : std::clamp(y, least, most);
 		const float x = (_kept.side == Side::Left)
 		                    ? (_frame.left + points(edgeGap))
 		                    : (_frame.width - _frame.right - points(edgeGap) - size);
 		_button = { std::round(x), std::round(y), size, size };
+		_keyboard = {};
+		if (keyboard)
+			_keyboard = { _button.x, _button.y + size + points(buttonGap), size, size };
+	}
+
+	float Panel::low() const
+	{
+		return std::max(_frame.bottom, points(_state.covered));
 	}
 
 	void Panel::placeNote(const Measure& measure)
@@ -492,11 +510,11 @@ namespace sdl::panel
 		const float high = h + row + between;
 		const float x = (_kept.side == Side::Left) ? (_button.x + _button.w + between)
 		                                           : (_button.x - between - room);
-		_noteRect = { std::clamp(x, _frame.left,
-			                     std::max(_frame.left, _frame.width - _frame.right - room)),
-			          std::clamp(_button.y, _frame.top,
-			                     std::max(_frame.top, _frame.height - _frame.bottom - high)),
-			          room, high };
+		_noteRect = {
+			std::clamp(x, _frame.left, std::max(_frame.left, _frame.width - _frame.right - room)),
+			std::clamp(_button.y, _frame.top, std::max(_frame.top, _frame.height - low() - high)),
+			room, high
+		};
 		const float part = std::floor((room - (3.0F * between)) / 2.0F);
 		float at = _noteRect.x + between;
 		const auto [yes, place] = *_noteAsks;
@@ -644,6 +662,10 @@ namespace sdl::panel
 			                 panelWord("Keyboard", lang));
 			top.emplace_back(pressed(Action::Finger),
 			                 panelWord(_state.pointer ? "Pointer" : "Touch", lang));
+			pairOf(top);
+			top.clear();
+			if (_state.files)
+				top.emplace_back(pressed(Action::Files), panelWord("Files", lang));
 		}
 		else
 			top.emplace_back(pressed(Action::Fullscreen),
@@ -656,7 +678,8 @@ namespace sdl::panel
 		leave.danger = _asked == Id{ Action::Disconnect, 0 };
 		std::string text = "Disconnect";
 		if (leave.danger)
-			text = disks().empty()
+			text = _state.copying ? "Files are still being copied. Press again to disconnect"
+			       : disks().empty()
 			           ? "Disconnect? Press again"
 			           : "Disconnect? Eject {device} on the remote computer first, or press again";
 		whole(std::move(leave), with(panelWord(text, lang), "{device}", disks()));
@@ -676,7 +699,8 @@ namespace sdl::panel
 		}
 		choices("Picture",
 		        { { pressed(Action::View, 1, _state.fit, _state.canView), panelWord("Fit", lang) },
-		          { pressed(Action::View, 0, !_state.fit, _state.canView),
+		          { pressed(Action::View, 0, !_state.fit && !_state.between,
+		                    _state.canView && (_state.canActual || !_state.fit)),
 		            panelWord("Actual size", lang) } });
 
 		heading("Connection");
@@ -782,7 +806,14 @@ namespace sdl::panel
 			cell.state = onOff(what.on);
 			whole(std::move(cell), what.name);
 		}
-		if (!camera)
+		if (!camera && (_state.lenses.size() > 1))
+		{
+			std::vector<Choice> list;
+			for (uint32_t i = 0; i < _state.lenses.size(); i++)
+				list.emplace_back(pressed(Action::Lens, i, _state.lens == i), _state.lenses.at(i));
+			choices("Camera", list);
+		}
+		else if (!camera)
 			words(named(panelWord("Camera", lang), onOff(_state.camera), lang));
 
 		heading("This button");
@@ -797,15 +828,23 @@ namespace sdl::panel
 			hide.state = onOff(_kept.hidden);
 			whole(std::move(hide), panelWord("Hide the button", lang));
 		}
-		words(with(panelWord("Key: {key}", lang), "{key}",
-		           _state.key.empty() ? panelWord("Off", lang) : _state.key));
+		if (!_frame.touch || _state.typing)
+			words(with(panelWord("Key: {key}", lang), "{key}",
+			           _state.key.empty() ? panelWord("Off", lang) : _state.key));
 
 		_content = y - between + points(pad);
-		const float highest =
-		    std::max(0.0F, _frame.height - _frame.top - _frame.bottom - (2.0F * margin));
+		float highest = std::max(0.0F, _frame.height - _frame.top - low() - (2.0F * margin));
+		/* as wide as the window: on the larger side of the buttons, which stay free, as nothing
+		 * else would close it */
+		const float last =
+		    (_keyboard.h > 0.0F) ? (_keyboard.y + _keyboard.h) : (_button.y + _button.h);
+		const float over = _button.y - margin - _frame.top;
+		const float under = _frame.height - low() - last - margin;
+		if (sheet)
+			highest = std::max({ 0.0F, over, under });
 		const float h = std::min(_content, highest);
 		if (sheet)
-			_box = { _frame.left, _frame.height - _frame.bottom - h, w, h };
+			_box = { _frame.left, (over > under) ? _frame.top : (_frame.height - low() - h), w, h };
 		else
 		{
 			const float x = (_kept.side == Side::Left) ? (_button.x + _button.w + margin)
@@ -843,6 +882,14 @@ namespace sdl::panel
 		return std::hypot(x - (_button.x + r), y - (_button.y + r)) <= r;
 	}
 
+	bool Panel::onKeyboard(float x, float y) const
+	{
+		if (_kept.hidden || (_keyboard.w <= 0.0F))
+			return false;
+		const float r = _keyboard.w / 2.0F;
+		return std::hypot(x - (_keyboard.x + r), y - (_keyboard.y + r)) <= r;
+	}
+
 	bool Panel::nearButton(float x, float y) const
 	{
 		const float r = _button.w / 2.0F;
@@ -852,7 +899,8 @@ namespace sdl::panel
 
 	bool Panel::covers(float x, float y) const
 	{
-		return _open || _grip || onButton(x, y) || (_noteAsks && _noteRect.contains(x, y));
+		return _open || _grip || onButton(x, y) || onKeyboard(x, y) ||
+		       (_noteAsks && _noteRect.contains(x, y));
 	}
 
 	std::optional<size_t> Panel::hit(float x, float y) const
@@ -897,6 +945,7 @@ namespace sdl::panel
 		if (!_open)
 			return;
 		_open = false;
+		_hold.reset();
 		_askedAt.reset();
 		_asked.reset();
 		_focus.reset();
@@ -945,10 +994,14 @@ namespace sdl::panel
 				break;
 			case Action::Fullscreen:
 			case Action::CtrlAltDel:
+			case Action::Keyboard: /* to type, and to see where */
+			case Action::Finger:
+			case Action::Files:
 				close(now);
 				break;
 			case Action::Screen:
 			case Action::View:
+			case Action::Lens:
 			case Action::Codec:
 			case Action::Colour:
 			case Action::Depth:
@@ -979,9 +1032,9 @@ namespace sdl::panel
 	Panel::Result Panel::press(float x, float y, uint64_t now)
 	{
 		Result result;
-		if (onButton(x, y))
+		if (const bool keyboard = onKeyboard(x, y); keyboard || onButton(x, y))
 		{
-			_grip = Grip{ x, y, false };
+			_grip = Grip{ x, y, false, keyboard };
 			result.taken = true;
 			result.redraw = faded();
 			bright(now);
@@ -1015,11 +1068,31 @@ namespace sdl::panel
 		}
 		result.taken = true;
 		const auto index = hit(x, y);
+		if (_frame.touch)
+		{
+			_hold = Hold{ x, y, _scroll, false, std::nullopt };
+			if (index)
+				_hold->row = Id{ _cells.at(*index).action, _cells.at(*index).value };
+			_hover = index;
+			result.redraw = index.has_value();
+			return result;
+		}
 		if (!index)
 			return result;
 		const Cell cell = _cells.at(*index);
 		_focus.reset();
 		return run(cell, now);
+	}
+
+	/* a finger in the open panel went far enough to scroll it, or is still a press */
+	bool Panel::scrolls(float x, float y)
+	{
+		if (!_hold->drag && (std::hypot(x - _hold->x, y - _hold->y) <= points(dragFrom)))
+			return false;
+		_hold->drag = true;
+		_hover.reset();
+		_scroll = std::clamp(_hold->scroll + _hold->y - y, 0.0F, std::max(0.0F, _content - _box.h));
+		return true;
 	}
 
 	Panel::Result Panel::motion(float x, float y, uint64_t now)
@@ -1035,13 +1108,20 @@ namespace sdl::panel
 			{
 				_kept.side = (x < _frame.width / 2.0F) ? Side::Left : Side::Right;
 				/* kept where it can stand, not where the pointer went */
+				const float middle = _grip->keyboard ? (y - (_keyboard.y - _button.y)) : y;
 				_kept.height = static_cast<uint32_t>(
-				    std::lround(std::clamp(y / _frame.height, 0.0F, 1.0F) * 1000.0F));
+				    std::lround(std::clamp(middle / _frame.height, 0.0F, 1.0F) * 1000.0F));
 				placeButton();
 				_kept.height = static_cast<uint32_t>(
 				    std::lround((_button.y + (_button.h / 2.0F)) / _frame.height * 1000.0F));
 				result.redraw = true;
 			}
+			return result;
+		}
+		if (_hold)
+		{
+			result.taken = true;
+			result.redraw = scrolls(x, y);
 			return result;
 		}
 		const bool close = nearButton(x, y);
@@ -1055,12 +1135,27 @@ namespace sdl::panel
 		return result;
 	}
 
-	Panel::Result Panel::release(float /* x */, float /* y */, uint64_t now)
+	Panel::Result Panel::release(float x, float y, uint64_t now)
 	{
 		Result result;
+		if (const auto hold = std::exchange(_hold, std::nullopt))
+		{
+			result.taken = true;
+			result.redraw = true;
+			_hover.reset();
+			const auto index = hit(x, y);
+			if (hold->drag || !index ||
+			    (Id{ _cells.at(*index).action, _cells.at(*index).value } != hold->row))
+				return result;
+			_focus.reset();
+			return run(Cell(_cells.at(*index)), now);
+		}
 		if (!_grip)
 			return result;
 		const bool drag = _grip->drag;
+		const bool keyboard = _grip->keyboard;
+		/* a finger that the system took (it slid over the app's edge) presses nothing */
+		const bool lost = _frame.touch && !drag && !onButton(x, y) && !onKeyboard(x, y);
 		_grip.reset();
 		bright(now);
 		result.taken = true;
@@ -1068,6 +1163,14 @@ namespace sdl::panel
 		if (drag)
 		{
 			result.change = Change::Place;
+			return result;
+		}
+		if (lost)
+			return result;
+		if (keyboard)
+		{
+			close(now);
+			result.action = Action::Keyboard;
 			return result;
 		}
 		if (_open)
@@ -1295,6 +1398,11 @@ namespace sdl::panel
 	Rect Panel::button() const
 	{
 		return _button;
+	}
+
+	Rect Panel::keyboardButton() const
+	{
+		return _keyboard;
 	}
 
 	Rect Panel::box() const

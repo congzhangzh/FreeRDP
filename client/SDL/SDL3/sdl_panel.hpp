@@ -56,7 +56,12 @@ class SdlPanelPainter
 	static const Colours colours;
 
 	[[nodiscard]] bool ready(float scale);
+#if defined(SDL_PLATFORM_IOS)
+	/** A line in the system's font, which has every language's letters */
+	[[nodiscard]] SDL_Texture* picture(const std::string& value);
+#else
 	[[nodiscard]] TTF_Text* text(const std::string& value);
+#endif
 	[[nodiscard]] float measure(const std::string& value);
 	void clear();
 	/** A white disc of a radius, or a ring as thick as given, with smooth edges */
@@ -64,6 +69,7 @@ class SdlPanelPainter
 	void round(const sdl::panel::Rect& r, float radius, SDL_Color c, float thick = 0.0F);
 	void write(const std::string& value, float x, float y, SDL_Color c);
 	void drawButton(const sdl::panel::Panel& panel, const Colours& colours);
+	void drawKeyboard(const sdl::panel::Panel& panel, const Colours& colours);
 	void drawCells(const sdl::panel::Panel& panel, const Colours& colours);
 	void drawNote(const sdl::panel::Panel& panel, const Colours& colours);
 	void logPlaces(const sdl::panel::Panel& panel);
@@ -72,7 +78,11 @@ class SdlPanelPainter
 	TTF_TextEngine* _engine = nullptr;
 	TTF_Font* _font = nullptr;
 	float _scale = 0.0F;
+#if defined(SDL_PLATFORM_IOS)
+	std::unordered_map<std::string, SDL_Texture*> _texts;
+#else
 	std::unordered_map<std::string, TTF_Text*> _texts;
+#endif
 	std::unordered_map<std::string, float> _widths;
 	std::map<std::pair<int, int>, SDL_Texture*> _discs;
 	std::string _logged;

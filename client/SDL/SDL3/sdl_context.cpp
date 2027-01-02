@@ -1004,6 +1004,9 @@ bool SdlContext::createWindows()
 	{
 		if (!_rail.enabled() && !_windows.empty())
 		{
+#if defined(SDL_PLATFORM_IOS)
+			_barLang = sdl::shell::langOf(sdl::ios::language());
+#endif
 			panelCreate();
 			if (sdl::panel::showsLost)
 				lostCreate();
@@ -3086,6 +3089,9 @@ bool SdlContext::keyboardCovers(int points)
 	_keyboardPoints = points;
 	if (!window)
 		return true;
+	/* the round buttons stand above it */
+	if (_panel)
+		topBarRedraw();
 	coverView(*window);
 	if (!flushZoom())
 		return false;
@@ -3100,6 +3106,8 @@ bool SdlContext::keyboardCovers(int points)
 bool SdlContext::keyboardAdded()
 {
 	auto* window = overlayWindow();
+	if (_panel && sdl::hidpi::onMobile)
+		topBarRedraw();
 	if (!sdl::hidpi::onMobile || !window || !SDL_TextInputActive(window->window()))
 		return true;
 	WLog_Print(_log, WLOG_INFO, "keyboard: a hardware keyboard is here");
@@ -3326,21 +3334,32 @@ void SdlContext::topBarState()
 	}
 #endif
 	if (auto* host = topBarHost())
-	{
 		state.keyboard = SDL_TextInputActive(host->window());
-		const auto gdi = context()->gdi;
-		if (state.touch && gdi)
-		{
-			const auto size =
-			    viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height)).size;
-			const auto whole = wholeFit(*host, size);
-			const auto now = _zoom.apply(whole, size, fitSize(*host));
-			state.fit = !_zoom.enlarged(whole, size);
-			state.actual = !state.fit && (std::fabs(now.scaleX - 1.0F) < 0.01F);
-			state.canActual = whole.scaleX < 0.99F;
-		}
+	if (state.touch)
+	{
+		const auto fingers = fingerView();
+		state.fit = fingers.fit;
+		state.actual = fingers.actual;
+		state.canActual = fingers.canActual;
 	}
 	_topBar->setState(std::move(state));
+}
+
+SdlContext::FingerView SdlContext::fingerView()
+{
+	FingerView view;
+	auto* host = topBarHost();
+	const auto gdi = context()->gdi;
+	if (!host || !gdi)
+		return view;
+	const auto size =
+	    viewPart(static_cast<int32_t>(gdi->width), static_cast<int32_t>(gdi->height)).size;
+	const auto whole = wholeFit(*host, size);
+	const auto now = _zoom.apply(whole, size, fitSize(*host));
+	view.fit = !_zoom.enlarged(whole, size);
+	view.actual = !view.fit && (std::fabs(now.scaleX - 1.0F) < 0.01F);
+	view.canActual = whole.scaleX < 0.99F;
+	return view;
 }
 
 void SdlContext::topBarRedraw()
@@ -3645,7 +3664,7 @@ bool SdlContext::topBarRun(const sdl::topbar::TopBar::Click& click)
 	{
 		case Action::View:
 			WLog_Print(_log, WLOG_INFO, "top bar: view");
-			return (_topBar && _topBar->touch()) ? viewPhone(click.fit) : toggleView();
+			return sdl::hidpi::onMobile ? viewPhone(click.fit) : toggleView();
 		case Action::Info:
 			WLog_Print(_log, WLOG_INFO, "top bar: info");
 			if (!toggleOverlay())
@@ -5017,6 +5036,8 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
 			return letGo();
 		case SDL_EVENT_MOUSE_REMOVED:
 		case SDL_EVENT_KEYBOARD_REMOVED:
+			if (_panel && sdl::hidpi::onMobile)
+				topBarRedraw();
 			/* gone with a key or button down: nobody tells its release */
 			return !sdl::hidpi::onMobile || letGo();
 #if SDL_VERSION_ATLEAST(3, 4, 0)

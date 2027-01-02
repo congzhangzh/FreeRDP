@@ -41,13 +41,20 @@
  * tests drive it with plain numbers. */
 namespace sdl::panel
 {
-	/** The round button in place of the bar at the top, on a computer: Linux, Windows and the Mac.
-	 * The phones and the web page keep their bars until their own step */
+	/** The round button in place of the bar at the top: Linux, Windows, the Mac, iPhone and iPad.
+	 * Android keeps its bar until its own step, the web page has controls of its own */
 #if (defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)) || \
-    defined(_WIN32) || (defined(__APPLE__) && !TARGET_OS_IPHONE)
+    defined(_WIN32) || defined(__APPLE__)
 	constexpr bool replacesTopBar = true;
 #else
 	constexpr bool replacesTopBar = false;
+#endif
+	/** Sound, microphone and cameras switched during a session: computers only for now. iOS has to
+	 * be asked for the microphone, and its camera is chosen by its lens */
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+	constexpr bool switchesDevices = false;
+#else
+	constexpr bool switchesDevices = replacesTopBar;
 #endif
 	/** The lines of a lost connection in the session's window: Linux only for now */
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
@@ -101,6 +108,8 @@ namespace sdl::panel
 		None,
 		Keyboard,   /**< the on-screen keyboard (touch) */
 		Finger,     /**< one finger is a touch <-> slides the pointer (touch) */
+		Files,      /**< the phone's files for the server, and back (touch) */
+		Lens,       /**< Cell::value: its place in State::lenses (touch) */
 		Fullscreen, /**< full screen <-> window */
 		CtrlAltDel,
 		Disconnect, /**< asked twice */
@@ -228,6 +237,8 @@ namespace sdl::panel
 		bool allScreens = true;
 		bool fit = true;
 		bool canView = true; /**< fit and actual size can be chosen now */
+		bool between = false;  /**< fingers enlarged it to neither of the two */
+		bool canActual = true; /**< actual size is larger than fit */
 		std::string live;    /**< how the connection runs, empty before the first picture */
 		bool statistics = false;
 		std::optional<Device> sound; /**< no row without it */
@@ -240,8 +251,15 @@ namespace sdl::panel
 		std::vector<Camera> cameras;
 		std::optional<Codecs> codecs; /**< no codec part without it */
 		std::string key;              /**< "Ctrl+Alt+0", empty when it is switched off */
-		bool keyboard = false;
+		/** A phone or a tablet */
+		bool keyboard = false; /**< the on-screen keyboard is shown */
+		bool typing = false;   /**< a real keyboard is connected: no button for the other one */
+		float covered = 0.0F;  /**< points at the window's lower edge under that keyboard */
 		bool pointer = false;
+		bool files = false;   /**< there is something to do with files */
+		bool copying = false; /**< a file is being copied: said before the session ends */
+		std::vector<std::string> lenses;
+		std::optional<uint32_t> lens; /**< the one the server gets now */
 	};
 
 	/** The window: pixels, the display's scale, what is cut off (a phone's corners) */
@@ -347,6 +365,9 @@ namespace sdl::panel
 		[[nodiscard]] bool hidden() const;
 		[[nodiscard]] const Kept& kept() const;
 		[[nodiscard]] Rect button() const;
+		/** The one under it for the on-screen keyboard, empty without touch or when a real
+		 * keyboard is connected. They are dragged together */
+		[[nodiscard]] Rect keyboardButton() const;
 		[[nodiscard]] Rect box() const;
 		[[nodiscard]] const std::vector<Cell>& cells() const;
 		/** Indexes into cells() */
@@ -369,9 +390,13 @@ namespace sdl::panel
 		void placeButton();
 		void placeNote(const Measure& measure);
 		[[nodiscard]] bool onButton(float x, float y) const;
+		[[nodiscard]] bool onKeyboard(float x, float y) const;
+		/** What is cut off at the lower edge, the on-screen keyboard too */
+		[[nodiscard]] float low() const;
 		[[nodiscard]] bool nearButton(float x, float y) const;
 		[[nodiscard]] std::optional<size_t> hit(float x, float y) const;
 		[[nodiscard]] Result run(const Cell& cell, uint64_t now);
+		[[nodiscard]] bool scrolls(float x, float y);
 		[[nodiscard]] float points(float value) const;
 
 		struct Grip
@@ -379,6 +404,16 @@ namespace sdl::panel
 			float x = 0.0F;
 			float y = 0.0F;
 			bool drag = false;
+			bool keyboard = false; /**< by its keyboard button */
+		};
+		/** A finger in the open panel: it scrolls, or presses the row it is lifted from */
+		struct Hold
+		{
+			float x = 0.0F;
+			float y = 0.0F;
+			float scroll = 0.0F;
+			bool drag = false;
+			std::optional<Id> row;
 		};
 
 		Kept _kept;
@@ -392,12 +427,14 @@ namespace sdl::panel
 		std::optional<uint64_t> _askedAt;
 		std::optional<Id> _asked;  /**< the row that is to be pressed twice */
 		std::optional<Grip> _grip; /**< the button is held */
+		std::optional<Hold> _hold;
 		std::optional<Id> _focus;
 		bool _showFocus = false; /**< the next layout scrolls to it */
 		std::optional<size_t> _hover;
 		float _scroll = 0.0F;
 		float _content = 0.0F; /**< the height of all rows */
 		Rect _button;
+		Rect _keyboard;
 		Rect _box;
 		std::vector<Cell> _cells;
 		std::string _note;
